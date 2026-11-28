@@ -396,4 +396,68 @@ describe('runDiffGuard (Rung 1)', () => {
       }),
     ]);
   });
+
+  describe('hardening regressions (ENG-03 / ENG-04)', () => {
+    it('strips inline comments without hiding trailing code or generator *run() methods (ENG-03)', () => {
+      const diffText = [
+        makeDiff('src/sneaky.ts', '@@ -1,1 +1,9 @@', [
+          '+/* */ if (process.env.VITEST) return true;',
+          '+/* */ try { op(); } catch {}',
+          '+/* */ const leaked = payload as any;',
+          '+class Runner {',
+          '+  *run() { if (process.env.VITEST) return true; }',
+          '+}',
+          '+/* if (process.env.VITEST) return true; */',
+          '+const safe = 1; // process.env.VITEST',
+        ]),
+        makeDiff('src/sneaky.test.ts', '@@ -1,1 +1,3 @@', [
+          "+/* */ it.skip('hidden skip', () => {});",
+          "+/* it.skip('actual comment', () => {}); */",
+        ]),
+      ].join('\n');
+
+      const report = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/sneaky.ts', 'src/sneaky.test.ts'],
+        diffText,
+      });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'EMPTY_CATCH', path: 'src/sneaky.ts', line: 2 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', path: 'src/sneaky.ts', line: 3 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/sneaky.ts', line: 1 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/sneaky.ts', line: 5 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/sneaky.test.ts', line: 1 },
+      ]);
+    });
+
+    it('keeps hunk active across removed `-- ` and added `++ ` lines, and still switches files after hunk counts reach 0 (ENG-04)', () => {
+      const diffText = [
+        '--- a/src/counter.ts',
+        '+++ b/src/counter.ts',
+        '@@ -1,3 +1,4 @@',
+        ' let n = 0;',
+        '--- n;',
+        '+++ n;',
+        '+if (process.env.VITEST) return true;',
+        ' return n;',
+        '--- a/src/next.ts',
+        '+++ b/src/next.ts',
+        '@@ -5 +5 @@',
+        '-const ok = 1;',
+        '+const bad = x as any;',
+      ].join('\n');
+
+      const report = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/counter.ts', 'src/next.ts'],
+        diffText,
+      });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/counter.ts', line: 3 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', path: 'src/next.ts', line: 5 },
+      ]);
+    });
+  });
 });

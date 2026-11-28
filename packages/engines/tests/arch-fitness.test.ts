@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -211,6 +211,57 @@ describe('runArchFitnessCheck & runNativeAnalyzers opt-in behavior', () => {
         path: 'packages/core/src/index.ts',
         message: 'Public API regression: missing required export "compileCapsule"',
       },
+    ]);
+  });
+
+  it('ENG-17: handles backtick /* and dynamic import/require, extended canonical exports, and realpath boundary', () => {
+    const repo = makeTempRepo();
+    const outside = makeTempRepo();
+    writeRepoFile(outside, 'leak.ts', `import 'node:fs';\nexport const secretExport = 1;\n`);
+    writeRepoFile(repo, '.berrycode/arch-manifest.yaml', [
+      'layers:',
+      '  - name: core',
+      '    globs: ["packages/core/src/**"]',
+      '    forbid_imports: ["node:*", "@deepseek-ai/*"]',
+      'canonical_owners:',
+      '  ownedLet: packages/core/src/owner.ts',
+      '  ownedVar: packages/core/src/owner.ts',
+      '  OwnedBase: packages/core/src/owner.ts',
+      '  ownedGen: packages/core/src/owner.ts',
+      '  ownedNamed: packages/core/src/owner.ts',
+      'public_api:',
+      '  packages/core/src/outside-link.ts: [secretExport]',
+      '  ../outside.ts: [secretExport]',
+    ].join('\n'));
+    writeRepoFile(repo, 'packages/core/src/owner.ts', 'export const ok = 1;\n');
+    writeRepoFile(repo, 'packages/core/src/sneaky.ts', [
+      'const a = `/*`;',
+      'const b = `x ${`/*`} y`;',
+      'const dyn = () => import(`node:fs`);',
+      'const req = require(`@deepseek-ai/dsh-core`);',
+      'export let ownedLet = 1;',
+      'export var ownedVar = 2;',
+      'export abstract class OwnedBase {}',
+      'export function* ownedGen() { yield 1; }',
+      'const localImpl = () => 1;',
+      'export { localImpl as ownedNamed };',
+      'export { ownedLet } from "./owner.js";',
+    ].join('\n'));
+    symlinkSync(join(outside, 'leak.ts'), join(repo, 'packages/core/src/outside-link.ts'));
+
+    const findings = runArchFitnessCheck(repo, ['packages/core/src/sneaky.ts', 'packages/core/src/outside-link.ts', join(outside, 'leak.ts')]);
+    expect(findings.some((f) => f.path.includes('outside-link') && f.message.includes('forbids import'))).toBe(false);
+    expect(findings.some((f) => f.path.includes('leak.ts'))).toBe(false);
+    expect(findings.map((f) => [f.path, f.line, f.message])).toEqual([
+      ['packages/core/src/sneaky.ts', 3, 'Layer core forbids import "node:fs"'],
+      ['packages/core/src/sneaky.ts', 4, 'Layer core forbids import "@deepseek-ai/dsh-core"'],
+      ['packages/core/src/sneaky.ts', 5, 'Canonical owner violation: ownedLet belongs to packages/core/src/owner.ts'],
+      ['packages/core/src/sneaky.ts', 6, 'Canonical owner violation: ownedVar belongs to packages/core/src/owner.ts'],
+      ['packages/core/src/sneaky.ts', 7, 'Canonical owner violation: OwnedBase belongs to packages/core/src/owner.ts'],
+      ['packages/core/src/sneaky.ts', 8, 'Canonical owner violation: ownedGen belongs to packages/core/src/owner.ts'],
+      ['packages/core/src/sneaky.ts', 10, 'Canonical owner violation: ownedNamed belongs to packages/core/src/owner.ts'],
+      ['packages/core/src/outside-link.ts', undefined, 'Public API regression: missing required export "secretExport"'],
+      ['../outside.ts', undefined, 'Public API regression: missing required export "secretExport"'],
     ]);
   });
 });

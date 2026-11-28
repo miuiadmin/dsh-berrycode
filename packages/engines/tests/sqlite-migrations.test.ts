@@ -345,4 +345,85 @@ describe('sqlite-migrations', () => {
       db.close();
     }
   });
+
+  it('re-reads user_version inside BEGIN IMMEDIATE to skip concurrently applied steps and reject too-new versions', () => {
+    // Case A: concurrent process applies v2 after our pre-flight check but before our BEGIN IMMEDIATE
+    const { dbPath } = createTempDbPath('race-skip.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      runSqliteMigrations(db, { dbPath });
+      let v2Calls = 0;
+      let v3Calls = 0;
+      const v2: SchemaMigration = {
+        toVersion: 2,
+        description: 'Add race_v2 column',
+        up: (c) => { v2Calls++; c.exec("ALTER TABLE runs ADD COLUMN race_v2 TEXT DEFAULT 'ok';"); },
+      };
+      const v3: SchemaMigration = {
+        toVersion: 3,
+        description: 'Add race_v3 column',
+        up: (c) => { v3Calls++; c.exec("ALTER TABLE runs ADD COLUMN race_v3 TEXT DEFAULT 'ok';"); },
+      };
+
+      let raced = false;
+      const origExec = db.exec.bind(db);
+      db.exec = ((sql: string) => {
+        if (!raced && sql.trim() === 'BEGIN IMMEDIATE;') {
+          raced = true;
+          const other = new DatabaseSync(dbPath);
+          try { runSqliteMigrations(other, { dbPath, targetVersion: 2, migrations: [v2] }); } finally { other.close(); }
+        }
+        return origExec(sql);
+      }) as typeof db.exec;
+
+      const report = runSqliteMigrations(db, { dbPath, targetVersion: 3, migrations: [v2, v3] });
+      expect(raced).toBe(true);
+      expect(v2Calls).toBe(1);
+      expect(v3Calls).toBe(1);
+      expect(report.appliedVersions).toEqual([3]);
+      expect(report.toVersion).toBe(3);
+      expect((db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number }).foreign_keys).toBe(1);
+    } finally {
+      db.close();
+    }
+
+    // Case B: concurrent newer binary upgrades DB beyond targetVersion before our BEGIN IMMEDIATE
+    const { dbPath: dbPath2 } = createTempDbPath('race-toonew.db');
+    const db2 = new DatabaseSync(dbPath2);
+    try {
+      runSqliteMigrations(db2, { dbPath: dbPath2 });
+      let v2Calls = 0;
+      const v2: SchemaMigration = {
+        toVersion: 2,
+        description: 'Should never run',
+        up: (c) => { v2Calls++; c.exec("ALTER TABLE runs ADD COLUMN never_added TEXT;"); },
+      };
+
+      let bumped = false;
+      const origExec2 = db2.exec.bind(db2);
+      db2.exec = ((sql: string) => {
+        if (!bumped && sql.trim() === 'BEGIN IMMEDIATE;') {
+          bumped = true;
+          const other = new DatabaseSync(dbPath2);
+          try { other.exec('PRAGMA user_version = 99;'); } finally { other.close(); }
+        }
+        return origExec2(sql);
+      }) as typeof db2.exec;
+
+      let caught: unknown;
+      try {
+        runSqliteMigrations(db2, { dbPath: dbPath2, targetVersion: 2, migrations: [v2] });
+      } catch (err) {
+        caught = err;
+      }
+      expect(bumped).toBe(true);
+      expect(v2Calls).toBe(0);
+      expect(caught).toBeInstanceOf(SchemaVersionTooNewError);
+      expect((caught as SchemaVersionTooNewError).diskVersion).toBe(99);
+      expect((caught as SchemaVersionTooNewError).codeVersion).toBe(2);
+      expect((db2.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number }).foreign_keys).toBe(1);
+    } finally {
+      db2.close();
+    }
+  });
 });

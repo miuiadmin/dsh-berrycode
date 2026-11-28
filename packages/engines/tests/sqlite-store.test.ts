@@ -422,4 +422,132 @@ describe('sqlite-store', () => {
       expect(() => store.searchLedgerNotes(q)).not.toThrow();
     }
   });
+
+  it('detects external tampering of dep_index and ledger_notes, and guards mid-tx file replacement', () => {
+    const dir = makeTempDir();
+    const depDbPath = join(dir, 'dep.db');
+    const depStore = trackStore(SqliteStateStore.open({ dbPath: depDbPath }));
+    depStore.createRun(sampleRunInput());
+    depStore.upsertOracles('run-1', [{
+      oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest'],
+      proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0,
+    }]);
+    depStore.replaceOracleDepIndex('run-1', 'O-1', [{ repoPath: 'src/a.ts', fileSha256: 'aaa' }]);
+    expect(depStore.assertIntegritySentinel()).toEqual({ ok: true });
+
+    const depAttacker = new DatabaseSync(depDbPath);
+    try {
+      depAttacker.prepare("DELETE FROM dep_index WHERE source_id = 'O-1'").run();
+    } finally {
+      depAttacker.close();
+    }
+    const depCheck = depStore.assertIntegritySentinel();
+    expect(depCheck.ok).toBe(false);
+    if (!depCheck.ok) {
+      expect(depCheck.code).toBe('CONTROL_PLANE_TAMPERED');
+      expect(depCheck.detail).toContain('criticalTableSha256');
+    }
+    expect(() => depStore.verifyBeforeWrite()).toThrow(ControlPlaneTamperedError);
+
+    const noteDbPath = join(dir, 'notes.db');
+    const noteStore = trackStore(SqliteStateStore.open({ dbPath: noteDbPath }));
+    noteStore.upsertLedgerNote('/ws', {
+      noteId: 'N-1', kind: 'decision', scopePath: 'src/', title: 'T', summary: 'Clean summary', status: 'active',
+    });
+    expect(noteStore.assertIntegritySentinel()).toEqual({ ok: true });
+
+    const noteAttacker = new DatabaseSync(noteDbPath);
+    try {
+      noteAttacker.prepare("UPDATE ledger_notes SET summary = 'Poisoned summary' WHERE note_id = 'N-1'").run();
+    } finally {
+      noteAttacker.close();
+    }
+    const noteCheck = noteStore.assertIntegritySentinel();
+    expect(noteCheck.ok).toBe(false);
+    if (!noteCheck.ok) {
+      expect(noteCheck.code).toBe('CONTROL_PLANE_TAMPERED');
+      expect(noteCheck.detail).toContain('criticalTableSha256');
+    }
+    expect(() => noteStore.listLedgerNotes('/ws')).toThrow(ControlPlaneTamperedError);
+
+    // Replacing state.db inode mid-transaction must fail before COMMIT instead of adopting the new inode
+    const swapDbPath = join(dir, 'swap.db');
+    const swapStore = trackStore(SqliteStateStore.open({ dbPath: swapDbPath }));
+    swapStore.createRun(sampleRunInput({ state: 'SCOPING' }));
+    expect(() =>
+      swapStore.runInShortTx((tx) => {
+        tx.updateRunState('run-1', 'EXECUTING', null);
+        const clonePath = join(dir, 'swap.clone.db');
+        copyFileSync(swapDbPath, clonePath);
+        renameSync(clonePath, swapDbPath);
+      }),
+    ).toThrow(ControlPlaneTamperedError);
+  });
+
+  it('lists ledger notes with sentinel check, workspace/kind filtering, and :memory: support', () => {
+    let clock = 1000;
+    const store = trackStore(SqliteStateStore.open({ dbPath: ':memory:', now: () => ++clock }));
+    store.upsertLedgerNote('/ws-a', { noteId: 'n-1', kind: 'decision', scopePath: 'src/a', title: 'D1', summary: 'Decision 1', status: 'active' });
+    store.upsertLedgerNote('/ws-a', { noteId: 'n-2', kind: 'shared_primitive', scopePath: 'src/p', title: 'P1', summary: 'Primitive 1', status: 'active' });
+    store.upsertLedgerNote('/ws-b', { noteId: 'n-3', kind: 'shared_primitive', scopePath: 'src/p', title: 'P2', summary: 'Other workspace', status: 'active' });
+
+    expect(store.listLedgerNotes('/ws-a').map((n) => n.noteId)).toEqual(['n-2', 'n-1']);
+    expect(store.listLedgerNotes('/ws-a', 'shared_primitive').map((n) => n.noteId)).toEqual(['n-2']);
+    expect(store.listLedgerNotes('/ws-a', 'debt')).toEqual([]);
+    expect(store.runInShortTx(() => store.listLedgerNotes('/ws-a', 'decision').map((n) => n.noteId))).toEqual(['n-1']);
+  });
+
+  it('prevents cross-run PK collision overwrites in upsertRequirements, upsertUnits, and upsertOracles', () => {
+    const store = trackStore(SqliteStateStore.open({ dbPath: ':memory:' }));
+    store.createRun(sampleRunInput({ runId: 'run-1', state: 'SCOPING' }));
+    store.upsertRequirements('run-1', [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Run 1 req', revisionIntroduced: 1 }]);
+    store.upsertUnits('run-1', [{
+      unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Run 1 unit',
+      reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/a.ts'], retryRung: 0, status: 'done', commitSha: 'abc',
+    }]);
+    store.upsertOracles('run-1', [{
+      oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run-1'],
+      proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0,
+    }]);
+
+    // Same-run upsert still updates cleanly
+    store.upsertRequirements('run-1', [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Run 1 req updated', revisionIntroduced: 1 }]);
+    expect(store.runInShortTx((tx) => tx.listRequirements('run-1'))[0]?.statement).toBe('Run 1 req updated');
+
+    // Close run-1 and start run-2
+    store.runInShortTx((tx) => tx.updateRunState('run-1', 'IDLE', 'completed'));
+    store.createRun(sampleRunInput({ runId: 'run-2', ownerSessionId: 'sess-2' }));
+
+    // Reusing REQ-1 / U-1 / O-1 from run-2 throws and rolls back batch atomically without mutating run-1
+    expect(() =>
+      store.upsertRequirements('run-2', [
+        { reqId: 'REQ-2-NEW', kind: 'REQ', status: 'active', statement: 'Should roll back', revisionIntroduced: 1 },
+        { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Hijacked', revisionIntroduced: 1 },
+      ]),
+    ).toThrow(/belongs to another run/);
+    expect(() =>
+      store.upsertUnits('run-2', [{
+        unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Hijacked unit',
+        reqIds: [], dependsOn: [], allowedWriteGlobs: [], retryRung: 0, status: 'pending', commitSha: null,
+      }]),
+    ).toThrow(/belongs to another run/);
+    expect(() =>
+      store.upsertOracles('run-2', [{
+        oracleId: 'O-1', reqIds: [], kind: 'unit', argv: ['vitest', 'hijack'],
+        proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null,
+      }]),
+    ).toThrow(/belongs to another run/);
+
+    const after = store.runInShortTx((tx) => ({
+      run1Reqs: tx.listRequirements('run-1'),
+      run2Reqs: tx.listRequirements('run-2'),
+      run1Units: tx.listUnits('run-1'),
+      run1Oracles: tx.listOracles('run-1'),
+    }));
+    expect(after.run1Reqs[0]?.statement).toBe('Run 1 req updated');
+    expect(after.run2Reqs).toEqual([]);
+    expect(after.run1Units[0]?.title).toBe('Run 1 unit');
+    expect(after.run1Oracles[0]?.argv).toEqual(['vitest', 'run-1']);
+    expect(store.assertIntegritySentinel()).toEqual({ ok: true });
+  });
 });

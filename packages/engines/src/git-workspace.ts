@@ -20,7 +20,7 @@ export interface GitWorkspaceOptions { readonly dshHome?: string; readonly homeD
 
 interface FileSnap {
   readonly existed: boolean; readonly dev: number; readonly ino: number; readonly nlink: number;
-  readonly mtimeMs: number; readonly size: number; readonly mode: number;
+  readonly mtimeMs: number; readonly ctimeMs: number; readonly size: number; readonly mode: number;
   readonly bytes: Buffer | null; readonly sha256: string | null;
   readonly skippedTooLarge: boolean; readonly linkTarget: string | null;
 }
@@ -37,7 +37,8 @@ const DENIED_ENV_RE = /(?:_TOKEN|_KEY|_SECRET|_PASSWORD)$|^(?:AWS_|OPENAI_|ANTHR
 const HARDENED_PREFIX = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'diff.external='] as const;
 const DIFF_SUBCMDS = new Set(['diff', 'show', 'log']);
 const GLOBAL_VAL_FLAGS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
-const ABSENT: FileSnap = { existed: false, dev: 0, ino: 0, nlink: 0, mtimeMs: 0, size: 0, mode: 0, bytes: null, sha256: null, skippedTooLarge: false, linkTarget: null };
+const IGNORED_CACHE_RE = /(?:^|\/)(?:node_modules|\.git|dist)\//;
+const ABSENT: FileSnap = { existed: false, dev: 0, ino: 0, nlink: 0, mtimeMs: 0, ctimeMs: 0, size: 0, mode: 0, bytes: null, sha256: null, skippedTooLarge: false, linkTarget: null };
 const sha256 = (data: Buffer | string): string => createHash('sha256').update(data).digest('hex');
 
 /** 白名单导向的子进程环境脱敏，并显式剥离凭据/Git 覆盖/动态链接注入变量。 */
@@ -117,10 +118,9 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
     } else return { ok: false, detail: 'Invalid .git entry' };
   } catch { return { ok: false, detail: 'Missing .git directory' }; }
   const cf = path.join(gitDir, 'commondir');
-  const commonDir = fs.existsSync(cf) ? path.resolve(gitDir, fs.readFileSync(cf, 'utf8').trim()) : gitDir;
-  let headRaw: Buffer;
-  let configRaw: Buffer;
+  let commonDir: string, headRaw: Buffer, configRaw: Buffer;
   try {
+    commonDir = fs.existsSync(cf) ? path.resolve(gitDir, fs.readFileSync(cf, 'utf8').trim()) : gitDir;
     headRaw = fs.readFileSync(path.join(gitDir, 'HEAD'));
     configRaw = fs.readFileSync(path.join(commonDir, 'config'));
   } catch (err) { return { ok: false, detail: `Corrupt Git control plane: ${(err as Error).message}` }; }
@@ -139,22 +139,28 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
       h.update('REF\0').update(line).update('\0');
     }
   }
-  const excl = path.join(commonDir, 'info', 'exclude');
-  h.update('CONFIG\0').update(configRaw).update('\0').update('EXCLUDE\0').update(fs.existsSync(excl) ? fs.readFileSync(excl) : '<absent>').update('\0');
-  const hooksDir = path.join(commonDir, 'hooks');
-  if (fs.existsSync(hooksDir)) {
-    for (const e of fs.readdirSync(hooksDir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-      const hp = path.join(hooksDir, e.name);
-      h.update(`HOOK:${e.name}\0`);
-      try { const st = fs.lstatSync(hp); h.update(st.isSymbolicLink() ? `L:${fs.readlinkSync(hp)}\0` : st.isFile() ? `F:${sha256(fs.readFileSync(hp))}\0` : 'D\0'); } catch { h.update('ERR\0'); }
+  const hashOpt = (tag: string, fp: string): void => {
+    h.update(`${tag}\0`);
+    try { const st = fs.lstatSync(fp); h.update(st.isSymbolicLink() ? `L:${fs.readlinkSync(fp)}\0` : st.isFile() ? `F:${sha256(fs.readFileSync(fp))}\0` : 'D\0'); } catch { h.update('<absent>\0'); }
+  };
+  h.update('CONFIG\0').update(configRaw).update('\0');
+  for (const [k, fp] of [['COMMONDIR', cf], ['EXCLUDE', path.join(commonDir, 'info', 'exclude')], ['ATTRS', path.join(commonDir, 'info', 'attributes')], ['ALTERNATES', path.join(commonDir, 'objects', 'info', 'alternates')]] as const) hashOpt(k, fp);
+  const walkHooks = (dir: string, pre: string): void => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const hp = path.join(dir, e.name), rel = pre ? `${pre}/${e.name}` : e.name;
+      hashOpt(`HOOK:${rel}`, hp);
+      if (e.isDirectory()) walkHooks(hp, rel);
     }
-  }
+  };
+  const hooksDir = path.join(commonDir, 'hooks');
+  hashOpt('HOOKS', hooksDir);
+  try { if (fs.lstatSync(hooksDir).isDirectory()) walkHooks(hooksDir, ''); } catch { /* ignore */ }
   return { ok: true, digest: h.digest('hex') };
 }
 
-/** 零写 .git/objects 枚举当前脏路径（status --porcelain=v2 -z）。 */
+/** 零写 .git/objects 枚举当前脏路径（status --porcelain=v2 -z --ignored=matching）。 */
 export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPathEntry[]> {
-  const res = await execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall']);
+  const res = await execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching']);
   if (res.exitCode !== 0) throw new Error(`git status failed (${res.exitCode}): ${res.stderr.trim()}`);
   const afterSpace = (s: string, n: number): string | null => {
     let p = -1;
@@ -167,6 +173,7 @@ export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPa
     const rec = tokens[i];
     if (!rec) continue;
     if (rec.startsWith('? ')) out.push({ path: rec.slice(2), untracked: true, status: '?' });
+    else if (rec.startsWith('! ')) { const p = rec.slice(2); if (!IGNORED_CACHE_RE.test(p)) out.push({ path: p, untracked: true, status: '!' }); }
     else if (rec.startsWith('1 ')) { const p = afterSpace(rec, 8); if (p !== null) out.push({ path: p, untracked: false, status: rec.slice(2, 4) }); }
     else if (rec.startsWith('2 ')) {
       const dest = afterSpace(rec, 9);
@@ -180,11 +187,7 @@ export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPa
   return out;
 }
 
-const toRel = (realRoot: string, raw: string): string => {
-  const cleaned = raw.replace(/\/+$/, '');
-  const norm = normalizePosixPath(cleaned.startsWith('/') ? cleaned : `${realRoot}/${cleaned}`);
-  return norm.startsWith(`${realRoot}/`) ? norm.slice(realRoot.length + 1) : normalizePosixPath(cleaned);
-};
+const toRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
 
 export class GitWorkspaceEngine implements WorkspaceGitPort {
   private readonly homeDir: string;
@@ -203,13 +206,13 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const fullPath = path.join(realRoot, rel);
     let st: fs.Stats;
     try { st = fs.lstatSync(fullPath); } catch { return ABSENT; }
-    const base = { existed: true, dev: st.dev, ino: st.ino, nlink: st.nlink, mtimeMs: st.mtimeMs, size: st.size, mode: st.mode };
+    const base = { existed: true, dev: st.dev, ino: st.ino, nlink: st.nlink, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, mode: st.mode };
     if (st.isSymbolicLink()) return { ...base, bytes: null, sha256: null, skippedTooLarge: false, linkTarget: fs.readlinkSync(fullPath) };
     if (!st.isFile()) return { ...base, bytes: null, sha256: null, skippedTooLarge: false, linkTarget: null };
     const key = `${realRoot}\0${rel}`;
     if (useCache) {
       const hit = this.fileCache.get(key);
-      if (hit && hit.existed && hit.linkTarget === null && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return { ...hit, dev: st.dev, ino: st.ino, nlink: st.nlink };
+      if (hit && hit.existed && hit.linkTarget === null && hit.dev === st.dev && hit.ino === st.ino && hit.ctimeMs === st.ctimeMs && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return { ...hit, nlink: st.nlink };
     }
     const bytes = st.size > this.maxMirrorBytes ? null : fs.readFileSync(fullPath);
     const snap: FileSnap = { ...base, bytes, sha256: bytes ? sha256(bytes) : null, skippedTooLarge: st.size > this.maxMirrorBytes, linkTarget: null };
@@ -241,27 +244,28 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     if (!postCp.ok || postCp.digest !== input.snapshot.controlPlaneDigest) {
       return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED', detail: postCp.ok ? 'Git control-plane digest changed during dispatch' : postCp.detail };
     }
+    if (!mirror) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: 'Pre-dispatch mirror missing/evicted' };
     const postDirty = new Map<string, DirtyPathEntry>();
     for (const e of await listDirtyPaths(realRoot)) { const rel = toRel(realRoot, e.path); postDirty.set(rel, { ...e, path: rel }); }
     const changed = new Set<string>();
     for (const [rel, e] of postDirty) {
-      const pre = mirror?.dirty.get(rel);
+      const pre = mirror.dirty.get(rel);
       if (!pre) { changed.add(rel); continue; }
       const cur = this.snapFile(realRoot, rel, false);
       if (pre.entry.status !== e.status || pre.snap.existed !== cur.existed || pre.snap.linkTarget !== cur.linkTarget || pre.snap.sha256 !== cur.sha256
         || (pre.snap.skippedTooLarge && (pre.snap.size !== cur.size || pre.snap.mtimeMs !== cur.mtimeMs))) changed.add(rel);
     }
-    for (const rel of mirror?.dirty.keys() ?? []) { if (!postDirty.has(rel)) changed.add(rel); }
+    for (const rel of mirror.dirty.keys()) { if (!postDirty.has(rel)) changed.add(rel); }
     const protectedInodes = new Map<string, string>();
     const hardlinks: { readonly path: string; readonly nlink: number }[] = [];
-    for (const rel of new Set([...(mirror?.protectedStates.keys() ?? []), ...input.lockedPaths.map((p) => toRel(realRoot, p))])) {
-      const pre = mirror?.protectedStates.get(rel);
+    for (const rel of new Set([...mirror.protectedStates.keys(), ...input.lockedPaths.map((p) => toRel(realRoot, p))])) {
+      const pre = mirror.protectedStates.get(rel);
       const cur = this.snapFile(realRoot, rel, false);
       if (cur.existed && cur.linkTarget === null) {
         if (cur.ino) protectedInodes.set(`${cur.dev}:${cur.ino}`, rel);
         if (cur.nlink !== 1) { hardlinks.push({ path: `${realRoot}/${rel}`, nlink: cur.nlink }); changed.add(rel); }
       }
-      if (pre && (pre.existed !== cur.existed || pre.dev !== cur.dev || pre.ino !== cur.ino || pre.sha256 !== cur.sha256 || pre.linkTarget !== cur.linkTarget)) changed.add(rel);
+      if (pre && (pre.existed !== cur.existed || pre.dev !== cur.dev || pre.ino !== cur.ino || pre.sha256 !== cur.sha256 || pre.linkTarget !== cur.linkTarget || (pre.skippedTooLarge && (pre.size !== cur.size || pre.mtimeMs !== cur.mtimeMs)))) changed.add(rel);
     }
     const unauthorized = new Set<string>();
     const details: string[] = [];
@@ -269,12 +273,13 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       const safe = resolveSafePath(realRoot, rel);
       if (!safe.insideRepo) { unauthorized.add(rel); details.push(`R2_ESCAPE(${rel} -> ${safe.resolvedPath})`); continue; }
       if (safe.nestedSubmodule) { unauthorized.add(rel); details.push(`R2_NESTED_SUBMODULE(${rel})`); continue; }
+      const literalPath = path.join(realRoot, rel);
       try {
-        const st = fs.lstatSync(path.join(realRoot, rel));
+        const st = fs.lstatSync(literalPath);
         const aliasTarget = st.isFile() && st.nlink > 1 ? protectedInodes.get(`${st.dev}:${st.ino}`) : undefined;
         if (aliasTarget && aliasTarget !== rel) { hardlinks.push({ path: safe.resolvedPath, nlink: st.nlink }); unauthorized.add(rel); details.push(`R4_HARDLINK_ALIAS(${rel} -> ${aliasTarget})`); continue; }
       } catch { /* 已删除文件交由 evaluateWrite 判定 */ }
-      const fw = evaluateWrite({ paths: [safe.resolvedPath], tool: 'post-dispatch-reconcile' }, {
+      const fw = evaluateWrite({ paths: safe.resolvedPath === literalPath ? [literalPath] : [literalPath, safe.resolvedPath], tool: 'post-dispatch-reconcile' }, {
         repoRoot: realRoot, dshHome: this.dshHome, homeDir: this.homeDir,
         lockedTestPaths: input.lockedPaths, lockedClosurePaths: input.snapshot.protectedPaths,
         forbiddenGlobs: input.forbiddenGlobs, ...(input.allowedWriteGlobs ? { allowedWriteGlobs: input.allowedWriteGlobs } : {}),
@@ -289,32 +294,32 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
   }
 
   private async rollbackUnauthorized(
-    realRoot: string, unauthorized: ReadonlySet<string>, postDirty: ReadonlyMap<string, DirtyPathEntry>, mirror: SnapshotMirror | undefined,
+    realRoot: string, unauthorized: ReadonlySet<string>, postDirty: ReadonlyMap<string, DirtyPathEntry>, mirror: SnapshotMirror,
   ): Promise<readonly string[]> {
     const rolledBack: string[] = [];
     const ordered = [...unauthorized].sort((a, b) => {
-      const au = postDirty.get(a)?.untracked === true && !mirror?.dirty.has(a) ? 0 : 1;
-      const bu = postDirty.get(b)?.untracked === true && !mirror?.dirty.has(b) ? 0 : 1;
+      const au = postDirty.get(a)?.untracked === true && !mirror.dirty.has(a) ? 0 : 1;
+      const bu = postDirty.get(b)?.untracked === true && !mirror.dirty.has(b) ? 0 : 1;
       return au - bu || (a < b ? -1 : a > b ? 1 : 0);
     });
     for (const rel of ordered) {
       if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
       const fullPath = path.join(realRoot, rel);
       const post = postDirty.get(rel);
-      const preDirty = mirror?.dirty.get(rel)?.snap;
-      const preProt = mirror?.protectedStates.get(rel);
-      const staged = Boolean(post && post.status[0] !== '.' && post.status[0] !== '?');
-      const restoreSnap = preDirty?.existed && preDirty.bytes !== null ? preDirty : (preProt?.existed && preProt.bytes !== null && !mirror?.dirty.has(rel) ? preProt : null);
-      if (post?.untracked && !mirror?.dirty.has(rel)) {
+      const preDirty = mirror.dirty.get(rel)?.snap;
+      const preProt = mirror.protectedStates.get(rel);
+      const staged = Boolean(post && !post.untracked && post.status[0] !== '.');
+      const restoreSnap = preDirty?.existed && preDirty.bytes !== null ? preDirty : (preProt?.existed && preProt.bytes !== null && !mirror.dirty.has(rel) ? preProt : null);
+      if (post?.untracked && !mirror.dirty.has(rel)) {
         fs.rmSync(fullPath, { recursive: true, force: true });
       } else if (restoreSnap) {
         if (staged) await execHardenedGit(realRoot, ['reset', 'HEAD', '--', rel]);
-        fs.rmSync(fullPath, { force: true });
+        fs.rmSync(fullPath, { recursive: true, force: true });
         fs.mkdirSync(path.dirname(fullPath), { recursive: true });
         fs.writeFileSync(fullPath, restoreSnap.bytes as Buffer, { mode: restoreSnap.mode });
       } else {
         if (staged) await execHardenedGit(realRoot, ['reset', 'HEAD', '--', rel]);
-        try { const st = fs.lstatSync(fullPath); if (st.isSymbolicLink() || (st.isFile() && st.nlink > 1)) fs.rmSync(fullPath, { force: true }); } catch { /* ignore */ }
+        try { const st = fs.lstatSync(fullPath); if (st.isSymbolicLink() || st.isDirectory() || (st.isFile() && st.nlink > 1)) fs.rmSync(fullPath, { recursive: true, force: true }); } catch { /* ignore */ }
         if ((await execHardenedGit(realRoot, ['checkout', '--', rel])).exitCode !== 0 && !preDirty?.existed && !preProt?.existed) fs.rmSync(fullPath, { recursive: true, force: true });
       }
       rolledBack.push(rel);

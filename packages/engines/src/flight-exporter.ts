@@ -5,8 +5,8 @@
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { DatabaseSync } from 'node:sqlite';
 import { verifyEventHashChain, type EventChainCheck, type LedgerNote, type OracleRecord, type RequirementRecord, type RunRecord, type WorkUnitRecord } from '@berrycode/core';
+import { redactSensitiveText } from './forensics.js';
 import type { SqliteStateStore, StoredEventRecord } from './sqlite-store.js';
 
 export interface FlightExportOptions {
@@ -49,33 +49,13 @@ function resolveDate(date?: string): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-function readLedgerNotes(store: SqliteStateStore, workspaceRoot: string, seed: string): readonly LedgerNote[] {
-  if (store.dbPath !== ':memory:') {
-    const ro = new DatabaseSync(store.dbPath, { readOnly: true });
-    try {
-      const rows = ro.prepare('SELECT note_id,kind,scope_path,title,summary,ceiling,due_at,max_file_loc,upgrade_plan,status FROM ledger_notes WHERE workspace_root=? ORDER BY updated_at DESC,note_id ASC').all(workspaceRoot) as Record<string, unknown>[];
-      return rows.map((r) => ({
-        noteId: String(r.note_id), kind: String(r.kind) as LedgerNote['kind'], scopePath: String(r.scope_path),
-        title: String(r.title), summary: String(r.summary), ceiling: r.ceiling == null ? null : String(r.ceiling),
-        dueAt: r.due_at == null ? null : Number(r.due_at), maxFileLoc: r.max_file_loc == null ? null : Number(r.max_file_loc),
-        upgradePlan: r.upgrade_plan == null ? null : String(r.upgrade_plan), status: String(r.status) as LedgerNote['status'],
-      }));
-    } finally { ro.close(); }
-  }
-  const seen = new Map<string, LedgerNote>();
-  for (const tok of [...new Set(seed.split(/[^A-Za-z0-9_\u4e00-\u9fa5]+/).filter((t) => t.length >= 2))].slice(0, 12)) {
-    for (const n of store.searchLedgerNotes(tok, undefined, 16384)) seen.set(n.noteId, n);
-  }
-  return [...seen.values()];
-}
-
 function buildReqMatrix(reqs: readonly RequirementRecord[], oracles: readonly OracleRecord[]): readonly ReqMatrixRow[] {
   const active = oracles.filter((o) => o.proofStatus !== 'retired');
   return reqs.map((req) => {
     const bound = active.filter((o) => o.reqIds.includes(req.reqId));
     return {
       reqId: req.reqId, kind: req.kind, status: req.status, statement: req.statement,
-      proven: bound.some((o) => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch),
+      proven: bound.length > 0 && bound.every((o) => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch),
       oracles: bound.map((o) => ({ oracleId: o.oracleId, proofStatus: o.proofStatus, lastExitCode: o.lastExitCode })),
     };
   });
@@ -132,9 +112,7 @@ export function exportFlightReport(options: FlightExportOptions): FlightExportRe
   const data = options.store.runInShortTx<RunSnapshotData>((tx) => {
     const run = tx.getRun(options.runId);
     if (!run) throw new Error(`Run not found: ${options.runId}`);
-    const requirements = tx.listRequirements(options.runId), units = tx.listUnits(options.runId), oracles = tx.listOracles(options.runId), events = options.store.listEvents(options.runId);
-    const seed = [run.currentObjective, ...requirements.map((r) => r.statement), ...units.map((u) => u.title)].join(' ');
-    return { run, requirements, units, oracles, events, ledgerNotes: readLedgerNotes(options.store, run.workspaceRoot, seed) };
+    return { run, requirements: tx.listRequirements(options.runId), units: tx.listUnits(options.runId), oracles: tx.listOracles(options.runId), events: options.store.listEvents(options.runId), ledgerNotes: options.store.listLedgerNotes(run.workspaceRoot) };
   });
   const chain = verifyEventHashChain(data.events), matrix = buildReqMatrix(data.requirements, data.oracles);
   const stem = safeStem(options.runId), curiaFile = `${date}-berrycode-run-${safeSlug(options.runId)}.md`;
@@ -152,7 +130,7 @@ export function exportFlightReport(options: FlightExportOptions): FlightExportRe
   if (options.writeCuriaDir) {
     curiaReportPath = join(options.writeCuriaDir, 'research', curiaFile); curiaNotePath = join(options.writeCuriaDir, 'notes', 'implemented', curiaFile);
     mkdirSync(dirname(curiaReportPath), { recursive: true }); mkdirSync(dirname(curiaNotePath), { recursive: true });
-    writeFileSync(curiaReportPath, report, 'utf8'); writeFileSync(curiaNotePath, note, 'utf8');
+    writeFileSync(curiaReportPath, redactSensitiveText(report), 'utf8'); writeFileSync(curiaNotePath, redactSensitiveText(note), 'utf8');
   }
   return { mdPath, jsonPath, curiaReportPath, curiaNotePath, durationMs: roundMs(performance.now() - started), eventChainValid: chain.ok };
 }

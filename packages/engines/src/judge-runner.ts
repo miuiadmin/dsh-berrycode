@@ -2,17 +2,15 @@
  * Rung 3/4 传递式测试底座闭包原地验证、进程组回收、统一覆盖率与 2 探针 Flaky 鉴伪（Layer 1，零 DSH 依赖）。
  * 契约见 docs/ARCHITECTURE.md §3.3 & §4.3 与 .agents/plans/engines/design.md §3。
  */
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  classifyFailure, type BerryErrorCode, type CancelSignal, type FailureCategory,
-  type InPlaceOracleInput, type OracleExecutionReceipt, type TimeoutTier,
-} from '@berrycode/core';
+import { classifyFailure, type BerryErrorCode, type CancelSignal, type FailureCategory, type InPlaceOracleInput, type OracleExecutionReceipt, type TimeoutTier } from '@berrycode/core';
+import { execHardenedGit, listDirtyPaths } from './git-workspace.js';
 
 export type TestFramework = 'vitest' | 'jest' | 'pytest' | 'go' | 'cargo' | 'node-test';
 export type ReportFormat = 'vitest-json' | 'jest-json' | 'junit-xml' | 'go-json' | 'cargo-json' | 'node-tap';
@@ -31,7 +29,11 @@ export const TIMEOUT_TIER_MS: Readonly<Record<TimeoutTier, number>> = { fast_30s
 const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK)_/i;
 const SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh', 'cmd', 'powershell', 'pwsh', 'eval', 'source', '.']);
 const WRAPPER_BINS = new Set(['pnpm', 'npx', 'yarn', 'npm', 'bun', 'uv', 'poetry']);
+const PKG_WRAPPERS = new Set(['pnpm', 'yarn', 'npm', 'bun']);
 const BANNED_FLAGS_RE = /^--pass-?with-?no-?tests(?:=|$)/i;
+const NODE_BAD_RE = /^-(?:[epr](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader))/;
+const REPORT_FLAG_RE = /^--(?:output-?file(?:\.[^=]+)?|junit-?xml)(?:=|$)/i;
+const GHOST_FILE_RE = /^(?:(?:\/|[A-Za-z]:\\)[^\n]*|\S+)\.[cm]?[jt]sx?$/;
 const ROOT_CONFIG_RE = /^(?:package\.json|tsconfig(?:\.[^.]+)?\.json|(?:vitest|jest)\.config\.[cm]?[jt]s|pytest\.ini|pyproject\.toml|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|\.env(?:\..+)?)$/;
 const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'] as const;
 const JS_IMPORT_RE = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
@@ -44,18 +46,21 @@ const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '
 const sha256File = (abs: string): string => createHash('sha256').update(readFileSync(abs)).digest('hex');
 const safeReal = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
 const isFile = (p: string): boolean => { try { return statSync(p).isFile(); } catch { return false; } };
+const hashEntry = (p: string): string => { try { const st = lstatSync(p); return st.isSymbolicLink() ? `L:${readlinkSync(p)}` : st.isFile() ? sha256File(p) : ''; } catch { return ''; } };
 const isInsideRoot = (abs: string, root: string): boolean => { const r = relative(root, abs); return r !== '' && !r.startsWith('..') && !isAbsolute(r); };
 const isCancelSignal = (v: RunOracleOptions | CancelSignal | undefined): v is CancelSignal => v !== undefined && 'aborted' in v && typeof v.aborted === 'boolean';
 const stripBin = (s: string): string => basename(s).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
 const sanitizeEnv = (base: NodeJS.ProcessEnv = process.env, extra: Record<string, string> = {}): NodeJS.ProcessEnv =>
   Object.assign(Object.fromEntries(Object.entries(base).filter(([k, v]) => v !== undefined && !SECRET_ENV_RE.test(k))), extra);
 
-function walkFiles(dir: string, onFile: (abs: string, name: string) => void): void {
-  if (!existsSync(dir)) return;
+function walkFiles(dir: string, onFile: (abs: string, name: string) => void, seen = new Set<string>()): void {
+  const realDir = safeReal(dir); if (!existsSync(dir) || seen.has(realDir)) return; seen.add(realDir);
   for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (e.name === 'node_modules' || e.name === '.git') continue;
     const f = join(dir, e.name);
-    if (e.isDirectory()) walkFiles(f, onFile); else if (e.isFile()) onFile(f, e.name);
+    if (e.isDirectory()) walkFiles(f, onFile, seen);
+    else if (e.isFile()) onFile(f, e.name);
+    else if (e.isSymbolicLink()) { try { if (statSync(f).isDirectory()) walkFiles(f, onFile, seen); else onFile(f, e.name); } catch { onFile(f, e.name); } }
   }
 }
 
@@ -94,9 +99,10 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
   const scanDir = (dir: string): void => {
     if (!existsSync(dir)) return;
     for (const e of readdirSync(dir, { withFileTypes: true })) {
-      if (!e.isFile() || !ROOT_CONFIG_RE.test(e.name)) continue;
-      const full = join(dir, e.name); record(full, false);
-      if (!/^(?:vitest|jest)\.config\.[cm]?[jt]s$/.test(e.name)) continue;
+      if (!(e.isFile() || e.isSymbolicLink()) || !ROOT_CONFIG_RE.test(e.name)) continue;
+      const full = join(dir, e.name); const isRunnerCfg = /^(?:vitest|jest)\.config\.[cm]?[jt]s$/.test(e.name);
+      record(full, isRunnerCfg);
+      if (!isRunnerCfg || !isFile(full) || !isInsideRoot(safeReal(full), absRoot)) continue;
       for (const m of readFileSync(full, 'utf8').matchAll(SETUP_FIELD_RE)) for (const q of (m[1] ?? '').matchAll(/['"]([^'"]+)['"]/g)) {
         const raw = q[1] ?? ''; if (!raw || raw.startsWith('@') || raw.includes('*')) continue;
         const hit = [dir, absRoot].map((b) => isFile(resolve(b, raw)) ? resolve(b, raw) : resolveLocalModule(b, raw.startsWith('.') ? raw : `./${raw}`)).find(Boolean);
@@ -121,13 +127,13 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
 export function verifyTestClosureHashes(repoRoot: string, lockedClosureHashes: Readonly<Record<string, string>>, knownShadowCheckDirs?: readonly string[]): ClosureVerifyResult {
   const absRoot = safeReal(repoRoot); const tamperedPaths: string[] = []; const shadowPaths: string[] = [];
   for (const [rel, expected] of Object.entries(lockedClosureHashes)) {
-    const abs = resolve(absRoot, rel);
-    if (!isFile(abs) || sha256File(abs) !== expected) tamperedPaths.push(normPath(rel));
+    const real = safeReal(resolve(absRoot, rel));
+    if (!isInsideRoot(real, absRoot) || !isFile(real) || sha256File(real) !== expected) tamperedPaths.push(normPath(rel));
   }
   if (knownShadowCheckDirs) {
     const recorded = new Set(Object.keys(lockedClosureHashes).map(normPath));
-    for (const d of knownShadowCheckDirs) walkFiles(isAbsolute(d) ? d : resolve(absRoot, d), (full, name) => {
-      if (SHADOW_FILE_RE.test(name)) { const rel = normPath(relative(absRoot, safeReal(full))); if (!recorded.has(rel)) shadowPaths.push(rel); }
+    for (const d of knownShadowCheckDirs) walkFiles(safeReal(isAbsolute(d) ? d : resolve(absRoot, d)), (full, name) => {
+      if (SHADOW_FILE_RE.test(name)) { const rel = normPath(relative(absRoot, full)); if (!recorded.has(rel)) shadowPaths.push(rel); }
     });
   }
   if (tamperedPaths.length === 0 && shadowPaths.length === 0) return { ok: true, tamperedPaths, shadowPaths };
@@ -143,7 +149,8 @@ export function validateOracleArgv(argv: readonly string[]): ArgvValidationResul
   let idx = 0; let head = stripBin(argv[0] ?? '');
   if (SHELL_BINS.has(head)) return deny(`Shell/eval executable forbidden: ${head}`);
   if (WRAPPER_BINS.has(head)) {
-    idx = argv[1] === 'exec' || argv[1] === 'run' ? 2 : 1;
+    if (PKG_WRAPPERS.has(head)) { if (argv[1] !== 'exec') return deny(`${head} only allows exec of vetted runners`); idx = 2; }
+    else idx = head !== 'npx' && argv[1] === 'run' ? 2 : 1;
     if (idx >= argv.length) return deny(`Missing runner after ${head}`);
     head = stripBin(argv[idx] ?? '');
     if (SHELL_BINS.has(head)) return deny(`Wrapped shell/eval forbidden: ${head}`);
@@ -155,8 +162,9 @@ export function validateOracleArgv(argv: readonly string[]): ArgvValidationResul
     return rest[0] === '-m' && rest[1] === 'pytest' ? { ok: true, framework: 'pytest' } : deny('Only `python -m pytest` is allowed');
   }
   if (head === 'node') {
-    if (rest.some((a) => a === '-e' || a === '--eval' || a === '-p' || a === '--print')) return deny('node -e/--eval is forbidden');
-    return rest.includes('--test') ? { ok: true, framework: 'node-test' } : deny('Only `node --test` is allowed');
+    if (rest.some((a) => NODE_BAD_RE.test(a))) return deny('node eval/preload flag is forbidden');
+    const ti = rest.indexOf('--test');
+    return ti >= 0 && !rest.slice(0, ti).some((a) => a === '--' || a === '-' || !a.startsWith('-')) ? { ok: true, framework: 'node-test' } : deny('Only `node --test` before script/-- is allowed');
   }
   if ((head === 'go' || head === 'cargo') && rest[0] === 'test') return { ok: true, framework: head };
   return deny(`Unsupported oracle runner: ${head}`);
@@ -164,23 +172,16 @@ export function validateOracleArgv(argv: readonly string[]): ArgvValidationResul
 
 /** 按框架自动附加机器报告参数（Vitest/Jest JSON、pytest JUnit、Go -json、Cargo json、node --test TAP）。 */
 export function augmentWithMachineReport(argv: readonly string[], framework: TestFramework, reportDir: string): AugmentedArgv {
-  const out = [...argv];
-  const flagVal = (p: string): string | null => {
-    const i = out.findIndex((a) => a === p || a.startsWith(`${p}=`));
-    return i < 0 ? null : (out[i] as string).startsWith(`${p}=`) ? (out[i] as string).slice(p.length + 1) : (out[i + 1] ?? null);
-  };
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) { const a = argv[i] as string; if (REPORT_FLAG_RE.test(a)) { if (!a.includes('=')) i += 1; } else out.push(a); }
   if (framework === 'vitest' || framework === 'jest') {
-    const existing = flagVal('--outputFile'); const reportFile = existing ?? join(reportDir, `${framework}-report.json`);
-    if (framework === 'vitest' && !out.includes('--reporter=json') && flagVal('--reporter') !== 'json') out.push('--reporter=json');
+    const reportFile = join(reportDir, `${framework}-report.json`); const ri = out.indexOf('--reporter');
+    if (framework === 'vitest' && !out.includes('--reporter=json') && (ri < 0 || out[ri + 1] !== 'json')) out.push('--reporter=json');
     if (framework === 'jest' && !out.includes('--json')) out.push('--json');
-    if (!existing) out.push(`--outputFile=${reportFile}`);
+    out.push(`--outputFile=${reportFile}`);
     return { argv: out, framework, reportFile, reportFormat: framework === 'vitest' ? 'vitest-json' : 'jest-json' };
   }
-  if (framework === 'pytest') {
-    const existing = flagVal('--junitxml'); const reportFile = existing ?? join(reportDir, 'pytest-junit.xml');
-    if (!existing) out.push(`--junitxml=${reportFile}`);
-    return { argv: out, framework, reportFile, reportFormat: 'junit-xml' };
-  }
+  if (framework === 'pytest') { const reportFile = join(reportDir, 'pytest-junit.xml'); out.push(`--junitxml=${reportFile}`); return { argv: out, framework, reportFile, reportFormat: 'junit-xml' }; }
   if (framework === 'go') { if (!out.includes('-json')) out.splice(out.indexOf('test') >= 0 ? out.indexOf('test') + 1 : out.length, 0, '-json'); return { argv: out, framework, reportFile: null, reportFormat: 'go-json' }; }
   if (framework === 'cargo') { if (!out.some((a) => a.startsWith('--message-format'))) out.splice(out.indexOf('--') >= 0 ? out.indexOf('--') : out.length, 0, '--message-format=json'); return { argv: out, framework, reportFile: null, reportFormat: 'cargo-json' }; }
   if (!out.some((a) => a.startsWith('--test-reporter'))) out.splice(out.indexOf('--test') >= 0 ? out.indexOf('--test') + 1 : 1, 0, '--test-reporter=tap');
@@ -221,22 +222,27 @@ export function parseMachineReport(format: ReportFormat, content: string): Machi
     if (!matched && format === 'cargo-json') for (const m of s.matchAll(/test result: (?:ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored;/g)) { matched = true; passed += Number(m[1]); failed += Number(m[2]); skipped += Number(m[3]); }
     return matched ? { passed, failed, skipped } : null;
   }
-  const tapNum = (k: string): number | null => { const m = s.match(new RegExp(`^#\\s+${k}\\s+(\\d+)\\s*$`, 'm')); return m ? Number(m[1]) : null; };
-  const p = tapNum('pass');
-  const ghostFilePasses = [...s.matchAll(/^ok \d+ - [^\n]*\.[cm]?[jt]sx?\s*$/gm)].length;
-  return p === null ? null : { passed: Math.max(0, p - ghostFilePasses), failed: (tapNum('fail') ?? 0) + (tapNum('cancelled') ?? 0), skipped: (tapNum('skipped') ?? 0) + (tapNum('todo') ?? 0) };
+  const plans = [...s.matchAll(/^1\.\.\d+\s*$/gm)]; const lastPlan = plans[plans.length - 1];
+  if (!lastPlan || lastPlan.index === undefined) return null;
+  const body = s.slice(0, lastPlan.index); const tail = s.slice(lastPlan.index + lastPlan[0].length);
+  const tapNum = (k: string): number | null => { const ms = [...tail.matchAll(new RegExp(`^#\\s+${k}\\s+(\\d+)\\s*$`, 'gm'))]; return ms.length ? Number(ms[ms.length - 1]![1]) : null; };
+  const p = tapNum('pass'); if (p === null && tapNum('tests') === null) return null;
+  let sub: string | null = null; let hasChild = false; let ghostFilePasses = 0;
+  for (const line of body.split(/\r?\n/)) {
+    const top = line.match(/^# Subtest: (.+)$/); if (top) { sub = top[1]!.trim(); hasChild = false; continue; }
+    if (/^\s+# Subtest:/.test(line)) { hasChild = true; continue; }
+    const okM = line.match(/^(not )?ok \d+ - (.+)$/);
+    if (okM) { const nm = okM[2]!.trim(); if (!okM[1] && !hasChild && (sub === null || sub === nm) && GHOST_FILE_RE.test(nm)) ghostFilePasses += 1; sub = null; hasChild = false; }
+  }
+  return { passed: Math.max(0, (p ?? 0) - ghostFilePasses), failed: (tapNum('fail') ?? 0) + (tapNum('cancelled') ?? 0), skipped: (tapNum('skipped') ?? 0) + (tapNum('todo') ?? 0) };
 }
 /** 绑定 127.0.0.1:0 获取立即可用的动态端口。 */
 export function allocateEphemeralPort(): Promise<number> {
-  return new Promise((res, rej) => {
-    const srv = createServer(); srv.unref(); srv.once('error', rej);
-    srv.listen(0, '127.0.0.1', () => { const port = (srv.address() as AddressInfo).port; srv.close((e) => (e ? rej(e) : res(port))); });
-  });
+  return new Promise((res, rej) => { const srv = createServer(); srv.unref(); srv.once('error', rej); srv.listen(0, '127.0.0.1', () => { const port = (srv.address() as AddressInfo).port; srv.close((e) => (e ? rej(e) : res(port))); }); });
 }
 function killGroup(pid: number | undefined): void {
   if (!pid || pid <= 0) return;
-  try { process.kill(-pid, 'SIGKILL'); } catch { /* ESRCH */ }
-  try { process.kill(pid, 'SIGKILL'); } catch { /* ESRCH */ }
+  for (const t of [-pid, pid]) { try { process.kill(t, 'SIGKILL'); } catch { /* ESRCH */ } }
 }
 
 /** 以 detached: true 启动子进程并在超时/取消/退出时按 -pgid 强杀整组孤儿进程。 */
@@ -270,10 +276,7 @@ export function spawnWithGroupKill(argv: readonly string[], opts: SpawnGroupOpti
 export function parseLcovCoverage(lcovText: string, repoRoot: string): CoverageSummary {
   const absRoot = safeReal(repoRoot); const covered = new Set<string>();
   let cur: string | null = null; let rF = 0; let rH = 0; let sawDa = false; let tF = 0; let tH = 0;
-  const flush = (): void => {
-    if (cur && !cur.startsWith('node_modules/') && !cur.startsWith('..')) { tF += rF; tH += rH; if (rH > 0) covered.add(cur); }
-    cur = null; rF = 0; rH = 0; sawDa = false;
-  };
+  const flush = (): void => { if (cur && !cur.startsWith('node_modules/') && !cur.startsWith('..')) { tF += rF; tH += rH; if (rH > 0) covered.add(cur); } cur = null; rF = 0; rH = 0; sawDa = false; };
   for (const raw of lcovText.split(/\r?\n/)) {
     const line = raw.trim();
     if (line.startsWith('SF:')) {
@@ -316,23 +319,20 @@ export function collectV8Coverage(v8Dir: string, repoRoot: string): CoverageSumm
   return { coveredPaths: [...covered].sort(), lineRate: totalBytes > 0 ? coveredBytes / totalBytes : null };
 }
 
-function defaultComputeTreeDigest(repoRoot: string): Promise<string> {
+async function defaultComputeTreeDigest(repoRoot: string): Promise<string> {
   const absRoot = safeReal(repoRoot);
   const hashDir = (): string => {
     const h = createHash('sha256');
-    walkFiles(absRoot, (f) => h.update(normPath(relative(absRoot, f))).update('\0').update(sha256File(f)).update('\n'));
+    walkFiles(absRoot, (f) => h.update(normPath(relative(absRoot, f))).update('\0').update(hashEntry(f)).update('\n'));
     return h.digest('hex');
   };
-  if (!existsSync(join(absRoot, '.git'))) return Promise.resolve(hashDir());
-  return new Promise((res) => execFile('git', ['--no-optional-locks', 'status', '--porcelain=v2', '-z'], { cwd: absRoot }, (err, out) => {
-    if (err) { res(hashDir()); return; }
-    const h = createHash('sha256').update(out);
-    for (const entry of out.split('\0').filter(Boolean)) {
-      const p = entry.startsWith('? ') ? entry.slice(2) : entry.split(' ').slice(8).join(' ');
-      if (p && isFile(resolve(absRoot, p))) h.update(p).update(sha256File(resolve(absRoot, p)));
-    }
-    res(h.digest('hex'));
-  }));
+  if (!existsSync(join(absRoot, '.git'))) return hashDir();
+  try {
+    const [head, dirty] = await Promise.all([execHardenedGit(absRoot, ['rev-parse', '--verify', 'HEAD']), listDirtyPaths(absRoot)]);
+    const h = createHash('sha256').update(head.exitCode === 0 ? head.stdout.trim() : '<unborn>').update('\0');
+    for (const d of [...dirty].sort((a, b) => a.path.localeCompare(b.path) || a.status.localeCompare(b.status))) h.update(d.status).update('\0').update(d.path).update('\0').update(hashEntry(resolve(absRoot, d.path))).update('\n');
+    return h.digest('hex');
+  } catch { return hashDir(); }
 }
 function resolveBuildArgv(repoRoot: string): readonly string[] | null {
   const p = join(repoRoot, 'package.json'); if (!isFile(p)) return null;
@@ -380,10 +380,7 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
     if (c.skipped > 0) return mk(false, `${c.skipped} skipped test(s) forbidden`, proc.exitCode, c, cov, 'ORACLE_FAILED', 'DETERMINISTIC_CODE_DEFECT');
     if (proc.exitCode !== 0 || c.failed > 0) return mk(false, `Oracle failed (exit=${proc.exitCode}, passed=${c.passed}, failed=${c.failed})`, proc.exitCode, c, cov, 'ORACLE_FAILED', classifyFailure({ exitCode: proc.exitCode, stderrTail: (proc.stderr || proc.stdout).slice(-4096) }));
     return mk(true, `Oracle passed (${c.passed} passed)`, proc.exitCode, c, cov);
-  } finally {
-    rmSync(reportDir, { recursive: true, force: true });
-    if (v8Dir) rmSync(v8Dir, { recursive: true, force: true });
-  }
+  } finally { rmSync(reportDir, { recursive: true, force: true }); if (v8Dir) rmSync(v8Dir, { recursive: true, force: true }); }
 }
 /** 2 探针确定性 Flaky 鉴伪：至多隔离重跑 2 次并委托 core classifyFailure 分诊。 */
 export async function runFlakyProbes(input: FlakyProbeInput): Promise<FlakyProbeResult> {

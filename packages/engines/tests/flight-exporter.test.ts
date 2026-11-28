@@ -275,4 +275,62 @@ describe('flight-exporter', () => {
       store.close();
     }
   });
+
+  it('ENG-20: requires all bound oracles proven, lists all :memory: notes, and redacts secrets in in-repo Curia markdown', () => {
+    const root = mkTemp('berry-exporter-eng20-');
+    const curiaWs = join(root, 'ws');
+    const agentsDir = join(curiaWs, '.agents');
+    const checkDocsDst = join(agentsDir, 'tools', 'check-docs.mjs');
+    mkdirSync(dirname(checkDocsDst), { recursive: true });
+    copyFileSync(CHECK_DOCS_SRC, checkDocsDst);
+    const exportDir = join(root, 'exports');
+    const store = SqliteStateStore.open({ dbPath: ':memory:' });
+    try {
+      seedRun(store, 'run-eng20', curiaWs);
+      store.updateRunFields('run-eng20', {
+        currentObjective: 'Rotate key sk-supersecret12345678 and token ghp_1234567890abcdef1234 with Bearer eyJhbGciOiJIUzI1NiJ9',
+      });
+      // Add a second failing oracle to REQ-1 and a requirement with zero oracles
+      store.upsertRequirements('run-eng20', [
+        { reqId: 'REQ-UNBOUND', kind: 'REQ', status: 'active', statement: 'Unbound requirement', revisionIntroduced: 1 },
+      ]);
+      store.upsertOracles('run-eng20', [
+        { oracleId: 'ora-1b', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest'], proofStatus: 'failed', dirtyEpoch: 2, provenEpoch: null, lastExitCode: 1 },
+      ]);
+      // Unrelated keyword note to confirm :memory: uses listLedgerNotes instead of FTS5 seed workaround
+      store.upsertLedgerNote(curiaWs, {
+        noteId: 'note-unrelated-secret',
+        kind: 'decision',
+        scopePath: 'src/auth.ts',
+        title: 'Zzzqzxv',
+        summary: 'API_KEY=topsecret999999',
+        status: 'active',
+      });
+
+      const res = exportFlightReport({ store, runId: 'run-eng20', exportDir, writeCuriaDir: agentsDir, date: '2026-11-28' });
+      const json = JSON.parse(readFileSync(res.jsonPath, 'utf8')) as {
+        requirementMatrix: { reqId: string; proven: boolean }[];
+        ledgerNotes: { noteId: string }[];
+      };
+      expect(json.requirementMatrix.map((r) => [r.reqId, r.proven])).toEqual([
+        ['EDGE-1', true],
+        ['REQ-1', false],
+        ['REQ-UNBOUND', false],
+      ]);
+      expect(json.ledgerNotes.map((n) => n.noteId)).toContain('note-unrelated-secret');
+
+      const reportText = readFileSync(res.curiaReportPath!, 'utf8');
+      const noteText = readFileSync(res.curiaNotePath!, 'utf8');
+      for (const secret of ['sk-supersecret12345678', 'ghp_1234567890abcdef1234', 'eyJhbGciOiJIUzI1NiJ9', 'topsecret999999']) {
+        expect(reportText).not.toContain(secret);
+        expect(noteText).not.toContain(secret);
+      }
+      expect(reportText).toContain('[REDACTED]');
+      expect(noteText).toContain('[REDACTED]');
+      const check = spawnSync(process.execPath, ['.agents/tools/check-docs.mjs', '--strict'], { cwd: curiaWs, encoding: 'utf8' });
+      expect(check.status, `stdout:\n${check.stdout}\nstderr:\n${check.stderr}`).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
 });

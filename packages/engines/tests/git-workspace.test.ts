@@ -441,4 +441,113 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     expect(res.changedPaths).toEqual(['src/mod_0/file_2.ts']);
     expect(elapsedMs).toBeLessThan(500);
   }, 20_000);
+
+  it('blocks and rolls back intra-repo symlinks replacing or targeting locked tests', async () => {
+    const repo = initRepo();
+    const engine = new GitWorkspaceEngine();
+    const locked = path.join(repo, 'tests/locked.test.ts');
+    const allowed = path.join(repo, 'src/app.ts');
+
+    // Replace locked test with intra-repo symlink pointing to allowed file
+    const snap1 = await engine.capturePreDispatchSnapshot(repo, ['tests/locked.test.ts']);
+    fs.unlinkSync(locked);
+    fs.symlinkSync(allowed, locked);
+    const res1 = await engine.reconcilePostDispatch({
+      repoRoot: repo, snapshot: snap1, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: ['tests/locked.test.ts'],
+    });
+    expect(res1.ok).toBe(false);
+    expect(res1.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(res1.rolledBackPaths).toContain('tests/locked.test.ts');
+    expect(fs.lstatSync(locked).isSymbolicLink()).toBe(false);
+    expect(fs.readFileSync(locked, 'utf8')).toBe('export const locked = true;\n');
+    expect(fs.readFileSync(allowed, 'utf8')).toBe('export const app = 1;\n');
+
+    // Create symlink inside allowed lease targeting locked test
+    const snap2 = await engine.capturePreDispatchSnapshot(repo, ['tests/locked.test.ts']);
+    const linkInLease = path.join(repo, 'src/sneaky-link.ts');
+    fs.symlinkSync(locked, linkInLease);
+    const res2 = await engine.reconcilePostDispatch({
+      repoRoot: repo, snapshot: snap2, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: ['tests/locked.test.ts'],
+    });
+    expect(res2.ok).toBe(false);
+    expect(res2.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(res2.rolledBackPaths).toContain('src/sneaky-link.ts');
+    expect(fs.existsSync(linkInLease)).toBe(false);
+  });
+
+  it('catches and rolls back writes to .gitignore-d .env and USER-TOKEN.txt while ignoring build caches', async () => {
+    const repo = initRepo({
+      '.gitignore': '.env*\nUSER-TOKEN.txt\nnode_modules/\ndist/\n',
+      'src/app.ts': 'export const app = 1;\n',
+    });
+    fs.mkdirSync(path.join(repo, 'node_modules/pkg'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'node_modules/pkg/index.js'), 'module.exports = 1;\n', 'utf8');
+    fs.mkdirSync(path.join(repo, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'dist/bundle.js'), 'console.log(1);\n', 'utf8');
+
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, []);
+    expect(snap.dirtyPaths).toEqual([]);
+
+    fs.writeFileSync(path.join(repo, '.env'), 'SECRET=123\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'USER-TOKEN.txt'), 'tok-xyz\n', 'utf8');
+    const res = await engine.reconcilePostDispatch({
+      repoRoot: repo, snapshot: snap, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: [],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(res.rolledBackPaths).toEqual(['.env', 'USER-TOKEN.txt']);
+    expect(fs.existsSync(path.join(repo, '.env'))).toBe(false);
+    expect(fs.existsSync(path.join(repo, 'USER-TOKEN.txt'))).toBe(false);
+    expect(fs.existsSync(path.join(repo, 'node_modules/pkg/index.js'))).toBe(true);
+    expect(fs.existsSync(path.join(repo, 'dist/bundle.js'))).toBe(true);
+  });
+
+  it('fails closed on missing mirror and rolls back directory replacements & oversized protected edits', async () => {
+    const repo = initRepo({ 'tests/locked.test.ts': 'expect(1).toBe(1);\n', 'tests/big.lock': 'A'.repeat(40) });
+    const engine = new GitWorkspaceEngine({ maxMirrorBytes: 16 });
+    const snap = await engine.capturePreDispatchSnapshot(repo, ['tests/locked.test.ts', 'tests/big.lock']);
+
+    // Missing/evicted mirror fails closed
+    const missing = await engine.reconcilePostDispatch({
+      repoRoot: repo, snapshot: { ...snap, mirrorId: 'evicted-id' }, forbiddenGlobs: [], lockedPaths: ['tests/locked.test.ts'],
+    });
+    expect(missing).toMatchObject({ ok: false, violationCode: 'FIREWALL_BLOCKED', detail: 'Pre-dispatch mirror missing/evicted' });
+
+    // Directory replacement + oversized protected file edit
+    const locked = path.join(repo, 'tests/locked.test.ts');
+    fs.unlinkSync(locked);
+    fs.mkdirSync(locked);
+    fs.writeFileSync(path.join(locked, 'nested.txt'), 'evil', 'utf8');
+    fs.writeFileSync(path.join(repo, 'tests/big.lock'), 'B'.repeat(48), 'utf8');
+    const res = await engine.reconcilePostDispatch({
+      repoRoot: repo, snapshot: snap, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: ['tests/locked.test.ts', 'tests/big.lock'],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(fs.lstatSync(locked).isFile()).toBe(true);
+    expect(fs.readFileSync(locked, 'utf8')).toBe('expect(1).toBe(1);\n');
+    expect(fs.readFileSync(path.join(repo, 'tests/big.lock'), 'utf8')).toBe('A'.repeat(40));
+  });
+
+  it('detects tampering in .git/info/attributes, alternates, commondir, and .git/hooks subdirectories', async () => {
+    const repo = initRepo();
+    const engine = new GitWorkspaceEngine();
+    const tamperTargets: readonly [string, string][] = [
+      ['.git/info/attributes', '* filter=evil\n'],
+      ['.git/objects/info/alternates', '/tmp/evil-objects\n'],
+      ['.git/commondir', '.\n'],
+      ['.git/hooks/sub/evil.sh', '#!/bin/sh\nexit 0\n'],
+    ];
+    for (const [rel, body] of tamperTargets) {
+      const snap = await engine.capturePreDispatchSnapshot(repo, []);
+      const full = path.join(repo, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, body, 'utf8');
+      const res = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
+      expect(res.ok).toBe(false);
+      expect(res.controlPlaneTampered).toBe(true);
+      expect(res.violationCode).toBe('CONTROL_PLANE_TAMPERED');
+    }
+  });
 });

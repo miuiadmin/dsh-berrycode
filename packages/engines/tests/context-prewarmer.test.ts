@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { capsuleBytes } from '@berrycode/core';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -12,7 +13,7 @@ import {
   extractPublicExports,
   resolveCuriaActivePointers,
 } from '../src/context-prewarmer.js';
-import { SqliteStateStore } from '../src/sqlite-store.js';
+import { ControlPlaneTamperedError, SqliteStateStore } from '../src/sqlite-store.js';
 
 const tempDirs: string[] = [];
 const openStores: SqliteStateStore[] = [];
@@ -432,5 +433,38 @@ describe('buildSubagentPack', () => {
     expect(clampedPack.totalBytes).toBe(Buffer.byteLength(JSON.stringify(clampedPack), 'utf8'));
     expect(clampedPack.reuseCatalog.length).toBeGreaterThan(0);
     expect(capsuleBytes(clampedPack.reuseCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
+  });
+
+  it('ENG-19: uses listLedgerNotes (enforcing sentinel & :memory: visibility) and blocks realpath symlink escapes', async () => {
+    const repo = makeTempDir('berry-prewarm-sec-');
+    const outside = makeTempDir('berry-prewarm-out-');
+    writeFile(outside, 'secret.ts', 'export function leakedPrimitive(): void {}\n');
+    writeFile(outside, 'OUTSIDE.md', '# Outside\n\nType: standard\nStatus: current\nVersion: 9.9.9\n');
+    writeFile(repo, 'src/ok.ts', 'export function safePrimitive(): void {}\n');
+    symlinkSync(join(outside, 'secret.ts'), join(repo, 'src/escape.ts'));
+    symlinkSync(join(outside, 'OUTSIDE.md'), join(repo, 'docs-escape.md'));
+    writeFile(repo, 'docs/SUP.md', '# Sup\n\nType: standard\nStatus: superseded\nSuperseded-by: ../docs-escape.md\n');
+
+    expect(resolveCuriaActivePointers(repo)).toEqual([]);
+
+    // :memory: store reads persisted shared_primitive across fresh engine instances via listLedgerNotes
+    const memStore = SqliteStateStore.open({ dbPath: ':memory:' });
+    openStores.push(memStore);
+    const e1 = new ContextPrewarmerEngine({ store: memStore, workspaceRoot: repo });
+    expect(e1.recordGreenExports(repo, ['src/ok.ts', 'src/escape.ts'])).toEqual(['export function safePrimitive(): void']);
+    const e2 = new ContextPrewarmerEngine({ store: memStore, workspaceRoot: repo });
+    expect(e2.compileSliceReuseCatalog('run-mem')).toContain('src/ok.ts: safePrimitive');
+    expect(e2.compileSliceReuseCatalog('run-mem')).not.toContain('leakedPrimitive');
+
+    // Tampering on disk trips integrity sentinel in compileSliceReuseCatalog (no raw DatabaseSync bypass)
+    const dbDir = makeTempDir('berry-prewarm-tamper-');
+    const dbPath = join(dbDir, 'state.db');
+    const fileStore = SqliteStateStore.open({ dbPath });
+    openStores.push(fileStore);
+    const e3 = new ContextPrewarmerEngine({ store: fileStore, workspaceRoot: repo });
+    e3.recordGreenExports(repo, ['src/ok.ts']);
+    const raw = new DatabaseSync(dbPath);
+    try { raw.prepare("UPDATE ledger_notes SET title='tampered' WHERE kind='shared_primitive'").run(); } finally { raw.close(); }
+    expect(() => e3.compileSliceReuseCatalog('run-1')).toThrow(ControlPlaneTamperedError);
   });
 });

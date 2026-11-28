@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { InPlaceOracleInput, VerificationPort } from '@berrycode/core';
@@ -466,5 +467,191 @@ describe('judge-runner: 2-probe deterministic flaky detector', () => {
     expect(res.passedOnProbe).toBeNull();
     expect(res.receipts).toHaveLength(2);
     expect(res.receipts.every((r) => !r.ok)).toBe(true);
+  });
+});
+
+describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () => {
+  it('ENG-05: blocks node eval/preload/positional bypasses, package-manager run scripts, and strips caller report flags', () => {
+    const blocked: readonly (readonly string[])[] = [
+      ['node', '--eval=process.exit(0)', '--', '--test'],
+      ['node', 'evil.js', '--test'],
+      ['node', '--', '--test'],
+      ['node', '-', '--test'],
+      ['node', '--print=1', '--test'],
+      ['node', '-r', 'evil.js', '--test'],
+      ['node', '--require=./evil.js', '--test'],
+      ['node', '--import=./evil.mjs', '--test'],
+      ['node', '--loader=./evil.mjs', '--test'],
+      ['node', '--experimental-loader=./evil.mjs', '--test'],
+      ['node', '--test', '-r', 'evil.js'],
+      ['npm', 'run', 'vitest'],
+      ['pnpm', 'run', 'jest'],
+      ['yarn', 'run', 'vitest'],
+      ['bun', 'run', 'vitest'],
+      ['pnpm', 'vitest', 'run'],
+    ];
+    for (const argv of blocked) {
+      const r = validateOracleArgv(argv);
+      expect(r.ok, `expected blocked: ${argv.join(' ')}`).toBe(false);
+      if (!r.ok) expect(r.errorCode).toBe('FIREWALL_BLOCKED');
+    }
+    expect(validateOracleArgv(['node', '--no-warnings', '--test', 'tests/a.test.mjs'])).toEqual({ ok: true, framework: 'node-test' });
+    expect(validateOracleArgv(['npm', 'exec', 'jest'])).toEqual({ ok: true, framework: 'jest' });
+    expect(validateOracleArgv(['bun', 'exec', 'vitest', 'run'])).toEqual({ ok: true, framework: 'vitest' });
+    expect(validateOracleArgv(['npx', 'vitest', 'run'])).toEqual({ ok: true, framework: 'vitest' });
+
+    const reportDir = makeTempDir('berry-rep-strip-');
+    const vAug = augmentWithMachineReport(['vitest', 'run', '--outputFile=/tmp/prebaked.json'], 'vitest', reportDir);
+    expect(vAug.reportFile).toBe(join(reportDir, 'vitest-report.json'));
+    expect(vAug.argv.join(' ')).not.toContain('/tmp/prebaked.json');
+    expect(vAug.argv).toContain(`--outputFile=${join(reportDir, 'vitest-report.json')}`);
+
+    const jAug = augmentWithMachineReport(['jest', '--outputFile', '/tmp/prebaked.json'], 'jest', reportDir);
+    expect(jAug.reportFile).toBe(join(reportDir, 'jest-report.json'));
+    expect(jAug.argv).not.toContain('/tmp/prebaked.json');
+
+    const pAug = augmentWithMachineReport(['pytest', '--junitxml', '/tmp/prebaked.xml', '--junit-xml=/tmp/p2.xml'], 'pytest', reportDir);
+    expect(pAug.reportFile).toBe(join(reportDir, 'pytest-junit.xml'));
+    expect(pAug.argv.join(' ')).not.toContain('/tmp/prebaked.xml');
+    expect(pAug.argv.join(' ')).not.toContain('/tmp/p2.xml');
+    expect(pAug.argv).toContain(`--junitxml=${join(reportDir, 'pytest-junit.xml')}`);
+  });
+
+  it('ENG-06: defaultComputeTreeDigest uses hardened git, hashes HEAD, and catches HEAD commit & nested untracked/rename TOCTOU', async () => {
+    const repo = makeTempDir('berry-git-toctou-');
+    const marker = join(makeTempDir('berry-fsmon-'), 'pwned');
+    writeFiles(repo, {
+      'src/a.txt': 'v1\n',
+      'tests/commit-head.test.mjs': [
+        `import test from 'node:test';`,
+        `import { execFileSync } from 'node:child_process';`,
+        `import { writeFileSync } from 'node:fs';`,
+        `test('commits to move HEAD leaving tree clean', () => {`,
+        `  writeFileSync('src/a.txt', 'v2\\n');`,
+        `  execFileSync('git', ['-c', 'core.fsmonitor=false', 'add', 'src/a.txt']);`,
+        `  execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'sneaky']);`,
+        `});`,
+      ].join('\n'),
+      'tests/rename.test.mjs': [
+        `import test from 'node:test';`,
+        `import { execFileSync } from 'node:child_process';`,
+        `test('renames tracked file', () => { execFileSync('git', ['mv', 'src/a.txt', 'src/b.txt']); });`,
+      ].join('\n'),
+    });
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+    git('init');
+    git('add', '.');
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init');
+    git('config', 'core.fsmonitor', `touch ${JSON.stringify(marker)}`);
+
+    const mk = (testRel: string): InPlaceOracleInput => ({
+      repoRoot: repo,
+      oracleId: `ora-${testRel}`,
+      kind: 'unit',
+      argv: ['node', '--test', testRel],
+      timeoutTier: 'fast_30s',
+      lockedClosureHashes: computeTestClosureHashes(repo, [testRel]),
+      candidateTreeDigest: '',
+    });
+
+    const headRes = await runOracleInPlace(mk('tests/commit-head.test.mjs'));
+    expect(headRes.ok).toBe(false);
+    expect(headRes.errorCode).toBe('WORKSPACE_MUTATED_DURING_VERIFY');
+    expect(existsSync(marker)).toBe(false);
+
+    const renameRes = await runOracleInPlace(mk('tests/rename.test.mjs'));
+    expect(renameRes.ok).toBe(false);
+    expect(renameRes.errorCode).toBe('WORKSPACE_MUTATED_DURING_VERIFY');
+  });
+
+  it('ENG-14: catches symlinked shadow files, traverses vitest/jest config imports, and rejects escaping closure paths', () => {
+    const repo = makeTempDir('berry-eng14-');
+    const outside = makeTempDir('berry-eng14-out-');
+    writeFiles(outside, { 'ext.test.ts': 'export const ext = 1;\n', 'copy.test.ts': 'export const ok = 1;\n' });
+    writeFiles(repo, {
+      'config/shared.ts': 'export const shared = 1;\n',
+      'vitest.config.ts': `import { shared } from './config/shared.js';\nexport default { test: { globals: Boolean(shared) } };\n`,
+      'tests/app.test.ts': 'export const ok = 1;\n',
+    });
+
+    const closure = computeTestClosureHashes(repo, ['tests/app.test.ts']);
+    expect(closure).toHaveProperty('config/shared.ts');
+    expect(verifyTestClosureHashes(repo, closure, ['tests']).ok).toBe(true);
+
+    // Tampering static import of vitest.config.ts is detected
+    writeFileSync(join(repo, 'config/shared.ts'), 'export const shared = 2;\n');
+    expect(verifyTestClosureHashes(repo, closure).tamperedPaths).toContain('config/shared.ts');
+    writeFileSync(join(repo, 'config/shared.ts'), 'export const shared = 1;\n');
+
+    // Symlinked shadow file in knownShadowCheckDirs (both outside target and alias to recorded file) is caught
+    symlinkSync(join(outside, 'ext.test.ts'), join(repo, 'tests/sym-out.test.ts'));
+    symlinkSync(join(repo, 'tests/app.test.ts'), join(repo, 'tests/sym-alias.test.ts'));
+    const shadowRes = verifyTestClosureHashes(repo, closure, ['tests']);
+    expect(shadowRes.ok).toBe(false);
+    expect(shadowRes.shadowPaths).toEqual(expect.arrayContaining(['tests/sym-out.test.ts', 'tests/sym-alias.test.ts']));
+    rmSync(join(repo, 'tests/sym-out.test.ts'));
+    rmSync(join(repo, 'tests/sym-alias.test.ts'));
+
+    // Replacing a locked file with a symlink to an identical file outside repoRoot is caught as tampered
+    rmSync(join(repo, 'tests/app.test.ts'));
+    symlinkSync(join(outside, 'copy.test.ts'), join(repo, 'tests/app.test.ts'));
+    const escRes = verifyTestClosureHashes(repo, closure);
+    expect(escRes.ok).toBe(false);
+    expect(escRes.tamperedPaths).toContain('tests/app.test.ts');
+  });
+
+  it('ENG-15: parses trailing TAP summary after final plan and preserves tests named with file extensions', async () => {
+    const spoofedTap = [
+      'TAP version 13',
+      '1..5',
+      '# tests 5',
+      '# pass 5',
+      '# fail 0',
+      '# skipped 0',
+      '# Subtest: real failing test',
+      'not ok 1 - real failing test',
+      '1..1',
+      '# tests 1',
+      '# pass 0',
+      '# fail 1',
+      '# skipped 0',
+    ].join('\n');
+    expect(parseMachineReport('node-tap', spoofedTap)).toEqual({ passed: 0, failed: 1, skipped: 0 });
+
+    const nestedAndExtTap = [
+      'TAP version 13',
+      '# Subtest: tests/suite.test.ts',
+      '    # Subtest: child test',
+      '    ok 1 - child test',
+      '    1..1',
+      'ok 1 - tests/suite.test.ts',
+      '# Subtest: parses foo.ts',
+      'ok 2 - parses foo.ts',
+      '# Subtest: tests/empty.test.mjs',
+      'ok 3 - tests/empty.test.mjs',
+      '1..3',
+      '# tests 3',
+      '# pass 3',
+      '# fail 0',
+      '# skipped 0',
+    ].join('\n');
+    expect(parseMachineReport('node-tap', nestedAndExtTap)).toEqual({ passed: 2, failed: 0, skipped: 0 });
+
+    // End-to-end real node --test with test('parses foo.ts', ...)
+    const repo = makeTempDir('berry-eng15-');
+    writeFiles(repo, {
+      'tests/ext-name.test.mjs': `import test from 'node:test';\ntest('parses foo.ts', () => {});\n`,
+    });
+    const res = await runOracleInPlace({
+      repoRoot: repo,
+      oracleId: 'ora-eng15',
+      kind: 'unit',
+      argv: ['node', '--test', 'tests/ext-name.test.mjs'],
+      timeoutTier: 'fast_30s',
+      lockedClosureHashes: computeTestClosureHashes(repo, ['tests/ext-name.test.mjs']),
+      candidateTreeDigest: '',
+    });
+    expect(res.ok).toBe(true);
+    expect(res.passedCount).toBe(1);
   });
 });

@@ -99,6 +99,29 @@ describe('forensics constants & redactSensitiveText', () => {
       expect(redacted).not.toContain(leaked);
     }
   });
+
+  it('redacts truncated PEM private key blocks without an END footer while keeping trailing text after complete blocks', () => {
+    const truncated = [
+      'safe prefix before crash',
+      '-----BEGIN OPENSSH PRIVATE KEY-----',
+      'b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW',
+      'truncated-without-end-footer-secret-material',
+    ].join('\n');
+
+    const redactedTruncated = redactSensitiveText(truncated);
+    expect(redactedTruncated).toBe('safe prefix before crash\n[REDACTED]');
+    expect(redactedTruncated).not.toContain('BEGIN OPENSSH PRIVATE KEY');
+    expect(redactedTruncated).not.toContain('truncated-without-end-footer-secret-material');
+
+    const completeWithSuffix = [
+      'before',
+      '-----BEGIN EC PRIVATE KEY-----\nSECRET_EC_BODY\n-----END EC PRIVATE KEY-----',
+      'after-safe-line',
+    ].join('\n');
+    const redactedComplete = redactSensitiveText(completeWithSuffix);
+    expect(redactedComplete).toBe('before\n[REDACTED]\nafter-safe-line');
+    expect(redactedComplete).not.toContain('SECRET_EC_BODY');
+  });
 });
 
 describe('writeRingLog & readTailRedacted', () => {
@@ -167,7 +190,7 @@ describe('writeRingLog & readTailRedacted', () => {
 });
 
 describe('clearStaleGitLocks', () => {
-  it('removes dead-PID and ownerless locks while preserving live-PID locks', () => {
+  it('removes dead-PID and expired ownerless locks while preserving live-PID locks', () => {
     const repo = initRepo({ 'src/a.ts': 'export const a = 1;\n' });
     const indexLock = path.join(repo, '.git', 'index.lock');
     const headLock = path.join(repo, '.git', 'HEAD.lock');
@@ -175,6 +198,8 @@ describe('clearStaleGitLocks', () => {
     const refLock = path.join(repo, '.git', 'refs', 'heads', 'main.lock');
 
     fs.writeFileSync(indexLock, '', 'utf8');
+    const staleSec = Date.now() / 1000 - 120;
+    fs.utimesSync(indexLock, staleSec, staleSec);
     fs.writeFileSync(headLock, 'pid=999999\n', 'utf8');
     fs.writeFileSync(liveLock, `{"pid":${process.pid}}\n`, 'utf8');
     fs.writeFileSync(refLock, '888888', 'utf8');
@@ -186,6 +211,31 @@ describe('clearStaleGitLocks', () => {
     expect(fs.existsSync(headLock)).toBe(false);
     expect(fs.existsSync(refLock)).toBe(false);
     expect(fs.existsSync(liveLock)).toBe(true);
+  });
+
+  it('preserves a fresh millisecond-old PID-less .git/index.lock without calling isPidAlive(0) and clears it once expired', () => {
+    const repo = initRepo({ 'src/a.ts': 'export const a = 1;\n' });
+    const indexLock = path.join(repo, '.git', 'index.lock');
+    fs.writeFileSync(indexLock, '', 'utf8');
+
+    const seenPids: number[] = [];
+    const probe = (pid: number): boolean => {
+      seenPids.push(pid);
+      return false;
+    };
+
+    // Fresh millisecond-old PID-less lock must NEVER be deleted (with custom probe or default)
+    expect(clearStaleGitLocks(repo, probe)).toEqual([]);
+    expect(clearStaleGitLocks(repo)).toEqual([]);
+    expect(seenPids).toEqual([]);
+    expect(fs.existsSync(indexLock)).toBe(true);
+
+    // Once expired (>= STALE_LOCK_AGE_MS), the ownerless lock IS cleared without invoking probe(0)
+    const expiredSec = Date.now() / 1000 - 120;
+    fs.utimesSync(indexLock, expiredSec, expiredSec);
+    expect(clearStaleGitLocks(repo, probe)).toEqual(['.git/index.lock']);
+    expect(seenPids).toEqual([]);
+    expect(fs.existsSync(indexLock)).toBe(false);
   });
 });
 
@@ -204,7 +254,10 @@ describe('recoverCrashNonDestructively', () => {
     fs.writeFileSync(path.join(repo, 'src/other-wip.ts'), 'export const other = 99; // untouched\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'src/managed.ts'), 'export const v = 999; // crashed partial edit\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'src/new-managed.ts'), 'export const orphan = true;\n', 'utf8');
-    fs.writeFileSync(path.join(repo, '.git', 'index.lock'), '', 'utf8');
+    const staleIndexLock = path.join(repo, '.git', 'index.lock');
+    fs.writeFileSync(staleIndexLock, '', 'utf8');
+    const staleSec = Date.now() / 1000 - 120;
+    fs.utimesSync(staleIndexLock, staleSec, staleSec);
 
     const logDir = makeTempDir('berry-logs-');
     const logPath = path.join(logDir, 'run.log');
@@ -352,5 +405,31 @@ describe('recoverCrashNonDestructively', () => {
 
     const bytes = Buffer.byteLength(JSON.stringify(plan.briefing), 'utf8');
     expect(bytes).toBeLessThanOrEqual(RECOVERY_BRIEFING_MAX_BYTES);
+  });
+
+  it('removes broken symlinks in managedPaths via lstatSync and ignores ../outside traversal paths', async () => {
+    const repo = initRepo({ 'src/a.ts': 'export const a = 1;\n', 'outside.txt': 'inside-file\n' });
+    const outsideFile = path.join(path.dirname(repo), `berry-outside-${Date.now()}.txt`);
+    fs.writeFileSync(outsideFile, 'do-not-delete\n', 'utf8');
+    const brokenLink = path.join(repo, 'src/broken-link');
+    fs.symlinkSync(path.join(repo, 'nonexistent-target'), brokenLink);
+
+    try {
+      fs.writeFileSync(path.join(repo, 'outside.txt'), 'dirty-inside-wip\n', 'utf8');
+      const plan = await recoverCrashNonDestructively({
+        repoRoot: repo,
+        runId: 'run-symlink-traversal',
+        state: 'EXECUTING',
+        activeUnitId: 'u-1',
+        managedPaths: ['src/broken-link', `../${path.basename(outsideFile)}`, '../outside.txt'],
+      });
+
+      expect(plan.restoredPaths).toEqual(['src/broken-link']);
+      expect(fs.lstatSync(brokenLink, { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.readFileSync(outsideFile, 'utf8')).toBe('do-not-delete\n');
+      expect(fs.readFileSync(path.join(repo, 'outside.txt'), 'utf8')).toBe('dirty-inside-wip\n');
+    } finally {
+      fs.rmSync(outsideFile, { force: true });
+    }
   });
 });

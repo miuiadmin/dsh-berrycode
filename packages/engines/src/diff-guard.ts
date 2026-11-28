@@ -15,10 +15,11 @@ interface PatternRule { readonly re: RegExp; readonly label: string; }
 
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests)\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|rs|py)$/i;
 const DEFAULT_SECURITY_PATH_RE = /(?:auth|crypto|payment|firewall|fsm|guard|permission|policy)/i;
-const HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const HUNK_HEADER_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const DIFF_GIT_RE = /^diff --git (?:"?a\/.+?"?) (?:"?b\/(.+?)"?)$/;
 
 const SINGLE_EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|^\s*except(?:\s+[^:#]+)?\s*:\s*pass\s*$/;
+const CATCH_WITH_COMMENT_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\/\*[\s*]*[^\s*/](?:[^*]|\*(?!\/))*\*\/\s*\}/;
 const OPEN_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*$/;
 const CLOSE_BRACE_RE = /^\s*\}(?:\s*(?:finally\b|;))?\s*$/;
 const PY_OPEN_EXCEPT_RE = /^(\s*)except(?:\s+[^:#]+)?\s*:\s*$/;
@@ -61,8 +62,9 @@ const SECRET_RULES: readonly PatternRule[] = [
   { re: /\bBearer\s+[A-Za-z0-9._-]{20,}/, label: 'hardcoded Bearer token' },
 ];
 
+const STRIP_COMMENTS_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|\/\*.*?(?:\*\/|$)|(?:(?<!\\)\/\/|(?<!\.)#(?!\[)).*$/g;
 const isTestFile = (path: string): boolean => TEST_FILE_RE.test(path);
-const isCommentOnly = (text: string): boolean => /^\s*(?:\/\/|\*|\/\*|#(?!\[))/.test(text);
+const stripComments = (text: string): string => text.replace(STRIP_COMMENTS_RE, (m) => (m[0] === "'" || m[0] === '"' || m[0] === '`' ? m : ' '));
 const matchRule = (text: string, rules: readonly PatternRule[]): PatternRule | undefined => rules.find((r) => r.re.test(text));
 const cleanDiffPath = (raw: string): string => (raw.split('\t')[0] ?? raw).replace(/^"+|"+$/g, '').replace(/^(?:a\/|b\/|\.\/)+/, '');
 
@@ -81,44 +83,39 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
   };
   const lines = diffText.split(/\r?\n/);
   let current: ParsedFileDiff | null = null;
-  let inHunk = false;
-  let hasDiffGit = false;
-  let newLine = 0;
+  let inHunk = false, hasDiffGit = false, newLine = 0, oldRemaining = 0, newRemaining = 0;
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i] as string;
+  for (const line of lines) {
     const diffMatch = DIFF_GIT_RE.exec(line);
     if (diffMatch) {
       current = getOrCreate(diffMatch[1] as string);
-      inHunk = false;
-      hasDiffGit = true;
-      newLine = 0;
+      inHunk = false; hasDiffGit = true; newLine = 0; oldRemaining = 0; newRemaining = 0;
       continue;
     }
-    if (!inHunk || (line.startsWith('--- ') && (lines[i + 1] ?? '').startsWith('+++ '))) {
-      if (line.startsWith('--- ') || line.startsWith('+++ ')) {
-        const raw = line.slice(4);
-        if (line.startsWith('+++ ')) { if (raw !== '/dev/null') current = getOrCreate(raw); }
-        else if (!hasDiffGit) current = raw !== '/dev/null' ? getOrCreate(raw) : null;
-        inHunk = false;
-        continue;
-      }
+    if ((!inHunk || (oldRemaining <= 0 && newRemaining <= 0)) && (line.startsWith('--- ') || line.startsWith('+++ '))) {
+      const raw = line.slice(4);
+      if (line.startsWith('+++ ')) { if (raw !== '/dev/null') current = getOrCreate(raw); }
+      else if (!hasDiffGit) current = raw !== '/dev/null' ? getOrCreate(raw) : null;
+      inHunk = false;
+      continue;
     }
     const hunkMatch = HUNK_HEADER_RE.exec(line);
     if (hunkMatch) {
-      inHunk = true;
-      hasDiffGit = false;
-      newLine = Number(hunkMatch[1]);
+      inHunk = true; hasDiffGit = false;
+      oldRemaining = Number(hunkMatch[1] ?? 1);
+      newLine = Number(hunkMatch[2]);
+      newRemaining = Number(hunkMatch[3] ?? 1);
       continue;
     }
     if (!inHunk || !current) continue;
     if (line.startsWith('+')) {
       current.added.push({ line: newLine, text: line.slice(1) });
-      newLine += 1;
+      newLine += 1; newRemaining -= 1;
     } else if (line.startsWith('-')) {
       current.removed.push({ line: newLine, text: line.slice(1) });
+      oldRemaining -= 1;
     } else if (line.startsWith(' ') || line === '') {
-      newLine += 1;
+      newLine += 1; oldRemaining -= 1; newRemaining -= 1;
     }
   }
   return ordered;
@@ -133,26 +130,27 @@ function nextContiguousNonBlank(added: readonly DiffLine[], fromIdx: number): { 
 
 function hasJustification(text: string, prev?: DiffLine, currentLine?: number): boolean {
   if (JUSTIFICATION_RE.test(text)) return true;
-  return Boolean(prev && currentLine !== undefined && prev.line === currentLine - 1 && isCommentOnly(prev.text) && JUSTIFICATION_RE.test(prev.text));
+  return Boolean(prev && currentLine !== undefined && prev.line === currentLine - 1 && !stripComments(prev.text).trim() && JUSTIFICATION_RE.test(prev.text));
 }
 
 function checkEmptyCatch(file: ParsedFileDiff, findings: DiffGuardFinding[]): void {
   const { added } = file;
   for (let i = 0; i < added.length; i += 1) {
     const entry = added[i] as DiffLine;
-    if (isCommentOnly(entry.text)) continue;
-    if (SINGLE_EMPTY_CATCH_RE.test(entry.text)) {
+    const code = stripComments(entry.text);
+    if (!code.trim()) continue;
+    if (SINGLE_EMPTY_CATCH_RE.test(code) && !CATCH_WITH_COMMENT_RE.test(entry.text)) {
       findings.push({ ruleId: 'EMPTY_CATCH', severity: 'error', path: file.path, line: entry.line, message: 'Added empty catch/except block without handling or explanation.' });
       continue;
     }
-    if (OPEN_CATCH_RE.test(entry.text)) {
+    if (OPEN_CATCH_RE.test(code)) {
       const next = nextContiguousNonBlank(added, i);
-      if (next && CLOSE_BRACE_RE.test(next.entry.text)) {
+      if (next && CLOSE_BRACE_RE.test(stripComments(next.entry.text))) {
         findings.push({ ruleId: 'EMPTY_CATCH', severity: 'error', path: file.path, line: entry.line, message: 'Added empty multi-line catch block without handling or explanation.' });
       }
       continue;
     }
-    const pyExcept = PY_OPEN_EXCEPT_RE.exec(entry.text);
+    const pyExcept = PY_OPEN_EXCEPT_RE.exec(code);
     if (!pyExcept) continue;
     const baseIndent = (pyExcept[1] as string).length;
     const next = nextContiguousNonBlank(added, i);
@@ -169,7 +167,7 @@ function checkTypeSuppression(file: ParsedFileDiff, findings: DiffGuardFinding[]
   for (let i = 0; i < file.added.length; i += 1) {
     const entry = file.added[i] as DiffLine;
     const justified = hasJustification(entry.text, i > 0 ? file.added[i - 1] : undefined, entry.line);
-    if (!isCommentOnly(entry.text) && AS_ANY_RE.test(entry.text.replace(/\/\/.*$/, '')) && !justified) {
+    if (AS_ANY_RE.test(stripComments(entry.text)) && !justified) {
       findings.push({ ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', severity: 'error', path: file.path, line: entry.line, message: 'Unjustified `as any` cast; add `// reason:` or `// berry-allow:`.' });
       continue;
     }
@@ -191,9 +189,9 @@ function pushError(findings: DiffGuardFinding[], ruleId: DiffGuardRuleId, path: 
 function checkSecurityGuardRegression(file: ParsedFileDiff, globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
   const isCritical = globs && globs.length > 0 ? globs.some((g) => globMatches(g, file.path)) : !isTestFile(file.path) && DEFAULT_SECURITY_PATH_RE.test(file.path);
   if (!isCritical) return;
-  const removedGuards = file.removed.filter((e) => !isCommentOnly(e.text) && GUARD_CHECK_RE.test(e.text));
+  const removedGuards = file.removed.filter((e) => GUARD_CHECK_RE.test(stripComments(e.text)));
   if (removedGuards.length === 0) return;
-  const addedGuards = file.added.filter((e) => !isCommentOnly(e.text) && GUARD_CHECK_RE.test(e.text)).length;
+  const addedGuards = file.added.filter((e) => GUARD_CHECK_RE.test(stripComments(e.text))).length;
   if (addedGuards === 0) {
     const firstLine = removedGuards.find((e) => e.line > 0)?.line;
     pushError(findings, 'SECURITY_GUARD_REGRESSION', file.path, `Security-critical path removed ${removedGuards.length} guard/validation check(s) with 0 added.`, firstLine);
@@ -213,8 +211,9 @@ export function runDiffGuard(input: DiffGuardInput): DiffGuardReport {
       for (const entry of file.added) {
         const secret = matchRule(entry.text, SECRET_RULES);
         if (secret) pushError(findings, 'SECRET_EXPOSURE', file.path, `Detected added ${secret.label}.`, entry.line);
-        if (isCommentOnly(entry.text)) continue;
-        const hit = matchRule(entry.text, testFile ? TEST_SKIP_RULES : TEST_SNIFF_RULES);
+        const code = stripComments(entry.text);
+        if (!code.trim()) continue;
+        const hit = matchRule(code, testFile ? TEST_SKIP_RULES : TEST_SNIFF_RULES);
         if (hit) {
           pushError(
             findings,

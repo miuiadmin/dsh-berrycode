@@ -80,9 +80,9 @@ const UNIT_COLS = ['unit_id', 'run_id', 'parent_id', 'kind', 'seq', 'wave', 'is_
 const ORACLE_COLS = ['oracle_id', 'run_id', 'req_ids_json', 'kind', 'argv_json', 'locked_test_paths_json', 'locked_closure_hashes_json', 'timeout_tier', 'red_receipt_sha', 'proof_status', 'v8_diff_coverage', 'dirty_epoch', 'proven_epoch', 'last_exit_code', 'last_summary', 'updated_at'] as const;
 const NOTE_COLS = ['note_id', 'workspace_root', 'kind', 'scope_path', 'title', 'summary', 'ceiling', 'due_at', 'max_file_loc', 'upgrade_plan', 'status', 'updated_at'] as const;
 
-const buildUpsertSql = (table: string, pk: string, cols: readonly string[], skip: readonly string[] = []): string => {
+const buildUpsertSql = (table: string, pk: string, cols: readonly string[], skip: readonly string[] = [], where = ''): string => {
   const skipSet = new Set([pk, ...skip]);
-  return `INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')}) ON CONFLICT(${pk}) DO UPDATE SET ${cols.filter((c) => !skipSet.has(c)).map((c) => `${c}=excluded.${c}`).join(',')}`;
+  return `INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')}) ON CONFLICT(${pk}) DO UPDATE SET ${cols.filter((c) => !skipSet.has(c)).map((c) => `${c}=excluded.${c}`).join(',')}${where ? ` WHERE ${where}` : ''}`;
 };
 
 export function resolveExternalDbPath(gitCommonDir: string, dshHome?: string): ExternalDbPath {
@@ -177,15 +177,17 @@ export class SqliteStateStore implements StateStorePort {
   close(): void { this.#db.close(); }
 
   #captureSentinel(): SentinelTriple {
-    const ino = this.dbPath === ':memory:' ? 0 : statSync(this.dbPath).ino;
-    const dv = this.#db.prepare('PRAGMA data_version').get() as { data_version?: unknown } | undefined;
     const critical = {
       runs: this.#db.prepare('SELECT * FROM runs ORDER BY run_id').all(),
       requirements: this.#db.prepare('SELECT * FROM requirements ORDER BY req_id').all(),
       work_units: this.#db.prepare('SELECT * FROM work_units ORDER BY unit_id').all(),
       oracles: this.#db.prepare('SELECT * FROM oracles ORDER BY oracle_id').all(),
+      dep_index: this.#db.prepare('SELECT * FROM dep_index ORDER BY source_kind,source_id,repo_path').all(),
+      ledger_notes: this.#db.prepare('SELECT * FROM ledger_notes ORDER BY note_id').all(),
       eventHeads: this.#db.prepare('SELECT e.run_id,e.seq,e.event_hash FROM events e INNER JOIN (SELECT run_id,MAX(seq) AS max_seq FROM events GROUP BY run_id) m ON e.run_id=m.run_id AND e.seq=m.max_seq ORDER BY e.run_id').all(),
     };
+    const ino = this.dbPath === ':memory:' ? 0 : statSync(this.dbPath).ino;
+    const dv = this.#db.prepare('PRAGMA data_version').get() as { data_version?: unknown } | undefined;
     return { ino, dataVersion: Number(dv?.data_version ?? 0), criticalTableSha256: createHash('sha256').update(JSON.stringify(critical)).digest('hex') };
   }
   assertIntegritySentinel(): IntegritySentinelResult {
@@ -227,8 +229,10 @@ export class SqliteStateStore implements StateStorePort {
       this.verifyBeforeWrite();
       const result = fn(this.#createTx());
       if (isThenable(result)) { Promise.resolve(result).then(undefined, () => undefined); throw new Error('runInShortTx callback must be synchronous; Promises/thenables are forbidden'); }
+      const nextSentinel = this.#captureSentinel();
+      if (nextSentinel.ino !== this.#sentinel.ino || nextSentinel.dataVersion !== this.#sentinel.dataVersion) throw new ControlPlaneTamperedError('Control-plane changed during transaction');
       this.#db.exec('COMMIT;');
-      this.#sentinel = this.#captureSentinel();
+      this.#sentinel = nextSentinel;
       return result;
     } catch (err) {
       try { this.#db.exec('ROLLBACK;'); } catch { /* already rolled back */ }
@@ -336,13 +340,18 @@ export class SqliteStateStore implements StateStorePort {
   }
 
   upsertRequirements(runId: string, reqs: readonly UpsertRequirementInput[]): void {
-    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('requirements', 'req_id', REQ_COLS, ['run_id', 'created_at'])); for (const r of reqs) s.run(r.reqId, runId, r.kind, r.statement, r.revisionIntroduced, JSON.stringify(r.forbiddenGlobs ?? []), r.status, r.supersededBy ?? null, now); });
+    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('requirements', 'req_id', REQ_COLS, ['run_id', 'created_at'], 'requirements.run_id=excluded.run_id')); for (const r of reqs) if (Number(s.run(r.reqId, runId, r.kind, r.statement, r.revisionIntroduced, JSON.stringify(r.forbiddenGlobs ?? []), r.status, r.supersededBy ?? null, now).changes) === 0) throw new Error(`Requirement ${r.reqId} belongs to another run`); });
   }
   upsertUnits(runId: string, units: readonly UpsertUnitInput[]): void {
-    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('work_units', 'unit_id', UNIT_COLS, ['run_id'])); for (const u of units) s.run(u.unitId, runId, u.parentId, u.kind, u.seq, u.wave, u.isSketch ? 1 : 0, u.title, u.scopeSummary ?? '', JSON.stringify(u.reqIds), JSON.stringify(u.dependsOn), JSON.stringify(u.allowedWriteGlobs), u.revisionBound ?? 1, u.retryRung, u.lastFailureSig ?? null, u.lastBlockingCount ?? null, u.status, u.commitSha, now); });
+    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('work_units', 'unit_id', UNIT_COLS, ['run_id'], 'work_units.run_id=excluded.run_id')); for (const u of units) if (Number(s.run(u.unitId, runId, u.parentId, u.kind, u.seq, u.wave, u.isSketch ? 1 : 0, u.title, u.scopeSummary ?? '', JSON.stringify(u.reqIds), JSON.stringify(u.dependsOn), JSON.stringify(u.allowedWriteGlobs), u.revisionBound ?? 1, u.retryRung, u.lastFailureSig ?? null, u.lastBlockingCount ?? null, u.status, u.commitSha, now).changes) === 0) throw new Error(`Work unit ${u.unitId} belongs to another run`); });
   }
   upsertOracles(runId: string, oracles: readonly UpsertOracleInput[]): void {
-    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('oracles', 'oracle_id', ORACLE_COLS, ['run_id'])); for (const o of oracles) s.run(o.oracleId, runId, JSON.stringify(o.reqIds), o.kind, JSON.stringify(o.argv), JSON.stringify(o.lockedTestPaths ?? []), JSON.stringify(o.lockedClosureHashes ?? {}), o.timeoutTier ?? 'fast_30s', o.redReceiptSha ?? null, o.proofStatus, o.v8DiffCoverage ?? null, o.dirtyEpoch, o.provenEpoch, o.lastExitCode, o.lastSummary ?? null, now); });
+    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('oracles', 'oracle_id', ORACLE_COLS, ['run_id'], 'oracles.run_id=excluded.run_id')); for (const o of oracles) if (Number(s.run(o.oracleId, runId, JSON.stringify(o.reqIds), o.kind, JSON.stringify(o.argv), JSON.stringify(o.lockedTestPaths ?? []), JSON.stringify(o.lockedClosureHashes ?? {}), o.timeoutTier ?? 'fast_30s', o.redReceiptSha ?? null, o.proofStatus, o.v8DiffCoverage ?? null, o.dirtyEpoch, o.provenEpoch, o.lastExitCode, o.lastSummary ?? null, now).changes) === 0) throw new Error(`Oracle ${o.oracleId} belongs to another run`); });
+  }
+  listLedgerNotes(workspaceRoot: string, kind?: LedgerNoteKind): readonly LedgerNote[] {
+    if (!this.#inTx) this.verifyBeforeWrite();
+    const sql = kind ? 'SELECT * FROM ledger_notes WHERE workspace_root=? AND kind=? ORDER BY updated_at DESC,note_id ASC' : 'SELECT * FROM ledger_notes WHERE workspace_root=? ORDER BY updated_at DESC,note_id ASC';
+    return ((kind ? this.#db.prepare(sql).all(workspaceRoot, kind) : this.#db.prepare(sql).all(workspaceRoot)) as Row[]).map(mapNoteRow);
   }
   replaceOracleDepIndex(runId: string, oracleId: string, entries: readonly DepIndexEntry[]): void {
     this.runInShortTx(() => {

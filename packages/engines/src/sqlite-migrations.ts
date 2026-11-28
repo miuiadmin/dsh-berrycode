@@ -106,36 +106,17 @@ CREATE TRIGGER ledger_notes_au AFTER UPDATE ON ledger_notes BEGIN
 END;
 `;
 
-export interface SchemaMigration {
-  readonly toVersion: number;
-  readonly description: string;
-  readonly up: (db: DatabaseSync) => void;
-}
-
-export interface RunSqliteMigrationsOptions {
-  readonly dbPath?: string;
-  readonly migrations?: readonly SchemaMigration[];
-  readonly targetVersion?: number;
-  readonly maxBackups?: number;
-}
-
-export interface MigrationReport {
-  readonly fromVersion: number;
-  readonly toVersion: number;
-  readonly appliedVersions: readonly number[];
-  readonly backupPath: string | null;
-}
+export interface SchemaMigration { readonly toVersion: number; readonly description: string; readonly up: (db: DatabaseSync) => void; }
+export interface RunSqliteMigrationsOptions { readonly dbPath?: string; readonly migrations?: readonly SchemaMigration[]; readonly targetVersion?: number; readonly maxBackups?: number; }
+export interface MigrationReport { readonly fromVersion: number; readonly toVersion: number; readonly appliedVersions: readonly number[]; readonly backupPath: string | null; }
 
 export class SchemaVersionTooNewError extends Error {
   readonly code: Extract<BerryErrorCode, 'SCHEMA_VERSION_TOO_NEW'> = 'SCHEMA_VERSION_TOO_NEW';
   override readonly name = 'SchemaVersionTooNewError';
-  readonly diskVersion: number;
-  readonly codeVersion: number;
-
+  readonly diskVersion: number; readonly codeVersion: number;
   constructor(diskVersion: number, codeVersion: number) {
     super(`SQLite schema version ${diskVersion} is newer than supported version ${codeVersion}`);
-    this.diskVersion = diskVersion;
-    this.codeVersion = codeVersion;
+    this.diskVersion = diskVersion; this.codeVersion = codeVersion;
   }
 }
 
@@ -193,11 +174,7 @@ function resolvePending(diskVersion: number, targetVersion: number, custom?: rea
 }
 
 function safeRollback(db: DatabaseSync): void {
-  try {
-    db.exec('ROLLBACK;');
-  } catch (err) {
-    if (!(err instanceof Error) || !err.message.includes('no transaction is active')) throw err;
-  }
+  try { db.exec('ROLLBACK;'); } catch (err) { if (!(err instanceof Error) || !err.message.includes('no transaction is active')) throw err; }
 }
 
 export function runSqliteMigrations(db: DatabaseSync, options?: RunSqliteMigrationsOptions): MigrationReport {
@@ -227,6 +204,9 @@ export function runSqliteMigrations(db: DatabaseSync, options?: RunSqliteMigrati
     try {
       db.exec('BEGIN IMMEDIATE;');
       try {
+        const current = readUserVersion(db);
+        if (current > targetVersion) throw new SchemaVersionTooNewError(current, targetVersion);
+        if (current >= migration.toVersion) { safeRollback(db); continue; }
         migration.up(db);
         assertForeignKeysClean(db, migration.toVersion);
         db.exec(`PRAGMA user_version = ${migration.toVersion};`);

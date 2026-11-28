@@ -5,7 +5,6 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { capsuleBytes, normalizePosixPath, truncateUtf8, type ContextPrewarmerPort, type LedgerNote, type PrewarmContextPack, type PrewarmInput } from '@berrycode/core';
 import { execHardenedGit } from './git-workspace.js';
 import type { SqliteStateStore } from './sqlite-store.js';
@@ -20,7 +19,15 @@ const INACTIVE_STATUSES = new Set(['superseded', 'historical', 'archived', 'reti
 const STOP_WORDS = new Set(['src', 'lib', 'dist', 'index', 'main', 'packages', 'pkg', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'md']);
 const cleanWs = (s: string): string => s.replace(/\s+/g, ' ').trim();
 const safeRead = (abs: string): string | null => { try { const st = fs.statSync(abs); return st.isFile() && st.size <= 512 * 1024 ? fs.readFileSync(abs, 'utf8') : null; } catch { return null; } };
-const toRepoRel = (root: string, raw: string): string | null => { const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw); return abs === root || abs.startsWith(`${root}${path.sep}`) ? normalizePosixPath(path.relative(root, abs)) : null; };
+const realRootOf = (root: string): string => { try { return fs.realpathSync(path.resolve(root)); } catch { return path.resolve(root); } };
+const realInside = (rr: string, target: string): string | null => { try { const r = fs.realpathSync(target); return r === rr || r.startsWith(`${rr}${path.sep}`) ? r : null; } catch { return null; } };
+const toRepoRel = (root: string, raw: string): string | null => {
+  const rr = realRootOf(root), abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(rr, raw), real = realInside(rr, abs);
+  if (real) return normalizePosixPath(path.relative(rr, real));
+  try { fs.lstatSync(abs); return null; } catch { /* not on disk */ }
+  const parent = realInside(rr, path.dirname(abs));
+  return parent ? normalizePosixPath(path.relative(rr, path.join(parent, path.basename(abs)))) : null;
+};
 const listDir = (dir: string): readonly fs.Dirent[] => { try { return fs.statSync(dir).isDirectory() ? fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)) : []; } catch { return []; } };
 const fitLines = (lines: readonly string[], maxBytes: number): string => {
   const kept: string[] = [];
@@ -68,11 +75,12 @@ function extractExportEntries(fileContent: string): readonly ExportEntry[] {
 export function extractPublicExports(fileContent: string): readonly string[] { return extractExportEntries(fileContent).map((e) => e.sig); }
 
 function resolveCuriaEndpoint(root: string, startAbs: string): { readonly abs: string; readonly type: string; readonly version: string | null } | null {
+  const realRoot = realRootOf(root);
   let cur = startAbs;
   const seen = new Set<string>();
   for (let hop = 0; hop < 16; hop += 1) {
-    const abs = path.resolve(cur);
-    if (seen.has(abs) || !(abs === root || abs.startsWith(`${root}${path.sep}`))) return null;
+    const abs = realInside(realRoot, path.resolve(cur));
+    if (!abs || seen.has(abs)) return null;
     seen.add(abs);
     const raw = safeRead(abs);
     if (!raw) return null;
@@ -87,14 +95,14 @@ function resolveCuriaEndpoint(root: string, startAbs: string): { readonly abs: s
     if (status !== 'superseded') return status && INACTIVE_STATUSES.has(status) ? null : { abs, type, version: f.get('version') || null };
     const sup = f.get('superseded-by'), target = sup ? (/\[[^\]]*\]\(([^)]+)\)/.exec(sup)?.[1] ?? sup).split('#')[0]?.trim() ?? '' : '';
     if (!target) return null;
-    cur = fs.existsSync(path.resolve(path.dirname(abs), target)) ? path.resolve(path.dirname(abs), target) : path.resolve(root, target);
+    cur = fs.existsSync(path.resolve(path.dirname(abs), target)) ? path.resolve(path.dirname(abs), target) : path.resolve(realRoot, target);
   }
   return null;
 }
 
 /** 扫描 docs/*.md 与 .agents/plans/<mod>/design.md，解析 Curia 头块并沿 Superseded-by 链定位现行文档。 */
 export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): readonly string[] {
-  const root = path.resolve(repoRoot), active = new Map<string, string>();
+  const root = realRootOf(repoRoot), active = new Map<string, string>();
   const candidates = [
     ...listDir(path.join(root, 'docs')).filter((e) => e.isFile() && e.name.endsWith('.md')).map((e) => path.join(root, 'docs', e.name)),
     ...listDir(path.join(root, '.agents', 'plans')).filter((e) => e.isDirectory()).map((e) => path.join(root, '.agents', 'plans', e.name, 'design.md')).filter((p) => fs.existsSync(p)),
@@ -108,7 +116,9 @@ export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): r
   }
   for (const entry of listDir(path.join(root, '.berrycode', 'specs')).filter((e) => e.isFile() && e.name.endsWith('.md'))) {
     if (active.size >= maxPointers) break;
-    const rel = `.berrycode/specs/${entry.name}`;
+    const abs = realInside(root, path.join(root, '.berrycode', 'specs', entry.name));
+    if (!abs) continue;
+    const rel = normalizePosixPath(path.relative(root, abs));
     if (!active.has(rel)) active.set(rel, `${rel} (opt-in spec)`);
   }
   return [...active.values()];
@@ -117,33 +127,28 @@ export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): r
 export class ContextPrewarmerEngine implements ContextPrewarmerPort {
   readonly #store: SqliteStateStore;
   readonly #workspaceRoot: string;
-  readonly #memPrimitives = new Map<string, LedgerNote>();
   constructor(options: ContextPrewarmerOptions) { this.#store = options.store; this.#workspaceRoot = options.workspaceRoot; }
 
   recordGreenExports(repoRoot: string, changedPaths: readonly string[]): readonly string[] {
-    const root = path.resolve(repoRoot), recorded: string[] = [];
+    const root = realRootOf(repoRoot), recorded: string[] = [];
     for (const raw of changedPaths) {
       const rel = toRepoRel(root, raw), content = rel && CODE_EXT_RE.test(rel) && !TEST_PATH_RE.test(rel) ? safeRead(path.join(root, rel)) : null;
       if (!rel || !content) continue;
       for (const entry of extractExportEntries(content)) {
         const note: LedgerNote = { noteId: `sp:${createHash('sha256').update(`${rel}\0${entry.name}`).digest('hex').slice(0, 16)}`, kind: 'shared_primitive', scopePath: rel, title: entry.name.slice(0, 80), summary: truncateUtf8(entry.sig, 380).slice(0, 400), status: 'active' };
-        this.#store.upsertLedgerNote(this.#workspaceRoot, note); this.#memPrimitives.set(note.noteId, note); recorded.push(entry.sig);
+        this.#store.upsertLedgerNote(this.#workspaceRoot, note); recorded.push(entry.sig);
       }
     }
     return recorded;
   }
 
-  compileSliceReuseCatalog(runId: string): string {
-    let rows: readonly { readonly scopePath: string; readonly title: string; readonly summary: string }[];
-    if (this.#store.dbPath !== ':memory:') {
-      const db = new DatabaseSync(this.#store.dbPath, { readOnly: true });
-      try { rows = (db.prepare(`SELECT scope_path, title, summary FROM ledger_notes WHERE kind='shared_primitive' AND status='active' AND workspace_root=COALESCE((SELECT workspace_root FROM runs WHERE run_id=?),?) ORDER BY scope_path ASC, title ASC, note_id ASC`).all(runId, this.#workspaceRoot) as { scope_path: string; title: string; summary: string }[]).map((r) => ({ scopePath: r.scope_path, title: r.title, summary: r.summary })); } finally { db.close(); }
-    } else rows = [...this.#memPrimitives.values()].sort((a, b) => a.scopePath.localeCompare(b.scopePath) || a.title.localeCompare(b.title));
+  compileSliceReuseCatalog(_runId: string): string {
+    const rows = this.#store.listLedgerNotes(this.#workspaceRoot, 'shared_primitive').filter((n) => n.status === 'active').sort((a, b) => a.scopePath.localeCompare(b.scopePath) || a.title.localeCompare(b.title) || a.noteId.localeCompare(b.noteId));
     return fitLines(rows.map((r) => `${r.scopePath}: ${cleanWs(r.title)} — ${cleanWs(r.summary)}`), REUSE_CATALOG_MAX_BYTES);
   }
 
   async buildSubagentPack(input: PrewarmInput): Promise<PrewarmContextPack> {
-    const root = path.resolve(input.repoRoot), budget = Math.max(0, Math.min(input.maxBytes ?? PREWARM_PACK_MAX_BYTES, PREWARM_PACK_MAX_BYTES));
+    const root = realRootOf(input.repoRoot), budget = Math.max(0, Math.min(input.maxBytes ?? PREWARM_PACK_MAX_BYTES, PREWARM_PACK_MAX_BYTES));
     const relTargets = [...new Set(input.targetPaths.map((p) => toRepoRel(root, p)).filter((p): p is string => Boolean(p)))];
     let reuseCatalog = this.compileSliceReuseCatalog(input.runId);
     const neighborFiles = new Set<string>(relTargets);

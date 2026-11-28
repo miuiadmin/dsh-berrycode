@@ -8,6 +8,7 @@ import { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { AnalyzerFinding, AnalyzerReport, CancelSignal } from '@berrycode/core';
 import { findArchManifestPath, runArchFitnessCheck } from './arch-fitness.js';
+import { resolveSafePath, sanitizeChildEnv } from './git-workspace.js';
 
 export type NativeAnalyzerName = 'curia-docs' | 'tsc' | 'oxlint' | 'biome' | 'eslint' | 'ruff' | 'cargo-clippy';
 export interface AnalyzerCommandSpec { readonly name: NativeAnalyzerName; readonly command: string; readonly args: readonly string[]; }
@@ -26,7 +27,6 @@ export interface NativeAnalyzerOptions extends DetectAnalyzersOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET)$|^(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK)_/i;
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const TS_RE = /\.[cm]?tsx?$/i;
 const JS_TS_RE = /\.[cm]?[jt]sx?$/i;
@@ -50,12 +50,17 @@ const isCuriaPath = (p: string): boolean => p === 'AGENTS.md' || p.startsWith('.
 const isCancelSignal = (v: NativeAnalyzerOptions | CancelSignal | undefined): v is CancelSignal =>
   v !== undefined && 'aborted' in v && typeof v.aborted === 'boolean';
 
-export function sanitizeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const clean: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(env)) {
-    if (v !== undefined && !SECRET_ENV_RE.test(k)) clean[k] = v;
+export const sanitizeEnv = sanitizeChildEnv;
+
+function filterSafePaths(repoRoot: string, paths: readonly string[]): { readonly rel: string; readonly abs: string }[] {
+  const realRoot = resolveSafePath(repoRoot, '.').resolvedPath, out: { rel: string; abs: string }[] = [];
+  for (const raw of paths) {
+    const res = resolveSafePath(repoRoot, raw);
+    if (!res.insideRepo || res.nestedSubmodule || !existsSync(res.resolvedPath)) continue;
+    const rel = normPath(relative(realRoot, res.resolvedPath));
+    if (rel && !rel.startsWith('..')) out.push({ rel, abs: res.resolvedPath });
   }
-  return clean;
+  return out;
 }
 
 function isBinaryOnPath(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -72,45 +77,27 @@ function toRelPath(repoRoot: string, raw: string): string {
   return isAbsolute(trimmed) ? normPath(relative(resolve(repoRoot), trimmed) || '.') : normPath(trimmed);
 }
 
-export function detectNativeAnalyzers(
-  repoRoot: string,
-  changedPaths: readonly string[],
-  options?: DetectAnalyzersOptions,
-): AnalyzerCommandSpec[] {
-  const normalized = changedPaths.map(normPath);
-  const allMode = normalized.length === 0;
+export function detectNativeAnalyzers(repoRoot: string, changedPaths: readonly string[], options?: DetectAnalyzersOptions): AnalyzerCommandSpec[] {
+  const allMode = changedPaths.length === 0;
+  const normalized = allMode ? [] : filterSafePaths(repoRoot, changedPaths).map((p) => p.rel);
   const hasMatch = (re: RegExp): boolean => allMode || normalized.some((p) => re.test(p));
   const hasBin = options?.hasBinary ?? ((name: string) => isBinaryOnPath(name));
   const specs: AnalyzerCommandSpec[] = [];
-
-  if (existsSync(join(repoRoot, '.agents', 'tools', 'check-docs.mjs')) && (allMode || normalized.some(isCuriaPath))) {
-    specs.push({ name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] });
-  }
+  if (existsSync(join(repoRoot, '.agents', 'tools', 'check-docs.mjs')) && (allMode || normalized.some(isCuriaPath))) specs.push({ name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] });
   const tscBin = localBin(repoRoot, 'tsc');
-  if (existsSync(join(repoRoot, 'tsconfig.json')) && existsSync(tscBin) && hasMatch(TS_RE)) {
-    specs.push({ name: 'tsc', command: tscBin, args: ['--noEmit'] });
-  }
-  const jsTsTargets = normalized.filter((p) => JS_TS_RE.test(p));
-  const jsTsArgs = jsTsTargets.length > 0 ? jsTsTargets : ['.'];
+  if (existsSync(join(repoRoot, 'tsconfig.json')) && existsSync(tscBin) && hasMatch(TS_RE)) specs.push({ name: 'tsc', command: tscBin, args: ['--noEmit'] });
+  const jsTsTargets = normalized.filter((p) => JS_TS_RE.test(p)), jsTsArgs = jsTsTargets.length > 0 ? jsTsTargets : ['.'];
   const oxlintBin = localBin(repoRoot, 'oxlint');
-  if (existsSync(oxlintBin) && hasMatch(JS_TS_RE)) {
-    specs.push({ name: 'oxlint', command: oxlintBin, args: ['--format', 'unix', ...jsTsArgs] });
-  }
+  if (existsSync(oxlintBin) && hasMatch(JS_TS_RE)) specs.push({ name: 'oxlint', command: oxlintBin, args: ['--format', 'unix', '--', ...jsTsArgs] });
   const biomeBin = localBin(repoRoot, 'biome');
-  if (existsSync(biomeBin) && hasAnyFile(repoRoot, BIOME_CONFIGS) && hasMatch(JS_TS_RE)) {
-    specs.push({ name: 'biome', command: biomeBin, args: ['check', ...jsTsArgs] });
-  }
+  if (existsSync(biomeBin) && hasAnyFile(repoRoot, BIOME_CONFIGS) && hasMatch(JS_TS_RE)) specs.push({ name: 'biome', command: biomeBin, args: ['check', '--', ...jsTsArgs] });
   const eslintBin = localBin(repoRoot, 'eslint');
-  if (existsSync(eslintBin) && hasAnyFile(repoRoot, ESLINT_CONFIGS) && hasMatch(JS_TS_RE)) {
-    specs.push({ name: 'eslint', command: eslintBin, args: ['--format', 'unix', ...jsTsArgs] });
-  }
+  if (existsSync(eslintBin) && hasAnyFile(repoRoot, ESLINT_CONFIGS) && hasMatch(JS_TS_RE)) specs.push({ name: 'eslint', command: eslintBin, args: ['--format', 'unix', '--', ...jsTsArgs] });
   if (hasAnyFile(repoRoot, RUFF_CONFIGS) && hasBin('ruff') && hasMatch(PY_RE)) {
     const pyTargets = normalized.filter((p) => PY_RE.test(p));
-    specs.push({ name: 'ruff', command: 'ruff', args: ['check', '--output-format', 'concise', ...(pyTargets.length > 0 ? pyTargets : ['.'])] });
+    specs.push({ name: 'ruff', command: 'ruff', args: ['check', '--output-format', 'concise', '--', ...(pyTargets.length > 0 ? pyTargets : ['.'])] });
   }
-  if (existsSync(join(repoRoot, 'Cargo.toml')) && hasBin('cargo') && hasMatch(RS_RE)) {
-    specs.push({ name: 'cargo-clippy', command: 'cargo', args: ['clippy', '--message-format=short'] });
-  }
+  if (existsSync(join(repoRoot, 'Cargo.toml')) && hasBin('cargo') && hasMatch(RS_RE)) specs.push({ name: 'cargo-clippy', command: 'cargo', args: ['clippy', '--message-format=short'] });
   return specs;
 }
 
@@ -161,27 +148,16 @@ function defaultExecCommand(input: CommandExecInput): Promise<CommandExecResult>
 
 function scanRetiredSymbols(repoRoot: string, changedPaths: readonly string[], symbols: readonly string[], signal?: CancelSignal): AnalyzerFinding[] {
   const compiled = symbols.map((symbol) => {
-    const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const pre = /^[A-Za-z0-9_$]/.test(symbol) ? '(?<![A-Za-z0-9_$])' : '';
-    const suf = /[A-Za-z0-9_$]$/.test(symbol) ? '(?![A-Za-z0-9_$])' : '';
-    return { symbol, re: new RegExp(`${pre}${escaped}${suf}`) };
+    const esc = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return { symbol, re: new RegExp(`${/^[A-Za-z0-9_$]/.test(symbol) ? '(?<![A-Za-z0-9_$])' : ''}${esc}${/[A-Za-z0-9_$]$/.test(symbol) ? '(?![A-Za-z0-9_$])' : ''}`) };
   });
   const findings: AnalyzerFinding[] = [];
-  for (const relPath of changedPaths) {
+  for (const { rel, abs } of filterSafePaths(repoRoot, changedPaths)) {
     if (signal?.aborted) break;
-    const absPath = isAbsolute(relPath) ? relPath : join(repoRoot, relPath);
-    if (!existsSync(absPath)) continue;
     let text: string;
-    try { text = readFileSync(absPath, 'utf8'); } catch { continue; }
+    try { text = readFileSync(abs, 'utf8'); } catch { continue; }
     const lines = text.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const textLine = lines[i] ?? '';
-      for (const { symbol, re } of compiled) {
-        if (re.test(textLine)) {
-          findings.push({ analyzer: 'retired-refs', severity: 'error', path: normPath(relPath), line: i + 1, message: `Stale reference to retired symbol "${symbol}"` });
-        }
-      }
-    }
+    for (let i = 0; i < lines.length; i++) for (const { symbol, re } of compiled) if (re.test(lines[i] ?? '')) findings.push({ analyzer: 'retired-refs', severity: 'error', path: rel, line: i + 1, message: `Stale reference to retired symbol "${symbol}"` });
   }
   return findings;
 }

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,10 +54,16 @@ describe('detectNativeAnalyzers', () => {
     writeRepoFile(repo, 'node_modules/.bin/oxlint', '');
     writeRepoFile(repo, 'node_modules/.bin/biome', '');
     writeRepoFile(repo, 'node_modules/.bin/eslint', '');
+    writeRepoFile(repo, 'src/index.ts', 'export const x = 1;\n');
+    writeRepoFile(repo, 'src/app.mjs', 'export const y = 2;\n');
+    writeRepoFile(repo, 'README.md', '# hi\n');
 
     const onTs = detectNativeAnalyzers(repo, ['src/index.ts']);
     expect(onTs.map((s) => s.name)).toEqual(['tsc', 'oxlint', 'biome', 'eslint']);
     expect(onTs[0]?.args).toEqual(['--noEmit']);
+    expect(onTs[1]?.args).toEqual(['--format', 'unix', '--', 'src/index.ts']);
+    expect(onTs[2]?.args).toEqual(['check', '--', 'src/index.ts']);
+    expect(onTs[3]?.args).toEqual(['--format', 'unix', '--', 'src/index.ts']);
 
     const onJs = detectNativeAnalyzers(repo, ['src/app.mjs']);
     expect(onJs.map((s) => s.name)).toEqual(['oxlint', 'biome', 'eslint']);
@@ -70,6 +76,7 @@ describe('detectNativeAnalyzers', () => {
     const repo = makeTempRepo();
     writeRepoFile(repo, 'node_modules/.bin/biome', '');
     writeRepoFile(repo, 'node_modules/.bin/eslint', '');
+    writeRepoFile(repo, 'src/app.ts', 'export const a = 1;\n');
 
     expect(detectNativeAnalyzers(repo, ['src/app.ts'])).toEqual([]);
   });
@@ -77,9 +84,13 @@ describe('detectNativeAnalyzers', () => {
   it('detects ruff in a Python repo when .py files changed or changedPaths is empty', () => {
     const repo = makeTempRepo();
     writeRepoFile(repo, 'pyproject.toml', '[tool.ruff]\n');
+    writeRepoFile(repo, 'src/app.py', 'x = 1\n');
+    writeRepoFile(repo, 'README.md', '# hi\n');
     const hasBinary = (name: string) => name === 'ruff';
 
-    expect(detectNativeAnalyzers(repo, ['src/app.py'], { hasBinary }).map((s) => s.name)).toEqual(['ruff']);
+    const onPy = detectNativeAnalyzers(repo, ['src/app.py'], { hasBinary });
+    expect(onPy.map((s) => s.name)).toEqual(['ruff']);
+    expect(onPy[0]?.args).toEqual(['check', '--output-format', 'concise', '--', 'src/app.py']);
     expect(detectNativeAnalyzers(repo, [], { hasBinary }).map((s) => s.name)).toEqual(['ruff']);
     expect(detectNativeAnalyzers(repo, ['README.md'], { hasBinary })).toEqual([]);
     expect(detectNativeAnalyzers(repo, ['src/app.py'], { hasBinary: () => false })).toEqual([]);
@@ -88,6 +99,8 @@ describe('detectNativeAnalyzers', () => {
   it('detects cargo-clippy in a Rust repo when .rs files changed or changedPaths is empty', () => {
     const repo = makeTempRepo();
     writeRepoFile(repo, 'Cargo.toml', '[package]\nname = "demo"\n');
+    writeRepoFile(repo, 'src/main.rs', 'fn main() {}\n');
+    writeRepoFile(repo, 'README.md', '# hi\n');
     const hasBinary = (name: string) => name === 'cargo';
 
     expect(detectNativeAnalyzers(repo, ['src/main.rs'], { hasBinary }).map((s) => s.name)).toEqual(['cargo-clippy']);
@@ -98,6 +111,10 @@ describe('detectNativeAnalyzers', () => {
   it('detects curia-docs when .agents/tools/check-docs.mjs exists and Curia/docs paths or empty changedPaths', () => {
     const repo = makeTempRepo();
     writeRepoFile(repo, '.agents/tools/check-docs.mjs', '');
+    writeRepoFile(repo, 'docs/guide.md', '# Guide\n');
+    writeRepoFile(repo, '.agents/plans/mod/design.md', '# Design\n');
+    writeRepoFile(repo, 'AGENTS.md', '# Agents\n');
+    writeRepoFile(repo, 'src/app.ts', 'export const a = 1;\n');
 
     expect(detectNativeAnalyzers(repo, ['docs/guide.md']).map((s) => s.name)).toEqual(['curia-docs']);
     expect(detectNativeAnalyzers(repo, ['.agents/plans/mod/design.md']).map((s) => s.name)).toEqual(['curia-docs']);
@@ -112,6 +129,7 @@ describe('output parsing & tsc / linter execution', () => {
     const repo = makeTempRepo();
     writeRepoFile(repo, 'tsconfig.json', '{}');
     writeRepoFile(repo, 'node_modules/.bin/tsc', '');
+    writeRepoFile(repo, 'src/foo.ts', 'export const x: number = "a";\n');
 
     const execCommand = vi.fn(async (_input: CommandExecInput) => ({
       exitCode: 2,
@@ -162,6 +180,7 @@ describe('real integration execution of .agents/tools/check-docs.mjs --strict', 
 
   it('executes a real temp .agents/tools/check-docs.mjs fixture for both pass (0) and fail (1) with parsed findings', async () => {
     const passRepo = makeTempRepo();
+    writeRepoFile(passRepo, 'docs/a.md', '# ok\n');
     writeRepoFile(
       passRepo,
       '.agents/tools/check-docs.mjs',
@@ -173,6 +192,7 @@ describe('real integration execution of .agents/tools/check-docs.mjs --strict', 
     expect(passReport.findings).toEqual([]);
 
     const failRepo = makeTempRepo();
+    writeRepoFile(failRepo, 'docs/a.md', '# bad\n');
     writeRepoFile(
       failRepo,
       '.agents/tools/check-docs.mjs',
@@ -241,6 +261,7 @@ describe('retiredSymbols, env sanitization, and CancelSignal', () => {
     const repo = makeTempRepo();
     writeRepoFile(repo, 'tsconfig.json', '{}');
     writeRepoFile(repo, 'node_modules/.bin/tsc', '');
+    writeRepoFile(repo, 'src/a.ts', 'export const a = 1;\n');
     let observedEnv: NodeJS.ProcessEnv | undefined;
     process.env.BERRY_TEST_SECRET = 'do-not-leak';
     process.env.DEEPSEEK_TEST_VAR = 'do-not-leak';
@@ -255,8 +276,37 @@ describe('retiredSymbols, env sanitization, and CancelSignal', () => {
       delete process.env.BERRY_TEST_SECRET;
       delete process.env.DEEPSEEK_TEST_VAR;
     }
+    expect(observedEnv).toBeDefined();
     expect(observedEnv?.BERRY_TEST_SECRET).toBeUndefined();
     expect(observedEnv?.DEEPSEEK_TEST_VAR).toBeUndefined();
+  });
+
+  it('ENG-18: inserts -- before dash-prefixed targets, filters out-of-repo/missing/symlink paths, and strips dangerous env vars', async () => {
+    const repo = makeTempRepo();
+    const outside = makeTempRepo();
+    writeRepoFile(outside, 'escape.ts', 'legacyAuth();\n');
+    writeRepoFile(repo, 'biome.json', '{}');
+    writeRepoFile(repo, 'eslint.config.mjs', 'export default [];');
+    writeRepoFile(repo, 'pyproject.toml', '[tool.ruff]\n');
+    writeRepoFile(repo, 'node_modules/.bin/oxlint', '');
+    writeRepoFile(repo, 'node_modules/.bin/biome', '');
+    writeRepoFile(repo, 'node_modules/.bin/eslint', '');
+    writeRepoFile(repo, '-weird.ts', 'export const ok = 1;\n');
+    writeRepoFile(repo, '-weird.py', 'x = 1\n');
+    symlinkSync(join(outside, 'escape.ts'), join(repo, 'src-link.ts'));
+
+    const specs = detectNativeAnalyzers(repo, ['-weird.ts', '-weird.py', 'src-link.ts', 'missing.ts', join(outside, 'escape.ts')], { hasBinary: (n) => n === 'ruff' });
+    expect(specs.find((s) => s.name === 'oxlint')?.args).toEqual(['--format', 'unix', '--', '-weird.ts']);
+    expect(specs.find((s) => s.name === 'biome')?.args).toEqual(['check', '--', '-weird.ts']);
+    expect(specs.find((s) => s.name === 'eslint')?.args).toEqual(['--format', 'unix', '--', '-weird.ts']);
+    expect(specs.find((s) => s.name === 'ruff')?.args).toEqual(['check', '--output-format', 'concise', '--', '-weird.py']);
+    expect(detectNativeAnalyzers(repo, ['src-link.ts', 'missing.ts', '../escape.ts'])).toEqual([]);
+
+    const retiredReport = await runNativeAnalyzers(repo, ['src-link.ts', join(outside, 'escape.ts'), 'missing.ts'], { retiredSymbols: ['legacyAuth'] });
+    expect(retiredReport.ok).toBe(true);
+    expect(retiredReport.findings).toEqual([]);
+
+    expect(sanitizeEnv({ PATH: '/bin', LD_PRELOAD: '/evil.so', DYLD_INSERT_LIBRARIES: '/evil.dylib', NODE_OPTIONS: '--require /evil.js', DB_PASSWORD: 'pw', EXTRA_VAR: '1' })).toEqual({ PATH: '/bin' });
   });
 
   it('short-circuits cleanly when signal.aborted is true and matches VerificationPort contract', async () => {

@@ -18,7 +18,7 @@ export interface CrashRecoveryOptions {
 
 const RING_MARKER = Buffer.from('\n...[RING_TRUNCATED]...\n', 'utf8'), STALE_LOCK_AGE_MS = 60_000, HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 const REDACT_RULES: readonly (readonly [RegExp, string])[] = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED]'],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, '[REDACTED]'],
   [/\bsk-[A-Za-z0-9_-]{12,}/g, '[REDACTED]'], [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, '[REDACTED]'],
   [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'], [/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, 'Bearer [REDACTED]'],
   [/\b([A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"`}]+)/gi, '$1[REDACTED]'],
@@ -73,9 +73,9 @@ const defaultIsPidAlive = (pid: number): boolean => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
 };
-const toRepoRel = (root: string, raw: string): string => {
-  const c = raw.replace(/\/+$/, ''), norm = normalizePosixPath(path.isAbsolute(c) ? c : `${root}/${c}`);
-  return norm.startsWith(`${root}/`) ? norm.slice(root.length + 1) : normalizePosixPath(c);
+const toRepoRel = (realRoot: string, raw: string): string => {
+  const resolved = path.resolve(realRoot, raw);
+  return normalizePosixPath(path.relative(realRoot, resolved));
 };
 
 /** 清理 `.git/*.lock`（及 `.git/refs/**.lock`）中属主 PID 已死或无存活属主的陈旧锁文件。 */
@@ -93,7 +93,7 @@ export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) 
       const st = fs.lstatSync(full);
       if (!st.isFile()) continue;
       const m = st.size > 0 && st.size <= 256 ? /^\s*(?:\{\s*"pid"\s*:\s*(\d+)\s*\}|(?:pid\s*[:=]\s*)?(\d+))\s*$/i.exec(fs.readFileSync(full, 'utf8')) : null;
-      const pid = m?.[1] ?? m?.[2], stale = pid ? !checkPid(Number(pid)) : (isPidAlive ? !isPidAlive(0) || Date.now() - st.mtimeMs >= STALE_LOCK_AGE_MS : true);
+      const pid = Number(m?.[1] ?? m?.[2]), stale = pid > 0 ? !checkPid(pid) : Date.now() - st.mtimeMs >= STALE_LOCK_AGE_MS;
       if (stale) { fs.rmSync(full, { force: true }); cleared.push(normalizePosixPath(path.relative(realRoot, full))); }
     } catch { /* ignore */ }
   }
@@ -145,7 +145,7 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
     if ((restoreTarget !== 'HEAD' || headSha !== null) && (await execHardenedGit(realRoot, ['checkout', restoreTarget, '--', rel])).exitCode === 0) { restored.push(rel); continue; }
     if (headSha) await execHardenedGit(realRoot, ['reset', 'HEAD', '--', rel]);
     const full = path.join(realRoot, rel);
-    if (fs.existsSync(full)) { fs.rmSync(full, { recursive: true, force: true }); restored.push(rel); }
+    try { fs.lstatSync(full); fs.rmSync(full, { recursive: true, force: true }); restored.push(rel); } catch { /* ignore */ }
   }
   const restoredPaths = [...new Set(restored)].sort(), restoredSet = new Set(restoredPaths);
   const preservedWipPaths = [...new Set([...preRunWipSet, ...dirtyPaths.filter((p) => !restoredSet.has(p))])].sort();
