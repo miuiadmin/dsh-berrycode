@@ -1,26 +1,26 @@
-# 《`UltraCode` 全自动旗舰模式协议规范（v1.1）》
+# 《`UltraCode` 全自动旗舰模式协议规范（v1.2）》
 
 Type: standard
 Status: current
 Updated: 2026-11-28
-Version: 1.1.0
+Version: 1.2.0
 
 > **所属体系**：`dsh-berrycode` 旗舰自治档位（**T3: UltraCode Mode**）  
-> **入口命令**：`/berry ultracode <目标> [--budget <usd>] [--hours <n>]`（短别名 `/ultracode <目标>`，兼容别名 `/berry marathon <目标>`）  
-> **设计前提**：不增加状态机状态数（沿用 5 态 14 边）、不增加 SQLite 表数（沿用 6+1 表）、不增加模型工具数（沿用 ≤ 3 锁存工具）、不突破 `≤ 4` Skill 上限（合并进 `berry-scope` 与 `berry-review`），直接深度绑定 DSH 原生 **`workflow` 工具** 与 **`ask_user_question`**，实现物理不可绕过的「先深度研究再一次性澄清 → 100% 极致全自动研发 → 每次评估进度强制走 Workflow」。
+> **权威归属**：本文是 UltraCode 协议、强制 Workflow 结构与四重物理证明的唯一权威标准；宿主代码实现与工具契约见 [dsh-host/design.md](../.agents/plans/dsh-host/design.md)，总体架构与数据库 DDL 见 [ARCHITECTURE.md](./ARCHITECTURE.md)。  
+> **入口命令**：`/berry ultracode <目标> [--budget <usd>] [--hours <n>]`（短别名 `/ultracode <目标>`，兼容别名 `/berry marathon <目标>`）
 
 ---
 
 ## 一、UltraCode 四大铁律
 
-1. **先深研、再提问、只问一次（Deep Workflow First, Single-Shot Clarification）**  
-   进入 `ultracode` 后，禁止向用户抛浅层追问，也禁止带着关键歧义盲目开工。必须先跑 **`Pre-Flight Discovery Workflow`** 吃透代码库与边界；凡代码库或行业惯例能唯一推导的，一律自主决策不打扰用户；仅把真正需要人类拍板的阻塞级分叉收敛为**唯一一次结构化提问**。若无阻塞歧义，**0 提问直接锁盘开工**。
+1. **先深研、再提问、只问一次（Host-Owned Discovery Workflow, Single-Shot Clarification）**  
+   进入 `ultracode` 后禁止向用户抛浅层追问，也禁止带着关键歧义盲目开工。必须经由 `berry_plan(action='preflight')` 触发宿主内置权威 `ultracode-preflight-discovery` 模板吃透代码库与边界；代码库或规范可推导项自主决策不打扰用户；仅把真正需要人类拍板的阻塞分叉收敛为**唯一一次结构化提问**（零阻塞歧义则 0 提问直接锁盘）。
 2. **一经澄清锁定，全自动跑到极致 100%（Zero-Compromise 100% Closure）**  
-   用户一次性答复（或跳过采用默认推荐）后，所有需求（`REQ`）、边界（`EDGE`）、非目标（`NG`）与澄清拍板（`CLAR`）原子写入 SQLite 并锁定哈希链 `chain_digest`。此后进入无人值守全自动研发——除非触发 4 条物理硬红线或 R3 熔断，绝不中途碎碎念打断人类。
-3. **每次进度评估必须使用 `workflow` 模式（Mandatory Workflow Assessment）**  
-   杜绝“执行者自评进度 = 球员兼裁判”的自我催眠。在 `ultracode` 模式下，每一次进度评估（周期检查、Slice 收口、修订影响评估、崩溃恢复后评估、人类主动 `/berry assess`、以及最终 100% 结项评估）**必须通过 DSH 原生 `workflow` 工具并发多视角只读评估**，产出的结构化结论必须可机器审计。
-4. **宿主物理防绕过（Host-Verified Workflow Receipt）**  
-   插件通过 `tools/post-execute` 被动监听原生 `workflow` 工具的真实调用与结构化返回，由宿主独占写入 `runs.last_assess_workflow_id`、`runs.last_assess_epoch` 与 `events(kind='assessment')`。任何试图跳过 `workflow` 评估直接口头汇报进度或强行结项的行为，均会被 `berry_step(close)` 与 `tools/pre-execute`（拦截 `update_goal(complete)`）**物理阻断**。
+   用户一次性答复（或跳过采用默认推荐）后，所有需求（`REQ`）、边界（`EDGE`）、非目标（`NG`）与澄清拍板（`CLAR`）写入仓外防篡改 SQLite 并记入不可变 `events.event_hash` 链。此后进入无人值守全自动研发——除非触发 R1–R4 硬红线、R3 熔断或跨轮返工熔断，绝不中途碎碎念打断人类。
+3. **关键评估强制由宿主直调 `workflowEngine`（Host-Authoritative Workflow Assessment）**  
+   彻底消除「执行者自评 = 球员兼裁判」与「模型传 3 行空壳/傀儡脚本绕过校验」两类顽疾。UltraCode 强制进度评估统一由 `berry_step(action='assess')` 在宿主工具体内**直接调用原生 `workflowEngine.start({ script: HOST_TEMPLATE, meta, args: sqliteTruth, parent: exec.agent })` 并同步 `await run.result`**——模型绝无机会传入自定义脚本，模型自行调用通用 `workflow` 工具永不计入 UltraCode 关单回执。
+4. **检查点分层 + 四重物理证明（Tiered Checkpoints & Anti-Shell Attestation）**  
+   兼顾 100% 精准与零流程税：合并原独立 Cross-Exam 与进度评估为单一原语；**A1（Slice 收口）/ A5（`/berry assess`）/ A6（100% 终审）** 强制运行同步前台 LLM Workflow（Layer 1 确定性证据预检 + 2 路正交只读 LLM）；**A2（周期）/ A3（修订）/ A4（崩溃恢复）** 默认运行 `<50ms` 0-Token 确定性 SQLite+Git 门（仅异常或连续 ≥ 12 单元未评时自动升档 LLM），将长跑评估 Token 税降低 ≥ 60% 并严守 `MTTR < 10s`。
 
 ---
 
@@ -31,8 +31,8 @@ Version: 1.1.0
         │
         ▼ (锁存 3 工具 + 启动 ctx.goals + 进入 SCOPING)
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ Stage 0: Pre-Flight Discovery Workflow (强制 DSH workflow 并发深研)      │
-│   ├─ Agent A (Codebase & Arch Mapper): 测绘模块、契约、依赖、测试基线     │
+│ Stage 0: Pre-Flight Discovery Workflow (宿主直调 workflowEngine.start)   │
+│   ├─ Agent A (Codebase & Arch Mapper): 测绘模块、契约、测试基线与现行规范  │
 │   ├─ Agent B (Spec & Edge Decomposer): 拆 REQ / EDGE / NG 与破坏面风险   │
 │   └─ Agent C (Ambiguity Triager):      分离「可自主推导」vs「必须人类拍板」│
 └───────────────────────────────────┬─────────────────────────────────────┘
@@ -43,48 +43,48 @@ Version: 1.1.0
          [零打扰直通锁盘]               ┌───────────────────────────────────┐
                   │                    │ Stage 1: Single-Shot Clarification│
                   │                    │  · 优先原生 ask_user_question     │
-                  │                    │    一次性卡片（每题附事实+推荐项）  │
-                  │                    │  · 回答/跳过 → 写入 CLAR-* 锁定    │
+                  │                    │    (参数 multi_select，兼容 timed) │
+                  │                    │  · 回答/跳过 → 写 CLAR-* 锁定      │
                   └─────────┬──────────┴─────────────────┬─────────────────┘
                             └──────────────┬─────────────┘
                                            ▼ (ultracode_clarified = 1, plan_locked)
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Stage 2: 100% 全自动极致研发闭环 (EXECUTING ⇄ VERIFYING)                 │
-│   · Wave 0 共享契约前置 + Fresh Subagent Per Task (O(1) 主控)            │
-│   · 4 条写前硬红线 + Post-Bash Git 真理对账 + 不可变裁判树 + V8 覆盖率    │
-│   · 6-Rung 防屎山守卫 + Single-Writer 整合门 + 3 阶梯修复 + DAG 级联保护 │
+│   · Wave 0 共享契约前置 + Fresh Subagent (预热包 ≤2.2KB + 复用目录 ≤1.2KB)│
+│   · R1-R4 写前红线 + 全非只读工具 O(dirty) 对账 + 加固 Git 控制面        │
+│   · 5-Rung 证伪 (传递测试闭包 + 机器报告 0 用例必红 + V8/LCOV + 3 桶 Flaky)│
 └───────────────────────────────────┬─────────────────────────────────────┘
-                                    │ 触发任一评估检查点（Slice/周期/修订/恢复/终审）
+                                    │ 触发评估检查点 (A1/A5/A6 走 LLM; A2/A3/A4 先走 0-Token 门)
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ Stage 3: Mandatory Progress Assessment Workflow (强制 DSH workflow 评估) │
-│   ├─ Auditor 1 (需求与澄清 100% 逐项对账官): 核验每条 REQ/EDGE/CLAR 状态  │
-│   ├─ Auditor 2 (证据与反屎山真伪核查官):     核验 Oracle/覆盖率/假测试/异味│
-│   └─ Auditor 3 (架构健康与剩余前沿规划官):   核验架构熵增与下步决策路由    │
-│   ──► 宿主 tools/post-execute 自动记账 (last_assess_workflow_id / epoch) │
+│ Stage 3: Host-Authoritative Assessment (berry_step(assess) 同步直调)     │
+│   ├─ Layer 1 确定性预检: 打包 SQLite REQ/Oracle 真相 + Diff Guard 摘要   │
+│   ├─ Auditor 1 (需求与澄清 100% 逐项代码对账官): 核验每条 REQ/EDGE/CLAR   │
+│   └─ Auditor 2 (证据真伪/反屎山/架构健康与对抗质询官): 合并 Cross-Exam   │
+│   ──► 宿主校验 AttestationEnvelope (四重物理证明) 并原子落库回执          │
 └───────────────────┬─────────────────────────────────┬───────────────────┘
                     │ 未达 100% / 存在 PARTIAL|MISSING │ 全部 VERIFIED_100 &
                     │ 或 critical/important 缺口       │ verdict = READY_FOR_100PCT_CLOSEOUT
                     ▼                                 ▼
-         [自动回写缺口为新任务/修复单]         [物理放行 outcome = 'completed']
-         [继续 EXECUTING 直到极致 100%]        [输出 100% 证据闭环结项报告]
+         [自动注入补救任务并计 remediation_rounds]     [物理放行 outcome = 'completed']
+         [达上限或重复指纹 → PAUSED 交人类裁决]       [导出仓外黑匣子战报]
 ```
 
 ---
 
-## 三、两个核心强制 Workflow 的精确规格
+## 三、两个宿主权威 Workflow 的精确规格
 
-### 3.1 `ultracode-preflight-discovery`（前置深度调研 Workflow）
+### 3.1 `ultracode-preflight-discovery`（前置深度调研模板）
 
-进入 `SCOPING` 且 `runs.ultracode_clarified === 0` 时自动触发，使用 DSH 原生 `workflow` 工具并发运行 3 路只读分析 + 1 路汇总裁决：
+进入 `SCOPING` 且 `runs.ultracode_clarified === 0` 时，由 `berry_plan(action='preflight')` 在宿主侧直接调用 `workflowEngine.start()` 运行 3 路只读分析 + 1 路汇总（全部子代理自动继承只读 `tools.guard`）：
 
 1. **并发 Phase 1（3 路只读调研）**：
-   - `codebase-mapper`：扫描目标相关源码、导出契约、配置、测试框架与 `arch-manifest.yaml` / `.berrycode/specs/` / `.agents/plans/*/design.md` / `docs/`；**原生遵循 Curia MD「读前先解析头块状态」协议**——命中带 `Type:`/`Status: superseded` 的文档必须沿 `Superseded-by:` 追至现行终点再读取，绝不把过时规范当现行规则执行；输出受影响文件拓扑与可复用原语；
-   - `requirement-decomposer`：将原始目标拆解为候选 `REQ-*`、`EDGE-*`（边界/失败/并发/安全路径）、`NG-*`（非目标禁区），标注依赖关系与破坏性变更风险；
-   - `ambiguity-triager`：逐条排查不确定点，严格按「**代码库/规范已有答案 → 自主推导（不问）；存在真实业务分叉/不可逆权衡/外部权限边界 → 阻塞澄清项（问）**」过滤，避免废话提问。
+   - `codebase-mapper`：扫描目标相关源码、导出契约、测试框架、现有公共原语与现行文档（遵循 Curia 读前解析头块与 `Superseded-by:` 取代链规则，见 [`.agents/README.md`](../.agents/README.md)）；
+   - `requirement-decomposer`：将原始目标拆解为候选 `REQ-*`、`EDGE-*`、`NG-*`，标注依赖关系与破坏性变更风险；
+   - `ambiguity-triager`：严格按「代码库/规范已有答案 → 自主推导（不问）；真实业务分叉/不可逆权衡/外部权限边界 → 阻塞澄清项（问）」过滤。
 2. **汇总 Phase 2（Single-Shot 澄清包编译）**：
-   - 将阻塞项去重、合并（硬上限 **≤ 8 题**，每题必须提供推荐默认项 `*(Recommended)*` 与一句话权衡说明）。
-   - 严格 JSON Schema 输出：
+   - 阻塞项去重合并（硬上限 **≤ 8 题**，每题必带推荐项 `(Recommended)` 与一句话权衡说明）。
+   - 严格 JSON Schema 输出（字段名与 DSH `dsh-tool-ask-user` 对齐，采用 `multi_select`）：
 
 ```json
 {
@@ -125,12 +125,12 @@ Version: 1.1.0
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "header", "question", "options", "multiSelect"],
+        "required": ["id", "header", "question", "options", "multi_select"],
         "properties": {
           "id": { "type": "string" },
           "header": { "type": "string" },
           "question": { "type": "string" },
-          "multiSelect": { "type": "boolean" },
+          "multi_select": { "type": "boolean" },
           "options": {
             "type": "array",
             "items": {
@@ -150,38 +150,32 @@ Version: 1.1.0
 }
 ```
 
-3. **一次性澄清交付契约**：
-   - 若 `blockingQuestions.length === 0`：自动将 `autoResolvedDecisions` 写入 `ledger_notes(kind='ruling_precedent')`，置 `ultracode_clarified = 1`，直接锁盘开工；
-   - 若 `blockingQuestions.length > 0`：优先调用 DSH/HAPI 原生 `ask_user_question` 一次性批量呈递选项卡片（无卡片能力时降级为单次编号选项文本）；用户回答或跳过后，每一条答复（或默认推荐项）原子落库为 `requirements(kind='CLAR', status='active')`，刷新 `chain_digest` 并置 `ultracode_clarified = 1`。**此后再无第二轮需求澄清。**
+3. **一次性澄清防绕过锁盘**：
+   - `berry_plan(action='record_clarification')` 硬验宿主已记录真实的 `preflight` 执行回执；
+   - 若 `blockingQuestions.length === 0`：自动将 `autoResolvedDecisions` 写入 `ledger_notes(kind='ruling_precedent')`，置 `ultracode_clarified = 1` 直通开工；
+   - 若 `blockingQuestions.length > 0`：硬验宿主已捕获真实的 `ask_user_question` 完整答复（兼容 `mode: 'timed'` pending 态等待收敛）或人类明确回复，随后将每条答复（或默认推荐）原子写入 `requirements(kind='CLAR')` 并置 `ultracode_clarified = 1`。
 
 ---
 
-### 3.2 `ultracode-progress-assessment`（强制进度评估 Workflow）
+### 3.2 `ultracode-progress-assessment`（分层强制进度评估模板）
 
-#### 强制触发时机（6 类评估检查点）
+#### 六类检查点分层触发策略
 
-| 触发编号 | 检查点名称 | 触发条件 | 缺失回执时的宿主行为 |
-| --- | --- | --- | --- |
-| **A1** | `slice_closeout_assess` | 当前 Slice 全部原子任务完成，准备收口进入下一 Slice 前 | 阻塞 Slice 标记 `done` 与下一 Sketch 细化 |
-| **A2** | `periodic_assess` | 连续完成 `N` 个原子任务（默认 `N = 4`，由 `runs.units_done_since_assess` 持久化计数，评估通过后清零）未执行过评估 | 下一次 `berry_step` 提醒并强制要求先跑评估 Workflow |
-| **A3** | `amendment_impact_assess` | `/berry amend` 执行 `reconcileAmendment` 后 | 阻塞恢复 `EXECUTING`，先核验修订波及面与剩余计划 |
-| **A4** | `recovery_assess` | 进程崩溃重启或 `PAUSED → resume` 后 | 确认 Git 现场与 SQLite 账本一致性后再派发新单元 |
-| **A5** | `manual_assess` | 人类主动执行 `/berry assess`（`/berry status` 恒为 0 LLM Token 瞬查，不带评估副作用） | 立即派发评估 Workflow 并返回结构化进度大盘 |
-| **A6** | `final_100pct_assess` | 准备宣称 100% 完工关闭 Run（`outcome = 'completed'`）前 | **硬门禁阻断**：无最新 `workflow` 评估回执且结论全绿，物理禁止关单 |
+| 编号 | 检查点 | 触发条件 | 默认执行模式 | 异常升档 / 宿主门禁行为 |
+| --- | --- | --- | --- | --- |
+| **A1** | `slice_closeout` | 当前 Slice 全部原子任务绿灯完成，准备收口或细化下一 Slice | **强制同步前台 LLM Workflow**（含对抗质询） | 阻塞 Slice 标 `done` 与下一 Sketch 细化 |
+| **A2** | `periodic` | `runs.units_done_since_assess >= N`（默认 `4`） | **`<50ms` 0-Token 确定性 SQLite+Git 门** | 若存在 `stale_by_ripple` / 异常重试 / 连续 ≥ 12 单元未跑 LLM，自动升档同步 LLM Workflow |
+| **A3** | `amendment` | 人类 `/berry amend` 执行 `reconcileAmendment` 后 | **`<50ms` 0-Token 确定性波及面门** | 若波及 ≥ 2 个 Slice 或核心公开契约，升档同步 LLM Workflow |
+| **A4** | `recovery` | 进程崩溃重启或 `PAUSED → resume` 后 | **`<50ms` 0-Token 确定性对账门**（保 `MTTR < 10s`） | 若检测工作树漂移或恢复冲突，升档同步 LLM Workflow |
+| **A5** | `manual` | 人类显式执行 `/berry assess`（`/berry status` 恒为 0-Token 瞬查） | **强制同步前台 LLM Workflow** | 返回定量进度大盘并落库回执 |
+| **A6** | `final_100pct` | 准备宣称 100% 完工关闭 Run（`outcome = 'completed'`）前 | **强制同步前台 LLM Workflow** | **硬门禁阻断**：无最新四重物理证明回执且全绿，物理禁止关单 |
 
-#### 三视角独立只读并发结构
+#### 合并后的双路正交只读并发结构（取代独立 Cross-Exam）
 
-每次进度评估强制通过 DSH 原生 `workflow` 工具并发运行 3 个**完全只读、与实现者上下文隔离**的审计 Agent，再汇总得出不可抵赖的定量进度 verdict：
+宿主先在 Layer 1 生成不可篡改的**确定性证据预检包**（SQLite 全量 `REQ/EDGE/NG/CLAR`、全部 `oracles` 状态/覆盖率、Diff Guard 结果、Living Reuse Catalog 与 `prior_rulings[]`），随后经 `workflowEngine.start()` 并发运行 **2 路完全只读、与实现者上下文隔离的正交审计 Agent**（多模型家族环境强制正交选型，单家族降级同家族隔离上下文）：
 
-1. **Auditor 1 — `requirement-100pct-auditor`（需求与澄清 100% 逐项对账官）**：
-   - 输入：原始目标 + SQLite 全量 `REQ / EDGE / NG / CLAR` + 当前 `git diff --stat` 与关键改动文件列表；
-   - 职责：逐条核对真实代码实现（而非听信任务摘要），给每条需求打标 `VERIFIED_100 | PARTIAL | MISSING | DRIFTED`，给出精确 `file:line` 证据与缺口说明。
-2. **Auditor 2 — `evidence-antislop-auditor`（证据与反屎山真伪核查官）**：
-   - 输入：SQLite `oracles` 表（状态、`proven_epoch`、`v8_diff_coverage`、`red_receipt_sha`）+ Diff Guard & 原生静态分析报告 + 测试文件变更；
-   - 职责：核查是否存在过时证据（`stale_by_ripple`）、**0 用例空集假绿**、假测试/空断言/过度 Mock、吞错/后门/安全红线退化、未清理的退役死代码，以及只读进度/模块设计投影中的**反黑洞双戳一致性**（禁向已盖戳节塞入裸 `- [ ]`）。
-3. **Auditor 3 — `architecture-frontier-auditor`（架构健康与前沿规划官）**：
-   - 输入：模块依赖变更、`arch-manifest.yaml`（若有）、`work_units` 剩余图、失败/重试记录与预算消耗；
-   - 职责：评估架构熵增趋势与可维护性、识别隐藏耦合风险、给出精确的下一阶段路由决策与补救任务清单。
+1. **Auditor 1 — `requirement-100pct-auditor`（需求与澄清 100% 逐项代码对账官）**：对照真实源码与测试，逐条给 `REQ/EDGE/CLAR` 打标 `VERIFIED_100 | PARTIAL | MISSING | DRIFTED`（严禁加百分号写成 `VERIFIED_100%`），并附真实磁盘 `file:line` 证据与精确缺口。
+2. **Auditor 2 — `evidence-architecture-examiner`（证据真伪、反屎山与架构对抗质询官）**：合并原 Cross-Exam 与架构/证据审计——核查 0 用例空集、假测试/弱断言、补丁异味、安全红线退化、跨 Slice 重复造轮子（对照 Living Reuse Catalog）、`plan_mandated_defects` 与架构熵增；修复轮严格实行 **Scope Freeze**（仅核验既有阻断项闭合与无新回归，禁追加风格偏好）。
 
 #### 强制评估返回 Schema
 
@@ -197,6 +191,7 @@ Version: 1.1.0
     "requirementAudit",
     "evidenceAudit",
     "architectureHealth",
+    "planMandatedDefects",
     "remediationTasks"
   ],
   "properties": {
@@ -237,13 +232,14 @@ Version: 1.1.0
     "architectureHealth": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["status", "entropyRisks", "specSyncNeeded"],
+      "required": ["status", "entropyRisks", "duplicatePrimitives"],
       "properties": {
         "status": { "type": "string", "enum": ["CLEAN", "WATCH", "DEGRADED"] },
         "entropyRisks": { "type": "array", "items": { "type": "string" } },
-        "specSyncNeeded": { "type": "array", "items": { "type": "string" } }
+        "duplicatePrimitives": { "type": "array", "items": { "type": "string" } }
       }
     },
+    "planMandatedDefects": { "type": "array", "items": { "type": "string" } },
     "remediationTasks": {
       "type": "array",
       "items": {
@@ -264,48 +260,33 @@ Version: 1.1.0
 
 ---
 
-## 四、宿主物理防绕过机制与 DSH 能力降级
+## 四、Anti-Shell-Workflow 四重物理证明与熔断闭环
 
-### 4.1 不可伪造的 Workflow 评估回执账本
+### 4.1 宿主四重物理证明（`AttestationEnvelope`）
 
-为了彻底杜绝模型在长跑中偷懒用一段文字假装“我已经评估完进度了”，宿主在 Layer 2 (`packages/dsh-host/src/bridges/workflow-assess-gate.ts`) 执行**确定性被动记账**：
+`packages/dsh-host/src/bridges/workflow-assess-gate.ts` 对宿主直调 `workflowEngine.start()` 的返回体执行四道不可绕过的确定性核验，任一失配立即拒收并返回 `SHELL_WORKFLOW_REJECTED`：
 
-1. **被动捕获（支持前台与后台 `workflow`）**：在 `tools/post-execute` 监听 `toolName === 'workflow'` 的同步返回；若以 `run_in_background: true` 启动，记录 `job_id → workflow_meta` 映射并在 `toolName === 'job_output'` 返回终态结果时提取同一返回体完成记账：
-   - 校验 `meta.name` 匹配 `ultracode-preflight-discovery` 或 `ultracode-progress-assessment`；
-   - 校验执行成功且返回体通过对应 Zod Schema 校验；
-   - 若为 `ultracode-progress-assessment`，宿主在 `BEGIN IMMEDIATE` 事务中原子写入：
-     - `runs.last_assess_workflow_id = <executionId>`
-     - `runs.last_assess_epoch = runs.workspace_tree_epoch`（当前真实工作树代次）
-     - `runs.last_assess_verdict = result.verdict`
-     - `runs.units_done_since_assess = 0`（周期计数清零）
-     - `events(kind = 'assessment', payload_json = result)`
-2. **最终 100% 关单物理充要条件（UltraCode 模式专属加强）**：
-   在原有五大不变量基础上，额外叠加 **3 条物理硬条件**：
-   - `runs.ultracode_clarified === 1`；
-   - `runs.last_assess_epoch >= runs.workspace_tree_epoch`（评估后未再发生任何未经复评的代码改动）；
-   - `runs.last_assess_verdict === 'READY_FOR_100PCT_CLOSEOUT'` 且所有 `requirementAudit[*].status === 'VERIFIED_100'`、`evidenceAudit.allOraclesProvenAndFresh === true`、`evidenceAudit.antiSlopClean === true`、`architectureHealth.status !== 'DEGRADED'`、`remediationTasks.length === 0`。
-   - **任一不满足**：`berry_step(action='close')` 返回 `isError` + 精确欠账清单；`tools/pre-execute` 对 `update_goal(action='complete')` 返回 `{ kind: 'deny', code: 'ULTRACODE_ASSESSMENT_REQUIRED' }`。
-3. **自动返工闭环与防死循环熔断**：
-   - 当进度评估返回 `REMEDIATION_REQUIRED` 且 `remediationTasks.length > 0` 时，宿主递增 `runs.remediation_rounds` 并将 `remediationTasks` 注入 `work_units` 队列，状态机继续留在 `EXECUTING`；
-   - **跨轮防死循环熔断**：若 `runs.remediation_rounds >= maxRemediationRounds`（默认 `3`），或连续两轮评估产出完全相同的未闭合 `(reqId, gap)` 结构化签名，立即终止自动返工并经边 #10 切入 `PAUSED`（`verdict = PAUSE_FOR_HUMAN`），交由人类裁决；若评估通过（`CONTINUE`/`REFINE_NEXT_SLICE`），`remediation_rounds` 归零。
-4. **检测器自检覆盖（`berrycode selftest`）**：
-   - `workflow-assess-gate` 纳入 `berrycode selftest` 合成坏样例矩阵：构造「存在代码变更但 `last_assess_epoch < workspace_tree_epoch`」「跳过 `workflow` 直接调用 `berry_step(close)` / `update_goal(complete)`」「评估结果含 `PARTIAL` 项」三类反例，验证必须 100% 物理拦截，防止防绕过门禁在重构中静默变哑。
+1. **P1 真实只读子代理数证明**：宿主核验 `run.agentsStarted >= 2`（预研阶段 `>= 3`），且所有子代理全程受宿主自动继承的只读 `tools.guard` 约束、零写盘违规。
+2. **P2 真实只读取证工具证明**：宿主从 `session/event` 轨迹核验各审计子代理真实调用过只读文件/检索工具（`read`/`grep`/`glob` 等）读取代码库，拒绝纯靠记忆口嗨的空壳返回。
+3. **P3 SQLite 真相交叉覆写合成 `verdict`**：由 `@berrycode/core#verifyAssessmentTruth` 独立校验——`requirementAudit` 必须 100% 覆盖 SQLite 全部活跃 `REQ/EDGE/CLAR`（杜绝空数组真空通过）；凡 SQLite 中存在未 `proven` / 过期 `dirty_epoch > proven_epoch` Oracle，或任一条需求非 `VERIFIED_100`，或存在 `planMandatedDefects`/`remediationTasks`，**宿主无条件覆写 `verdict` 为 `REMEDIATION_REQUIRED`**，绝不盲信 LLM 输出的 `READY_FOR_100PCT_CLOSEOUT`。
+4. **P4 磁盘 `file:line` 真实存在性核验**：宿主同步检查每条 `VERIFIED_100` 声明的 `evidenceRef`（`path:line`）对应文件在磁盘真实存在且行号在有效范围内，封杀幻觉路径（如 `src/ghost.ts:999`）。
 
-### 4.2 DSH 能力探测与优雅降级
+### 4.2 最终 100% 关单硬条件、防死循环熔断与双戳对齐
 
-通过 `DshHostCapabilities` 探测当前 DSH Profile 是否可用原生 `workflow` 与 `ask_user_question`：
+- **100% 关单硬条件**：`runs.ultracode_clarified === 1`、`runs.last_assess_epoch >= runs.workspace_tree_epoch`、`runs.last_assess_verdict === 'READY_FOR_100PCT_CLOSEOUT'`，且经四重物理证明全绿；否则 `berry_step(close)` 返回 `ULTRACODE_ASSESSMENT_REQUIRED`、`tools/pre-execute` 对 `update_goal(complete)` 返回 `deny`。
+- **A2 周期计数与跨轮返工防死循环**：
+  - 每次原子任务绿灯合入递增 `runs.units_done_since_assess`（评估通过后清零）；
+  - 评估返回 `REMEDIATION_REQUIRED` 时计算规范化指纹 `gapSignature = sha256(sorted(reqId + ':' + status + ':' + normalizedGap))` 并递增 `runs.remediation_rounds`；若 `remediation_rounds >= maxRemediationRounds`（默认 `3`）或与上轮 `gapSignature` 完全相同，立即经 FSM 边 #10 切入 `PAUSED`（`PAUSE_FOR_HUMAN`）交由人类裁决；评估通过时 `remediation_rounds` 清零。
+- **Curia 2.6 原版双戳对齐**：凡落盘模块 `design.md` 的验收记录，严格使用 Curia 原版双戳（`> Verified: yyyy-mm-dd · <commit> · N/N · tests M` 与 `> Quality reviewed: workflow:<runId> <摘要>`，规范见 [`.agents/README.md`](../.agents/README.md)）；仓外战报导出见 [engines/design.md](../.agents/plans/engines/design.md)。
 
-| 依赖能力 | 标准 DSH 路径（默认） | 精简/旧版 Profile 优雅降级 |
-| --- | --- | --- |
-| **原生 `workflow` 工具** | 强制校验 `toolName === 'workflow'` 的真实回执 | 若当前 Profile 未加载 `dsh-tool-workflow`，记录显式降级标识并自动改由宿主并发拉起 3 个只读隔离 `ctx.subagents.startActivation` 签发等效评估回执（**绝不退化为主控自评**） |
-| **原生 `ask_user_question`** | 将 `blockingQuestions` 一次性转为交互式选项卡片 | 缺失时由宿主渲染单次结构化编号选择题文本，等待用户单次回复后锁盘 |
-| **原生 `ctx.goals`** | 唯一由 `ctx.goals` 驱动跨轮全自动推进直到 100% 闭环 | 缺失时启用内置轻量 `agent.followup` 续跑器 |
+### 4.3 DSH 能力探测与优雅降级
+
+- **Preset 作用域动态探测**：按当前会话 `agent` 探测 `ctx.get('workflowEngine') ?? ctx.get('agentPresets')?.serviceFor(agent, 'workflowEngine')`（不依赖顶层无参缓存）；若精简 Profile 无 `workflowEngine`，自动降级为宿主并发拉起等价数量的只读隔离 `ctx.subagents.startActivation` 并执行同一四重物理证明，绝不退化为主控自评。
+- **原生 `ask_user_question`**：缺失时渲染单次结构化编号选项文本等待人类单次回复；`mode: 'timed'` 下显式处理 pending 态直到收敛。
+- **原生 `ctx.goals`**：缺失时启用内置轻量 `agent.followup` 续跑器。
 
 ---
 
-## 五、对主架构预算的影响核算
+## 五、预算归属
 
-- **状态机**：保持 **5 态 14 边**（`SCOPING` 内含 Stage 0/1，`VERIFYING` 内含 Stage 3，由边 #3 与边 #9 覆盖预研暂停与 Slice 评估后直接细化）；
-- **SQLite 表**：保持 **6 + 1 表**（全部列定义唯一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5.1，本文不双写 DDL）；
-- **模型工具与技能**：保持 **≤ 3 个单向锁存工具**（复用 DSH 原生 `workflow` 与 `ask_user_question`）与 **≤ 4 个按需 Skill**（UltraCode 预研/澄清协议并入 `berry-scope`，3 路进度评估协议并入 `berry-review`）；
-- **新增代码体量**：~400 LOC（`workflow-assess-gate.ts` + 两个 Workflow 模板与 Schema 校验器），计入 M2 预算（2,400 LOC），总核心生产代码仍严格 **≤ 7,500 LOC**。
+UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill、核心总生产源码 ≤ 7,200 LOC）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。

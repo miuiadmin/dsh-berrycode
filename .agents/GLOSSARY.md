@@ -54,9 +54,9 @@
 
 **UltraCode（旗舰全自动模式）**：T3 档位协议——前置 `Pre-Flight Discovery Workflow` 深研与一次性澄清、100% 闭环执行、检查点强制 `Progress Assessment Workflow` 与宿主物理防绕过回执；权威契约见 [ULTRACODE_SPEC.md](../docs/ULTRACODE_SPEC.md)。_Avoid_: 马拉松脚本、死循环模式
 
-**不可变裁判树（immutable judge tree）**：VERIFYING 阶段由宿主基于「基线提交 + 已批测试与变更 + 当前生产代码 Diff」构造的隔离验证工作树，用于实跑白名单测试命令并执行空集必红判定。_Avoid_: 临时测试目录、沙盒拷贝
+**传递式测试底座闭包（Transitive Test Base Closure）**：原地验证时锁定的不可变集合，包含锁定测试文件、`package.json`、`tsconfig*.json`、测试/构建配置及其 `setupFiles`/`globalSetup`、祖先目录 `conftest.py`、`.env*`、静态 `import/require` 可达 helper/fixture、lockfile 与 runner 关键入口哈希，替代核心独立裁判树 Worktree。_Avoid_: 独立裁判树 Worktree、沙盒拷贝
 
-**单写者整合门（Single-Writer Integration Gate）**：多槽位并行产出合并回主干时的唯一串口——按 `rebase onto HEAD → 增量验证 → fast-forward` 顺序提交，防止语义编译污染。_Avoid_: 合并脚本、并发锁
+**单写者整合门（Single-Writer Integration Gate）**：可选并发扩展 `dsh-berrycode-parallel` 启用多槽位并行产出合并回主干时的唯一串口——按 `rebase onto HEAD → 增量验证 → fast-forward` 顺序提交；核心单工作树串行主路径零需此机制。_Avoid_: 合并脚本、并发锁
 
 **Requirement-to-Proof 覆盖图**：将需求（`REQ-*`）、边界（`EDGE-*`）、非目标（`NG-*`）、澄清拍板（`CLAR-*`）映射到原子单元与验收 Oracle 的结构化依赖图；需求修订时由 `reconcileAmendment` 原子事务级联更新。_Avoid_: 需求清单、任务表
 
@@ -80,4 +80,10 @@
 
 **三阶梯修复（R1–R3）**：验证失败后的收敛自救路径——`R1` 原上下文定向修复 → `R2` 销毁原上下文派发 Fresh Subagent 换根因/升档修复 → `R3` 熔断进入 `PAUSED` 并将 DAG 下游标为 `blocked_by_upstream`。_Avoid_: 无限重试、5 轮修复环
 
-**检测器自检律（berrycode selftest）**：零活树读写、基于合成好/坏夹具的子进程自检模式，覆盖防火墙、Diff Guard、0 用例拦截与 `workflow-assess-gate`，任一守卫变哑即红。_Avoid_: 单元测试套件
+**检测器自检律（berrycode selftest）**：零活树读写、基于合成好/坏夹具的子进程 12 腿自检模式，覆盖仓外控制面哨兵、加固 Git、硬链接拦截、Diff Guard、0 用例拦截与 `workflow-assess-gate`，任一守卫变哑即红。_Avoid_: 单元测试套件
+
+**仓外控制面（Externalized Control Plane）**：位于 `$DSH_HOME/berrycode/repos/<sha256(realpath(git-common-dir)).slice(0,16)>/`（`0700`/`0600`）的宿主独占 SQLite、日志与导出目录，目标仓库零点文件污染。_Avoid_: `.dsh/berrycode/`
+
+**四重物理证明（Anti-Shell-Workflow Attestation）**：宿主直调 `workflowEngine.start()` 后对 UltraCode 预研/评估结果实施的确定性验收——真实只读子代理数、真实只读取证工具数、SQLite 真相覆写合成 `verdict`、磁盘 `file:line` 真实存在性，未通过返回 `SHELL_WORKFLOW_REJECTED`。_Avoid_: Prompt 自检
+
+**活体公共原语目录（Living Reuse Catalog）**：由 `context-prewarmer.ts` 从绿灯合入提取的新增公开导出符号登记至 `ledger_notes(kind='shared_primitive')`，并在 Slice 细化时冻结编译进 L1 前缀（≤ 1.2KB）供同 Slice Fresh Subagent 复用，防止跨 Slice 重复造轮子。_Avoid_: 代码地图、向量库

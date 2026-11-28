@@ -3,66 +3,66 @@
 Type: spec
 Status: active
 Updated: 2026-11-28
-Version: 1.0.0
+Version: 1.1.0
 
-一句话说明：定义 Layer 1（`@berrycode/engines`）零 DSH 依赖的 SQLite 存储与会话锁、临时索引 Post-Bash 真理对账、不可变裁判树与 Monorepo 依赖复用、多语言覆盖率降级、Curia 取代链读取及 `selftest` 合成夹具引擎。
+一句话说明：定义 Layer 1（`@berrycode/engines`，≤ 2,950 LOC）零 DSH 依赖的仓外防篡改 SQLite 与在线迁移器、O(dirty) 全非只读工具对账与加固 Git、传递式测试底座闭包原地验证、崩溃取证、零 LLM 上下文预热、仓外战报导出与 12 腿 `selftest`。
 
 ## 背景
 
-`packages/engines` 承接全部确定性 I/O 与验证逻辑（总预算 ≤ 2,700 LOC），仅依赖 `@berrycode/core` 与 Node 22+ 原生模块（`node:sqlite` 延迟动态导入）。本规格关闭审计项 P0-02、P0-06、P0-07、P0-08、P0-09、P1-07。
+`packages/engines` 是 Layer 1 底层执行协议的唯一权威归属（DDL 与上位不变量见 [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) §4–§5）。v1.1.0 吸收二轮对抗审计核心升维：状态库物理迁出仓外并配 RAM 哨兵 fail-closed、废弃全仓冷临时索引改用 O(dirty) 毫秒引擎、砍掉极脆的核心独立裁判树 Worktree 改为传递测试闭包原地验证、新增 `sqlite-migrations`、`forensics`、`context-prewarmer`、`flight-exporter` 与 12 腿 `selftest`。
 
 ## 范围
 
-- 包含：`sqlite-store.ts`、`git-workspace.ts`、`diff-guard.ts`、`native-analyzers.ts`、`judge-runner.ts`、`selftest.ts`。
-- 不包含：Cordis 生命周期钩子、Zod 工具注册与 React 客户端（归属 [dsh-host](../dsh-host/design.md)）。
+- 包含：`sqlite-store.ts`、`sqlite-migrations.ts`、`git-workspace.ts`、`diff-guard.ts`、`native-analyzers.ts`、`judge-runner.ts`、`forensics.ts`、`context-prewarmer.ts`、`flight-exporter.ts`、`selftest.ts`。
+- 不包含：并发多槽 Worktree 池（外置 `dsh-berrycode-parallel`，仅通过 `WorkspaceSlotPort` 对接）、`.berrycode/test-env.yaml` 多服务编排（延后至可选扩展）、Cordis 钩子（归属 [dsh-host](../dsh-host/design.md)）。
 
 ## 契约
 
-### 1. SQLite 存储、并发会话锁与自动排除（`sqlite-store.ts`）
+### 1. 仓外防篡改存储与在线迁移器（`sqlite-store.ts`、`sqlite-migrations.ts`）
 
-- 建表脚本唯一权威在 [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) §5.1（含 `PRAGMA busy_timeout = 5000`、`CHECK (col IS NULL OR col IN (...))` 与 3 条 `ledger_notes_fts` 同步触发器）。
-- 单仓单活跃 Run 会话锁：同一 `workspace_root` 同时最多允许 1 条 `state !== 'IDLE'` 的 Run；其他 DSH 窗口访问同一仓库时：
-  - 若 `owner_session_id === currentSessionId`：正常续接；
-  - 若不同会话且 `lease_expires_at > now` 且 `process.kill(owner_pid, 0)` 存活：另一窗口强制只读（T0/T1 不受阻塞，`/berry` 与 `/berry ultracode` 返回 `RUN_LOCKED_BY_OTHER_SESSION`）；
-  - 若原进程已死或租约过期：允许显式 `/berry resume` 原子接管并刷新 `owner_session_id`、`owner_pid`、`lease_expires_at`（默认 5 分钟心跳续租）。
-- 目标业务仓排除初始化：首次为目标仓创建 `.dsh/berrycode/state.db` 时，幂等向 `<repo>/.git/info/exclude` 追加 `.dsh/berrycode/`（绝不擅自改写用户仓库提交的 `.gitignore`），防止 SQLite WAL 文件触发 R1 控制面越界误报。
+- 物理路径：`$DSH_HOME/berrycode/repos/<sha256(realpath(git-common-dir)).slice(0,16)>/state.db`（目录权限 `0700`、文件 `0600`），目标仓库零 `.dsh/berrycode/` 与零 `.git/info/exclude` 写入。
+- 短同步事务与 RAM 哨兵（严禁跨 `await` 持写锁）：全部读写在极短同步 `BEGIN IMMEDIATE` 事务中完成；宿主在 RAM 维护预期三元组 `(ino, PRAGMA data_version, criticalTableSha256)`，每次非只读工具结束后与状态跃迁前强制比对——任何外部篡改导致失配立即 fail-closed 返回 `CONTROL_PLANE_TAMPERED` 切入 `PAUSED`，绝不信任被篡改的磁盘库。
+- 单仓单活跃 Run 租约锁：同仓其他会话在原 `owner_pid` 存活且 `lease_expires_at > now` 时只读降级（返回 `RUN_LOCKED_BY_OTHER_SESSION`）；原进程死亡或租约过期后允许 `/berry resume` 原子接管。
+- 在线迁移器（`sqlite-migrations.ts`）：按 `PRAGMA user_version` 顺序执行幂等迁移；若磁盘 `user_version > CODE_SCHEMA_VERSION` 立即拒写并返回 `SCHEMA_VERSION_TOO_NEW`；升级前先 WAL checkpoint 并留存最近 3 份 `.bak` 备份，表结构变更采用 SQLite 12 步建表重建 + `PRAGMA foreign_key_check` 校验。
 
-### 2. 临时索引 Post-Bash 工作树真理对账与后台边界（`git-workspace.ts`）
+### 2. O(dirty) 全非只读工具对账、加固 Git 与无损崩溃取证（`git-workspace.ts`、`forensics.ts`）
 
-- 写前快照协议：每次前台 `bash` 执行前，在系统临时目录创建一次性 `GIT_INDEX_FILE`，执行 `git read-tree HEAD && git add -A -- ':!.dsh/berrycode'` 后取 `preTreeSha = git write-tree`，随即删除临时索引文件；全过程零修改用户真实 `.git/index`，精准覆盖已暂存、未暂存与合法未跟踪文件。
-- 写后对账与物理回滚：前台 `bash` 完成后以同一临时索引方式计算 `postTreeSha`，比对 `git diff-tree --name-status -r preTreeSha postTreeSha`：
-  - 若任一变更路径命中受保护集合（`.dsh/berrycode/**`、活跃 `NG-*` 禁区、未豁免的 `locked_test_paths`，所有路径先按「上溯最近存在祖先再 `realpath` + Git 顶层边界」验证）：对 `A`（新增未跟踪）路径执行物理删除，对 `M/D` 路径执行 `git checkout preTreeSha -- <path>` 精确还原至本次 `bash` 前字节，并返回 `FirewallBlockError`；
-  - 凡存在合法变更路径：原子递增 `runs.workspace_tree_epoch`，查询 `dep_index` 更新命中 Oracle 的 `dirty_epoch = workspace_tree_epoch` 与 `proof_status = 'stale_by_ripple'`。
-- 并发与后台 `bash` 边界：同一 Run 的前台写工具与 `bash` 在写锁上串行化；若工具调用含 `run_in_background: true`，登记活跃后台句柄，在进入 `VERIFYING` 或 `integrateToMain` 前强制执行一次全工作树真理对账，捕获后台进程在 `post-execute` 之后落盘的任何变更或越界写入。
+- **全量加固 Git（`execHardenedGit`）**：全部内部 Git 子进程强制附加 `--no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null -c diff.external= --no-ext-diff --no-textconv`，并实行子进程环境变量白名单脱敏（剔除密钥类变量）。
+- **O(dirty) 毫秒对账（15–80ms，零写 `.git/objects`）**：
+  - 派发前（仅在 `tools/execute` around-dispatch 登记）：运行 `git --no-optional-locks status --porcelain=v2 -z` 取得当前脏文件集合，仅对脏文件（按 `(mtimeMs, size)` 缓存且单文件上限 10MB）与受保护闭包（登记 `(dev, ino)` 并校验 `stat.nlink === 1` 封杀 POSIX 硬链接）做选择性内存/仓外预镜像，同时计算 `<3ms` Git Control-Plane Digest（`HEAD`/refs/`.git/config`/`.git/hooks` 列表）；
+  - 派发后（无条件执行，不受 `isError` 影响）：重跑 `status --porcelain=v2 -z` 与 Control-Plane Digest 比对——若检出越界触碰敏感路径/Non-Goal/传递测试闭包/Git 控制面或 `nlink !== 1`，删除越界新建未跟踪文件并按预镜像精确还原既有文件，返回 `FIREWALL_BLOCKED`；凡合法写入即递增 `workspace_tree_epoch` 并同步更新命中 `oracles.dirty_epoch` 与 `proof_status = 'stale_by_ripple'`。
+- **无损崩溃恢复与脱敏取证（`forensics.ts`）**：
+  - 提交前向 `runs.pending_integration_tree_sha` 预登记预期树哈希，防伪造 Trailer 欺骗恢复前滚；
+  - 崩溃重启先清死 PID `.git/*.lock`，将脏工作区零拷贝快照至 `refs/berrycode/crash/<run>/<ts>`（绝不 `git reset --hard` 移动用户分支 HEAD 或销毁 Run 前人类 WIP），再按校验通过的绿灯提交树精确还原受管文件；
+  - 日志采用环形落盘（单文件保留首 16KB + 尾 64KB，目录 50MB LRU），取证使用末尾 4KB seek 读取并强制经凭据正则脱敏后生成 `RecoveryBriefing`（≤ 1,536 B）。
 
-### 3. 不可变裁判树与 Monorepo 依赖复用协议（`judge-runner.ts`）
+### 3. 传递式测试底座闭包原地验证与 Flaky 鉴伪（`judge-runner.ts`）
 
-- 物理载体：复用预热 Worktree 槽位池（位于 `.dsh/berrycode/worktrees/slot-0` 与 `slot-1`，固定上限 ≤ 2，已纳入 `.git/info/exclude`），或单槽模式下使用只读裁判槽位 `.dsh/berrycode/worktrees/judge`。
-- 依赖目录零拷贝复用：创建裁判树后，按生态探测主仓依赖目录（`node_modules`、各子包 `packages/*/node_modules`、`.venv`、共享 `CARGO_TARGET_DIR` / `GOMODCACHE` 环境变量），采用只读符号链接或环境变量指向主仓依赖，避免百兆级重复安装导致 `ENOSPC`。
-- Lockfile 变动刷新：若本次生产 Diff 触及 `package.json`、`pnpm-lock.yaml`、`package-lock.json`、`pyproject.toml`、`Cargo.toml`、`go.mod`，跳过只读软链复用，在裁判槽位执行仓内锁定安装命令（如 `pnpm install --frozen-lockfile --offline` 优先）后再跑 Oracle。
-- 精确叠加规则：裁判树先 `git reset --hard <base_commit_sha>`，随后仅叠加两类补丁——① 本 Run 已批准的测试文件（含新立项并签发 Red Receipt 的验收测试）；② 当前单元的生产代码 Diff（剥离任何未豁免的锁定测试修改）。若叠加出现冲突，直接判 `ORACLE_APPLY_CONFLICT` 回退 `EXECUTING`。
-- 空集必红铁律：解析测试框架输出或结构化报告（Vitest/Jest/Node test/pytest/cargo test/go test），若实测运行用例数为 `0`（即使进程退出码为 `0`），一律强制判定 `proof_status = 'failed'`，错误类记为 `ZERO_TESTS_EXECUTED`。
+- **传递式测试底座闭包冻结**：Oracle 锁盘时静态计算并持久化 `oracles.locked_closure_hashes_json`，覆盖：锁定测试文件、`package.json`、`tsconfig*.json`、测试/构建配置及其声明的 `setupFiles`/`globalSetup`、祖先目录自动加载的 `conftest.py`、`.env*`、lockfile、静态 `import/require` 可达 helper/fixture 以及测试 runner 关键入口/dist 文件哈希；原地运行前逐项复核哈希一致，且核验源码/测试目录无未登记的未跟踪遮蔽文件。
+- **严格 `argv` 白名单与机器报告 0 用例必红**：拒绝 `node -e`、`sh -c` 与 `--passWithNoTests` 等逃逸参数；宿主按框架自动附加机器报告参数（Vitest/Jest `--reporter=json`、pytest `--junitxml`、Go `-json`、Cargo `--message-format=json`），强制断言 `passed >= 1 && failed === 0 && skipped === 0`（运行用例为 0 一律判 `ZERO_TESTS_EXECUTED`）。
+- **前置构建、进程组强回收与防 TOCTOU**：识别仓内 build-before-test 拓扑自动前置构建；测试进程以 `detached: true` 启动并配 `bind(0)` 动态端口环境变量，超时或结束一律按 `-pgid` 强杀整组孤儿进程；`submit_unit` 冻结 `candidateTreeDigest`，验证完成后与合入前复核零漂移（防 `nohup` TOCTOU）。
+- **统一覆盖率与自动回填 `dep_index`**：Node 挂 `NODE_V8_COVERAGE`，其他生态走统一 40 LOC LCOV 解析器（无覆盖率工具记 `NULL` 豁免），并将本次测试覆盖到的真实源码路径自动回填 `dep_index`。
+- **2 探针确定性 Flaky 鉴伪**：命中 `SUSPECTED_FLAKE` 时执行单用例隔离重跑 + 影响面/基线对照，按 [core/design.md](../core/design.md) 3 桶规则分诊。
 
-### 4. 非 JS/TS 语言覆盖率降级与 Diff Guard / Curia 集成（`diff-guard.ts`、`native-analyzers.ts`）
+### 4. Diff Guard、原生分析器、上下文预热与战报导出
 
-- Rung 5 覆盖率分层策略：
-  - Node / JS / TS 生产改动：挂载 `NODE_V8_COVERAGE` 统计本次 `git diff` 新增生产行覆盖率，阈值默认 `>= 0.80`（豁免 `.d.ts` 与纯类型导出文件）；
-  - Python / Go / Rust 生产改动：优先探测仓内 `pytest --cov` / `go test -coverprofile` / `cargo llvm-cov`，若可用则按同样 80% 新增行阈值校验；若目标仓未安装对应覆盖率工具，或改动全为配置/SQL/Shell/文档，`v8_diff_coverage` 显式记 `NULL` 并在 I3 闭环中豁免覆盖率门槛（同时在验证回执标注 `coverage_mode: 'exempt_unsupported_runtime'`）。
-- 原生分析与 Curia 取代链感知：`native-analyzers.ts` 自动探测并运行仓内 `tsc --noEmit --incremental`、`oxlint`/`biome`/`eslint`、`ruff`、`cargo clippy`；若目标仓存在 `.agents/tools/check-docs.mjs`，自动挂接 `--strict` 校验文档树；内置轻量化 Curia 头块读取函数 `resolveCuriaDocument(path)`（≤ 60 LOC），遇 `Status: superseded` 沿 `Superseded-by:` 最多 16 跳解析到现行终点供 UltraCode 调研消费。
+- **`diff-guard.ts`（<100ms）**：拦截空 `catch`、无因 `as any`/`@ts-ignore`、生产环境测试嗅探后门（`VITEST/JEST/NODE_ENV/process.argv/import.meta.vitest/globalThis.expect/process.exit(0)`）、安全关键路径净删校验、跳测/永真断言（`xit`/`it.todo`/`xfail`/`t.Skip`/`#[ignore]`）及新增私钥/Token 前缀。
+- **`native-analyzers.ts`**：自动调用仓内 `tsc`/`oxlint`/`biome`/`eslint`/`ruff`/`cargo clippy` 与 `.agents/tools/check-docs.mjs --strict`（存在即启用，含退役残余引用校验）。
+- **`context-prewarmer.ts`（<80ms，0 LLM）**：绿灯合入提取新增公开导出符号登记 `ledger_notes(kind='shared_primitive')`；Slice `refine_sketch` 冻结编译 Living Reuse Catalog（≤1.2KB）；派发 Fresh Subagent 时组装四路预热包（≤2.2KB：Wave 0/邻域导出签名 + `git log` 共变文件 + FTS5 债/决策 + Curia 头块/取代链解析后的现行标准指针）。
+- **`flight-exporter.ts`（<50ms，0 LLM）**：只读编译 SQLite + Git Trailer 输出仓外 `exports/<runId>.{md,json}`；显式 `--write-curia` 输出严格通过 `check-docs.mjs --strict` 的 Curia `research/` 复盘报告与决策笔记草稿。
 
-### 5. 检测器自检引擎（`selftest.ts`）
+### 5. 12 腿检测器自检引擎（`selftest.ts`）
 
-- 执行入口：`berrycode selftest`（CLI）与 `/berry selftest`（DSH 命令）。
-- 零活树读写：在 `os.tmpdir()` 构造合成临时 Git 仓，依次验证 6 条必红坏样例与 2 条必绿好样例——① `diff-guard` 放行合法改动、必拦 `process.env.VITEST` 后门与空 `catch`；② `firewall` 必拦 `.dsh/berrycode/**` 与 symlink 逃逸路径；③ `git-workspace` 必拦 `bash` 偷改锁定测试并精准还原；④ `judge-runner` 必拦 0 用例空集（退出码 0 仍判 `failed`）；⑤ `sqlite-store` 必拦非法 `outcome`/`last_assess_verdict` 并验通 FTS5 增删改检索；⑥ `workflow-assess-gate` 必拦跳过 `workflow` 评估关单。任一腿失败退出码 1。
+零活树读写，在 `os.tmpdir()` 合成临时 Git 仓执行 12 腿必绿/必红自检：① 合法提交全绿；② `diff-guard` 拦 `process.env.VITEST` / `globalThis.expect` / 空 `catch` / 私钥前缀；③ R1 拦仓外控制面与 `.env` 凭据路径；④ R2 拦 symlink 逃逸与嵌套子模块；⑤ R4 拦 POSIX 硬链接穿透锁定测试；⑥ 外部 `sqlite3` 改库触发 RAM `data_version` 哨兵 fail-closed；⑦ `git config diff.external=/bin/true` 被 `execHardenedGit` 挡下；⑧ 写盘后抛错仍被 `tools/execute` 无条件对账回滚；⑨ `judge-runner` 拦 0 用例空集与测试 helper 篡改；⑩ SQLite 拦非法 `outcome`/`last_assess_verdict` 并验通 `v1→v2` 迁移与高版本拒写；⑪ `workflow-assess-gate` 拦 0 子代理空壳评估与幻觉 `src/ghost.ts:999`；⑫ `flight-exporter --write-curia` 产出通过 Curia `--strict`。
 
 ## 验收标准
 
-- [ ] `sqlite-store.ts` 单测覆盖全部 6+1 表 DDL、非法枚举拒绝、FTS5 同步触发器与跨窗口会话锁抢占
-- [ ] `git-workspace.ts` 单测覆盖临时 `GIT_INDEX_FILE` 快照不污染真实 `.git/index`、越界新建未跟踪文件删除、已有文件精确还原与 `.git/info/exclude` 幂等注册
-- [ ] `judge-runner.ts` 单测覆盖依赖软链复用、lockfile 变动检测、0 用例空集必红与非 JS/TS 语言覆盖率 `NULL` 豁免
-- [ ] `diff-guard.ts` 与 `native-analyzers.ts` 单测覆盖补丁异味拦截、安全红线防跌落与 Curia `Superseded-by` 多跳终点解析
-- [ ] `selftest.ts` 独立子进程运行全 8 腿通过，且故意破坏任一守卫逻辑时自检必报红
+- [ ] `sqlite-store.ts` 与 `sqlite-migrations.ts` 单测覆盖仓外建库权限、RAM 哨兵外部篡改必捕、FTS5 同步触发器与 `v1→v2` 无损迁移及高版本拒写
+- [ ] `git-workspace.ts` 与 `forensics.ts` 单测覆盖 O(dirty) 对账 10 万文件级延迟、POSIX 硬链接拦截、`execHardenedGit` 免疫 `diff.external` 与无损保留 WIP 恢复 + 凭据脱敏
+- [ ] `judge-runner.ts` 单测覆盖传递测试闭包锁定（含 `setupFiles`/`conftest.py`）、机器报告 0 用例必红、`pgid` 孤儿强杀、V8/LCOV 回填 `dep_index` 与 2 探针 Flaky 鉴伪
+- [ ] `context-prewarmer.ts` 与 `flight-exporter.ts` 单测覆盖 L1 复用目录 ≤1.2KB、预热包 ≤2.2KB、Curia 取代链解析与 `--write-curia` 通过 `check-docs.mjs --strict`
+- [ ] `selftest.ts` 独立子进程 12 腿全绿，故意破坏任一守卫逻辑时自检必报红
 
 ## 适用边界
 
-本引擎假定目标工作区位于本地 POSIX 文件系统且已安装 `git`；无 Git 目录的只读/纯静态检查通过 CLI 降级模式运行，不提供裁判树与 Post-Bash 回滚。
+本引擎面向 POSIX 本地 Git 仓库；无 Git 目录的纯静态检查由 CLI 延迟导入降级运行，不提供 O(dirty) 对账与崩溃 ref 快照。

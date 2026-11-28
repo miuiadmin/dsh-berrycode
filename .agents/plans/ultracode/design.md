@@ -1,9 +1,12 @@
 # ultracode（T3 全自动旗舰模式与强制 Workflow 门禁）总体设计
 
 Type: spec
-Status: active
+Status: superseded
 Updated: 2026-11-28
 Version: 1.0.0
+Superseded-by: [ULTRACODE_SPEC.md](../../../docs/ULTRACODE_SPEC.md)
+
+> **已取代说明**：本文件作为早期分拆草稿已于 v1.2.0 退役并保留原样供历史溯源——UltraCode 唯一权威协议标准见 [ULTRACODE_SPEC.md](../../../docs/ULTRACODE_SPEC.md)（`v1.2.0`），宿主侧 `workflow-assess-gate.ts` 与 `workflow-templates.ts` 代码设计已合并归入 [dsh-host/design.md](../dsh-host/design.md)（`v1.1.0`），裁决依据见 [2026-11-28-architecture-v1-2-resilience-upgrade.md](../../notes/implemented/2026-11-28-architecture-v1-2-resilience-upgrade.md)。
 
 一句话说明：定义 T3 UltraCode 模式的宿主编排协议、`workflow-assess-gate.ts` 前后台回执捕获、跨轮返工防死循环熔断、Curia 取代链读取与原版双戳对齐细则。
 

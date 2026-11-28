@@ -3,28 +3,29 @@
 Type: spec
 Status: active
 Updated: 2026-11-28
-Version: 1.0.0
+Version: 1.1.0
 
-一句话说明：定义 Layer 0（`@berrycode/core`）零 I/O、零外部依赖的完整领域类型、5 态 14 边状态机、四档分类与微胶囊编译、覆盖图修订规划及 Red Receipt 豁免契约。
+一句话说明：定义 Layer 0（`@berrycode/core`，≤ 1,900 LOC）零 I/O、零外部依赖的全部领域值对象、5 态 14 边状态机、覆盖图与真相校验、风险分级模型路由、R1–R4 防火墙及 3 桶 Flaky 故障归约器。
 
 ## 背景
 
-`packages/core` 是整个系统的纯函数核心（总预算 ≤ 1,800 LOC），不导入任何 `@deepseek-ai/*` 或 Node I/O 模块。上位架构见 [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md)，本规格补齐 M0 可直接编码的精确类型与算法边界（关闭审计项 P0-04、P0-05、P0-09）。
+`packages/core` 是领域值对象与纯函数算法的唯一权威归属（跨层 Outbound Ports 与上位架构见 [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) §3.3）。v1.1.0 吸收二轮对抗审计升级：新增 `RecoveryBriefing`、`FailureCategory`、`model-router.ts`、`verifyAssessmentTruth`、`events.event_hash` 链计算与人类 `amend` 令牌守卫，删去硬编码模型名子串表与独立 Red Receipt 动作。
 
 ## 范围
 
-- 包含：`types.ts`、`fsm.ts`、`coverage-graph.ts`、`classifier.ts`、`firewall.ts`、`ports.ts`。
-- 不包含：SQLite 落盘、Git 子进程、DSH Cordis 钩子与网络/文件系统读取（分别归属 [engines](../engines/design.md) 与 [dsh-host](../dsh-host/design.md)）。
+- 包含：`types.ts`、`fsm.ts`、`coverage-graph.ts`、`classifier.ts`、`model-router.ts`、`firewall.ts`、`ports.ts`。
+- 不包含：SQLite/Git I/O（归属 [engines](../engines/design.md)）与 DSH Cordis 适配（归属 [dsh-host](../dsh-host/design.md)）。
 
 ## 契约
 
-### 1. 补全核心领域类型（`types.ts`）
+### 1. 完整领域值对象（`types.ts`）
 
 ```ts
 export type RunTier = 0 | 1 | 2 | 3;
 export type RunState = 'IDLE' | 'SCOPING' | 'EXECUTING' | 'VERIFYING' | 'PAUSED';
 export type RunOutcome = 'completed' | 'cancelled' | 'aborted' | null;
 export type ReqKind = 'REQ' | 'EDGE' | 'NG' | 'AMD' | 'CLAR';
+export type LedgerNoteKind = 'decision' | 'debt' | 'ruling_precedent' | 'shared_primitive';
 export type OracleProofStatus = 'unverified' | 'proven' | 'stale_by_ripple' | 'failed' | 'retired';
 export type AssessVerdict =
   | 'CONTINUE'
@@ -33,115 +34,89 @@ export type AssessVerdict =
   | 'READY_FOR_100PCT_CLOSEOUT'
   | 'PAUSE_FOR_HUMAN';
 
-export interface TurnSignal {
-  readonly hasActiveRun: boolean;
-  readonly activeRunTier: 2 | 3 | null;
-  readonly explicitCommand: 'berry' | 'ultracode' | 'marathon' | null;
-  readonly intentKind: 'readonly' | 'local_edit';
-}
+export type FailureCategory =
+  | 'ENV_INFRA'
+  | 'DETERMINISTIC_CODE_DEFECT'
+  | 'SUSPECTED_FLAKE'
+  | 'FLAKY_REGRESSION';
 
-export interface RunSnapshot {
+export interface RecoveryBriefing {
   readonly runId: string;
-  readonly tier: 2 | 3;
   readonly state: RunState;
-  readonly outcome: RunOutcome;
-  readonly objectiveRevision: number;
-  readonly workspaceTreeEpoch: number;
-  readonly ultracodeClarified: boolean;
-  readonly unitsDoneSinceAssess: number;
-  readonly remediationRounds: number;
-  readonly lastAssessEpoch: number;
-  readonly lastAssessVerdict: AssessVerdict | null;
   readonly activeUnitId: string | null;
-  readonly allActiveReqsCovered: boolean;
-  readonly allBoundOraclesProvenAndFresh: boolean;
-  readonly hasPendingAmendments: boolean;
-  readonly hasUnresolvedFirewallRevert: boolean;
-  readonly hasNextPendingUnit: boolean;
-  readonly nextSliceIsSketch: boolean;
-  readonly currentUnitRetryRung: 0 | 1 | 2 | 3;
-  readonly budgetExceeded: boolean;
+  readonly crashRef: string | null;
+  readonly restoredPaths: readonly string[];
+  readonly preservedWipPaths: readonly string[];
+  readonly lastEventsSummary: readonly string[];
+  readonly redactedLogTail: string; // 已脱敏，总序列化体硬上限 ≤ 1,536 B
 }
 
-export type DomainEvent =
-  | { readonly type: 'start_run'; readonly tier: 2 | 3 }
-  | { readonly type: 'cancel' }
-  | { readonly type: 'pause_scoping'; readonly reason: string }
-  | { readonly type: 'plan_locked' }
-  | { readonly type: 'amend_or_refine'; readonly reason: 'amend' | 'next_sketch' }
-  | { readonly type: 'unit_ready'; readonly unitId: string }
-  | { readonly type: 'pause_or_stop'; readonly reason: string }
-  | { readonly type: 'retry_or_advance'; readonly kind: 'retry' | 'next_unit' }
-  | { readonly type: 'refine_next_slice' }
-  | { readonly type: 'breaker_or_redline'; readonly reason: string }
-  | { readonly type: 'all_invariants_closed' }
-  | { readonly type: 'resume_exec' }
-  | { readonly type: 'resume_replan' }
-  | { readonly type: 'abort' };
-
-export interface DomainEffect {
-  readonly kind:
-    | 'cancel_stale_subagents'
-    | 'mark_downstream_blocked'
-    | 'reset_assess_counter'
-    | 'release_lease_and_goal'
-    | 'record_event';
-  readonly detail: Record<string, unknown>;
+export interface PrewarmContextPack {
+  readonly reuseCatalog: string;     // ≤ 1,200 B，冻结进 L1 前缀
+  readonly neighborExports: string;
+  readonly coChangeHints: readonly string[];
+  readonly relevantNotes: readonly string[];
+  readonly curiaActivePointers: readonly string[];
+  readonly totalBytes: number;       // 预热包硬上限 ≤ 2,200 B
 }
 
-export interface WriteIntent {
-  readonly toolName: string;
-  readonly targetPaths: readonly string[]; // 已按 realpath 归一化为仓库相对路径
-  readonly rawCommand?: string;
-  readonly isDestructiveSqlOrFs: boolean;
+export interface ModelRouteDecision {
+  readonly role: 'architect' | 'auditor' | 'implementer_high' | 'implementer_std' | 'implementer_eco';
+  readonly selection: 'frontier' | 'standard' | 'fast' | 'inherit';
+  readonly preferOrthogonalFamily: boolean; // R2 救火或对抗评估时为 true
+  readonly reason: string;
 }
 
-export interface AmendmentReconcileInput {
-  readonly runId: string;
-  readonly newObjective: string;
-  readonly supersededReqIds: readonly string[];
-  readonly addedReqs: readonly { readonly reqId: string; readonly kind: ReqKind; readonly statement: string }[];
-  readonly impactedUnitIds: readonly string[];
-}
-
-export interface AmendmentReconcileResult {
-  readonly nextRevision: number;
-  readonly nextChainDigest: string;
-  readonly retiredUnitIds: readonly string[];
-  readonly retiredOracleIds: readonly string[];
-  readonly waivedLockedTestPaths: readonly string[];
-  readonly resetUnitIds: readonly string[];
+export interface LedgerNote {
+  readonly noteId: string;
+  readonly kind: LedgerNoteKind;
+  readonly scopePath: string;
+  readonly title: string;
+  readonly summary: string; // ≤ 400 chars
+  readonly ceiling?: string | null;
+  readonly dueAt?: number | null;
+  readonly maxFileLoc?: number | null;
+  readonly upgradePlan?: string | null;
+  readonly status: 'active' | 'upgrade_due' | 'retired';
 }
 ```
 
-### 2. 四档分类、T0 到 T1 升档与微胶囊编译（`classifier.ts`）
+### 2. 5 态 14 边 FSM、覆盖图真相校验与事件哈希链（`fsm.ts`、`coverage-graph.ts`）
 
-- 分类规则：存在活跃 Run 时固定返回其 `activeRunTier`（单向锁存工具，Run 期间绝不抖动）；无活跃 Run 且收到 `/berry ultracode` 或 `/berry marathon` 返回 T3（锁存 3 工具）；收到 `/berry` 返回 T2（锁存 2 工具）；否则 `intentKind === 'local_edit'` 返回 T1（0 B / 0 工具，开启 R1 与 R3 底线），`readonly` 返回 T0（0 B / 0 工具）。
-- 回合内 T0 到 T1 切换：同一回合无活跃 Run 时，首次调用 `write`/`edit` 由主机实时将当前回合标记为 T1，无需变更工具列表或系统提示，保持 0 B 开销。
-- `ModelProfile` 映射规则：按小写模型名子串匹配家族与思考标志——含 `deepseek-r` / `reasoner` / `thinking` / `o1` / `o3` / `o4` / `gpt-5` / `gemini-2.5` / `gemini-4` 视为 `isReasoningModel = true`；其余默认 `false`（用户可在设置显式覆写）。
-- 微胶囊精确文本格式（固定字段序，超字节上限直接裁剪 `note` 而不裁核心指针）：
-  - 强推理模型（≤ 260 B）：`[BERRY T<tier>|<state>|r<rev>|e<epoch>|u=<unitId>|req=<proven>/<total>|stale=<n>|assess=<ok|due>]`（可选附一行 `CHANGED_DOC:<path>` 或 `DEBT_DUE:<path>`）；
-  - 标准模型（≤ 420 B）：在纯数据行下追加 1 句≤ 120 B 的当前状态正向动作指针。
+- `transitionRun(snapshot, event)` 穷举实现 [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) §5.2 全部 14 边；关键守卫包括：
+  - `lock_plan`：非纯文档/配置类活跃 `REQ`/`EDGE`/`CLAR` 必绑 ≥ 1 行为型 Oracle；
+  - `amend`：必须持有 `humanAmendAuthorized === true`（由宿主人类独占一次性内存令牌证明）；
+  - `unit_ready`：无在途写型后台任务；
+  - `pause_or_stop` / `breaker_or_redline`：显式承接 `CONTROL_PLANE_TAMPERED`、`UNCLOSED_RUN_STALL`、`FLAKY_STORM_EXCEEDED`。
+- `verifyAssessmentTruth(activeReqs, oracles, auditReport)`（供四重物理证明 P3 调用）：校验 `requirementAudit` 100% 覆盖 SQLite 活跃 `REQ`/`EDGE`/`CLAR`（空数组必拒）、所有绑定 Oracle 均处于 `proven` 且 `proven_epoch >= dirty_epoch`、无 `planMandatedDefects` 与 `remediationTasks`；任一不满足强制覆写返回 `verdict = 'REMEDIATION_REQUIRED'`。
+- `computeEventHash(prevHash, kind, payloadJson)`：纯 SHA-256 不可变事件链计算（替代原 `runs.chain_digest`）。
 
-### 3. 5 态 14 边迁移守卫与 3 阶梯故障归约（`fsm.ts`、`firewall.ts`）
+### 3. 四档微胶囊编译与风险分级模型路由（`classifier.ts`、`model-router.ts`）
 
-- `transitionRun(snapshot, event)` 穷举实现 [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) §5.2 全部 14 条合法边，任何未命中边返回 `{ ok: false, code: 'INVALID_TRANSITION' }`，守卫未满足返回 `{ ok: false, code: 'GUARD_BLOCKED', reason }`。
-- 结构化故障签名：`StructuredFailureSig = { oracleId, ruleIds, touchedSymbols, errorClass }`；连续两轮签名等价或 `lastBlockingCount` 未严格下降时，由 `reduceFailureRung` 强制跳升至下一阶梯（`R1 → R2 → R3`），到 `R3` 发射 `mark_downstream_blocked` 效应并进入 `PAUSED`。
+- 四档触发矩阵与常驻字节预算见 [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) §5.3、§7.1。
+- 微胶囊默认全模型统一 **≤ 260 B 纯数据态**（不再维护易过时的模型名子串表；配置开启 `verboseCapsule` 时允许 ≤ 420 B 附 1 句动作指针）：`[BERRY T<tier>|<state>|r<rev>|e<epoch>|u=<unitId>|req=<proven>/<total>|stale=<n>|assess=<ok|due>]`。
+- `routeModelForTask(input)` 确定性风险分级路由：
+  - **锁死 `frontier`**：`SCOPING`、Slice 评估/终审、Wave 0 共享契约、触及高危路径（`auth|crypto|payment|migration|firewall|fsm|sqlite`）以及 `R2` 救火（多家族环境置 `preferOrthogonalFamily = true`）；
+  - **默认 `standard`**：常规 Wave 1+ 机械任务（配置 `economyMechanical: true` 时可下放 `fast`）；
+  - **单模型环境**：零报错降级返回 `selection: 'inherit'`。
 
-### 4. Red Receipt 豁免矩阵与合法红灯判据（`coverage-graph.ts`）
+### 4. R1–R4 防火墙、3 桶 Flaky 故障分诊与被动 Red Receipt（`firewall.ts`）
 
-- 强制要求 `red_receipt_sha !== null`：`oracle.kind ∈ {'unit', 'integration'}` 且绑定新建 `REQ` / `EDGE` / `CLAR` 的行为型测试。
-- 明确豁免（允许 `red_receipt_sha === null`）：① `oracle.kind ∈ {'static', 'nongoal_guard', 'cross_exam'}`；② 既有回归测试（修改前已通过基线）；③ Wave 0 纯类型/Schema 定义、纯重构（无新公开行为）与纯配置/文档任务。
-- 编译期合法红灯判据：在 TS/Rust/Go 静态语言中，先写契约测试引用尚未导出的目标符号导致 `TS2305` / `TS2307` / `MODULE_NOT_FOUND` / Rust `E0425` / Go `undefined` 属于**合法 Red**；仅文件自身词法/语法解析错误（`SyntaxError` / `TS1005`）拒绝签发 Red Receipt。
+- 写前 4 条零误报红线：R1（仓外 `$DSH_HOME/berrycode/**` + 敏感凭据禁区 `~/.ssh/**`、`~/.aws/**`、`~/.oppo-agent/**`、`*USER-TOKEN.txt`、`**/.env*`）、R2（Non-Goal 与租约边界）、R3（不可逆数据销毁、高信噪比混淆管道如 `base64 -d | sh` 与本地新建危险脚本）、R4（传递式测试底座闭包与 POSIX 硬链接 `nlink !== 1`）。
+- 3 桶前置故障分诊（`classifyFailure` + `reduceFailureRung`）：
+  1. `ENV_INFRA`（`EADDRINUSE`、`OOM 137`、容器/依赖拉取超时）：自动环境恢复 ≤ 2 次，**不消耗 `retry_rung`**，超限报 `INFRA_UNHEALTHY` 切 `PAUSED`；
+  2. `DETERMINISTIC_CODE_DEFECT`：正常沿 `R1 → R2 → R3` 推进并按结构化签名去重，R3 熔断并将 DAG 下游标 `blocked_by_upstream`；
+  3. `SUSPECTED_FLAKE`：交引擎跑 2 探针鉴伪——若波动用例触及本次改动面定性为 `FLAKY_REGRESSION` 报 R1 修并发竞态；若属无关历史抖动则隔离记债（单 Run 硬帽 ≤ 3 次，超限报 `FLAKY_STORM_EXCEEDED` 切 `PAUSED`）。
+- 被动 Red Receipt 规则：新建行为型 Oracle 首次运行非语法错误失败时，由引擎被动记录 `red_receipt_sha`，不暴露独立工具动作；纯静态/配置/重构/Wave 0 类型前置任务显式豁免。
 
 ## 验收标准
 
-- [ ] `packages/core` 全部源文件的导入检查通过零 Node 内置模块、零 `@deepseek-ai/*`、零第三方依赖断言
-- [ ] `fsm.ts` 单元测试覆盖全部 14 条合法迁移边、全部守卫拒绝分支与非法源状态矩阵
-- [ ] `classifier.ts` 单元测试覆盖 T0/T1 严格 0 B、强推理模型微胶囊 ≤ 260 B、标准模型 ≤ 420 B 与 T0 到 T1 零工具抖动
-- [ ] `coverage-graph.ts` 单元测试覆盖 `reconcileAmendment` 级联退役、Wave 0 无环校验、Sketch 超集校验与 Red Receipt 豁免矩阵
-- [ ] `firewall.ts` 单元测试覆盖 4 条写前红线、结构化故障签名去重与 R1→R2→R3 下游阻塞效应
+- [ ] `packages/core` 依赖方向 CI 门禁验证严格零 Node I/O、零 `@deepseek-ai/*`、零第三方依赖
+- [ ] `fsm.ts` 单元测试覆盖全部 14 条迁移边、`humanAmendAuthorized` 守卫、`CONTROL_PLANE_TAMPERED` 与 `UNCLOSED_RUN_STALL`
+- [ ] `coverage-graph.ts` 单测覆盖 `verifyAssessmentTruth`（空数组真空绕过必拒、stale Oracle 强制覆写 `REMEDIATION_REQUIRED`）、`lock_plan` 行为 Oracle 强制绑定与 `event_hash` 链
+- [ ] `classifier.ts` 与 `model-router.ts` 单测覆盖 T0/T1 0 B、默认 ≤ 260 B 微胶囊、高危路径/R2 锁 `frontier` 及单模型 `inherit`
+- [ ] `firewall.ts` 单测覆盖 R1 凭据禁区、R3 混淆管道、R4 传递闭包/硬链接与 3 桶 Flaky 分诊硬帽
 
 ## 适用边界
 
-本模块只做纯内存确定性计算，不保证底层文件系统或 Git 命令的原子执行；I/O 事务与进程崩溃恢复边界见 [engines/design.md](../engines/design.md)。
+本模块只执行纯内存确定性计算；持久化事务、Git 进程与 DSH 事件桥接见 [engines/design.md](../engines/design.md) 与 [dsh-host/design.md](../dsh-host/design.md)。

@@ -19,7 +19,7 @@
 ## 本地追加（项目自定，不随上游）
 
 - 基线记录：采用 create-curia `2.6.0`（上游 tag `curia-v2.6.0`，检查器 `.agents/tools/check-docs.mjs` 原版未改，sha256 前 8 位 `19db3342`）；采用决策见 [2026-11-28-adopt-curia-md-2-6.md](./.agents/notes/implemented/2026-11-28-adopt-curia-md-2-6.md)。
-- 现行标准与研究基线：`dsh-berrycode` 总体架构以 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)（`Type: standard`，`v1.1.0`）为准，UltraCode 旗舰模式协议以 [docs/ULTRACODE_SPEC.md](./docs/ULTRACODE_SPEC.md)（`Type: standard`，`v1.1.0`）为准，立项源码调研档案见 [2026-11-28-benchmark-tools-and-dsh-source-survey.md](./.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md)（`Type: survey`）。
+- 现行标准与研究基线：`dsh-berrycode` 总体架构以 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)（`Type: standard`，`v1.2.0`）为准，UltraCode 旗舰模式协议以 [docs/ULTRACODE_SPEC.md](./docs/ULTRACODE_SPEC.md)（`Type: standard`，`v1.2.0`）为准，立项源码调研档案见 [2026-11-28-benchmark-tools-and-dsh-source-survey.md](./.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md)（`Type: survey`），二轮对抗审计见 [2026-11-28-v1-2-adversarial-audit.md](./.agents/research/2026-11-28-v1-2-adversarial-audit.md)（`Type: survey`）。
 - 提交拦截：本仓 `.git/hooks/pre-commit` 采用 Curia 2.6 对拍档（暂存区快照执行 `check-docs.mjs --strict`），仅在本次提交触及 `.agents/` 或 `docs/` 时触发。
 
 ## 桥
