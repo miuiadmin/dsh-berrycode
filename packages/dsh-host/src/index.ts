@@ -119,9 +119,9 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
         if (binding && store) new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot }).compileSliceReuseCatalog(runId);
       },
-      onUnitVerified: (runId, _unitId, workspaceRoot) => {
+      onUnitVerified: (_runId, _unitId, workspaceRoot, changedPaths) => {
         const store = state.stores.get(workspaceRoot);
-        if (store) new ContextPrewarmerEngine({ store, workspaceRoot }).recordGreenExports(workspaceRoot, []);
+        if (store) new ContextPrewarmerEngine({ store, workspaceRoot }).recordGreenExports(workspaceRoot, changedPaths ?? []);
       },
     }),
   );

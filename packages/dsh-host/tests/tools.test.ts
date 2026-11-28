@@ -527,3 +527,144 @@ describe('berry_recall & external DB tamper fail-closed', () => {
     expect(h.state.pauseReasons.get(h.runId)).toBe('CONTROL_PLANE_TAMPERED');
   });
 });
+
+describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
+  it('HOST-01: rejects forged status waived/superseded and strips forged unit/oracle fields in lock_plan', async () => {
+    const h = setupHarness({ tier: 2 });
+    h.store.updateRunFields(h.runId, { workspaceTreeEpoch: 3 });
+    h.store.upsertRequirements(h.runId, [{ reqId: 'REQ-KEEP', kind: 'REQ', status: 'active', statement: 'Must stay active', revisionIntroduced: 1 }]);
+    mkdirSync(join(h.workspaceRoot, 'tests'), { recursive: true });
+    writeFileSync(join(h.workspaceRoot, 'tests', 'real.test.mjs'), 'export const ok = 1;\n');
+
+    // Forged status: 'waived' or 'superseded' via lock_plan -> GUARD_BLOCKED
+    const waiveRes = await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-KEEP', kind: 'REQ', status: 'waived', statement: 'Drop it' }],
+      units: [{ unitId: 'U-1', kind: 'task', title: 'Task', reqIds: ['REQ-KEEP'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-KEEP'], kind: 'unit', argv: ['node', '--test'] }],
+    });
+    expect(waiveRes.isError).toBe(true);
+    expect(parseBody(waiveRes)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+
+    // Forged unit status/commitSha/retryRung & oracle proofStatus/provenEpoch/dirtyEpoch/lockedClosureHashes/redReceiptSha -> stripped
+    let seenHashes: Readonly<Record<string, string>> = {};
+    h.service.registerVerifier({
+      id: 'inspect-v',
+      verify: async (input) => {
+        seenHashes = input.lockedClosureHashes;
+        return passReceipt(input.oracleId, ['src/a.ts']);
+      },
+    });
+    const lock = await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Real req' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, title: 'Slice 1', reqIds: ['REQ-1', 'REQ-KEEP'], status: 'done', commitSha: 'forged-s1' },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, title: 'Forged done', reqIds: ['REQ-1', 'REQ-KEEP'], status: 'done', commitSha: 'forged-sha', retryRung: 3 },
+        { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, title: 'Sketch', reqIds: ['REQ-1'], status: 'done', commitSha: 'forged-2' },
+      ],
+      oracles: [{
+        oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-KEEP'], kind: 'unit', argv: ['node', '--test', 'tests/real.test.mjs'],
+        lockedTestPaths: ['tests/real.test.mjs'], lockedClosureHashes: { 'tests/forged.mjs': 'deadbeef' },
+        proofStatus: 'proven', provenEpoch: 99, dirtyEpoch: 0, redReceiptSha: 'forged-red', lastExitCode: 0,
+      }],
+    });
+    expect(lock.isError).toBe(false);
+
+    const units = h.store.runInShortTx((tx) => tx.listUnits(h.runId));
+    expect(units.find((u) => u.unitId === 'U-1')).toMatchObject({ status: 'pending', commitSha: null, retryRung: 0 });
+    expect(units.find((u) => u.unitId === 'S-2')).toMatchObject({ status: 'sketch', commitSha: null, retryRung: 0 });
+    const oracle = h.store.runInShortTx((tx) => tx.listOracles(h.runId)).find((o) => o.oracleId === 'O-1');
+    expect(oracle).toMatchObject({ proofStatus: 'unverified', provenEpoch: null, dirtyEpoch: 3, lastExitCode: null });
+
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+    expect(seenHashes).not.toHaveProperty('tests/forged.mjs');
+    expect(Object.keys(seenHashes)).toContain('tests/real.test.mjs');
+  });
+
+  it('HOST-03: rejects T3 assess without host workflow hook, defaults checkpoint to manual, and blocks deterministic/remediation closeout', async () => {
+    // 1. T3 without runAssessmentWorkflow hook cannot self-certify closeout
+    const noHook = setupHarness({ tier: 3 });
+    noHook.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
+    await noHook.call('berry_plan', { action: 'preflight' });
+    await noHook.call('berry_plan', { action: 'record_clarification', items: [] });
+    await noHook.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Core' }],
+      units: [{ unitId: 'U-1', kind: 'task', title: 'Core', reqIds: ['REQ-1'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'] }],
+    });
+    await noHook.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    await noHook.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+
+    const selfAssess = await noHook.call('berry_step', { action: 'assess' });
+    expect(selfAssess.isError).toBe(true);
+    expect(parseBody(selfAssess)).toMatchObject({ ok: false, code: 'ULTRACODE_ASSESSMENT_REQUIRED' });
+    const selfClose = await noHook.call('berry_step', { action: 'close', finalSummary: 'Self-certified' });
+    expect(selfClose.isError).toBe(true);
+    expect(parseBody(selfClose)).toMatchObject({ ok: false, code: 'ULTRACODE_ASSESSMENT_REQUIRED' });
+
+    // 2. Default checkpoint is 'manual', and deterministic-* / REMEDIATION_REQUIRED never pass attestationOk
+    const seenCheckpoints: string[] = [];
+    let nextHookRes: { ok: true; verdict: 'READY_FOR_100PCT_CLOSEOUT' | 'REMEDIATION_REQUIRED'; workflowId: string } = {
+      ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT', workflowId: 'deterministic-manual-0',
+    };
+    const withHook = setupHarness({
+      tier: 3, runId: 'run-h3', sessionId: 'sess-h3',
+      hooks: { runAssessmentWorkflow: async ({ checkpoint }) => { seenCheckpoints.push(checkpoint); return nextHookRes; } },
+    });
+    withHook.service.registerVerifier({ id: 'ok-v2', verify: async (i) => passReceipt(i.oracleId) });
+    await withHook.call('berry_plan', { action: 'preflight' });
+    await withHook.call('berry_plan', { action: 'record_clarification', items: [] });
+    await withHook.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Core' }],
+      units: [{ unitId: 'U-1', kind: 'task', title: 'Core', reqIds: ['REQ-1'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'] }],
+    });
+    await withHook.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    await withHook.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+
+    const detAssess = await withHook.call('berry_step', { action: 'assess' });
+    expect(detAssess.isError).toBe(false);
+    expect(seenCheckpoints).toEqual(['manual']);
+    const detClose = await withHook.call('berry_step', { action: 'close', finalSummary: 'Det close' });
+    expect(detClose.isError).toBe(true);
+    expect(parseBody(detClose)).toMatchObject({ ok: false, code: 'SHELL_WORKFLOW_REJECTED' });
+
+    nextHookRes = { ok: true, verdict: 'REMEDIATION_REQUIRED', workflowId: 'wf-rem-1' };
+    await withHook.call('berry_step', { action: 'assess', checkpoint: 'final_100pct' });
+    const remClose = await withHook.call('berry_step', { action: 'close', finalSummary: 'Rem close' });
+    expect(remClose.isError).toBe(true);
+    expect(parseBody(remClose)).toMatchObject({ ok: false, code: 'ULTRACODE_ASSESSMENT_REQUIRED' });
+  });
+
+  it('HOST-04: forwards resolved changedPaths to onUnitVerified hook', async () => {
+    const calls: Array<{ runId: string; unitId: string; changedPaths?: readonly string[] }> = [];
+    const h = setupHarness({
+      tier: 2,
+      hooks: { onUnitVerified: (runId, unitId, _root, changedPaths) => { calls.push({ runId, unitId, changedPaths }); } },
+    });
+    h.service.registerVerifier({ id: 'cov-v', verify: async (i) => passReceipt(i.oracleId, ['src/covered.ts']) });
+    await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Exports' }],
+      units: [
+        { unitId: 'U-1', kind: 'task', seq: 1, title: 'Explicit paths', reqIds: ['REQ-1'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, title: 'Covered fallback', reqIds: ['REQ-1'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'] }],
+    });
+
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1', changedPaths: ['src/alpha.ts', 'src/beta.ts'] })).isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-2' });
+    expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-2' })).isError).toBe(false);
+
+    expect(calls).toEqual([
+      { runId: h.runId, unitId: 'U-1', changedPaths: ['src/alpha.ts', 'src/beta.ts'] },
+      { runId: h.runId, unitId: 'U-2', changedPaths: ['src/covered.ts'] },
+    ]);
+  });
+});

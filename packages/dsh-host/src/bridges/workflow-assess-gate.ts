@@ -37,8 +37,9 @@ const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const logAssess = (store: SqliteStateStore, runId: string, payload: Record<string, unknown>): void => { store.runInShortTx((tx) => { tx.appendEvent(runId, 'assessment', JSON.stringify(payload)); }); };
 const parseStructured = (raw: unknown): Record<string, unknown> => { if (typeof raw === 'string') { try { return asRec(JSON.parse(raw)); } catch { return { summary: raw }; } } const r = asRec(raw); return r.result !== undefined ? parseStructured(r.result) : r.output !== undefined ? parseStructured(r.output) : r; };
 
+const recordAttestedWorkflowId = (state: BerrycodeRuntimeState, runId: string, workflowId: string): void => { if (!workflowId || workflowId.startsWith('deterministic-')) return; const mem = getHostMem(state); const ids = mem.attestedIds.get(runId) ?? new Set<string>(); ids.add(workflowId); mem.attestedIds.set(runId, ids); };
 /** 通用 workflow 工具隔离：仅由宿主直调 runHostAssessmentWorkflow 且通过证明的 workflowId 返回 true。 */
-export const isHostAttestedWorkflowId = (state: BerrycodeRuntimeState, runId: string, workflowId: string): boolean => Boolean(workflowId) && (HOST_MEM.get(state)?.attestedIds.get(runId)?.has(workflowId) ?? false);
+export const isHostAttestedWorkflowId = (state: BerrycodeRuntimeState, runId: string, workflowId: string): boolean => Boolean(workflowId) && !workflowId.startsWith('deterministic-') && (HOST_MEM.get(state)?.attestedIds.get(runId)?.has(workflowId) ?? false);
 
 /** P4：校验每条 VERIFIED_100 的 evidenceRef（path:line）在仓内真实存在且 1 <= line <= fileLineCount。 */
 export function verifyEvidenceRefsOnDisk(repoRoot: string, items: readonly RequirementAuditItem[]): EvidenceRefCheckResult {
@@ -137,7 +138,7 @@ function pauseForRemediation(store: SqliteStateStore, state: BerrycodeRuntimeSta
   const ev: RunEvent | null = run.state === 'VERIFYING' ? { type: 'breaker_or_redline', reason: 'REMEDIATION_LIMIT_REACHED' } : run.state === 'EXECUTING' ? { type: 'pause_or_stop', reason: 'REMEDIATION_LIMIT_REACHED' } : run.state === 'SCOPING' ? { type: 'pause_scoping', reason: 'REMEDIATION_LIMIT_REACHED' } : null;
   state.pauseReasons.set(run.runId, 'REMEDIATION_LIMIT_REACHED');
   if (!ev) return;
-  const snap: RunSnapshot = { runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false, activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true, backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds: duplicateGap ? Math.max(nextRounds, maxRounds) : nextRounds, maxRemediationRounds: maxRounds, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict, budget: { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: 0 }, requirements: reqs, units, oracles, invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: false } };
+  const snap: RunSnapshot = { runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false, activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true, backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds: nextRounds, maxRemediationRounds: maxRounds, duplicateGapDetected: duplicateGap, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict, budget: { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: 0 }, requirements: reqs, units, oracles, invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: false } };
   const tr = transitionRun(snap, ev);
   if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'REMEDIATION_LIMIT_REACHED', pauseReason: 'REMEDIATION_LIMIT_REACHED', gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, maxRemediationRounds: maxRounds })); });
 }
@@ -146,7 +147,7 @@ function getLastGapSignature(state: BerrycodeRuntimeState, store: SqliteStateSto
   const cached = HOST_MEM.get(state)?.lastGapSigs.get(runId); if (cached) return cached;
   for (const ev of [...store.listEvents(runId)].reverse()) {
     if (ev.kind !== 'assessment') continue;
-    try { const p = JSON.parse(ev.payloadJson) as Record<string, unknown>; if (typeof p.verdict === 'string' && CLEAN_VERDICTS.has(p.verdict as AssessVerdict)) return null; if (typeof p.gapSignature === 'string' && p.gapSignature) return p.gapSignature; } catch { /* ignore */ }
+    try { const p = JSON.parse(ev.payloadJson) as Record<string, unknown>; if (p.mode !== 'deterministic_fast_path' && typeof p.verdict === 'string' && CLEAN_VERDICTS.has(p.verdict as AssessVerdict)) return null; if (typeof p.gapSignature === 'string' && p.gapSignature) return p.gapSignature; } catch { /* ignore */ }
   }
   return null;
 }
@@ -184,10 +185,9 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
     const workflowId = `deterministic-${input.checkpoint}-${run.workspaceTreeEpoch}-${randomUUID().slice(0, 6)}`;
     const hasSketch = units.some((u) => u.kind === 'slice' && u.isSketch && u.status !== 'retired' && u.status !== 'done');
     const verdict: AssessVerdict = hasSketch && !units.some((u) => u.status === 'pending' || u.status === 'in_progress' || u.status === 'verifying') ? 'REFINE_NEXT_SLICE' : 'CONTINUE';
-    getHostMem(deps.state).lastGapSigs.delete(run.runId);
-    store.updateRunFields(run.runId, { remediationRounds: 0, unitsDoneSinceAssess: 0, lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: verdict, lastAssessWorkflowId: workflowId });
+    store.updateRunFields(run.runId, { unitsDoneSinceAssess: 0, lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: verdict, lastAssessWorkflowId: workflowId });
     logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: 'deterministic_fast_path', escalated: false, workflowId, verdict, epoch: run.workspaceTreeEpoch });
-    return { ok: true, checkpoint: input.checkpoint, mode: 'deterministic_fast_path', escalated: false, workflowId, verdict, paused: false, remediationRounds: 0, envelope: { workflowId, mode: 'deterministic_fast_path', minAgents: 0, agentsStarted: 0, readOnlyViolations: 0, readOnlyToolCalls: 0, p1AgentsOk: true, p2ToolEvidenceOk: true, p3TruthOverridden: false, p4DiskEvidenceOk: true, failures: [] } };
+    return { ok: true, checkpoint: input.checkpoint, mode: 'deterministic_fast_path', escalated: false, workflowId, verdict, paused: false, remediationRounds: run.remediationRounds, envelope: { workflowId, mode: 'deterministic_fast_path', minAgents: 0, agentsStarted: 0, readOnlyViolations: 0, readOnlyToolCalls: 0, p1AgentsOk: true, p2ToolEvidenceOk: true, p3TruthOverridden: false, p4DiskEvidenceOk: true, failures: [] } };
   }
   const wfArgs = { runId: run.runId, checkpoint: input.checkpoint, workspaceRoot: input.workspaceRoot, workspaceTreeEpoch: run.workspaceTreeEpoch, remediationRound: run.remediationRounds, requirements: activeReqs, oracles: liveOracles, units, ...(input.reuseCatalog ? { reuseCatalog: input.reuseCatalog } : {}) };
   const exec = await executeHostAudit(ctx, deps, {
@@ -199,7 +199,7 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
   const report = normalizeAuditReport(exec.raw);
   const att = verifyAttestationEnvelope({ workflowId: exec.workflowId, mode: exec.mode, repoRoot: input.workspaceRoot, minAgents: 2, agentsStarted: exec.agentsStarted, readOnlyViolations: exec.readOnlyViolations, readOnlyToolCalls: exec.readOnlyToolCalls, activeReqs, oracles, report });
   if (!att.ok) { logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: false, errorCode: att.errorCode, detail: att.detail, epoch: run.workspaceTreeEpoch }); return fail(exec.mode, escalated, exec.workflowId, att.errorCode, att.detail, att.envelope); }
-  const mem = getHostMem(deps.state); const ids = mem.attestedIds.get(run.runId) ?? new Set<string>(); ids.add(exec.workflowId); mem.attestedIds.set(run.runId, ids);
+  const mem = getHostMem(deps.state);
   if (att.verdict === 'REMEDIATION_REQUIRED') {
     const gapSig = computeGapSignature(report.requirementAudit); const prevSig = getLastGapSignature(deps.state, store, run.runId);
     const nextRounds = run.remediationRounds + 1; const maxRounds = deps.maxRemediationRounds ?? 3;
@@ -210,7 +210,8 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
     logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: finalVerdict, gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, paused: tripped, epoch: run.workspaceTreeEpoch });
     return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: finalVerdict, paused: tripped, ...(tripped ? { pauseReason: 'REMEDIATION_LIMIT_REACHED' as const } : {}), remediationRounds: nextRounds, gapSignature: gapSig, report, truth: att.truth, envelope: att.envelope };
   }
-  const clean = CLEAN_VERDICTS.has(att.verdict); if (clean) mem.lastGapSigs.delete(run.runId);
+  const clean = CLEAN_VERDICTS.has(att.verdict);
+  if (clean) { mem.lastGapSigs.delete(run.runId); recordAttestedWorkflowId(deps.state, run.runId, exec.workflowId); }
   store.updateRunFields(run.runId, { ...(clean ? { remediationRounds: 0, unitsDoneSinceAssess: 0 } : {}), lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: att.verdict, lastAssessWorkflowId: exec.workflowId });
   logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: att.verdict, epoch: run.workspaceTreeEpoch });
   return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: att.verdict, paused: false, remediationRounds: clean ? 0 : run.remediationRounds, report, truth: att.truth, envelope: att.envelope };

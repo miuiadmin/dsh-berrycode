@@ -282,6 +282,44 @@ describe('constants and pre-execute / tools.guard contracts', () => {
     expect(evaluateToolGuard({ token: 't-goal-c', name: 'update_goal', arguments: { action: 'complete' }, sessionId }, deps)?.info?.code).toBe('GUARD_BLOCKED');
     expect(evaluateToolGuard({ token: 't-goal-p', name: 'update_goal', arguments: { action: 'pause' }, sessionId }, deps)).toBeUndefined();
   });
+
+  it('blocks shell pre-exec R1 control-plane and credential paths in all tiers including T0/T1 fast-path', async () => {
+    const { repoRoot, dshHome, homeDir } = initGitRepo();
+    const state = new BerrycodeRuntimeState();
+    openStates.push(state);
+    const spyStore = { runInShortTx: vi.fn() } as unknown as SqliteStateStore;
+    state.stores.set(repoRoot, spyStore);
+    const t1Deps: FirewallBridgeDeps = { state, gitEngine: new GitWorkspaceEngine({ dshHome, homeDir }), dshHome, homeDir };
+
+    const credCases: Array<[string, Record<string, unknown>]> = [
+      ['bash', { command: 'cat ~/.ssh/id_rsa' }],
+      ['sh', { cmd: 'cat ~/.aws/credentials' }],
+      ['zsh', { script: 'cat ~/.oppo-agent/token' }],
+      ['shell', { command: 'cat USER-TOKEN.txt' }],
+      ['pwsh', { command: 'cat .env' }],
+    ];
+    for (const [name, args] of credCases) {
+      const dec = await evaluateToolPreExecute({ token: `t1-${name}`, name, arguments: args, sessionId: 'sess-t0', cwd: repoRoot }, t1Deps);
+      expect(dec?.kind).toBe('deny');
+      expect(dec?.reason).toContain('R1_CREDENTIAL');
+      expect(dec?.info?.violationCode).toBe('R1_CREDENTIAL');
+    }
+
+    for (const command of ['sqlite3 $DSH_HOME/berrycode/repos/x/state.db .dump', `cat ${dshHome}/berrycode/state.db`]) {
+      const dec = await evaluateToolPreExecute({ token: 't1-cp-sh', name: 'bash', arguments: { command }, sessionId: 'sess-t0', cwd: repoRoot }, t1Deps);
+      expect(dec?.kind).toBe('deny');
+      expect(dec?.reason).toContain('R1_CONTROL_PLANE');
+      expect(dec?.info?.violationCode).toBe('R1_CONTROL_PLANE');
+    }
+
+    expect(await evaluateToolPreExecute({ token: 't1-safe', name: 'bash', arguments: { command: 'node -e "console.log(process.env.NODE_ENV)"' }, sessionId: 'sess-t0', cwd: repoRoot }, t1Deps)).toBeUndefined();
+    expect(spyStore.runInShortTx).not.toHaveBeenCalled();
+
+    const active = setupActiveRun();
+    const activeCred = await evaluateToolPreExecute({ token: 't2-env', name: 'bash', arguments: { command: 'cat .env' }, sessionId: active.sessionId, cwd: active.repoRoot }, active.deps);
+    expect(activeCred?.kind).toBe('deny');
+    expect(activeCred?.reason).toContain('R1_CREDENTIAL');
+  });
 });
 
 describe('unconditional tools/execute around-dispatch O(dirty) reconciliation', () => {
@@ -410,6 +448,62 @@ describe('unconditional tools/execute around-dispatch O(dirty) reconciliation', 
       await wrapToolExecution({ token: `tok-${name}`, name, arguments: {}, sessionId }, async () => ({ content: 'ok' }), deps);
     }
     expect(snapSpy).not.toHaveBeenCalled();
+  });
+
+  it('registers bg:<token> writer in activeBackgroundWriters when run_in_background is true on mutating tool', async () => {
+    const { repoRoot, runId, sessionId, state, deps } = setupActiveRun();
+
+    await wrapToolExecution(
+      { token: 'tok-bg-ro', name: 'read', arguments: { file_path: 'src/app.ts', run_in_background: true }, sessionId, cwd: repoRoot },
+      async () => ({ isError: false, content: 'ok' }),
+      deps,
+    );
+    expect(state.activeBackgroundWriters.get(runId)?.size ?? 0).toBe(0);
+
+    await wrapToolExecution(
+      { token: 'tok-fg-sh', name: 'bash', arguments: { command: 'echo hi', run_in_background: false }, sessionId, cwd: repoRoot },
+      async () => ({ isError: false, content: 'hi' }),
+      deps,
+    );
+    expect(state.activeBackgroundWriters.get(runId)?.size ?? 0).toBe(0);
+
+    await wrapToolExecution(
+      { token: 'tok-bg-sh', name: 'bash', arguments: { command: 'sleep 1', run_in_background: true }, sessionId, cwd: repoRoot },
+      async () => ({ isError: false, content: 'started' }),
+      deps,
+    );
+    expect(state.activeBackgroundWriters.get(runId)?.has('bg:tok-bg-sh')).toBe(true);
+  });
+
+  it('preserves postErr alongside original tool error when tool already returned isError: true', async () => {
+    const { repoRoot, runId, sessionId, state, deps } = setupActiveRun();
+    const lockedFile = path.join(repoRoot, 'tests', 'locked.test.ts');
+    const gitConfig = path.join(repoRoot, '.git', 'config');
+
+    const fwRes = await wrapToolExecution(
+      { token: 'tok-err-fw', name: 'bash', arguments: { command: 'tamper-locked && exit 1' }, sessionId, cwd: repoRoot },
+      async () => {
+        fs.writeFileSync(lockedFile, '// tampered\n');
+        return { isError: true, content: 'original tool failure' };
+      },
+      deps,
+    );
+    expect(fwRes.isError).toBe(true);
+    expect(String(fwRes.content)).toMatch(/^\[(R4_LOCKED_TEST|FIREWALL_BLOCKED)\]/);
+    expect(String(fwRes.content)).toContain('\noriginal tool failure');
+
+    const cpRes = await wrapToolExecution(
+      { token: 'tok-err-cp', name: 'bash', arguments: { command: 'tamper-git && exit 1' }, sessionId, cwd: repoRoot },
+      async () => {
+        fs.appendFileSync(gitConfig, '\n# tampered\n');
+        return { isError: true, content: 'git command exited 1' };
+      },
+      deps,
+    );
+    expect(cpRes.isError).toBe(true);
+    expect(String(cpRes.content)).toContain('[CONTROL_PLANE_TAMPERED]');
+    expect(String(cpRes.content)).toContain('\ngit command exited 1');
+    expect(state.pauseReasons.get(runId)).toBe('CONTROL_PLANE_TAMPERED');
   });
 });
 

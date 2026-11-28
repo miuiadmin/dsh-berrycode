@@ -719,4 +719,141 @@ describe('cross-round remediation breaker', () => {
     expect(store.runInShortTx((tx) => tx.getRun(runId))?.remediationRounds).toBe(3);
     expect(state.pauseReasons.get(runId)).toBe('REMEDIATION_LIMIT_REACHED');
   });
+
+  it('HOST-06: periodic deterministic fast-path preserves remediationRounds & lastGapSigs, is never host-attested, and duplicate gap still trips PAUSED on round 2 (< max 3)', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runState: 'VERIFYING' });
+
+    const runGapRound = async (gapText: string, wfId: string) => {
+      let emit!: (ev: DshSessionEvent) => void;
+      const host = createMockHost({
+        workflowEngine: {
+          start: async () => {
+            emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+            emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+            return {
+              id: wfId,
+              agentsStarted: 2,
+              result: Promise.resolve({
+                verdict: 'REMEDIATION_REQUIRED',
+                requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: gapText }],
+              }),
+            };
+          },
+        },
+      });
+      emit = host.emitSessionEvent;
+      return runHostAssessmentWorkflow(host.ctx, { state, maxRemediationRounds: 3 }, { runId, workspaceRoot: repo, checkpoint: 'slice_closeout' });
+    };
+
+    // Round 1: full P1-P4 LLM assessment returns REMEDIATION_REQUIRED (must NOT be host-attested for closeout)
+    const r1 = await runGapRound('Missing timeout guard', 'wf-host06-rem-1');
+    expect(r1.ok).toBe(true);
+    if (r1.ok) {
+      expect(r1.verdict).toBe('REMEDIATION_REQUIRED');
+      expect(r1.paused).toBe(false);
+      expect(r1.remediationRounds).toBe(1);
+    }
+    expect(isHostAttestedWorkflowId(state, runId, 'wf-host06-rem-1')).toBe(false);
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.remediationRounds).toBe(1);
+
+    // Intervening periodic deterministic fast-path must NOT reset remediationRounds, must NOT clear lastGapSigs, and must NOT be host-attested
+    const fastStartSpy = vi.fn();
+    const fastHost = createMockHost({ workflowEngine: { start: fastStartSpy } });
+    const fastOut = await runHostAssessmentWorkflow(fastHost.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'periodic' });
+    expect(fastStartSpy).not.toHaveBeenCalled();
+    expect(fastOut.ok).toBe(true);
+    if (fastOut.ok) {
+      expect(fastOut.mode).toBe('deterministic_fast_path');
+      expect(fastOut.workflowId.startsWith('deterministic-periodic-')).toBe(true);
+      expect(fastOut.remediationRounds).toBe(1);
+    }
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.remediationRounds).toBe(1);
+    expect(isHostAttestedWorkflowId(state, runId, fastOut.workflowId)).toBe(false);
+
+    // Round 2 with duplicate gapSignature trips PAUSED(REMEDIATION_LIMIT_REACHED) on round 2 (< max 3) via FSM Edge 10 duplicateGapDetected: true
+    const r2 = await runGapRound('  missing   timeout guard  ', 'wf-host06-rem-2');
+    expect(r2.ok).toBe(true);
+    if (r2.ok) {
+      expect(r2.verdict).toBe('PAUSE_FOR_HUMAN');
+      expect(r2.paused).toBe(true);
+      expect(r2.pauseReason).toBe('REMEDIATION_LIMIT_REACHED');
+      expect(r2.remediationRounds).toBe(2);
+    }
+    expect(isHostAttestedWorkflowId(state, runId, 'wf-host06-rem-2')).toBe(false);
+    const pausedRun = store.runInShortTx((tx) => tx.getRun(runId))!;
+    expect(pausedRun.state).toBe('PAUSED');
+    expect(pausedRun.remediationRounds).toBe(2);
+    expect(state.pauseReasons.get(runId)).toBe('REMEDIATION_LIMIT_REACHED');
+    const transitions = store.listEvents(runId).filter((e) => e.kind === 'transition');
+    const lastTr = JSON.parse(transitions[transitions.length - 1]!.payloadJson) as Record<string, unknown>;
+    expect(lastTr).toMatchObject({
+      event: 'breaker_or_redline',
+      from: 'VERIFYING',
+      to: 'PAUSED',
+      reason: 'REMEDIATION_LIMIT_REACHED',
+      duplicateGap: true,
+      remediationRounds: 2,
+      maxRemediationRounds: 3,
+    });
+  });
+
+  it('HOST-06: only clean P1-P4 LLM workflow resets remediationRounds, clears lastGapSigs, and becomes host-attested; cold-cache replay ignores fast-path events', async () => {
+    const state1 = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state1, repo, { runState: 'VERIFYING' });
+
+    const runWorkflow = async (st: BerrycodeRuntimeState, wfId: string, report: AssessmentAuditReport) => {
+      let emit!: (ev: DshSessionEvent) => void;
+      const host = createMockHost({
+        workflowEngine: {
+          start: async () => {
+            emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+            emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+            return { id: wfId, agentsStarted: 2, result: Promise.resolve(report) };
+          },
+        },
+      });
+      emit = host.emitSessionEvent;
+      return runHostAssessmentWorkflow(host.ctx, { state: st, store, maxRemediationRounds: 3 }, { runId, workspaceRoot: repo, checkpoint: 'slice_closeout' });
+    };
+
+    // Round 1 REMEDIATION_REQUIRED -> periodic fast-path -> cold BerrycodeRuntimeState still trips duplicate gap on round 2
+    const r1 = await runWorkflow(state1, 'wf-cold-1', {
+      verdict: 'REMEDIATION_REQUIRED',
+      requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: 'Uncovered branch' }],
+    });
+    expect(r1.ok && r1.remediationRounds === 1).toBe(true);
+    const fastOut = await runHostAssessmentWorkflow(createMockHost().ctx, { state: state1, store }, { runId, workspaceRoot: repo, checkpoint: 'periodic' });
+    expect(fastOut.ok && fastOut.mode === 'deterministic_fast_path' && fastOut.remediationRounds === 1).toBe(true);
+
+    // Cold state (empty HOST_MEM) replays event log and still detects duplicate gap despite intervening fast-path
+    const stateCold = createState();
+    const r2Cold = await runWorkflow(stateCold, 'wf-cold-2', {
+      verdict: 'REMEDIATION_REQUIRED',
+      requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: 'Uncovered branch' }],
+    });
+    expect(r2Cold.ok && r2Cold.paused && r2Cold.pauseReason === 'REMEDIATION_LIMIT_REACHED' && r2Cold.remediationRounds === 2).toBe(true);
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('PAUSED');
+
+    // Separate run: full P1-P4 clean verdict resets remediationRounds and becomes host-attested
+    const stateClean = createState();
+    const { store: cleanStore, runId: cleanRunId } = seedRun(stateClean, repo, { runId: 'run-clean-reset', runState: 'VERIFYING', remediationRounds: 2 });
+    let emitClean!: (ev: DshSessionEvent) => void;
+    const cleanHost = createMockHost({
+      workflowEngine: {
+        start: async () => {
+          emitClean({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+          emitClean({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+          return { id: 'wf-clean-pass', agentsStarted: 2, result: Promise.resolve(makeCleanReport('src/real.ts:2')) };
+        },
+      },
+    });
+    emitClean = cleanHost.emitSessionEvent;
+    const cleanOut = await runHostAssessmentWorkflow(cleanHost.ctx, { state: stateClean, store: cleanStore }, { runId: cleanRunId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(cleanOut.ok && cleanOut.verdict === 'READY_FOR_100PCT_CLOSEOUT' && cleanOut.remediationRounds === 0).toBe(true);
+    expect(cleanStore.runInShortTx((tx) => tx.getRun(cleanRunId))?.remediationRounds).toBe(0);
+    expect(isHostAttestedWorkflowId(stateClean, cleanRunId, 'wf-clean-pass')).toBe(true);
+  });
 });

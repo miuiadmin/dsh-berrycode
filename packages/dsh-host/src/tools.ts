@@ -18,6 +18,7 @@ import {
   runOracleInPlace, type SqliteStateStore, type UpsertOracleInput, type UpsertRequirementInput,
   type UpsertUnitInput,
 } from '@berrycode/engines';
+import { isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import type { DshAgent, DshContext, DshToolDefinition, DshToolExecution, DshToolResult } from './dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from './service.js';
 
@@ -25,13 +26,13 @@ export interface ToolHostHooks {
   readonly runPreflightWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<{ readonly workflowId: string; readonly blockingQuestions: readonly unknown[]; readonly codebaseSummary?: string }>;
   readonly runAssessmentWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: string; readonly agent?: DshAgent }) => Promise<{ readonly ok: boolean; readonly verdict: AssessVerdict; readonly workflowId: string; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
   readonly onSliceRefined?: (runId: string, sliceId: string) => void;
-  readonly onUnitVerified?: (runId: string, unitId: string, workspaceRoot: string) => Promise<void> | void;
+  readonly onUnitVerified?: (runId: string, unitId: string, workspaceRoot: string, changedPaths?: readonly string[]) => Promise<void> | void;
 }
 
 interface OracleMeta { lockedTestPaths: readonly string[]; lockedClosureHashes: Readonly<Record<string, string>>; timeoutTier: TimeoutTier; redReceiptSha: string | null; runCount: number; }
 interface RunData { readonly run: RunRecord; readonly requirements: readonly RequirementRecord[]; readonly units: readonly WorkUnitRecord[]; readonly oracles: readonly OracleRecord[]; }
 interface RunContext extends RunData { readonly rootSessionId: string; readonly binding: SessionRunBinding; readonly store: SqliteStateStore; }
-interface HostMem { readonly oracleMeta: Map<string, OracleMeta>; readonly sketchReqIds: Map<string, readonly string[]>; readonly attestations: Map<string, { readonly epoch: number; readonly ok: boolean }>; readonly ladder: Map<string, { infraRetries: number; flakeIsolations: number }>; readonly failSigs: Map<string, string>; }
+interface HostMem { readonly oracleMeta: Map<string, OracleMeta>; readonly sketchReqIds: Map<string, readonly string[]>; readonly attestations: Map<string, { readonly epoch: number; readonly ok: boolean; readonly workflowId: string; readonly verdict: AssessVerdict }>; readonly ladder: Map<string, { infraRetries: number; flakeIsolations: number }>; readonly failSigs: Map<string, string>; }
 
 const RECALL_CAP = 1536;
 const SYNTAX_ERR_RE = /\b(?:SyntaxError|IndentationError|TS\d{4}|Cannot find module)\b/i;
@@ -54,8 +55,10 @@ const loadRun = (s: SqliteStateStore, id: string): RunData | null => s.runInShor
 function buildSnapshot(d: RunData, state: BerrycodeRuntimeState, mem: HostMem, ov: { humanAmendAuthorized?: boolean; activeUnitHasDiff?: boolean; requirements?: readonly RequirementRecord[]; units?: readonly WorkUnitRecord[]; oracles?: readonly OracleRecord[] } = {}): RunSnapshot {
   const { run } = d;
   const units = (ov.units ?? d.units).map((u) => { const s = mem.sketchReqIds.get(`${run.runId}:${u.unitId}`); return s ? { ...u, sketchReqIds: s } : u; });
+  const wfId = run.lastAssessWorkflowId ?? '';
   const att = mem.attestations.get(run.runId);
-  const attestationOk = run.tier < 3 ? true : att ? att.ok && att.epoch >= run.workspaceTreeEpoch : Boolean(run.lastAssessWorkflowId);
+  const closeoutOk = run.lastAssessVerdict === 'READY_FOR_100PCT_CLOSEOUT' && wfId.length > 0 && !wfId.startsWith('deterministic-') && !wfId.startsWith('local-deterministic-');
+  const attestationOk = run.tier < 3 ? true : closeoutOk && (isHostAttestedWorkflowId(state, run.runId, wfId) || Boolean(att?.ok && att.epoch >= run.workspaceTreeEpoch && att.workflowId === wfId && att.verdict === 'READY_FOR_100PCT_CLOSEOUT'));
   const hasAssess = run.lastAssessWorkflowId !== null || run.lastAssessVerdict !== null;
   return {
     runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch,
@@ -84,39 +87,39 @@ function resolveRun(exec: DshToolExecution, state: BerrycodeRuntimeState): { rea
 
 function parseReqs(raw: unknown, rev: number): UpsertRequirementInput[] {
   if (!Array.isArray(raw)) return [];
-  return raw.map((x) => { const r = asRec(x); return { reqId: asStr(r.reqId), kind: (asStr(r.kind) || 'REQ') as ReqKind, status: (asStr(r.status) || 'active') as RequirementRecord['status'], statement: asStr(r.statement), revisionIntroduced: typeof r.revisionIntroduced === 'number' ? r.revisionIntroduced : rev, forbiddenGlobs: asArr(r.forbiddenGlobs) }; }).filter((r) => r.reqId.length > 0);
+  return raw.map((x) => {
+    const r = asRec(x); const st = asStr(r.status);
+    if (st && st !== 'active') throw new Error(`Requirement status "${st}" is forbidden in lock_plan; only human-authorized amend may supersede`);
+    return { reqId: asStr(r.reqId), kind: (asStr(r.kind) || 'REQ') as ReqKind, status: 'active' as const, statement: asStr(r.statement), revisionIntroduced: typeof r.revisionIntroduced === 'number' ? r.revisionIntroduced : rev, forbiddenGlobs: asArr(r.forbiddenGlobs) };
+  }).filter((r) => r.reqId.length > 0);
 }
 
 function parseUnits(raw: unknown, rev: number, parent: string | null = null, forceKind?: UnitKind): UpsertUnitInput[] {
   if (!Array.isArray(raw)) return [];
   return raw.map((x, idx) => {
-    const u = asRec(x); const isSketch = Boolean(u.isSketch);
+    const u = asRec(x); const isSketch = forceKind === 'task' ? false : Boolean(u.isSketch);
     return {
       unitId: asStr(u.unitId), parentId: typeof u.parentId === 'string' ? u.parentId : parent, kind: forceKind ?? ((asStr(u.kind) || 'task') as UnitKind),
       seq: typeof u.seq === 'number' ? u.seq : idx + 1, wave: typeof u.wave === 'number' ? u.wave : 1, isSketch,
       title: asStr(u.title) || asStr(u.unitId), scopeSummary: asStr(u.scopeSummary), reqIds: asArr(u.reqIds), dependsOn: asArr(u.dependsOn),
-      allowedWriteGlobs: asArr(u.allowedWriteGlobs), revisionBound: rev, retryRung: typeof u.retryRung === 'number' ? u.retryRung : 0,
-      status: (asStr(u.status) || (isSketch ? 'sketch' : 'pending')) as WorkUnitRecord['status'], commitSha: typeof u.commitSha === 'string' ? u.commitSha : null,
+      allowedWriteGlobs: asArr(u.allowedWriteGlobs), revisionBound: rev, retryRung: 0,
+      status: (isSketch ? 'sketch' : 'pending') as WorkUnitRecord['status'], commitSha: null,
     };
   }).filter((u) => u.unitId.length > 0);
 }
 
-function parseOracles(raw: unknown, root: string, runId: string, mem: HostMem): { oracles: UpsertOracleInput[]; metas: [string, OracleMeta][] } {
+function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: number): { oracles: UpsertOracleInput[]; metas: [string, OracleMeta][] } {
   if (!Array.isArray(raw)) return { oracles: [], metas: [] };
   const oracles: UpsertOracleInput[] = []; const metas: [string, OracleMeta][] = [];
   for (const x of raw) {
     const o = asRec(x); const oracleId = asStr(o.oracleId); if (!oracleId) continue;
     const lockedTestPaths = asArr(o.lockedTestPaths);
-    const computed = lockedTestPaths.length > 0 ? computeTestClosureHashes(root, lockedTestPaths) : {};
-    const provided = typeof o.lockedClosureHashes === 'object' && o.lockedClosureHashes !== null ? (o.lockedClosureHashes as Record<string, string>) : {};
-    const lockedClosureHashes = { ...provided, ...computed };
+    const lockedClosureHashes = lockedTestPaths.length > 0 ? computeTestClosureHashes(root, lockedTestPaths) : {};
     const timeoutTier = (asStr(o.timeoutTier) || 'fast_30s') as TimeoutTier;
-    const prev = mem.oracleMeta.get(`${runId}:${oracleId}`);
-    metas.push([`${runId}:${oracleId}`, { lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: typeof o.redReceiptSha === 'string' ? o.redReceiptSha : (prev?.redReceiptSha ?? null), runCount: prev?.runCount ?? 0 }]);
+    metas.push([`${runId}:${oracleId}`, { lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, runCount: 0 }]);
     oracles.push({
       oracleId, reqIds: asArr(o.reqIds), kind: (asStr(o.kind) || 'unit') as OracleKind, argv: asArr(o.argv), lockedTestPaths, lockedClosureHashes, timeoutTier,
-      proofStatus: (asStr(o.proofStatus) || 'unverified') as OracleRecord['proofStatus'], dirtyEpoch: typeof o.dirtyEpoch === 'number' ? o.dirtyEpoch : 0,
-      provenEpoch: typeof o.provenEpoch === 'number' ? o.provenEpoch : null, lastExitCode: typeof o.lastExitCode === 'number' ? o.lastExitCode : null,
+      redReceiptSha: null, proofStatus: 'unverified', dirtyEpoch: treeEpoch, provenEpoch: null, lastExitCode: null,
     });
   }
   return { oracles, metas };
@@ -147,7 +150,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
   }
   if (action === 'lock_plan') {
     const reqs = parseReqs(args.reqs, run.objectiveRevision); const units = parseUnits(args.units, run.objectiveRevision);
-    const { oracles, metas } = parseOracles(args.oracles, binding.workspaceRoot, run.runId, mem);
+    const { oracles, metas } = parseOracles(args.oracles, binding.workspaceRoot, run.runId, run.workspaceTreeEpoch);
     const cand = buildSnapshot(rc, state, mem, { requirements: mergeBy(rc.requirements, reqs, (r) => r.reqId), units: mergeBy(rc.units, units, (u) => u.unitId), oracles: mergeBy(rc.oracles, oracles, (o) => o.oracleId) });
     const tr = transitionRun(cand, { type: 'plan_locked' });
     if (!tr.ok) return errRes(tr.code, tr.reason, { gaps: lockPlanGaps(cand) });
@@ -163,7 +166,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     const sliceId = asStr(args.sliceId); const slice = rc.units.find((u) => u.unitId === sliceId && u.kind === 'slice');
     if (!slice) return errRes('GUARD_BLOCKED', `Sketch slice ${sliceId || '(empty)'} not found`);
     const tasks = parseUnits(args.tasks, run.objectiveRevision, sliceId, 'task').map((t) => ({ ...t, isSketch: false }));
-    const { oracles, metas } = parseOracles(args.oracles, binding.workspaceRoot, run.runId, mem);
+    const { oracles, metas } = parseOracles(args.oracles, binding.workspaceRoot, run.runId, run.workspaceTreeEpoch);
     const sketchReqs = mem.sketchReqIds.get(`${run.runId}:${sliceId}`) ?? slice.reqIds;
     const refined = new Set([...asArr(args.reqIds), ...tasks.flatMap((t) => t.reqIds)]);
     const missing = sketchReqs.filter((id) => !refined.has(id));
@@ -269,7 +272,8 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
       }
       const nextCount = post.run.unitsDoneSinceAssess + 1;
       store.updateRunFields(run.runId, { activeUnitId: null, unitsDoneSinceAssess: nextCount });
-      await hooks?.onUnitVerified?.(run.runId, unitId, binding.workspaceRoot);
+      const changedPaths = Array.isArray(args.changedPaths) ? asArr(args.changedPaths) : [...new Set(receipts.flatMap((r) => r.coveredPaths))];
+      await hooks?.onUnitVerified?.(run.runId, unitId, binding.workspaceRoot, changedPaths);
       return okRes({ action, runId: run.runId, unitId, unitStatus: 'done', state: nextState, unitsDoneSinceAssess: nextCount, receipts });
     }
     const c = mem.ladder.get(run.runId) ?? { infraRetries: 0, flakeIsolations: 0 };
@@ -290,17 +294,18 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     return errRes(failCode, `${ladder.reason}: ${failDetail}`, { decision: ladder.decision, retryRung: ladder.next.retryRung, state: 'EXECUTING', receipts });
   }
   if (action === 'assess') {
-    const checkpoint = asStr(args.checkpoint) || 'A5';
+    const checkpoint = asStr(args.checkpoint) || 'manual';
     let verdict: AssessVerdict; let workflowId: string;
     if (hooks?.runAssessmentWorkflow) {
       const res = await hooks.runAssessmentWorkflow({ runId: run.runId, workspaceRoot: binding.workspaceRoot, checkpoint, ...(exec.agent ? { agent: exec.agent } : {}) });
       if (!res.ok) {
-        mem.attestations.set(run.runId, { epoch: run.workspaceTreeEpoch, ok: false });
+        mem.attestations.set(run.runId, { epoch: run.workspaceTreeEpoch, ok: false, workflowId: res.workflowId, verdict: res.verdict });
         logEv(store, run.runId, 'assessment', { checkpoint, ok: false, workflowId: res.workflowId, verdict: res.verdict, errorCode: res.errorCode });
         return errRes(res.errorCode ?? 'SHELL_WORKFLOW_REJECTED', res.detail ?? `Assessment rejected (${res.verdict})`, { workflowId: res.workflowId, verdict: res.verdict });
       }
       verdict = res.verdict; workflowId = res.workflowId;
     } else {
+      if (run.tier >= 3) return errRes('ULTRACODE_ASSESSMENT_REQUIRED', 'T3 assessment requires host-direct runAssessmentWorkflow hook; local self-certification is forbidden');
       const inv = computeInvariants(buildSnapshot(rc, state, mem));
       const hasSketch = rc.units.some((u) => u.kind === 'slice' && u.isSketch && u.status !== 'retired' && u.status !== 'done');
       const hasOpen = rc.units.some((u) => u.status === 'pending' || u.status === 'in_progress' || u.status === 'verifying');
@@ -308,8 +313,9 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
       workflowId = `local-deterministic-${checkpoint}`;
     }
     const clean = verdict !== 'REMEDIATION_REQUIRED' && verdict !== 'PAUSE_FOR_HUMAN';
+    const attestedOk = verdict === 'READY_FOR_100PCT_CLOSEOUT' && workflowId.length > 0 && !workflowId.startsWith('deterministic-') && !workflowId.startsWith('local-deterministic-');
     store.updateRunFields(run.runId, { lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: verdict, lastAssessWorkflowId: workflowId, ...(clean ? { unitsDoneSinceAssess: 0 } : {}) });
-    mem.attestations.set(run.runId, { epoch: run.workspaceTreeEpoch, ok: true });
+    mem.attestations.set(run.runId, { epoch: run.workspaceTreeEpoch, ok: attestedOk, workflowId, verdict });
     logEv(store, run.runId, 'assessment', { checkpoint, ok: true, workflowId, verdict, epoch: run.workspaceTreeEpoch });
     return okRes({ action, runId: run.runId, checkpoint, verdict, workflowId, assessEpoch: run.workspaceTreeEpoch });
   }

@@ -23,7 +23,9 @@ export const PERSISTENT_PTY_TOOLS: ReadonlySet<string> = new Set(['terminal_open
 export const HIGH_RISK_RCE_MCP_TOOLS: ReadonlySet<string> = new Set(['mcp__node_repl__js', 'mcp__playwright__browser_run_code_unsafe']);
 
 const WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor']);
-const SHELL_TOOLS = new Set(['bash', 'pwsh']);
+const SHELL_TOOLS = new Set(['bash', 'pwsh', 'sh', 'zsh', 'shell']);
+const SHELL_R1_CP_RE = /(?:^|[\s"'`/=<>:(,;])(?:\$\{?DSH_HOME\}?|(?:~|\$\{?HOME\}?)\/\.dsh|\.dsh)[/\\]berrycode(?:[/\\]|$|[\s"'`<>|;&),])/i;
+const SHELL_R1_CRED_RE = /(?:^|[\s"'`/=<>:(,;]|~\\)\.(?:ssh|aws|oppo-agent)(?:[/\\]|$|[\s"'`<>|;&),])|(?:^|[\s"'`/=<>:(,;])\.env|USER-TOKEN\.txt/i;
 const HOST_INTERNAL_TOOLS = new Set(['berry_plan', 'berry_step']);
 const R1_CODES: ReadonlySet<FirewallViolationCode> = new Set(['R1_CONTROL_PLANE', 'R1_CREDENTIAL']);
 const ROOT_REALPATH_CACHE = new Map<string, string>();
@@ -81,6 +83,12 @@ export function extractTargetPaths(exec: DshToolExecution): readonly string[] {
   return [...found];
 }
 
+const trackBgWriter = (state: BerrycodeRuntimeState, runId: string, id: string): void => { const s = state.activeBackgroundWriters.get(runId) ?? new Set<string>(); s.add(id); state.activeBackgroundWriters.set(runId, s); };
+function detectShellR1(cmd: string, dshHome: string, homeDir: string): FirewallViolationCode | null {
+  const exp = cmd.replace(/\$\{DSH_HOME\}|\$DSH_HOME\b/g, dshHome).replace(/\$\{HOME\}|\$HOME\b/g, homeDir);
+  if (SHELL_R1_CP_RE.test(cmd) || [normalizePosixPath(dshHome.replace(/\\/g, '/')), resolveRootRealpath(dshHome)].some((b) => exp.includes(`${b}/berrycode`))) return 'R1_CONTROL_PLANE';
+  return SHELL_R1_CRED_RE.test(exp) ? 'R1_CREDENTIAL' : null;
+}
 function extractShellArgv(exec: DshToolExecution): readonly string[] {
   const args = exec.arguments ?? {};
   if (Array.isArray(args.argv)) return args.argv.map(String).filter(Boolean);
@@ -163,9 +171,7 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
       if (!deps.allowPersistentPtyAsWriter) return out(block(`Persistent PTY tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
       const args = exec.arguments ?? {};
       const writerKey = nonEmpty(args.terminal_id) ?? nonEmpty(args.session_id) ?? nonEmpty(args.pty_id) ?? nonEmpty(args.id) ?? exec.token;
-      const writers = deps.state.activeBackgroundWriters.get(activePolicy.runId) ?? new Set<string>();
-      writers.add(`pty:${writerKey}`);
-      deps.state.activeBackgroundWriters.set(activePolicy.runId, writers);
+      trackBgWriter(deps.state, activePolicy.runId, `pty:${writerKey}`);
     }
     if (exec.name === 'update_goal' && exec.arguments?.action === 'complete') return out(block('Cannot mark goal complete while a Berrycode Run is active; use berry_step(close)', 'GUARD_BLOCKED', { tool: exec.name }), activePolicy);
   }
@@ -176,6 +182,8 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   if (SHELL_TOOLS.has(exec.name)) {
     const argv = extractShellArgv(exec);
     if (argv.length > 0) {
+      const r1 = detectShellR1(argv.join(' '), dshHome, homeDir);
+      if (r1) return out(block(`${r1}: Shell command references restricted R1 path`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: r1 }), activePolicy);
       const sh = evaluateShell({ argv, weakSandbox: isWeakSandbox(exec.agent), ...(exec.arguments?.createsLocalScript === true ? { createsLocalScript: true } : {}) }, { repoRoot: realRepoRoot });
       if (!sh.ok) return out(block(`${sh.code}: ${sh.detail}`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: sh.code, requiresConfirmation: sh.requiresConfirmation }), activePolicy);
     }
@@ -243,6 +251,7 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
   const policy = loadActiveRunPolicy(deps, exec);
   if (!policy) return next();
   if (policy.tampered) return { isError: true, content: `[CONTROL_PLANE_TAMPERED] ${policy.tampered}` };
+  if (exec.arguments?.run_in_background === true) trackBgWriter(deps.state, policy.runId, `bg:${exec.token}`);
   const snapshots = deps.dispatchedSnapshots ?? new Map<string, PreDispatchSnapshot>();
   const allLockedPaths = [...new Set([...policy.lockedTestPaths, ...policy.lockedClosurePaths])];
   snapshots.set(exec.token, await deps.gitEngine.capturePreDispatchSnapshot(policy.workspaceRoot, allLockedPaths));
@@ -272,7 +281,7 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
     }
   }
   if (didThrow) throw thrown;
-  return postErr && !result?.isError ? { isError: true, content: postErr } : (result as DshToolResult);
+  return postErr ? { isError: true, content: result?.isError && typeof result.content === 'string' ? `${postErr}\n${result.content}` : postErr } : (result as DshToolResult);
 }
 function resolveChildRootSession(ctx: DshContext, state: BerrycodeRuntimeState, child: DshAgent): string | null {
   if (!child.parentId) return null;
