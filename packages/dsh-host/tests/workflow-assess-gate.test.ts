@@ -666,7 +666,7 @@ describe('cross-round remediation breaker', () => {
       expect(r1.paused).toBe(false);
       expect(r1.remediationRounds).toBe(1);
     }
-    expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('VERIFYING');
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('EXECUTING');
 
     // Same gap (even with different whitespace/casing) -> identical gapSignature -> immediate PAUSED!
     const r2 = await runRound('  missing   edge validation  ', 'wf-rem-2');
@@ -772,7 +772,8 @@ describe('cross-round remediation breaker', () => {
     expect(store.runInShortTx((tx) => tx.getRun(runId))?.remediationRounds).toBe(1);
     expect(isHostAttestedWorkflowId(state, runId, fastOut.workflowId)).toBe(false);
 
-    // Round 2 with duplicate gapSignature trips PAUSED(REMEDIATION_LIMIT_REACHED) on round 2 (< max 3) via FSM Edge 10 duplicateGapDetected: true
+    // Re-enter VERIFYING after attempting remediation, then Round 2 with duplicate gapSignature trips PAUSED(REMEDIATION_LIMIT_REACHED) on round 2 (< max 3) via FSM Edge 10 duplicateGapDetected: true
+    store.updateRunFields(runId, { state: 'VERIFYING' });
     const r2 = await runGapRound('  missing   timeout guard  ', 'wf-host06-rem-2');
     expect(r2.ok).toBe(true);
     if (r2.ok) {
@@ -992,8 +993,8 @@ describe('cross-round remediation breaker', () => {
     expect(runAfter.state).toBe('EXECUTING');
     const remUnits = store.runInShortTx((tx) => tx.listUnits(runId)).filter((u) => u.unitId.startsWith('rem-'));
     expect(remUnits).toEqual([
-      expect.objectContaining({ unitId: 'rem-1-0', kind: 'task', title: 'Add null guard', reqIds: ['REQ-1'], allowedWriteGlobs: [], dependsOn: [], wave: 1, isSketch: false, retryRung: 0, status: 'pending' }),
-      expect.objectContaining({ unitId: 'rem-1-1', kind: 'task', title: 'Add unit test', reqIds: ['REQ-1'], allowedWriteGlobs: [], dependsOn: [], wave: 1, isSketch: false, retryRung: 0, status: 'pending' }),
+      expect.objectContaining({ unitId: expect.stringMatching(new RegExp(`^rem-${runId}-2-1-0-[0-9a-f]{6}$`)), kind: 'task', title: 'Add null guard', reqIds: ['REQ-1'], allowedWriteGlobs: [], dependsOn: [], wave: 1, isSketch: false, retryRung: 0, status: 'pending' }),
+      expect.objectContaining({ unitId: expect.stringMatching(new RegExp(`^rem-${runId}-2-1-1-[0-9a-f]{6}$`)), kind: 'task', title: 'Add unit test', reqIds: ['REQ-1'], allowedWriteGlobs: [], dependsOn: [], wave: 1, isSketch: false, retryRung: 0, status: 'pending' }),
     ]);
     const trEvs = store.listEvents(runId).filter((e) => e.kind === 'transition');
     expect(JSON.parse(trEvs[trEvs.length - 1]!.payloadJson)).toMatchObject({ event: 'retry_or_advance', from: 'VERIFYING', to: 'EXECUTING' });
@@ -1088,5 +1089,75 @@ describe('cross-round remediation breaker', () => {
     expect(closed.ok && closed.verdict === 'REFINE_NEXT_SLICE').toBe(true);
     expect(statusOf('S-1')).toBe('done');
     expect(statusOf('S-2')).toBe('verifying');
+  });
+
+  it('W7-02 / W7-03 / W7-05: globally unique remediation unitIds across runs & reset rounds, fallback unit in VERIFYING when remTasks empty, and audited reqId binding (no detached units)', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId: run1 } = seedRun(state, repo, { runId: 'run-w7-a', runState: 'VERIFYING' });
+    store.upsertRequirements(run1, [
+      { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Primary req', revisionIntroduced: 1 },
+      { reqId: 'NG-1', kind: 'NG', status: 'active', statement: 'Non-goal', revisionIntroduced: 1 },
+    ]);
+
+    const runMockAssess = async (targetRunId: string, wfId: string, report: Record<string, unknown>) => {
+      let emit!: (ev: DshSessionEvent) => void;
+      const host = createMockHost({
+        workflowEngine: {
+          start: async () => {
+            emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+            emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+            return { id: wfId, agentsStarted: 2, result: Promise.resolve(report) };
+          },
+        },
+      });
+      emit = host.emitSessionEvent;
+      return runHostAssessmentWorkflow(host.ctx, { state, store, maxRemediationRounds: 3 }, { runId: targetRunId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    };
+
+    // W7-03: VERIFYING + P3 override (optimistic READY_FOR_100PCT_CLOSEOUT with stale oracle & empty remediationTasks) synthesizes fallback pending unit & transitions VERIFYING->EXECUTING
+    store.upsertOracles(run1, [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '-e', '1'], proofStatus: 'stale_by_ripple', dirtyEpoch: 2, provenEpoch: 1, lastExitCode: 0 }]);
+    const fallbackOut = await runMockAssess(run1, 'wf-w703', { ...makeCleanReport('src/real.ts:2'), remediationTasks: [] });
+    expect(fallbackOut.ok && fallbackOut.verdict === 'REMEDIATION_REQUIRED').toBe(true);
+    expect(store.runInShortTx((tx) => tx.getRun(run1))?.state).toBe('EXECUTING');
+    const uAfterW703 = store.runInShortTx((tx) => tx.listUnits(run1)).filter((u) => u.unitId.startsWith('rem-'));
+    expect(uAfterW703).toHaveLength(1);
+    expect(uAfterW703[0]?.reqIds).toEqual(['REQ-1']);
+
+    // W7-05: auditor task with reqIds: [] or NG/unknown IDs binds to active audited reqIds (never detached)
+    store.upsertOracles(run1, [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '-e', '1'], proofStatus: 'proven', dirtyEpoch: 2, provenEpoch: 2, lastExitCode: 0 }]);
+    store.upsertUnits(run1, [{ ...uAfterW703[0]!, status: 'done' }]);
+    const cleanReset = await runMockAssess(run1, 'wf-w702-clean', makeCleanReport('src/real.ts:2'));
+    expect(cleanReset.ok && cleanReset.verdict === 'READY_FOR_100PCT_CLOSEOUT').toBe(true);
+    expect(store.runInShortTx((tx) => tx.getRun(run1))?.remediationRounds).toBe(0);
+
+    // W7-02 (same run after clean reset) + W7-05 (detached task reqIds: ['NG-1', 'UNKNOWN'])
+    const rem2 = await runMockAssess(run1, 'wf-w705', {
+      verdict: 'REMEDIATION_REQUIRED',
+      requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: 'Arch cleanup needed' }],
+      remediationTasks: [{ title: 'Fix arch entropy', reqIds: ['NG-1', 'UNKNOWN'] }, { title: 'Clean anti-slop', reqIds: [] }],
+    });
+    expect(rem2.ok && rem2.verdict === 'REMEDIATION_REQUIRED').toBe(true);
+    const run1RemUnits = store.runInShortTx((tx) => tx.listUnits(run1)).filter((u) => u.unitId.startsWith('rem-'));
+    expect(run1RemUnits).toHaveLength(3); // first completed rem unit preserved, 2 new unique units added
+    expect(new Set(run1RemUnits.map((u) => u.unitId)).size).toBe(3);
+    for (const u of run1RemUnits) expect(u.reqIds).toEqual(['REQ-1']);
+
+    // W7-02 (cross-run in same repo SQLite DB): second run creates its own rem-* unit without PRIMARY KEY collision
+    store.runInShortTx((tx) => { tx.updateRunState(run1, 'IDLE', 'completed'); });
+    const run2 = 'run-w7-b';
+    store.createRun({ runId: run2, workspaceRoot: repo, ownerSessionId: 's-2', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'VERIFYING', originalObjective: 'Second run', baseCommitSha: '0'.repeat(40) });
+    store.upsertRequirements(run2, [{ reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'Second req', revisionIntroduced: 1 }]);
+    store.upsertUnits(run2, [{ unitId: 'U-R2', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'T2', reqIds: ['REQ-2'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'done', commitSha: 'abc' }]);
+    store.upsertOracles(run2, [{ oracleId: 'O-R2', reqIds: ['REQ-2'], kind: 'unit', argv: ['node', '-e', '1'], proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0 }]);
+    const run2Out = await runMockAssess(run2, 'wf-w702-run2', {
+      verdict: 'REMEDIATION_REQUIRED',
+      requirementAudit: [{ reqId: 'REQ-2', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: 'Second run gap' }],
+      remediationTasks: [{ title: 'Fix second run', reqIds: ['REQ-2'] }],
+    });
+    expect(run2Out.ok && run2Out.verdict === 'REMEDIATION_REQUIRED').toBe(true);
+    const run2Rem = store.runInShortTx((tx) => tx.listUnits(run2)).filter((u) => u.unitId.startsWith('rem-'));
+    expect(run2Rem).toHaveLength(1);
+    expect(run2Rem[0]?.unitId.startsWith(`rem-${run2}-`)).toBe(true);
   });
 });

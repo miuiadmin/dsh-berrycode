@@ -4,7 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { computeGapSignature, transitionRun, verifyAssessmentTruth, type AssessmentAuditReport, type AssessVerdict, type BerryErrorCode, type OracleRecord, type PauseReason, type RequirementAuditItem, type RequirementRecord, type RunEvent, type RunRecord, type RunSnapshot, type TruthVerification, type WorkUnitRecord } from '@berrycode/core';
+import { auditTargets, computeGapSignature, transitionRun, verifyAssessmentTruth, type AssessmentAuditReport, type AssessVerdict, type BerryErrorCode, type OracleRecord, type PauseReason, type RequirementAuditItem, type RequirementRecord, type RunEvent, type RunRecord, type RunSnapshot, type TruthVerification, type WorkUnitRecord } from '@berrycode/core';
 import { resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
 import { probeSubagentsService, probeWorkflowEngine, READ_ONLY_AUDIT_TOOLS, type SessionEventMeter } from '../capabilities.js';
 import type { DshAgent, DshContext, DshSessionEvent } from '../dsh-types.js';
@@ -216,19 +216,31 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
     const duplicateGap = prevSig !== null && gapSig === prevSig; const tripped = nextRounds >= maxRounds || duplicateGap;
     mem.lastGapSigs.set(run.runId, gapSig); const finalVerdict: AssessVerdict = tripped ? 'PAUSE_FOR_HUMAN' : 'REMEDIATION_REQUIRED';
     store.updateRunFields(run.runId, { remediationRounds: nextRounds, lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: finalVerdict, lastAssessWorkflowId: exec.workflowId });
+    let outTasks: readonly RemediationTaskItem[] = remTasks;
     if (tripped) {
       pauseRun(store, deps.state, run, reqs, units, oracles, 'REMEDIATION_LIMIT_REACHED', nextRounds, maxRounds, duplicateGap, { gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, maxRemediationRounds: maxRounds });
-    } else if (remTasks.length > 0) {
-      const baseSeq = units.reduce((m, u) => Math.max(m, u.seq), 0);
-      const remUnits = remTasks.map((t, idx) => ({ unitId: `rem-${nextRounds}-${idx}`, parentId: null, kind: 'task' as const, seq: baseSeq + idx + 1, wave: 1, isSketch: false, title: t.title, scopeSummary: t.reason ?? '', reqIds: t.reqIds, dependsOn: [] as readonly string[], allowedWriteGlobs: [] as readonly string[], revisionBound: run.objectiveRevision, retryRung: 0, status: 'pending' as const, commitSha: null }));
-      store.upsertUnits(run.runId, remUnits);
-      if (run.state === 'VERIFYING') {
-        const tr = transitionRun(makeSnap(run, reqs, [...units, ...remUnits], oracles, nextRounds, maxRounds, false), { type: 'retry_or_advance', mode: 'advance' });
-        if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'REMEDIATION_REQUIRED', remediationRounds: nextRounds, remediationUnits: remUnits.map((u) => u.unitId) })); });
+    } else {
+      const auditedIds = new Set(auditTargets({ requirements: reqs }).map((r) => r.reqId));
+      const gapReqIds = [...new Set([...att.truth.uncoveredReqIds, ...report.requirementAudit.filter((i) => i.status !== 'VERIFIED_100').map((i) => i.reqId)].filter((id) => auditedIds.has(id)))];
+      const fallbackReqIds = gapReqIds.length > 0 ? gapReqIds : [...auditedIds];
+      const persistTasks: readonly RemediationTaskItem[] = remTasks.length > 0 ? remTasks
+        : run.state === 'VERIFYING' ? [{ title: `Resolve assessment gaps: ${(att.truth.blockingGaps[0] ?? 'remediation required').slice(0, 120)}`, reason: att.truth.blockingGaps.join('; ').slice(0, 400), reqIds: fallbackReqIds, priority: 'P0' as const }] : [];
+      outTasks = persistTasks;
+      if (persistTasks.length > 0) {
+        const baseSeq = units.reduce((m, u) => Math.max(m, u.seq), 0);
+        const remUnits = persistTasks.map((t, idx) => {
+          const bound = [...new Set(t.reqIds.filter((id) => auditedIds.has(id)))];
+          return { unitId: `rem-${run.runId}-${run.workspaceTreeEpoch}-${nextRounds}-${idx}-${randomUUID().slice(0, 6)}`, parentId: null, kind: 'task' as const, seq: baseSeq + idx + 1, wave: 1, isSketch: false, title: t.title || `Remediation task ${idx + 1}`, scopeSummary: t.reason ?? '', reqIds: bound.length > 0 ? bound : fallbackReqIds, dependsOn: [] as readonly string[], allowedWriteGlobs: [] as readonly string[], revisionBound: run.objectiveRevision, retryRung: 0, status: 'pending' as const, commitSha: null };
+        });
+        store.upsertUnits(run.runId, remUnits);
+        if (run.state === 'VERIFYING') {
+          const tr = transitionRun(makeSnap(run, reqs, [...units, ...remUnits], oracles, nextRounds, maxRounds, false), { type: 'retry_or_advance', mode: 'advance' });
+          if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'REMEDIATION_REQUIRED', remediationRounds: nextRounds, remediationUnits: remUnits.map((u) => u.unitId) })); });
+        }
       }
     }
     logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: finalVerdict, gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, paused: tripped, epoch: run.workspaceTreeEpoch });
-    return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: finalVerdict, paused: tripped, ...(tripped ? { pauseReason: 'REMEDIATION_LIMIT_REACHED' as const } : {}), remediationRounds: nextRounds, gapSignature: gapSig, ...(remTasks.length > 0 ? { remediationTasks: remTasks } : {}), report, truth: att.truth, envelope: att.envelope };
+    return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: finalVerdict, paused: tripped, ...(tripped ? { pauseReason: 'REMEDIATION_LIMIT_REACHED' as const } : {}), remediationRounds: nextRounds, gapSignature: gapSig, ...(outTasks.length > 0 ? { remediationTasks: outTasks } : {}), report, truth: att.truth, envelope: att.envelope };
   }
   if (att.verdict === 'PAUSE_FOR_HUMAN') {
     store.updateRunFields(run.runId, { lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: 'PAUSE_FOR_HUMAN', lastAssessWorkflowId: exec.workflowId });

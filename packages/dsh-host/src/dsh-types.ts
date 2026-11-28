@@ -4,7 +4,7 @@ export type DshDisposable = (() => void) | void;
 export interface DshEventOptions { readonly prepend?: boolean; }
 export interface DshPluginConfig {
   readonly verboseCapsule?: boolean; readonly economyMechanical?: boolean; readonly maxRemediationRounds?: number;
-  readonly periodicAssessInterval?: number; readonly dshHome?: string; readonly ablated?: boolean;
+  readonly periodicAssessInterval?: number; readonly dshHome?: string; readonly ablated?: boolean; readonly runAnalyzers?: boolean;
 }
 export interface DshAgent {
   readonly id: string; readonly sessionId?: string; readonly parentId?: string | null; readonly workspaceRoot?: string; readonly cwd?: string;

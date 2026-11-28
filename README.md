@@ -65,6 +65,18 @@ dsh plugin --profile berry-dev add link:"$(pwd)/packages/dsh-host"
 dsh --profile berry-dev --dump-config | rg -n "dsh-berrycode"
 ```
 
+## 可运行示例
+
+以下示例均在隔离临时 Git 仓库与仓外 `$DSH_HOME` 中运行并在退出时自动清理，不会污染当前仓库：
+
+```bash
+node examples/run-demo.mjs
+node examples/run-extensions-demo.mjs
+```
+
+- [`examples/run-demo.mjs`](./examples/run-demo.mjs)：端到端演示 T3 UltraCode 启动、预研与澄清、防火墙纠偏回滚、`node --test` 与 V8 覆盖率验证、宿主直调 P1–P4 评估、结案与战报导出。
+- [`examples/run-extensions-demo.mjs`](./examples/run-extensions-demo.mjs)：演示通过 `inject = ['berrycode']` 同时挂载三大官方可选扩展——`dsh-berrycode-mutator` 捕获并击杀 `>=` 边界变异、`dsh-berrycode-cockpit` 提供只读 `/api/berrycode.v1/status` 投影、`dsh-berrycode-parallel` 在隔离 Git worktree 槽位中验证并提交集成后清理。
+
 ## 当前阶段
 
 - **Status**：M0–M3 全部落地并验收通过（`v1.2.0`，基线提交 `6f3a675`）——Wave 1–7 对抗安全加固与纠偏闭环全线打通，核心五包（实测 `7,397 LOC` / 纯运行态 `7,298 LOC`）全部通过 AST 依赖方向门禁、30 组单元/集成测试（`674` 用例）、`pnpm run test:ablation`（3 组消融用例，16 项 `n = 3` 共 96 次隔离运行，总计 `677` 用例）与 12 腿 `selftest`（12/12），并通过本机 DSH `0.2.2-rc.5` 真机激活零告警验证，四条发版红线全部绿灯。

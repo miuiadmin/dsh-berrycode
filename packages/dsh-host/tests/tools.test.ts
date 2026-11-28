@@ -1222,19 +1222,98 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     })).isError).toBe(false);
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
 
-    // Dirty docs/spec.md without passing args.changedPaths or runAnalyzers -> derives ['docs/spec.md'] & runs check-docs.mjs by default -> ORACLE_FAILED
+    // Dirty docs/spec.md without passing args.changedPaths -> derives ['docs/spec.md'] & runs check-docs.mjs by default -> ORACLE_FAILED
     writeFileSync(join(repoRoot, 'docs/spec.md'), '# Spec updated\n');
     const nativeBlocked = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
     expect(nativeBlocked.isError).toBe(true);
     expect(parseBody(nativeBlocked)).toMatchObject({ ok: false, code: 'ORACLE_FAILED' });
     expect(String(parseBody(nativeBlocked).detail)).toContain('curia-docs');
 
-    // Explicitly passing runAnalyzers: false skips native analyzer, forwards derived ['docs/spec.md'] to ext analyzer, and records pendingIntegrationTreeSha
-    const subOk = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1', runAnalyzers: false });
+    // W9-01: model-supplied runAnalyzers: false and spoofed changedPaths: ['README.md'] CANNOT bypass Rung 2 native analyzers
+    const stepProps = Object.keys((h.byName.get('berry_step')?.parameters?.properties ?? {}) as Record<string, unknown>);
+    expect(stepProps).not.toContain('runAnalyzers');
+    const spoofBlocked = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1', runAnalyzers: false, changedPaths: ['README.md'] });
+    expect(spoofBlocked.isError).toBe(true);
+    expect(parseBody(spoofBlocked)).toMatchObject({ ok: false, code: 'ORACLE_FAILED' });
+    expect(String(parseBody(spoofBlocked).detail)).toContain('curia-docs');
+
+    // Only host hook runAnalyzers: false skips native analyzer, forwards derived ['docs/spec.md'] (unioned with explicit paths) to ext analyzer, and records pendingIntegrationTreeSha
+    const defsHostSkip = createBerryToolDefinitions(h.service, h.state, { runAnalyzers: false });
+    const stepSkip = defsHostSkip.find((d) => d.name === 'berry_step')!;
+    const subOk = await stepSkip.execute({ action: 'submit_unit', unitId: 'U-1', changedPaths: ['README.md'] }, makeExec('berry_step', h.sessionId, { action: 'submit_unit', unitId: 'U-1' }));
     expect(subOk.isError).toBe(false);
-    expect(seenAnalyzerPaths).toEqual([['docs/spec.md']]);
+    expect(seenAnalyzerPaths).toEqual([['docs/spec.md', 'README.md']]);
     const expectedTreeSha = git(['write-tree']);
     expect(h.store.runInShortTx((tx) => tx.getRun(h.runId))?.pendingIntegrationTreeSha).toBe(expectedTreeSha);
     expect(expectedTreeSha).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it('W7-04: berry_recall(retire_debt) verifies maxFileLoc before retiring and evaluateDebtLedger unblocks sole-maxFileLoc upgrade_due notes once back within limit', async () => {
+    const h = setupHarness({ tier: 3, hooks: { runAssessmentWorkflow: async () => ({ ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT', workflowId: 'wf-w704' }) } });
+    h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
+    h.store.updateRunFields(h.runId, { ultracodeClarified: true });
+    writeFileSync(join(h.workspaceRoot, 't.test.mjs'), 'export {};\n');
+    writeFileSync(join(h.workspaceRoot, 'big.ts'), '1\n2\n3\n4\n');
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Debt retirement' }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
+    })).isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+    await h.call('berry_step', { action: 'assess', checkpoint: 'final_100pct' });
+
+    const recLoc = parseBody(await h.call('berry_recall', { action: 'record_debt', scopePath: 'big.ts', title: 'LOC debt', summary: 'Split big.ts', ceiling: '3 lines', maxFileLoc: 3, upgradePlan: 'Refactor' }));
+    const recDue = parseBody(await h.call('berry_recall', { action: 'record_debt', scopePath: 'src/a.ts', title: 'Due debt', summary: 'Overdue', ceiling: 'none', dueAt: Date.now() - 1000, upgradePlan: 'Fix' }));
+    const locId = String(recLoc.noteId);
+    const dueId = String(recDue.noteId);
+
+    // Both trigger upgrade_due and block close (I5)
+    expect((await h.call('berry_step', { action: 'close', finalSummary: 'blocked' })).isError).toBe(true);
+    // retire_debt rejects while big.ts still > maxFileLoc (4 > 3)
+    const rejectRetire = await h.call('berry_recall', { action: 'retire_debt', noteId: locId });
+    expect(rejectRetire.isError).toBe(true);
+    expect(String(parseBody(rejectRetire).detail)).toContain('maxFileLoc');
+
+    // Shrink big.ts <= 3 lines: sole-maxFileLoc upgrade_due note stops blocking even before explicit retire, while dueAt debt still blocks until retired via berry_recall(retire_debt)
+    writeFileSync(join(h.workspaceRoot, 'big.ts'), '1\n2\n');
+    expect((await h.call('berry_step', { action: 'close', finalSummary: 'still due' })).isError).toBe(true);
+    const retiredDue = await h.call('berry_recall', { action: 'retire_debt', noteId: dueId });
+    expect(retiredDue.isError).toBe(false);
+    expect(parseBody(retiredDue)).toMatchObject({ ok: true, noteId: dueId, status: 'retired' });
+    // Now close succeeds because sole-maxFileLoc upgrade_due note is back within limit and dueAt note is retired
+    const closed = await h.call('berry_step', { action: 'close', finalSummary: 'clean' });
+    expect(closed.isError).toBe(false);
+    expect(parseBody(closed)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
+  });
+
+  it('W7-08: catches dispatchR2Subagent rejection so submit_unit transitions VERIFYING->EXECUTING instead of stranding the run', async () => {
+    const h = setupHarness({
+      tier: 2,
+      hooks: { dispatchR2Subagent: async () => { throw new Error('subagent service crashed'); } },
+    });
+    let n = 0;
+    h.service.registerVerifier({ id: 'fv', verify: async (i) => ({ oracleId: i.oracleId, ok: false, exitCode: 1, durationMs: 2, passedCount: 0, failedCount: 1, skippedCount: 0, failureCategory: 'DETERMINISTIC_CODE_DEFECT', errorCode: 'ORACLE_FAILED', coveredPaths: [], v8DiffCoverage: null, summary: `boom-${++n}` }) });
+    writeFileSync(join(h.workspaceRoot, 'r2.test.mjs'), 'export {};\n');
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R2 resilience' }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'r2.test.mjs'], lockedTestPaths: ['r2.test.mjs'] }],
+    })).isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }); // R1
+
+    const r2 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }); // R2 dispatch throws
+    expect(r2.isError).toBe(true);
+    expect(parseBody(r2)).toMatchObject({ ok: false, code: 'ORACLE_FAILED', decision: 'FRESH_SUBAGENT', state: 'EXECUTING', r2Dispatch: { dispatched: false } });
+    expect(h.store.runInShortTx((tx) => tx.getRun(h.runId))?.state).toBe('EXECUTING');
+    expect(h.store.runInShortTx((tx) => tx.listUnits(h.runId))[0]?.status).toBe('in_progress');
+    // Subsequent submit_unit succeeds cleanly (no INVALID_TRANSITION deadlock)
+    h.service.registerVerifier({ id: 'fv', verify: async (i) => passReceipt(i.oracleId) });
+    const r3 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+    expect(r3.isError).toBe(false);
+    expect(parseBody(r3)).toMatchObject({ ok: true, unitStatus: 'done', state: 'VERIFYING' });
   });
 });

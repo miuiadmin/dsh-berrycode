@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { globMatches, transitionRun } from '@berrycode/core';
 import {
-  ContextPrewarmerEngine, ControlPlaneTamperedError, execHardenedGit, exportFlightReport,
+  ContextPrewarmerEngine, ControlPlaneTamperedError, exportFlightReport,
   GitWorkspaceEngine, listDirtyPaths, recoverCrashNonDestructively, runDiffGuard, runNativeAnalyzers,
 } from '@berrycode/engines';
 import { attachFirewallPostExecBridge } from './bridges/firewall-post-exec.js';
@@ -23,7 +23,7 @@ import { registerBerryCommands } from './commands.js';
 import type { DshAgent, DshContext, DshDisposable, DshPluginConfig } from './dsh-types.js';
 import { attachSessionProjection, emitProjectionUpdate } from './projection.js';
 import { BerrycodeServiceImpl } from './service.js';
-import { registerBerryTools } from './tools.js';
+import { buildHostGitDiff, registerBerryTools } from './tools.js';
 
 export const name = 'dsh-berrycode';
 export const inject = ['agents', 'tools'] as const;
@@ -45,9 +45,10 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   const disposers: DshDisposable[] = [];
   disposers.push(mountBundledSkills(ctx, { bundledSkillDir: fileURLToPath(new URL('../skills/', import.meta.url)) }));
 
+  const usageBaselines = new Map<string, { readonly tokens: number; readonly usd: number }>();
   const meter = attachSessionEventMeter(ctx, {
     resolveRunId: (sid) => state.sessionToRun.get(state.resolveRootSession(sid))?.runId ?? null,
-    resolveCostUsd: (_b, ev) => (typeof ev.payload?.costUsd === 'number' && Number.isFinite(ev.payload.costUsd) && ev.payload.costUsd >= 0 ? ev.payload.costUsd : null),
+    resolveCostUsd: (_b, ev) => (typeof ev.payload?.costUsd === 'number' && Number.isFinite(ev.payload.costUsd) && ev.payload.costUsd >= 0 ? ev.payload.costUsd : 0),
     onJobSettled: (event) => {
       const jid = event.jobId ?? (typeof event.payload?.jobId === 'string' ? event.payload.jobId : '');
       const tok = typeof event.payload?.token === 'string' ? event.payload.token : '';
@@ -60,17 +61,25 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
       const store = entry ? state.stores.get(entry[1].workspaceRoot) : undefined;
       if (!entry || !store) return;
       try {
-        store.updateRunFields(runId, { spentTokens: totals.totalTokens, ...(totals.costUsd !== null ? { spentUsd: totals.costUsd } : {}) });
+        let base = usageBaselines.get(runId);
+        if (!base) {
+          const cur = store.runInShortTx((tx) => tx.getRun(runId));
+          if (!cur) return;
+          base = { tokens: cur.spentTokens, usd: cur.spentUsd };
+          usageBaselines.set(runId, base);
+        }
+        const spentTokens = base.tokens + totals.totalTokens;
+        const spentUsd = base.usd + (totals.costUsd ?? 0);
+        store.updateRunFields(runId, { spentTokens, spentUsd });
         const paused = store.runInShortTx((tx) => {
           const run = tx.getRun(runId);
           if (!run || run.state === 'IDLE' || run.state === 'PAUSED') return false;
-          const spentUsd = totals.costUsd ?? run.spentUsd;
           const elapsedHours = Math.max(0, (Date.now() - run.startedAt) / 3_600_000);
           if (!((run.maxBudgetUsd !== null && spentUsd >= run.maxBudgetUsd) || (run.maxHours !== null && elapsedHours >= run.maxHours))) return false;
           const ev = run.state === 'SCOPING' ? ({ type: 'pause_scoping', reason: 'BUDGET_EXCEEDED' } as const) : run.state === 'VERIFYING' ? ({ type: 'breaker_or_redline', reason: 'BUDGET_EXCEEDED' } as const) : ({ type: 'pause_or_stop', reason: 'BUDGET_EXCEEDED' } as const);
           const tr = transitionRun({
             runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false, activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true, backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds: run.remediationRounds, maxRemediationRounds: config.maxRemediationRounds ?? 3, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict,
-            budget: { maxUsd: run.maxBudgetUsd, spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours },
+            budget: { maxUsd: run.maxBudgetUsd, spentUsd, maxTokens: null, spentTokens, maxHours: run.maxHours, elapsedHours },
             requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId),
             invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: false },
           }, ev);
@@ -128,6 +137,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const store = state.stores.get(workspaceRoot);
         if (store) new ContextPrewarmerEngine({ store, workspaceRoot }).recordGreenExports(workspaceRoot, changedPaths ?? []);
       },
+      ...(config.runAnalyzers !== undefined ? { runAnalyzers: config.runAnalyzers } : {}),
     }),
   );
 
@@ -144,8 +154,9 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         return res.ok ? `评估完成 (${res.verdict})` : `评估未通过 (${res.errorCode ?? 'FAILED'}): ${res.detail ?? ''}`;
       },
       onReview: async ({ runId, workspaceRoot }) => {
-        const [gd, dirty] = await Promise.all([execHardenedGit(workspaceRoot, ['diff', 'HEAD']), listDirtyPaths(workspaceRoot)]);
-        const diffText = gd.exitCode === 0 ? gd.stdout : (await execHardenedGit(workspaceRoot, ['diff', '--cached'])).stdout;
+        const isGit = existsSync(join(workspaceRoot, '.git'));
+        const dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
+        const diffText = isGit ? await buildHostGitDiff(workspaceRoot, dirty) : '';
         const changedPaths = dirty.map((d) => d.path);
         const dg = runDiffGuard({ repoRoot: workspaceRoot, changedPaths, diffText });
         const na = await runNativeAnalyzers(workspaceRoot, changedPaths);
@@ -160,11 +171,12 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const snap = store?.runInShortTx((tx) => ({ run: tx.getRun(runId), units: tx.listUnits(runId) }));
         const activeUnit = snap?.run?.activeUnitId ? snap.units.find((u) => u.unitId === snap.run!.activeUnitId) : undefined;
         const globs = activeUnit?.allowedWriteGlobs ?? [];
-        const dirty = existsSync(workspaceRoot) ? await listDirtyPaths(workspaceRoot) : [];
-        const managedPaths = [...new Set([...globs.filter((g) => !/[*?[\]{}]/.test(g)), ...dirty.map((d) => d.path).filter((p) => globs.some((g) => globMatches(p, g)))])];
+        const isGit = existsSync(join(workspaceRoot, '.git'));
+        const dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
+        const managedPaths = [...new Set([...globs.filter((g) => !/[*?[\]{}]/.test(g)), ...dirty.map((d) => d.path).filter((p) => globs.some((g) => globMatches(g, p)))])];
         const lastEventsSummary = (store?.listEvents(runId) ?? []).slice(-6).map((e) => `${e.kind}: ${e.payloadJson.slice(0, 120)}`);
-        const plan = existsSync(workspaceRoot)
-          ? await recoverCrashNonDestructively({ repoRoot: workspaceRoot, runId, state: snap?.run?.state ?? 'EXECUTING', activeUnitId: snap?.run?.activeUnitId ?? null, managedPaths, lastEventsSummary })
+        const plan = isGit
+          ? await recoverCrashNonDestructively({ repoRoot: workspaceRoot, runId, state: snap?.run?.state ?? 'EXECUTING', activeUnitId: snap?.run?.activeUnitId ?? null, managedPaths, pendingIntegrationTreeSha: snap?.run?.pendingIntegrationTreeSha ?? null, lastEventsSummary })
           : null;
         const resolved = resolveAgent(agent, sessionId), catalog = state.reuseCatalogs.get(runId);
         const a4 = snap?.run && snap.run.tier >= 3

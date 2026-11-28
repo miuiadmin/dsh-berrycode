@@ -607,4 +607,125 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     expect(await berryCmd.execute({ sessionId: 'sess-cmd', workspaceRoot: repo }, 'abort')).toContain('aborted');
     expect(goalUpdates).toEqual([{ goalId: 'goal-1', revision: 1, action: 'pause' }]);
   });
+
+  it('W7-01 & W9-02: onResume matches wildcard allowedWriteGlobs via globMatches(g, p), restores pendingIntegrationTreeSha, and escalates A4 on recoveryDrift', async () => {
+    const dshHome = mkdtempSync(join(tmpdir(), 'berry-w701-home-'));
+    tempDirs.push(dshHome);
+    const repo = makeTmpGitRepo('berry-w701-repo-');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'src/a.ts'), 'export const a = 1;\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: repo, stdio: 'pipe' });
+
+    // Create a reachable verified commit on a ref whose tree has a = 2, while HEAD stays at a = 1
+    writeFileSync(join(repo, 'src/a.ts'), 'export const a = 2;\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe' });
+    const verifiedTreeSha = execFileSync('git', ['write-tree'], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    const verifiedCommit = execFileSync('git', ['commit-tree', verifiedTreeSha, '-p', headSha, '-m', 'verified'], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    execFileSync('git', ['update-ref', 'refs/berrycode/verified', verifiedCommit], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: repo, stdio: 'pipe' });
+
+    let wfStarted = 0;
+    const host = createMockDshHost({
+      extraServices: {
+        workflowEngine: {
+          start: vi.fn(async () => {
+            wfStarted += 1;
+            host.emit('agent/created', { id: 'a4-1', sessionId: 's-a4-1' });
+            host.emit('agent/created', { id: 'a4-2', sessionId: 's-a4-2' });
+            host.emit('session/event', { type: 'tool/completed', agentId: 'a4-1', toolName: 'read', payload: { callId: 'c1' } });
+            host.emit('session/event', { type: 'tool/completed', agentId: 'a4-2', toolName: 'grep', payload: { callId: 'c2' } });
+            return {
+              id: 'wf-a4-drift', agentsStarted: 2,
+              result: Promise.resolve({ verdict: 'CONTINUE', requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/a.ts:1', gap: '' }] }),
+            };
+          }),
+        },
+      },
+    });
+    apply(host.ctx, { dshHome });
+    const bucket = acquireRetainedState(name);
+    const berryCmd = host.registeredCommandDefs.find((c) => c.name === 'berry') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+    const ultraCmd = host.registeredCommandDefs.find((c) => c.name === 'ultracode') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+    await ultraCmd.execute({ sessionId: 'sess-w701', workspaceRoot: repo }, 'Wildcard recovery');
+    const binding = bucket.state.sessionToRun.get('sess-w701')!;
+    const store = bucket.state.stores.get(repo)!;
+    store.upsertRequirements(binding.runId, [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'A', revisionIntroduced: 1 }]);
+    store.upsertUnits(binding.runId, [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Edit src', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'in_progress', commitSha: null }]);
+    store.upsertOracles(binding.runId, [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '-e', '1'], proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0 }]);
+    store.updateRunFields(binding.runId, { state: 'EXECUTING', activeUnitId: 'U-1', pendingIntegrationTreeSha: verifiedTreeSha });
+
+    // Dirty src/a.ts under wildcard lease src/**
+    writeFileSync(join(repo, 'src/a.ts'), 'export const a = 999;\n');
+    expect(await berryCmd.execute({ sessionId: 'sess-w701', workspaceRoot: repo }, 'pause')).toContain('PAUSED');
+    const resumeOut = await berryCmd.execute({ sessionId: 'sess-w701', workspaceRoot: repo }, 'resume');
+    const payload = JSON.parse(resumeOut.slice(resumeOut.indexOf('\n') + 1)) as { briefing: { restoredPaths: string[] }; assessment: { ok: boolean; mode: string } };
+
+    expect(payload.briefing.restoredPaths).toContain('src/a.ts');
+    expect(readFileSync(join(repo, 'src/a.ts'), 'utf8')).toBe('export const a = 2;\n');
+    expect(wfStarted).toBe(1);
+    expect(payload.assessment).toMatchObject({ ok: true, mode: 'workflow' });
+  });
+
+  it('W7-06: preserves persisted spentTokens/spentUsd across restarts and prevents unpriced events from poisoning BUDGET_EXCEEDED', () => {
+    const host = createMockDshHost();
+    apply(host.ctx, {});
+    const bucket = acquireRetainedState(name);
+    const store = SqliteStateStore.open({ dbPath: ':memory:' });
+    bucket.state.stores.set('/tmp/ws-w706', store);
+    bucket.state.latchSessionRun('s-w706', 'run-w706', '/tmp/ws-w706', 2);
+    store.createRun({
+      runId: 'run-w706', workspaceRoot: '/tmp/ws-w706', ownerSessionId: 's-w706', ownerPid: process.pid,
+      leaseMs: 60_000, tier: 2, state: 'EXECUTING', originalObjective: 'Restart budget', baseCommitSha: '0'.repeat(40),
+      maxBudgetUsd: 5,
+    });
+    // Simulate prior spend persisted before process restart
+    store.updateRunFields('run-w706', { spentTokens: 400, spentUsd: 4.0 });
+
+    // 1. Unpriced attempt without costUsd must accumulate tokens on top of 400, preserve spentUsd=4.0, and NOT poison pricingUnavailable
+    host.emit('session/event', { type: 'assistant/attempt', sessionId: 's-w706', usage: { uncachedInput: 50, output: 0 }, payload: { messageId: 'm-1' } } satisfies DshSessionEvent);
+    const mid = store.getActiveRun('/tmp/ws-w706')!;
+    expect(mid.spentTokens).toBe(450);
+    expect(mid.spentUsd).toBeCloseTo(4.0, 6);
+    expect(mid.state).toBe('EXECUTING');
+
+    // 2. Subsequent priced message adds 1.2 on top of persisted 4.0 -> 5.2 >= 5.0 -> PAUSED(BUDGET_EXCEEDED)
+    host.emit('session/event', { type: 'assistant/message', sessionId: 's-w706', usage: { uncachedInput: 50, output: 10 }, payload: { messageId: 'm-1', costUsd: 1.2 } } satisfies DshSessionEvent);
+    const after = store.getActiveRun('/tmp/ws-w706')!;
+    expect(after.spentTokens).toBe(460);
+    expect(after.spentUsd).toBeCloseTo(5.2, 6);
+    expect(after.state).toBe('PAUSED');
+    expect(bucket.state.pauseReasons.get('run-w706')).toBe('BUDGET_EXCEEDED');
+  });
+
+  it('W7-07: handles non-git workspaces in onReview/onResume without crashing and scans untracked files in onReview diff-guard', async () => {
+    const dshHome = mkdtempSync(join(tmpdir(), 'berry-w707-home-'));
+    const nonGit = mkdtempSync(join(tmpdir(), 'berry-w707-nongit-'));
+    tempDirs.push(dshHome, nonGit);
+    const host = createMockDshHost();
+    apply(host.ctx, { dshHome });
+    const berryCmd = host.registeredCommandDefs.find((c) => c.name === 'berry') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+
+    // Non-git workspace: /berry review and /berry start -> pause -> resume do not throw git status 128
+    const nonGitReview = JSON.parse(await berryCmd.execute({ sessionId: 's-ng', workspaceRoot: nonGit }, 'review')) as { ok: boolean; changedPaths: string[] };
+    expect(nonGitReview).toMatchObject({ ok: true, changedPaths: [] });
+    await berryCmd.execute({ sessionId: 's-ng', workspaceRoot: nonGit }, 'start Non-git task');
+    expect(await berryCmd.execute({ sessionId: 's-ng', workspaceRoot: nonGit }, 'pause')).toContain('PAUSED');
+    const nonGitResume = await berryCmd.execute({ sessionId: 's-ng', workspaceRoot: nonGit }, 'resume');
+    expect(nonGitResume).toContain('Resumed run');
+    expect(JSON.parse(nonGitResume.slice(nonGitResume.indexOf('\n') + 1))).toMatchObject({ briefing: null });
+
+    // Git workspace: untracked new file with empty catch is caught by onReview diff-guard
+    const repo = makeTmpGitRepo('berry-w707-git-');
+    writeFileSync(join(repo, 'README.md'), '# init\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'src/untracked.ts'), 'export const bad = () => { try { return 1; } catch {} };\n');
+    const gitReview = JSON.parse(await berryCmd.execute({ sessionId: 's-g', workspaceRoot: repo }, 'review')) as { ok: boolean; diffGuardOk: boolean; findings: Array<{ source: string; path: string }> };
+    expect(gitReview.ok).toBe(false);
+    expect(gitReview.diffGuardOk).toBe(false);
+    expect(gitReview.findings.some((f) => f.source === 'diff-guard' && f.path === 'src/untracked.ts')).toBe(true);
+  });
 });

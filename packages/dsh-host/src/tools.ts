@@ -28,6 +28,7 @@ export interface ToolHostHooks {
   readonly dispatchR2Subagent?: (args: { readonly runId: string; readonly unitId: string; readonly touchedPaths: readonly string[]; readonly failureSummary: string; readonly agent?: DshAgent }) => Promise<{ readonly dispatched: boolean; readonly selection?: string }>;
   readonly onSliceRefined?: (runId: string, sliceId: string) => void;
   readonly onUnitVerified?: (runId: string, unitId: string, workspaceRoot: string, changedPaths?: readonly string[]) => Promise<void> | void;
+  readonly runAnalyzers?: boolean;
 }
 
 interface OracleMeta { lockedTestPaths: readonly string[]; lockedClosureHashes: Readonly<Record<string, string>>; timeoutTier: TimeoutTier; redReceiptSha: string | null; runCount: number; }
@@ -58,7 +59,7 @@ async function computeGitTreeDigest(repoRoot: string): Promise<string> {
     return h.digest('hex');
   } catch { return ''; }
 }
-async function buildHostGitDiff(root: string, preDirty?: readonly { readonly path: string; readonly untracked: boolean; readonly status: string }[]): Promise<string> {
+export async function buildHostGitDiff(root: string, preDirty?: readonly { readonly path: string; readonly untracked: boolean; readonly status: string }[]): Promise<string> {
   const [gd, dirty] = await Promise.all([execHardenedGit(root, ['diff', 'HEAD']), preDirty ?? listDirtyPaths(root)]);
   const parts: string[] = gd.exitCode === 0 && gd.stdout.trim() ? [gd.stdout] : [];
   if (parts.length === 0 && gd.exitCode !== 0) { const cd = await execHardenedGit(root, ['diff', '--cached']); if (cd.exitCode === 0 && cd.stdout.trim()) parts.push(cd.stdout); }
@@ -74,9 +75,10 @@ function evaluateDebtLedger(store: SqliteStateStore, ws: string): boolean {
   for (const n of store.listLedgerNotes(ws, 'debt')) {
     if (n.status === 'retired') continue;
     const full = resolve(ws, n.scopePath);
-    const due = (n.dueAt != null && now >= n.dueAt) || (n.maxFileLoc != null && existsSync(full) && fileLineCount(full) > n.maxFileLoc);
+    const locExceeded = n.maxFileLoc != null && existsSync(full) && fileLineCount(full) > n.maxFileLoc;
+    const due = (n.dueAt != null && now >= n.dueAt) || locExceeded;
     if (n.status === 'active' && due) { store.upsertLedgerNote(ws, { ...n, status: 'upgrade_due' }); ledgerOk = false; }
-    else if (n.status === 'upgrade_due') ledgerOk = false;
+    else if (n.status === 'upgrade_due' && !(n.dueAt == null && n.maxFileLoc != null && !locExceeded)) ledgerOk = false;
   }
   return ledgerOk;
 }
@@ -84,7 +86,7 @@ async function checkHostGuards(root: string, changedPaths?: readonly string[], f
   const isGitRepo = existsSync(join(root, '.git'));
   const cp = isGitRepo ? await verifyGitControlPlane(root) : { ok: true as const };
   const dirty = isGitRepo && cp.ok ? await listDirtyPaths(root) : undefined;
-  const resolvedPaths = changedPaths ?? (dirty ? [...new Set(dirty.map((d) => d.path))] : []);
+  const resolvedPaths = [...new Set(isGitRepo ? [...(dirty ? dirty.map((d) => d.path) : []), ...(changedPaths ?? [])] : (changedPaths ?? []))];
   const diffText = isGitRepo ? (cp.ok ? await buildHostGitDiff(root, dirty) : '') : fallbackDiff;
   return { isGitRepo, cp, changedPaths: resolvedPaths, dg: diffText.trim() ? runDiffGuard({ repoRoot: root, changedPaths: resolvedPaths, diffText }) : null, arch: runArchFitnessCheck(root, resolvedPaths), ledgerOk: store ? evaluateDebtLedger(store, root) : true };
 }
@@ -264,13 +266,13 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
   return errRes('GUARD_BLOCKED', `Unknown berry_plan action: ${action}`);
 }
 
-async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; failedOracleId?: string; receipts: OracleExecutionReceipt[]; changedPaths: readonly string[]; isGitRepo: boolean }> {
+async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem, hooks?: ToolHostHooks): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; failedOracleId?: string; receipts: OracleExecutionReceipt[]; changedPaths: readonly string[]; isGitRepo: boolean }> {
   const { run, store, binding } = rc; const explicitPaths = Array.isArray(args.changedPaths) ? asArr(args.changedPaths) : undefined; const receipts: OracleExecutionReceipt[] = [];
   const { isGitRepo, cp, changedPaths, dg, arch } = await checkHostGuards(binding.workspaceRoot, explicitPaths, typeof args.diffText === 'string' ? args.diffText : '');
   if (!cp.ok) return { failCode: 'CONTROL_PLANE_TAMPERED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: cp.detail ?? 'Git control plane tampered', receipts, changedPaths, isGitRepo };
   if (dg && !dg.ok) return { failCode: 'FIREWALL_BLOCKED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: dg.findings.map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
   if (arch.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: arch.map((f) => `${f.analyzer}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
-  if (args.runAnalyzers !== false) {
+  if (hooks?.runAnalyzers !== false) {
     const rep = await runNativeAnalyzers(binding.workspaceRoot, changedPaths);
     if (!rep.ok) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: rep.findings.map((f) => `${f.analyzer}: ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
   }
@@ -334,7 +336,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     const readyTr = transitionRun(buildSnapshot(rc, state, mem, { activeUnitHasDiff: args.hasDiff !== false }), { type: 'unit_ready' });
     if (!readyTr.ok) return errRes(readyTr.code, readyTr.reason);
     store.upsertUnits(run.runId, [{ ...unit, status: 'verifying' }]); applyTr(store, run.runId, readyTr, { unitId }, unitId); state.turnStopInterventions.delete(run.runId);
-    const { failCode, failCat, failDetail, failedOracleId, receipts, changedPaths: verPaths, isGitRepo } = await runVerification(args, rc, unit, service, mem);
+    const { failCode, failCat, failDetail, failedOracleId, receipts, changedPaths: verPaths, isGitRepo } = await runVerification(args, rc, unit, service, mem, hooks);
     const post = loadRun(store, run.runId)!;
     if (!failCode) {
       const doneUnit: UpsertUnitInput = { ...unit, status: 'done', commitSha: asStr(args.commitSha) || unit.commitSha };
@@ -359,7 +361,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
       if (isGitRepo) { try { const wt = await execHardenedGit(binding.workspaceRoot, ['write-tree']); const sha = wt.exitCode === 0 ? wt.stdout.trim() : ''; if (/^[0-9a-f]{40,64}$/i.test(sha)) pendingIntegrationTreeSha = sha; } catch { /* unborn repo */ } }
       const nextCount = post.run.unitsDoneSinceAssess + 1;
       store.updateRunFields(run.runId, { activeUnitId: null, unitsDoneSinceAssess: nextCount, ...(pendingIntegrationTreeSha ? { pendingIntegrationTreeSha } : {}) });
-      const changedPaths = Array.isArray(args.changedPaths) ? asArr(args.changedPaths) : (verPaths.length > 0 ? verPaths : [...new Set(receipts.flatMap((r) => r.coveredPaths))]);
+      const changedPaths = verPaths.length > 0 ? verPaths : [...new Set(receipts.flatMap((r) => r.coveredPaths))];
       await hooks?.onUnitVerified?.(run.runId, unitId, binding.workspaceRoot, changedPaths);
       return okRes({ action, runId: run.runId, unitId, unitStatus: 'done', state: nextState, unitsDoneSinceAssess: nextCount, ...(sliceCloseoutRequired ? { sliceCloseoutRequired } : {}), receipts });
     }
@@ -387,7 +389,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     }
     let r2Dispatch: { readonly dispatched: boolean; readonly selection?: string } | undefined;
     if (ladder.decision === 'FRESH_SUBAGENT' && hooks?.dispatchR2Subagent) {
-      r2Dispatch = await hooks.dispatchR2Subagent({ runId: run.runId, unitId, touchedPaths, failureSummary: failDetail, ...(exec.agent ? { agent: exec.agent } : {}) });
+      try { r2Dispatch = await hooks.dispatchR2Subagent({ runId: run.runId, unitId, touchedPaths, failureSummary: failDetail, ...(exec.agent ? { agent: exec.agent } : {}) }); } catch { r2Dispatch = { dispatched: false }; }
     }
     store.upsertUnits(run.runId, [{ ...unit, retryRung: ladder.next.retryRung, lastFailureSig: sig, status: 'in_progress' }]);
     const retryTr = transitionRun(buildSnapshot(post, state, mem), { type: 'retry_or_advance', mode: 'retry' });
@@ -466,6 +468,20 @@ function handleRecall(args: Record<string, unknown>, rc: RunContext): DshToolRes
     store.upsertLedgerNote(binding.workspaceRoot, note); logEv(store, run.runId, 'checkpoint', { action, noteId: note.noteId, scopePath, title });
     return okRes({ action, noteId: note.noteId, kind: note.kind, scopePath, title, ceiling, dueAt: note.dueAt, maxFileLoc: note.maxFileLoc, upgradePlan });
   }
+  if (action === 'retire_debt') {
+    const noteId = asStr(args.noteId);
+    if (!noteId) return errRes('GUARD_BLOCKED', 'retire_debt requires noteId');
+    const note = store.listLedgerNotes(binding.workspaceRoot, 'debt').find((n) => n.noteId === noteId);
+    if (!note) return errRes('GUARD_BLOCKED', `Debt note ${noteId} not found`);
+    if (note.maxFileLoc != null) {
+      const full = resolve(binding.workspaceRoot, note.scopePath);
+      const loc = existsSync(full) ? fileLineCount(full) : 0;
+      if (loc > note.maxFileLoc) return errRes('GUARD_BLOCKED', `Debt ${noteId} still exceeds maxFileLoc (${loc} > ${note.maxFileLoc}) at ${note.scopePath}`);
+    }
+    store.upsertLedgerNote(binding.workspaceRoot, { ...note, status: 'retired' });
+    logEv(store, run.runId, 'checkpoint', { action, noteId: note.noteId, scopePath: note.scopePath, status: 'retired' });
+    return okRes({ action, noteId: note.noteId, status: 'retired', scopePath: note.scopePath });
+  }
   return errRes('GUARD_BLOCKED', `Unknown berry_recall action: ${action}`);
 }
 
@@ -477,8 +493,8 @@ const REQ_ARR = { type: 'array', items: { type: 'object', properties: { reqId: S
 const UNIT_ARR = { type: 'array', items: { type: 'object', properties: { unitId: STR, parentId: STR, kind: { type: 'string', enum: ['slice', 'task'] }, seq: NUM, wave: NUM, isSketch: BOOL, title: STR, scopeSummary: STR, reqIds: STR_ARR, dependsOn: STR_ARR, allowedWriteGlobs: STR_ARR }, required: ['unitId'], additionalProperties: true } } as const;
 const ORACLE_ARR = { type: 'array', items: { type: 'object', properties: { oracleId: STR, reqIds: STR_ARR, kind: { type: 'string', enum: ['unit', 'integration', 'static', 'nongoal_guard', 'cross_exam'] }, argv: STR_ARR, lockedTestPaths: STR_ARR, timeoutTier: { type: 'string', enum: ['fast_30s', 'integration_300s', 'heavy_600s'] } }, required: ['oracleId'], additionalProperties: true } } as const;
 const PLAN_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] }, sliceId: STR, reqs: REQ_ARR, units: UNIT_ARR, oracles: ORACLE_ARR, items: { type: 'array', items: { type: 'object', properties: { reqId: STR, statement: STR }, additionalProperties: true } }, tasks: UNIT_ARR, reqIds: STR_ARR, newObjective: STR, supersededReqIds: STR_ARR, addedReqs: REQ_ARR, impactedUnitIds: STR_ARR }, additionalProperties: true };
-const STEP_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] }, unitId: STR, summary: STR, checkpoint: STR, scopePath: STR, title: STR, finalSummary: STR, changedPaths: STR_ARR, commitSha: STR, hasDiff: BOOL, runAnalyzers: BOOL, checkFlaky: BOOL, enableFlakyProbes: BOOL, diffText: STR, candidateTreeDigest: STR, minCoverage: NUM, enforceCoverage: BOOL }, additionalProperties: true };
-const RECALL_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['search', 'record_debt'] }, query: STR, scopePath: STR, maxBytes: NUM, title: STR, summary: STR, ceiling: STR, dueAt: NUM, maxFileLoc: NUM, upgradePlan: STR }, additionalProperties: true };
+const STEP_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] }, unitId: STR, summary: STR, checkpoint: STR, scopePath: STR, title: STR, finalSummary: STR, changedPaths: STR_ARR, commitSha: STR, hasDiff: BOOL, checkFlaky: BOOL, enableFlakyProbes: BOOL, diffText: STR, candidateTreeDigest: STR, minCoverage: NUM, enforceCoverage: BOOL }, additionalProperties: true };
+const RECALL_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['search', 'record_debt', 'retire_debt'] }, query: STR, scopePath: STR, maxBytes: NUM, noteId: STR, title: STR, summary: STR, ceiling: STR, dueAt: NUM, maxFileLoc: NUM, upgradePlan: STR }, additionalProperties: true };
 
 const BERRY_TOOL_OUTPUT = {
   schema: { type: 'object', properties: { isError: { type: 'boolean' }, content: { type: 'string' } }, required: ['content'], additionalProperties: true },
@@ -495,7 +511,7 @@ export function createBerryToolDefinitions(service: BerrycodeServiceImpl, state:
   return [
     { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend).', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
     { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close).', parameters: STEP_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
-    { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt recording tool (search, record_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc)) },
+    { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt tool (search, record_debt, retire_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc)) },
   ];
 }
 
