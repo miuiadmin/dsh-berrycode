@@ -356,6 +356,35 @@ describe('constants and pre-execute / tools.guard contracts', () => {
     expect(extractTargetPaths(singleQuotedPatch)).toEqual(['tests/locked.test.ts']);
     expect(evaluateToolGuard(singleQuotedPatch, active.deps)?.reason).toContain('R4_LOCKED_TEST');
   });
+
+  it('DC-01: appends active allowedWriteGlobs and forbiddenGlobs guidance on R2_OUT_OF_LEASE / R2_NON_GOAL pre-execute blocks', async () => {
+    const { repoRoot, runId, sessionId, store, deps } = setupActiveRun();
+
+    const leaseDec = await evaluateToolPreExecute({ token: 'dc01-lease', name: 'write', arguments: { file_path: 'README.md' }, sessionId, cwd: repoRoot }, deps);
+    expect(leaseDec?.reason).toContain('R2_OUT_OF_LEASE');
+    expect(leaseDec?.reason).toContain('allowedWriteGlobs=[src/**, tests/**]');
+    expect(leaseDec?.reason).toContain('forbiddenGlobs=[forbidden/**]');
+
+    const ngDec = evaluateToolGuard({ token: 'dc01-ng', name: 'edit', arguments: { file_path: 'forbidden/secret.ts' }, sessionId, cwd: repoRoot }, deps);
+    expect(ngDec?.reason).toContain('R2_NON_GOAL');
+    expect(ngDec?.reason).toContain('allowedWriteGlobs=[src/**, tests/**]');
+    expect(ngDec?.reason).toContain('forbiddenGlobs=[forbidden/**]');
+
+    // Non-drift violation (R4_LOCKED_TEST) does not append scope guidance
+    const lockDec = evaluateToolGuard({ token: 'dc01-lock', name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, sessionId, cwd: repoRoot }, deps);
+    expect(lockDec?.reason).toContain('R4_LOCKED_TEST');
+    expect(lockDec?.reason).not.toContain('allowedWriteGlobs=');
+
+    // Empty allowedWriteGlobs omits allowedWriteGlobs while keeping forbiddenGlobs
+    store.upsertUnits(runId, [{
+      unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false,
+      title: 'Open lease', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: [],
+      retryRung: 0, status: 'in_progress', commitSha: null,
+    }]);
+    const ngOnlyDec = evaluateToolGuard({ token: 'dc01-ng-only', name: 'edit', arguments: { file_path: 'forbidden/secret.ts' }, sessionId, cwd: repoRoot }, deps);
+    expect(ngOnlyDec?.reason).toContain('forbiddenGlobs=[forbidden/**]');
+    expect(ngOnlyDec?.reason).not.toContain('allowedWriteGlobs=');
+  });
 });
 
 describe('unconditional tools/execute around-dispatch O(dirty) reconciliation', () => {
@@ -540,6 +569,40 @@ describe('unconditional tools/execute around-dispatch O(dirty) reconciliation', 
     expect(String(cpRes.content)).toContain('[CONTROL_PLANE_TAMPERED]');
     expect(String(cpRes.content)).toContain('\ngit command exited 1');
     expect(state.pauseReasons.get(runId)).toBe('CONTROL_PLANE_TAMPERED');
+  });
+
+  it('DC-01: includes comma-separated rolledBackPaths and active allowedWriteGlobs in wrapToolExecution rollback postErr', async () => {
+    const { repoRoot, runId, sessionId, store, deps } = setupActiveRun();
+    const res = await wrapToolExecution(
+      { token: 'dc01-rb', name: 'bash', arguments: { command: 'touch forbidden/sneaky.ts README.md' }, sessionId, cwd: repoRoot },
+      async () => {
+        fs.writeFileSync(path.join(repoRoot, 'forbidden', 'sneaky.ts'), '// ng\n');
+        fs.writeFileSync(path.join(repoRoot, 'README.md'), '# out of lease\n');
+        return { isError: false, content: 'done' };
+      },
+      deps,
+    );
+    expect(res.isError).toBe(true);
+    expect(String(res.content)).toContain('rolledBack: README.md, forbidden/sneaky.ts');
+    expect(String(res.content)).toContain('allowedWriteGlobs=[src/**, tests/**]');
+
+    // When allowedWriteGlobs is empty, still reports rolledBackPaths without allowedWriteGlobs
+    store.upsertUnits(runId, [{
+      unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false,
+      title: 'Open lease', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: [],
+      retryRung: 0, status: 'in_progress', commitSha: null,
+    }]);
+    const resNoLease = await wrapToolExecution(
+      { token: 'dc01-rb-2', name: 'bash', arguments: { command: 'touch forbidden/sneaky2.ts' }, sessionId, cwd: repoRoot },
+      async () => {
+        fs.writeFileSync(path.join(repoRoot, 'forbidden', 'sneaky2.ts'), '// ng\n');
+        return { isError: false, content: 'done' };
+      },
+      deps,
+    );
+    expect(resNoLease.isError).toBe(true);
+    expect(String(resNoLease.content)).toContain('rolledBack: forbidden/sneaky2.ts');
+    expect(String(resNoLease.content)).not.toContain('allowedWriteGlobs=');
   });
 });
 

@@ -5,26 +5,28 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
-  transitionRun, type BerryErrorCode, type PauseReason, type RunEvent,
+  computeRequirementCoverage, transitionRun, type BerryErrorCode, type PauseReason, type RunEvent,
   type RunRecord, type RunSnapshot, type RunState, type TransitionResult,
 } from '@berrycode/core';
 import {
   ControlPlaneTamperedError, execHardenedGit, GitWorkspaceEngine, listDirtyPaths,
   resolveExternalDbPath, runBerrySelftest, RunLockedError, SqliteStateStore,
 } from '@berrycode/engines';
-import type { DshCommandsService, DshContext, DshPluginConfig } from './dsh-types.js';
+import type { DshAgent, DshCommandsService, DshContext, DshPluginConfig } from './dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from './service.js';
 
 export interface CommandHostHooks {
-  readonly onAssess?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<string>;
+  readonly onAssess?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly sessionId: string; readonly agent?: DshAgent }) => Promise<string>;
   readonly onExport?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly format: 'md' | 'json' | 'curia' }) => Promise<string>;
-  readonly onReview?: (args: { readonly runId: string | null; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<string>;
-  readonly onResume?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly sessionId: string; readonly mode: 'exec' | 'replan' }) => Promise<string | void> | string | void;
-  readonly onStartUltracode?: (args: { readonly runId: string; readonly objective: string; readonly sessionId: string }) => Promise<void> | void;
+  readonly onReview?: (args: { readonly runId: string | null; readonly workspaceRoot: string; readonly sessionId: string; readonly agent?: DshAgent }) => Promise<string>;
+  readonly onResume?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly sessionId: string; readonly mode: 'exec' | 'replan'; readonly agent?: DshAgent }) => Promise<string | void> | string | void;
+  readonly onStartUltracode?: (args: { readonly runId: string; readonly objective: string; readonly sessionId: string; readonly agent?: DshAgent }) => Promise<void> | void;
+  readonly onAbort?: (args: { readonly runId: string; readonly sessionId: string; readonly agent?: DshAgent }) => Promise<void> | void;
   readonly runSelftest?: typeof runBerrySelftest;
 }
-export interface CommandExecContext { readonly sessionId: string; readonly workspaceRoot: string; readonly pid?: number; }
+export interface CommandExecContext { readonly sessionId: string; readonly workspaceRoot: string; readonly pid?: number; readonly agent?: DshAgent; }
 export interface CommandDeps { readonly state: BerrycodeRuntimeState; readonly service: BerrycodeServiceImpl; readonly config?: DshPluginConfig; readonly hooks?: CommandHostHooks; }
 export interface CommandResult { readonly ok: boolean; readonly text: string; readonly code?: BerryErrorCode; }
 export type ParsedBerryCommand =
@@ -119,6 +121,19 @@ function applyFsmTransition(store: SqliteStateStore, runId: string, ev: RunEvent
   });
 }
 
+const isPidDead = (p: number): boolean => { if (!Number.isSafeInteger(p) || p <= 0) return true; try { process.kill(p, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'EPERM'; } };
+const isFreshOracle = (o: { proofStatus: string; provenEpoch: number | null; dirtyEpoch: number }): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
+function computeColdCoverage(store: SqliteStateStore, runId: string) {
+  const snap = store.runInShortTx((tx) => ({ requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId) }));
+  const covs = computeRequirementCoverage(snap), done = snap.units.filter((u) => u.status === 'done'), live = snap.oracles.filter((o) => o.proofStatus !== 'retired');
+  const provenReqs = covs.filter((c) => { const b = live.filter((o) => o.reqIds.includes(c.reqId)); return c.satisfied && done.some((u) => u.reqIds.includes(c.reqId)) && b.every(isFreshOracle) && (c.pureDocOrConfig || b.some((o) => (o.kind === 'unit' || o.kind === 'integration') && isFreshOracle(o))); }).length;
+  return { provenReqs, totalReqs: covs.length, staleOracles: live.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isFreshOracle(o))).length };
+}
+function readLatestRun(store: SqliteStateStore, ws: string): RunRecord | null {
+  if (!store.dbPath || store.dbPath === ':memory:') return null;
+  let ro: DatabaseSync | undefined;
+  try { ro = new DatabaseSync(store.dbPath, { readOnly: true }); const r = ro.prepare('SELECT run_id FROM runs ORDER BY CASE WHEN workspace_root=? THEN 0 ELSE 1 END, updated_at DESC LIMIT 1').get(ws) as { run_id?: string } | undefined; return r?.run_id ? store.runInShortTx((tx) => tx.getRun(r.run_id!)) : null; } catch { return null; } finally { ro?.close(); }
+}
 function mapStoreErr(err: unknown): CommandResult {
   if (err instanceof RunLockedError) return fail('RUN_LOCKED_BY_OTHER_SESSION', err.message);
   if (err instanceof ControlPlaneTamperedError) return fail('CONTROL_PLANE_TAMPERED', err.message);
@@ -130,10 +145,8 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
   if (parsed.kind === 'help') return { ok: true, text: USAGE_HELP };
   if (parsed.kind === 'invalid') return fail('GUARD_BLOCKED', parsed.detail);
 
-  const rootSessionId = deps.state.resolveRootSession(ctx.sessionId);
-  const pid = ctx.pid ?? process.pid;
-  const binding = deps.state.sessionToRun.get(rootSessionId);
-  const ws = binding?.workspaceRoot ?? ctx.workspaceRoot;
+  const rootSessionId = deps.state.resolveRootSession(ctx.sessionId), pid = ctx.pid ?? process.pid;
+  const binding = deps.state.sessionToRun.get(rootSessionId), ws = binding?.workspaceRoot ?? ctx.workspaceRoot, agentOpt = ctx.agent ? { agent: ctx.agent } : {};
 
   if (parsed.kind === 'ablate') {
     deps.state.ablated = parsed.mode === 'on' ? true : parsed.mode === 'off' ? false : !deps.state.ablated;
@@ -146,11 +159,15 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     return { ok: r.ok, text: fails.length ? `${head}\n${fails.join('\n')}` : head };
   }
   if (parsed.kind === 'rollback') {
+    const rev = parsed.ref ? (parsed.ref.startsWith('-') ? null : await execHardenedGit(ctx.workspaceRoot, ['rev-parse', '--verify', `${parsed.ref}^{commit}`])) : undefined;
+    if (parsed.ref && (!rev || rev.exitCode !== 0 || !rev.stdout.trim())) return fail('GUARD_BLOCKED', `Invalid rollback ref: ${parsed.ref}`);
+    const targetSha = rev?.stdout.trim() || null;
     const plan = await new GitWorkspaceEngine(deps.config?.dshHome ? { dshHome: deps.config.dshHome } : {}).snapshotCrashAndRecover(ctx.workspaceRoot, binding?.runId ?? 'manual');
-    return { ok: true, text: `Rollback snapshot preserved without moving HEAD: crashRef=${plan.crashRef ?? 'none'} wipFiles=${plan.preservedWipPaths.length}${parsed.ref ? ` targetRef=${parsed.ref}` : ''}` };
+    if (targetSha && (await execHardenedGit(ctx.workspaceRoot, ['checkout', targetSha, '--', '.'])).exitCode !== 0) return fail('INFRA_UNHEALTHY', `Rollback checkout failed for ${parsed.ref}`);
+    return { ok: true, text: `Rollback snapshot preserved without moving HEAD: crashRef=${plan.crashRef ?? 'none'} wipFiles=${plan.preservedWipPaths.length}${targetSha ? ` targetRef=${parsed.ref} restoredSha=${targetSha.slice(0, 12)}` : ''}` };
   }
   if (parsed.kind === 'review') {
-    return { ok: true, text: deps.hooks?.onReview ? await deps.hooks.onReview({ runId: binding?.runId ?? null, workspaceRoot: ctx.workspaceRoot, sessionId: rootSessionId }) : `Review ready for ${binding?.runId ?? ctx.workspaceRoot}; attach review hook or run diff-guard/native-analyzers.` };
+    return { ok: true, text: deps.hooks?.onReview ? await deps.hooks.onReview({ runId: binding?.runId ?? null, workspaceRoot: ctx.workspaceRoot, sessionId: rootSessionId, ...agentOpt }) : `Review ready for ${binding?.runId ?? ctx.workspaceRoot}; attach review hook or run diff-guard/native-analyzers.` };
   }
   if (parsed.kind === 'start') {
     if (!parsed.objective) return fail('GUARD_BLOCKED', 'Objective is required to start a BerryCode run.');
@@ -168,7 +185,7 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
       store.runInShortTx((tx) => { tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: 'start_run', from: 'IDLE', to: 'SCOPING', tier: parsed.tier })); });
     } catch (err) { return mapStoreErr(err); }
     const latched = deps.state.latchSessionRun(rootSessionId, run.runId, ctx.workspaceRoot, parsed.tier);
-    if (parsed.tier === 3) await deps.hooks?.onStartUltracode?.({ runId: run.runId, objective: parsed.objective, sessionId: rootSessionId });
+    if (parsed.tier === 3) await deps.hooks?.onStartUltracode?.({ runId: run.runId, objective: parsed.objective, sessionId: rootSessionId, ...agentOpt });
     const limits = [parsed.budgetUsd !== null ? `budget=$${parsed.budgetUsd}` : '', parsed.hours !== null ? `hours=${parsed.hours}h` : ''].filter(Boolean).join(' ');
     return { ok: true, text: `Started T${parsed.tier} run ${run.runId} (SCOPING) tools=[${latched.latchedTools.join(', ')}]${limits ? ` ${limits}` : ''}: ${parsed.objective}` };
   }
@@ -179,30 +196,41 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     const sentinel = store.assertIntegritySentinel();
     const summary = binding ? deps.service.getActiveRunSummary(rootSessionId) : null;
     const run = store.getActiveRun(ws);
-    if (!summary && !run) return { ok: true, text: `BerryCode status: IDLE (no active run) | sentinel=${sentinel.ok ? 'OK' : 'TAMPERED'} | ablated=${deps.state.ablated ? 'on' : 'off'}` };
+    const activeDebts = sentinel.ok ? store.listLedgerNotes(ws, 'debt').filter((n) => n.status !== 'retired').length : 0;
+    if (!summary && !run) return { ok: true, text: `BerryCode status: IDLE (no active run) | debt=${activeDebts} | sentinel=${sentinel.ok ? 'OK' : 'TAMPERED'} | ablated=${deps.state.ablated ? 'on' : 'off'}` };
     const id = summary?.runId ?? run!.runId;
+    const cov = summary ?? (sentinel.ok ? computeColdCoverage(store, id) : { provenReqs: 0, totalReqs: 0, staleOracles: 0 });
     const pause = summary?.pauseReason ?? (sentinel.ok ? deps.state.pauseReasons.get(id) ?? null : 'CONTROL_PLANE_TAMPERED');
     const budget = run ? `tokens=${run.spentTokens} usd=${run.spentUsd}${run.maxBudgetUsd !== null ? `/${run.maxBudgetUsd}` : ''}${run.maxHours !== null ? ` hours=${run.maxHours}` : ''}` : 'tokens=0';
-    return { ok: true, text: `BerryCode status: run=${id} state=${summary?.state ?? (sentinel.ok ? run!.state : 'PAUSED')} tier=T${summary?.tier ?? run!.tier} rev=${summary?.objectiveRevision ?? run!.objectiveRevision} epoch=${summary?.workspaceTreeEpoch ?? run!.workspaceTreeEpoch} reqs=${summary ? `${summary.provenReqs}/${summary.totalReqs}` : '0/0'} staleOracles=${summary?.staleOracles ?? 0} sentinel=${sentinel.ok ? 'OK' : `TAMPERED(${sentinel.detail})`} ${budget} pauseReason=${pause ?? 'none'} ablated=${deps.state.ablated ? 'on' : 'off'}` };
+    return { ok: true, text: `BerryCode status: run=${id} state=${summary?.state ?? (sentinel.ok ? run!.state : 'PAUSED')} tier=T${summary?.tier ?? run!.tier} rev=${summary?.objectiveRevision ?? run!.objectiveRevision} epoch=${summary?.workspaceTreeEpoch ?? run!.workspaceTreeEpoch} reqs=${cov.provenReqs}/${cov.totalReqs} staleOracles=${cov.staleOracles} debt=${activeDebts} sentinel=${sentinel.ok ? 'OK' : `TAMPERED(${sentinel.detail})`} ${budget} pauseReason=${pause ?? 'none'} ablated=${deps.state.ablated ? 'on' : 'off'}` };
   }
 
   if (!store) return fail('INVALID_TRANSITION', `No active run for /berry ${parsed.kind}.`);
   const sentinel = store.assertIntegritySentinel();
   if (!sentinel.ok) return fail('CONTROL_PLANE_TAMPERED', sentinel.detail);
   const run = binding ? store.runInShortTx((tx) => tx.getRun(binding.runId)) : store.getActiveRun(ws);
+  if (parsed.kind === 'export') {
+    const target = run ?? readLatestRun(store, ws);
+    if (!target) return fail('INVALID_TRANSITION', 'No run found for /berry export.');
+    if (deps.hooks?.onExport) return { ok: true, text: await deps.hooks.onExport({ runId: target.runId, workspaceRoot: ws, format: parsed.format }) };
+    const snap = store.runInShortTx((tx) => ({ run: tx.getRun(target.runId), requirements: tx.listRequirements(target.runId), units: tx.listUnits(target.runId), oracles: tx.listOracles(target.runId) }));
+    return { ok: true, text: parsed.format === 'json' ? JSON.stringify(snap, null, 2) : `# BerryCode Run ${target.runId} (${parsed.format})\n- State: ${target.state}${target.outcome ? `/${target.outcome}` : ''} (T${target.tier}, rev=${target.objectiveRevision}, epoch=${target.workspaceTreeEpoch})\n- Objective: ${target.currentObjective}\n- Counts: reqs=${snap.requirements.length}, units=${snap.units.length}, oracles=${snap.oracles.length}` };
+  }
   if (!run || run.state === 'IDLE') return fail('INVALID_TRANSITION', `No active run for /berry ${parsed.kind}.`);
 
   if (parsed.kind === 'resume') {
+    const crashed = run.state !== 'PAUSED' && (run.ownerSessionId !== rootSessionId || run.leaseExpiresAt <= Date.now() || isPidDead(run.ownerPid));
     let taken: RunRecord;
     try { taken = store.takeoverRunLease(run.runId, rootSessionId, pid, DEFAULT_LEASE_MS); } catch (err) { return mapStoreErr(err); }
-    for (const [sid, b] of deps.state.sessionToRun) if (b.runId === taken.runId && sid !== rootSessionId) deps.state.sessionToRun.delete(sid);
-    deps.state.latchSessionRun(rootSessionId, taken.runId, taken.workspaceRoot, taken.tier);
+    if (crashed) { const s = applyFsmTransition(store, taken.runId, pauseEventFor(taken.state, 'HUMAN_PAUSE'), true, { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE', recovery: 'RECOVERY' }); if (!s.ok) return fail(s.code, s.reason); }
     const tr = applyFsmTransition(store, taken.runId, { type: parsed.mode === 'replan' ? 'resume_replan' : 'resume_exec' });
     if (!tr.ok) return fail(tr.code, tr.reason);
-    deps.state.pauseReasons.delete(taken.runId);
-    deps.state.turnStopInterventions.delete(taken.runId);
-    const extra = await deps.hooks?.onResume?.({ runId: taken.runId, workspaceRoot: taken.workspaceRoot, sessionId: rootSessionId, mode: parsed.mode });
-    return { ok: true, text: typeof extra === 'string' && extra ? extra : `Resumed run ${taken.runId} (PAUSED -> ${tr.to}).` };
+    for (const [sid, b] of deps.state.sessionToRun) if (b.runId === taken.runId && sid !== rootSessionId) deps.state.sessionToRun.delete(sid);
+    deps.state.latchSessionRun(rootSessionId, taken.runId, taken.workspaceRoot, taken.tier);
+    deps.state.pauseReasons.delete(taken.runId); deps.state.turnStopInterventions.delete(taken.runId);
+    const extra = await deps.hooks?.onResume?.({ runId: taken.runId, workspaceRoot: taken.workspaceRoot, sessionId: rootSessionId, mode: parsed.mode, ...agentOpt });
+    const base = `Resumed run ${taken.runId} (${crashed ? `${run.state} -> PAUSED -> ${tr.to}` : `PAUSED -> ${tr.to}`}).`;
+    return { ok: true, text: typeof extra === 'string' && extra ? `${base}\n${extra}` : base };
   }
   if (parsed.kind === 'amend') {
     if (!parsed.note) return fail('GUARD_BLOCKED', 'Usage: /berry amend <new requirement>');
@@ -217,15 +245,13 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     const tr = applyFsmTransition(store, run.runId, ev, clean, parsed.kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {});
     if (!tr.ok) return fail(tr.code, tr.reason);
     if (parsed.kind === 'pause') deps.state.pauseReasons.set(run.runId, 'HUMAN_PAUSE'); else deps.state.clearSessionRun(rootSessionId);
+    if (parsed.kind === 'abort') await deps.hooks?.onAbort?.({ runId: run.runId, sessionId: rootSessionId, ...agentOpt });
     return { ok: true, text: `Transitioned run ${run.runId}: ${tr.from} -> ${tr.to}${tr.outcome ? ` (${tr.outcome})` : ''}.` };
   }
   if (parsed.kind === 'assess') {
-    return { ok: true, text: deps.hooks?.onAssess ? await deps.hooks.onAssess({ runId: run.runId, workspaceRoot: ws, sessionId: rootSessionId }) : `Run ${run.runId} (${run.state}, T${run.tier}) is ready for A5 foreground assessment.` };
+    return { ok: true, text: deps.hooks?.onAssess ? await deps.hooks.onAssess({ runId: run.runId, workspaceRoot: ws, sessionId: rootSessionId, ...agentOpt }) : `Run ${run.runId} (${run.state}, T${run.tier}) is ready for A5 foreground assessment.` };
   }
-  if (parsed.kind !== 'export') return fail('INVALID_TRANSITION', USAGE_HELP);
-  if (deps.hooks?.onExport) return { ok: true, text: await deps.hooks.onExport({ runId: run.runId, workspaceRoot: ws, format: parsed.format }) };
-  const snap = store.runInShortTx((tx) => ({ run: tx.getRun(run.runId), requirements: tx.listRequirements(run.runId), units: tx.listUnits(run.runId), oracles: tx.listOracles(run.runId) }));
-  return { ok: true, text: parsed.format === 'json' ? JSON.stringify(snap, null, 2) : `# BerryCode Run ${run.runId} (${parsed.format})\n- State: ${run.state} (T${run.tier}, rev=${run.objectiveRevision}, epoch=${run.workspaceTreeEpoch})\n- Objective: ${run.currentObjective}\n- Counts: reqs=${snap.requirements.length}, units=${snap.units.length}, oracles=${snap.oracles.length}` };
+  return fail('INVALID_TRANSITION', USAGE_HELP);
 }
 
 type CommandExecArg = Parameters<Parameters<DshCommandsService['register']>[0]['execute']>[0];
@@ -239,16 +265,17 @@ export function registerBerryCommands(ctx: DshContext, service: BerrycodeService
         const sessionId = execCtx.sessionId ?? execCtx.agent?.sessionId ?? 'default';
         const workspaceRoot = execCtx.workspaceRoot ?? execCtx.agent?.workspaceRoot ?? execCtx.agent?.cwd ?? process.cwd();
         const raw = (args || execCtx.args || '').trim();
-        const res = await executeBerryCommand(raw.startsWith('/') ? raw : raw ? `${prefix} ${raw}` : prefix, { sessionId, workspaceRoot }, { state, service, ...(config ? { config } : {}), ...(hooks ? { hooks } : {}) });
+        const res = await executeBerryCommand(raw.startsWith('/') ? raw : raw ? `${prefix} ${raw}` : prefix, { sessionId, workspaceRoot, ...(execCtx.agent ? { agent: execCtx.agent } : {}) }, { state, service, ...(config ? { config } : {}), ...(hooks ? { hooks } : {}) });
         if (execCtx.reply) await execCtx.reply(res.text);
         return res.text;
       };
       const handlerFor = (prefix: string) => async (inv: Record<string, unknown>) => {
         const session = inv.session as { id?: string; cwd?: string } | undefined;
-        const sessionId = (typeof inv.sessionId === 'string' ? inv.sessionId : session?.id) ?? 'default';
-        const workspaceRoot = (typeof inv.cwd === 'string' ? inv.cwd : session?.cwd) ?? process.cwd();
+        const agent = (typeof inv.agent === 'object' && inv.agent !== null ? inv.agent : undefined) as DshAgent | undefined;
+        const sessionId = (typeof inv.sessionId === 'string' ? inv.sessionId : session?.id ?? agent?.sessionId) ?? 'default';
+        const workspaceRoot = (typeof inv.cwd === 'string' ? inv.cwd : session?.cwd ?? agent?.workspaceRoot ?? agent?.cwd) ?? process.cwd();
         const raw = (typeof inv.input === 'string' ? inv.input : typeof inv.args === 'string' ? inv.args : '').trim();
-        const res = await executeBerryCommand(raw.startsWith('/') ? raw : raw ? `${prefix} ${raw}` : prefix, { sessionId, workspaceRoot }, { state, service, ...(config ? { config } : {}), ...(hooks ? { hooks } : {}) });
+        const res = await executeBerryCommand(raw.startsWith('/') ? raw : raw ? `${prefix} ${raw}` : prefix, { sessionId, workspaceRoot, ...(agent ? { agent } : {}) }, { state, service, ...(config ? { config } : {}), ...(hooks ? { hooks } : {}) });
         return { kind: 'message', text: res.text, ok: res.ok };
       };
       for (const def of [

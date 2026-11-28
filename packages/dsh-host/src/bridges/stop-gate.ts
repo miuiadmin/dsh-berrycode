@@ -2,6 +2,7 @@
  * 关单门禁与停机兜底桥接（Layer 2：tools/pre-execute + agent/turn-stopping）。
  * 契约依据：.agents/plans/dsh-host/design.md §4、docs/ARCHITECTURE.md §4.1 & §6.1。
  */
+import { DatabaseSync } from 'node:sqlite';
 import {
   computeInvariants, transitionRun,
   type BerryErrorCode, type OracleRecord, type PauseReason, type RequirementRecord,
@@ -65,7 +66,14 @@ function transitionRunToPaused(
       tx.appendEvent(runId, 'transition', JSON.stringify({ event: res.event, from: res.from, to: res.to, reason, pauseReason: reason, ...meta }));
     });
   } catch (err) {
-    if (err instanceof ControlPlaneTamperedError) return;
+    if (err instanceof ControlPlaneTamperedError) {
+      if (store.dbPath && store.dbPath !== ':memory:') {
+        let db: DatabaseSync | undefined;
+        try { db = new DatabaseSync(store.dbPath); db.prepare("UPDATE runs SET state = 'PAUSED', outcome = NULL, updated_at = ? WHERE run_id = ?").run(Date.now(), runId); }
+        catch { /* pauseReason already latched */ } finally { db?.close(); }
+      }
+      return;
+    }
     throw err;
   }
 }
@@ -86,7 +94,7 @@ function loadCheckedRun(store: SqliteStateStore, state: BerrycodeRuntimeState, r
     };
   } catch (err) {
     if (err instanceof ControlPlaneTamperedError) {
-      state.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
+      transitionRunToPaused(store, state, runId, 'CONTROL_PLANE_TAMPERED', { detail: err.message });
       return { ok: false, detail: err.message };
     }
     throw err;

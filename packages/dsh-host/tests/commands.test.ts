@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveExternalDbPath, SqliteStateStore } from '@berrycode/engines';
 import { executeBerryCommand, parseBerryCommand, registerBerryCommands } from '../src/commands.js';
-import type { DshCommandsService, DshContext } from '../src/dsh-types.js';
+import type { DshAgent, DshCommandsService, DshContext } from '../src/dsh-types.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
 
 interface TestEnv {
@@ -306,6 +306,122 @@ describe('executeBerryCommand', () => {
     expect(realSelftest.ok).toBe(true);
     expect(realSelftest.text).toContain('PASS (12/12)');
   }, 20_000);
+
+  it('AUD2-08/AUD2-14/AUD2-07: exports completed runs, reports cold SQLite coverage + debt in status, and restores rollback ref without moving HEAD', async () => {
+    const env = createTestEnv();
+    const deps = { state: env.state, service: env.service, config: { dshHome: env.dshHome } };
+    await executeBerryCommand('/berry ship billing', { sessionId: 'sess-cov', workspaceRoot: env.repo }, deps);
+    const store = env.state.stores.get(env.repo)!;
+    const run = store.getActiveRun(env.repo)!;
+    store.upsertRequirements(run.runId, [
+      { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Invoice calc', revisionIntroduced: 1 },
+      { reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'Tax calc', revisionIntroduced: 1 },
+    ]);
+    store.upsertUnits(run.runId, [
+      { unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Inv', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'done', commitSha: '111' },
+      { unitId: 'U-2', parentId: null, kind: 'task', seq: 2, wave: 1, isSketch: false, title: 'Tax', reqIds: ['REQ-2'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+    ]);
+    store.upsertOracles(run.runId, [
+      { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest'], proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0 },
+      { oracleId: 'O-2', reqIds: ['REQ-2'], kind: 'unit', argv: ['vitest'], proofStatus: 'stale_by_ripple', dirtyEpoch: 1, provenEpoch: 0, lastExitCode: 0 },
+    ]);
+    store.upsertLedgerNote(env.repo, { noteId: 'debt-1', kind: 'debt', scopePath: 'src/a.ts', title: 'd1', summary: 'fix later', status: 'active' });
+    store.upsertLedgerNote(env.repo, { noteId: 'debt-2', kind: 'debt', scopePath: 'src/b.ts', title: 'd2', summary: 'upgrade soon', status: 'upgrade_due' });
+    store.upsertLedgerNote(env.repo, { noteId: 'debt-3', kind: 'debt', scopePath: 'src/c.ts', title: 'd3', summary: 'done', status: 'retired' });
+
+    // Cold restart status (unlatched session -> summary is null, reads SQLite directly)
+    const coldStatus = await executeBerryCommand('/berry status', { sessionId: 'sess-cold', workspaceRoot: env.repo }, deps);
+    expect(coldStatus.ok).toBe(true);
+    expect(coldStatus.text).toContain('reqs=1/2');
+    expect(coldStatus.text).toContain('staleOracles=1');
+    expect(coldStatus.text).toContain('debt=2');
+
+    // AUD2-08: complete run (IDLE/completed) and clear latch -> /berry export still succeeds
+    store.runInShortTx((tx) => tx.updateRunState(run.runId, 'IDLE', 'completed'));
+    env.state.clearSessionRun('sess-cov');
+    expect(store.getActiveRun(env.repo)).toBeNull();
+    const expJson = await executeBerryCommand('/berry export --json', { sessionId: 'sess-cold', workspaceRoot: env.repo }, deps);
+    expect(expJson.ok).toBe(true);
+    expect(JSON.parse(expJson.text).run).toMatchObject({ runId: run.runId, state: 'IDLE', outcome: 'completed' });
+    const onExport = vi.fn(async ({ runId, format }) => `${runId}:${format}`);
+    const expHook = await executeBerryCommand('/berry export --curia', { sessionId: 'sess-cold', workspaceRoot: env.repo }, { ...deps, hooks: { onExport } });
+    expect(expHook.ok).toBe(true);
+    expect(expHook.text).toBe(`${run.runId}:curia`);
+
+    // AUD2-07: invalid/flag rollback ref fails; valid ref restores tracked content without moving HEAD
+    expect((await executeBerryCommand('/berry rollback nonexistent-ref', { sessionId: 'sess-cold', workspaceRoot: env.repo }, deps)).code).toBe('GUARD_BLOCKED');
+    expect((await executeBerryCommand('/berry rollback --all', { sessionId: 'sess-cold', workspaceRoot: env.repo }, deps)).code).toBe('GUARD_BLOCKED');
+    writeFileSync(join(env.repo, 'README.md'), '# v2 content\n', 'utf8');
+    execFileSync('git', ['add', 'README.md'], { cwd: env.repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'v2'], { cwd: env.repo, stdio: 'pipe' });
+    const headV2 = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: env.repo, encoding: 'utf8' }).trim();
+    writeFileSync(join(env.repo, 'wip-keep.txt'), 'keep me\n', 'utf8');
+    const rbPrev = await executeBerryCommand('/berry rollback HEAD~1', { sessionId: 'sess-cold', workspaceRoot: env.repo }, deps);
+    expect(rbPrev.ok).toBe(true);
+    expect(rbPrev.text).toContain('targetRef=HEAD~1');
+    expect(rbPrev.text).toContain('restoredSha=');
+    expect(readFileSync(join(env.repo, 'README.md'), 'utf8')).toBe('# test repo\n');
+    expect(readFileSync(join(env.repo, 'wip-keep.txt'), 'utf8')).toBe('keep me\n');
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: env.repo, encoding: 'utf8' }).trim()).toBe(headV2);
+  });
+
+  it('DC-07: settles crashed SCOPING/EXECUTING/VERIFYING runs before resume, latches only on success, and surfaces onResume summary', async () => {
+    // 1. Crashed EXECUTING (dead PID) -> settles to PAUSED then transitions to EXECUTING + surfaces onResume string
+    const envCrash = createTestEnv();
+    const storeCrash = SqliteStateStore.open({ gitCommonDir: join(envCrash.repo, '.git'), dshHome: envCrash.dshHome, isPidAlive: () => false });
+    envCrash.state.stores.set(envCrash.repo, storeCrash);
+    storeCrash.createRun({
+      runId: 'run-crashed-exec', workspaceRoot: envCrash.repo, ownerSessionId: 'old-sess', ownerPid: 999999,
+      leaseMs: 60_000, tier: 3, state: 'EXECUTING', originalObjective: 'crash recovery', baseCommitSha: 'b'.repeat(40),
+    });
+    const onResume = vi.fn(async () => 'RecoveryBriefing: crashRef=none | A4=PASS');
+    const resumed = await executeBerryCommand(
+      '/berry resume',
+      { sessionId: 'new-sess', workspaceRoot: envCrash.repo },
+      { state: envCrash.state, service: envCrash.service, config: { dshHome: envCrash.dshHome }, hooks: { onResume } },
+    );
+    expect(resumed.ok).toBe(true);
+    expect(resumed.text).toContain('EXECUTING -> PAUSED -> EXECUTING');
+    expect(resumed.text).toContain('RecoveryBriefing: crashRef=none | A4=PASS');
+    expect(storeCrash.getActiveRun(envCrash.repo)?.state).toBe('EXECUTING');
+    expect(envCrash.state.getLatchedTools('new-sess')).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
+    const events = storeCrash.listEvents('run-crashed-exec').map((e) => JSON.parse(e.payloadJson) as Record<string, unknown>);
+    expect(events.some((e) => e.from === 'EXECUTING' && e.to === 'PAUSED' && e.recovery === 'RECOVERY')).toBe(true);
+    expect(events.some((e) => e.from === 'PAUSED' && e.to === 'EXECUTING' && e.event === 'resume_exec')).toBe(true);
+
+    // 2. Crashed VERIFYING (expired lease, same session) -> resume replan -> SCOPING
+    const envVer = createTestEnv();
+    const storeVer = SqliteStateStore.open({ gitCommonDir: join(envVer.repo, '.git'), dshHome: envVer.dshHome });
+    envVer.state.stores.set(envVer.repo, storeVer);
+    storeVer.createRun({
+      runId: 'run-exp-ver', workspaceRoot: envVer.repo, ownerSessionId: 'same-sess', ownerPid: process.pid,
+      leaseMs: -1000, tier: 2, state: 'VERIFYING', originalObjective: 'verifying crash', baseCommitSha: 'c'.repeat(40),
+    });
+    const resVer = await executeBerryCommand(
+      '/berry resume replan',
+      { sessionId: 'same-sess', workspaceRoot: envVer.repo },
+      { state: envVer.state, service: envVer.service, config: { dshHome: envVer.dshHome } },
+    );
+    expect(resVer.ok).toBe(true);
+    expect(storeVer.getActiveRun(envVer.repo)?.state).toBe('SCOPING');
+
+    // 3. Non-crashed live EXECUTING run (same session, alive PID, valid lease) -> INVALID_TRANSITION and does NOT latch
+    const envLive = createTestEnv();
+    const storeLive = SqliteStateStore.open({ gitCommonDir: join(envLive.repo, '.git'), dshHome: envLive.dshHome });
+    envLive.state.stores.set(envLive.repo, storeLive);
+    storeLive.createRun({
+      runId: 'run-live', workspaceRoot: envLive.repo, ownerSessionId: 'live-sess', ownerPid: process.pid,
+      leaseMs: 60_000, tier: 2, state: 'EXECUTING', originalObjective: 'still alive', baseCommitSha: 'd'.repeat(40),
+    });
+    const liveRes = await executeBerryCommand(
+      '/berry resume',
+      { sessionId: 'live-sess', workspaceRoot: envLive.repo },
+      { state: envLive.state, service: envLive.service, config: { dshHome: envLive.dshHome } },
+    );
+    expect(liveRes.ok).toBe(false);
+    expect(liveRes.code).toBe('INVALID_TRANSITION');
+    expect(envLive.state.sessionToRun.has('live-sess')).toBe(false);
+  });
 });
 
 describe('registerBerryCommands', () => {
@@ -347,5 +463,41 @@ describe('registerBerryCommands', () => {
     } as unknown as DshContext;
     const noopDispose = registerBerryCommands(ctxWithoutCmds, env.service, env.state);
     expect(() => noopDispose()).not.toThrow();
+  });
+
+  it('AUD2-04: forwards agent from execute & handler into onStartUltracode, onAssess, onReview, onResume, and onAbort', async () => {
+    const env = createTestEnv();
+    const registered = new Map<string, Parameters<DshCommandsService['register']>[0]>();
+    const commandsService: DshCommandsService = {
+      register: (def) => { registered.set(def.name, def); return () => { registered.delete(def.name); }; },
+    };
+    const ctx = {
+      get: (name: string) => (name === 'commands' ? commandsService : undefined),
+      inject: (_deps: readonly string[], cb: (c: DshContext) => void) => { cb(ctx); },
+    } as unknown as DshContext;
+    const hooks = {
+      onStartUltracode: vi.fn(),
+      onAssess: vi.fn(async () => 'assessed'),
+      onReview: vi.fn(async () => 'reviewed'),
+      onResume: vi.fn(async () => 'resumed-briefing'),
+      onAbort: vi.fn(),
+    };
+    registerBerryCommands(ctx, env.service, env.state, { dshHome: env.dshHome }, hooks);
+    const agent: DshAgent = { id: 'ag-1', sessionId: 'sess-ag', workspaceRoot: env.repo };
+    const berry = registered.get('berry')!;
+    const ultra = registered.get('ultracode')!;
+
+    await ultra.execute({ agent }, 'ship agent forwarding');
+    expect(hooks.onStartUltracode).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-ag', agent }));
+    await berry.handler!({ agent, input: 'assess' });
+    expect(hooks.onAssess).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-ag', agent }));
+    await berry.execute({ agent }, 'review');
+    expect(hooks.onReview).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-ag', agent }));
+    await berry.execute({ agent }, 'pause');
+    await berry.handler!({ agent, args: 'resume' });
+    expect(hooks.onResume).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-ag', agent }));
+    await berry.execute({ agent }, 'pause');
+    await berry.handler!({ agent, input: 'abort' });
+    expect(hooks.onAbort).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-ag', agent }));
   });
 });

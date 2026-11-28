@@ -917,4 +917,127 @@ describe('cross-round remediation breaker', () => {
       expect(isHostAttestedWorkflowId(stateSub, runSub, subOut.workflowId)).toBe(false);
     }
   });
+
+  it('DOC-09 & AUD2-13: injects priorRulings and cached reuseCatalog into wfArgs (with input override)', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runState: 'VERIFYING' });
+    state.reuseCatalogs.set(runId, 'src/real.ts: a, b');
+    store.upsertLedgerNote(repo, { noteId: 'rule-1', kind: 'ruling_precedent', scopePath: 'src', title: 'Ruling 1', summary: 'Keep single parser', status: 'active' });
+    store.upsertLedgerNote(repo, { noteId: 'dec-1', kind: 'decision', scopePath: 'src', title: 'Other', summary: 'Not a ruling', status: 'active' });
+
+    const seenArgs: Record<string, unknown>[] = [];
+    let emit!: (ev: DshSessionEvent) => void;
+    const host = createMockHost({
+      workflowEngine: {
+        start: async (opts) => {
+          seenArgs.push((opts.args ?? {}) as Record<string, unknown>);
+          emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+          emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+          return { id: `wf-bundle-${seenArgs.length}`, agentsStarted: 2, result: Promise.resolve(makeCleanReport('src/real.ts:2')) };
+        },
+      },
+    });
+    emit = host.emitSessionEvent;
+
+    const r1 = await runHostAssessmentWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'manual' });
+    expect(r1.ok).toBe(true);
+    expect(seenArgs[0]?.reuseCatalog).toBe('src/real.ts: a, b');
+    expect(seenArgs[0]?.priorRulings).toEqual([expect.objectContaining({ noteId: 'rule-1', kind: 'ruling_precedent' })]);
+
+    const r2 = await runHostAssessmentWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'manual', reuseCatalog: 'src/override.ts: x' });
+    expect(r2.ok).toBe(true);
+    expect(seenArgs[1]?.reuseCatalog).toBe('src/override.ts: x');
+  });
+
+  it('DC-04: persists remediationTasks as pending WorkUnitRecords and transitions VERIFYING->EXECUTING when not tripped', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runState: 'VERIFYING' });
+    let emit!: (ev: DshSessionEvent) => void;
+    const host = createMockHost({
+      workflowEngine: {
+        start: async () => {
+          emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+          emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+          return {
+            id: 'wf-dc04-1',
+            agentsStarted: 2,
+            result: Promise.resolve({
+              verdict: 'REMEDIATION_REQUIRED',
+              requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: 'Missing null guard' }],
+              remediationTasks: [
+                { title: 'Add null guard', reason: 'Guard null input in gate', reqIds: ['REQ-1'], priority: 'P0' },
+                { title: 'Add unit test', reason: 'Cover null branch', reqIds: ['REQ-1'], priority: 'P1' },
+              ],
+            }),
+          };
+        },
+      },
+    });
+    emit = host.emitSessionEvent;
+
+    const out = await runHostAssessmentWorkflow(host.ctx, { state, maxRemediationRounds: 3 }, { runId, workspaceRoot: repo, checkpoint: 'slice_closeout' });
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.verdict).toBe('REMEDIATION_REQUIRED');
+      expect(out.paused).toBe(false);
+      expect(out.pauseReason).toBeUndefined();
+      expect(out.remediationTasks).toEqual([
+        { title: 'Add null guard', reason: 'Guard null input in gate', reqIds: ['REQ-1'], priority: 'P0' },
+        { title: 'Add unit test', reason: 'Cover null branch', reqIds: ['REQ-1'], priority: 'P1' },
+      ]);
+    }
+    const runAfter = store.runInShortTx((tx) => tx.getRun(runId))!;
+    expect(runAfter.state).toBe('EXECUTING');
+    const remUnits = store.runInShortTx((tx) => tx.listUnits(runId)).filter((u) => u.unitId.startsWith('rem-'));
+    expect(remUnits).toEqual([
+      expect.objectContaining({ unitId: 'rem-1-0', kind: 'task', title: 'Add null guard', reqIds: ['REQ-1'], allowedWriteGlobs: [], dependsOn: [], wave: 1, isSketch: false, retryRung: 0, status: 'pending' }),
+      expect.objectContaining({ unitId: 'rem-1-1', kind: 'task', title: 'Add unit test', reqIds: ['REQ-1'], allowedWriteGlobs: [], dependsOn: [], wave: 1, isSketch: false, retryRung: 0, status: 'pending' }),
+    ]);
+    const trEvs = store.listEvents(runId).filter((e) => e.kind === 'transition');
+    expect(JSON.parse(trEvs[trEvs.length - 1]!.payloadJson)).toMatchObject({ event: 'retry_or_advance', from: 'VERIFYING', to: 'EXECUTING' });
+  });
+
+  it('DC-05: direct PAUSE_FOR_HUMAN transitions run to PAUSED in SQLite with HUMAN_PAUSE reason and transition event', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runState: 'VERIFYING' });
+    let emit!: (ev: DshSessionEvent) => void;
+    const host = createMockHost({
+      workflowEngine: {
+        start: async () => {
+          emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+          emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+          return {
+            id: 'wf-dc05-pause',
+            agentsStarted: 2,
+            result: Promise.resolve({
+              verdict: 'PAUSE_FOR_HUMAN',
+              requirementAudit: [{ reqId: 'REQ-1', status: 'DRIFTED', evidenceRef: 'src/real.ts:1', gap: 'Breaking API fork' }],
+            }),
+          };
+        },
+      },
+    });
+    emit = host.emitSessionEvent;
+
+    const out = await runHostAssessmentWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'manual' });
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.verdict).toBe('PAUSE_FOR_HUMAN');
+      expect(out.paused).toBe(true);
+      expect(out.pauseReason).toBe('HUMAN_PAUSE');
+    }
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('PAUSED');
+    expect(state.pauseReasons.get(runId)).toBe('HUMAN_PAUSE');
+    const trEvs = store.listEvents(runId).filter((e) => e.kind === 'transition');
+    expect(JSON.parse(trEvs[trEvs.length - 1]!.payloadJson)).toMatchObject({
+      event: 'breaker_or_redline',
+      from: 'VERIFYING',
+      to: 'PAUSED',
+      reason: 'HUMAN_PAUSE',
+      pauseReason: 'HUMAN_PAUSE',
+    });
+  });
 });

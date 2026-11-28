@@ -20,7 +20,8 @@ export interface WorkflowGateDeps { readonly state: BerrycodeRuntimeState; reado
 export interface PreflightWorkflowInput { readonly runId: string; readonly workspaceRoot: string; readonly objective?: string; readonly agent?: DshAgent; }
 export interface AssessmentWorkflowInput { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: AssessCheckpoint; readonly agent?: DshAgent; readonly affectedSlices?: number; readonly recoveryDrift?: boolean; readonly reuseCatalog?: string; }
 export type PreflightGateOutcome = { readonly ok: true; readonly workflowId: string; readonly mode: 'workflow' | 'subagent_fallback'; readonly report: PreflightReport; readonly codebaseSummary: string; readonly blockingQuestions: readonly BlockingQuestion[]; readonly agentsStarted: number } | { readonly ok: false; readonly errorCode: 'SHELL_WORKFLOW_REJECTED'; readonly detail: string; readonly workflowId: string; readonly agentsStarted: number };
-export type AssessGateOutcome = { readonly ok: true; readonly checkpoint: AssessCheckpoint; readonly mode: WorkflowExecMode; readonly escalated: boolean; readonly workflowId: string; readonly verdict: AssessVerdict; readonly paused: boolean; readonly pauseReason?: PauseReason; readonly remediationRounds: number; readonly gapSignature?: string; readonly report?: AssessmentAuditReport; readonly truth?: TruthVerification; readonly envelope: AttestationEnvelope } | { readonly ok: false; readonly checkpoint: AssessCheckpoint; readonly mode: WorkflowExecMode; readonly escalated: boolean; readonly workflowId: string; readonly verdict: 'REMEDIATION_REQUIRED'; readonly errorCode: BerryErrorCode; readonly detail: string; readonly envelope?: AttestationEnvelope };
+export interface RemediationTaskItem { readonly title: string; readonly reason?: string; readonly reqIds: readonly string[]; readonly priority?: 'P0' | 'P1'; }
+export type AssessGateOutcome = { readonly ok: true; readonly checkpoint: AssessCheckpoint; readonly mode: WorkflowExecMode; readonly escalated: boolean; readonly workflowId: string; readonly verdict: AssessVerdict; readonly paused: boolean; readonly pauseReason?: PauseReason; readonly remediationRounds: number; readonly gapSignature?: string; readonly remediationTasks?: readonly RemediationTaskItem[]; readonly report?: AssessmentAuditReport; readonly truth?: TruthVerification; readonly envelope: AttestationEnvelope } | { readonly ok: false; readonly checkpoint: AssessCheckpoint; readonly mode: WorkflowExecMode; readonly escalated: boolean; readonly workflowId: string; readonly verdict: 'REMEDIATION_REQUIRED'; readonly errorCode: BerryErrorCode; readonly detail: string; readonly envelope?: AttestationEnvelope };
 
 interface HostGateMem { readonly attestedIds: Map<string, Set<string>>; readonly lastGapSigs: Map<string, string>; }
 const HOST_MEM = new WeakMap<BerrycodeRuntimeState, HostGateMem>();
@@ -123,25 +124,31 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: {
   return { workflowId, mode, raw, error, agentsStarted, readOnlyToolCalls: Math.max(eventReadOnlyCalls, meterDelta), readOnlyViolations };
 }
 
-function normalizeAuditReport(raw: Record<string, unknown>): AssessmentAuditReport {
+type NormalizedAuditReport = Omit<AssessmentAuditReport, 'remediationTasks'> & { readonly remediationTasks?: readonly RemediationTaskItem[] };
+
+function normalizeAuditReport(raw: Record<string, unknown>): NormalizedAuditReport {
   const requirementAudit: RequirementAuditItem[] = (Array.isArray(raw.requirementAudit) ? raw.requirementAudit : []).map((x) => { const r = asRec(x); const st = asStr(r.status); return { reqId: asStr(r.reqId), status: (VALID_STATUSES.has(st) ? st : 'MISSING') as RequirementAuditItem['status'], evidenceRef: asStr(r.evidenceRef), gap: asStr(r.gap) }; }).filter((i) => i.reqId.length > 0);
   const v = asStr(raw.verdict); const ev = asRec(raw.evidenceAudit); const ah = asRec(raw.architectureHealth); const ahSt = asStr(ah.status);
+  const remediationTasks: RemediationTaskItem[] | undefined = Array.isArray(raw.remediationTasks) ? raw.remediationTasks.map((t) => { const r = asRec(t); const reason = asStr(r.reason); const pr = asStr(r.priority); return { title: asStr(r.title), ...(reason ? { reason } : {}), reqIds: Array.isArray(r.reqIds) ? (r.reqIds as unknown[]).map(String) : [], ...(pr === 'P0' || pr === 'P1' ? { priority: pr as 'P0' | 'P1' } : {}) }; }) : undefined;
   return {
     verdict: (VALID_VERDICTS.has(v) ? v : 'REMEDIATION_REQUIRED') as AssessVerdict, requirementAudit,
     ...(Object.keys(ev).length > 0 ? { evidenceAudit: { ...(typeof ev.allOraclesProvenAndFresh === 'boolean' ? { allOraclesProvenAndFresh: ev.allOraclesProvenAndFresh } : {}), ...(typeof ev.antiSlopClean === 'boolean' ? { antiSlopClean: ev.antiSlopClean } : {}), ...(Array.isArray(ev.blockingFindings) ? { blockingFindings: ev.blockingFindings.map(String) } : {}) } } : {}),
     ...(Object.keys(ah).length > 0 ? { architectureHealth: { ...(ahSt === 'CLEAN' || ahSt === 'WATCH' || ahSt === 'DEGRADED' ? { status: ahSt } : {}), ...(Array.isArray(ah.entropyRisks) ? { entropyRisks: ah.entropyRisks.map(String) } : {}), ...(Array.isArray(ah.duplicatePrimitives) ? { duplicatePrimitives: ah.duplicatePrimitives.map(String) } : {}) } } : {}),
     ...(Array.isArray(raw.planMandatedDefects) ? { planMandatedDefects: raw.planMandatedDefects.map(String) } : {}),
-    ...(Array.isArray(raw.remediationTasks) ? { remediationTasks: raw.remediationTasks.map((t) => ({ title: asStr(asRec(t).title), reqIds: Array.isArray(asRec(t).reqIds) ? (asRec(t).reqIds as unknown[]).map(String) : [] })) } : {}),
+    ...(remediationTasks ? { remediationTasks } : {}),
   };
 }
 
-function pauseForRemediation(store: SqliteStateStore, state: BerrycodeRuntimeState, run: RunRecord, reqs: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], nextRounds: number, maxRounds: number, duplicateGap: boolean, gapSig: string): void {
-  const ev: RunEvent | null = run.state === 'VERIFYING' ? { type: 'breaker_or_redline', reason: 'REMEDIATION_LIMIT_REACHED' } : run.state === 'EXECUTING' ? { type: 'pause_or_stop', reason: 'REMEDIATION_LIMIT_REACHED' } : run.state === 'SCOPING' ? { type: 'pause_scoping', reason: 'REMEDIATION_LIMIT_REACHED' } : null;
-  state.pauseReasons.set(run.runId, 'REMEDIATION_LIMIT_REACHED');
+const makeSnap = (run: RunRecord, reqs: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], remediationRounds: number, maxRemediationRounds: number, duplicateGapDetected: boolean): RunSnapshot => ({
+  runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false, activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true, backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds, maxRemediationRounds, duplicateGapDetected, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict, budget: { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: 0 }, requirements: reqs, units, oracles, invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: false },
+});
+
+function pauseRun(store: SqliteStateStore, state: BerrycodeRuntimeState, run: RunRecord, reqs: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], reason: PauseReason, nextRounds: number, maxRounds: number, duplicateGap: boolean, extra: Record<string, unknown> = {}): void {
+  const ev: RunEvent | null = run.state === 'VERIFYING' ? { type: 'breaker_or_redline', reason } : run.state === 'EXECUTING' ? { type: 'pause_or_stop', reason } : run.state === 'SCOPING' ? { type: 'pause_scoping', reason } : null;
+  state.pauseReasons.set(run.runId, reason);
   if (!ev) return;
-  const snap: RunSnapshot = { runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false, activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true, backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds: nextRounds, maxRemediationRounds: maxRounds, duplicateGapDetected: duplicateGap, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict, budget: { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: 0 }, requirements: reqs, units, oracles, invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: false } };
-  const tr = transitionRun(snap, ev);
-  if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'REMEDIATION_LIMIT_REACHED', pauseReason: 'REMEDIATION_LIMIT_REACHED', gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, maxRemediationRounds: maxRounds })); });
+  const tr = transitionRun(makeSnap(run, reqs, units, oracles, nextRounds, maxRounds, duplicateGap), ev);
+  if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason, pauseReason: reason, ...extra })); });
 }
 
 function getLastGapSignature(state: BerrycodeRuntimeState, store: SqliteStateStore, runId: string): string | null {
@@ -190,7 +197,9 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
     logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: 'deterministic_fast_path', escalated: false, workflowId, verdict, epoch: run.workspaceTreeEpoch });
     return { ok: true, checkpoint: input.checkpoint, mode: 'deterministic_fast_path', escalated: false, workflowId, verdict, paused: false, remediationRounds: run.remediationRounds, envelope: { workflowId, mode: 'deterministic_fast_path', minAgents: 0, agentsStarted: 0, readOnlyViolations: 0, readOnlyToolCalls: 0, p1AgentsOk: true, p2ToolEvidenceOk: true, p3TruthOverridden: false, p4DiskEvidenceOk: true, failures: [] } };
   }
-  const wfArgs = { runId: run.runId, checkpoint: input.checkpoint, workspaceRoot: input.workspaceRoot, workspaceTreeEpoch: run.workspaceTreeEpoch, remediationRound: run.remediationRounds, requirements: activeReqs, oracles: liveOracles, units, ...(input.reuseCatalog ? { reuseCatalog: input.reuseCatalog } : {}) };
+  const reuseCatalog = input.reuseCatalog ?? deps.state.reuseCatalogs.get(run.runId);
+  const priorRulings = store.listLedgerNotes(input.workspaceRoot, 'ruling_precedent');
+  const wfArgs = { runId: run.runId, checkpoint: input.checkpoint, workspaceRoot: input.workspaceRoot, workspaceTreeEpoch: run.workspaceTreeEpoch, remediationRound: run.remediationRounds, requirements: activeReqs, oracles: liveOracles, units, priorRulings, ...(reuseCatalog ? { reuseCatalog } : {}) };
   const exec = await executeHostAudit(ctx, deps, {
     prefix: 'assess', script: ASSESSMENT_WORKFLOW_SCRIPT, meta: ASSESSMENT_WORKFLOW_META, cwd: input.workspaceRoot, args: wfArgs, ...(input.agent ? { agent: input.agent } : {}),
     fallbackRoles: [{ name: 'requirement-100pct-auditor', description: 'Audit requirements 100%', prompt: `READ-ONLY requirement-100pct-auditor ${JSON.stringify(wfArgs)}` }, { name: 'evidence-architecture-examiner', description: 'Audit evidence & architecture', prompt: `READ-ONLY evidence-architecture-examiner ${JSON.stringify(wfArgs)}` }],
@@ -200,16 +209,32 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
   const report = normalizeAuditReport(exec.raw);
   const att = verifyAttestationEnvelope({ workflowId: exec.workflowId, mode: exec.mode, repoRoot: input.workspaceRoot, minAgents: 2, agentsStarted: exec.agentsStarted, readOnlyViolations: exec.readOnlyViolations, readOnlyToolCalls: exec.readOnlyToolCalls, activeReqs, oracles, report });
   if (!att.ok) { logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: false, errorCode: att.errorCode, detail: att.detail, epoch: run.workspaceTreeEpoch }); return fail(exec.mode, escalated, exec.workflowId, att.errorCode, att.detail, att.envelope); }
-  const mem = getHostMem(deps.state);
+  const mem = getHostMem(deps.state); const remTasks = report.remediationTasks ?? []; const maxRounds = deps.maxRemediationRounds ?? 3;
   if (att.verdict === 'REMEDIATION_REQUIRED') {
     const gapSig = computeGapSignature(report.requirementAudit); const prevSig = getLastGapSignature(deps.state, store, run.runId);
-    const nextRounds = run.remediationRounds + 1; const maxRounds = deps.maxRemediationRounds ?? 3;
+    const nextRounds = run.remediationRounds + 1;
     const duplicateGap = prevSig !== null && gapSig === prevSig; const tripped = nextRounds >= maxRounds || duplicateGap;
     mem.lastGapSigs.set(run.runId, gapSig); const finalVerdict: AssessVerdict = tripped ? 'PAUSE_FOR_HUMAN' : 'REMEDIATION_REQUIRED';
     store.updateRunFields(run.runId, { remediationRounds: nextRounds, lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: finalVerdict, lastAssessWorkflowId: exec.workflowId });
-    if (tripped) pauseForRemediation(store, deps.state, run, reqs, units, oracles, nextRounds, maxRounds, duplicateGap, gapSig);
+    if (tripped) {
+      pauseRun(store, deps.state, run, reqs, units, oracles, 'REMEDIATION_LIMIT_REACHED', nextRounds, maxRounds, duplicateGap, { gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, maxRemediationRounds: maxRounds });
+    } else if (remTasks.length > 0) {
+      const baseSeq = units.reduce((m, u) => Math.max(m, u.seq), 0);
+      const remUnits = remTasks.map((t, idx) => ({ unitId: `rem-${nextRounds}-${idx}`, parentId: null, kind: 'task' as const, seq: baseSeq + idx + 1, wave: 1, isSketch: false, title: t.title, scopeSummary: t.reason ?? '', reqIds: t.reqIds, dependsOn: [] as readonly string[], allowedWriteGlobs: [] as readonly string[], revisionBound: run.objectiveRevision, retryRung: 0, status: 'pending' as const, commitSha: null }));
+      store.upsertUnits(run.runId, remUnits);
+      if (run.state === 'VERIFYING') {
+        const tr = transitionRun(makeSnap(run, reqs, [...units, ...remUnits], oracles, nextRounds, maxRounds, false), { type: 'retry_or_advance', mode: 'advance' });
+        if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'REMEDIATION_REQUIRED', remediationRounds: nextRounds, remediationUnits: remUnits.map((u) => u.unitId) })); });
+      }
+    }
     logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: finalVerdict, gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, paused: tripped, epoch: run.workspaceTreeEpoch });
-    return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: finalVerdict, paused: tripped, ...(tripped ? { pauseReason: 'REMEDIATION_LIMIT_REACHED' as const } : {}), remediationRounds: nextRounds, gapSignature: gapSig, report, truth: att.truth, envelope: att.envelope };
+    return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: finalVerdict, paused: tripped, ...(tripped ? { pauseReason: 'REMEDIATION_LIMIT_REACHED' as const } : {}), remediationRounds: nextRounds, gapSignature: gapSig, ...(remTasks.length > 0 ? { remediationTasks: remTasks } : {}), report, truth: att.truth, envelope: att.envelope };
+  }
+  if (att.verdict === 'PAUSE_FOR_HUMAN') {
+    store.updateRunFields(run.runId, { lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: 'PAUSE_FOR_HUMAN', lastAssessWorkflowId: exec.workflowId });
+    pauseRun(store, deps.state, run, reqs, units, oracles, 'HUMAN_PAUSE', run.remediationRounds, maxRounds, false);
+    logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: 'PAUSE_FOR_HUMAN', paused: true, pauseReason: 'HUMAN_PAUSE', epoch: run.workspaceTreeEpoch });
+    return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: 'PAUSE_FOR_HUMAN', paused: true, pauseReason: 'HUMAN_PAUSE', remediationRounds: run.remediationRounds, ...(remTasks.length > 0 ? { remediationTasks: remTasks } : {}), report, truth: att.truth, envelope: att.envelope };
   }
   const clean = CLEAN_VERDICTS.has(att.verdict);
   if (clean) { mem.lastGapSigs.delete(run.runId); recordAttestedWorkflowId(deps.state, run.runId, exec.workflowId); }

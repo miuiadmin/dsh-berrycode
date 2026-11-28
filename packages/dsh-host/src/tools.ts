@@ -15,7 +15,7 @@ import {
 } from '@berrycode/core';
 import {
   computeTestClosureHashes, ControlPlaneTamperedError, execHardenedGit, listDirtyPaths, runArchFitnessCheck,
-  runDiffGuard, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane, type SqliteStateStore,
+  runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane, type SqliteStateStore,
   type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
 import { isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
@@ -23,8 +23,9 @@ import type { DshAgent, DshContext, DshToolDefinition, DshToolExecution, DshTool
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from './service.js';
 
 export interface ToolHostHooks {
-  readonly runPreflightWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<{ readonly workflowId: string; readonly blockingQuestions: readonly unknown[]; readonly codebaseSummary?: string; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[] }>;
-  readonly runAssessmentWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: string; readonly agent?: DshAgent }) => Promise<{ readonly ok: boolean; readonly verdict: AssessVerdict; readonly workflowId: string; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
+  readonly runPreflightWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<{ readonly ok?: boolean; readonly workflowId: string; readonly blockingQuestions?: readonly unknown[]; readonly codebaseSummary?: string; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
+  readonly runAssessmentWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: string; readonly agent?: DshAgent }) => Promise<{ readonly ok: boolean; readonly verdict: AssessVerdict; readonly workflowId: string; readonly paused?: boolean; readonly pauseReason?: PauseReason; readonly remediationTasks?: readonly unknown[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
+  readonly dispatchR2Subagent?: (args: { readonly runId: string; readonly unitId: string; readonly touchedPaths: readonly string[]; readonly failureSummary: string; readonly agent?: DshAgent }) => Promise<{ readonly dispatched: boolean; readonly selection?: string }>;
   readonly onSliceRefined?: (runId: string, sliceId: string) => void;
   readonly onUnitVerified?: (runId: string, unitId: string, workspaceRoot: string, changedPaths?: readonly string[]) => Promise<void> | void;
 }
@@ -67,11 +68,23 @@ async function buildHostGitDiff(root: string): Promise<string> {
   }
   return parts.join('\n');
 }
-async function checkHostGuards(root: string, changedPaths: readonly string[] = [], fallbackDiff = '') {
+const fileLineCount = (p: string): number => { try { if (!lstatSync(p).isFile()) return 0; const s = readFileSync(p, 'utf8'); return s.length === 0 ? 0 : s.replace(/\r?\n$/, '').split(/\r?\n/).length; } catch { return 0; } };
+function evaluateDebtLedger(store: SqliteStateStore, ws: string): boolean {
+  let ledgerOk = true; const now = Date.now();
+  for (const n of store.listLedgerNotes(ws, 'debt')) {
+    if (n.status === 'retired') continue;
+    const full = resolve(ws, n.scopePath);
+    const due = (n.dueAt != null && now >= n.dueAt) || (n.maxFileLoc != null && existsSync(full) && fileLineCount(full) > n.maxFileLoc);
+    if (n.status === 'active' && due) { store.upsertLedgerNote(ws, { ...n, status: 'upgrade_due' }); ledgerOk = false; }
+    else if (n.status === 'upgrade_due') ledgerOk = false;
+  }
+  return ledgerOk;
+}
+async function checkHostGuards(root: string, changedPaths: readonly string[] = [], fallbackDiff = '', store?: SqliteStateStore) {
   const isGitRepo = existsSync(join(root, '.git'));
   const cp = isGitRepo ? await verifyGitControlPlane(root) : { ok: true as const };
   const diffText = isGitRepo ? (cp.ok ? await buildHostGitDiff(root) : '') : fallbackDiff;
-  return { isGitRepo, cp, dg: diffText.trim() ? runDiffGuard({ repoRoot: root, changedPaths, diffText }) : null, arch: runArchFitnessCheck(root, changedPaths) };
+  return { isGitRepo, cp, dg: diffText.trim() ? runDiffGuard({ repoRoot: root, changedPaths, diffText }) : null, arch: runArchFitnessCheck(root, changedPaths), ledgerOk: store ? evaluateDebtLedger(store, root) : true };
 }
 const logEv = (s: SqliteStateStore, id: string, k: string, p: Record<string, unknown>, u: string | null = null): void => { s.runInShortTx((tx) => { tx.appendEvent(id, k, JSON.stringify(p), u); }); };
 const applyTr = (s: SqliteStateStore, id: string, tr: Extract<TransitionResult, { ok: true }>, meta: Record<string, unknown> = {}, u: string | null = null): void => {
@@ -162,12 +175,18 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     if (run.tier < 3) return errRes('GUARD_BLOCKED', 'preflight is only available for T3 UltraCode runs');
     const res = hooks?.runPreflightWorkflow
       ? await hooks.runPreflightWorkflow({ runId: run.runId, workspaceRoot: binding.workspaceRoot, ...(exec.agent ? { agent: exec.agent } : {}) })
-      : { workflowId: 'local-preflight', blockingQuestions: [] as readonly unknown[] };
+      : { ok: true as const, workflowId: 'local-preflight', blockingQuestions: [] as readonly unknown[] };
+    if (res.ok === false) {
+      const code = res.errorCode ?? 'SHELL_WORKFLOW_REJECTED';
+      logEv(store, run.runId, 'assessment', { phase: 'preflight', ok: false, workflowId: res.workflowId, errorCode: code, detail: res.detail ?? '' });
+      return errRes(code, res.detail ?? 'Preflight workflow rejected', { workflowId: res.workflowId });
+    }
+    const blockingQuestions = res.blockingQuestions ?? [];
     const prev = state.preflightReceipts.get(run.runId);
     const autoResolvedDecisions = res.autoResolvedDecisions ?? (prev?.workflowId === res.workflowId ? prev.autoResolvedDecisions : undefined);
-    state.preflightReceipts.set(run.runId, { runId: run.runId, workflowId: res.workflowId, blockingQuestionCount: res.blockingQuestions.length, ...(autoResolvedDecisions ? { autoResolvedDecisions } : {}), completedAt: Date.now() });
-    logEv(store, run.runId, 'assessment', { phase: 'preflight', workflowId: res.workflowId, blockingQuestionCount: res.blockingQuestions.length });
-    return okRes({ action, runId: run.runId, workflowId: res.workflowId, blockingQuestions: res.blockingQuestions, ...(res.codebaseSummary !== undefined ? { codebaseSummary: res.codebaseSummary } : {}) });
+    state.preflightReceipts.set(run.runId, { runId: run.runId, workflowId: res.workflowId, blockingQuestionCount: blockingQuestions.length, ...(autoResolvedDecisions ? { autoResolvedDecisions } : {}), completedAt: Date.now() });
+    logEv(store, run.runId, 'assessment', { phase: 'preflight', workflowId: res.workflowId, blockingQuestionCount: blockingQuestions.length });
+    return okRes({ action, runId: run.runId, workflowId: res.workflowId, blockingQuestions, ...(res.codebaseSummary !== undefined ? { codebaseSummary: res.codebaseSummary } : {}) });
   }
   if (action === 'record_clarification') {
     const receipt = state.preflightReceipts.get(run.runId);
@@ -200,7 +219,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     if (units.length > 0) store.upsertUnits(run.runId, units);
     if (oracles.length > 0) store.upsertOracles(run.runId, oracles);
     for (const u of units) if (u.isSketch) mem.sketchReqIds.set(`${run.runId}:${u.unitId}`, [...u.reqIds]);
-    applyTr(store, run.runId, tr, { sliceId: asStr(args.sliceId) || null });
+    applyTr(store, run.runId, tr, { sliceId: asStr(args.sliceId) || null }); state.turnStopInterventions.delete(run.runId);
     return okRes({ action, runId: run.runId, state: tr.to, reqsUpserted: reqs.length, unitsUpserted: units.length, oraclesUpserted: oracles.length });
   }
   if (action === 'refine_sketch') {
@@ -225,7 +244,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     mem.sketchReqIds.set(`${run.runId}:${sliceId}`, [...sketchReqs]);
     store.upsertUnits(run.runId, [{ ...slice, isSketch: false, reqIds: [...refined], status: slice.status === 'sketch' ? 'pending' : slice.status }, ...tasks]);
     if (oracles.length > 0) store.upsertOracles(run.runId, oracles);
-    logEv(store, run.runId, 'checkpoint', { action, sliceId, tasksUpserted: tasks.length }); hooks?.onSliceRefined?.(run.runId, sliceId);
+    logEv(store, run.runId, 'checkpoint', { action, sliceId, tasksUpserted: tasks.length }); state.turnStopInterventions.delete(run.runId); hooks?.onSliceRefined?.(run.runId, sliceId);
     return okRes({ action, runId: run.runId, sliceId, tasksUpserted: tasks.length, oraclesUpserted: oracles.length });
   }
   if (action === 'amend') {
@@ -243,7 +262,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
   return errRes('GUARD_BLOCKED', `Unknown berry_plan action: ${action}`);
 }
 
-async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; receipts: OracleExecutionReceipt[] }> {
+async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; failedOracleId?: string; receipts: OracleExecutionReceipt[] }> {
   const { run, store, binding } = rc; const changedPaths = asArr(args.changedPaths); const receipts: OracleExecutionReceipt[] = [];
   const { isGitRepo, cp, dg, arch } = await checkHostGuards(binding.workspaceRoot, changedPaths, typeof args.diffText === 'string' ? args.diffText : '');
   if (!cp.ok) return { failCode: 'CONTROL_PLANE_TAMPERED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: cp.detail ?? 'Git control plane tampered', receipts };
@@ -275,13 +294,18 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
       logEv(store, run.runId, 'verification', { oracleId: o.oracleId, ok: true, passedCount: receipt.passedCount }, unit.unitId);
       continue;
     }
-    const failCat = receipt.failureCategory ?? 'DETERMINISTIC_CODE_DEFECT'; const failCode = receipt.errorCode ?? 'ORACLE_FAILED';
+    let failCat: FailureCategory = receipt.failureCategory ?? 'DETERMINISTIC_CODE_DEFECT'; const failCode = receipt.errorCode ?? 'ORACLE_FAILED';
+    if (verifiers.length === 0 && failCode === 'ORACLE_FAILED' && failCat !== 'ENV_INFRA' && args.enableFlakyProbes !== false && o.argv.length > 0 && existsSync(binding.workspaceRoot) && (args.checkFlaky === true || failCat === 'SUSPECTED_FLAKE')) {
+      const touches = args.touchesChangedSurface === true || (changedPaths.length > 0 && changedPaths.some((p) => receipt.coveredPaths.includes(p) || meta.lockedTestPaths.includes(p)));
+      const probe = await runFlakyProbes({ oracleInput: input, touchesChangedSurface: touches, initialReceipt: receipt });
+      failCat = probe.category; receipts.push(...probe.receipts);
+    }
     if (shouldRecordRedReceipt({ oracleKind: o.kind, wave: unit.wave, isNewOracle: o.proofStatus === 'unverified', firstRun, failureCategory: failCat, failureIsSyntaxError: SYNTAX_ERR_RE.test(receipt.summary), redReceiptSha: meta.redReceiptSha })) {
       meta.redReceiptSha = sha256Hex(`${run.runId}:${o.oracleId}:${receipt.exitCode ?? 'null'}:${receipt.summary}`);
     }
     store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: meta.lockedClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, proofStatus: 'failed', lastExitCode: receipt.exitCode, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: receipt.summary }]);
     logEv(store, run.runId, 'verification', { oracleId: o.oracleId, ok: false, errorCode: failCode, failureCategory: failCat, redReceiptSha: meta.redReceiptSha }, unit.unitId);
-    return { failCode, failCat, failDetail: receipt.summary, receipts };
+    return { failCode, failCat, failDetail: receipt.summary, failedOracleId: o.oracleId, receipts };
   }
   return { failCode: null, failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: '', receipts };
 }
@@ -292,7 +316,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     const unitId = asStr(args.unitId); const unit = rc.units.find((u) => u.unitId === unitId);
     if (!unit || unit.status === 'retired' || unit.status === 'blocked_by_upstream') return errRes('GUARD_BLOCKED', `Unit ${unitId || '(empty)'} is unavailable to claim`);
     store.updateRunFields(run.runId, { activeUnitId: unitId }); store.upsertUnits(run.runId, [{ ...unit, status: 'in_progress' }]);
-    logEv(store, run.runId, 'checkpoint', { action, unitId }, unitId);
+    logEv(store, run.runId, 'checkpoint', { action, unitId }, unitId); state.turnStopInterventions.delete(run.runId);
     return okRes({ action, runId: run.runId, unitId, status: 'in_progress' });
   }
   if (action === 'submit_unit') {
@@ -303,8 +327,8 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     if (run.activeUnitId !== null && run.activeUnitId !== unitId) return errRes('GUARD_BLOCKED', `Unit ${unitId} does not match claimed active_unit_id ${run.activeUnitId}`);
     const readyTr = transitionRun(buildSnapshot(rc, state, mem, { activeUnitHasDiff: args.hasDiff !== false }), { type: 'unit_ready' });
     if (!readyTr.ok) return errRes(readyTr.code, readyTr.reason);
-    store.upsertUnits(run.runId, [{ ...unit, status: 'verifying' }]); applyTr(store, run.runId, readyTr, { unitId }, unitId);
-    const { failCode, failCat, failDetail, receipts } = await runVerification(args, rc, unit, service, mem);
+    store.upsertUnits(run.runId, [{ ...unit, status: 'verifying' }]); applyTr(store, run.runId, readyTr, { unitId }, unitId); state.turnStopInterventions.delete(run.runId);
+    const { failCode, failCat, failDetail, failedOracleId, receipts } = await runVerification(args, rc, unit, service, mem);
     const post = loadRun(store, run.runId)!;
     if (!failCode) {
       const doneUnit: UpsertUnitInput = { ...unit, status: 'done', commitSha: asStr(args.commitSha) || unit.commitSha };
@@ -346,14 +370,22 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
       if (brk.ok) { state.pauseReasons.set(run.runId, reason); applyTr(store, run.runId, brk, { reason, pauseReason: reason, blockedUnitIds: blocked }, unitId); }
       return errRes(ladder.code ?? failCode, `${ladder.reason}: ${failDetail}`, { decision: ladder.decision, retryRung: ladder.next.retryRung, blockedUnitIds: blocked, state: 'PAUSED', receipts });
     }
+    const touchedPaths = asArr(args.changedPaths).length > 0 ? asArr(args.changedPaths) : [...unit.allowedWriteGlobs];
+    if (ladder.decision === 'ISOLATE_DEBT') {
+      store.upsertLedgerNote(binding.workspaceRoot, { noteId: `flake-${sha256Hex(`${run.runId}:${unitId}:${failedOracleId ?? ''}:${ladder.next.flakeIsolations}`).slice(0, 12)}`, kind: 'debt', scopePath: touchedPaths[0] ?? '.', title: `Flaky oracle isolated (${failedOracleId ?? unitId})`, summary: `Isolated suspected flake #${ladder.next.flakeIsolations}/3 for ${unitId}: ${failDetail}`.slice(0, 400), ceiling: 'max 3 flake isolations per run', dueAt: null, maxFileLoc: null, upgradePlan: `Stabilize flaky oracle ${failedOracleId ?? unitId} and remove isolation`, status: 'active' });
+    }
+    let r2Dispatch: { readonly dispatched: boolean; readonly selection?: string } | undefined;
+    if (ladder.decision === 'FRESH_SUBAGENT' && hooks?.dispatchR2Subagent) {
+      r2Dispatch = await hooks.dispatchR2Subagent({ runId: run.runId, unitId, touchedPaths, failureSummary: failDetail, ...(exec.agent ? { agent: exec.agent } : {}) });
+    }
     store.upsertUnits(run.runId, [{ ...unit, retryRung: ladder.next.retryRung, lastFailureSig: sig, status: 'in_progress' }]);
     const retryTr = transitionRun(buildSnapshot(post, state, mem), { type: 'retry_or_advance', mode: 'retry' });
-    if (retryTr.ok) applyTr(store, run.runId, retryTr, { decision: ladder.decision }, unitId);
-    return errRes(failCode, `${ladder.reason}: ${failDetail}`, { decision: ladder.decision, retryRung: ladder.next.retryRung, state: 'EXECUTING', receipts });
+    if (retryTr.ok) applyTr(store, run.runId, retryTr, { decision: ladder.decision, ...(r2Dispatch ? { r2Dispatch } : {}) }, unitId);
+    return errRes(failCode, `${ladder.reason}: ${failDetail}`, { decision: ladder.decision, retryRung: ladder.next.retryRung, state: 'EXECUTING', ...(r2Dispatch ? { r2Dispatch } : {}), receipts });
   }
   if (action === 'assess') {
     const checkpoint = asStr(args.checkpoint) || 'manual';
-    let verdict: AssessVerdict; let workflowId: string;
+    let verdict: AssessVerdict; let workflowId: string; let paused: boolean | undefined; let pauseReason: PauseReason | undefined; let remediationTasks: readonly unknown[] | undefined;
     if (hooks?.runAssessmentWorkflow) {
       const res = await hooks.runAssessmentWorkflow({ runId: run.runId, workspaceRoot: binding.workspaceRoot, checkpoint, ...(exec.agent ? { agent: exec.agent } : {}) });
       if (!res.ok) {
@@ -361,7 +393,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
         logEv(store, run.runId, 'assessment', { checkpoint, ok: false, workflowId: res.workflowId, verdict: res.verdict, errorCode: res.errorCode });
         return errRes(res.errorCode ?? 'SHELL_WORKFLOW_REJECTED', res.detail ?? `Assessment rejected (${res.verdict})`, { workflowId: res.workflowId, verdict: res.verdict });
       }
-      verdict = res.verdict; workflowId = res.workflowId;
+      verdict = res.verdict; workflowId = res.workflowId; paused = res.paused; pauseReason = res.pauseReason; remediationTasks = res.remediationTasks;
     } else {
       if (run.tier >= 3) return errRes('ULTRACODE_ASSESSMENT_REQUIRED', 'T3 assessment requires host-direct runAssessmentWorkflow hook; local self-certification is forbidden');
       const inv = computeInvariants(buildSnapshot(rc, state, mem));
@@ -374,8 +406,15 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     const attestedOk = verdict === 'READY_FOR_100PCT_CLOSEOUT' && workflowId.length > 0 && !workflowId.startsWith('deterministic-') && !workflowId.startsWith('local-deterministic-');
     store.updateRunFields(run.runId, { lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: verdict, lastAssessWorkflowId: workflowId, ...(clean ? { unitsDoneSinceAssess: 0 } : {}) });
     mem.attestations.set(run.runId, { epoch: run.workspaceTreeEpoch, ok: attestedOk, workflowId, verdict });
-    logEv(store, run.runId, 'assessment', { checkpoint, ok: true, workflowId, verdict, epoch: run.workspaceTreeEpoch });
-    return okRes({ action, runId: run.runId, checkpoint, verdict, workflowId, assessEpoch: run.workspaceTreeEpoch });
+    state.turnStopInterventions.delete(run.runId);
+    const post = loadRun(store, run.runId) ?? rc;
+    let nextState = post.run.state;
+    if (post.run.state === 'VERIFYING' && verdict === 'REFINE_NEXT_SLICE') {
+      const refTr = transitionRun(buildSnapshot(post, state, mem), { type: 'refine_next_slice' });
+      if (refTr.ok) { applyTr(store, run.runId, refTr, { checkpoint, workflowId }); nextState = refTr.to; }
+    }
+    logEv(store, run.runId, 'assessment', { checkpoint, ok: true, workflowId, verdict, epoch: run.workspaceTreeEpoch, state: nextState });
+    return okRes({ action, runId: run.runId, checkpoint, verdict, workflowId, assessEpoch: run.workspaceTreeEpoch, state: nextState, ...(paused !== undefined ? { paused } : {}), ...(pauseReason ? { pauseReason } : {}), ...(remediationTasks ? { remediationTasks } : {}) });
   }
   if (action === 'record_ruling') {
     const scopePath = asStr(args.scopePath); const title = asStr(args.title); const summary = asStr(args.summary).slice(0, 400);
@@ -385,8 +424,8 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     return okRes({ action, noteId: note.noteId, kind: note.kind, scopePath, title });
   }
   if (action === 'close') {
-    const { cp, dg, arch } = await checkHostGuards(binding.workspaceRoot);
-    const tr = transitionRun(buildSnapshot(rc, state, mem, { invariantEvidence: { controlPlaneOk: cp.ok, antiSlopOk: dg?.ok ?? true, architectureOk: arch.length === 0 } }), { type: 'all_invariants_closed' });
+    const { cp, dg, arch, ledgerOk } = await checkHostGuards(binding.workspaceRoot, [], '', store);
+    const tr = transitionRun(buildSnapshot(rc, state, mem, { invariantEvidence: { controlPlaneOk: cp.ok, antiSlopOk: dg?.ok ?? true, architectureOk: arch.length === 0, ledgerOk } }), { type: 'all_invariants_closed' });
     if (!tr.ok) return errRes(tr.code, tr.reason);
     const finalSummary = asStr(args.finalSummary);
     applyTr(store, run.runId, tr, { finalSummary }); state.clearSessionRun(rc.rootSessionId); mem.attestations.delete(run.runId); mem.ladder.delete(run.runId);
@@ -415,6 +454,17 @@ function handleRecall(args: Record<string, unknown>, rc: RunContext): DshToolRes
   return errRes('GUARD_BLOCKED', `Unknown berry_recall action: ${action}`);
 }
 
+const STR = { type: 'string' } as const;
+const NUM = { type: 'number' } as const;
+const BOOL = { type: 'boolean' } as const;
+const STR_ARR = { type: 'array', items: STR } as const;
+const REQ_ARR = { type: 'array', items: { type: 'object', properties: { reqId: STR, kind: { type: 'string', enum: ['REQ', 'EDGE', 'NG', 'AMD', 'CLAR'] }, statement: STR, revisionIntroduced: NUM, forbiddenGlobs: STR_ARR }, required: ['reqId', 'statement'], additionalProperties: true } } as const;
+const UNIT_ARR = { type: 'array', items: { type: 'object', properties: { unitId: STR, parentId: STR, kind: { type: 'string', enum: ['slice', 'task'] }, seq: NUM, wave: NUM, isSketch: BOOL, title: STR, scopeSummary: STR, reqIds: STR_ARR, dependsOn: STR_ARR, allowedWriteGlobs: STR_ARR }, required: ['unitId'], additionalProperties: true } } as const;
+const ORACLE_ARR = { type: 'array', items: { type: 'object', properties: { oracleId: STR, reqIds: STR_ARR, kind: { type: 'string', enum: ['unit', 'integration', 'static', 'nongoal_guard', 'cross_exam'] }, argv: STR_ARR, lockedTestPaths: STR_ARR, timeoutTier: { type: 'string', enum: ['fast_30s', 'integration_300s', 'heavy_600s'] } }, required: ['oracleId'], additionalProperties: true } } as const;
+const PLAN_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] }, sliceId: STR, reqs: REQ_ARR, units: UNIT_ARR, oracles: ORACLE_ARR, items: { type: 'array', items: { type: 'object', properties: { reqId: STR, statement: STR }, additionalProperties: true } }, tasks: UNIT_ARR, reqIds: STR_ARR, newObjective: STR, supersededReqIds: STR_ARR, addedReqs: REQ_ARR, impactedUnitIds: STR_ARR }, additionalProperties: true };
+const STEP_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] }, unitId: STR, summary: STR, checkpoint: STR, scopePath: STR, title: STR, finalSummary: STR, changedPaths: STR_ARR, commitSha: STR, hasDiff: BOOL, runAnalyzers: BOOL, checkFlaky: BOOL, enableFlakyProbes: BOOL, diffText: STR, candidateTreeDigest: STR }, additionalProperties: true };
+const RECALL_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['search', 'record_debt'] }, query: STR, scopePath: STR, maxBytes: NUM, title: STR, summary: STR, ceiling: STR, dueAt: NUM, maxFileLoc: NUM, upgradePlan: STR }, additionalProperties: true };
+
 const BERRY_TOOL_OUTPUT = {
   schema: { type: 'object', properties: { isError: { type: 'boolean' }, content: { type: 'string' } }, required: ['content'], additionalProperties: true },
   render: (_args: Record<string, unknown>, value: unknown): string => value && typeof value === 'object' && typeof (value as { content?: unknown }).content === 'string' ? (value as { content: string }).content : JSON.stringify(value),
@@ -428,9 +478,9 @@ export function createBerryToolDefinitions(service: BerrycodeServiceImpl, state:
       catch (err) { return err instanceof ControlPlaneTamperedError ? errRes('CONTROL_PLANE_TAMPERED', err.message) : errRes('GUARD_BLOCKED', err instanceof Error ? err.message : String(err)); }
     };
   return [
-    { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend).', parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] } } }, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
-    { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close).', parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] } } }, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
-    { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt recording tool (search, record_debt).', parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['search', 'record_debt'] } } }, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc)) },
+    { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend).', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
+    { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close).', parameters: STEP_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
+    { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt recording tool (search, record_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc)) },
   ];
 }
 

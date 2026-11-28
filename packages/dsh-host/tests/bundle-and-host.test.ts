@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SqliteStateStore } from '@berrycode/engines';
@@ -47,7 +48,7 @@ interface MockDshHost {
   readonly runEffectCleanups: () => void;
 }
 
-function createMockDshHost(opts: { readonly includeProvide?: boolean } = {}): MockDshHost {
+function createMockDshHost(opts: { readonly includeProvide?: boolean; readonly extraServices?: Record<string, unknown>; readonly bySession?: (sid: string) => DshAgent | undefined } = {}): MockDshHost {
   const provided = new Map<string, unknown>();
   const eventListeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const registeredTools: DshToolDefinition[] = [];
@@ -102,7 +103,7 @@ function createMockDshHost(opts: { readonly includeProvide?: boolean } = {}): Mo
   const agents = {
     get: () => undefined,
     list: () => [],
-    bySession: () => undefined,
+    bySession: opts.bySession ?? (() => undefined),
   };
 
   const services: Record<string, unknown> = {
@@ -110,6 +111,7 @@ function createMockDshHost(opts: { readonly includeProvide?: boolean } = {}): Mo
     tools,
     systemPrompt,
     commands,
+    ...(opts.extraServices ?? {}),
   };
 
   const rawCtx: Record<string, unknown> = {
@@ -117,6 +119,7 @@ function createMockDshHost(opts: { readonly includeProvide?: boolean } = {}): Mo
     tools,
     systemPrompt,
     commands,
+    ...(opts.extraServices ?? {}),
     get: <T = unknown>(svcName: string): T | undefined => services[svcName] as T | undefined,
     inject: (deps: readonly string[], callback: (subCtx: DshContext) => void | Promise<void>) => {
       injectCalls.push([...deps]);
@@ -200,8 +203,20 @@ function resetRetainedPluginBucket(): void {
   }
 }
 
+const tempDirs: string[] = [];
+function makeTmpGitRepo(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  git(['init', '-b', 'main']);
+  git(['config', 'user.name', 'Test']);
+  git(['config', 'user.email', 'test@local']);
+  return dir;
+}
+
 afterEach(() => {
   resetRetainedPluginBucket();
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
 describe('packages/dsh-host self-contained DSH bundle manifest', () => {
@@ -410,5 +425,186 @@ describe('Built self-contained bundle (lib/index.js & lib/client.js)', () => {
       readonly apply?: unknown;
     };
     expect(typeof bundledClient.apply).toBe('function');
+  });
+});
+
+describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
+  it('DC-11 & DC-12: settles raw/bg:/pty:/token background writers and pauses active runs on BUDGET_EXCEEDED (usd & hours)', () => {
+    const host = createMockDshHost();
+    apply(host.ctx, {});
+    const bucket = acquireRetainedState(name);
+    const store = SqliteStateStore.open({ dbPath: ':memory:' });
+    bucket.state.stores.set('/tmp/ws-dc11', store);
+    bucket.state.latchSessionRun('s-dc11', 'run-dc11', '/tmp/ws-dc11', 2);
+    bucket.state.activeBackgroundWriters.set('run-dc11', new Set(['j1', 'bg:j1', 'pty:j1', 'bg:tok-7']));
+    store.createRun({
+      runId: 'run-dc11', workspaceRoot: '/tmp/ws-dc11', ownerSessionId: 's-dc11', ownerPid: process.pid,
+      leaseMs: 60_000, tier: 2, state: 'EXECUTING', originalObjective: 'Budget test', baseCommitSha: '0'.repeat(40),
+      maxBudgetUsd: 5, maxHours: 1,
+    });
+
+    // DC-11: single job/settled clears j1, bg:j1, pty:j1, and bg:tok-7
+    host.emit('session/event', { type: 'job/settled', jobId: 'j1', payload: { token: 'tok-7' } } satisfies DshSessionEvent);
+    expect(bucket.state.activeBackgroundWriters.get('run-dc11')?.size).toBe(0);
+
+    // DC-12: costUsd >= maxBudgetUsd pauses run with BUDGET_EXCEEDED
+    host.emit('session/event', { type: 'assistant/message', sessionId: 's-dc11', usage: { uncachedInput: 50, output: 10 }, payload: { messageId: 'm-1', costUsd: 5.5 } } satisfies DshSessionEvent);
+    expect(store.getActiveRun('/tmp/ws-dc11')?.state).toBe('PAUSED');
+    expect(bucket.state.pauseReasons.get('run-dc11')).toBe('BUDGET_EXCEEDED');
+
+    // DC-12: elapsedHours >= maxHours pauses run with BUDGET_EXCEEDED
+    const storeH = SqliteStateStore.open({ dbPath: ':memory:', now: () => Date.now() - 7_200_000 });
+    bucket.state.stores.set('/tmp/ws-hrs', storeH);
+    bucket.state.latchSessionRun('s-hrs', 'run-hrs', '/tmp/ws-hrs', 2);
+    storeH.createRun({
+      runId: 'run-hrs', workspaceRoot: '/tmp/ws-hrs', ownerSessionId: 's-hrs', ownerPid: process.pid,
+      leaseMs: 60_000, tier: 2, state: 'SCOPING', originalObjective: 'Hours test', baseCommitSha: '0'.repeat(40),
+      maxHours: 1,
+    });
+    host.emit('session/event', { type: 'assistant/message', sessionId: 's-hrs', usage: { uncachedInput: 10, output: 5 }, payload: { messageId: 'm-h' } } satisfies DshSessionEvent);
+    expect(storeH.getActiveRun('/tmp/ws-hrs')?.state).toBe('PAUSED');
+    expect(bucket.state.pauseReasons.get('run-hrs')).toBe('BUDGET_EXCEEDED');
+  });
+
+  it('DC-03, AUD2-10, AUD2-12: preserves SHELL_WORKFLOW_REJECTED on preflight, caches reuseCatalog into assess with config.maxRemediationRounds, and dispatches R2 subagent', async () => {
+    const startedSubagents: unknown[] = [];
+    const seenWfArgs: Record<string, unknown>[] = [];
+    let wfMode: 'fail_preflight' | 'rem_assess' = 'fail_preflight';
+    const host = createMockDshHost({
+      extraServices: {
+        subagents: { startActivation: vi.fn(async (opts: unknown) => { startedSubagents.push(opts); return { agentId: 'sub-r2', sessionId: 'sess-r2' }; }) },
+        workflowEngine: {
+          start: vi.fn(async (opts: { args?: Record<string, unknown> }) => {
+            if (opts.args) seenWfArgs.push(opts.args);
+            if (wfMode === 'fail_preflight') return { id: 'wf-pre-shell', agentsStarted: 1, result: Promise.resolve({}) };
+            host.emit('agent/created', { id: 'aud-1', sessionId: 's-aud-1' });
+            host.emit('agent/created', { id: 'aud-2', sessionId: 's-aud-2' });
+            host.emit('session/event', { type: 'tool/completed', agentId: 'aud-1', toolName: 'read', payload: { callId: `c1-${seenWfArgs.length}` } });
+            host.emit('session/event', { type: 'tool/completed', agentId: 'aud-2', toolName: 'grep', payload: { callId: `c2-${seenWfArgs.length}` } });
+            return {
+              id: `wf-assess-${seenWfArgs.length}`, agentsStarted: 2,
+              result: Promise.resolve({
+                verdict: 'REMEDIATION_REQUIRED',
+                requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: '', gap: `gap-${seenWfArgs.length}` }],
+                remediationTasks: [{ title: `Fix #${seenWfArgs.length}`, reqIds: ['REQ-1'] }],
+              }),
+            };
+          }),
+        },
+      },
+    });
+    const service = apply(host.ctx, { maxRemediationRounds: 2 });
+    const bucket = acquireRetainedState(name);
+    const ws = makeTmpGitRepo('berry-host-dc03-');
+    mkdirSync(join(ws, 'src'), { recursive: true });
+    writeFileSync(join(ws, 'src/util.ts'), 'export function helper(): number { return 1; }\n');
+    writeFileSync(join(ws, 'u.test.mjs'), 'export {};\n');
+
+    const store = SqliteStateStore.open({ dbPath: ':memory:' });
+    bucket.state.stores.set(ws, store);
+    bucket.state.latchSessionRun('s-main', 'run-w', ws, 3);
+    store.createRun({ runId: 'run-w', workspaceRoot: ws, ownerSessionId: 's-main', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'Wire all', baseCommitSha: '0'.repeat(40) });
+    const callTool = async (toolName: string, args: Record<string, unknown>) => {
+      const def = host.registeredTools.find((t) => t.name === toolName)!;
+      return JSON.parse(String((await def.execute(args, { token: 't', name: toolName, arguments: args, sessionId: 's-main', agent: { id: 'a-main', sessionId: 's-main', workspaceRoot: ws } })).content)) as Record<string, unknown>;
+    };
+
+    // AUD2-12: preflight rejection returns SHELL_WORKFLOW_REJECTED (not GUARD_BLOCKED)
+    expect(await callTool('berry_plan', { action: 'preflight' })).toMatchObject({ ok: false, code: 'SHELL_WORKFLOW_REJECTED' });
+
+    // Lock plan + refine_sketch caches reuseCatalog (AUD2-10)
+    store.updateRunFields('run-w', { ultracodeClarified: true });
+    store.upsertLedgerNote(ws, { noteId: 'sp-1', kind: 'shared_primitive', scopePath: 'src/util.ts', title: 'helper', summary: 'export function helper(): number', status: 'active' });
+    expect((await callTool('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'One' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'Two' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/util.ts'] },
+        { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-2'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 'u.test.mjs'], lockedTestPaths: ['u.test.mjs'] }],
+    })).ok).toBe(true);
+    store.updateRunFields('run-w', { state: 'SCOPING' });
+    expect((await callTool('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'] }], oracles: [] })).ok).toBe(true);
+    expect(bucket.state.reuseCatalogs.get('run-w')).toContain('helper');
+
+    // AUD2-10 & AUD2-12 & DC-08: assess passes cached reuseCatalog, propagates remediationTasks, and pauses at config.maxRemediationRounds=2
+    store.updateRunFields('run-w', { state: 'EXECUTING' });
+    wfMode = 'rem_assess';
+    const a1 = await callTool('berry_step', { action: 'assess', checkpoint: 'manual' });
+    expect(a1).toMatchObject({ ok: true, verdict: 'REMEDIATION_REQUIRED', paused: false, remediationTasks: [{ title: 'Fix #2', reqIds: ['REQ-1'] }] });
+    expect(String(seenWfArgs[seenWfArgs.length - 1]?.reuseCatalog ?? '')).toContain('helper');
+    const a2 = await callTool('berry_step', { action: 'assess', checkpoint: 'manual' });
+    expect(a2).toMatchObject({ ok: true, verdict: 'PAUSE_FOR_HUMAN', paused: true, pauseReason: 'REMEDIATION_LIMIT_REACHED' });
+
+    // DC-03: R2 failure dispatches firefighting Fresh Subagent
+    store.updateRunFields('run-w', { state: 'EXECUTING' });
+    let f = 0;
+    service.registerVerifier({ id: 'fv', verify: async (i) => ({ oracleId: i.oracleId, ok: false, exitCode: 1, durationMs: 2, passedCount: 0, failedCount: 1, skippedCount: 0, failureCategory: 'DETERMINISTIC_CODE_DEFECT', errorCode: 'ORACLE_FAILED', coveredPaths: [], v8DiffCoverage: null, summary: `err-${++f}` }) });
+    await callTool('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    await callTool('berry_step', { action: 'submit_unit', unitId: 'U-1' }); // R1
+    const r2 = await callTool('berry_step', { action: 'submit_unit', unitId: 'U-1', changedPaths: ['src/util.ts'] }); // R2
+    expect(r2).toMatchObject({ decision: 'FRESH_SUBAGENT', r2Dispatch: { dispatched: true } });
+    expect(startedSubagents).toHaveLength(1);
+  });
+
+  it('AUD2-02, AUD2-03, AUD2-04: wires /ultracode, /berry review, /berry resume (briefing + A4), and /berry abort with bySession agent resolution', async () => {
+    const dshHome = mkdtempSync(join(tmpdir(), 'berry-home-'));
+    tempDirs.push(dshHome);
+    const repo = makeTmpGitRepo('berry-cmd-repo-');
+    mkdirSync(join(repo, '.berrycode'), { recursive: true });
+    mkdirSync(join(repo, 'src/core'), { recursive: true });
+    mkdirSync(join(repo, 'src/host'), { recursive: true });
+    writeFileSync(join(repo, '.berrycode/arch-manifest.yaml'), 'layers:\n  core:\n    globs: ["src/core/**"]\n    forbid_imports: ["../host/*"]\n');
+    writeFileSync(join(repo, 'src/host/h.ts'), 'export const h = 1;\n');
+    writeFileSync(join(repo, 'src/core/c.ts'), 'export const c = 1;\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    const goalCreates: unknown[] = [];
+    const goalUpdates: unknown[] = [];
+    const resolvedAgent: DshAgent = { id: 'agent-sess', sessionId: 'sess-cmd', workspaceRoot: repo };
+    const host = createMockDshHost({
+      bySession: (sid) => (sid === 'sess-cmd' ? resolvedAgent : undefined),
+      extraServices: {
+        goals: {
+          create: vi.fn(async (opts: unknown) => { goalCreates.push(opts); return { id: 'goal-1', revision: 1 }; }),
+          update: vi.fn(async (opts: unknown) => { goalUpdates.push(opts); }),
+        },
+      },
+    });
+    apply(host.ctx, { dshHome });
+    const berryCmd = host.registeredCommandDefs.find((c) => c.name === 'berry') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+    const ultraCmd = host.registeredCommandDefs.find((c) => c.name === 'ultracode') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+
+    // AUD2-04: /ultracode resolves agent via bySession and creates goal with sessionId
+    const startOut = await ultraCmd.execute({ sessionId: 'sess-cmd', workspaceRoot: repo }, 'Ship feature');
+    expect(startOut).toContain('Started T3 run');
+    expect(goalCreates).toEqual([{ objective: 'Ship feature', sessionId: 'sess-cmd' }]);
+
+    // AUD2-02: /berry review catches diff-guard empty catch + arch-manifest layer violation
+    writeFileSync(join(repo, 'src/core/c.ts'), "import { h } from '../host/h.js';\nexport const c = () => { try { return h; } catch {} };\n");
+    const reviewJson = JSON.parse(await berryCmd.execute({ sessionId: 'sess-cmd', workspaceRoot: repo }, 'review')) as { ok: boolean; diffGuardOk: boolean; nativeAnalyzersOk: boolean; findings: Array<{ source: string }> };
+    expect(reviewJson.ok).toBe(false);
+    expect(reviewJson.diffGuardOk).toBe(false);
+    expect(reviewJson.nativeAnalyzersOk).toBe(false);
+    expect(reviewJson.findings.some((f) => f.source === 'diff-guard')).toBe(true);
+    expect(reviewJson.findings.some((f) => f.source === 'arch-manifest')).toBe(true);
+
+    // AUD2-03: /berry pause -> /berry resume runs recoverCrashNonDestructively + A4 recovery assessment & preserves WIP
+    writeFileSync(join(repo, 'src/core/c.ts'), 'export const c = 1;\n');
+    writeFileSync(join(repo, 'wip.txt'), 'human wip\n');
+    expect(await berryCmd.execute({ sessionId: 'sess-cmd', workspaceRoot: repo }, 'pause')).toContain('PAUSED');
+    const resumeOut = await berryCmd.execute({ sessionId: 'sess-cmd', workspaceRoot: repo }, 'resume');
+    expect(resumeOut).toContain('Resumed run');
+    const resumePayload = JSON.parse(resumeOut.slice(resumeOut.indexOf('\n') + 1)) as { briefing: { preservedWipPaths: string[] }; assessment: { ok: boolean; mode: string } };
+    expect(resumePayload.briefing.preservedWipPaths).toContain('wip.txt');
+    expect(resumePayload.assessment).toMatchObject({ ok: true, mode: 'deterministic_fast_path' });
+
+    // AUD2-04: /berry pause -> /berry abort calls releaseRunGoal using resolved agent
+    await berryCmd.execute({ sessionId: 'sess-cmd', workspaceRoot: repo }, 'pause');
+    expect(await berryCmd.execute({ sessionId: 'sess-cmd', workspaceRoot: repo }, 'abort')).toContain('aborted');
+    expect(goalUpdates).toEqual([{ goalId: 'goal-1', revision: 1, action: 'pause' }]);
   });
 });

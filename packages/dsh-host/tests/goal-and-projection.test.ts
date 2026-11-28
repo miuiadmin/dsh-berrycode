@@ -8,6 +8,7 @@ import {
   SUBAGENT_PREWARM_MAX_BYTES,
   dispatchFreshSubagent,
   ensureRunGoalDriver,
+  releaseRunGoal,
 } from '../src/bridges/goal-subagent.js';
 import type { DshAgent, DshContext, DshGoalsService, DshLlmService, DshSubagentsService } from '../src/dsh-types.js';
 import {
@@ -161,6 +162,38 @@ describe('goal-subagent bridge', () => {
       objective: 'Safe no-op',
     });
     expect(noDriver).toEqual({ driver: 'none' });
+  });
+
+  it('ensureRunGoalDriver honors explicit sessionId and releaseRunGoal pauses safely without throwing', async () => {
+    const create = vi.fn(async () => ({ id: 'goal-sid', revision: 2 }));
+    const update = vi.fn(async () => undefined);
+    const ctxNoGet = createHostMockContext({ goals: { create, update } });
+    const created = await ensureRunGoalDriver(ctxNoGet, undefined, {
+      runId: 'run-sid',
+      objective: 'Explicit session goal',
+      sessionId: 'sess-explicit',
+    });
+    expect(created.driver).toBe('goals');
+    expect(create).toHaveBeenCalledWith({ objective: 'Explicit session goal', sessionId: 'sess-explicit' });
+
+    // releaseRunGoal uses cached goalId/revision when goals.get is absent
+    expect(await releaseRunGoal(ctxNoGet, undefined, 'run-sid', 'aborted')).toBe(true);
+    expect(update).toHaveBeenCalledWith({ goalId: 'goal-sid', revision: 2, action: 'pause' });
+
+    // releaseRunGoal prefers live goals.get when available
+    const get = vi.fn(async () => ({ id: 'goal-live', revision: 5 }));
+    const updateLive = vi.fn(async () => undefined);
+    const ctxLive = createHostMockContext({ goals: { get, update: updateLive } });
+    expect(await releaseRunGoal(ctxLive, { id: 'a1', sessionId: 'sess-live' }, 'run-live', 'abort')).toBe(true);
+    expect(get).toHaveBeenCalledWith('sess-live');
+    expect(updateLive).toHaveBeenCalledWith({ goalId: 'goal-live', revision: 5, action: 'pause' });
+
+    // Missing goals service or throwing update -> zero throw, returns false
+    expect(await releaseRunGoal(createHostMockContext(), undefined, 'run-none', 'abort')).toBe(false);
+    const throwingCtx = createHostMockContext({
+      goals: { update: vi.fn(async () => { throw new Error('boom'); }) },
+    });
+    expect(await releaseRunGoal(throwingCtx, undefined, 'run-err', 'abort')).toBe(false);
   });
 
   it('dispatchFreshSubagent routes firefighting/high-risk to frontier, degrades to inherit on single-family, and registers child policies', async () => {
@@ -389,6 +422,7 @@ describe('session projection bridge', () => {
       totalReqs: 2,
       staleOracles: 1,
       pauseReason: null,
+      assessDue: true,
     };
     expect(registeredSpec!.project!('sess-t3')).toEqual(expectedSummary);
     expect(registeredSpec!.project!({ id: 'sess-t3' })).toEqual(expectedSummary);

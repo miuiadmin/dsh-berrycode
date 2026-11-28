@@ -112,6 +112,7 @@ export interface RunProjectionSummary {
   readonly runId: string; readonly tier: RunTier; readonly state: RunState; readonly outcome: RunOutcome;
   readonly objectiveRevision: number; readonly workspaceTreeEpoch: number; readonly activeUnitId: string | null;
   readonly provenReqs: number; readonly totalReqs: number; readonly staleOracles: number; readonly pauseReason: PauseReason | null;
+  readonly assessDue?: boolean;
 }
 export interface BerrycodeService {
   registerGuard(ext: BerrycodeGuardExt): () => void;

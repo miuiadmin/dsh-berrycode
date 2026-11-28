@@ -2,17 +2,17 @@
  * Layer 2 DSH Cordis 插件入口（dsh-berrycode 自包含 Bundle 主模块）。
  * 契约依据：docs/ARCHITECTURE.md §2 & §6.1–§6.2、.agents/plans/dsh-host/design.md §1 & §3–§4。
  */
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { globMatches, transitionRun } from '@berrycode/core';
 import {
-  ContextPrewarmerEngine,
-  ControlPlaneTamperedError,
-  GitWorkspaceEngine,
-  exportFlightReport,
+  ContextPrewarmerEngine, ControlPlaneTamperedError, execHardenedGit, exportFlightReport,
+  GitWorkspaceEngine, listDirtyPaths, recoverCrashNonDestructively, runDiffGuard, runNativeAnalyzers,
 } from '@berrycode/engines';
 import { attachFirewallPostExecBridge } from './bridges/firewall-post-exec.js';
-import { ensureRunGoalDriver } from './bridges/goal-subagent.js';
+import { dispatchFreshSubagent, ensureRunGoalDriver, releaseRunGoal } from './bridges/goal-subagent.js';
 import { acquireRetainedState, attachHmrRetainer } from './bridges/hmr-retainer.js';
 import { attachPromptContextBridge } from './bridges/prompt-context.js';
 import { attachStopGateBridge } from './bridges/stop-gate.js';
@@ -20,7 +20,7 @@ import { runHostAssessmentWorkflow, runHostPreflightWorkflow } from './bridges/w
 import type { AssessCheckpoint } from './bridges/workflow-templates.js';
 import { attachSessionEventMeter, mountBundledSkills } from './capabilities.js';
 import { registerBerryCommands } from './commands.js';
-import type { DshContext, DshDisposable, DshPluginConfig } from './dsh-types.js';
+import type { DshAgent, DshContext, DshDisposable, DshPluginConfig } from './dsh-types.js';
 import { attachSessionProjection, emitProjectionUpdate } from './projection.js';
 import { BerrycodeServiceImpl } from './service.js';
 import { registerBerryTools } from './tools.js';
@@ -39,26 +39,48 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   else (ctx as unknown as Record<string, unknown>).berrycode = service;
 
   attachHmrRetainer(ctx, apply, bucket, name);
+  const resolveAgent = (cmdAgent: DshAgent | undefined, sessionId: string): DshAgent | undefined =>
+    cmdAgent ?? (ctx.agents ?? ctx.get?.('agents'))?.bySession?.(sessionId);
 
   const disposers: DshDisposable[] = [];
   disposers.push(mountBundledSkills(ctx, { bundledSkillDir: fileURLToPath(new URL('../skills/', import.meta.url)) }));
 
   const meter = attachSessionEventMeter(ctx, {
     resolveRunId: (sid) => state.sessionToRun.get(state.resolveRootSession(sid))?.runId ?? null,
+    resolveCostUsd: (_b, ev) => (typeof ev.payload?.costUsd === 'number' && Number.isFinite(ev.payload.costUsd) && ev.payload.costUsd >= 0 ? ev.payload.costUsd : null),
     onJobSettled: (event) => {
-      if (!event.jobId) return;
-      for (const writers of state.activeBackgroundWriters.values()) writers.delete(event.jobId);
+      const jid = event.jobId ?? (typeof event.payload?.jobId === 'string' ? event.payload.jobId : '');
+      const tok = typeof event.payload?.token === 'string' ? event.payload.token : '';
+      const keys = [...(jid ? [jid, `bg:${jid}`, `pty:${jid}`] : []), ...(tok ? [`bg:${tok}`, `pty:${tok}`] : [])];
+      for (const writers of state.activeBackgroundWriters.values()) for (const k of keys) writers.delete(k);
     },
     onClarificationResolved: (runId, answers) => { if ([...state.sessionToRun.values()].some((b) => b.runId === runId && b.tier === 3)) state.clarificationAnswers.set(runId, answers); },
     onUsageUpdated: (runId, _deltaTokens, totals) => {
-      const binding = [...state.sessionToRun.values()].find((b) => b.runId === runId);
-      const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
-      if (!store) return;
+      const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
+      const store = entry ? state.stores.get(entry[1].workspaceRoot) : undefined;
+      if (!entry || !store) return;
       try {
-        store.updateRunFields(runId, {
-          spentTokens: totals.totalTokens,
-          ...(totals.costUsd !== null ? { spentUsd: totals.costUsd } : {}),
+        store.updateRunFields(runId, { spentTokens: totals.totalTokens, ...(totals.costUsd !== null ? { spentUsd: totals.costUsd } : {}) });
+        const paused = store.runInShortTx((tx) => {
+          const run = tx.getRun(runId);
+          if (!run || run.state === 'IDLE' || run.state === 'PAUSED') return false;
+          const spentUsd = totals.costUsd ?? run.spentUsd;
+          const elapsedHours = Math.max(0, (Date.now() - run.startedAt) / 3_600_000);
+          if (!((run.maxBudgetUsd !== null && spentUsd >= run.maxBudgetUsd) || (run.maxHours !== null && elapsedHours >= run.maxHours))) return false;
+          const ev = run.state === 'SCOPING' ? ({ type: 'pause_scoping', reason: 'BUDGET_EXCEEDED' } as const) : run.state === 'VERIFYING' ? ({ type: 'breaker_or_redline', reason: 'BUDGET_EXCEEDED' } as const) : ({ type: 'pause_or_stop', reason: 'BUDGET_EXCEEDED' } as const);
+          const tr = transitionRun({
+            runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false, activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true, backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds: run.remediationRounds, maxRemediationRounds: config.maxRemediationRounds ?? 3, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict,
+            budget: { maxUsd: run.maxBudgetUsd, spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours },
+            requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId),
+            invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: false },
+          }, ev);
+          if (!tr.ok) return false;
+          state.pauseReasons.set(runId, 'BUDGET_EXCEEDED');
+          tx.updateRunState(runId, tr.to, tr.outcome);
+          tx.appendEvent(runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'BUDGET_EXCEEDED', pauseReason: 'BUDGET_EXCEEDED', spentUsd, elapsedHours }));
+          return true;
         });
+        if (paused) emitProjectionUpdate(ctx, entry[0], service.getActiveRunSummary(entry[0]));
       } catch (err) {
         if (err instanceof ControlPlaneTamperedError) state.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
       }
@@ -68,57 +90,39 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
 
   disposers.push(attachPromptContextBridge(ctx, service, state, config));
   const gitEngine = new GitWorkspaceEngine(config.dshHome ? { dshHome: config.dshHome } : {});
-  const firewall = attachFirewallPostExecBridge(ctx, {
-    state,
-    service,
-    gitEngine,
-    ...(config.dshHome ? { dshHome: config.dshHome } : {}),
-  });
+  const firewall = attachFirewallPostExecBridge(ctx, { state, service, gitEngine, ...(config.dshHome ? { dshHome: config.dshHome } : {}) });
   disposers.push(() => firewall.dispose());
   disposers.push(attachStopGateBridge(ctx, state));
   disposers.push(attachSessionProjection(ctx, service, state));
 
-  const gateDeps = { state, meter, config };
+  const gateDeps = { state, meter, ...(config.maxRemediationRounds !== undefined ? { maxRemediationRounds: config.maxRemediationRounds } : {}) };
   disposers.push(
     registerBerryTools(ctx, service, state, {
       runPreflightWorkflow: async ({ runId, workspaceRoot, agent }) => {
-        const res = await runHostPreflightWorkflow(ctx, gateDeps, {
-          runId,
-          workspaceRoot,
-          ...(agent ? { agent } : {}),
-        });
-        if (!res.ok) throw new Error(`${res.errorCode}: ${res.detail}`);
-        return {
-          workflowId: res.workflowId,
-          blockingQuestions: res.blockingQuestions,
-          ...(res.codebaseSummary !== undefined ? { codebaseSummary: res.codebaseSummary } : {}),
-        };
+        const res = await runHostPreflightWorkflow(ctx, gateDeps, { runId, workspaceRoot, ...(agent ? { agent } : {}) });
+        if (!res.ok) return { ok: false, workflowId: res.workflowId, errorCode: res.errorCode, detail: res.detail };
+        return { ok: true, workflowId: res.workflowId, blockingQuestions: res.blockingQuestions, codebaseSummary: res.codebaseSummary, autoResolvedDecisions: res.report.autoResolvedDecisions };
       },
       runAssessmentWorkflow: async ({ runId, workspaceRoot, checkpoint, agent }) => {
-        const res = await runHostAssessmentWorkflow(ctx, gateDeps, {
-          runId,
-          workspaceRoot,
-          checkpoint: checkpoint as AssessCheckpoint,
-          ...(agent ? { agent } : {}),
-        });
-        if (agent?.sessionId) {
-          emitProjectionUpdate(ctx, agent.sessionId, service.getActiveRunSummary(agent.sessionId));
-        }
-        if (!res.ok) {
-          return {
-            ok: false,
-            verdict: 'REMEDIATION_REQUIRED' as const,
-            workflowId: res.workflowId,
-            errorCode: res.errorCode,
-            detail: res.detail,
-          };
-        }
-        return { ok: true, verdict: res.verdict, workflowId: res.workflowId };
+        const catalog = state.reuseCatalogs.get(runId);
+        const res = await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: checkpoint as AssessCheckpoint, ...(agent ? { agent } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) });
+        if (agent?.sessionId) emitProjectionUpdate(ctx, agent.sessionId, service.getActiveRunSummary(agent.sessionId));
+        if (!res.ok) return { ok: false, verdict: 'REMEDIATION_REQUIRED' as const, workflowId: res.workflowId, errorCode: res.errorCode, detail: res.detail };
+        return { ok: true, verdict: res.verdict, workflowId: res.workflowId, paused: res.paused, ...(res.pauseReason ? { pauseReason: res.pauseReason } : {}), ...(res.remediationTasks ? { remediationTasks: res.remediationTasks } : {}) };
+      },
+      dispatchR2Subagent: async ({ runId, unitId, touchedPaths, failureSummary, agent }) => {
+        const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
+        const binding = entry?.[1];
+        const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
+        const prewarmer = binding && store ? new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot }) : undefined;
+        const parentAgent = agent ?? (entry ? resolveAgent(undefined, entry[0]) : undefined);
+        const res = await dispatchFreshSubagent(ctx, { state, config, ...(prewarmer ? { prewarmer } : {}) }, { runId, unitId, phase: 'firefighting', touchedPaths, mechanical: false, prompt: `[R2 FIREFIGHTING] Unit ${unitId} failed; diagnose root cause cleanly:\n${failureSummary}`, ...(parentAgent ? { parentAgent } : {}), ...(binding ? { repoRoot: binding.workspaceRoot } : {}) });
+        return { dispatched: res.activation !== undefined, selection: res.route.selection };
       },
       onSliceRefined: (runId) => {
         const binding = [...state.sessionToRun.values()].find((b) => b.runId === runId);
         const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
-        if (binding && store) new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot }).compileSliceReuseCatalog(runId);
+        if (binding && store) state.reuseCatalogs.set(runId, new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot }).compileSliceReuseCatalog(runId));
       },
       onUnitVerified: (_runId, _unitId, workspaceRoot, changedPaths) => {
         const store = state.stores.get(workspaceRoot);
@@ -129,33 +133,61 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
 
   disposers.push(
     registerBerryCommands(ctx, service, state, config, {
-      onStartUltracode: async ({ runId, objective, sessionId }) => {
-        await ensureRunGoalDriver(ctx, undefined, { runId, objective });
+      onStartUltracode: async ({ runId, objective, sessionId, agent }) => {
+        await ensureRunGoalDriver(ctx, resolveAgent(agent, sessionId), { runId, objective, sessionId });
         emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
       },
-      onAssess: async ({ runId, workspaceRoot }) => {
-        const res = await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'manual' });
+      onAssess: async ({ runId, workspaceRoot, sessionId, agent }) => {
+        const resolved = resolveAgent(agent, sessionId), catalog = state.reuseCatalogs.get(runId);
+        const res = await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'manual', ...(resolved ? { agent: resolved } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) });
+        emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
         return res.ok ? `评估完成 (${res.verdict})` : `评估未通过 (${res.errorCode ?? 'FAILED'}): ${res.detail ?? ''}`;
+      },
+      onReview: async ({ runId, workspaceRoot }) => {
+        const [gd, dirty] = await Promise.all([execHardenedGit(workspaceRoot, ['diff', 'HEAD']), listDirtyPaths(workspaceRoot)]);
+        const diffText = gd.exitCode === 0 ? gd.stdout : (await execHardenedGit(workspaceRoot, ['diff', '--cached'])).stdout;
+        const changedPaths = dirty.map((d) => d.path);
+        const dg = runDiffGuard({ repoRoot: workspaceRoot, changedPaths, diffText });
+        const na = await runNativeAnalyzers(workspaceRoot, changedPaths);
+        const findings = [
+          ...dg.findings.map((f) => ({ source: 'diff-guard', ruleId: f.ruleId, severity: f.severity, path: f.path, ...(f.line !== undefined ? { line: f.line } : {}), message: f.message })),
+          ...na.findings.map((f) => ({ source: f.analyzer, severity: f.severity, path: f.path, ...(f.line !== undefined ? { line: f.line } : {}), message: f.message })),
+        ];
+        return JSON.stringify({ ok: dg.ok && na.ok, runId, changedPaths, analyzersRun: na.analyzersRun, diffGuardOk: dg.ok, nativeAnalyzersOk: na.ok, findings });
+      },
+      onResume: async ({ runId, workspaceRoot, sessionId, agent }) => {
+        const store = state.stores.get(workspaceRoot);
+        const snap = store?.runInShortTx((tx) => ({ run: tx.getRun(runId), units: tx.listUnits(runId) }));
+        const activeUnit = snap?.run?.activeUnitId ? snap.units.find((u) => u.unitId === snap.run!.activeUnitId) : undefined;
+        const globs = activeUnit?.allowedWriteGlobs ?? [];
+        const dirty = existsSync(workspaceRoot) ? await listDirtyPaths(workspaceRoot) : [];
+        const managedPaths = [...new Set([...globs.filter((g) => !/[*?[\]{}]/.test(g)), ...dirty.map((d) => d.path).filter((p) => globs.some((g) => globMatches(p, g)))])];
+        const lastEventsSummary = (store?.listEvents(runId) ?? []).slice(-6).map((e) => `${e.kind}: ${e.payloadJson.slice(0, 120)}`);
+        const plan = existsSync(workspaceRoot)
+          ? await recoverCrashNonDestructively({ repoRoot: workspaceRoot, runId, state: snap?.run?.state ?? 'EXECUTING', activeUnitId: snap?.run?.activeUnitId ?? null, managedPaths, lastEventsSummary })
+          : null;
+        const resolved = resolveAgent(agent, sessionId), catalog = state.reuseCatalogs.get(runId);
+        const a4 = snap?.run && snap.run.tier >= 3
+          ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'recovery', ...(resolved ? { agent: resolved } : {}), ...(plan ? { recoveryDrift: plan.restoredPaths.length > 0 } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
+          : null;
+        emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
+        return JSON.stringify({ briefing: plan?.briefing ?? null, ...(a4 ? { assessment: { ok: a4.ok, verdict: a4.verdict, mode: a4.mode, ...(a4.ok ? {} : { errorCode: a4.errorCode }) } } : {}) });
+      },
+      onAbort: async ({ runId, sessionId, agent }) => {
+        await releaseRunGoal(ctx, resolveAgent(agent, sessionId), runId, 'aborted');
+        emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
       },
       onExport: async ({ runId, workspaceRoot, format }) => {
         const store = state.stores.get(workspaceRoot);
         if (!store) return '无活跃存储实例';
         const dshHome = config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
-        const out = exportFlightReport({
-          store,
-          runId,
-          exportDir: join(dshHome, 'berrycode', 'exports'),
-          ...(format === 'curia' ? { writeCuriaDir: join(workspaceRoot, '.agents') } : {}),
-        });
+        const out = exportFlightReport({ store, runId, exportDir: join(dshHome, 'berrycode', 'exports'), ...(format === 'curia' ? { writeCuriaDir: join(workspaceRoot, '.agents') } : {}) });
         return format === 'curia' ? (out.curiaReportPath ?? out.mdPath) : format === 'json' ? out.jsonPath : out.mdPath;
       },
     }),
   );
 
-  ctx.effect?.(() => () => {
-    for (const d of disposers.splice(0)) if (typeof d === 'function') d();
-  });
-
+  ctx.effect?.(() => () => { for (const d of disposers.splice(0)) if (typeof d === 'function') d(); });
   return service;
 }
 

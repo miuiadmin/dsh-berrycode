@@ -49,6 +49,7 @@ export class BerrycodeRuntimeState {
   readonly turnStopInterventions = new Map<string, number>();
   readonly stores = new Map<string, SqliteStateStore>();
   readonly pauseReasons = new Map<string, PauseReason>();
+  readonly reuseCatalogs = new Map<string, string>();
   ablated: boolean;
   readonly #now: () => number;
 
@@ -89,6 +90,7 @@ export class BerrycodeRuntimeState {
       this.activeBackgroundWriters.delete(existing.runId);
       this.turnStopInterventions.delete(existing.runId);
       this.pauseReasons.delete(existing.runId);
+      this.reuseCatalogs.delete(existing.runId);
     }
     return true;
   }
@@ -210,12 +212,13 @@ export class BerrycodeServiceImpl implements BerrycodeService {
     const staleOracles = liveOracles.filter(
       (o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleFresh(o)),
     ).length;
+    const assessDue = (run.tier >= 3 && run.unitsDoneSinceAssess >= 4) || staleOracles > 0;
 
     return Object.freeze({
       runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome,
       objectiveRevision: run.objectiveRevision, workspaceTreeEpoch: run.workspaceTreeEpoch,
       activeUnitId: run.activeUnitId, provenReqs, totalReqs: coverages.length, staleOracles,
-      pauseReason: this.#resolvePauseReason(run.runId, run.state, store),
+      pauseReason: this.#resolvePauseReason(run.runId, run.state, store), assessDue,
     });
   }
 }

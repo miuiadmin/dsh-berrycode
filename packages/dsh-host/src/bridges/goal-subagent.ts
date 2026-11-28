@@ -12,7 +12,7 @@ import type { BerrycodeRuntimeState, ChildGuardPolicy } from '../service.js';
 
 export const SUBAGENT_PREWARM_MAX_BYTES = 2200;
 
-export interface EnsureRunGoalDriverInput { readonly runId: string; readonly objective: string; readonly maxGoalRounds?: number; }
+export interface EnsureRunGoalDriverInput { readonly runId: string; readonly objective: string; readonly sessionId?: string; readonly maxGoalRounds?: number; }
 export interface EnsureRunGoalDriverResult { readonly driver: 'goals' | 'followup' | 'none'; readonly goal?: unknown; }
 export interface DispatchFreshSubagentDeps { readonly state: BerrycodeRuntimeState; readonly config?: DshPluginConfig; readonly prewarmer?: ContextPrewarmerPort; }
 export interface DispatchFreshSubagentInput {
@@ -23,6 +23,8 @@ export interface DispatchFreshSubagentInput {
 export interface DispatchFreshSubagentResult { readonly route: ModelRouteDecision; readonly prewarmBytes: number; readonly activation: unknown; }
 
 const pickStr = (v: unknown): string | null => (typeof v === 'string' && v.length > 0 ? v : null);
+const runGoals = new Map<string, { readonly goalId: string; readonly revision?: number }>();
+const extractGoalRef = (v: unknown) => { const r = typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : null; const goalId = pickStr(r?.id) ?? pickStr(r?.goalId); return goalId ? (typeof r?.revision === 'number' ? { goalId, revision: r.revision } : { goalId }) : null; };
 
 function formatPrewarmBlock(pack: PrewarmContextPack, maxBytes = SUBAGENT_PREWARM_MAX_BYTES): string {
   const sections: string[] = [];
@@ -59,29 +61,33 @@ function registerChildActivation(state: BerrycodeRuntimeState, activation: unkno
 }
 
 /** 优先挂载原生 ctx.goals 驱动长跑；精简 Profile 缺失时无异常降级至 agent.followup。 */
-export async function ensureRunGoalDriver(
-  ctx: DshContext,
-  agent: DshAgent | undefined,
-  input: EnsureRunGoalDriverInput,
-): Promise<EnsureRunGoalDriverResult> {
-  const goals = probeGoalsService(ctx, agent);
+export async function ensureRunGoalDriver(ctx: DshContext, agent: DshAgent | undefined, input: EnsureRunGoalDriverInput): Promise<EnsureRunGoalDriverResult> {
+  const goals = probeGoalsService(ctx, agent), sid = input.sessionId ?? agent?.sessionId;
   if (goals?.create) {
     try {
-      const goal = await goals.create({
-        objective: input.objective,
-        ...(agent?.sessionId ? { sessionId: agent.sessionId } : {}),
-        ...(input.maxGoalRounds !== undefined ? { maxGoalRounds: input.maxGoalRounds } : {}),
-      });
+      const goal = await goals.create({ objective: input.objective, ...(sid ? { sessionId: sid } : {}), ...(input.maxGoalRounds !== undefined ? { maxGoalRounds: input.maxGoalRounds } : {}) });
+      const ref = extractGoalRef(goal);
+      if (ref) runGoals.set(input.runId, ref);
       return { driver: 'goals', goal };
     } catch { /* fallback to agent.followup */ }
   }
   if (typeof agent?.followup === 'function') {
-    try {
-      await agent.followup(`[BERRYCODE RUN ${input.runId}] Continue driving objective: ${input.objective}`);
-      return { driver: 'followup' };
-    } catch { /* zero-throw contract */ }
+    try { await agent.followup(`[BERRYCODE RUN ${input.runId}] Continue driving objective: ${input.objective}`); return { driver: 'followup' }; } catch { /* zero-throw contract */ }
   }
   return { driver: 'none' };
+}
+
+/** 安全释放（暂停）活跃 Run 的原生 Goal 驱动；缺失服务或调用失败时零异常返回 false。 */
+export async function releaseRunGoal(ctx: DshContext, agent: DshAgent | undefined, runId: string, _reason?: string): Promise<boolean> {
+  const goals = probeGoalsService(ctx, agent);
+  if (!goals?.update) return false;
+  try {
+    const ref = (goals.get ? extractGoalRef(await goals.get(agent?.sessionId)) : null) ?? runGoals.get(runId) ?? (goals.get ? null : { goalId: runId });
+    if (!ref) return false;
+    await goals.update({ goalId: ref.goalId, ...(ref.revision !== undefined ? { revision: ref.revision } : {}), action: 'pause' });
+    runGoals.delete(runId);
+    return true;
+  } catch { return false; }
 }
 
 /** 派发隔离 Fresh Subagent：动态路由模型、注入 <=2.2KB 预热包（零主控污染）并登记子代理守卫策略。 */

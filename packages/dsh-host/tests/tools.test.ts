@@ -959,3 +959,169 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     expect(parseBody(closeOk)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
   });
 });
+
+describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regressions', () => {
+  it('AUD2-01: declares all accepted payload fields in DSH-supported JSON Schema on all 3 tools', () => {
+    const h = setupHarness({ tier: 3 });
+    const ALLOWED = new Set(['type', 'properties', 'required', 'items', 'enum', 'additionalProperties']);
+    const checkSchema = (node: unknown): void => {
+      expect(node && typeof node === 'object').toBe(true);
+      const rec = node as Record<string, unknown>;
+      for (const k of Object.keys(rec)) expect(ALLOWED.has(k), `unsupported keyword ${k}`).toBe(true);
+      if (rec.properties) for (const v of Object.values(rec.properties as Record<string, unknown>)) checkSchema(v);
+      if (rec.items) checkSchema(rec.items);
+    };
+    const propsOf = (name: string) => {
+      const schema = h.byName.get(name)?.parameters as Record<string, unknown>;
+      expect(schema?.type).toBe('object');
+      checkSchema(schema);
+      return Object.keys((schema.properties ?? {}) as Record<string, unknown>);
+    };
+    expect(propsOf('berry_plan')).toEqual(expect.arrayContaining(['action', 'sliceId', 'reqs', 'units', 'oracles', 'items', 'tasks', 'newObjective', 'supersededReqIds', 'addedReqs', 'impactedUnitIds']));
+    expect(propsOf('berry_step')).toEqual(expect.arrayContaining(['action', 'unitId', 'summary', 'checkpoint', 'scopePath', 'title', 'finalSummary']));
+    expect(propsOf('berry_recall')).toEqual(expect.arrayContaining(['action', 'query', 'scopePath', 'maxBytes', 'ceiling', 'dueAt', 'maxFileLoc', 'upgradePlan']));
+  });
+
+  it('DC-02: runs 2-probe flaky check on checkFlaky=true and persists debt note on ISOLATE_DEBT', async () => {
+    const h = setupHarness({ tier: 2 });
+    const markerDir = makeTempDir('berry-flake-marker-');
+    const marker = join(markerDir, 'seen');
+    writeFileSync(join(h.workspaceRoot, 'flaky.test.mjs'), `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync, writeFileSync } from 'node:fs';\ntest('flaky', () => { const p = ${JSON.stringify(marker)}; if (!existsSync(p)) { writeFileSync(p, '1'); assert.fail('transient'); } assert.equal(1, 1); });\n`);
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Flaky resilience' }],
+      units: [{ unitId: 'U-1', kind: 'task', title: 'Task', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/app.ts'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'flaky.test.mjs'], lockedTestPaths: ['flaky.test.mjs'] }],
+    })).isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+
+    const res = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1', checkFlaky: true });
+    expect(res.isError).toBe(true);
+    expect(parseBody(res)).toMatchObject({ decision: 'ISOLATE_DEBT', retryRung: 0, state: 'EXECUTING' });
+    const debts = h.store.listLedgerNotes(h.workspaceRoot, 'debt');
+    expect(debts.some((d) => d.status === 'active' && d.title.includes('O-1'))).toBe(true);
+  });
+
+  it('DC-03: invokes dispatchR2Subagent hook on FRESH_SUBAGENT decision', async () => {
+    const dispatches: unknown[] = [];
+    const h = setupHarness({
+      tier: 2,
+      hooks: { dispatchR2Subagent: async (a) => { dispatches.push(a); return { dispatched: true, selection: 'frontier' }; } },
+    });
+    let n = 0;
+    h.service.registerVerifier({ id: 'fail-v', verify: async (i) => ({ oracleId: i.oracleId, ok: false, exitCode: 1, durationMs: 5, passedCount: 0, failedCount: 1, skippedCount: 0, failureCategory: 'DETERMINISTIC_CODE_DEFECT', errorCode: 'ORACLE_FAILED', coveredPaths: [], v8DiffCoverage: null, summary: `boom #${++n}` }) });
+    writeFileSync(join(h.workspaceRoot, 'r2.test.mjs'), 'export {};\n');
+    await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R2' }],
+      units: [{ unitId: 'U-1', kind: 'task', title: 'R2', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/r2.ts'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'r2.test.mjs'], lockedTestPaths: ['r2.test.mjs'] }],
+    });
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }); // R1
+    expect(dispatches).toHaveLength(0);
+    const r2 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1', changedPaths: ['src/r2.ts'] }); // R2
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0]).toMatchObject({ runId: h.runId, unitId: 'U-1', touchedPaths: ['src/r2.ts'], failureSummary: 'boom #2' });
+    expect(parseBody(r2)).toMatchObject({ decision: 'FRESH_SUBAGENT', r2Dispatch: { dispatched: true, selection: 'frontier' } });
+  });
+
+  it('AUD2-05 / DC-08 / AUD2-12: resets turnStopInterventions, transitions VERIFYING->SCOPING on REFINE_NEXT_SLICE, propagates assess fields & preflight SHELL_WORKFLOW_REJECTED', async () => {
+    let assessRes: { ok: true; verdict: 'REFINE_NEXT_SLICE' | 'REMEDIATION_REQUIRED'; workflowId: string; paused?: boolean; pauseReason?: 'REMEDIATION_LIMIT_REACHED'; remediationTasks?: readonly unknown[] } = {
+      ok: true, verdict: 'REFINE_NEXT_SLICE', workflowId: 'wf-slice', paused: false,
+    };
+    let rejectPreflight = true;
+    const h = setupHarness({
+      tier: 3,
+      hooks: {
+        runPreflightWorkflow: async () => rejectPreflight
+          ? { ok: false, workflowId: 'wf-bad-pre', errorCode: 'SHELL_WORKFLOW_REJECTED', detail: 'Preflight P1 failed' }
+          : { ok: true, workflowId: 'wf-ok-pre', blockingQuestions: [] },
+        runAssessmentWorkflow: async () => assessRes,
+      },
+    });
+    h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
+    writeFileSync(join(h.workspaceRoot, 's.test.mjs'), 'export {};\n');
+
+    // AUD2-12: structured preflight failure preserves SHELL_WORKFLOW_REJECTED
+    const badPre = await h.call('berry_plan', { action: 'preflight' });
+    expect(badPre.isError).toBe(true);
+    expect(parseBody(badPre)).toMatchObject({ ok: false, code: 'SHELL_WORKFLOW_REJECTED', workflowId: 'wf-bad-pre' });
+    rejectPreflight = false;
+    expect((await h.call('berry_plan', { action: 'preflight' })).isError).toBe(false);
+    expect((await h.call('berry_plan', { action: 'record_clarification', items: [] })).isError).toBe(false);
+
+    // AUD2-05: lock_plan, claim_unit, submit_unit, assess, refine_sketch each reset turnStopInterventions
+    h.state.turnStopInterventions.set(h.runId, 1);
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'S1' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'S2' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-2'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 's.test.mjs'], lockedTestPaths: ['s.test.mjs'] }],
+    })).isError).toBe(false);
+    expect(h.state.turnStopInterventions.has(h.runId)).toBe(false);
+
+    h.state.turnStopInterventions.set(h.runId, 1);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    expect(h.state.turnStopInterventions.has(h.runId)).toBe(false);
+
+    h.state.turnStopInterventions.set(h.runId, 1);
+    const sub = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+    expect(parseBody(sub).state).toBe('VERIFYING');
+    expect(h.state.turnStopInterventions.has(h.runId)).toBe(false);
+
+    // DC-08: assess with REFINE_NEXT_SLICE in VERIFYING transitions to SCOPING
+    h.state.turnStopInterventions.set(h.runId, 1);
+    const refAssess = await h.call('berry_step', { action: 'assess', checkpoint: 'slice_end' });
+    expect(parseBody(refAssess)).toMatchObject({ ok: true, verdict: 'REFINE_NEXT_SLICE', state: 'SCOPING', paused: false });
+    expect(h.store.getActiveRun(h.workspaceRoot)?.state).toBe('SCOPING');
+    expect(h.state.turnStopInterventions.has(h.runId)).toBe(false);
+
+    h.state.turnStopInterventions.set(h.runId, 1);
+    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'] }], oracles: [] })).isError).toBe(false);
+    expect(h.state.turnStopInterventions.has(h.runId)).toBe(false);
+
+    // DC-08: propagates remediationTasks, paused, pauseReason
+    assessRes = { ok: true, verdict: 'REMEDIATION_REQUIRED', workflowId: 'wf-rem', paused: true, pauseReason: 'REMEDIATION_LIMIT_REACHED', remediationTasks: [{ title: 'Fix gap', reqIds: ['REQ-2'] }] };
+    const remAssess = await h.call('berry_step', { action: 'assess', checkpoint: 'manual' });
+    expect(parseBody(remAssess)).toMatchObject({ ok: true, paused: true, pauseReason: 'REMEDIATION_LIMIT_REACHED', remediationTasks: [{ title: 'Fix gap', reqIds: ['REQ-2'] }] });
+  });
+
+  it('DC-10: upgrades dueAt / maxFileLoc debt notes to upgrade_due and blocks close with I5 until retired', async () => {
+    const h = setupHarness({ tier: 2 });
+    h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
+    writeFileSync(join(h.workspaceRoot, 'd.test.mjs'), 'export {};\n');
+    writeFileSync(join(h.workspaceRoot, 'big.ts'), 'line1\nline2\nline3\nline4\n');
+    await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Debt gate' }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'd.test.mjs'], lockedTestPaths: ['d.test.mjs'] }],
+    });
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+
+    // 1. Overdue dueAt debt -> upgraded to upgrade_due & blocks close (I5)
+    h.store.upsertLedgerNote(h.workspaceRoot, { noteId: 'debt-due', kind: 'debt', scopePath: 'src/a.ts', title: 'Expired debt', summary: 'Past due', ceiling: 'none', dueAt: Date.now() - 1000, maxFileLoc: null, upgradePlan: 'Fix', status: 'active' });
+    // 2. Oversized maxFileLoc debt -> upgraded to upgrade_due & blocks close (I5)
+    h.store.upsertLedgerNote(h.workspaceRoot, { noteId: 'debt-loc', kind: 'debt', scopePath: 'big.ts', title: 'LOC debt', summary: 'Too big', ceiling: '3 lines', dueAt: null, maxFileLoc: 3, upgradePlan: 'Split', status: 'active' });
+
+    const blocked = await h.call('berry_step', { action: 'close', finalSummary: 'Try close' });
+    expect(blocked.isError).toBe(true);
+    expect(parseBody(blocked)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    expect(String(parseBody(blocked).detail)).toContain('I5');
+    const debts = h.store.listLedgerNotes(h.workspaceRoot, 'debt');
+    expect(debts.find((d) => d.noteId === 'debt-due')?.status).toBe('upgrade_due');
+    expect(debts.find((d) => d.noteId === 'debt-loc')?.status).toBe('upgrade_due');
+
+    // Retiring both debts unblocks close
+    for (const d of debts) h.store.upsertLedgerNote(h.workspaceRoot, { ...d, status: 'retired' });
+    const ok = await h.call('berry_step', { action: 'close', finalSummary: 'Clean' });
+    expect(ok.isError).toBe(false);
+    expect(parseBody(ok)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
+  });
+});

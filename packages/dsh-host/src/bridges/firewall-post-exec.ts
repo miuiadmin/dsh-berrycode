@@ -28,6 +28,14 @@ const SHELL_R1_CP_RE = /(?:^|[\s"'`/=<>:(,;])(?:\$\{?DSH_HOME\}?|(?:~|\$\{?HOME\
 const SHELL_R1_CRED_RE = /(?:^|[\s"'`/=<>:(,;]|~\\)\.(?:ssh|aws|oppo-agent)(?:[/\\]|$|[\s"'`<>|;&),])|(?:^|[\s"'`/=<>:(,;])\.env|USER-TOKEN\.txt/i;
 const HOST_INTERNAL_TOOLS = new Set(['berry_plan', 'berry_step']);
 const R1_CODES: ReadonlySet<FirewallViolationCode> = new Set(['R1_CONTROL_PLANE', 'R1_CREDENTIAL']);
+const DRIFT_CODES: ReadonlySet<FirewallViolationCode> = new Set(['R2_OUT_OF_LEASE', 'R2_NON_GOAL']);
+function scopeGuidance(policy: ActiveRunPolicy | null, includeForbidden = true): string {
+  const p = [
+    ...(policy?.allowedWriteGlobs.length ? [`allowedWriteGlobs=[${policy.allowedWriteGlobs.join(', ')}]`] : []),
+    ...(includeForbidden && policy?.forbiddenGlobs.length ? [`forbiddenGlobs=[${policy.forbiddenGlobs.join(', ')}]`] : []),
+  ];
+  return p.length > 0 ? ` (Stay within active scope: ${p.join('; ')})` : '';
+}
 const ROOT_REALPATH_CACHE = new Map<string, string>();
 function resolveRootRealpath(raw: string): string {
   const abs = path.resolve(raw), cached = ROOT_REALPATH_CACHE.get(abs);
@@ -205,7 +213,7 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
         forbiddenGlobs: activePolicy?.forbiddenGlobs ?? [], ...(activePolicy && activePolicy.allowedWriteGlobs.length > 0 ? { allowedWriteGlobs: activePolicy.allowedWriteGlobs } : {}),
       });
       const relevant = !needsBoundaryCheck ? fw.violations.filter((v) => R1_CODES.has(v.code)) : fw.violations;
-      if (relevant.length > 0) return out(block(relevant.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; '), 'FIREWALL_BLOCKED', { tool: exec.name, violations: relevant }), activePolicy, resolvedPaths);
+      if (relevant.length > 0) return out(block(`${relevant.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; ')}${relevant.some((v) => DRIFT_CODES.has(v.code)) ? scopeGuidance(activePolicy) : ''}`, 'FIREWALL_BLOCKED', { tool: exec.name, violations: relevant }), activePolicy, resolvedPaths);
       if (safe && (!safe.insideRepo || safe.nestedSubmodule)) return out(block(safe.nestedSubmodule ? `R2_ESCAPE(${raw}): nested git submodule boundary` : `R2_ESCAPE(${raw} -> ${resolvedTarget})`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: 'R2_ESCAPE' }), activePolicy, resolvedPaths);
     }
   }
@@ -260,7 +268,8 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
         postErr = `[CONTROL_PLANE_TAMPERED] ${detail}`;
       } else if (!reconcile.ok) {
         try { policy.store?.runInShortTx((tx) => tx.appendEvent(policy.runId, 'firewall_block', JSON.stringify({ tool: exec.name, rolledBackPaths: reconcile.rolledBackPaths, detail: reconcile.detail ?? '' }))); } catch { /* ignore */ }
-        postErr = `[${reconcile.violationCode ?? 'FIREWALL_BLOCKED'}] ${reconcile.detail ?? 'Unauthorized workspace mutation rolled back'}`;
+        const rb = reconcile.rolledBackPaths.length > 0 ? ` | rolledBack: ${reconcile.rolledBackPaths.join(', ')}` : '';
+        postErr = `[${reconcile.violationCode ?? 'FIREWALL_BLOCKED'}] ${reconcile.detail ?? 'Unauthorized workspace mutation rolled back'}${rb}${scopeGuidance(policy, false)}`;
       } else if (reconcile.changedPaths.length > 0 && policy.store) {
         invalidatedOracles = policy.store.invalidateOraclesByPaths(policy.runId, reconcile.changedPaths);
       }

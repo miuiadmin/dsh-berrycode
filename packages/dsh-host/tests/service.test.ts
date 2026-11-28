@@ -96,6 +96,7 @@ describe('BerrycodeRuntimeState', () => {
       completedAt: 100,
     });
     state.clarificationAnswers.set('run-2', [{ questionId: 'q1', answer: 'yes' }]);
+    state.reuseCatalogs.set('run-2', 'src/shared.ts: helperA');
 
     expect(state.clearSessionRun('s2')).toBe(true);
     expect(state.clearSessionRun('s2')).toBe(false);
@@ -105,6 +106,7 @@ describe('BerrycodeRuntimeState', () => {
     expect(state.activeBackgroundWriters.has('run-2')).toBe(false);
     expect(state.preflightReceipts.has('run-2')).toBe(false);
     expect(state.clarificationAnswers.has('run-2')).toBe(false);
+    expect(state.reuseCatalogs.has('run-2')).toBe(false);
 
     // After clearing, session can latch a new run at a different tier
     state.latchSessionRun('s2', 'run-2b', '/ws', 3);
@@ -288,19 +290,26 @@ describe('BerrycodeServiceImpl', () => {
       totalReqs: 3,
       staleOracles: 0,
       pauseReason: null,
+      assessDue: false,
     });
+
+    // AUD2-13: T3 with unitsDoneSinceAssess >= 4 sets assessDue=true even with 0 stale oracles
+    store.updateRunFields('run-alpha', { unitsDoneSinceAssess: 4 });
+    expect(service.getActiveRunSummary('sess-1')?.assessDue).toBe(true);
+    store.updateRunFields('run-alpha', { unitsDoneSinceAssess: 0 });
 
     // Child subagent session resolves to same summary
     state.childToRootSession.set('subagent-1', 'sess-1');
     expect(service.getActiveRunSummary('subagent-1')).toEqual(summary1);
 
-    // Ripple invalidation marks O-1 stale and lowers provenReqs from 2 to 1
+    // Ripple invalidation marks O-1 stale, lowers provenReqs from 2 to 1, and triggers assessDue=true
     const invalidated = store.invalidateOraclesByPaths('run-alpha', ['src/auth.ts']);
     expect(invalidated).toEqual(['O-1']);
     const summaryStale = service.getActiveRunSummary('sess-1');
     expect(summaryStale?.workspaceTreeEpoch).toBe(1);
     expect(summaryStale?.staleOracles).toBe(1);
     expect(summaryStale?.provenReqs).toBe(1);
+    expect(summaryStale?.assessDue).toBe(true);
 
     // Transition to PAUSED with event log records pauseReason
     store.runInShortTx((tx) => {

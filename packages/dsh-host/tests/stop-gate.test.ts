@@ -410,4 +410,50 @@ describe('stop-gate bridge (update_goal pre-execute & agent/turn-stopping)', () 
     expect(inject).toHaveBeenCalledTimes(1);
     expect(inject.mock.calls[0]?.[0]).toContain('[BERRYCODE CONTROL_PLANE_TAMPERED]');
   });
+
+  it('DC-09: durably forces SQLite state=PAUSED and outcome=NULL via fallback DatabaseSync write before injecting PAUSED notice', async () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'state.db');
+    const state = createState();
+    const host = createMockHost();
+    attachStopGateBridge(host.ctx, state);
+
+    const store = seedRun(state, {
+      runId: 'run-dc09',
+      sessionId: 'sess-dc09',
+      workspaceRoot: dir,
+      tier: 3,
+      runState: 'EXECUTING',
+      dbPath,
+    });
+
+    // External tamper forges IDLE + completed directly in SQLite
+    const attacker = new DatabaseSync(dbPath);
+    try {
+      attacker.prepare("UPDATE runs SET state = 'IDLE', outcome = 'completed' WHERE run_id = 'run-dc09'").run();
+    } finally {
+      attacker.close();
+    }
+
+    const readRow = () => {
+      const ro = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        return ro.prepare("SELECT state, outcome FROM runs WHERE run_id = 'run-dc09'").get() as { state: string; outcome: string | null };
+      } finally {
+        ro.close();
+      }
+    };
+
+    // Verify SQLite is already forced to PAUSED (outcome=NULL) BEFORE inject is invoked
+    let rowAtInject: { state: string; outcome: string | null } | undefined;
+    const inject = vi.fn(async () => { rowAtInject = readRow(); });
+    await host.fireTurnStopping({ id: 'root-dc09', sessionId: 'sess-dc09', inject });
+
+    expect(inject).toHaveBeenCalledTimes(1);
+    expect(inject.mock.calls[0]?.[0]).toContain('[BERRYCODE CONTROL_PLANE_TAMPERED]');
+    expect(rowAtInject).toEqual({ state: 'PAUSED', outcome: null });
+    expect(store.getActiveRun(dir)?.state).toBe('PAUSED');
+    expect(store.getActiveRun(dir)?.outcome).toBeNull();
+    expect(state.pauseReasons.get('run-dc09')).toBe('CONTROL_PLANE_TAMPERED');
+  });
 });
