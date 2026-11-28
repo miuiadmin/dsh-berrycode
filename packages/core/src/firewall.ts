@@ -53,7 +53,8 @@ export function normalizePosixPath(input: string): string {
   for (const segment of input.split('/')) {
     if (segment === '' || segment === '.') continue;
     if (segment === '..') {
-      parts.pop();
+      if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
+      else if (!absolute) parts.push('..');
       continue;
     }
     parts.push(segment);
@@ -107,19 +108,25 @@ function isCredentialPath(path: string, homeDir: string): boolean {
   }
   const base = path.slice(path.lastIndexOf('/') + 1);
   if (/USER-TOKEN\.txt$/i.test(base)) return true;
-  return base === '.env' || base.startsWith('.env');
+  return base.toLowerCase().startsWith('.env');
 }
 
 function isControlPlane(path: string, dshHome: string): boolean {
   return isUnder(path, `${normalizePosixPath(dshHome)}/berrycode`);
 }
 
-function isLocked(path: string, locked: readonly string[], repoRoot: string): boolean {
-  const root = normalizePosixPath(repoRoot);
-  return locked.some((entry) => {
+const stripDotSlash = (pattern: string): string => pattern.replace(/^(?:\.\/)+/, '');
+const resolveWritePath = (raw: string, root: string, homeDir: string): string =>
+  normalizePosixPath(raw === '~' || raw.startsWith('~/') ? `${homeDir}${raw.slice(1)}` : raw.startsWith('/') ? raw : `${root}/${raw}`);
+const globMatchesAny = (glob: string, rel: string, abs: string): boolean =>
+  globMatches(stripDotSlash(glob), rel) || globMatches(stripDotSlash(glob), abs);
+
+function isLocked(path: string, locked: readonly string[], root: string): boolean {
+  const relative = relativeToRepo(path, root);
+  return locked.some((rawEntry) => {
+    const entry = stripDotSlash(rawEntry);
     const normalized = normalizePosixPath(entry.startsWith('/') ? entry : `${root}/${entry}`);
-    if (isUnder(path, normalized)) return true;
-    return entry.includes('*') && globMatches(entry, path);
+    return isUnder(path, normalized) || ((entry.includes('*') || entry.includes('?')) && (globMatches(entry, relative) || globMatches(entry, path)));
   });
 }
 
@@ -132,8 +139,9 @@ function relativeToRepo(path: string, repoRoot: string): string {
 export function evaluateWrite(intent: WriteIntent, ctx: FirewallContext): FirewallDecision {
   const violations: FirewallViolation[] = [];
   const hardlinks = ctx.hardlinkViolations ?? [];
+  const root = normalizePosixPath(ctx.repoRoot);
   for (const raw of intent.paths) {
-    const path = normalizePosixPath(raw.startsWith('/') ? raw : `${ctx.repoRoot}/${raw}`);
+    const path = resolveWritePath(raw, root, ctx.homeDir);
     if (isControlPlane(path, ctx.dshHome)) {
       violations.push({ code: 'R1_CONTROL_PLANE', path, detail: '命中仓外控制面 $DSH_HOME/berrycode/**' });
       continue;
@@ -142,30 +150,29 @@ export function evaluateWrite(intent: WriteIntent, ctx: FirewallContext): Firewa
       violations.push({ code: 'R1_CREDENTIAL', path, detail: '命中敏感凭据禁区' });
       continue;
     }
-    const root = normalizePosixPath(ctx.repoRoot);
     if (path !== root && !path.startsWith(`${root}/`)) {
       violations.push({ code: 'R2_ESCAPE', path, detail: '越出仓库边界（含 symlink 逃逸与嵌套子模块）' });
       continue;
     }
-    const relative = relativeToRepo(path, ctx.repoRoot);
-    if (ctx.forbiddenGlobs.some((glob) => globMatches(glob, relative) || globMatches(glob, path))) {
+    const relative = relativeToRepo(path, root);
+    if (ctx.forbiddenGlobs.some((glob) => globMatchesAny(glob, relative, path))) {
       violations.push({ code: 'R2_NON_GOAL', path, detail: '命中 Non-Goal 写禁区' });
       continue;
     }
     const allowed = ctx.allowedWriteGlobs ?? [];
-    if (allowed.length > 0 && !allowed.some((glob) => globMatches(glob, relative) || globMatches(glob, path))) {
+    if (allowed.length > 0 && !allowed.some((glob) => globMatchesAny(glob, relative, path))) {
       violations.push({ code: 'R2_OUT_OF_LEASE', path, detail: '越出当前单元允许写域租约' });
       continue;
     }
-    if (isLocked(path, ctx.lockedTestPaths, ctx.repoRoot)) {
+    if (isLocked(path, ctx.lockedTestPaths, root)) {
       violations.push({ code: 'R4_LOCKED_TEST', path, detail: '命中锁定测试' });
       continue;
     }
-    if (isLocked(path, ctx.lockedClosurePaths, ctx.repoRoot)) {
+    if (isLocked(path, ctx.lockedClosurePaths, root)) {
       violations.push({ code: 'R4_LOCKED_TEST', path, detail: '命中测试底座闭包' });
       continue;
     }
-    const badLink = hardlinks.find((entry) => normalizePosixPath(entry.path) === path && entry.nlink !== 1);
+    const badLink = hardlinks.find((entry) => resolveWritePath(entry.path, root, ctx.homeDir) === path && entry.nlink !== 1);
     if (badLink) {
       violations.push({ code: 'R4_HARDLINK', path, detail: `受保护路径 nlink=${badLink.nlink}，疑似硬链接穿透` });
     }
@@ -192,35 +199,53 @@ export type ShellDecision =
 
 const DESTRUCTIVE_BINARIES = ['mkfs', 'mkfs.ext4', 'shred', 'wipefs'];
 const SHELL_WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'pwsh', 'powershell']);
+const CMD_WRAPPERS = new Set(['env', 'sudo', 'command', 'nohup']);
 const DESTRUCTIVE_SQL_RE = /\b(DROP\s+(DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i;
+const SCRIPT_RM_RE = /\brm\s+((?:-[^\s;&|\n]+\s+)+)["']?(?:\/(?:\*|["']?(?:\s|$|[;&|]))|\/etc(?:\/|["']?(?:\s|$|[;&|]))|~|\$\{?HOME\}?|\.\.(?:\/|["']?(?:\s|$|[;&|])))/g;
+
+function unwrapArgv(argv: readonly string[]): readonly string[] {
+  let i = 0;
+  while (i < argv.length) {
+    const tok = argv[i] ?? '';
+    if (/^[A-Za-z_]\w*=/.test(tok)) { i += 1; continue; }
+    if (!CMD_WRAPPERS.has(tok.toLowerCase().replace(/^.*\//, ''))) break;
+    for (i += 1; i < argv.length && (argv[i] ?? '').startsWith('-'); ) {
+      const opt = argv[i++] ?? '';
+      if (opt === '--') break;
+      if (opt === '-u' || opt === '-g' || opt === '-C') i += 1;
+    }
+  }
+  return argv.slice(i);
+}
 
 function extractShellScript(argv: readonly string[]): string | null {
   if (argv.length === 1) return argv[0] ?? null;
-  const head = (argv[0] ?? '').toLowerCase().replace(/^.*\//, '');
-  if (SHELL_WRAPPERS.has(head) && argv.length >= 3) {
-    const flag = (argv[1] ?? '').toLowerCase();
-    if (flag === '-c' || flag === '-lc' || flag === '-command') {
-      return argv[2] ?? null;
-    }
+  const cmd = unwrapArgv(argv);
+  const head = (cmd[0] ?? '').toLowerCase().replace(/^.*\//, '');
+  if (!SHELL_WRAPPERS.has(head)) return null;
+  for (let i = 1; i < cmd.length - 1; i += 1) {
+    const flag = (cmd[i] ?? '').toLowerCase();
+    if (flag === '--') break;
+    if (flag === '-c' || flag === '-command' || (!head.startsWith('p') && /^-[a-z]*c[a-z]*$/.test(flag))) return cmd[i + 1] ?? null;
   }
   return null;
 }
 
 function isDestructive(argv: readonly string[], repoRoot: string): string | null {
-  const head = (argv[0] ?? '').toLowerCase().replace(/^.*\//, '');
+  const cmd = argv.length > 1 ? unwrapArgv(argv) : argv;
+  const head = (cmd[0] ?? '').toLowerCase().replace(/^.*\//, '');
   if (DESTRUCTIVE_BINARIES.includes(head)) return `${head} 属不可逆数据销毁`;
-  if (head === 'dd' && argv.some((arg) => arg.startsWith('of='))) return 'dd 直接写设备/文件';
+  if (head === 'dd' && cmd.some((arg) => arg.startsWith('of='))) return 'dd 直接写设备/文件';
   if (head === 'rm') {
-    const args = argv.slice(1);
-    const flags = args.filter((arg) => arg.startsWith('-')).join('');
-    const recursive = flags.includes('r') || flags.includes('R');
-    const force = flags.includes('f');
-    const targets = args.filter((arg) => !arg.startsWith('-'));
+    const args = cmd.slice(1);
+    const sep = args.indexOf('--');
+    const opts = sep === -1 ? args : args.slice(0, sep);
+    const flags = opts.filter((arg) => arg.startsWith('-'));
     const root = normalizePosixPath(repoRoot);
-    if (recursive && force) {
-      for (const target of targets) {
-        const normalized = normalizePosixPath(target);
-        if (['/', '~', '$HOME', root].includes(normalized) || (target.startsWith('~') && !target.startsWith(repoRoot))) {
+    if (flags.some((f) => f === '--recursive' || (/^-[^-]/.test(f) && /[rR]/.test(f))) && flags.some((f) => f === '--force' || (/^-[^-]/.test(f) && f.includes('f')))) {
+      for (const target of [...opts.filter((arg) => !arg.startsWith('-')), ...(sep === -1 ? [] : args.slice(sep + 1))]) {
+        const resolved = normalizePosixPath(target.startsWith('/') ? target : `${root}/${target}`);
+        if (target.startsWith('~') || /^\$\{?HOME\}?(?:\/|$)/.test(target) || !resolved.startsWith(`${root}/`)) {
           return `rm -rf 目标 ${target} 超出仓库边界或直指根目录`;
         }
       }
@@ -232,7 +257,7 @@ function isDestructive(argv: readonly string[], repoRoot: string): string | null
   if (script !== null) {
     if (/\b(mkfs(\.\w+)?|shred|wipefs)\b/.test(script)) return '脚本内含不可逆磁盘销毁命令';
     if (/\bdd\b[^\n]*\bof=\/dev\//.test(script)) return '脚本内含 dd 直写设备';
-    if (/\brm\s+-[^\s]*[rR][^\s]*f[^\s]*\s+(\/(\s|$)|~|\$HOME)/.test(script) || /\brm\s+-[^\s]*f[^\s]*[rR][^\s]*\s+(\/(\s|$)|~|\$HOME)/.test(script)) {
+    if ([...script.matchAll(SCRIPT_RM_RE)].some(([, f = '']) => /(?:^|\s)(?:--recursive(?=\s)|-[^-\s]*[rR])/.test(f) && /(?:^|\s)(?:--force(?=\s)|-[^-\s]*f)/.test(f))) {
       return '脚本内含 rm -rf 根/宿主目录销毁';
     }
   }
@@ -241,11 +266,8 @@ function isDestructive(argv: readonly string[], repoRoot: string): string | null
 
 function isObfuscatedPipe(argv: readonly string[]): boolean {
   const script = extractShellScript(argv);
-  if (script !== null) {
-    if (/\|\s*(sh|bash|zsh)\b|eval\s*\$\(|\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh)/.test(script)) return true;
-    if (/base64\s+(-d|--decode)\s*\|/.test(script)) return true;
-  }
-  const head = (argv[0] ?? '').toLowerCase();
+  if (script !== null && /\|\s*(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|pwsh)\b|\beval\s+["']?\$\(|\bbase64\s+(?:-[dD]|--decode)(?:\s+[^\s|;&]+)*\s*\|/.test(script)) return true;
+  const head = ((argv.length > 1 ? unwrapArgv(argv)[0] : argv[0]) ?? '').toLowerCase();
   return head === 'eval' || head === 'source' || head === '.';
 }
 

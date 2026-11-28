@@ -206,6 +206,7 @@ export interface RunSnapshot {
   readonly maxRemediationRounds: number;
   readonly lastAssessEpoch: number | null;
   readonly lastAssessVerdict: AssessVerdict | null;
+  readonly duplicateGapDetected?: boolean;
   readonly budget: BudgetSnapshot;
   readonly requirements: readonly RequirementRecord[];
   readonly units: readonly WorkUnitRecord[];
@@ -242,7 +243,13 @@ export interface AssessmentAuditReport {
   readonly requirementAudit: readonly RequirementAuditItem[];
   readonly evidenceAudit?: {
     readonly allOraclesProvenAndFresh?: boolean;
+    readonly antiSlopClean?: boolean;
     readonly blockingFindings?: readonly string[];
+  };
+  readonly architectureHealth?: {
+    readonly status?: 'CLEAN' | 'WATCH' | 'DEGRADED';
+    readonly entropyRisks?: readonly string[];
+    readonly duplicatePrimitives?: readonly string[];
   };
   readonly planMandatedDefects?: readonly string[];
   readonly remediationTasks?: readonly { readonly title: string; readonly reqIds: readonly string[] }[];

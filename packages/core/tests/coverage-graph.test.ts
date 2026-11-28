@@ -161,13 +161,13 @@ describe('isDocOrConfigGlob & isPureDocOrConfigUnit', () => {
       'app.ini',
       'fixtures/data.csv',
       'docs/ARCHITECTURE.md',
-      'docs/sub/anything-without-ext',
+      'docs/**/*.md',
       '!docs/foo.md',
       '  ./docs/guide.md  ',
       '.agents/plans/core/design.md',
-      '.agents/tools/check-docs.mjs',
-      '.claude/skills/example',
-      '.codex/config',
+      '.agents/notes/*.md',
+      '.claude/settings.json',
+      '.codex/config.toml',
       'CLAUDE.md',
       'AGENTS.md',
     ];
@@ -176,8 +176,8 @@ describe('isDocOrConfigGlob & isPureDocOrConfigUnit', () => {
     }
   });
 
-  it('rejects source code globs and empty patterns', () => {
-    const codeOrEmptyGlobs = [
+  it('rejects source code globs, empty patterns, path traversal, bare prefixes/wildcards, and executable extensions under doc dirs (L0-06)', () => {
+    const rejectedGlobs = [
       '',
       '   ',
       '!',
@@ -190,8 +190,37 @@ describe('isDocOrConfigGlob & isPureDocOrConfigUnit', () => {
       'Makefile',
       '!src/app.ts',
       './src/index.js',
+      // L0-06: path traversal segments
+      '..',
+      '../README.md',
+      './../docs/guide.md',
+      '!../docs/guide.md',
+      'docs/../src/app.ts',
+      'docs/../README.md',
+      'docs/..\\README.md',
+      // L0-06: bare directory prefixes, wildcards, and extensionless paths
+      'docs/',
+      '.agents/',
+      '.claude/',
+      '.codex/',
+      'docs/**',
+      '.agents/**',
+      'docs/*',
+      'docs/sub/anything-without-ext',
+      '.claude/skills/example',
+      '.codex/config',
+      // L0-06: executable extensions inside doc/config directories
+      'docs/evil.ts',
+      'docs/comp.tsx',
+      'docs/run.js',
+      '.agents/tools/check-docs.mjs',
+      'docs/helper.cjs',
+      '.agents/script.py',
+      'docs/deploy.sh',
+      'docs/main.go',
+      'docs/lib.rs',
     ];
-    for (const pattern of codeOrEmptyGlobs) {
+    for (const pattern of rejectedGlobs) {
       expect(isDocOrConfigGlob(pattern), `expected false for ${JSON.stringify(pattern)}`).toBe(false);
     }
   });
@@ -202,10 +231,26 @@ describe('isDocOrConfigGlob & isPureDocOrConfigUnit', () => {
       isPureDocOrConfigUnit(
         makeUnit({
           unitId: 'u-doc',
-          allowedWriteGlobs: ['./README.md', 'docs/**', '.agents/notes/*.md', 'package.json', '!docs/foo.md'],
+          allowedWriteGlobs: ['./README.md', 'docs/**/*.md', '.agents/notes/*.md', 'package.json', '!docs/foo.md'],
         }),
       ),
     ).toBe(true);
+    expect(
+      isPureDocOrConfigUnit(
+        makeUnit({
+          unitId: 'u-doc-wildcard',
+          allowedWriteGlobs: ['docs/**'],
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isPureDocOrConfigUnit(
+        makeUnit({
+          unitId: 'u-doc-traversal',
+          allowedWriteGlobs: ['docs/../README.md'],
+        }),
+      ),
+    ).toBe(false);
     expect(
       isPureDocOrConfigUnit(
         makeUnit({
@@ -319,7 +364,7 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
     expect(lockPlanGaps(mixedSnapshot).map((g) => g.code)).toEqual(['REQ_WITHOUT_BEHAVIORAL_ORACLE']);
   });
 
-  it('ignores NG, superseded, and waived requirements', () => {
+  it('ignores NG, superseded, and waived requirements in auditTargets and rejects empty active set in lockPlanGaps (L0-04)', () => {
     const snapshot = makeSnapshot({
       requirements: [
         makeReq({ reqId: 'NG-1', kind: 'NG', status: 'active' }),
@@ -334,24 +379,36 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
 
     expect(auditTargets(snapshot)).toEqual([]);
     expect(computeRequirementCoverage(snapshot)).toEqual([]);
-    expect(lockPlanGaps(snapshot)).toEqual([]);
+    expect(lockPlanGaps(snapshot)).toEqual([
+      { code: 'NO_ACTIVE_REQUIREMENTS', detail: '无活跃需求，空集禁止锁盘' },
+    ]);
+    expect(lockPlanGaps(makeSnapshot())).toEqual([
+      { code: 'NO_ACTIVE_REQUIREMENTS', detail: '无活跃需求，空集禁止锁盘' },
+    ]);
+  });
+
+  const baseActivePlan = () => ({
+    requirements: [makeReq({ reqId: 'REQ-BASE' })],
+    units: [makeUnit({ unitId: 'u-base', reqIds: ['REQ-BASE'] })],
+    oracles: [makeOracle({ oracleId: 'o-base', kind: 'unit', reqIds: ['REQ-BASE'] })],
   });
 
   it('enforces T3_NOT_CLARIFIED when tier >= 3 and ultracodeClarified is false', () => {
-    const t3Unclarified = makeSnapshot({ tier: 3, ultracodeClarified: false });
+    const t3Unclarified = makeSnapshot({ ...baseActivePlan(), tier: 3, ultracodeClarified: false });
     expect(lockPlanGaps(t3Unclarified).map((g) => g.code)).toEqual(['T3_NOT_CLARIFIED']);
 
-    const t3Clarified = makeSnapshot({ tier: 3, ultracodeClarified: true });
+    const t3Clarified = makeSnapshot({ ...baseActivePlan(), tier: 3, ultracodeClarified: true });
     expect(lockPlanGaps(t3Clarified)).toEqual([]);
 
-    const t2Unclarified = makeSnapshot({ tier: 2, ultracodeClarified: false });
+    const t2Unclarified = makeSnapshot({ ...baseActivePlan(), tier: 2, ultracodeClarified: false });
     expect(lockPlanGaps(t2Unclarified)).toEqual([]);
   });
 
   it('checks CURRENT_SLICE_IS_SKETCH against the lowest-seq live non-done slice', () => {
     const sketchCurrent = makeSnapshot({
+      ...baseActivePlan(),
       units: [
-        makeUnit({ unitId: 's0', kind: 'slice', seq: 0, status: 'done', isSketch: false }),
+        makeUnit({ unitId: 's0', kind: 'slice', seq: 0, status: 'done', isSketch: false, reqIds: ['REQ-BASE'] }),
         makeUnit({ unitId: 's1', kind: 'slice', seq: 1, status: 'retired', isSketch: false }),
         makeUnit({ unitId: 's3', kind: 'slice', seq: 3, status: 'sketch', isSketch: true }),
         makeUnit({ unitId: 's2', kind: 'slice', seq: 2, status: 'sketch', isSketch: true }),
@@ -362,8 +419,9 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
 
     // Current slice refined while a future slice remains a sketch -> passes.
     const futureSketchOnly = makeSnapshot({
+      ...baseActivePlan(),
       units: [
-        makeUnit({ unitId: 's1', kind: 'slice', seq: 1, status: 'pending', isSketch: false }),
+        makeUnit({ unitId: 's1', kind: 'slice', seq: 1, status: 'pending', isSketch: false, reqIds: ['REQ-BASE'] }),
         makeUnit({ unitId: 's2', kind: 'slice', seq: 2, status: 'sketch', isSketch: true }),
       ],
     });
@@ -371,8 +429,9 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
     expect(lockPlanGaps(futureSketchOnly)).toEqual([]);
   });
 
-  it('enforces SKETCH_REQ_SUPERSET_VIOLATION when a refined unit drops any sketchReqIds entry', () => {
+  it('enforces SKETCH_REQ_SUPERSET_VIOLATION for active sketchReqIds while skipping retired units and inactive reqs (L0-09)', () => {
     const dropped = makeSnapshot({
+      requirements: [makeReq({ reqId: 'REQ-1' }), makeReq({ reqId: 'REQ-2' }), makeReq({ reqId: 'REQ-3' })],
       units: [
         makeUnit({
           unitId: 'u1',
@@ -380,7 +439,9 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
           sketchReqIds: ['REQ-1', 'REQ-2'],
           reqIds: ['REQ-1', 'REQ-3'],
         }),
+        makeUnit({ unitId: 'u2', reqIds: ['REQ-2'] }),
       ],
+      oracles: [makeOracle({ oracleId: 'o1', kind: 'unit', reqIds: ['REQ-1', 'REQ-2', 'REQ-3'] })],
     });
     const gaps = lockPlanGaps(dropped);
     expect(gaps.map((g) => g.code)).toEqual(['SKETCH_REQ_SUPERSET_VIOLATION']);
@@ -388,6 +449,7 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
 
     // Superset passes; unrefined sketch is not checked for superset violation.
     const validSuperset = makeSnapshot({
+      requirements: [makeReq({ reqId: 'REQ-1' }), makeReq({ reqId: 'REQ-2' }), makeReq({ reqId: 'REQ-3' })],
       units: [
         makeUnit({
           unitId: 'u1',
@@ -402,44 +464,78 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
           reqIds: [],
         }),
       ],
+      oracles: [makeOracle({ oracleId: 'o1', kind: 'unit', reqIds: ['REQ-1', 'REQ-2', 'REQ-3'] })],
     });
     expect(lockPlanGaps(validSuperset)).toEqual([]);
+
+    // L0-09: retired unit and superseded/waived sketchReqIds do not trigger SKETCH_REQ_SUPERSET_VIOLATION.
+    const amendedAndRetired = makeSnapshot({
+      requirements: [
+        makeReq({ reqId: 'REQ-1', status: 'active' }),
+        makeReq({ reqId: 'REQ-SUP', status: 'superseded' }),
+        makeReq({ reqId: 'REQ-WAIV', status: 'waived' }),
+      ],
+      units: [
+        makeUnit({
+          unitId: 'u-live',
+          isSketch: false,
+          sketchReqIds: ['REQ-1', 'REQ-SUP', 'REQ-WAIV'],
+          reqIds: ['REQ-1'],
+        }),
+        makeUnit({
+          unitId: 'u-retired',
+          status: 'retired',
+          isSketch: false,
+          sketchReqIds: ['REQ-1', 'REQ-SUP'],
+          reqIds: [],
+        }),
+      ],
+      oracles: [makeOracle({ oracleId: 'o1', kind: 'unit', reqIds: ['REQ-1'] })],
+    });
+    expect(lockPlanGaps(amendedAndRetired)).toEqual([]);
   });
 
   it('detects dependency cycles (2-node cycle and self-loop), passes DAGs, and ignores retired units', () => {
+    const reqs = [makeReq({ reqId: 'REQ-1' })];
+    const oracles = [makeOracle({ oracleId: 'o1', kind: 'unit', reqIds: ['REQ-1'] })];
+
     // Acyclic diamond DAG + unknown external dep reference
     const dagUnits = [
-      makeUnit({ unitId: 'u1', dependsOn: ['non-existent-id'] }),
+      makeUnit({ unitId: 'u1', reqIds: ['REQ-1'], dependsOn: ['non-existent-id'] }),
       makeUnit({ unitId: 'u2', dependsOn: ['u1'] }),
       makeUnit({ unitId: 'u3', dependsOn: ['u1'] }),
       makeUnit({ unitId: 'u4', dependsOn: ['u2', 'u3'] }),
     ];
     expect(findDependencyCycles(dagUnits)).toEqual([]);
-    expect(lockPlanGaps(makeSnapshot({ units: dagUnits }))).toEqual([]);
+    expect(lockPlanGaps(makeSnapshot({ requirements: reqs, units: dagUnits, oracles }))).toEqual([]);
 
     // 2-node cycle (plus a downstream node blocked by the cycle)
     const twoNodeCycle = [
-      makeUnit({ unitId: 'u1', dependsOn: ['u2'] }),
+      makeUnit({ unitId: 'u1', reqIds: ['REQ-1'], dependsOn: ['u2'] }),
       makeUnit({ unitId: 'u2', dependsOn: ['u1'] }),
       makeUnit({ unitId: 'u3', dependsOn: ['u2'] }),
       makeUnit({ unitId: 'u0', dependsOn: [] }),
     ];
     expect(findDependencyCycles(twoNodeCycle)).toEqual(['u1', 'u2', 'u3']);
-    expect(lockPlanGaps(makeSnapshot({ units: twoNodeCycle })).map((g) => g.code)).toEqual(['DEPENDENCY_CYCLE']);
+    expect(lockPlanGaps(makeSnapshot({ requirements: reqs, units: twoNodeCycle, oracles })).map((g) => g.code)).toEqual([
+      'DEPENDENCY_CYCLE',
+    ]);
 
     // Self-loop: u1 depends on u1
-    const selfLoop = [makeUnit({ unitId: 'u1', dependsOn: ['u1'] })];
+    const selfLoop = [makeUnit({ unitId: 'u1', reqIds: ['REQ-1'], dependsOn: ['u1'] })];
     expect(findDependencyCycles(selfLoop)).toEqual(['u1']);
-    expect(lockPlanGaps(makeSnapshot({ units: selfLoop })).map((g) => g.code)).toEqual(['DEPENDENCY_CYCLE']);
+    expect(lockPlanGaps(makeSnapshot({ requirements: reqs, units: selfLoop, oracles })).map((g) => g.code)).toEqual([
+      'DEPENDENCY_CYCLE',
+    ]);
 
     // Retired units are ignored even if they form or participate in cycles
     const retiredCycle = [
-      makeUnit({ unitId: 'u1', dependsOn: ['u2'], status: 'pending' }),
+      makeUnit({ unitId: 'u1', reqIds: ['REQ-1'], dependsOn: ['u2'], status: 'pending' }),
       makeUnit({ unitId: 'u2', dependsOn: ['u1'], status: 'retired' }),
       makeUnit({ unitId: 'u3', dependsOn: ['u3'], status: 'retired' }),
     ];
     expect(findDependencyCycles(retiredCycle)).toEqual([]);
-    expect(lockPlanGaps(makeSnapshot({ units: retiredCycle }))).toEqual([]);
+    expect(lockPlanGaps(makeSnapshot({ requirements: reqs, units: retiredCycle, oracles }))).toEqual([]);
   });
 });
 
@@ -564,6 +660,90 @@ describe('computeInvariants', () => {
       expect(report.allClosed).toBe(false);
     }
   });
+
+  it('fails I1 on empty active requirement set (L0-04)', () => {
+    const emptyReport = computeInvariants(makeSnapshot({ requirements: [], units: [], oracles: [] }));
+    expect(emptyReport.i1RequirementToProof).toBe(false);
+    expect(emptyReport.allClosed).toBe(false);
+
+    const onlyInactiveOrNg = computeInvariants(
+      makeSnapshot({
+        requirements: [
+          makeReq({ reqId: 'NG-1', kind: 'NG', status: 'active' }),
+          makeReq({ reqId: 'REQ-OLD', kind: 'REQ', status: 'superseded' }),
+          makeReq({ reqId: 'REQ-WAIV', kind: 'REQ', status: 'waived' }),
+        ],
+      }),
+    );
+    expect(onlyInactiveOrNg.i1RequirementToProof).toBe(false);
+    expect(onlyInactiveOrNg.allClosed).toBe(false);
+  });
+
+  it('blocks I1 when non-retired NG oracle or empty-reqIds nongoal_guard/cross_exam is failed or stale (L0-03)', () => {
+    const base = closedSnapshot();
+
+    // Failed nongoal_guard bound to active NG-1
+    const failedNg = computeInvariants(
+      closedSnapshot({
+        oracles: [
+          ...base.oracles,
+          makeOracle({ oracleId: 'o-ng', kind: 'nongoal_guard', reqIds: ['NG-1'], proofStatus: 'failed', dirtyEpoch: 2, provenEpoch: 2 }),
+        ],
+      }),
+    );
+    expect(failedNg.i1RequirementToProof).toBe(false);
+    expect(failedNg.allClosed).toBe(false);
+
+    // Stale nongoal_guard with empty reqIds
+    const staleEmptyNg = computeInvariants(
+      closedSnapshot({
+        oracles: [
+          ...base.oracles,
+          makeOracle({ oracleId: 'o-ng-empty', kind: 'nongoal_guard', reqIds: [], proofStatus: 'proven', dirtyEpoch: 5, provenEpoch: 4 }),
+        ],
+      }),
+    );
+    expect(staleEmptyNg.i1RequirementToProof).toBe(false);
+    expect(staleEmptyNg.allClosed).toBe(false);
+
+    // Failed cross_exam with empty reqIds
+    const failedCrossExam = computeInvariants(
+      closedSnapshot({
+        oracles: [
+          ...base.oracles,
+          makeOracle({ oracleId: 'o-ce', kind: 'cross_exam', reqIds: [], proofStatus: 'unverified', dirtyEpoch: 1, provenEpoch: null }),
+        ],
+      }),
+    );
+    expect(failedCrossExam.i1RequirementToProof).toBe(false);
+    expect(failedCrossExam.allClosed).toBe(false);
+
+    // Failed non-retired static oracle bound to active NG-1
+    const failedNgStatic = computeInvariants(
+      closedSnapshot({
+        oracles: [
+          ...base.oracles,
+          makeOracle({ oracleId: 'o-ng-static', kind: 'static', reqIds: ['NG-1'], proofStatus: 'failed', dirtyEpoch: 1, provenEpoch: null }),
+        ],
+      }),
+    );
+    expect(failedNgStatic.i1RequirementToProof).toBe(false);
+
+    // Proven & fresh nongoal_guard/cross_exam plus retired guard and superseded-only oracle -> passes
+    const greenWithGuards = computeInvariants(
+      closedSnapshot({
+        oracles: [
+          ...base.oracles,
+          makeOracle({ oracleId: 'o-ng-ok', kind: 'nongoal_guard', reqIds: ['NG-1'], proofStatus: 'proven', dirtyEpoch: 2, provenEpoch: 2 }),
+          makeOracle({ oracleId: 'o-ce-ok', kind: 'cross_exam', reqIds: [], proofStatus: 'proven', dirtyEpoch: 2, provenEpoch: 3 }),
+          makeOracle({ oracleId: 'o-ng-ret', kind: 'nongoal_guard', reqIds: [], proofStatus: 'retired', dirtyEpoch: 9, provenEpoch: null }),
+          makeOracle({ oracleId: 'o-old', kind: 'unit', reqIds: ['REQ-OLD'], proofStatus: 'failed', dirtyEpoch: 9, provenEpoch: null }),
+        ],
+      }),
+    );
+    expect(greenWithGuards.i1RequirementToProof).toBe(true);
+    expect(greenWithGuards.allClosed).toBe(true);
+  });
 });
 
 describe('verifyAssessmentTruth (P3 anti-shell)', () => {
@@ -603,11 +783,21 @@ describe('verifyAssessmentTruth (P3 anti-shell)', () => {
     expect(result.uncoveredReqIds).toEqual(['REQ-1', 'EDGE-1']);
     expect(result.blockingGaps.length).toBeGreaterThanOrEqual(2);
 
-    // Even with zero active reqs, an empty requirementAudit array is rejected as a shell audit.
+    // Even with zero active reqs, an empty requirementAudit array is rejected as a shell audit (L0-04).
     const emptyReqsResult = verifyAssessmentTruth([], [], makeReport({ requirementAudit: [] }));
     expect(emptyReqsResult.verdict).toBe('REMEDIATION_REQUIRED');
     expect(emptyReqsResult.overridden).toBe(true);
-    expect(emptyReqsResult.blockingGaps).toHaveLength(1);
+    expect(emptyReqsResult.blockingGaps.length).toBeGreaterThanOrEqual(2);
+
+    // L0-04: dummy requirementAudit entries cannot pass when there are zero active audited requirements.
+    const dummyWithZeroTargets = verifyAssessmentTruth(
+      [makeReq({ reqId: 'NG-1', kind: 'NG' }), makeReq({ reqId: 'REQ-WAIVED', status: 'waived' })],
+      [],
+      makeReport({ requirementAudit: [makeAuditItem({ reqId: 'DUMMY-1', status: 'VERIFIED_100' })] }),
+    );
+    expect(dummyWithZeroTargets.verdict).toBe('REMEDIATION_REQUIRED');
+    expect(dummyWithZeroTargets.overridden).toBe(true);
+    expect(dummyWithZeroTargets.blockingGaps.length).toBeGreaterThanOrEqual(1);
   });
 
   it('overrides verdict when an active reqId is missing from requirementAudit', () => {
@@ -667,18 +857,131 @@ describe('verifyAssessmentTruth (P3 anti-shell)', () => {
     expect(stale.overridden).toBe(true);
     expect(stale.blockingGaps.some((g) => g.includes('o1'))).toBe(true);
 
-    // Retired oracle & oracle bound only to NG/waived req are ignored
-    const retiredAndUnbound = verifyAssessmentTruth(
+    // Retired oracle & non-guard oracle bound only to waived/inactive req are ignored
+    const retiredAndWaivedOnly = verifyAssessmentTruth(
       baseReqs,
       [
         ...baseOracles,
         makeOracle({ oracleId: 'o-retired', reqIds: ['REQ-1'], proofStatus: 'retired', dirtyEpoch: 9, provenEpoch: 1 }),
-        makeOracle({ oracleId: 'o-ng', reqIds: ['NG-1', 'REQ-WAIVED'], proofStatus: 'failed', dirtyEpoch: 9, provenEpoch: null }),
+        makeOracle({ oracleId: 'o-retired-ng', kind: 'nongoal_guard', reqIds: [], proofStatus: 'retired', dirtyEpoch: 9, provenEpoch: null }),
+        makeOracle({ oracleId: 'o-waived', kind: 'unit', reqIds: ['REQ-WAIVED'], proofStatus: 'failed', dirtyEpoch: 9, provenEpoch: null }),
       ],
       makeReport({ requirementAudit: cleanAudit }),
     );
-    expect(retiredAndUnbound.verdict).toBe('READY_FOR_100PCT_CLOSEOUT');
-    expect(retiredAndUnbound.overridden).toBe(false);
+    expect(retiredAndWaivedOnly.verdict).toBe('READY_FOR_100PCT_CLOSEOUT');
+    expect(retiredAndWaivedOnly.overridden).toBe(false);
+
+    // L0-03: non-retired oracle bound to active NG, or nongoal_guard/cross_exam with empty reqIds, forces REMEDIATION_REQUIRED
+    const failedNgOracle = verifyAssessmentTruth(
+      baseReqs,
+      [
+        ...baseOracles,
+        makeOracle({ oracleId: 'o-ng', kind: 'nongoal_guard', reqIds: ['NG-1'], proofStatus: 'failed', dirtyEpoch: 9, provenEpoch: null }),
+      ],
+      makeReport({ requirementAudit: cleanAudit }),
+    );
+    expect(failedNgOracle.verdict).toBe('REMEDIATION_REQUIRED');
+    expect(failedNgOracle.overridden).toBe(true);
+    expect(failedNgOracle.blockingGaps.some((g) => g.includes('o-ng'))).toBe(true);
+
+    const staleEmptyNg = verifyAssessmentTruth(
+      baseReqs,
+      [
+        ...baseOracles,
+        makeOracle({ oracleId: 'o-ng-empty', kind: 'nongoal_guard', reqIds: [], proofStatus: 'proven', dirtyEpoch: 5, provenEpoch: 4 }),
+      ],
+      makeReport({ requirementAudit: cleanAudit }),
+    );
+    expect(staleEmptyNg.verdict).toBe('REMEDIATION_REQUIRED');
+    expect(staleEmptyNg.overridden).toBe(true);
+    expect(staleEmptyNg.blockingGaps.some((g) => g.includes('o-ng-empty'))).toBe(true);
+
+    const unprovenCrossExam = verifyAssessmentTruth(
+      baseReqs,
+      [
+        ...baseOracles,
+        makeOracle({ oracleId: 'o-ce-empty', kind: 'cross_exam', reqIds: [], proofStatus: 'unverified', dirtyEpoch: 1, provenEpoch: null }),
+      ],
+      makeReport({ requirementAudit: cleanAudit }),
+    );
+    expect(unprovenCrossExam.verdict).toBe('REMEDIATION_REQUIRED');
+    expect(unprovenCrossExam.overridden).toBe(true);
+    expect(unprovenCrossExam.blockingGaps.some((g) => g.includes('o-ce-empty'))).toBe(true);
+
+    // Active NG bound to a non-guard oracle also blocks closeout if failed
+    const failedNgStatic = verifyAssessmentTruth(
+      baseReqs,
+      [
+        ...baseOracles,
+        makeOracle({ oracleId: 'o-ng-static', kind: 'static', reqIds: ['NG-1'], proofStatus: 'failed', dirtyEpoch: 2, provenEpoch: null }),
+      ],
+      makeReport({ requirementAudit: cleanAudit }),
+    );
+    expect(failedNgStatic.verdict).toBe('REMEDIATION_REQUIRED');
+    expect(failedNgStatic.overridden).toBe(true);
+    expect(failedNgStatic.blockingGaps.some((g) => g.includes('o-ng-static'))).toBe(true);
+  });
+
+  it('flags antiSlopClean=false and architectureHealth=DEGRADED, and preserves PAUSE_FOR_HUMAN (L0-05)', () => {
+    const slopFailed = verifyAssessmentTruth(
+      baseReqs,
+      baseOracles,
+      makeReport({
+        requirementAudit: cleanAudit,
+        evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: false, blockingFindings: [] },
+      }),
+    );
+    expect(slopFailed.verdict).toBe('REMEDIATION_REQUIRED');
+    expect(slopFailed.overridden).toBe(true);
+    expect(slopFailed.blockingGaps.length).toBeGreaterThanOrEqual(1);
+
+    const degradedArch = verifyAssessmentTruth(
+      baseReqs,
+      baseOracles,
+      makeReport({
+        requirementAudit: cleanAudit,
+        architectureHealth: {
+          status: 'DEGRADED',
+          entropyRisks: ['god module'],
+          duplicatePrimitives: ['hash'],
+        },
+      }),
+    );
+    expect(degradedArch.verdict).toBe('REMEDIATION_REQUIRED');
+    expect(degradedArch.overridden).toBe(true);
+    expect(degradedArch.blockingGaps.some((g) => g.includes('DEGRADED'))).toBe(true);
+
+    const watchArch = verifyAssessmentTruth(
+      baseReqs,
+      baseOracles,
+      makeReport({
+        requirementAudit: cleanAudit,
+        evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
+        architectureHealth: { status: 'WATCH', entropyRisks: ['minor'] },
+      }),
+    );
+    expect(watchArch.verdict).toBe('READY_FOR_100PCT_CLOSEOUT');
+    expect(watchArch.overridden).toBe(false);
+
+    // PAUSE_FOR_HUMAN must NOT be downgraded to REMEDIATION_REQUIRED even when blockingGaps are present.
+    const paused = verifyAssessmentTruth(
+      baseReqs,
+      baseOracles,
+      makeReport({
+        verdict: 'PAUSE_FOR_HUMAN',
+        requirementAudit: [makeAuditItem({ reqId: 'REQ-1', status: 'PARTIAL', gap: 'needs decision' })],
+        evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: false, blockingFindings: [] },
+        architectureHealth: { status: 'DEGRADED' },
+      }),
+    );
+    expect(paused.verdict).toBe('PAUSE_FOR_HUMAN');
+    expect(paused.declaredVerdict).toBe('PAUSE_FOR_HUMAN');
+    expect(paused.overridden).toBe(false);
+    expect(paused.blockingGaps.length).toBeGreaterThanOrEqual(3);
+
+    // Verify optional duplicateGapDetected field on RunSnapshot type
+    const snapWithDup = makeSnapshot({ duplicateGapDetected: true });
+    expect(snapWithDup.duplicateGapDetected).toBe(true);
   });
 
   it('overrides verdict when evidenceAudit flags issues, or planMandatedDefects / remediationTasks are non-empty', () => {

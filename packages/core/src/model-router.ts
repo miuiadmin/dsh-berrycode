@@ -17,10 +17,11 @@ export interface RouteInput {
 /** 高危路径：触及即锁死旗舰档。 */
 export const HIGH_RISK_SEGMENTS: readonly string[] = ['auth', 'crypto', 'payment', 'migration', 'firewall', 'fsm', 'sqlite'];
 
-const HIGH_RISK_RE = /(?:^|[/._-])(auth|crypto|payment|migrations?|firewall|fsm|sqlite)(?:[/._-]|$)/i;
+const HIGH_RISK_RE = /(?:^|[/._-])(auth|crypto|payments?|migrations?|firewall|fsm|sqlite)(?:[/._-]|$)/i;
 
 export function isHighRiskPath(path: string): boolean {
-  return HIGH_RISK_RE.test(path.replace(/\\/g, '/'));
+  const normalized = path.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2');
+  return HIGH_RISK_RE.test(normalized);
 }
 
 function roleFor(phase: TaskPhase, mechanical: boolean): ModelRouteDecision['role'] {
@@ -49,16 +50,17 @@ export function routeModelForTask(input: RouteInput): ModelRouteDecision {
   const reasonParts: string[] = [`phase=${input.phase}`];
   if (highRisk) reasonParts.push('触及高危路径');
   if (input.phase === 'firefighting') reasonParts.push('R2 救火');
-  if (input.mechanical && input.economyMechanical === true) reasonParts.push('经济档下放');
-  if (input.availableFamilies <= 1) reasonParts.push('单模型环境降级 inherit');
 
   if (input.availableFamilies <= 1) {
+    reasonParts.push('单模型环境降级 inherit');
     return { role, selection: 'inherit', preferOrthogonalFamily: false, reason: reasonParts.join(' · ') };
   }
   if (frontierLocked) {
-    return { role, selection: 'frontier', preferOrthogonalFamily: input.phase === 'firefighting' || input.phase === 'assessment', reason: reasonParts.join(' · ') };
+    const lockedRole = input.phase === 'execution' && highRisk ? 'implementer_high' : role;
+    return { role: lockedRole, selection: 'frontier', preferOrthogonalFamily: input.phase === 'firefighting' || input.phase === 'assessment', reason: reasonParts.join(' · ') };
   }
   if (input.mechanical && input.economyMechanical === true) {
+    reasonParts.push('经济档下放');
     return { role: 'implementer_eco', selection: 'fast', preferOrthogonalFamily: false, reason: reasonParts.join(' · ') };
   }
   return { role, selection: 'standard', preferOrthogonalFamily: false, reason: reasonParts.join(' · ') };

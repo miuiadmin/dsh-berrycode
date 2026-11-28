@@ -64,7 +64,7 @@ function pauseJustified(snapshot: RunSnapshot, reason: PauseReason): string | nu
   }
   if (
     reason === 'REMEDIATION_LIMIT_REACHED' &&
-    snapshot.remediationRounds < snapshot.maxRemediationRounds
+    !(snapshot.duplicateGapDetected === true || snapshot.remediationRounds >= snapshot.maxRemediationRounds)
   ) {
     return `REMEDIATION_LIMIT_REACHED 未达上限（${snapshot.remediationRounds}/${snapshot.maxRemediationRounds}）`;
   }
@@ -127,12 +127,15 @@ function transitionGuarded(snapshot: RunSnapshot, event: RunEvent): TransitionRe
       return accept(event, 'EXECUTING', 'PAUSED', null);
     }
     case 'retry_or_advance': {
+      const active = snapshot.units.find((unit) => unit.unitId === snapshot.activeUnitId);
       if (event.mode === 'advance') {
+        if (snapshot.activeUnitId !== null && active?.status !== 'done') {
+          return reject('GUARD_BLOCKED', '当前活跃单元不存在或未完成，advance 不成立');
+        }
         const hasNext = snapshot.units.some((unit) => unit.status === 'pending');
         if (!hasNext) return reject('GUARD_BLOCKED', '无下一待办单元，advance 不成立');
         return accept(event, 'VERIFYING', 'EXECUTING', null);
       }
-      const active = snapshot.units.find((unit) => unit.unitId === snapshot.activeUnitId);
       if (!active) return reject('GUARD_BLOCKED', 'retry 需要活跃单元');
       if (active.retryRung >= 3) {
         return reject('GUARD_BLOCKED', 'retry_rung 已达 3，应走 breaker_or_redline 熔断');

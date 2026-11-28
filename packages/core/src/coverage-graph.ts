@@ -19,15 +19,14 @@ const AUDITED_REQ_KINDS: readonly string[] = ['REQ', 'EDGE', 'AMD', 'CLAR'];
 const BEHAVIORAL_ORACLE_KINDS: readonly string[] = ['unit', 'integration'];
 
 const DOC_CONFIG_EXTENSIONS = ['.md', '.mdx', '.json', '.yaml', '.yml', '.toml', '.txt', '.ini', '.csv'];
-const DOC_CONFIG_PREFIXES = ['docs/', '.agents/', '.claude/', '.codex/', 'CLAUDE.md', 'AGENTS.md'];
 export const GENESIS_HASH = '0'.repeat(64);
 
 export function isDocOrConfigGlob(pattern: string): boolean {
   let p = pattern.trim();
-  if (p.startsWith('!')) p = p.slice(1);
+  if (p.startsWith('!')) p = p.slice(1).trim();
   if (p.startsWith('./')) p = p.slice(2);
-  if (p === '') return false;
-  if (DOC_CONFIG_PREFIXES.some((prefix) => p === prefix || p.startsWith(prefix))) return true;
+  if (p === '' || p.split(/[\\/]/).includes('..')) return false;
+  if (p === 'AGENTS.md' || p === 'CLAUDE.md') return true;
   const lower = p.toLowerCase();
   return DOC_CONFIG_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
@@ -55,6 +54,11 @@ function isLiveUnit(unit: WorkUnitRecord): boolean {
 function isLiveOracle(oracle: OracleRecord): boolean {
   return oracle.proofStatus !== 'retired';
 }
+
+const activeReqIds = (reqs: readonly RequirementRecord[]): Set<string> =>
+  new Set(reqs.filter((r) => r.status === 'active').map((r) => r.reqId));
+const isRequiredOracle = (o: OracleRecord, activeIds: ReadonlySet<string>): boolean =>
+  isLiveOracle(o) && (o.kind === 'nongoal_guard' || o.kind === 'cross_exam' || o.reqIds.some((id) => activeIds.has(id)));
 
 export function auditTargets(snapshot: Pick<RunSnapshot, 'requirements'>): readonly RequirementRecord[] {
   return snapshot.requirements.filter((req) => req.status === 'active' && AUDITED_REQ_KINDS.includes(req.kind));
@@ -86,6 +90,7 @@ export function computeRequirementCoverage(
 }
 
 export type LockPlanGapCode =
+  | 'NO_ACTIVE_REQUIREMENTS'
   | 'REQ_WITHOUT_UNIT'
   | 'REQ_WITHOUT_BEHAVIORAL_ORACLE'
   | 'T3_NOT_CLARIFIED'
@@ -139,7 +144,9 @@ export function currentSlice(snapshot: Pick<RunSnapshot, 'units'>): WorkUnitReco
 /** `lock_plan` 的确定性守卫；空数组即通过。 */
 export function lockPlanGaps(snapshot: RunSnapshot): readonly LockPlanGap[] {
   const gaps: LockPlanGap[] = [];
-  for (const coverage of computeRequirementCoverage(snapshot)) {
+  const coverages = computeRequirementCoverage(snapshot);
+  if (coverages.length === 0) gaps.push({ code: 'NO_ACTIVE_REQUIREMENTS', detail: '无活跃需求，空集禁止锁盘' });
+  for (const coverage of coverages) {
     if (coverage.boundUnitIds.length === 0) {
       gaps.push({ code: 'REQ_WITHOUT_UNIT', detail: `${coverage.reqId} 未绑定任何单元` });
     }
@@ -157,9 +164,10 @@ export function lockPlanGaps(snapshot: RunSnapshot): readonly LockPlanGap[] {
   if (slice && slice.isSketch) {
     gaps.push({ code: 'CURRENT_SLICE_IS_SKETCH', detail: `当前 Slice ${slice.unitId} 仍为 sketch` });
   }
+  const activeIds = activeReqIds(snapshot.requirements);
   for (const unit of snapshot.units) {
-    if (unit.isSketch || !unit.sketchReqIds || unit.sketchReqIds.length === 0) continue;
-    const missing = unit.sketchReqIds.filter((reqId) => !unit.reqIds.includes(reqId));
+    if (!isLiveUnit(unit) || unit.isSketch || !unit.sketchReqIds || unit.sketchReqIds.length === 0) continue;
+    const missing = unit.sketchReqIds.filter((reqId) => activeIds.has(reqId) && !unit.reqIds.includes(reqId));
     if (missing.length > 0) {
       gaps.push({
         code: 'SKETCH_REQ_SUPERSET_VIOLATION',
@@ -211,7 +219,9 @@ export function computeInvariants(snapshot: RunSnapshot): InvariantReport {
       (coverage.pureDocOrConfig || hasProvenBehavioral);
     if (!reqProven) uncovered.push(coverage.reqId);
   }
-  const i1 = uncovered.length === 0 && snapshot.pendingAmendments === 0;
+  const activeIds = activeReqIds(snapshot.requirements);
+  const allRequiredOraclesFresh = liveOracles.filter((o) => isRequiredOracle(o, activeIds)).every(isOracleProvenAndFresh);
+  const i1 = coverages.length > 0 && uncovered.length === 0 && allRequiredOraclesFresh && snapshot.pendingAmendments === 0;
   const evidence: InvariantEvidence = snapshot.invariantEvidence;
   const i2 = evidence.controlPlaneOk;
   const i3 = evidence.antiSlopOk;
@@ -246,8 +256,10 @@ export function verifyAssessmentTruth(
   report: AssessmentAuditReport,
 ): TruthVerification {
   const targets = activeReqs.filter((req) => req.status === 'active' && AUDITED_REQ_KINDS.includes(req.kind));
+  const activeIds = activeReqIds(activeReqs);
   const gaps: string[] = [];
   const audit: readonly RequirementAuditItem[] = report.requirementAudit;
+  if (targets.length === 0) gaps.push('无活跃需求，空集禁止闭环');
   if (audit.length === 0) gaps.push('requirementAudit 为空数组，无法证明任何需求');
 
   const auditedIds = new Set(audit.map((item) => item.reqId));
@@ -261,9 +273,7 @@ export function verifyAssessmentTruth(
   }
 
   for (const oracle of oracles) {
-    if (oracle.proofStatus === 'retired') continue;
-    const boundToActive = oracle.reqIds.some((reqId) => targetIds.has(reqId));
-    if (!boundToActive) continue;
+    if (!isRequiredOracle(oracle, activeIds)) continue;
     if (oracle.proofStatus !== 'proven') {
       gaps.push(`Oracle ${oracle.oracleId} 未 proven（${oracle.proofStatus}）`);
       continue;
@@ -274,12 +284,14 @@ export function verifyAssessmentTruth(
   }
 
   if (report.evidenceAudit?.allOraclesProvenAndFresh === false) gaps.push('evidenceAudit 自报 Oracle 不新鲜');
+  if (report.evidenceAudit?.antiSlopClean === false) gaps.push('evidenceAudit 自报反注水未通过');
+  if (report.architectureHealth?.status === 'DEGRADED') gaps.push('architectureHealth 状态为 DEGRADED');
   const blocking = report.evidenceAudit?.blockingFindings ?? [];
   if (blocking.length > 0) gaps.push(`evidenceAudit 阻断项：${blocking.join('; ')}`);
   if ((report.planMandatedDefects ?? []).length > 0) gaps.push('存在 planMandatedDefects');
   if ((report.remediationTasks ?? []).length > 0) gaps.push('存在未清 remediationTasks');
 
-  const overridden = gaps.length > 0;
+  const overridden = gaps.length > 0 && report.verdict !== 'PAUSE_FOR_HUMAN';
   return {
     verdict: overridden ? 'REMEDIATION_REQUIRED' : report.verdict,
     declaredVerdict: report.verdict,

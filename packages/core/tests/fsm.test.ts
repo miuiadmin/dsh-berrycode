@@ -698,6 +698,59 @@ describe('Edge 8: VERIFYING + retry_or_advance -> EXECUTING', () => {
     });
   });
 
+  it('succeeds for mode=advance when activeUnitId is null and a pending unit exists', () => {
+    const snapshot = makeSnapshot({
+      state: 'VERIFYING',
+      activeUnitId: null,
+      units: [
+        makeUnit({ unitId: 'U-1', seq: 1, status: 'done' }),
+        makeUnit({ unitId: 'U-2', seq: 2, status: 'pending' }),
+      ],
+    });
+    const result = transitionRun(snapshot, { type: 'retry_or_advance', mode: 'advance' });
+    expect(result).toEqual({
+      ok: true,
+      event: 'retry_or_advance',
+      from: 'VERIFYING',
+      to: 'EXECUTING',
+      outcome: null,
+    });
+  });
+
+  it('rejects mode=advance with GUARD_BLOCKED when activeUnitId is uncompleted or missing', () => {
+    for (const status of ['verifying', 'in_progress', 'pending', 'sketch', 'blocked_by_upstream', 'retired'] as const) {
+      const snapshot = makeSnapshot({
+        state: 'VERIFYING',
+        activeUnitId: 'U-1',
+        units: [
+          makeUnit({ unitId: 'U-1', seq: 1, status }),
+          makeUnit({ unitId: 'U-2', seq: 2, status: 'pending' }),
+        ],
+      });
+      const result = transitionRun(snapshot, { type: 'retry_or_advance', mode: 'advance' });
+      expect(result.ok, `expected advance to reject when active unit status is ${status}`).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe('GUARD_BLOCKED');
+      }
+    }
+
+    const missingActive = transitionRun(
+      makeSnapshot({
+        state: 'VERIFYING',
+        activeUnitId: 'U-MISSING',
+        units: [
+          makeUnit({ unitId: 'U-1', seq: 1, status: 'done' }),
+          makeUnit({ unitId: 'U-2', seq: 2, status: 'pending' }),
+        ],
+      }),
+      { type: 'retry_or_advance', mode: 'advance' },
+    );
+    expect(missingActive.ok).toBe(false);
+    if (!missingActive.ok) {
+      expect(missingActive.code).toBe('GUARD_BLOCKED');
+    }
+  });
+
   it('rejects mode=advance with GUARD_BLOCKED when no pending unit exists', () => {
     const snapshot = makeSnapshot({
       state: 'VERIFYING',
@@ -820,14 +873,42 @@ describe('Edge 10: VERIFYING + breaker_or_redline -> PAUSED', () => {
     }
   });
 
+  it('succeeds for REMEDIATION_LIMIT_REACHED when duplicateGapDetected is true below max', () => {
+    for (const remediationRounds of [0, 1, 2]) {
+      const result = transitionRun(
+        makeSnapshot({
+          state: 'VERIFYING',
+          remediationRounds,
+          maxRemediationRounds: 3,
+          duplicateGapDetected: true,
+        }),
+        { type: 'breaker_or_redline', reason: 'REMEDIATION_LIMIT_REACHED' },
+      );
+      expect(result).toEqual({
+        ok: true,
+        event: 'breaker_or_redline',
+        from: 'VERIFYING',
+        to: 'PAUSED',
+        outcome: null,
+      });
+    }
+  });
+
   it('rejects unjustified REMEDIATION_LIMIT_REACHED with GUARD_BLOCKED', () => {
-    const result = transitionRun(
-      makeSnapshot({ state: 'VERIFYING', remediationRounds: 2, maxRemediationRounds: 3 }),
-      { type: 'breaker_or_redline', reason: 'REMEDIATION_LIMIT_REACHED' },
-    );
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.code).toBe('GUARD_BLOCKED');
+    for (const duplicateGapDetected of [undefined, false] as const) {
+      const result = transitionRun(
+        makeSnapshot({
+          state: 'VERIFYING',
+          remediationRounds: 2,
+          maxRemediationRounds: 3,
+          ...(duplicateGapDetected !== undefined ? { duplicateGapDetected } : {}),
+        }),
+        { type: 'breaker_or_redline', reason: 'REMEDIATION_LIMIT_REACHED' },
+      );
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe('GUARD_BLOCKED');
+      }
     }
   });
 });

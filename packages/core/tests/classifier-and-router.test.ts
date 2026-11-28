@@ -426,6 +426,17 @@ describe('isHighRiskPath', () => {
     'src/AUTH/OAuth.ts',
     'packages\\Core\\SQLite\\Driver.ts',
     'src/Run-FSM-Machine.ts',
+    // CamelCase & plural payments (L0-10)
+    'src/authService.ts',
+    'src/userAuth.ts',
+    'src/payments/charge.ts',
+    'src/payments/receipt.ts',
+    'src/cryptoUtils.ts',
+    'src/sqliteStore.ts',
+    'src/firewallGuard.ts',
+    'src/fsmEngine.ts',
+    'src/runMigrations.ts',
+    'src/v2AuthHandler.ts',
   ])('returns true for high-risk path: %s', (filePath) => {
     expect(isHighRiskPath(filePath)).toBe(true);
   });
@@ -439,9 +450,10 @@ describe('isHighRiskPath', () => {
     'README.md',
     'docs/ARCHITECTURE.md',
     'src/author.ts',
+    'src/authorService.ts',
+    'src/userAuthor.ts',
     'src/authoring/guide.md',
     'src/cryptography/notes.md',
-    'src/payments/receipt.ts',
     'src/firewalling/readme.txt',
     '',
   ])('returns false for ordinary or non-boundary path: %s', (filePath) => {
@@ -474,6 +486,7 @@ describe('routeModelForTask', () => {
           expect(decision.role).toBe(expectedRole);
           expect(decision.preferOrthogonalFamily).toBe(expectedOrthogonal);
           expect(decision.reason).toContain(`phase=${phase}`);
+          expect(decision.reason).not.toContain('经济档下放');
           if (phase === 'firefighting') {
             expect(decision.reason).toContain('R2 救火');
           }
@@ -506,9 +519,10 @@ describe('routeModelForTask', () => {
       }),
     );
     expect(mechanical.selection).toBe('frontier');
-    expect(mechanical.role).toBe('implementer_std');
+    expect(mechanical.role).toBe('implementer_high');
     expect(mechanical.preferOrthogonalFamily).toBe(false);
     expect(mechanical.reason).toContain('触及高危路径');
+    expect(mechanical.reason).not.toContain('经济档下放');
   });
 
   it('routes normal Wave 1+ execution to selection=standard with role based on mechanical flag', () => {
@@ -592,15 +606,21 @@ describe('routeModelForTask', () => {
     });
   });
 
-  it('still locks frontier on high-risk execution even when mechanical=true and economyMechanical=true', () => {
+  it('still locks frontier and upgrades role to implementer_high on high-risk execution even when mechanical=true and economyMechanical=true (without 经济档下放)', () => {
     const highRiskPaths = [
       'src/auth/token.ts',
+      'src/authService.ts',
+      'src/userAuth.ts',
       'src/crypto/verify.ts',
+      'src/cryptoUtils.ts',
       'src/payment/charge.ts',
+      'src/payments/charge.ts',
       'db/migrations/001.sql',
       'packages/core/src/firewall.ts',
+      'src/firewallGuard.ts',
       'packages/core/src/fsm.ts',
       'packages\\state\\sqlite.ts',
+      'src/sqliteStore.ts',
     ];
 
     for (const riskPath of highRiskPaths) {
@@ -615,9 +635,10 @@ describe('routeModelForTask', () => {
       );
 
       expect(decision.selection).toBe('frontier');
-      expect(decision.role).toBe('implementer_std');
+      expect(decision.role).toBe('implementer_high');
       expect(decision.preferOrthogonalFamily).toBe(false);
       expect(decision.reason).toContain('触及高危路径');
+      expect(decision.reason).not.toContain('经济档下放');
     }
   });
 
@@ -647,6 +668,7 @@ describe('routeModelForTask', () => {
               expect(decision.preferOrthogonalFamily).toBe(false);
               expect(decision.role).toBe(expectedRoleFor(phase, mechanical));
               expect(decision.reason).toContain('单模型环境降级 inherit');
+              expect(decision.reason).not.toContain('经济档下放');
             }
           }
         }
