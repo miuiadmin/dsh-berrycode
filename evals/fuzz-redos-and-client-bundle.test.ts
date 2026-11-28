@@ -870,7 +870,7 @@ interface CliExecOutput {
 }
 
 function execCompiledBin(args: readonly string[], opts: { readonly cwd: string; readonly dshHome: string }): CliExecOutput {
-  const res = spawnSync(process.execPath, [CLI_BIN_PATH, ...args], {
+  const res = spawnSync(process.execPath, ['--no-warnings', CLI_BIN_PATH, ...args], {
     cwd: opts.cwd,
     env: { ...process.env, DSH_HOME: opts.dshHome },
     encoding: 'utf8',

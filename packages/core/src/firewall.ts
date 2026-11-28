@@ -76,7 +76,7 @@ export function globToRegExp(glob: string): RegExp {
     } else if (ch === '*') { if (prev !== '.*' && prev !== '[^/]*') p.push('[^/]*'); }
     else p.push(ch === '?' ? '[^/]' : REGEX_SPECIAL.has(ch) ? `\\${ch}` : ch);
   }
-  return new RegExp(`^${p.join('')}$`);
+  return new RegExp(`^${p.join('')}$`, 's');
 }
 
 export function globMatches(glob: string, path: string): boolean {
@@ -179,6 +179,8 @@ const EVAL_DYNAMIC_RE = /\beval\s+[^\n;|&]*(?:\$\(|\$\{?[A-Za-z_0-9]|`)/;
 const PROC_SUB_RE = /(?:^|[;&|\s])(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|pwsh|powershell)|source|\.)(?:\s+(?:-[\w-]+|<))*\s*<\(/;
 const BASE64_PIPE_RE = /\bbase64\s+(?:-[dD]|--decode)(?:\s+[^\s|;&]+)*\s*\|/;
 
+const escSkip = (s: string, i: number): number => (s[i + 1] === '\n' ? 1 : s[i + 1] === '\r' && s[i + 2] === '\n' ? 2 : 0);
+
 function splitShellSegments(script: string, splitOps = true): string[][] {
   const segments: string[][] = [];
   let cur: string[] = [];
@@ -190,10 +192,10 @@ function splitShellSegments(script: string, splitOps = true): string[][] {
   for (let i = 0; i < script.length; i += 1) {
     const ch = script[i] as string;
     if (quote) {
-      if (ch === '\\' && quote === '"' && i + 1 < script.length) { tok += script[++i]; hasTok = true; }
+      if (ch === '\\' && quote === '"' && i + 1 < script.length) { const sk = escSkip(script, i); if (sk) i += sk; else { tok += script[++i]; hasTok = true; } }
       else if (ch === quote) quote = '';
       else { tok += ch; hasTok = true; }
-    } else if (ch === '\\' && i + 1 < script.length) { tok += script[++i]; hasTok = true; }
+    } else if (ch === '\\' && i + 1 < script.length) { const sk = escSkip(script, i); if (sk) i += sk; else { tok += script[++i]; hasTok = true; } }
     else if (ch === "'" || ch === '"') { quote = ch; hasTok = true; }
     else if (splitOps && (ch === ';' || ch === '\n' || ch === '\r' || ch === '|')) { if (ch === '|' && script[i + 1] === '|') i += 1; pushSeg(); }
     else if (splitOps && ch === '&' && script[i + 1] === '&') { i += 1; pushSeg(); }
@@ -290,17 +292,34 @@ function isDestructive(argv: readonly string[], cmd: readonly string[], script: 
 }
 
 function hasPipeToShell(script: string): boolean {
-  let q: "'" | '"' | '' = '', start = -1;
-  const hit = (end: number): boolean => { if (start < 0) return false; const seg = splitShellSegments(script.slice(start, end), false)[0]; start = -1; return Boolean(seg?.length && SHELL_WRAPPERS.has((unwrapArgv(seg).cmd[0] ?? '').replace(/^['"]+|['"]+$/g, '').toLowerCase().replace(/^.*\//, ''))); };
+  let q: "'" | '"' | "$'" | '' = '', start = -1, seen = false;
+  const stack: { mode: '$(' | '`'; parens: number; start: number; seen: boolean }[] = [];
+  const hit = (end: number): boolean => { if (start < 0) return false; const seg = splitShellSegments(script.slice(start, end), false)[0]; start = -1; seen = false; return Boolean(seg?.length && SHELL_WRAPPERS.has((unwrapArgv(seg).cmd[0] ?? '').replace(/^['"]+|['"]+$/g, '').toLowerCase().replace(/^.*\//, ''))); };
+  const push = (mode: '$(' | '`'): void => { stack.push({ mode, parens: 0, start, seen }); start = -1; seen = false; q = ''; };
+  const pop = (): void => { const f = stack.pop()!; start = f.start; seen = f.seen; q = '"'; };
   for (let i = 0; i < script.length; i += 1) {
     const ch = script[i]!;
-    if (q) { if (ch === '\\' && q === '"' && i + 1 < script.length) i += 1; else if (ch === q) q = ''; }
-    else if (ch === '\\' && i + 1 < script.length) i += 1;
-    else if (ch === "'" || ch === '"') q = ch;
-    else if (ch === '|') { if (hit(i)) return true; if (script[i + 1] === '|') i += 1; else start = (script[i + 1] === '&' ? ++i : i) + 1; }
-    else if (ch === ';' || ch === '\n' || ch === '\r' || ch === ')' || (ch === '&' && script[i + 1] === '&')) { if (hit(i)) return true; if (ch === '&') i += 1; }
+    if (q) {
+      if (ch === '\\' && (q === '"' || q === "$'") && i + 1 < script.length) i += escSkip(script, i) || 1;
+      else if (q === '"' && ch === '$' && script[i + 1] === '(') { push('$('); i += 1; }
+      else if (q === '"' && ch === '`') push('`');
+      else if (ch === (q === "$'" ? "'" : q)) q = '';
+    } else if (ch === '\\' && i + 1 < script.length) { const sk = escSkip(script, i); if (sk) i += sk; else { seen = true; i += 1; } }
+    else if (ch === '$' && script[i + 1] === "'") { q = "$'"; seen = true; i += 1; }
+    else if (ch === "'" || ch === '"') { q = ch; seen = true; }
+    else if (ch === '#' && (i === 0 || /[\s;|&(`\n\r]/.test(script[i - 1]!))) { if (start >= 0 && seen && hit(i)) return true; while (i + 1 < script.length && script[i + 1] !== '\n') i += 1; if (start >= 0) start = i + 1; }
+    else if (ch === '|') { if (hit(i)) return true; if (script[i + 1] === '|') i += 1; else { start = (script[i + 1] === '&' ? ++i : i) + 1; seen = false; } }
+    else if (ch === '\n' || ch === '\r') { if (start >= 0 && seen && hit(i)) return true; }
+    else if (ch === '(' && stack[stack.length - 1]?.mode === '$(') { stack[stack.length - 1]!.parens += 1; seen = true; }
+    else if (');&<>`}'.includes(ch)) {
+      if (hit(i)) return true;
+      const top = stack[stack.length - 1];
+      if (ch === ')' && top?.mode === '$(') { if (top.parens > 0) top.parens -= 1; else pop(); }
+      else if (ch === '`' && top?.mode === '`') pop();
+      else if (ch === '&' && script[i + 1] === '&') i += 1;
+    } else if (!/\s/.test(ch)) seen = true;
   }
-  return hit(script.length);
+  while (true) { if (hit(script.length)) return true; if (stack.length === 0) return false; pop(); }
 }
 
 function isObfuscatedPipe(cmd: readonly string[], script: string | null): boolean {

@@ -24,7 +24,7 @@ const norm = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
 const lineOf = (s: string, idx: number): number => s.slice(0, idx).split('\n').length;
 const unquote = (s: string): string => { const t = s.trim(); return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1) : t; };
 const parseList = (v: string): string[] => (v.startsWith('[') && v.endsWith(']') ? v.slice(1, -1).split(',').map(unquote).filter(Boolean) : v ? [unquote(v)] : []);
-const stripYaml = (line: string): string => { for (let i = 0, q = ''; i < line.length; i += 1) { const c = line[i]!; if (q) { if (c === '\\') i += 1; else if (c === q) q = ''; } else if (c === '"' || c === "'") q = c; else if (c === '#' && (i === 0 || /\s/.test(line[i - 1]!))) return line.slice(0, i).trimEnd(); } return line; };
+const stripYaml = (line: string): string => { for (let i = 0, q = ''; i < line.length; i += 1) { const c = line[i]!; if (q) { if (c === '\\' && q === '"') i += 1; else if (c === q) { if (q === "'" && line[i + 1] === "'") i += 1; else q = ''; } } else if ((c === '"' || c === "'") && (i === 0 || /[\s[:,]/.test(line[i - 1]!))) q = c; else if (c === '#' && (i === 0 || /\s/.test(line[i - 1]!))) return line.slice(0, i).trimEnd(); } return line; };
 const toStrs = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
 const splitKV = (s: string): [string, string] | null => { const i = s.indexOf(':'); return i < 0 ? null : [unquote(s.slice(0, i)), s.slice(i + 1).trim()]; };
 const matchesForbid = (spec: string, pat: string): boolean => !pat ? false : pat.includes('*') || pat.includes('?') ? globMatches(pat, spec) || globMatches(pat.replace(/\*+/g, '**'), spec) : spec.includes(pat);

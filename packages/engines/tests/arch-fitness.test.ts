@@ -325,4 +325,20 @@ describe('runArchFitnessCheck & runNativeAnalyzers opt-in behavior', () => {
     });
     expect(performance.now() - startCrash).toBeLessThan(20);
   });
+
+  it('W17-YAML-01: strips trailing comments with mid-word apostrophes, single-quoted backslashes, and YAML escaped quotes', () => {
+    const parsed = parseArchManifest([
+      'layers:',
+      "  - name: don't # c",
+      "    globs: ['src/**']",
+      "    forbid_imports: ['fs\\'] # note",
+      "  - name: 'it''s # ok' # trailing",
+      "    globs: ['lib/**']",
+      '    forbid_imports: ["a\\"#b"] # comment',
+    ].join('\n'));
+    expect(parsed.layers).toEqual([
+      { name: "don't", globs: ['src/**'], forbidImports: ['fs\\'] },
+      { name: "it''s # ok", globs: ['lib/**'], forbidImports: ['a\\"#b'] },
+    ]);
+  });
 });
