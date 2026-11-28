@@ -111,11 +111,14 @@ export interface LedgerNote {
 
 ## 验收标准
 
-- [ ] `packages/core` 依赖方向 CI 门禁验证严格零 Node I/O、零 `@deepseek-ai/*`、零第三方依赖
-- [ ] `fsm.ts` 单元测试覆盖全部 14 条迁移边、`humanAmendAuthorized` 守卫、`CONTROL_PLANE_TAMPERED` 与 `UNCLOSED_RUN_STALL`
-- [ ] `coverage-graph.ts` 单测覆盖 `verifyAssessmentTruth`（空数组真空绕过必拒、stale Oracle 强制覆写 `REMEDIATION_REQUIRED`）、`lock_plan` 行为 Oracle 强制绑定与 `event_hash` 链
-- [ ] `classifier.ts` 与 `model-router.ts` 单测覆盖 T0/T1 0 B、默认 ≤ 260 B 微胶囊、高危路径/R2 锁 `frontier` 及单模型 `inherit`
-- [ ] `firewall.ts` 单测覆盖 R1 凭据禁区、R3 混淆管道、R4 传递闭包/硬链接与 3 桶 Flaky 分诊硬帽
+- [x] `packages/core` 依赖方向 CI 门禁验证严格零 Node I/O、零 `@deepseek-ai/*`、零第三方依赖
+- [x] `fsm.ts` 单元测试覆盖全部 14 条迁移边、`humanAmendAuthorized` 守卫、`CONTROL_PLANE_TAMPERED` 与 `UNCLOSED_RUN_STALL`
+- [x] `coverage-graph.ts` 单测覆盖 `verifyAssessmentTruth`（空数组真空绕过必拒、stale Oracle 强制覆写 `REMEDIATION_REQUIRED`）、`lock_plan` 行为 Oracle 强制绑定与 `event_hash` 链
+- [x] `classifier.ts` 与 `model-router.ts` 单测覆盖 T0/T1 0 B、默认 ≤ 260 B 微胶囊、高危路径/R2 锁 `frontier` 及单模型 `inherit`
+- [x] `firewall.ts` 单测覆盖 R1 凭据禁区、R3 混淆管道、R4 传递闭包/硬链接与 3 桶 Flaky 分诊硬帽
+
+> Verified: 2026-11-28 · c1b510d · 5/5 · tests 308
+> Quality reviewed: lead agent 逐文件复审 packages/core/src/*（1,708 LOC，严格通过 AST 边界门禁与 308 条离线单测）· 2026-11-28
 
 ## 适用边界
 
