@@ -492,11 +492,12 @@ describe('Production edge-case scenarios', () => {
     expect(reconcile.rolledBackPaths).toContain('assets/icon.bin');
     expect(readFileSync(iconPath).equals(originalBytes)).toBe(true);
 
-    // Re-align stat cache to committedStat and apply the same racy same-size same-mtime mutation for forensics.ts
-    utimesSync(iconPath, committedStat.atime, committedStat.mtime);
+    // Re-align stat cache to a past mtime (5s earlier than .git/index) so git status is deterministically fooled by same-size same-mtime
+    const past = new Date(Date.now() - 5_000);
+    utimesSync(iconPath, past, past);
     runGit(repoRoot, ['update-index', '--refresh']);
     writeFileSync(iconPath, tamperedBytes);
-    utimesSync(iconPath, committedStat.atime, committedStat.mtime);
+    utimesSync(iconPath, past, past);
     expect(readFileSync(iconPath).equals(tamperedBytes)).toBe(true);
     // Confirm git status is genuinely fooled by same-size same-mtime
     expect(runGit(repoRoot, ['status', '--porcelain'])).toBe('');

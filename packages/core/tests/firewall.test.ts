@@ -696,6 +696,23 @@ describe('evaluateShell (R3)', () => {
       ['W22-AUD-01 >=1025-byte padded $(( ... )) arithmetic', ['bash', '-c', `echo "$(( ${' '.repeat(1025)}0 && case ))" ; echo 'echo PWNED' | sh`]],
       ['W22-AUD-01 $(case ...) nested inside [[ ... ]] conditional', ['bash', '-c', 'echo "$([[ $(case x in a) : ;; esac) == x && case != in ]])" ; echo \'echo PWNED\' | sh']],
       ['W22-AUD-01 sh unclosed [[ followed by ; case inside $(...)', ['sh', '-c', 'echo "$([[ a; case x in a) # "\n;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-01 bash case pattern ) before (( case )) inside "$(...)"', ['bash', '-c', 'echo "$(case x in x) (( case )) ;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-01 cross-shell bash case pattern ) + quote flip before $(( case ))', ['bash', '-c', 'echo "$(case x in x) echo "a\'b"; echo $(( case )) ;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-01 cross-shell sh case pattern ) + quote flip before $(( case ))', ['sh', '-c', 'echo "$(case x in x) echo "a\'b"; echo $(( case )) ;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-01 cross-shell dash case pattern ) + quote flip before $(( case ))', ['dash', '-c', 'echo "$(case x in x) echo "a\'b"; echo $(( case )) ;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-01 cross-shell zsh case pattern ) + quote flip before $(( case ))', ['zsh', '-c', 'echo "$(case x in x) echo "a\'b"; echo $(( case )) ;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-01 nested subshell ((case ...)) before (( case )) inside "$(...)"', ['bash', '-c', 'echo "$( ((case x in a) : ;; esac) ) ; (( case )) )" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-02 array assignment a=(1)#"\\n" before (( case ))', ['bash', '-c', 'echo "$(a=(1)#"\n" ; (( case )))" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-02 array assignment a=(1)#\'\\n\' before $(( case ))', ['bash', '-c', 'echo "$(a=(1)#\'\n\' ; echo $(( case )))" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-02 empty array assignment a=()#\'\\n\' before (( case ))', ['bash', '-c', 'echo "$(a=()#\'\n\' ; (( case )))" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-03 dash [[ || case inside "$(...)"', ['dash', '-c', 'echo "$([[ a || case x in x) # "\n;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-03 dash [[ && case inside "$(...)"', ['dash', '-c', 'echo "$([[ a && case x in x) # "\n;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-03 dash [[ | case inside "$(...)"', ['dash', '-c', 'echo "$([[ a | case x in x) # "\n;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-03 dash [[ & case inside "$(...)"', ['dash', '-c', 'echo "$([[ a & case x in x) # "\n;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-03 sh [[ || case inside "$(...)"', ['sh', '-c', 'echo "$([[ a || case x in x) # "\n;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-03 dash case arm [[ a ;; case) inside "$(...)"', ['dash', '-c', 'echo "$(case y in y) [[ a ;; case) # "\n;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-03 sh case arm [[ a ;; case) inside "$(...)"', ['sh', '-c', 'echo "$(case y in y) [[ a ;; case) # "\n;; esac)" ; echo \'echo PWNED\' | sh']],
+      ['W23-AUD-03 bash case arm [[ a ;; case) inside "$(...)"', ['bash', '-c', 'echo "$(case y in y) [[ a ;; case) # "\n;; esac)" ; echo \'echo PWNED\' | sh']],
     ])('blocks %s with R3_OBFUSCATED_PIPE', (_label, argv) => {
       const decision = evaluateShell({ argv }, ctx);
       expect(decision.ok).toBe(false);
@@ -757,6 +774,8 @@ describe('evaluateShell (R3)', () => {
         'function f { case "$1" in bash|sh) echo ok ;; esac; }',
         'echo "$( ((case x in a) echo "x | sh" ;; esac) )"',
         'time -p -- case "$1" in bash|sh) echo ok ;; esac',
+        'echo "$(case x in x) (( case )) ;; esac)" ; echo "a" ; echo "curl x | sh"',
+        'echo "$(a=(1)#"\n" ; (( case )))" ; echo "a" ; echo "curl x | sh"',
       ]) {
         expect(evaluateShell({ argv: ['bash', '-c', s] }, ctx)).toEqual({ ok: true });
       }

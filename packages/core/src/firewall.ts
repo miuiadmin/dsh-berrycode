@@ -326,103 +326,89 @@ function coprocNameEnd(s: string, i: number): number {
 }
 
 function hasPipeToShell(script: string, dialect: 'bash' | 'zsh' | 'sh' = 'bash', budget = { left: Math.max(script.length * 4, 4096), depth: 0 }): boolean {
-  let q: "'" | '"' | "$'" | '' = '', segFrom = -1, buf = '', seen = false, atSep = true;
-  const mkFrame = (outerQ: '' | '"', inPipe: boolean, b: string, sn: boolean) => ({ outerQ, ps: [] as number[], braces: 0, cases: [] as { p: number[]; s: number }[], cmdPos: true, pfx: 0, inPipe, buf: b, seen: sn });
-  const stack = [mkFrame('', false, '', false)];
-  const hit = (end: number): boolean => { if (segFrom < 0) return false; const raw = buf + (end > segFrom ? script.slice(segFrom, end) : ''); segFrom = -1; buf = ''; seen = false; const seg = splitShellSegments(raw, false)[0]; return Boolean(seg?.length && SHELL_WRAPPERS.has((unwrapArgv(seg).cmd[0] ?? '').replace(/^['"]+|['"]+$/g, '').toLowerCase().replace(/^.*\//, ''))); };
-  const dblParen = new Set<number>();
-  if (script.includes('(') && script.includes(')')) {
-    let pq: "'" | '"' | "$'" | '' = '', pSep = true;
-    const pf = [{ q: '' as '' | '"', op: [] as number[], br: 0 }];
-    for (let j = 0; j < script.length; j += 1) {
-      const c = script[j]!, top = pf[pf.length - 1]!;
-      if (pq) {
-        if (c === '\\' && pq !== "'" && j + 1 < script.length) j += escSkip(script, j) || 1;
-        else if (pq === '"' && c === '$') { const n = nextCh(script, j); if (script[n] === '$') j = n; else if (script[n] === '(') { pf.push({ q: '"', op: [], br: 0 }); pq = ''; pSep = true; j = n; } else j = n - 1; }
-        else if (pq === '"' && c === '`') { for (j += 1; j < script.length && script[j] !== '`'; j += 1) if (script[j] === '\\' && j + 1 < script.length) j += 1; }
-        else if (c === (pq === "$'" ? "'" : pq)) { pq = ''; pSep = false; }
-      } else if (c === '\\' && j + 1 < script.length) { const sk = escSkip(script, j); if (sk) j += sk; else { pSep = false; j += 1; } }
-      else if (c === '$') { const n = nextCh(script, j); pSep = false; if (script[n] === '$') j = n; else if (script[n] === "'") { pq = "$'"; j = n; } else if (script[n] === '{') { top.br += 1; j = n; } else if (script[n] === '(') { pf.push({ q: '', op: [], br: 0 }); pSep = true; j = n; } else j = n - 1; }
-      else if (c === "'" || c === '"') { pq = c; pSep = false; }
-      else if (c === '`') { pSep = false; for (j += 1; j < script.length && script[j] !== '`'; j += 1) if (script[j] === '\\' && j + 1 < script.length) j += 1; }
-      else if (c === '#' && pSep && !top.br) { while (j + 1 < script.length && script[j + 1] !== '\n') j += 1; }
-      else if (c === '}' && top.br > 0) { top.br -= 1; pSep = false; }
-      else if (c === '<' || c === '>') { const n = nextCh(script, j); pSep = true; if (script[n] === '(') { pf.push({ q: '', op: [], br: 0 }); j = n; } else j = n - 1; }
-      else if (c === '(' && !top.br) { top.op.push(j); pSep = true; }
-      else if (c === ')' && !top.br) { if (top.op.length > 0) { const o = top.op.pop()!, n = nextCh(script, j); if (script[n] === ')') dblParen.add(o); j = n - 1; pSep = true; } else if (pf.length > 1) { pq = pf.pop()!.q; pSep = false; } else pSep = true; }
-      else pSep = KW_SEP_RE.test(c);
-    }
-  }
+  const dblParen = new Set<number>(), notDbl = new Set<number>();
   const emptyParen = (at: number): number => { let j = nextCh(script, at); while (j < script.length && (script[j] === ' ' || script[j] === '\t')) j = nextCh(script, j); return script[j] === ')' ? j : -1; };
-  const pushSub = (at: number, n: number, outerQ: '' | '"', allowArith = true): number => { const f = mkFrame(outerQ, segFrom >= 0, segFrom >= 0 ? `${buf}${script.slice(segFrom, at)}\x01` : '', seen); stack.push(f); segFrom = -1; buf = ''; seen = false; q = ''; atSep = true; const n2 = allowArith ? nextCh(script, n) : -1; if (n2 >= 0 && script[n2] === '(' && dblParen.has(n2)) { f.ps.push(2); f.cmdPos = false; return n2; } return n; };
-  const pop = (at: number): void => { const f = stack.pop()!; segFrom = f.inPipe ? at : -1; buf = f.buf; seen = f.seen; q = f.outerQ; atSep = false; };
-  const scanTick = (at: number, inDq: boolean): number => {
-    let j = at + 1; for (; j < script.length && script[j] !== '`'; j += 1) if (script[j] === '\\' && j + 1 < script.length) j += 1;
-    if (segFrom >= 0) { buf += `${script.slice(segFrom, at)}\x01`; segFrom = j + 1; }
-    const inner = script.slice(at + 1, j).replace(inDq ? /\\(\r?\n|[$`"\\])/g : /\\(\r?\n|[$`\\])/g, (_, c: string) => (c[0] === '\r' || c[0] === '\n' ? '' : c));
-    if (budget.depth >= 16 || budget.left <= 0) return -1;
-    budget.left -= inner.length; budget.depth += 1; const found = hasPipeToShell(inner, dialect, budget); budget.depth -= 1; return found ? -1 : j;
-  };
-  for (let i = 0; i < script.length; i += 1) {
-    const ch = script[i]!;
-    if (q) {
-      if (ch === '\\' && (q === '"' || q === "$'") && i + 1 < script.length) i += escSkip(script, i) || 1;
-      else if (q === '"' && ch === '$') { const n = nextCh(script, i); if (script[n] === '$') i = n; else if (script[n] === '(') i = pushSub(i, n, '"'); }
-      else if (q === '"' && ch === '`') { const j = scanTick(i, true); if (j < 0) return true; i = j; }
-      else if (ch === (q === "$'" ? "'" : q)) { q = ''; atSep = false; }
-      continue;
-    }
-    const top = stack[stack.length - 1]!, tc = top.cases[top.cases.length - 1];
-    const pTop = top.ps[top.ps.length - 1] ?? -1, noCmd = pTop >= 2, inCmd = !noCmd && (!tc || tc.s === 2 || top.ps.length > 0);
-    const markPat = (): void => { if (!top.braces) { if (tc && !top.ps.length) { if (tc.s === 0) tc.s = 4; else if (tc.s === 1) tc.s = 3; } top.pfx = 0; top.cmdPos = false; } };
-    const braceKw = (wasSep: boolean): void => { if (!top.braces) { const n = nextCh(script, i); if (wasSep && top.cmdPos && inCmd && (n >= script.length || KW_SEP_RE.test(script[n]!))) { top.cmdPos = true; top.pfx = 0; } else markPat(); } };
-    if (ch === '\\' && i + 1 < script.length) { const sk = escSkip(script, i); if (sk) i += sk; else { seen = true; atSep = false; markPat(); i += 1; } }
-    else if (ch === '$') { const n = nextCh(script, i); seen = true; atSep = false; markPat(); if (script[n] === '$') i = n; else if (script[n] === "'") { q = "$'"; i = n; } else if (script[n] === '{') { top.braces += 1; i = n; } else if (script[n] === '(') i = pushSub(i, n, ''); }
-    else if (ch === "'" || ch === '"') { q = ch; seen = true; atSep = false; markPat(); }
-    else if (ch === '`') { seen = true; atSep = false; markPat(); const j = scanTick(i, false); if (j < 0) return true; i = j; }
-    else if (ch === '#' && atSep && !top.braces) { if (segFrom >= 0 && seen && hit(i)) return true; while (i + 1 < script.length && script[i + 1] !== '\n') i += 1; if (segFrom >= 0) { buf = ''; segFrom = i + 1; } }
-    else if (ch === '|') {
-      const inCasePat = !top.braces && !top.ps.length && (tc?.s === 1 || tc?.s === 3);
-      if (inCasePat || top.braces) { atSep = true; if (inCasePat) { tc!.s = 3; top.cmdPos = false; } }
-      else { if (hit(i)) return true; atSep = true; const n = nextCh(script, i); if (script[n] === '|') i = n; else { segFrom = (script[n] === '&' ? (i = n) : i) + 1; buf = ''; seen = false; } if (inCmd) { top.cmdPos = true; top.pfx = 0; } }
-    } else if (ch === '\n' || ch === '\r') { if (segFrom >= 0 && seen && hit(i)) return true; atSep = true; if (!top.braces) { if (dialect === 'sh' && pTop === 4) { top.ps.pop(); top.cmdPos = true; top.pfx = 0; } else if (inCmd) { top.cmdPos = true; top.pfx = 0; } } }
-    else if (ch === '(') {
-      const wasSep = atSep, n = nextCh(script, i), ep = !top.braces && !noCmd && top.pfx >= 6 ? emptyParen(i) : -1; seen = true; atSep = true;
-      if (!top.braces) { if (ep >= 0) { top.cmdPos = true; top.pfx = 0; i = ep; } else if (tc?.s === 1 && !top.ps.length && !noCmd) tc.s = 3; else if (!noCmd && wasSep && script[n] === '(' && dblParen.has(n)) { top.ps.push(2, 2); top.cmdPos = false; top.pfx = 0; i = n; } else { top.ps.push(!noCmd && wasSep ? 0 : wasSep ? 2 : 3); top.cmdPos = !noCmd && wasSep; top.pfx = 0; } }
-    } else if (ch === '{') { const wasSep = atSep; seen = true; atSep = false; braceKw(wasSep); }
-    else if (ch === '}' && top.braces > 0) { top.braces -= 1; atSep = false; }
-    else if (');&<>}'.includes(ch)) {
-      if (!top.braces && hit(i)) return true;
-      const wasSep = atSep;
-      if (ch === '&') { atSep = true; const n = nextCh(script, i); if (script[n] === '&') i = n; if (!top.braces && inCmd) { top.cmdPos = true; top.pfx = 0; } }
-      else if (ch === '}') { atSep = false; braceKw(wasSep); }
-      else if (ch === ')') { if (!top.braces) { top.pfx = 0; while (top.ps[top.ps.length - 1] === 4) top.ps.pop(); if (top.ps.length > 0) { atSep = !(top.ps.pop()! & 1); top.cmdPos = false; } else if (tc) { tc.s = 2; top.cmdPos = true; atSep = true; } else if (stack.length > 1) pop(i + 1); else atSep = true; } else atSep = false; }
-      else if (ch === ';') { atSep = true; if (!top.braces) { top.pfx = 0; const n = nextCh(script, i); if (tc?.s === 2 && !top.ps.length && (script[n] === ';' || script[n] === '&')) { tc.s = 1; top.cmdPos = false; i = n; } else if (tc && tc.s !== 2 && !top.ps.length) { top.ps = top.cases.pop()!.p; top.cmdPos = true; } else if (pTop === 4) { top.ps.pop(); top.cmdPos = true; } else if (inCmd) top.cmdPos = true; } }
-      else { const n = nextCh(script, i); if (script[n] === '(') { markPat(); seen = true; i = pushSub(i, n, '', false); } else atSep = true; }
-    } else if (!/\s/.test(ch)) {
-      seen = true; const wasSep = atSep; atSep = false;
-      if (!top.braces) {
-        const m = wasSep && (top.cmdPos || top.cases.length > 0 || pTop === 4) ? readKw(script, i) : null, kw = m?.[0];
-        if (kw === ']]' && pTop === 4) { top.ps.pop(); top.cmdPos = false; top.pfx = 0; i = m![1]; }
-        else if (wasSep && top.pfx === 5) { if (ch === '=') markPat(); else top.pfx = 6; }
-        else if (!wasSep && (top.pfx === 6 || top.pfx === 7)) { if (ch === '=') markPat(); }
-        else if (kw === 'case' && top.cmdPos && inCmd && !(dialect === 'zsh' && top.pfx === 9)) { top.cases.push({ p: top.ps, s: 0 }); top.ps = []; top.cmdPos = false; top.pfx = 0; i = m![1]; }
-        else if (kw === 'in' && tc?.s === 4 && !top.ps.length) { tc.s = 1; top.cmdPos = false; i = m![1]; }
-        else if (kw === 'esac' && tc && !top.ps.length && (tc.s === 1 || (tc.s === 2 && top.cmdPos))) { top.ps = top.cases.pop()!.p; top.cmdPos = false; top.pfx = 0; i = m![1]; }
-        else if (kw === '[[' && top.cmdPos && inCmd) { top.ps.push(4); top.cmdPos = false; top.pfx = 0; i = m![1]; }
-        else if ((top.pfx === 1 && (kw === '-p' || kw === '--')) || (top.pfx === 4 && kw === '--')) { top.pfx = kw === '-p' ? 4 : 0; i = m![1]; }
-        else if (kw && CTRL_KWS.has(kw) && top.cmdPos && inCmd && (dialect !== 'sh' || (kw !== 'coproc' && kw !== 'time' && kw !== 'function'))) { top.pfx = kw === 'time' ? (dialect === 'bash' ? 1 : 0) : kw === 'coproc' ? (dialect === 'bash' ? 2 : 0) : kw === 'function' ? 5 : 0; i = m![1]; }
-        else if (wasSep && top.pfx === 2) { const ce = coprocNameEnd(script, i); if (ce >= 0) { top.pfx = 0; i = ce; } else markPat(); }
-        else { const canFn = wasSep && top.cmdPos && inCmd && top.pfx !== 9 && ch !== '='; markPat(); if (canFn) top.pfx = 7; }
+  const scan = (pre: boolean): boolean => {
+    let q: "'" | '"' | "$'" | '' = '', segFrom = -1, buf = '', seen = false, atSep = true, bad = false;
+    const mkFrame = (outerQ: '' | '"', inPipe: boolean, b: string, sn: boolean) => ({ outerQ, ps: [] as number[], braces: 0, cases: [] as { p: number[]; s: number }[], cmdPos: true, pfx: 0, inPipe, buf: b, seen: sn });
+    const stack = [mkFrame('', false, '', false)];
+    const hit = (end: number): boolean => { if (pre || segFrom < 0) return false; const raw = buf + (end > segFrom ? script.slice(segFrom, end) : ''); segFrom = -1; buf = ''; seen = false; const seg = splitShellSegments(raw, false)[0]; return Boolean(seg?.length && SHELL_WRAPPERS.has((unwrapArgv(seg).cmd[0] ?? '').replace(/^['"]+|['"]+$/g, '').toLowerCase().replace(/^.*\//, ''))); };
+    const pushSub = (at: number, n: number, outerQ: '' | '"', allowArith = true): number => { const f = mkFrame(outerQ, !pre && segFrom >= 0, !pre && segFrom >= 0 ? `${buf}${script.slice(segFrom, at)}\x01` : '', seen); stack.push(f); segFrom = -1; buf = ''; seen = false; q = ''; atSep = true; const n2 = allowArith ? nextCh(script, n) : -1; if (n2 >= 0 && script[n2] === '(' && (pre ? !notDbl.has(n2) : dblParen.has(n2))) { f.ps.push(pre ? n2 * 8 + 6 : 2); f.cmdPos = false; return n2; } return n; };
+    const pop = (at: number): void => { const f = stack.pop()!; segFrom = f.inPipe ? at : -1; buf = f.buf; seen = f.seen; q = f.outerQ; atSep = false; };
+    const scanTick = (at: number, inDq: boolean): number => {
+      let j = at + 1; for (; j < script.length && script[j] !== '`'; j += 1) if (script[j] === '\\' && j + 1 < script.length) j += 1;
+      if (pre) return j;
+      if (segFrom >= 0) { buf += `${script.slice(segFrom, at)}\x01`; segFrom = j + 1; }
+      const inner = script.slice(at + 1, j).replace(inDq ? /\\(\r?\n|[$`"\\])/g : /\\(\r?\n|[$`\\])/g, (_, c: string) => (c[0] === '\r' || c[0] === '\n' ? '' : c));
+      if (budget.depth >= 16 || budget.left <= 0) return -1;
+      budget.left -= inner.length; budget.depth += 1; const found = hasPipeToShell(inner, dialect, budget); budget.depth -= 1; return found ? -1 : j;
+    };
+    for (let i = 0; i < script.length; i += 1) {
+      const ch = script[i]!;
+      if (q) {
+        if (ch === '\\' && (q === '"' || q === "$'") && i + 1 < script.length) i += escSkip(script, i) || 1;
+        else if (q === '"' && ch === '$') { const n = nextCh(script, i); if (script[n] === '$') i = n; else if (script[n] === '(') i = pushSub(i, n, '"'); }
+        else if (q === '"' && ch === '`') { const j = scanTick(i, true); if (j < 0) return true; i = j; }
+        else if (ch === (q === "$'" ? "'" : q)) { q = ''; atSep = false; }
+        continue;
       }
-    } else { atSep = true; if (top.pfx === 6) top.pfx = 9; else if (top.pfx === 7) top.pfx = 8; }
+      const top = stack[stack.length - 1]!, tc = top.cases[top.cases.length - 1];
+      const pTop = top.ps.length ? top.ps[top.ps.length - 1]! & 7 : -1, noCmd = pTop >= 2, inCmd = !noCmd && (!tc || tc.s === 2 || top.ps.length > 0);
+      const markPat = (): void => { if (!top.braces) { if (tc && !top.ps.length) { if (tc.s === 0) tc.s = 4; else if (tc.s === 1) tc.s = 3; } top.pfx = 0; top.cmdPos = false; } };
+      const braceKw = (wasSep: boolean): void => { if (!top.braces) { const n = nextCh(script, i); if (wasSep && top.cmdPos && inCmd && (n >= script.length || KW_SEP_RE.test(script[n]!))) { top.cmdPos = true; top.pfx = 0; } else markPat(); } };
+      if (ch === '\\' && i + 1 < script.length) { const sk = escSkip(script, i); if (sk) i += sk; else { seen = true; atSep = false; markPat(); i += 1; } }
+      else if (ch === '$') { const n = nextCh(script, i); seen = true; atSep = false; markPat(); if (script[n] === '$') i = n; else if (script[n] === "'") { q = "$'"; i = n; } else if (script[n] === '{') { top.braces += 1; i = n; } else if (script[n] === '(') i = pushSub(i, n, ''); }
+      else if (ch === "'" || ch === '"') { q = ch; seen = true; atSep = false; markPat(); }
+      else if (ch === '`') { seen = true; atSep = false; markPat(); const j = scanTick(i, false); if (j < 0) return true; i = j; }
+      else if (ch === '#' && atSep && !top.braces) { if (segFrom >= 0 && seen && hit(i)) return true; while (i + 1 < script.length && script[i + 1] !== '\n') i += 1; if (segFrom >= 0) { buf = ''; segFrom = i + 1; } }
+      else if (ch === '|') {
+        const inCasePat = !top.braces && !top.ps.length && (tc?.s === 1 || tc?.s === 3);
+        if (inCasePat || top.braces) { atSep = true; if (inCasePat) { tc!.s = 3; top.cmdPos = false; } }
+        else { if (hit(i)) return true; atSep = true; const n = nextCh(script, i); if (script[n] === '|') i = n; else { if (script[n] === '&') i = n; if (!pre) { segFrom = i + 1; buf = ''; seen = false; } } if (inCmd) { top.cmdPos = true; top.pfx = 0; } }
+      } else if (ch === '\n' || ch === '\r') { if (segFrom >= 0 && seen && hit(i)) return true; atSep = true; if (!top.braces && inCmd) { top.cmdPos = true; top.pfx = 0; } }
+      else if (ch === '(') {
+        const wasSep = atSep, n = nextCh(script, i), ep = !top.braces && !noCmd && top.pfx >= 6 ? emptyParen(i) : -1; seen = true; atSep = true;
+        if (!top.braces) { if (ep >= 0) { top.cmdPos = true; top.pfx = 0; i = ep; } else if (tc?.s === 1 && !top.ps.length && !noCmd) tc.s = 3; else if (!noCmd && wasSep && script[n] === '(' && (pre ? !notDbl.has(n) : dblParen.has(n))) { top.ps.push(2, pre ? n * 8 + 6 : 2); top.cmdPos = false; top.pfx = 0; i = n; } else { top.ps.push(!noCmd && wasSep ? 0 : wasSep ? 2 : 3); top.cmdPos = !noCmd && wasSep; top.pfx = 0; } }
+      } else if (ch === '{') { const wasSep = atSep; seen = true; atSep = false; braceKw(wasSep); }
+      else if (ch === '}' && top.braces > 0) { top.braces -= 1; atSep = false; }
+      else if (');&<>}'.includes(ch)) {
+        if (!top.braces && hit(i)) return true;
+        const wasSep = atSep;
+        if (ch === '&') { atSep = true; const n = nextCh(script, i); if (script[n] === '&') i = n; if (!top.braces && inCmd) { top.cmdPos = true; top.pfx = 0; } }
+        else if (ch === '}') { atSep = false; braceKw(wasSep); }
+        else if (ch === ')') { if (!top.braces) { top.pfx = 0; while (top.ps[top.ps.length - 1] === 4) top.ps.pop(); if (top.ps.length > 0) { const p = top.ps.pop()!; if (pre && (p & 7) === 6) { const o = (p - 6) / 8; if (script[nextCh(script, i)] === ')') dblParen.add(o); else { notDbl.add(o); bad = true; } } atSep = !(p & 1); top.cmdPos = false; } else if (tc) { tc.s = 2; top.cmdPos = true; atSep = true; } else if (stack.length > 1) pop(i + 1); else atSep = true; } else atSep = false; }
+        else if (ch === ';') { atSep = true; if (!top.braces) { top.pfx = 0; const n = nextCh(script, i); if (pTop === 4) top.ps.pop(); if (tc?.s === 2 && !top.ps.length && (script[n] === ';' || script[n] === '&')) { tc.s = 1; top.cmdPos = false; i = n; } else if (tc && tc.s !== 2 && !top.ps.length) { top.ps = top.cases.pop()!.p; top.cmdPos = true; } else if (inCmd || pTop === 4) top.cmdPos = true; } }
+        else { const n = nextCh(script, i); if (script[n] === '(') { markPat(); seen = true; i = pushSub(i, n, '', false); } else atSep = true; }
+      } else if (!/\s/.test(ch)) {
+        seen = true; const wasSep = atSep; atSep = false;
+        if (!top.braces) {
+          const m = wasSep && (top.cmdPos || top.cases.length > 0 || pTop === 4) ? readKw(script, i) : null, kw = m?.[0];
+          if (kw === ']]' && pTop === 4) { top.ps.pop(); top.cmdPos = false; top.pfx = 0; i = m![1]; }
+          else if (wasSep && top.pfx === 5) { if (ch === '=') markPat(); else top.pfx = 6; }
+          else if (!wasSep && (top.pfx === 6 || top.pfx === 7)) { if (ch === '=') markPat(); }
+          else if (kw === 'case' && top.cmdPos && inCmd && !(dialect === 'zsh' && top.pfx === 9)) { top.cases.push({ p: top.ps, s: 0 }); top.ps = []; top.cmdPos = false; top.pfx = 0; i = m![1]; }
+          else if (kw === 'in' && tc?.s === 4 && !top.ps.length) { tc.s = 1; top.cmdPos = false; i = m![1]; }
+          else if (kw === 'esac' && tc && !top.ps.length && (tc.s === 1 || (tc.s === 2 && top.cmdPos))) { top.ps = top.cases.pop()!.p; top.cmdPos = false; top.pfx = 0; i = m![1]; }
+          else if (kw === '[[' && dialect !== 'sh' && top.cmdPos && inCmd) { top.ps.push(4); top.cmdPos = false; top.pfx = 0; i = m![1]; }
+          else if ((top.pfx === 1 && (kw === '-p' || kw === '--')) || (top.pfx === 4 && kw === '--')) { top.pfx = kw === '-p' ? 4 : 0; i = m![1]; }
+          else if (kw && CTRL_KWS.has(kw) && top.cmdPos && inCmd && (dialect !== 'sh' || (kw !== 'coproc' && kw !== 'time' && kw !== 'function'))) { top.pfx = kw === 'time' ? (dialect === 'bash' ? 1 : 0) : kw === 'coproc' ? (dialect === 'bash' ? 2 : 0) : kw === 'function' ? 5 : 0; i = m![1]; }
+          else if (wasSep && top.pfx === 2) { const ce = coprocNameEnd(script, i); if (ce >= 0) { top.pfx = 0; i = ce; } else markPat(); }
+          else { const canFn = wasSep && top.cmdPos && inCmd && top.pfx !== 9 && ch !== '='; markPat(); if (canFn) top.pfx = 7; }
+        }
+      } else { atSep = true; if (top.pfx === 6) top.pfx = 9; else if (top.pfx === 7) top.pfx = 8; }
+    }
+    if (pre) return bad;
+    while (true) { if (hit(script.length)) return true; if (stack.length <= 1) return false; pop(script.length); }
+  };
+  if (/\((?:\\\r?\n)*\(/.test(script) && /\)(?:\\\r?\n)*\)/.test(script)) {
+    for (let k = 0; k < 4; k += 1) { dblParen.clear(); if (!scan(true)) break; }
   }
-  while (true) { if (hit(script.length)) return true; if (stack.length <= 1) return false; pop(script.length); }
+  return scan(false);
 }
 
 function isObfuscatedPipe(cmd: readonly string[], script: string | null): boolean {
   const head = (cmd[0] ?? '').toLowerCase(), bin = head.replace(/^.*\//, ''), dialect = bin === 'sh' || bin === 'dash' ? 'sh' : bin === 'zsh' ? 'zsh' : 'bash';
-  return (script !== null && (hasPipeToShell(script, dialect) || EVAL_DYNAMIC_RE.test(script) || PROC_SUB_RE.test(script) || BASE64_PIPE_RE.test(script))) || head === 'eval' || head === 'source' || head === '.';
+  return (script !== null && (hasPipeToShell(script, dialect) || (bin === 'sh' && /\[(?:\\\r?\n)*\[/.test(script) && hasPipeToShell(script, 'bash')) || EVAL_DYNAMIC_RE.test(script) || PROC_SUB_RE.test(script) || BASE64_PIPE_RE.test(script))) || head === 'eval' || head === 'source' || head === '.';
 }
 
 /** R3 底线：危险命令在无 OS 沙箱时只收紧为「需确认」，不静默放行。 */
