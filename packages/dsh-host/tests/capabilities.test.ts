@@ -12,10 +12,12 @@ import {
   probeGoalsService,
   probeLlmService,
   probeServiceForAgent,
+  probeSpillStore,
   probeSubagentsService,
   probeTokenMeter,
   probeToolForAgent,
   probeWorkflowEngine,
+  readContextPressure,
 } from '../src/capabilities.js';
 import type {
   DshAgent,
@@ -180,6 +182,42 @@ describe('Preset-scoped dynamic probing (no top-level parameterless cache)', () 
     expect(probeTokenMeter(ctx, presetAgent)).toBe(tokenMeter);
     expect(probeLlmService(ctx, presetAgent)).toBe(llm);
     expect(probeServiceForAgent(ctx, 'nonexistent', presetAgent)).toBeUndefined();
+  });
+
+  it('AUD2-11: probes spillStore dynamically and safely reads tokenMeter.contextPressure(session)', async () => {
+    const rootSpill = { kind: 'root-spill' };
+    const presetSpill = { kind: 'preset-spill' };
+    const syncMeter: DshTokenMeterService = { contextPressure: (s) => ({ session: s, ratio: 0.72 }) };
+    const asyncMeter: DshTokenMeterService = { contextPressure: async () => 0 };
+    const throwingMeter: DshTokenMeterService = { contextPressure: () => { throw new Error('meter boom'); } };
+    const rejectingMeter: DshTokenMeterService = { contextPressure: async () => { throw new Error('async boom'); } };
+
+    const { ctx } = createMockContext({
+      services: {
+        spillStore: rootSpill,
+        tokenMeter: syncMeter,
+        agentPresets: {
+          serviceFor: <T = unknown>(agent: DshAgent | undefined, svc: string): T | undefined => {
+            if (agent?.id === 'a-preset' && svc === 'spillStore') return presetSpill as T;
+            if (agent?.id === 'a-async' && svc === 'tokenMeter') return asyncMeter as T;
+            if (agent?.id === 'a-throw' && svc === 'tokenMeter') return throwingMeter as T;
+            if (agent?.id === 'a-reject' && svc === 'tokenMeter') return rejectingMeter as T;
+            return undefined;
+          },
+        },
+      },
+    });
+
+    expect(probeSpillStore(ctx)).toBe(rootSpill);
+    expect(probeSpillStore(ctx, { id: 'a-preset' })).toBe(presetSpill);
+    expect(probeSpillStore(createMockContext().ctx)).toBeUndefined();
+
+    expect(await readContextPressure(ctx, undefined, 'sess-1')).toEqual({ session: 'sess-1', ratio: 0.72 });
+    expect(await readContextPressure(ctx, { id: 'a-async' }, 'sess-2')).toBe(0);
+    expect(await readContextPressure(ctx, { id: 'a-throw' }, 'sess-3')).toBeNull();
+    expect(await readContextPressure(ctx, { id: 'a-reject' }, 'sess-4')).toBeNull();
+    expect(await readContextPressure(createMockContext().ctx, undefined, 'sess-5')).toBeNull();
+    expect(await readContextPressure(createMockContext({ services: { tokenMeter: {} } }).ctx, undefined, 'sess-6')).toBeNull();
   });
 });
 

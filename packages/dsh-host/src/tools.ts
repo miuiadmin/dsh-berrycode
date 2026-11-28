@@ -58,8 +58,8 @@ async function computeGitTreeDigest(repoRoot: string): Promise<string> {
     return h.digest('hex');
   } catch { return ''; }
 }
-async function buildHostGitDiff(root: string): Promise<string> {
-  const [gd, dirty] = await Promise.all([execHardenedGit(root, ['diff', 'HEAD']), listDirtyPaths(root)]);
+async function buildHostGitDiff(root: string, preDirty?: readonly { readonly path: string; readonly untracked: boolean; readonly status: string }[]): Promise<string> {
+  const [gd, dirty] = await Promise.all([execHardenedGit(root, ['diff', 'HEAD']), preDirty ?? listDirtyPaths(root)]);
   const parts: string[] = gd.exitCode === 0 && gd.stdout.trim() ? [gd.stdout] : [];
   if (parts.length === 0 && gd.exitCode !== 0) { const cd = await execHardenedGit(root, ['diff', '--cached']); if (cd.exitCode === 0 && cd.stdout.trim()) parts.push(cd.stdout); }
   for (const d of dirty) {
@@ -80,11 +80,13 @@ function evaluateDebtLedger(store: SqliteStateStore, ws: string): boolean {
   }
   return ledgerOk;
 }
-async function checkHostGuards(root: string, changedPaths: readonly string[] = [], fallbackDiff = '', store?: SqliteStateStore) {
+async function checkHostGuards(root: string, changedPaths?: readonly string[], fallbackDiff = '', store?: SqliteStateStore) {
   const isGitRepo = existsSync(join(root, '.git'));
   const cp = isGitRepo ? await verifyGitControlPlane(root) : { ok: true as const };
-  const diffText = isGitRepo ? (cp.ok ? await buildHostGitDiff(root) : '') : fallbackDiff;
-  return { isGitRepo, cp, dg: diffText.trim() ? runDiffGuard({ repoRoot: root, changedPaths, diffText }) : null, arch: runArchFitnessCheck(root, changedPaths), ledgerOk: store ? evaluateDebtLedger(store, root) : true };
+  const dirty = isGitRepo && cp.ok ? await listDirtyPaths(root) : undefined;
+  const resolvedPaths = changedPaths ?? (dirty ? [...new Set(dirty.map((d) => d.path))] : []);
+  const diffText = isGitRepo ? (cp.ok ? await buildHostGitDiff(root, dirty) : '') : fallbackDiff;
+  return { isGitRepo, cp, changedPaths: resolvedPaths, dg: diffText.trim() ? runDiffGuard({ repoRoot: root, changedPaths: resolvedPaths, diffText }) : null, arch: runArchFitnessCheck(root, resolvedPaths), ledgerOk: store ? evaluateDebtLedger(store, root) : true };
 }
 const logEv = (s: SqliteStateStore, id: string, k: string, p: Record<string, unknown>, u: string | null = null): void => { s.runInShortTx((tx) => { tx.appendEvent(id, k, JSON.stringify(p), u); }); };
 const applyTr = (s: SqliteStateStore, id: string, tr: Extract<TransitionResult, { ok: true }>, meta: Record<string, unknown> = {}, u: string | null = null): void => {
@@ -262,23 +264,24 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
   return errRes('GUARD_BLOCKED', `Unknown berry_plan action: ${action}`);
 }
 
-async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; failedOracleId?: string; receipts: OracleExecutionReceipt[] }> {
-  const { run, store, binding } = rc; const changedPaths = asArr(args.changedPaths); const receipts: OracleExecutionReceipt[] = [];
-  const { isGitRepo, cp, dg, arch } = await checkHostGuards(binding.workspaceRoot, changedPaths, typeof args.diffText === 'string' ? args.diffText : '');
-  if (!cp.ok) return { failCode: 'CONTROL_PLANE_TAMPERED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: cp.detail ?? 'Git control plane tampered', receipts };
-  if (dg && !dg.ok) return { failCode: 'FIREWALL_BLOCKED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: dg.findings.map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts };
-  if (arch.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: arch.map((f) => `${f.analyzer}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts };
-  if (args.runAnalyzers === true) {
+async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; failedOracleId?: string; receipts: OracleExecutionReceipt[]; changedPaths: readonly string[]; isGitRepo: boolean }> {
+  const { run, store, binding } = rc; const explicitPaths = Array.isArray(args.changedPaths) ? asArr(args.changedPaths) : undefined; const receipts: OracleExecutionReceipt[] = [];
+  const { isGitRepo, cp, changedPaths, dg, arch } = await checkHostGuards(binding.workspaceRoot, explicitPaths, typeof args.diffText === 'string' ? args.diffText : '');
+  if (!cp.ok) return { failCode: 'CONTROL_PLANE_TAMPERED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: cp.detail ?? 'Git control plane tampered', receipts, changedPaths, isGitRepo };
+  if (dg && !dg.ok) return { failCode: 'FIREWALL_BLOCKED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: dg.findings.map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
+  if (arch.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: arch.map((f) => `${f.analyzer}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
+  if (args.runAnalyzers !== false) {
     const rep = await runNativeAnalyzers(binding.workspaceRoot, changedPaths);
-    if (!rep.ok) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: rep.findings.map((f) => `${f.analyzer}: ${f.message}`).join('; '), receipts };
+    if (!rep.ok) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: rep.findings.map((f) => `${f.analyzer}: ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
   }
   for (const ext of service.getAnalyzers()) {
     const errs = (await ext.analyze(binding.workspaceRoot, changedPaths)).filter((f) => f.severity === 'error');
-    if (errs.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: errs.map((f) => `${ext.id}: ${f.message}`).join('; '), receipts };
+    if (errs.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: errs.map((f) => `${ext.id}: ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
   }
   const verifiers = service.getVerifiers();
   const dbMeta = store.getOracleMetaMap(run.runId);
   const candidateTreeDigest = asStr(args.candidateTreeDigest) || (isGitRepo ? await computeGitTreeDigest(binding.workspaceRoot) : '');
+  const minCov = typeof args.minCoverage === 'number' && Number.isFinite(args.minCoverage) ? args.minCoverage : args.enforceCoverage === true ? 0.8 : null;
   for (const o of rc.oracles.filter((x) => x.proofStatus !== 'retired' && x.reqIds.some((id) => unit.reqIds.includes(id)))) {
     const key = `${run.runId}:${o.oracleId}`;
     const dbm = dbMeta.get(o.oracleId); const memm = mem.oracleMeta.get(key);
@@ -288,26 +291,29 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
     let receipt = verifiers.length > 0 ? await verifiers[0]!.verify(input) : await runOracleInPlace(input);
     for (let i = 1; i < verifiers.length && receipt.ok; i += 1) receipt = await verifiers[i]!.verify(input);
     receipts.push(receipt); const firstRun = meta.runCount === 0; meta.runCount += 1;
-    if (receipt.ok) {
+    const covLow = receipt.ok && minCov !== null && receipt.v8DiffCoverage !== null && receipt.v8DiffCoverage < minCov;
+    if (receipt.ok && !covLow) {
       store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: meta.lockedClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, proofStatus: 'proven', provenEpoch: run.workspaceTreeEpoch, lastExitCode: receipt.exitCode ?? 0, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: receipt.summary }]);
       if (receipt.coveredPaths.length > 0) store.replaceOracleDepIndex(run.runId, o.oracleId, receipt.coveredPaths.map((p) => ({ repoPath: p, fileSha256: shaFile(binding.workspaceRoot, p) })));
       logEv(store, run.runId, 'verification', { oracleId: o.oracleId, ok: true, passedCount: receipt.passedCount }, unit.unitId);
       continue;
     }
-    let failCat: FailureCategory = receipt.failureCategory ?? 'DETERMINISTIC_CODE_DEFECT'; const failCode = receipt.errorCode ?? 'ORACLE_FAILED';
-    if (verifiers.length === 0 && failCode === 'ORACLE_FAILED' && failCat !== 'ENV_INFRA' && args.enableFlakyProbes !== false && o.argv.length > 0 && existsSync(binding.workspaceRoot) && (args.checkFlaky === true || failCat === 'SUSPECTED_FLAKE')) {
+    const failSummary = covLow ? `Rung 4 coverage ${(receipt.v8DiffCoverage! * 100).toFixed(1)}% < ${(minCov! * 100).toFixed(1)}% threshold (${o.oracleId})` : receipt.summary;
+    let failCat: FailureCategory = covLow ? 'DETERMINISTIC_CODE_DEFECT' : (receipt.failureCategory ?? 'DETERMINISTIC_CODE_DEFECT');
+    const failCode: BerryErrorCode = covLow ? 'ORACLE_FAILED' : (receipt.errorCode ?? 'ORACLE_FAILED');
+    if (!covLow && verifiers.length === 0 && failCode === 'ORACLE_FAILED' && failCat !== 'ENV_INFRA' && args.enableFlakyProbes !== false && o.argv.length > 0 && existsSync(binding.workspaceRoot) && (args.checkFlaky === true || failCat === 'SUSPECTED_FLAKE')) {
       const touches = args.touchesChangedSurface === true || (changedPaths.length > 0 && changedPaths.some((p) => receipt.coveredPaths.includes(p) || meta.lockedTestPaths.includes(p)));
       const probe = await runFlakyProbes({ oracleInput: input, touchesChangedSurface: touches, initialReceipt: receipt });
       failCat = probe.category; receipts.push(...probe.receipts);
     }
-    if (shouldRecordRedReceipt({ oracleKind: o.kind, wave: unit.wave, isNewOracle: o.proofStatus === 'unverified', firstRun, failureCategory: failCat, failureIsSyntaxError: SYNTAX_ERR_RE.test(receipt.summary), redReceiptSha: meta.redReceiptSha })) {
+    if (!covLow && shouldRecordRedReceipt({ oracleKind: o.kind, wave: unit.wave, isNewOracle: o.proofStatus === 'unverified', firstRun, failureCategory: failCat, failureIsSyntaxError: SYNTAX_ERR_RE.test(receipt.summary), redReceiptSha: meta.redReceiptSha })) {
       meta.redReceiptSha = sha256Hex(`${run.runId}:${o.oracleId}:${receipt.exitCode ?? 'null'}:${receipt.summary}`);
     }
-    store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: meta.lockedClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, proofStatus: 'failed', lastExitCode: receipt.exitCode, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: receipt.summary }]);
-    logEv(store, run.runId, 'verification', { oracleId: o.oracleId, ok: false, errorCode: failCode, failureCategory: failCat, redReceiptSha: meta.redReceiptSha }, unit.unitId);
-    return { failCode, failCat, failDetail: receipt.summary, failedOracleId: o.oracleId, receipts };
+    store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: meta.lockedClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, proofStatus: 'failed', lastExitCode: receipt.exitCode, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: failSummary }]);
+    logEv(store, run.runId, 'verification', { oracleId: o.oracleId, ok: false, errorCode: failCode, failureCategory: failCat, redReceiptSha: meta.redReceiptSha, ...(covLow ? { v8DiffCoverage: receipt.v8DiffCoverage, minCoverage: minCov } : {}) }, unit.unitId);
+    return { failCode, failCat, failDetail: failSummary, failedOracleId: o.oracleId, receipts, changedPaths, isGitRepo };
   }
-  return { failCode: null, failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: '', receipts };
+  return { failCode: null, failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: '', receipts, changedPaths, isGitRepo };
 }
 
 async function handleStep(args: Record<string, unknown>, exec: DshToolExecution, rc: RunContext, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, mem: HostMem, hooks?: ToolHostHooks): Promise<DshToolResult> {
@@ -328,15 +334,18 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     const readyTr = transitionRun(buildSnapshot(rc, state, mem, { activeUnitHasDiff: args.hasDiff !== false }), { type: 'unit_ready' });
     if (!readyTr.ok) return errRes(readyTr.code, readyTr.reason);
     store.upsertUnits(run.runId, [{ ...unit, status: 'verifying' }]); applyTr(store, run.runId, readyTr, { unitId }, unitId); state.turnStopInterventions.delete(run.runId);
-    const { failCode, failCat, failDetail, failedOracleId, receipts } = await runVerification(args, rc, unit, service, mem);
+    const { failCode, failCat, failDetail, failedOracleId, receipts, changedPaths: verPaths, isGitRepo } = await runVerification(args, rc, unit, service, mem);
     const post = loadRun(store, run.runId)!;
     if (!failCode) {
       const doneUnit: UpsertUnitInput = { ...unit, status: 'done', commitSha: asStr(args.commitSha) || unit.commitSha };
-      const patches: UpsertUnitInput[] = [doneUnit];
+      const patches: UpsertUnitInput[] = [doneUnit]; let sliceCloseoutRequired: string | undefined;
       if (unit.parentId) {
         const parent = post.units.find((u) => u.unitId === unit.parentId && u.kind === 'slice' && !u.isSketch);
         const sibs = parent ? post.units.filter((u) => u.parentId === parent.unitId && u.status !== 'retired') : [];
-        if (parent && sibs.length > 0 && sibs.every((s) => s.unitId === unitId || s.status === 'done')) patches.push({ ...parent, status: 'done' });
+        if (parent && sibs.length > 0 && sibs.every((s) => s.unitId === unitId || s.status === 'done')) {
+          patches.push({ ...parent, status: run.tier >= 3 ? 'verifying' : 'done' });
+          if (run.tier >= 3) sliceCloseoutRequired = parent.unitId;
+        }
       }
       store.upsertUnits(run.runId, patches);
       const pMap = new Map(patches.map((u) => [u.unitId, u]));
@@ -346,11 +355,13 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
         const adv = transitionRun(buildSnapshot(post, state, mem, { units: updated }), { type: 'retry_or_advance', mode: 'advance' });
         if (adv.ok) { nextState = adv.to; applyTr(store, run.runId, adv, { unitId }, unitId); }
       }
+      let pendingIntegrationTreeSha: string | undefined;
+      if (isGitRepo) { try { const wt = await execHardenedGit(binding.workspaceRoot, ['write-tree']); const sha = wt.exitCode === 0 ? wt.stdout.trim() : ''; if (/^[0-9a-f]{40,64}$/i.test(sha)) pendingIntegrationTreeSha = sha; } catch { /* unborn repo */ } }
       const nextCount = post.run.unitsDoneSinceAssess + 1;
-      store.updateRunFields(run.runId, { activeUnitId: null, unitsDoneSinceAssess: nextCount });
-      const changedPaths = Array.isArray(args.changedPaths) ? asArr(args.changedPaths) : [...new Set(receipts.flatMap((r) => r.coveredPaths))];
+      store.updateRunFields(run.runId, { activeUnitId: null, unitsDoneSinceAssess: nextCount, ...(pendingIntegrationTreeSha ? { pendingIntegrationTreeSha } : {}) });
+      const changedPaths = Array.isArray(args.changedPaths) ? asArr(args.changedPaths) : (verPaths.length > 0 ? verPaths : [...new Set(receipts.flatMap((r) => r.coveredPaths))]);
       await hooks?.onUnitVerified?.(run.runId, unitId, binding.workspaceRoot, changedPaths);
-      return okRes({ action, runId: run.runId, unitId, unitStatus: 'done', state: nextState, unitsDoneSinceAssess: nextCount, receipts });
+      return okRes({ action, runId: run.runId, unitId, unitStatus: 'done', state: nextState, unitsDoneSinceAssess: nextCount, ...(sliceCloseoutRequired ? { sliceCloseoutRequired } : {}), receipts });
     }
     if (failCode === 'CONTROL_PLANE_TAMPERED') {
       state.pauseReasons.set(run.runId, 'CONTROL_PLANE_TAMPERED');
@@ -370,7 +381,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
       if (brk.ok) { state.pauseReasons.set(run.runId, reason); applyTr(store, run.runId, brk, { reason, pauseReason: reason, blockedUnitIds: blocked }, unitId); }
       return errRes(ladder.code ?? failCode, `${ladder.reason}: ${failDetail}`, { decision: ladder.decision, retryRung: ladder.next.retryRung, blockedUnitIds: blocked, state: 'PAUSED', receipts });
     }
-    const touchedPaths = asArr(args.changedPaths).length > 0 ? asArr(args.changedPaths) : [...unit.allowedWriteGlobs];
+    const touchedPaths = verPaths.length > 0 ? verPaths : [...unit.allowedWriteGlobs];
     if (ladder.decision === 'ISOLATE_DEBT') {
       store.upsertLedgerNote(binding.workspaceRoot, { noteId: `flake-${sha256Hex(`${run.runId}:${unitId}:${failedOracleId ?? ''}:${ladder.next.flakeIsolations}`).slice(0, 12)}`, kind: 'debt', scopePath: touchedPaths[0] ?? '.', title: `Flaky oracle isolated (${failedOracleId ?? unitId})`, summary: `Isolated suspected flake #${ladder.next.flakeIsolations}/3 for ${unitId}: ${failDetail}`.slice(0, 400), ceiling: 'max 3 flake isolations per run', dueAt: null, maxFileLoc: null, upgradePlan: `Stabilize flaky oracle ${failedOracleId ?? unitId} and remove isolation`, status: 'active' });
     }
@@ -407,7 +418,11 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     store.updateRunFields(run.runId, { lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: verdict, lastAssessWorkflowId: workflowId, ...(clean ? { unitsDoneSinceAssess: 0 } : {}) });
     mem.attestations.set(run.runId, { epoch: run.workspaceTreeEpoch, ok: attestedOk, workflowId, verdict });
     state.turnStopInterventions.delete(run.runId);
-    const post = loadRun(store, run.runId) ?? rc;
+    let post = loadRun(store, run.runId) ?? rc;
+    if (clean && checkpoint === 'slice_closeout') {
+      const doneSlices = post.units.filter((u) => { const kids = u.kind === 'slice' && u.status === 'verifying' ? post.units.filter((c) => c.parentId === u.unitId && c.kind === 'task' && c.status !== 'retired') : []; return kids.length > 0 && kids.every((c) => c.status === 'done'); }).map((u) => ({ ...u, status: 'done' as const }));
+      if (doneSlices.length > 0) { store.upsertUnits(run.runId, doneSlices); post = loadRun(store, run.runId) ?? post; }
+    }
     let nextState = post.run.state;
     if (post.run.state === 'VERIFYING' && verdict === 'REFINE_NEXT_SLICE') {
       const refTr = transitionRun(buildSnapshot(post, state, mem), { type: 'refine_next_slice' });
@@ -462,7 +477,7 @@ const REQ_ARR = { type: 'array', items: { type: 'object', properties: { reqId: S
 const UNIT_ARR = { type: 'array', items: { type: 'object', properties: { unitId: STR, parentId: STR, kind: { type: 'string', enum: ['slice', 'task'] }, seq: NUM, wave: NUM, isSketch: BOOL, title: STR, scopeSummary: STR, reqIds: STR_ARR, dependsOn: STR_ARR, allowedWriteGlobs: STR_ARR }, required: ['unitId'], additionalProperties: true } } as const;
 const ORACLE_ARR = { type: 'array', items: { type: 'object', properties: { oracleId: STR, reqIds: STR_ARR, kind: { type: 'string', enum: ['unit', 'integration', 'static', 'nongoal_guard', 'cross_exam'] }, argv: STR_ARR, lockedTestPaths: STR_ARR, timeoutTier: { type: 'string', enum: ['fast_30s', 'integration_300s', 'heavy_600s'] } }, required: ['oracleId'], additionalProperties: true } } as const;
 const PLAN_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] }, sliceId: STR, reqs: REQ_ARR, units: UNIT_ARR, oracles: ORACLE_ARR, items: { type: 'array', items: { type: 'object', properties: { reqId: STR, statement: STR }, additionalProperties: true } }, tasks: UNIT_ARR, reqIds: STR_ARR, newObjective: STR, supersededReqIds: STR_ARR, addedReqs: REQ_ARR, impactedUnitIds: STR_ARR }, additionalProperties: true };
-const STEP_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] }, unitId: STR, summary: STR, checkpoint: STR, scopePath: STR, title: STR, finalSummary: STR, changedPaths: STR_ARR, commitSha: STR, hasDiff: BOOL, runAnalyzers: BOOL, checkFlaky: BOOL, enableFlakyProbes: BOOL, diffText: STR, candidateTreeDigest: STR }, additionalProperties: true };
+const STEP_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] }, unitId: STR, summary: STR, checkpoint: STR, scopePath: STR, title: STR, finalSummary: STR, changedPaths: STR_ARR, commitSha: STR, hasDiff: BOOL, runAnalyzers: BOOL, checkFlaky: BOOL, enableFlakyProbes: BOOL, diffText: STR, candidateTreeDigest: STR, minCoverage: NUM, enforceCoverage: BOOL }, additionalProperties: true };
 const RECALL_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['search', 'record_debt'] }, query: STR, scopePath: STR, maxBytes: NUM, title: STR, summary: STR, ceiling: STR, dueAt: NUM, maxFileLoc: NUM, upgradePlan: STR }, additionalProperties: true };
 
 const BERRY_TOOL_OUTPUT = {

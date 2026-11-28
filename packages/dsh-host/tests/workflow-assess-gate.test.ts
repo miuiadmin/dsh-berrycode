@@ -1040,4 +1040,53 @@ describe('cross-round remediation breaker', () => {
       pauseReason: 'HUMAN_PAUSE',
     });
   });
+
+  it('A1 slice_closeout gate: promotes verifying slices with all done child tasks to done only on clean slice_closeout verdict', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runState: 'VERIFYING' });
+    store.upsertUnits(runId, [
+      { unitId: 'S-1', parentId: null, kind: 'slice', seq: 1, wave: 1, isSketch: false, title: 'Slice 1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: [], retryRung: 0, status: 'verifying', commitSha: null },
+      { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Task 1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'done', commitSha: 'abc' },
+      { unitId: 'S-2', parentId: null, kind: 'slice', seq: 2, wave: 2, isSketch: false, title: 'Slice 2', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: [], retryRung: 0, status: 'verifying', commitSha: null },
+      { unitId: 'U-2', parentId: 'S-2', kind: 'task', seq: 2, wave: 2, isSketch: false, title: 'Task 2', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+    ]);
+
+    const runAssess = async (checkpoint: AssessCheckpoint, verdict: 'CONTINUE' | 'REFINE_NEXT_SLICE' | 'REMEDIATION_REQUIRED') => {
+      let emit!: (ev: DshSessionEvent) => void;
+      const host = createMockHost({
+        workflowEngine: {
+          start: async () => {
+            emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+            emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+            return {
+              id: `wf-a1-${checkpoint}-${verdict}`,
+              agentsStarted: 2,
+              result: Promise.resolve(verdict === 'REMEDIATION_REQUIRED'
+                ? { verdict, requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: 'Still partial' }] }
+                : { ...makeCleanReport('src/real.ts:2'), verdict }),
+            };
+          },
+        },
+      });
+      emit = host.emitSessionEvent;
+      return runHostAssessmentWorkflow(host.ctx, { state, store }, { runId, workspaceRoot: repo, checkpoint });
+    };
+
+    const statusOf = (id: string) => store.runInShortTx((tx) => tx.listUnits(runId)).find((u) => u.unitId === id)?.status;
+
+    // Non-slice_closeout clean assessment must NOT promote verifying slice S-1
+    expect((await runAssess('manual', 'CONTINUE')).ok).toBe(true);
+    expect(statusOf('S-1')).toBe('verifying');
+
+    // slice_closeout with REMEDIATION_REQUIRED must NOT promote S-1
+    expect((await runAssess('slice_closeout', 'REMEDIATION_REQUIRED')).ok).toBe(true);
+    expect(statusOf('S-1')).toBe('verifying');
+
+    // slice_closeout with clean verdict promotes S-1 (all tasks done) to done, while leaving S-2 (pending child task) verifying
+    const closed = await runAssess('slice_closeout', 'REFINE_NEXT_SLICE');
+    expect(closed.ok && closed.verdict === 'REFINE_NEXT_SLICE').toBe(true);
+    expect(statusOf('S-1')).toBe('done');
+    expect(statusOf('S-2')).toBe('verifying');
+  });
 });

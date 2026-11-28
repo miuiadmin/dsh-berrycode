@@ -237,7 +237,13 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
     return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: 'PAUSE_FOR_HUMAN', paused: true, pauseReason: 'HUMAN_PAUSE', remediationRounds: run.remediationRounds, ...(remTasks.length > 0 ? { remediationTasks: remTasks } : {}), report, truth: att.truth, envelope: att.envelope };
   }
   const clean = CLEAN_VERDICTS.has(att.verdict);
-  if (clean) { mem.lastGapSigs.delete(run.runId); recordAttestedWorkflowId(deps.state, run.runId, exec.workflowId); }
+  if (clean) {
+    mem.lastGapSigs.delete(run.runId); recordAttestedWorkflowId(deps.state, run.runId, exec.workflowId);
+    if (input.checkpoint === 'slice_closeout') {
+      const doneSlices = units.filter((u) => { const kids = u.kind === 'slice' && u.status === 'verifying' ? units.filter((c) => c.parentId === u.unitId && c.kind === 'task' && c.status !== 'retired') : []; return kids.length > 0 && kids.every((c) => c.status === 'done'); }).map((u) => ({ ...u, status: 'done' as const }));
+      if (doneSlices.length > 0) store.upsertUnits(run.runId, doneSlices);
+    }
+  }
   store.updateRunFields(run.runId, { ...(clean ? { remediationRounds: 0, unitsDoneSinceAssess: 0 } : {}), lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: att.verdict, lastAssessWorkflowId: exec.workflowId });
   logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: att.verdict, epoch: run.workspaceTreeEpoch });
   return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: att.verdict, paused: false, remediationRounds: clean ? 0 : run.remediationRounds, report, truth: att.truth, envelope: att.envelope };

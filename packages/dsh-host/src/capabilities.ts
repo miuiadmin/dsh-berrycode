@@ -63,6 +63,12 @@ export const probeSubagentsService = (ctx: DshContext, agent?: DshAgent): DshSub
 export const probeAskUserTool = (ctx: DshContext, agent?: DshAgent): unknown => probeToolForAgent(ctx, 'ask_user_question', agent);
 export const probeTokenMeter = (ctx: DshContext, agent?: DshAgent): DshTokenMeterService | undefined => probeServiceForAgent<DshTokenMeterService>(ctx, 'tokenMeter', agent);
 export const probeLlmService = (ctx: DshContext, agent?: DshAgent): DshLlmService | undefined => probeServiceForAgent<DshLlmService>(ctx, 'llm', agent);
+export const probeSpillStore = (ctx: DshContext, agent?: DshAgent): unknown => probeServiceForAgent(ctx, 'spillStore', agent);
+export async function readContextPressure(ctx: DshContext, agent?: DshAgent, session?: unknown): Promise<unknown> {
+  const meter = probeTokenMeter(ctx, agent);
+  if (typeof meter?.contextPressure !== 'function') return null;
+  try { return (await meter.contextPressure(session)) ?? null; } catch { return null; }
+}
 
 export function mountBundledSkills(ctx: DshContext, options: MountBundledSkillsOptions = {}): DshDisposable {
   if (typeof ctx.inject !== 'function') return undefined;

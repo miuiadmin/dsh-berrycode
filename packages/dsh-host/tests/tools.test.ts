@@ -1071,13 +1071,19 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
 
     h.state.turnStopInterventions.set(h.runId, 1);
     const sub = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
-    expect(parseBody(sub).state).toBe('VERIFYING');
+    expect(parseBody(sub)).toMatchObject({ state: 'VERIFYING', sliceCloseoutRequired: 'S-1' });
+    expect(h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'S-1')?.status).toBe('verifying');
     expect(h.state.turnStopInterventions.has(h.runId)).toBe(false);
 
-    // DC-08: assess with REFINE_NEXT_SLICE in VERIFYING transitions to SCOPING
+    // A1 gate + DC-08: non-slice_closeout keeps S-1 verifying & blocks refine_next_slice; slice_closeout promotes S-1 -> done and transitions VERIFYING->SCOPING
+    const nonCloseout = await h.call('berry_step', { action: 'assess', checkpoint: 'manual' });
+    expect(parseBody(nonCloseout)).toMatchObject({ ok: true, verdict: 'REFINE_NEXT_SLICE', state: 'VERIFYING' });
+    expect(h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'S-1')?.status).toBe('verifying');
+
     h.state.turnStopInterventions.set(h.runId, 1);
-    const refAssess = await h.call('berry_step', { action: 'assess', checkpoint: 'slice_end' });
+    const refAssess = await h.call('berry_step', { action: 'assess', checkpoint: 'slice_closeout' });
     expect(parseBody(refAssess)).toMatchObject({ ok: true, verdict: 'REFINE_NEXT_SLICE', state: 'SCOPING', paused: false });
+    expect(h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'S-1')?.status).toBe('done');
     expect(h.store.getActiveRun(h.workspaceRoot)?.state).toBe('SCOPING');
     expect(h.state.turnStopInterventions.has(h.runId)).toBe(false);
 
@@ -1123,5 +1129,112 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     const ok = await h.call('berry_step', { action: 'close', finalSummary: 'Clean' });
     expect(ok.isError).toBe(false);
     expect(parseBody(ok)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
+  });
+
+  it('T2 slice completion marks parent slice done directly without sliceCloseoutRequired', async () => {
+    const h = setupHarness({ tier: 2 });
+    h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
+    writeFileSync(join(h.workspaceRoot, 't2.test.mjs'), 'export {};\n');
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'T2 slice' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't2.test.mjs'], lockedTestPaths: ['t2.test.mjs'] }],
+    })).isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    const sub = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+    expect(sub.isError).toBe(false);
+    expect(parseBody(sub).sliceCloseoutRequired).toBeUndefined();
+    expect(h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'S-1')?.status).toBe('done');
+  });
+
+  it('Rung 4 coverage threshold: non-blocking when unrequested or null, ORACLE_FAILED when v8DiffCoverage < minCoverage', async () => {
+    const h = setupHarness({ tier: 2 });
+    let nextCov: number | null = 0.5;
+    h.service.registerVerifier({
+      id: 'cov-thresh-v',
+      verify: async (i) => ({ ...passReceipt(i.oracleId), v8DiffCoverage: nextCov }),
+    });
+    writeFileSync(join(h.workspaceRoot, 'c.test.mjs'), 'export {};\n');
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Coverage' }],
+      units: [
+        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-1'] },
+        { unitId: 'U-3', kind: 'task', seq: 3, reqIds: ['REQ-1'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'c.test.mjs'], lockedTestPaths: ['c.test.mjs'] }],
+    })).isError).toBe(false);
+
+    // 1. Neither enforceCoverage nor minCoverage -> 0.5 passes non-blocking
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(false);
+
+    // 2. enforceCoverage: true (default 0.8) fails on 0.75 with ORACLE_FAILED, passes when v8DiffCoverage is null
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-2' });
+    nextCov = 0.75;
+    const lowDefault = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-2', enforceCoverage: true });
+    expect(lowDefault.isError).toBe(true);
+    expect(parseBody(lowDefault)).toMatchObject({ ok: false, code: 'ORACLE_FAILED' });
+    expect(String(parseBody(lowDefault).detail)).toContain('75.0%');
+    expect(String(parseBody(lowDefault).detail)).toContain('80.0%');
+
+    nextCov = null;
+    expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-2', enforceCoverage: true })).isError).toBe(false);
+
+    // 3. Explicit minCoverage: 0.9 fails on 0.85 and passes on 0.92
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-3' });
+    nextCov = 0.85;
+    const lowCustom = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-3', minCoverage: 0.9 });
+    expect(lowCustom.isError).toBe(true);
+    expect(parseBody(lowCustom)).toMatchObject({ ok: false, code: 'ORACLE_FAILED' });
+    expect(String(parseBody(lowCustom).detail)).toContain('90.0%');
+
+    nextCov = 0.92;
+    expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-3', minCoverage: 0.9 })).isError).toBe(false);
+  });
+
+  it('AUD2-06 & §5.1: derives changedPaths from git listDirtyPaths, runs Rung 2 native analyzers by default, and registers pendingIntegrationTreeSha', async () => {
+    const repoRoot = makeTempDir('berry-aud206-');
+    const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    git(['init', '-b', 'main']); git(['config', 'user.name', 'Test']); git(['config', 'user.email', 'test@local']);
+    mkdirSync(join(repoRoot, '.agents/tools'), { recursive: true });
+    mkdirSync(join(repoRoot, 'docs'), { recursive: true });
+    mkdirSync(join(repoRoot, 'tests'), { recursive: true });
+    writeFileSync(join(repoRoot, '.agents/tools/check-docs.mjs'), 'console.error("[组 1 · 规范] docs/spec.md:1 — broken doc"); process.exit(1);\n');
+    writeFileSync(join(repoRoot, 'docs/spec.md'), '# Spec\n');
+    writeFileSync(join(repoRoot, 'tests/ok.test.mjs'), "import test from 'node:test'; test('ok', () => {});\n");
+    git(['add', '-A']); git(['commit', '-m', 'init']);
+
+    const seenAnalyzerPaths: string[][] = [];
+    const h = setupHarness({ tier: 2, workspaceRoot: repoRoot });
+    h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
+    h.service.registerAnalyzer({ id: 'spy-a', analyze: async (_root, paths) => { seenAnalyzerPaths.push([...paths]); return []; } });
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Docs + tree anchor' }],
+      units: [{ unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['docs/**'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'tests/ok.test.mjs'], lockedTestPaths: ['tests/ok.test.mjs'] }],
+    })).isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+
+    // Dirty docs/spec.md without passing args.changedPaths or runAnalyzers -> derives ['docs/spec.md'] & runs check-docs.mjs by default -> ORACLE_FAILED
+    writeFileSync(join(repoRoot, 'docs/spec.md'), '# Spec updated\n');
+    const nativeBlocked = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+    expect(nativeBlocked.isError).toBe(true);
+    expect(parseBody(nativeBlocked)).toMatchObject({ ok: false, code: 'ORACLE_FAILED' });
+    expect(String(parseBody(nativeBlocked).detail)).toContain('curia-docs');
+
+    // Explicitly passing runAnalyzers: false skips native analyzer, forwards derived ['docs/spec.md'] to ext analyzer, and records pendingIntegrationTreeSha
+    const subOk = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1', runAnalyzers: false });
+    expect(subOk.isError).toBe(false);
+    expect(seenAnalyzerPaths).toEqual([['docs/spec.md']]);
+    const expectedTreeSha = git(['write-tree']);
+    expect(h.store.runInShortTx((tx) => tx.getRun(h.runId))?.pendingIntegrationTreeSha).toBe(expectedTreeSha);
+    expect(expectedTreeSha).toMatch(/^[0-9a-f]{40}$/);
   });
 });
