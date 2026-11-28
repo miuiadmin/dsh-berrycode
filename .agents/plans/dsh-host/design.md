@@ -75,11 +75,14 @@ Version: 1.1.0
 
 ## 验收标准
 
-- [ ] `packages/dsh-host` 构建产物通过自包含检查：含 `cordis.patch.yml`、`skills/`、`lib/client.js`、`dsh.client` 对象及零 runtime `workspace:*`
-- [ ] `tools.ts` 单测覆盖 3 工具全部动作、人类独占 `pendingHumanAmendToken` 拦模型自调 `amend` 及全部 `BerryErrorCode`
-- [ ] `firewall-post-exec.ts` 单测覆盖 `tools/execute` `dispatchedSnapshots` 在工具写盘后抛错/abort 时仍无条件执行 O(dirty) 回滚，以及持久化 PTY 与高危 MCP 管控
-- [ ] `workflow-assess-gate.ts` 单测覆盖宿主直调 `workflowEngine.start()`、四重物理证明拦截空壳/幻觉 `file:line`、以及模型自调通用 `workflow` 不计关单回执
-- [ ] Real-Host 测试覆盖 Preset 动态探测 `ctx.tools.get(name, agent)`、`skillCtx.plugin(skillFilesystem, ...)` 挂载、单一全局 `session/event` 计量不双计与 HMR `'replacement'` 保活
+- [x] `packages/dsh-host` 构建产物通过自包含检查：含 `cordis.patch.yml`、`skills/`、`lib/client.js`、`dsh.client` 对象及零 runtime `workspace:*`
+- [x] `tools.ts` 单测覆盖 3 工具全部动作、人类独占 `pendingHumanAmendToken` 拦模型自调 `amend` 及全部 `BerryErrorCode`
+- [x] `firewall-post-exec.ts` 单测覆盖 `tools/execute` `dispatchedSnapshots` 在工具写盘后抛错/abort 时仍无条件执行 O(dirty) 回滚，以及持久化 PTY 与高危 MCP 管控
+- [x] `workflow-assess-gate.ts` 单测覆盖宿主直调 `workflowEngine.start()`、四重物理证明拦截空壳/幻觉 `file:line`、以及模型自调通用 `workflow` 不计关单回执
+- [x] Real-Host 测试覆盖 Preset 动态探测 `ctx.tools.get(name, agent)`、`skillCtx.plugin(skillFilesystem, ...)` 挂载、单一全局 `session/event` 计量不双计与 HMR `'replacement'` 保活
+
+> Verified: 2026-11-28 · fbd0c4f · 5/5 · tests 81
+> Quality reviewed: lead agent 复审 packages/dsh-host/src/*、自包含 Bundle 与 DSH 0.2.2-rc.5 berry-dev/berry-web-dev 隔离 Profile 实测（81 单测与 15 任务 E2E 全绿）· 2026-11-28
 
 ## 适用边界
 
