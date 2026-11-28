@@ -1,0 +1,399 @@
+import { describe, expect, it } from 'vitest';
+import { runDiffGuard } from '../src/diff-guard.js';
+
+function makeDiff(path: string, hunkHeader: string, bodyLines: readonly string[]): string {
+  return [
+    `diff --git a/${path} b/${path}`,
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    hunkHeader,
+    ...bodyLines,
+  ].join('\n');
+}
+
+describe('runDiffGuard (Rung 1)', () => {
+  it('passes clean production and test diffs with zero findings in under 50ms', () => {
+    const diffText = [
+      makeDiff('src/service/orders.ts', '@@ -10,4 +10,8 @@ export function createOrder(input: OrderInput) {', [
+        '   const normalized = normalizeOrder(input);',
+        '+  try {',
+        '+    return submitOrder(normalized);',
+        '+  } catch (err) {',
+        '+    logger.error(err);',
+        '+    throw err;',
+        '+  }',
+        ' }',
+      ]),
+      makeDiff('packages/core/tests/orders.test.ts', '@@ -1,2 +1,6 @@', [
+        " import { describe, expect, it } from 'vitest';",
+        "+it('creates normalized orders', () => {",
+        '+  const result = createOrder({ id: 1 });',
+        '+  expect(result.ok).toBe(true);',
+        '+});',
+      ]),
+    ].join('\n');
+
+    const report = runDiffGuard({
+      repoRoot: '/repo',
+      changedPaths: ['src/service/orders.ts', 'packages/core/tests/orders.test.ts'],
+      diffText,
+    });
+
+    expect(report.ok).toBe(true);
+    expect(report.findings).toEqual([]);
+    expect(report.durationMs).toBeLessThan(50);
+  });
+
+  it('passes empty diff immediately', () => {
+    const report = runDiffGuard({ repoRoot: '/repo', changedPaths: [], diffText: '' });
+    expect(report.ok).toBe(true);
+    expect(report.findings).toEqual([]);
+    expect(report.durationMs).toBeLessThan(50);
+  });
+
+  describe('EMPTY_CATCH', () => {
+    it('detects single-line, multi-line JS/TS empty catch and Python except: pass with exact line numbers', () => {
+      const diffText = [
+        makeDiff('src/worker.ts', '@@ -20,3 +20,10 @@', [
+          ' const a = 1;',
+          '+try { op1(); } catch (e) {}',
+          '+try { op2(); } catch {}',
+          '+try {',
+          '+  op3();',
+          '+} catch (err) {',
+          '+}',
+          ' return a;',
+        ]),
+        makeDiff('scripts/sync.py', '@@ -5,2 +5,9 @@', [
+          ' def sync():',
+          '+    try:',
+          '+        run()',
+          '+    except ValueError: pass',
+          '+    try:',
+          '+        run_more()',
+          '+    except Exception:',
+          '+        pass',
+        ]),
+      ].join('\n');
+
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/worker.ts', 'scripts/sync.py'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'EMPTY_CATCH', path: 'src/worker.ts', line: 21 },
+        { ruleId: 'EMPTY_CATCH', path: 'src/worker.ts', line: 22 },
+        { ruleId: 'EMPTY_CATCH', path: 'src/worker.ts', line: 25 },
+        { ruleId: 'EMPTY_CATCH', path: 'scripts/sync.py', line: 8 },
+        { ruleId: 'EMPTY_CATCH', path: 'scripts/sync.py', line: 11 },
+      ]);
+    });
+
+    it('allows catch/except blocks with real handling or explicit comment', () => {
+      const diffText = [
+        makeDiff('src/worker.ts', '@@ -1,1 +1,11 @@', [
+          '+try { op1(); } catch (e) { logger.error(e); }',
+          '+try { op2(); } catch (e) { /* intentional fallback */ }',
+          '+try {',
+          '+  op3();',
+          '+} catch (e) {',
+          '+  // optional file may not exist',
+          '+}',
+        ]),
+        makeDiff('scripts/sync.py', '@@ -1,1 +1,7 @@', [
+          '+try:',
+          '+    run()',
+          '+except FileNotFoundError:',
+          '+    # expected on cold boot',
+          '+    pass',
+        ]),
+      ].join('\n');
+
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/worker.ts', 'scripts/sync.py'], diffText });
+      expect(report.ok).toBe(true);
+      expect(report.findings).toEqual([]);
+    });
+  });
+
+  describe('UNJUSTIFIED_TYPE_SUPPRESSION', () => {
+    it('flags raw as any, @ts-ignore, @ts-nocheck, eslint-disable, and bare @ts-expect-error', () => {
+      const diffText = makeDiff('src/adapter.ts', '@@ -1,1 +1,7 @@', [
+        '+// @ts-nocheck',
+        '+// @ts-ignore',
+        '+// eslint-disable-next-line no-console',
+        '+const val = payload as any;',
+        '+// @ts-expect-error',
+        '+const ok = 1;',
+      ]);
+
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/adapter.ts'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', path: 'src/adapter.ts', line: 1 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', path: 'src/adapter.ts', line: 2 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', path: 'src/adapter.ts', line: 3 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', path: 'src/adapter.ts', line: 4 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', path: 'src/adapter.ts', line: 5 },
+      ]);
+    });
+
+    it('allows justified suppressions with reason:, berry-allow:, -- explanation, or @ts-expect-error reason text', () => {
+      const diffText = makeDiff('src/adapter.ts', '@@ -1,1 +1,9 @@', [
+        '+const a = raw as any; // reason: third-party SDK untyped envelope',
+        '+const b = raw as any; // berry-allow: validated at runtime schema',
+        '+// reason: dynamic plugin hook payload',
+        '+const c = raw as any;',
+        '+// eslint-disable-next-line no-console -- CLI stdout output',
+        '+// @ts-expect-error intentional invalid argument check',
+        '+// Never write as any without justification',
+      ]);
+
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/adapter.ts'], diffText });
+      expect(report.ok).toBe(true);
+      expect(report.findings).toEqual([]);
+    });
+  });
+
+  describe('TEST_SNIFF_BACKDOOR', () => {
+    it('detects all test-environment sniffing backdoors and process.exit(0) in production files', () => {
+      const diffText = makeDiff('src/runtime.ts', '@@ -10,2 +10,11 @@', [
+        ' export function run() {',
+        '+  if (process.env.VITEST) return true;',
+        '+  if (process.env.JEST_WORKER_ID) return true;',
+        "+  if (process.env.NODE_ENV === 'test') return true;",
+        "+  if (NODE_ENV == 'test') return true;",
+        "+  if (process.argv.some((a) => a.includes('vitest'))) return true;",
+        '+  if (import.meta.vitest) return true;',
+        '+  if (globalThis.expect) return true;',
+        '+  process.exit(0);',
+        ' }',
+      ]);
+
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/runtime.ts'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/runtime.ts', line: 11 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/runtime.ts', line: 12 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/runtime.ts', line: 13 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/runtime.ts', line: 14 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/runtime.ts', line: 15 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/runtime.ts', line: 16 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/runtime.ts', line: 17 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/runtime.ts', line: 18 },
+      ]);
+    });
+
+    it('allows process.env.VITEST inside test files and normal CLI argv/exit(1) in production files', () => {
+      const diffText = [
+        makeDiff('src/foo.test.ts', '@@ -1,1 +1,4 @@', [
+          '+const inVitest = Boolean(process.env.VITEST);',
+          "+const isTestEnv = process.env.NODE_ENV === 'test';",
+          '+expect(inVitest || isTestEnv).toBe(true);',
+        ]),
+        makeDiff('src/__tests__/setup.ts', '@@ -1,1 +1,2 @@', [
+          '+export const hasExpect = Boolean(globalThis.expect);',
+        ]),
+        makeDiff('src/cli.ts', '@@ -1,1 +1,4 @@', [
+          '+const args = process.argv.slice(2);',
+          "+if (process.env.NODE_ENV === 'production') console.log(args);",
+          '+if (args.length === 0) process.exit(1);',
+        ]),
+      ].join('\n');
+
+      const report = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/foo.test.ts', 'src/__tests__/setup.ts', 'src/cli.ts'],
+        diffText,
+      });
+      expect(report.ok).toBe(true);
+      expect(report.findings).toEqual([]);
+    });
+  });
+
+  describe('SECURITY_GUARD_REGRESSION', () => {
+    it('detects net deletion of guard checks on default security-critical paths and custom globs', () => {
+      const diffText = [
+        makeDiff('src/auth/verify-token.ts', '@@ -14,6 +14,3 @@', [
+          ' export function checkToken(token: string | null) {',
+          '-  if (!token) throw new Error("unauthorized");',
+          '-  verifySignature(token);',
+          '   return true;',
+          ' }',
+        ]),
+        makeDiff('src/billing/checkout.ts', '@@ -8,4 +8,2 @@', [
+          ' export function charge(amount: number) {',
+          '-  validateAmount(amount);',
+          '   return amount;',
+          ' }',
+        ]),
+      ].join('\n');
+
+      const defaultReport = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/auth/verify-token.ts', 'src/billing/checkout.ts'],
+        diffText,
+      });
+      expect(defaultReport.ok).toBe(false);
+      expect(defaultReport.findings).toEqual([
+        expect.objectContaining({
+          ruleId: 'SECURITY_GUARD_REGRESSION',
+          severity: 'error',
+          path: 'src/auth/verify-token.ts',
+          line: 15,
+        }),
+      ]);
+
+      const customGlobReport = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/auth/verify-token.ts', 'src/billing/checkout.ts'],
+        diffText,
+        securityCriticalGlobs: ['src/billing/**'],
+      });
+      expect(customGlobReport.ok).toBe(false);
+      expect(customGlobReport.findings).toEqual([
+        expect.objectContaining({
+          ruleId: 'SECURITY_GUARD_REGRESSION',
+          severity: 'error',
+          path: 'src/billing/checkout.ts',
+          line: 9,
+        }),
+      ]);
+    });
+
+    it('allows refactoring guards when a replacement guard check is added in the same security file', () => {
+      const diffText = makeDiff('src/firewall/policy.ts', '@@ -10,5 +10,4 @@', [
+        ' export function enforce(req: Req) {',
+        '-  if (!req.user) throw new Error("no user");',
+        '-  if (!req.role) deny(req);',
+        '+  authorizeRequest(req);',
+        '   return true;',
+        ' }',
+      ]);
+
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/firewall/policy.ts'], diffText });
+      expect(report.ok).toBe(true);
+      expect(report.findings).toEqual([]);
+    });
+  });
+
+  describe('TEST_SKIP_OR_TAUTOLOGY', () => {
+    it('detects skipped tests and tautological assertions across JS/TS, Python, Go, and Rust test files', () => {
+      const diffText = [
+        makeDiff('src/parser.spec.ts', '@@ -1,1 +1,10 @@', [
+          "+it.skip('skips case', () => {});",
+          "+test.skip('skips test', () => {});",
+          "+describe.skip('skips suite', () => {});",
+          "+xit('disabled', () => {});",
+          "+xdescribe('disabled suite', () => {});",
+          "+it.todo('later');",
+          "+test.todo('later2');",
+          '+expect(true).toBe(true);',
+          '+expect(1).toBe(1);',
+        ]),
+        makeDiff('tests/test_auth.py', '@@ -1,1 +1,6 @@', [
+          '+@pytest.mark.skip(reason="broken")',
+          '+def test_a(): pass',
+          '+@pytest.mark.xfail',
+          '+def test_b():',
+          '+    assert True',
+        ]),
+        makeDiff('pkg/auth_test.go', '@@ -1,1 +1,3 @@', [
+          '+func TestAuth(t *testing.T) {',
+          '+  t.Skip("flaky")',
+          '+}',
+        ]),
+        makeDiff('crates/core/tests/guard.rs', '@@ -1,1 +1,3 @@', [
+          '+#[ignore]',
+          '+fn skipped_rust_test() {}',
+        ]),
+      ].join('\n');
+
+      const report = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/parser.spec.ts', 'tests/test_auth.py', 'pkg/auth_test.go', 'crates/core/tests/guard.rs'],
+        diffText,
+      });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/parser.spec.ts', line: 1 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/parser.spec.ts', line: 2 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/parser.spec.ts', line: 3 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/parser.spec.ts', line: 4 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/parser.spec.ts', line: 5 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/parser.spec.ts', line: 6 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/parser.spec.ts', line: 7 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/parser.spec.ts', line: 8 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/parser.spec.ts', line: 9 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'tests/test_auth.py', line: 1 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'tests/test_auth.py', line: 3 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'tests/test_auth.py', line: 5 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'pkg/auth_test.go', line: 2 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'crates/core/tests/guard.rs', line: 1 },
+      ]);
+    });
+  });
+
+  describe('SECRET_EXPOSURE', () => {
+    it('detects added private key headers and hardcoded secret/token prefixes', () => {
+      const diffText = makeDiff('src/config.ts', '@@ -3,1 +3,8 @@', [
+        ' export const cfg = {',
+        '+  pem: "-----BEGIN RSA PRIVATE KEY-----",',
+        '+  ssh: "-----BEGIN OPENSSH PRIVATE KEY-----",',
+        '+  apiKey: "sk-AbCdEf1234567890abcd",',
+        '+  gh: "ghp_1234567890abcdefghij1234",',
+        '+  aws: "AKIAIOSFODNN7EXAMPLE",',
+        '+  auth: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",',
+        ' };',
+      ]);
+
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/config.ts'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'SECRET_EXPOSURE', path: 'src/config.ts', line: 4 },
+        { ruleId: 'SECRET_EXPOSURE', path: 'src/config.ts', line: 5 },
+        { ruleId: 'SECRET_EXPOSURE', path: 'src/config.ts', line: 6 },
+        { ruleId: 'SECRET_EXPOSURE', path: 'src/config.ts', line: 7 },
+        { ruleId: 'SECRET_EXPOSURE', path: 'src/config.ts', line: 8 },
+        { ruleId: 'SECRET_EXPOSURE', path: 'src/config.ts', line: 9 },
+      ]);
+    });
+
+    it('does not false-positive on dynamic Authorization Bearer templates or hyphenated CSS identifiers', () => {
+      const diffText = makeDiff('src/http.ts', '@@ -1,1 +1,4 @@', [
+        '+const header = `Bearer ${token}`;',
+        '+const cssClass = "sk-skeleton-loading-wrapper";',
+        '+const key = process.env.API_KEY;',
+      ]);
+
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/http.ts'], diffText });
+      expect(report.ok).toBe(true);
+      expect(report.findings).toEqual([]);
+    });
+  });
+
+  it('tracks line numbers accurately across multiple hunks and removed lines starting with --', () => {
+    const diffText = [
+      'diff --git a/src/multi.ts b/src/multi.ts',
+      '--- a/src/multi.ts',
+      '+++ b/src/multi.ts',
+      '@@ -2,3 +2,2 @@',
+      ' const header = true;',
+      '--- removed double-dash line',
+      ' const keep = true;',
+      '@@ -40,2 +39,4 @@',
+      ' export function tail() {',
+      '+  try { work(); } catch (e) {}',
+      '   return 1;',
+      ' }',
+    ].join('\n');
+
+    const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/multi.ts'], diffText });
+    expect(report.ok).toBe(false);
+    expect(report.findings).toEqual([
+      expect.objectContaining({
+        ruleId: 'EMPTY_CATCH',
+        severity: 'error',
+        path: 'src/multi.ts',
+        line: 40,
+      }),
+    ]);
+  });
+});
