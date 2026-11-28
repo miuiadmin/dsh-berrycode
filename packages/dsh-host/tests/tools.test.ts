@@ -232,8 +232,19 @@ describe('berry_plan actions', () => {
     expect(refineInExec.isError).toBe(true);
     expect(parseBody(refineInExec).code).toBe('GUARD_BLOCKED');
 
-    // Transition back to SCOPING to refine S-2
+    // Transition back to SCOPING to refine S-2: T3 blocks refining S-2 before preceding S-1 passes A1 slice_closeout
     h.store.updateRunFields(h.runId, { state: 'SCOPING' });
+    const blockedPrev = await h.call('berry_plan', {
+      action: 'refine_sketch', sliceId: 'S-2',
+      tasks: [{ unitId: 'U-2', title: 'Impl refresh', reqIds: ['REQ-2'], allowedWriteGlobs: ['src/refresh.ts'] }],
+      oracles: [],
+    });
+    expect(blockedPrev.isError).toBe(true);
+    expect(parseBody(blockedPrev)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED', detail: 'Preceding slice S-1 must pass A1 slice_closeout before refining S-2' });
+
+    // Mark S-1 done (A1 closeout passed) -> remaining refine_sketch guards & success apply
+    const s1 = h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'S-1')!;
+    h.store.upsertUnits(h.runId, [{ ...s1, status: 'done' }]);
 
     // refine_sketch dropping sketch reqIds -> GUARD_BLOCKED
     const shrinkSketch = await h.call('berry_plan', {
@@ -1367,5 +1378,70 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     const r3 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
     expect(r3.isError).toBe(false);
     expect(parseBody(r3)).toMatchObject({ ok: true, unitStatus: 'done', state: 'VERIFYING' });
+  });
+
+  it('DC-13: persists lastFailureSig across fresh tool instance so R0 -> R2 duplicate-signature escalation survives restart/HMR', async () => {
+    const h = setupHarness({ tier: 2 });
+    writeFileSync(join(h.workspaceRoot, 'dc13.test.mjs'), 'export {};\n');
+    h.service.registerVerifier({
+      id: 'same-err',
+      verify: async (i) => ({ oracleId: i.oracleId, ok: false, exitCode: 1, durationMs: 2, passedCount: 0, failedCount: 1, skippedCount: 0, failureCategory: 'DETERMINISTIC_CODE_DEFECT', errorCode: 'ORACLE_FAILED', coveredPaths: [], v8DiffCoverage: null, summary: 'identical assertion error' }),
+    });
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'DC-13' }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'dc13.test.mjs'], lockedTestPaths: ['dc13.test.mjs'] }],
+    })).isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    const f1 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+    expect(parseBody(f1)).toMatchObject({ decision: 'RETRY_SAME_CONTEXT', retryRung: 1 });
+
+    // Simulate process restart/HMR: fresh createBerryToolDefinitions (empty mem.failSigs) + unit back at R0 with hydrated lastFailureSig
+    const u1 = h.store.runInShortTx((tx) => tx.listUnits(h.runId))[0]!;
+    expect(u1.lastFailureSig).toMatch(/^[0-9a-f]{64}$/);
+    h.store.upsertUnits(h.runId, [{ ...u1, retryRung: 0 }]);
+    const freshStep = createBerryToolDefinitions(h.service, h.state, { runAnalyzers: false }).find((d) => d.name === 'berry_step')!;
+    const f2 = await freshStep.execute({ action: 'submit_unit', unitId: 'U-1' }, makeExec('berry_step', h.sessionId, { action: 'submit_unit', unitId: 'U-1' }));
+    expect(parseBody(f2)).toMatchObject({ decision: 'FRESH_SUBAGENT', retryRung: 2, state: 'EXECUTING' });
+  });
+
+  it('AUD2-12(4): berry_plan(amend) computes distinct affectedSlices and returns onAmended cancelledSubagents & a3Verdict', async () => {
+    const seen: { impactedUnitIds: readonly string[]; affectedSlices: number }[] = [];
+    const h = setupHarness({
+      tier: 3,
+      hooks: {
+        onAmended: async ({ impactedUnitIds, affectedSlices }) => {
+          seen.push({ impactedUnitIds, affectedSlices });
+          return { cancelledSubagents: 2, a3Verdict: 'CONTINUE' };
+        },
+      },
+    });
+    writeFileSync(join(h.workspaceRoot, 'amd.test.mjs'), 'export {};\n');
+    await h.call('berry_plan', { action: 'preflight' });
+    await h.call('berry_plan', { action: 'record_clarification', items: [] });
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'R2' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
+        { unitId: 'U-1a', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-1b', parentId: 'S-1', kind: 'task', seq: 2, reqIds: ['REQ-1'] },
+        { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-2'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 'amd.test.mjs'], lockedTestPaths: ['amd.test.mjs'] }],
+    })).isError).toBe(false);
+
+    h.state.issueHumanAmendToken(h.runId, 'cross-slice amend');
+    const res = await h.call('berry_plan', {
+      action: 'amend',
+      newObjective: 'Amended across S-1 and S-2',
+      supersededReqIds: ['REQ-1'],
+      addedReqs: [{ reqId: 'AMD-1', kind: 'AMD', statement: 'New req' }],
+      impactedUnitIds: ['U-1a', 'U-1b', 'S-2'],
+    });
+    expect(res.isError).toBe(false);
+    expect(parseBody(res)).toMatchObject({ ok: true, state: 'SCOPING', cancelledSubagents: 2, a3Verdict: 'CONTINUE' });
+    expect(seen).toEqual([{ impactedUnitIds: ['U-1a', 'U-1b', 'S-2'], affectedSlices: 2 }]);
   });
 });

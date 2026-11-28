@@ -13,6 +13,7 @@
     "test:boundaries": "vitest run evals/arch-boundaries.test.ts",
     "test:ablation": "BERRY_INCLUDE_ABLATION=1 vitest run evals/ablation-suite/ablation.test.ts",
     "check:docs": "node .agents/tools/check-docs.mjs --strict",
+    "demo:all": "node examples/run-demo.mjs && node examples/run-extensions-demo.mjs && node examples/run-crash-recovery-demo.mjs && node examples/run-monorepo-demo.mjs && node examples/run-security-gauntlet-demo.mjs",
     "verify": "pnpm run check:docs && pnpm run typecheck && pnpm run test && pnpm run test:ablation"
   },
   "devDependencies": {

@@ -27,6 +27,7 @@ export interface ToolHostHooks {
   readonly runAssessmentWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: string; readonly agent?: DshAgent }) => Promise<{ readonly ok: boolean; readonly verdict: AssessVerdict; readonly workflowId: string; readonly paused?: boolean; readonly pauseReason?: PauseReason; readonly remediationTasks?: readonly unknown[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
   readonly dispatchR2Subagent?: (args: { readonly runId: string; readonly unitId: string; readonly touchedPaths: readonly string[]; readonly failureSummary: string; readonly agent?: DshAgent }) => Promise<{ readonly dispatched: boolean; readonly selection?: string }>;
   readonly onSliceRefined?: (runId: string, sliceId: string) => void;
+  readonly onAmended?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly impactedUnitIds: readonly string[]; readonly affectedSlices: number; readonly agent?: DshAgent }) => Promise<{ readonly cancelledSubagents: number; readonly a3Verdict?: AssessVerdict }>;
   readonly onUnitVerified?: (runId: string, unitId: string, workspaceRoot: string, changedPaths?: readonly string[]) => Promise<void> | void;
   readonly onRunClosed?: (runId: string) => void;
   readonly runAnalyzers?: boolean;
@@ -237,6 +238,8 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     if (run.state !== 'SCOPING') return errRes('GUARD_BLOCKED', `refine_sketch requires SCOPING state (current: ${run.state})`);
     const sliceId = asStr(args.sliceId); const slice = rc.units.find((u) => u.unitId === sliceId && u.kind === 'slice' && u.isSketch);
     if (!slice) return errRes('GUARD_BLOCKED', `Sketch slice ${sliceId || '(empty)'} not found`);
+    const prevSlice = run.tier >= 3 ? rc.units.find((u) => u.kind === 'slice' && u.seq < slice.seq && u.status !== 'done' && u.status !== 'retired') : undefined;
+    if (prevSlice) return errRes('GUARD_BLOCKED', `Preceding slice ${prevSlice.unitId} must pass A1 slice_closeout before refining ${sliceId}`);
     const tasks = parseUnits(args.tasks, run.objectiveRevision, sliceId, 'task').map((t) => ({ ...t, isSketch: false }));
     if (tasks.length === 0) return errRes('GUARD_BLOCKED', `refine_sketch requires non-empty tasks for slice ${sliceId}`);
     const existingU = new Set(rc.units.map((u) => u.unitId)); const dupU = tasks.find((t) => existingU.has(t.unitId));
@@ -266,9 +269,12 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
       if (!tr.ok) return errRes(tr.code, tr.reason);
     }
     const addedReqs = parseReqs(args.addedReqs, run.objectiveRevision + 1).map(({ reqId, kind, statement, forbiddenGlobs }) => ({ reqId, kind, statement, ...(forbiddenGlobs ? { forbiddenGlobs } : {}) }));
-    const reconciled = store.reconcileAmendment({ runId: run.runId, newObjective: asStr(args.newObjective) || run.currentObjective, supersededReqIds: asArr(args.supersededReqIds), addedReqs, impactedUnitIds: asArr(args.impactedUnitIds) });
+    const impactedUnitIds = asArr(args.impactedUnitIds);
+    const reconciled = store.reconcileAmendment({ runId: run.runId, newObjective: asStr(args.newObjective) || run.currentObjective, supersededReqIds: asArr(args.supersededReqIds), addedReqs, impactedUnitIds });
     if (tr?.ok) applyTr(store, run.runId, tr);
-    return okRes({ action, runId: run.runId, state: 'SCOPING', ...reconciled });
+    const affectedSlices = new Set(impactedUnitIds.map((id) => rc.units.find((u) => u.unitId === id)?.parentId ?? id)).size;
+    const amended = hooks?.onAmended ? await hooks.onAmended({ runId: run.runId, workspaceRoot: binding.workspaceRoot, impactedUnitIds, affectedSlices, ...(exec.agent ? { agent: exec.agent } : {}) }) : undefined;
+    return okRes({ action, runId: run.runId, state: loadRun(store, run.runId)?.run.state ?? 'SCOPING', ...reconciled, ...(amended ? { cancelledSubagents: amended.cancelledSubagents, ...(amended.a3Verdict ? { a3Verdict: amended.a3Verdict } : {}) } : {}) });
   }
   return errRes('GUARD_BLOCKED', `Unknown berry_plan action: ${action}`);
 }
@@ -379,9 +385,9 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
       return errRes('CONTROL_PLANE_TAMPERED', failDetail, { state: 'PAUSED', receipts });
     }
     const c = mem.ladder.get(run.runId) ?? { infraRetries: 0, flakeIsolations: 0 };
-    const sig = sha256Hex(`${unitId}:${failCode}:${failDetail}`);
-    const ladder = reduceFailureRung({ retryRung: unit.retryRung, infraRetries: c.infraRetries, flakeIsolations: c.flakeIsolations }, failCat, { sameFailureSignature: mem.failSigs.get(`${run.runId}:${unitId}`) === sig });
-    mem.ladder.set(run.runId, { infraRetries: ladder.next.infraRetries, flakeIsolations: ladder.next.flakeIsolations }); mem.failSigs.set(`${run.runId}:${unitId}`, sig);
+    const fk = `${run.runId}:${unitId}`, sig = sha256Hex(`${unitId}:${failCode}:${failDetail}`), prevSig = mem.failSigs.get(fk) ?? unit.lastFailureSig ?? null;
+    const ladder = reduceFailureRung({ retryRung: unit.retryRung, infraRetries: c.infraRetries, flakeIsolations: c.flakeIsolations }, failCat, { sameFailureSignature: prevSig === sig });
+    mem.ladder.set(run.runId, { infraRetries: ladder.next.infraRetries, flakeIsolations: ladder.next.flakeIsolations }); mem.failSigs.set(fk, sig);
     if (ladder.decision === 'BREAKER') {
       const blocked = computeDownstreamBlocked(post.units, unitId); const bSet = new Set(blocked);
       store.upsertUnits(run.runId, [{ ...unit, retryRung: ladder.next.retryRung, lastFailureSig: sig, status: 'in_progress' }, ...post.units.filter((u) => bSet.has(u.unitId)).map((u) => ({ ...u, status: 'blocked_by_upstream' as const }))]);

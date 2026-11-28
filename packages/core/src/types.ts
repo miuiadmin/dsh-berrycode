@@ -75,7 +75,7 @@ export interface WorkUnitRecord {
   readonly sketchReqIds?: readonly string[];
   readonly title: string; readonly reqIds: readonly string[]; readonly dependsOn: readonly string[];
   readonly allowedWriteGlobs: readonly string[]; readonly retryRung: number;
-  readonly status: UnitStatus; readonly commitSha: string | null;
+  readonly status: UnitStatus; readonly commitSha: string | null; readonly lastFailureSig?: string | null;
 }
 
 export interface OracleRecord {

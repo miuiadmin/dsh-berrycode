@@ -526,6 +526,8 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 'u.test.mjs'], lockedTestPaths: ['u.test.mjs'] }],
     })).ok).toBe(true);
     store.updateRunFields('run-w', { state: 'SCOPING' });
+    const s1Unit = store.runInShortTx((tx) => tx.listUnits('run-w')).find((u) => u.unitId === 'S-1')!;
+    store.upsertUnits('run-w', [{ ...s1Unit, status: 'done' }]);
     expect((await callTool('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'] }], oracles: [] })).ok).toBe(true);
     expect(bucket.state.reuseCatalogs.get('run-w')).toContain('helper');
 
@@ -846,5 +848,89 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     const second = store.getActiveRun(repo)!;
     expect(second.spentTokens).toBe(35);
     expect(second.spentUsd).toBeCloseTo(0.75, 6);
+  });
+
+  it('AUD2-12(4): apply() wires onAmended to cancel run child subagents and run T3 A3 amendment assessment gate', async () => {
+    const cancelled: Array<{ readonly id: string; readonly reason?: string }> = [];
+    const seenCheckpoints: string[] = [];
+    const host = createMockDshHost({
+      extraServices: {
+        subagents: { cancel: vi.fn(async (id: string, reason?: string) => { cancelled.push({ id, reason }); }) },
+        workflowEngine: {
+          start: vi.fn(async (opts: { args?: Record<string, unknown> }) => {
+            seenCheckpoints.push(String(opts.args?.checkpoint ?? ''));
+            host.emit('agent/created', { id: 'a3-aud-1', sessionId: 's-a3-1' });
+            host.emit('agent/created', { id: 'a3-aud-2', sessionId: 's-a3-2' });
+            host.emit('session/event', { type: 'tool/completed', agentId: 'a3-aud-1', toolName: 'read', payload: { callId: `a3-r-${seenCheckpoints.length}` } });
+            host.emit('session/event', { type: 'tool/completed', agentId: 'a3-aud-2', toolName: 'grep', payload: { callId: `a3-g-${seenCheckpoints.length}` } });
+            return {
+              id: `wf-a3-${seenCheckpoints.length}`, agentsStarted: 2,
+              result: Promise.resolve({
+                verdict: 'CONTINUE',
+                requirementAudit: [{ reqId: 'AMD-1', status: 'PARTIAL', evidenceRef: '', gap: 'pending impl' }],
+              }),
+            };
+          }),
+        },
+      },
+    });
+    apply(host.ctx);
+    const bucket = acquireRetainedState(name);
+    const ws = makeTmpGitRepo('berry-aud2-12-4-');
+    writeFileSync(join(ws, 't.test.mjs'), 'export {};\n');
+    const store = SqliteStateStore.open({ dbPath: ':memory:' });
+    bucket.state.stores.set(ws, store);
+    bucket.state.latchSessionRun('s-a3', 'run-a3', ws, 3);
+    store.createRun({ runId: 'run-a3', workspaceRoot: ws, ownerSessionId: 's-a3', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'A3', baseCommitSha: '0'.repeat(40) });
+    store.updateRunFields('run-a3', { ultracodeClarified: true });
+    const callTool = async (toolName: string, args: Record<string, unknown>) => {
+      const def = host.registeredTools.find((t) => t.name === toolName)!;
+      return JSON.parse(String((await def.execute(args, { token: 't', name: toolName, arguments: args, sessionId: 's-a3', agent: { id: 'a-main', sessionId: 's-a3', workspaceRoot: ws } })).content)) as Record<string, unknown>;
+    };
+    expect((await callTool('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'S1' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'S2' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-2'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
+    })).ok).toBe(true);
+
+    // Single-slice amendment (affectedSlices = 1) with no child subagents takes 0-token A3 fast-path
+    bucket.state.issueHumanAmendToken('run-a3', 'single-slice');
+    const fastAmended = await callTool('berry_plan', {
+      action: 'amend',
+      newObjective: 'Amended single-slice',
+      supersededReqIds: [],
+      addedReqs: [],
+      impactedUnitIds: ['U-1'],
+    });
+    expect(fastAmended).toMatchObject({ ok: true, state: 'SCOPING', cancelledSubagents: 0, a3Verdict: 'CONTINUE' });
+    expect(seenCheckpoints).toEqual([]);
+
+    // Register 2 children on s-a3 and 1 unrelated child on s-other
+    bucket.state.childToRootSession.set('child-1', 's-a3');
+    bucket.state.childToRootSession.set('child-2', 's-a3');
+    bucket.state.childToRootSession.set('child-other', 's-other');
+
+    // Cross-slice amendment (affectedSlices = 2: S-1 & S-2) cancels s-a3 children and escalates A3 workflow
+    bucket.state.issueHumanAmendToken('run-a3', 'cross-slice');
+    const amended = await callTool('berry_plan', {
+      action: 'amend',
+      newObjective: 'Amended multi-slice',
+      supersededReqIds: ['REQ-1'],
+      addedReqs: [{ reqId: 'AMD-1', kind: 'AMD', statement: 'New' }],
+      impactedUnitIds: ['U-1', 'S-2'],
+    });
+    expect(amended).toMatchObject({ ok: true, state: 'SCOPING', cancelledSubagents: 2, a3Verdict: 'REMEDIATION_REQUIRED' });
+    expect(cancelled).toEqual([
+      { id: 'child-1', reason: 'superseded_by_amendment' },
+      { id: 'child-2', reason: 'superseded_by_amendment' },
+    ]);
+    expect(bucket.state.childToRootSession.has('child-1')).toBe(false);
+    expect(bucket.state.childToRootSession.get('child-other')).toBe('s-other');
+    expect(seenCheckpoints).toEqual(['amendment']);
   });
 });

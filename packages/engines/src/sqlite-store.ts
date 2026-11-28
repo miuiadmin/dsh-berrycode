@@ -134,7 +134,7 @@ const mapUnitRow = (r: Row): WorkUnitRecord => ({
   unitId: String(r.unit_id), parentId: optStr(r.parent_id), kind: String(r.kind) as UnitKind, seq: Number(r.seq),
   wave: Number(r.wave), isSketch: Number(r.is_sketch) !== 0, title: String(r.title), reqIds: parseArr(r.req_ids_json),
   dependsOn: parseArr(r.depends_on_json), allowedWriteGlobs: parseArr(r.allowed_write_globs_json),
-  retryRung: Number(r.retry_rung), status: String(r.status) as UnitStatus, commitSha: optStr(r.commit_sha),
+  retryRung: Number(r.retry_rung), status: String(r.status) as UnitStatus, commitSha: optStr(r.commit_sha), lastFailureSig: optStr(r.last_failure_sig),
 });
 const mapOracleRow = (r: Row): OracleRecord => ({
   oracleId: String(r.oracle_id), reqIds: parseArr(r.req_ids_json), kind: String(r.kind) as OracleKind,

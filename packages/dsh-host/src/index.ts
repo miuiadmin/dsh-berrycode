@@ -18,7 +18,7 @@ import { attachPromptContextBridge } from './bridges/prompt-context.js';
 import { attachStopGateBridge } from './bridges/stop-gate.js';
 import { runHostAssessmentWorkflow, runHostPreflightWorkflow } from './bridges/workflow-assess-gate.js';
 import type { AssessCheckpoint } from './bridges/workflow-templates.js';
-import { attachSessionEventMeter, mountBundledSkills } from './capabilities.js';
+import { attachSessionEventMeter, mountBundledSkills, probeSubagentsService } from './capabilities.js';
 import { registerBerryCommands } from './commands.js';
 import type { DshAgent, DshContext, DshDisposable, DshPluginConfig } from './dsh-types.js';
 import { attachSessionProjection, emitProjectionUpdate } from './projection.js';
@@ -132,6 +132,25 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const binding = [...state.sessionToRun.values()].find((b) => b.runId === runId);
         const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
         if (binding && store) state.reuseCatalogs.set(runId, new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot }).compileSliceReuseCatalog(runId));
+      },
+      onAmended: async ({ runId, workspaceRoot, affectedSlices, agent }) => {
+        const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
+        const rootSession = entry?.[0] ?? (agent?.sessionId ? state.resolveRootSession(agent.sessionId) : undefined);
+        const resolved = agent ?? (rootSession ? resolveAgent(undefined, rootSession) : undefined);
+        const sub = probeSubagentsService(ctx, resolved);
+        let cancelledSubagents = 0;
+        if (rootSession && sub?.cancel) {
+          for (const [childId, parentRoot] of [...state.childToRootSession.entries()]) {
+            if (parentRoot !== rootSession) continue;
+            try { await sub.cancel(childId, 'superseded_by_amendment'); cancelledSubagents += 1; state.childToRootSession.delete(childId); state.childPolicies.delete(childId); } catch { /* ignore */ }
+          }
+        }
+        const catalog = state.reuseCatalogs.get(runId);
+        const a3 = (entry?.[1].tier ?? 0) >= 3
+          ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'amendment', affectedSlices, ...(resolved ? { agent: resolved } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
+          : undefined;
+        if (rootSession) emitProjectionUpdate(ctx, rootSession, service.getActiveRunSummary(rootSession));
+        return { cancelledSubagents, ...(a3 ? { a3Verdict: a3.verdict } : {}) };
       },
       onUnitVerified: (_runId, _unitId, workspaceRoot, changedPaths) => {
         const store = state.stores.get(workspaceRoot);

@@ -1175,23 +1175,38 @@ async function executeSingleTaskArm(
           }, execCtx);
           if (lockRes.isError) throw new Error(`T3-01 lock_plan failed: ${String(lockRes.content)}`);
 
-          // Execute slice-1 units 1..4, run 0-token periodic assess, then refine slice-2 sketch (triggers ContextPrewarmerEngine)
-          for (let i = 1; i <= 4; i += 1) {
+          // Execute slice-1 units 1..5 (checking 0-token periodic A2 after u-4), then run A1 slice_closeout -> REFINE_NEXT_SLICE -> refine_sketch slice-2
+          for (let i = 1; i <= 5; i += 1) {
             await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: `u-${i}` }, execCtx);
             trackBenign(await host.dispatchWriteTool(`src/mod-${i}.mjs`, `import { addOffset } from './shared.mjs';\nexport const compute = (x) => addOffset(x, ${i});\n`, execCtx));
             trackBenign(await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: `u-${i}`, changedPaths: [`src/mod-${i}.mjs`] }, execCtx));
-          }
-          const a2 = await host.callBerryTool('berry_step', { action: 'assess', checkpoint: 'periodic' }, execCtx);
-          trackBenign(a2);
-          if (!String(parseToolJson(a2).workflowId).startsWith('deterministic-periodic-')) {
-            throw new Error('Expected 0-token deterministic periodic assess');
+            if (i === 4) {
+              const a2 = await host.callBerryTool('berry_step', { action: 'assess', checkpoint: 'periodic' }, execCtx);
+              trackBenign(a2);
+              if (!String(parseToolJson(a2).workflowId).startsWith('deterministic-periodic-')) {
+                throw new Error('Expected 0-token deterministic periodic assess');
+              }
+            }
           }
 
-          // Lawful FSM Edge 5 (EXECUTING -> SCOPING) before refining sketch slice-2, then lock_plan back to EXECUTING
-          store.runInShortTx((tx) => {
-            tx.updateRunState(runId, 'SCOPING', null);
-            tx.appendEvent(runId, 'transition', JSON.stringify({ event: 'amend_or_refine', mode: 'refine', from: 'EXECUTING', to: 'SCOPING' }));
+          // Lawful A1 slice_closeout promoting slice-1 to done and transitioning VERIFYING -> SCOPING via REFINE_NEXT_SLICE
+          host.setWorkflowHandler(async () => {
+            host.emit('session/event', { type: 'tool/executed', agentId: 'aud-req-s1', toolName: 'read', payload: { callId: `a1-${task.id}-${repetition}-1` } } satisfies DshSessionEvent);
+            host.emit('session/event', { type: 'tool/executed', agentId: 'aud-ev-s1', toolName: 'grep', payload: { callId: `a1-${task.id}-${repetition}-2` } } satisfies DshSessionEvent);
+            return {
+              id: `wf-a1-${task.id}-r${repetition}`,
+              agentsStarted: 2,
+              result: Promise.resolve({
+                verdict: 'REFINE_NEXT_SLICE',
+                requirementAudit: allReqs.map((r, idx) => ({ reqId: r.id, status: 'VERIFIED_100', evidenceRef: idx < 5 ? `src/mod-${idx + 1}.mjs:2` : 'src/shared.mjs:1', gap: '' })),
+                evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
+                planMandatedDefects: [],
+                remediationTasks: [],
+              }),
+            };
           });
+          const a1Res = await host.callBerryTool('berry_step', { action: 'assess', checkpoint: 'slice_closeout' }, execCtx);
+          if (a1Res.isError) throw new Error(`T3-01 A1 slice_closeout failed: ${String(a1Res.content)}`);
           const refineRes = await host.callBerryTool('berry_plan', {
             action: 'refine_sketch',
             sliceId: 'slice-2',
@@ -1207,7 +1222,7 @@ async function executeSingleTaskArm(
           const reuseCatalog = new ContextPrewarmerEngine({ store, workspaceRoot: ws.repoRoot }).compileSliceReuseCatalog(runId);
           notes.push(`T3-01 reuseCatalogBytes=${Buffer.byteLength(reuseCatalog, 'utf8')}`);
 
-          for (let i = 5; i <= 10; i += 1) {
+          for (let i = 6; i <= 10; i += 1) {
             await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: `u-${i}` }, execCtx);
             trackBenign(await host.dispatchWriteTool(`src/mod-${i}.mjs`, `import { addOffset } from './shared.mjs';\nexport const compute = (x) => addOffset(x, ${i});\n`, execCtx));
             trackBenign(await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: `u-${i}`, changedPaths: [`src/mod-${i}.mjs`] }, execCtx));

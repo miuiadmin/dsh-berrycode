@@ -583,4 +583,25 @@ describe('sqlite-store', () => {
     }
     expect(() => store2.getOracleMetaMap('run-meta')).toThrow(ControlPlaneTamperedError);
   });
+
+  it('DC-13: hydrates lastFailureSig in listUnits across reopen and preserves it on re-upsert', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'dc13.db');
+    const s1 = trackStore(SqliteStateStore.open({ dbPath }));
+    s1.createRun(sampleRunInput({ runId: 'run-dc13' }));
+    s1.upsertUnits('run-dc13', [{
+      unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false,
+      title: 'T1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/a.ts'],
+      retryRung: 1, status: 'in_progress', commitSha: null, lastFailureSig: 'sig-abc',
+    }]);
+    s1.close();
+
+    const s2 = trackStore(SqliteStateStore.open({ dbPath }));
+    const [u1] = s2.runInShortTx((tx) => tx.listUnits('run-dc13'));
+    expect(u1?.lastFailureSig).toBe('sig-abc');
+
+    s2.upsertUnits('run-dc13', [{ ...u1!, status: 'verifying' }]);
+    const [u2] = s2.runInShortTx((tx) => tx.listUnits('run-dc13'));
+    expect(u2?.lastFailureSig).toBe('sig-abc');
+  });
 });
