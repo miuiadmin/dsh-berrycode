@@ -1,17 +1,20 @@
-import { chmodSync, mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const outfile = resolve(pkgRoot, 'lib/bin.js');
+const outdir = resolve(pkgRoot, 'lib');
+const outfile = resolve(outdir, 'bin.js');
 
-mkdirSync(dirname(outfile), { recursive: true });
+rmSync(outdir, { recursive: true, force: true });
+mkdirSync(outdir, { recursive: true });
 
 await build({
-  entryPoints: [resolve(pkgRoot, 'src/bin.ts')],
-  outfile,
+  entryPoints: { bin: resolve(pkgRoot, 'src/bin.ts') },
+  outdir,
   bundle: true,
+  splitting: true,
   format: 'esm',
   platform: 'node',
   target: 'node22',

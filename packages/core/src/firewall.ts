@@ -180,22 +180,21 @@ const PROC_SUB_RE = /(?:^|[;&|\s])(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|pwsh|p
 const BASE64_PIPE_RE = /\bbase64\s+(?:-[dD]|--decode)(?:\s+[^\s|;&]+)*\s*\|/;
 
 const escSkip = (s: string, i: number): number => (s[i + 1] === '\n' ? 1 : s[i + 1] === '\r' && s[i + 2] === '\n' ? 2 : 0);
+const nextCh = (s: string, i: number): number => { let j = i + 1; while (s[j] === '\\') { const sk = escSkip(s, j); if (!sk) break; j += sk + 1; } return j; };
 
 function splitShellSegments(script: string, splitOps = true): string[][] {
   const segments: string[][] = [];
-  let cur: string[] = [];
-  let tok = '';
-  let hasTok = false;
-  let quote: "'" | '"' | '' = '';
+  let cur: string[] = [], tok = '', hasTok = false, quote: "'" | '"' | "$'" | '' = '';
   const pushTok = (): void => { if (hasTok) { cur.push(tok); tok = ''; hasTok = false; } };
   const pushSeg = (): void => { pushTok(); if (cur.length > 0) { segments.push(cur); cur = []; } };
   for (let i = 0; i < script.length; i += 1) {
     const ch = script[i] as string;
     if (quote) {
-      if (ch === '\\' && quote === '"' && i + 1 < script.length) { const sk = escSkip(script, i); if (sk) i += sk; else { tok += script[++i]; hasTok = true; } }
-      else if (ch === quote) quote = '';
+      if (ch === '\\' && (quote === '"' || quote === "$'") && i + 1 < script.length) { const sk = quote === '"' ? escSkip(script, i) : 0; if (sk) i += sk; else { tok += script[++i]; hasTok = true; } }
+      else if (ch === (quote === "$'" ? "'" : quote)) quote = '';
       else { tok += ch; hasTok = true; }
     } else if (ch === '\\' && i + 1 < script.length) { const sk = escSkip(script, i); if (sk) i += sk; else { tok += script[++i]; hasTok = true; } }
+    else if (ch === '$') { const n = nextCh(script, i); if (script[n] === '$') { tok += '$$'; hasTok = true; i = n; } else if (script[n] === "'" || script[n] === '"') { quote = script[n] === "'" ? "$'" : '"'; hasTok = true; i = n; } else { tok += ch; hasTok = true; } }
     else if (ch === "'" || ch === '"') { quote = ch; hasTok = true; }
     else if (splitOps && (ch === ';' || ch === '\n' || ch === '\r' || ch === '|')) { if (ch === '|' && script[i + 1] === '|') i += 1; pushSeg(); }
     else if (splitOps && ch === '&' && script[i + 1] === '&') { i += 1; pushSeg(); }
@@ -291,35 +290,62 @@ function isDestructive(argv: readonly string[], cmd: readonly string[], script: 
   return null;
 }
 
-function hasPipeToShell(script: string): boolean {
-  let q: "'" | '"' | "$'" | '' = '', start = -1, seen = false;
-  const stack: { mode: '$(' | '`'; parens: number; start: number; seen: boolean }[] = [];
-  const hit = (end: number): boolean => { if (start < 0) return false; const seg = splitShellSegments(script.slice(start, end), false)[0]; start = -1; seen = false; return Boolean(seg?.length && SHELL_WRAPPERS.has((unwrapArgv(seg).cmd[0] ?? '').replace(/^['"]+|['"]+$/g, '').toLowerCase().replace(/^.*\//, ''))); };
-  const push = (mode: '$(' | '`'): void => { stack.push({ mode, parens: 0, start, seen }); start = -1; seen = false; q = ''; };
-  const pop = (): void => { const f = stack.pop()!; start = f.start; seen = f.seen; q = '"'; };
+const KW_SEP_RE = /[\s;|&()`{}\n\r<>#]/;
+const CMD_KW_RE = /(?:case|esac|in|then|do|else|elif|if|while|until|time|!)(?=$|[\s;|&()`{}\n\r<>#])/y;
+
+function hasPipeToShell(script: string, budget = { left: Math.max(script.length * 4, 4096), depth: 0 }): boolean {
+  let q: "'" | '"' | "$'" | '' = '', segFrom = -1, buf = '', seen = false;
+  const stack: { parens: number; braces: number; cases: { p: number; s: number }[]; cmdPos: boolean; inPipe: boolean; buf: string; seen: boolean }[] = [];
+  const hit = (end: number): boolean => { if (segFrom < 0) return false; const raw = buf + (end > segFrom ? script.slice(segFrom, end) : ''); segFrom = -1; buf = ''; seen = false; const seg = splitShellSegments(raw, false)[0]; return Boolean(seg?.length && SHELL_WRAPPERS.has((unwrapArgv(seg).cmd[0] ?? '').replace(/^['"]+|['"]+$/g, '').toLowerCase().replace(/^.*\//, ''))); };
+  const push = (at: number): void => { stack.push({ parens: 0, braces: 0, cases: [], cmdPos: true, inPipe: segFrom >= 0, buf: segFrom >= 0 ? `${buf}${script.slice(segFrom, at)}\x01` : '', seen }); segFrom = -1; buf = ''; seen = false; q = ''; };
+  const pop = (at: number): void => { const f = stack.pop()!; segFrom = f.inPipe ? at : -1; buf = f.buf; seen = f.seen; q = '"'; };
   for (let i = 0; i < script.length; i += 1) {
     const ch = script[i]!;
     if (q) {
       if (ch === '\\' && (q === '"' || q === "$'") && i + 1 < script.length) i += escSkip(script, i) || 1;
-      else if (q === '"' && ch === '$' && script[i + 1] === '(') { push('$('); i += 1; }
-      else if (q === '"' && ch === '`') push('`');
-      else if (ch === (q === "$'" ? "'" : q)) q = '';
-    } else if (ch === '\\' && i + 1 < script.length) { const sk = escSkip(script, i); if (sk) i += sk; else { seen = true; i += 1; } }
-    else if (ch === '$' && script[i + 1] === "'") { q = "$'"; seen = true; i += 1; }
-    else if (ch === "'" || ch === '"') { q = ch; seen = true; }
-    else if (ch === '#' && (i === 0 || /[\s;|&(`\n\r]/.test(script[i - 1]!))) { if (start >= 0 && seen && hit(i)) return true; while (i + 1 < script.length && script[i + 1] !== '\n') i += 1; if (start >= 0) start = i + 1; }
-    else if (ch === '|') { if (hit(i)) return true; if (script[i + 1] === '|') i += 1; else { start = (script[i + 1] === '&' ? ++i : i) + 1; seen = false; } }
-    else if (ch === '\n' || ch === '\r') { if (start >= 0 && seen && hit(i)) return true; }
-    else if (ch === '(' && stack[stack.length - 1]?.mode === '$(') { stack[stack.length - 1]!.parens += 1; seen = true; }
+      else if (q === '"' && ch === '$') { const n = nextCh(script, i); if (script[n] === '$') i = n; else if (script[n] === '(') { push(i); i = n; } }
+      else if (q === '"' && ch === '`') {
+        let j = i + 1; for (; j < script.length && script[j] !== '`'; j += 1) if (script[j] === '\\' && j + 1 < script.length) j += 1;
+        if (segFrom >= 0) { buf += `${script.slice(segFrom, i)}\x01`; segFrom = j + 1; }
+        const inner = script.slice(i + 1, j).replace(/\\(\r?\n|[$`"\\])/g, (_, c: string) => (c[0] === '\r' || c[0] === '\n' ? '' : c));
+        if (budget.depth < 16 && budget.left > 0) { budget.left -= inner.length; budget.depth += 1; const found = hasPipeToShell(inner, budget); budget.depth -= 1; if (found) return true; }
+        i = j;
+      } else if (ch === (q === "$'" ? "'" : q)) q = '';
+      continue;
+    }
+    const top = stack[stack.length - 1];
+    if (ch === '\\' && i + 1 < script.length) { const sk = escSkip(script, i); if (sk) i += sk; else { seen = true; if (top && !top.braces) top.cmdPos = false; i += 1; } }
+    else if (ch === '$') { const n = nextCh(script, i); seen = true; if (top && !top.braces) top.cmdPos = false; if (script[n] === '$') i = n; else if (script[n] === "'") { q = "$'"; i = n; } else if (top && script[n] === '{') { top.braces += 1; i = n; } }
+    else if (ch === "'" || ch === '"') { q = ch; seen = true; if (top && !top.braces) top.cmdPos = false; }
+    else if (ch === '#' && (i === 0 || /[\s;|&()`\n\r]/.test(script[i - 1]!))) { if (segFrom >= 0 && seen && hit(i)) return true; while (i + 1 < script.length && script[i + 1] !== '\n') i += 1; if (segFrom >= 0) { buf = ''; segFrom = i + 1; } }
+    else if (ch === '|') { if (hit(i)) return true; const n = nextCh(script, i); if (script[n] === '|') i = n; else { segFrom = (script[n] === '&' ? (i = n) : i) + 1; buf = ''; seen = false; } if (top && !top.braces) top.cmdPos = true; }
+    else if (ch === '\n' || ch === '\r') { if (segFrom >= 0 && seen && hit(i)) return true; if (top && !top.braces) top.cmdPos = true; }
+    else if (ch === '(' || ch === '{') { seen = true; if (top && !top.braces) { if (ch === '(') top.parens += 1; top.cmdPos = true; } }
     else if (');&<>`}'.includes(ch)) {
       if (hit(i)) return true;
-      const top = stack[stack.length - 1];
-      if (ch === ')' && top?.mode === '$(') { if (top.parens > 0) top.parens -= 1; else pop(); }
-      else if (ch === '`' && top?.mode === '`') pop();
-      else if (ch === '&' && script[i + 1] === '&') i += 1;
-    } else if (!/\s/.test(ch)) seen = true;
+      if (ch === '&') { const n = nextCh(script, i); if (script[n] === '&') i = n; if (top && !top.braces) top.cmdPos = true; }
+      else if (top && ch === '}' && top.braces > 0) top.braces -= 1;
+      else if (top && !top.braces) {
+        const tc = top.cases[top.cases.length - 1];
+        if (ch === ')') { if (top.parens > 0) { top.parens -= 1; if (tc?.s === 1 && !top.parens) { tc.s = 2; top.cmdPos = true; } } else if (tc) { tc.s = 2; top.cmdPos = true; } else pop(i + 1); }
+        else if (ch === ';') { const n = nextCh(script, i); if (tc?.s === 2 && !top.parens && (script[n] === ';' || script[n] === '&')) { tc.s = 1; i = n; } top.cmdPos = true; }
+        else if (ch === '}') top.cmdPos = true;
+      }
+    } else if (!/\s/.test(ch)) {
+      seen = true;
+      if (top && !top.braces) {
+        if ((top.cmdPos || top.cases.length > 0) && (i === 0 || KW_SEP_RE.test(script[i - 1]!))) {
+          CMD_KW_RE.lastIndex = i; const kw = CMD_KW_RE.exec(script)?.[0], tc = top.cases[top.cases.length - 1];
+          if (kw === 'case' && top.cmdPos && (!tc || tc.s === 2 || top.parens > 0)) { top.cases.push({ p: top.parens, s: 0 }); top.parens = 0; top.cmdPos = false; i += 3; }
+          else if (kw === 'in' && tc?.s === 0 && !top.parens) { tc.s = 1; top.cmdPos = false; i += 1; }
+          else if (kw === 'esac' && tc && !top.parens && (tc.s === 1 || (tc.s === 2 && top.cmdPos))) { top.parens = top.cases.pop()!.p; top.cmdPos = false; i += 3; }
+          else if (kw && kw !== 'case' && kw !== 'in' && kw !== 'esac' && top.cmdPos) i += kw.length - 1;
+          else top.cmdPos = false;
+        } else top.cmdPos = false;
+      }
+    }
   }
-  while (true) { if (hit(script.length)) return true; if (stack.length === 0) return false; pop(); }
+  while (true) { if (hit(script.length)) return true; if (stack.length === 0) return false; pop(script.length); }
 }
 
 function isObfuscatedPipe(cmd: readonly string[], script: string | null): boolean {

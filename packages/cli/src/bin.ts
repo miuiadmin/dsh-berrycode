@@ -3,12 +3,11 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { verifyEventHashChain, type LedgerNote, type RunRecord } from '@berrycode/core';
-import type { SqliteStateStore } from '@berrycode/engines';
 
 export interface CliOptions { readonly cwd?: string; readonly dshHome?: string; }
 export interface CliResult { readonly exitCode: number; readonly stdout: string; readonly stderr: string; }
 
-interface SqliteCtx { readonly sqlite: typeof import('node:sqlite'); readonly engines: typeof import('@berrycode/engines'); readonly dbPath: string; readonly store: SqliteStateStore; }
+interface SqliteCtx { readonly sqlite: typeof import('node:sqlite'); readonly engines: typeof import('@berrycode/engines'); readonly dbPath: string; readonly store: import('@berrycode/engines').SqliteStateStore; }
 
 const USAGE = [
   'Usage: berrycode <command> [options]',
@@ -25,13 +24,13 @@ const ok = (text: string): CliResult => ({ exitCode: 0, stdout: text.endsWith('\
 const fail = (text: string): CliResult => ({ exitCode: 1, stdout: '', stderr: text.endsWith('\n') ? text : `${text}\n` });
 const resolveDshHome = (dshHome?: string): string => dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
 
-function findActiveRun(store: SqliteStateStore, cwd: string): RunRecord | null {
+function findActiveRun(store: SqliteCtx['store'], cwd: string): RunRecord | null {
   const abs = resolve(cwd), real = existsSync(abs) ? realpathSync(abs) : abs;
   return store.getActiveRun(abs) ?? (real !== abs ? store.getActiveRun(real) : null);
 }
 
 async function resolveGitInfo(cwd: string): Promise<{ isGit: boolean; gitCommonDir: string }> {
-  const { execHardenedGit } = await import('@berrycode/engines');
+  const { execHardenedGit } = await import('@berrycode/engines/git-workspace');
   const inside = await execHardenedGit(cwd, ['rev-parse', '--is-inside-work-tree']);
   if (inside.exitCode !== 0 || inside.stdout.trim() !== 'true') return { isGit: false, gitCommonDir: resolve(cwd) };
   const common = await execHardenedGit(cwd, ['rev-parse', '--git-common-dir']);
@@ -45,7 +44,7 @@ async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn
   try { [sqlite, engines] = await Promise.all([import('node:sqlite'), import('@berrycode/engines')]); } catch { return { status: 'no_sqlite' }; }
   const { dbPath } = engines.resolveExternalDbPath((await resolveGitInfo(cwd)).gitCommonDir, dshHome);
   if (!existsSync(dbPath)) return { status: 'no_db' };
-  let store: SqliteStateStore | undefined;
+  let store: SqliteCtx['store'] | undefined;
   try {
     if (statSync(dbPath).size === 0) return { status: 'tampered', detail: 'state.db is empty (truncated)' };
     const probe = new sqlite.DatabaseSync(dbPath, { readOnly: true });
@@ -61,7 +60,7 @@ async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn
 }
 
 async function cmdCheck(cwd: string): Promise<CliResult> {
-  const { execHardenedGit, runDiffGuard, runNativeAnalyzers } = await import('@berrycode/engines');
+  const [{ runDiffGuard }, { runNativeAnalyzers }, { execHardenedGit }] = await Promise.all([import('@berrycode/engines/diff-guard'), import('@berrycode/engines/native-analyzers'), import('@berrycode/engines/git-workspace')]);
   const { isGit } = await resolveGitInfo(cwd);
   let diffText = '';
   if (isGit) {
@@ -120,13 +119,10 @@ async function cmdDebt(cwd: string, args: readonly string[], dshHome?: string): 
   return ok([`Active debt ledger (${res.value.length}):`, ...res.value.map((n) => `- [${n.status}] ${n.noteId} (${n.scopePath}) ${n.title}: ${n.summary}`)].join('\n'));
 }
 
-async function cmdRollback(cwd: string, args: readonly string[], dshHome?: string): Promise<CliResult> {
+async function cmdRollback(cwd: string, args: readonly string[]): Promise<CliResult> {
   if (!(await resolveGitInfo(cwd)).isGit) return fail(`Rollback requires a git repository: ${cwd}`);
-  const { recoverCrashNonDestructively } = await import('@berrycode/engines');
-  const existing = await withExistingStore(cwd, dshHome, ({ store }) => findActiveRun(store, cwd));
-  const activeRun = existing.status === 'ok' ? existing.value : null;
-  const runId = args[0]?.trim() || activeRun?.runId || 'manual';
-  const plan = await recoverCrashNonDestructively({ repoRoot: cwd, runId, state: activeRun?.state ?? 'PAUSED', activeUnitId: activeRun?.activeUnitId ?? null, managedPaths: [], pendingIntegrationTreeSha: activeRun?.pendingIntegrationTreeSha ?? null });
+  const { recoverCrashNonDestructively } = await import('@berrycode/engines/forensics');
+  const plan = await recoverCrashNonDestructively({ repoRoot: cwd, runId: args[0]?.trim() || 'manual', state: 'PAUSED', activeUnitId: null, managedPaths: [], pendingIntegrationTreeSha: null });
   return ok(`Rollback snapshot complete: run=${plan.runId} crashRef=${plan.crashRef ?? 'none'} clearedLocks=${plan.clearedLocks.length} restored=${plan.restoredPaths.length} preservedWip=${plan.preservedWipPaths.length}`);
 }
 
@@ -177,7 +173,7 @@ export async function runCli(argv: readonly string[], options?: CliOptions): Pro
   if (cmd === 'check') return cmdCheck(cwd);
   if (cmd === 'status') return cmdStatus(cwd, dshHome);
   if (cmd === 'debt') return cmdDebt(cwd, rest, dshHome);
-  if (cmd === 'rollback') return cmdRollback(cwd, rest, dshHome);
+  if (cmd === 'rollback') return cmdRollback(cwd, rest);
   return cmd === 'selftest' ? cmdSelftest() : cmdExport(cwd, rest, dshHome);
 }
 

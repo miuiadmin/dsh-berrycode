@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -301,4 +301,55 @@ describe('@berrycode/cli runCli', () => {
     const selfOut = execFileSync(process.execPath, [BIN_PATH, 'selftest'], { cwd: REPO_ROOT, encoding: 'utf8' });
     expect(selfOut).toContain('PASS (12/12)');
   }, 30_000);
+
+  it('bundled lib/bin.js has zero static node:sqlite import and never loads node:sqlite for --help, check, or rollback', () => {
+    expect(existsSync(BIN_PATH)).toBe(true);
+    const binSource = readFileSync(BIN_PATH, 'utf8');
+    expect(binSource).not.toMatch(/\bfrom\s+['"]node:sqlite['"]/);
+    expect(binSource).not.toMatch(/^\s*import\s+['"]node:sqlite['"]/m);
+
+    // Every statically imported chunk of lib/bin.js must also be free of node:sqlite
+    const staticChunkMatches = [...binSource.matchAll(/^\s*import\b[^;]*from\s+['"](\.\/[^'"]+)['"]/gm)];
+    for (const m of staticChunkMatches) {
+      const chunkPath = resolve(BIN_PATH, '..', m[1]!);
+      expect(readFileSync(chunkPath, 'utf8')).not.toContain('node:sqlite');
+    }
+
+    const repoDir = makeTempDir('berry-cli-lazy-repo-');
+    initGitRepo(repoDir, { 'src/clean.ts': 'export const ok = 1;\n' });
+    const dshHome = makeTempDir('berry-cli-lazy-dsh-');
+
+    const helpProc = spawnSync(process.execPath, [BIN_PATH, '--help'], { cwd: repoDir, env: { ...process.env, DSH_HOME: dshHome }, encoding: 'utf8' });
+    expect(helpProc.status).toBe(0);
+    expect(helpProc.stdout).toContain('Usage: berrycode');
+    expect(helpProc.stderr).not.toContain('ExperimentalWarning');
+    expect(helpProc.stderr).toBe('');
+
+    const checkProc = spawnSync(process.execPath, [BIN_PATH, 'check'], { cwd: repoDir, env: { ...process.env, DSH_HOME: dshHome }, encoding: 'utf8' });
+    expect(checkProc.status).toBe(0);
+    expect(checkProc.stdout).toContain('BerryCode check (git): PASS');
+    expect(checkProc.stderr).not.toContain('ExperimentalWarning');
+    expect(checkProc.stderr).toBe('');
+
+    // Runtime hook proof: --help, check, and rollback succeed even when node:sqlite resolution throws
+    writeFileSync(join(repoDir, 'src/clean.ts'), 'export const ok = 2;\n', 'utf8');
+    const hookScript = [
+      'import { registerHooks } from "node:module";',
+      'import { pathToFileURL } from "node:url";',
+      'registerHooks({ resolve(spec, ctx, next) { if (spec === "node:sqlite" || spec === "sqlite") throw new Error("FORBIDDEN_SQLITE_LOAD"); return next(spec, ctx); } });',
+      'const { runCli } = await import(pathToFileURL(process.env.BIN_PATH).href);',
+      'const h = await runCli(["--help"]);',
+      'const c = await runCli(["check"], { cwd: process.env.TEST_REPO, dshHome: process.env.DSH_HOME });',
+      'const r = await runCli(["rollback", "rb-lazy"], { cwd: process.env.TEST_REPO, dshHome: process.env.DSH_HOME });',
+      'if (h.exitCode !== 0 || c.exitCode !== 0 || r.exitCode !== 0) { console.error(JSON.stringify({ h, c, r })); process.exit(1); }',
+      'process.stdout.write("LAZY_OK");',
+    ].join('\n');
+    const hookProc = spawnSync(process.execPath, ['--input-type=module', '-e', hookScript], {
+      cwd: repoDir,
+      env: { ...process.env, BIN_PATH, TEST_REPO: repoDir, DSH_HOME: dshHome },
+      encoding: 'utf8',
+    });
+    expect(hookProc.status, hookProc.stderr).toBe(0);
+    expect(hookProc.stdout).toBe('LAZY_OK');
+  });
 });
