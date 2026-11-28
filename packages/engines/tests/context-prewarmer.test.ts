@@ -285,6 +285,11 @@ describe('resolveCuriaActivePointers', () => {
     ]);
     expect(pointers.some((p) => p.includes('OLD_V1') || p.includes('OLD_V2') || p.includes('legacy'))).toBe(false);
     expect(pointers.some((p) => p.includes('ARCHIVED_NOTE') || p.includes('CYCLE_') || p.includes('README'))).toBe(false);
+
+    // Opt-in .berrycode/specs/*.md: silent when absent, included when present
+    writeFile(repo, '.berrycode/specs/api-style.md', '# API Style\nKeep handlers pure.\n');
+    const withOptIn = resolveCuriaActivePointers(repo);
+    expect(withOptIn).toContain('.berrycode/specs/api-style.md (opt-in spec)');
   });
 
   it('resolves active pointers on the actual dsh-berrycode repository without returning superseded ultracode design', () => {

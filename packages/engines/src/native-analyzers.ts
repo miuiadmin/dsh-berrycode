@@ -7,6 +7,7 @@ import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { AnalyzerFinding, AnalyzerReport, CancelSignal } from '@berrycode/core';
+import { findArchManifestPath, runArchFitnessCheck } from './arch-fitness.js';
 
 export type NativeAnalyzerName = 'curia-docs' | 'tsc' | 'oxlint' | 'biome' | 'eslint' | 'ruff' | 'cargo-clippy';
 export interface AnalyzerCommandSpec { readonly name: NativeAnalyzerName; readonly command: string; readonly args: readonly string[]; }
@@ -220,6 +221,11 @@ export async function runNativeAnalyzers(
     analyzersRun.push('retired-refs');
     findings.push(...scanRetiredSymbols(repoRoot, changedPaths, activeRetired, signal));
     if (signal?.aborted) aborted = true;
+  }
+
+  if (!aborted && !signal?.aborted && findArchManifestPath(repoRoot) !== null) {
+    analyzersRun.push('arch-manifest');
+    findings.push(...runArchFitnessCheck(repoRoot, changedPaths));
   }
 
   return { ok: !aborted && findings.every((f) => f.severity !== 'error'), analyzersRun, durationMs: Math.round(performance.now() - start), findings };

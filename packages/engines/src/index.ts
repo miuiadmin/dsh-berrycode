@@ -6,6 +6,7 @@ export * from './sqlite-store.js';
 export * from './git-workspace.js';
 export * from './diff-guard.js';
 export * from './native-analyzers.js';
+export * from './arch-fitness.js';
 export * from './judge-runner.js';
 export * from './forensics.js';
 export * from './context-prewarmer.js';

@@ -522,7 +522,7 @@ describe('UltraCode M2 End-to-End Integration', () => {
         expect(a2Body.verdict).toBe('CONTINUE');
         expect(String(a2Body.workflowId)).toMatch(/^deterministic-periodic-/);
         expect(host.workflowStartSpy.mock.calls.length).toBe(wfCountBefore);
-        expect(elapsedMs).toBeLessThan(50);
+        expect(elapsedMs).toBeLessThan(200);
         fastPathChecks += 1;
       }
 

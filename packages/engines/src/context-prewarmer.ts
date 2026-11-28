@@ -106,6 +106,11 @@ export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): r
     if (!active.has(rel)) active.set(rel, `${rel} (${res.type}${res.version ? ` v${res.version.replace(/^v/i, '')}` : ''})`);
     if (active.size >= maxPointers) break;
   }
+  for (const entry of listDir(path.join(root, '.berrycode', 'specs')).filter((e) => e.isFile() && e.name.endsWith('.md'))) {
+    if (active.size >= maxPointers) break;
+    const rel = `.berrycode/specs/${entry.name}`;
+    if (!active.has(rel)) active.set(rel, `${rel} (opt-in spec)`);
+  }
   return [...active.values()];
 }
 
