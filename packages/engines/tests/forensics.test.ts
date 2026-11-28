@@ -1,0 +1,356 @@
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  clearStaleGitLocks,
+  LOG_DIR_MAX_BYTES,
+  readTailRedacted,
+  recoverCrashNonDestructively,
+  RECOVERY_BRIEFING_MAX_BYTES,
+  redactSensitiveText,
+  RING_LOG_HEAD_BYTES,
+  RING_LOG_TAIL_BYTES,
+  writeRingLog,
+} from '../src/forensics.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function gitSync(cwd: string, args: readonly string[]): string {
+  return execFileSync('git', [...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function initRepo(files: Record<string, string>): string {
+  const dir = makeTempDir('berry-forensics-');
+  gitSync(dir, ['init', '-b', 'main']);
+  gitSync(dir, ['config', 'user.name', 'Test User']);
+  gitSync(dir, ['config', 'user.email', 'test@example.com']);
+  for (const [rel, content] of Object.entries(files)) {
+    const full = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, 'utf8');
+  }
+  gitSync(dir, ['add', '-A']);
+  gitSync(dir, ['commit', '-m', 'init']);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('forensics constants & redactSensitiveText', () => {
+  it('exports expected byte budgets', () => {
+    expect(RECOVERY_BRIEFING_MAX_BYTES).toBe(1536);
+    expect(RING_LOG_HEAD_BYTES).toBe(16 * 1024);
+    expect(RING_LOG_TAIL_BYTES).toBe(64 * 1024);
+    expect(LOG_DIR_MAX_BYTES).toBe(50 * 1024 * 1024);
+  });
+
+  it('redacts PEM private keys, sk-/ghp_/AKIA tokens, Bearer headers, and KEY/TOKEN/SECRET/PASSWORD assignments', () => {
+    const sample = [
+      'safe line: unit u-1 failed at src/app.ts:12',
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'MIIEpAIBAAKCAQEAsupersecretkeymaterial1234567890',
+      '-----END RSA PRIVATE KEY-----',
+      '-----BEGIN PRIVATE KEY-----\nabcdef123456\n-----END PRIVATE KEY-----',
+      'openai=sk-proj-abc1234567890XYZ_',
+      'github=ghp_1234567890abcdef1234567890',
+      'aws=AKIAIOSFODNN7EXAMPLE',
+      'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecret.sig123',
+      'FOO_TOKEN=my_raw_token_987',
+      'API_SECRET="quoted secret value"',
+      "DB_PASSWORD: 'p@ssword123'",
+      'SIGNING_KEY=hexdeadbeef1234',
+    ].join('\n');
+
+    const redacted = redactSensitiveText(sample);
+
+    expect(redacted).toContain('safe line: unit u-1 failed at src/app.ts:12');
+    expect(redacted).toContain('FOO_TOKEN=[REDACTED]');
+    expect(redacted).toContain('API_SECRET=[REDACTED]');
+    expect(redacted).toContain('DB_PASSWORD: [REDACTED]');
+    expect(redacted).toContain('SIGNING_KEY=[REDACTED]');
+    expect(redacted).toContain('Authorization: Bearer [REDACTED]');
+    for (const leaked of [
+      'BEGIN RSA PRIVATE KEY',
+      'supersecretkeymaterial',
+      'abcdef123456',
+      'sk-proj-abc1234567890XYZ_',
+      'ghp_1234567890abcdef1234567890',
+      'AKIAIOSFODNN7EXAMPLE',
+      'eyJhbGciOiJIUzI1NiJ9',
+      'my_raw_token_987',
+      'quoted secret value',
+      'p@ssword123',
+      'hexdeadbeef1234',
+    ]) {
+      expect(redacted).not.toContain(leaked);
+    }
+  });
+});
+
+describe('writeRingLog & readTailRedacted', () => {
+  it('caps oversized writes to 16KB head + marker + 64KB tail and preserves small writes', () => {
+    const dir = makeTempDir('berry-ring-');
+    const smallPath = path.join(dir, 'small.log');
+    writeRingLog(smallPath, 'hello small log');
+    expect(fs.readFileSync(smallPath, 'utf8')).toBe('hello small log');
+
+    const head = 'H'.repeat(RING_LOG_HEAD_BYTES);
+    const middle = 'M'.repeat(30_000);
+    const tail = 'T'.repeat(RING_LOG_TAIL_BYTES);
+    const bigPath = path.join(dir, 'big.log');
+    writeRingLog(bigPath, head + middle + tail);
+
+    const written = fs.readFileSync(bigPath, 'utf8');
+    expect(written.startsWith(head)).toBe(true);
+    expect(written.endsWith(tail)).toBe(true);
+    expect(written).toContain('\n...[RING_TRUNCATED]...\n');
+    expect(written).not.toContain('MMMMM');
+    expect(Buffer.byteLength(written, 'utf8')).toBe(
+      RING_LOG_HEAD_BYTES + Buffer.byteLength('\n...[RING_TRUNCATED]...\n', 'utf8') + RING_LOG_TAIL_BYTES,
+    );
+  });
+
+  it('prunes oldest .log files by mtime when directory exceeds logDirMaxBytes', () => {
+    const dir = makeTempDir('berry-lru-');
+    const keepNonLog = path.join(dir, 'notes.txt');
+    fs.writeFileSync(keepNonLog, 'x'.repeat(2000));
+
+    const f1 = path.join(dir, 'run-1.log');
+    const f2 = path.join(dir, 'run-2.log');
+    const f3 = path.join(dir, 'run-3.log');
+    fs.writeFileSync(f1, '1'.repeat(1000));
+    fs.writeFileSync(f2, '2'.repeat(1000));
+    const now = Date.now() / 1000;
+    fs.utimesSync(f1, now - 300, now - 300);
+    fs.utimesSync(f2, now - 200, now - 200);
+
+    // Budget 2200B: f1(1000) + f2(1000) + f3(1000) = 3000B -> prune oldest f1, keep f2 & f3
+    writeRingLog(f3, '3'.repeat(1000), 2200);
+
+    expect(fs.existsSync(f1)).toBe(false);
+    expect(fs.existsSync(f2)).toBe(true);
+    expect(fs.existsSync(f3)).toBe(true);
+    expect(fs.existsSync(keepNonLog)).toBe(true);
+  });
+
+  it('seeks to last 4KB and returns redacted tail', () => {
+    const dir = makeTempDir('berry-tail-');
+    const logPath = path.join(dir, 'crash.log');
+    const earlyMarker = 'EARLY_HEAD_SHOULD_NOT_BE_READ';
+    const tailSecret = 'crash: API_SECRET=topsecret999 sk-live1234567890abcdef END_MARKER';
+    const content = earlyMarker + 'A'.repeat(12_000) + '\n' + tailSecret;
+    fs.writeFileSync(logPath, content, 'utf8');
+
+    const tail = readTailRedacted(logPath);
+    expect(tail).not.toContain(earlyMarker);
+    expect(tail).toContain('END_MARKER');
+    expect(tail).toContain('API_SECRET=[REDACTED]');
+    expect(tail).not.toContain('topsecret999');
+    expect(tail).not.toContain('sk-live1234567890abcdef');
+    expect(Buffer.byteLength(tail, 'utf8')).toBeLessThanOrEqual(4096);
+    expect(readTailRedacted(path.join(dir, 'missing.log'))).toBe('');
+  });
+});
+
+describe('clearStaleGitLocks', () => {
+  it('removes dead-PID and ownerless locks while preserving live-PID locks', () => {
+    const repo = initRepo({ 'src/a.ts': 'export const a = 1;\n' });
+    const indexLock = path.join(repo, '.git', 'index.lock');
+    const headLock = path.join(repo, '.git', 'HEAD.lock');
+    const liveLock = path.join(repo, '.git', 'packed-refs.lock');
+    const refLock = path.join(repo, '.git', 'refs', 'heads', 'main.lock');
+
+    fs.writeFileSync(indexLock, '', 'utf8');
+    fs.writeFileSync(headLock, 'pid=999999\n', 'utf8');
+    fs.writeFileSync(liveLock, `{"pid":${process.pid}}\n`, 'utf8');
+    fs.writeFileSync(refLock, '888888', 'utf8');
+
+    const cleared = clearStaleGitLocks(repo, (pid) => pid === process.pid);
+
+    expect(cleared).toEqual(['.git/HEAD.lock', '.git/index.lock', '.git/refs/heads/main.lock']);
+    expect(fs.existsSync(indexLock)).toBe(false);
+    expect(fs.existsSync(headLock)).toBe(false);
+    expect(fs.existsSync(refLock)).toBe(false);
+    expect(fs.existsSync(liveLock)).toBe(true);
+  });
+});
+
+describe('recoverCrashNonDestructively', () => {
+  it('recovers real temp Git repo non-destructively in < 2s while preserving WIP and capping briefing <= 1536B', async () => {
+    const repo = initRepo({
+      'src/managed.ts': 'export const v = 1;\n',
+      'src/human-wip.ts': 'export const wip = 0;\n',
+      'src/other-wip.ts': 'export const other = 0;\n',
+    });
+    const headBefore = gitSync(repo, ['rev-parse', 'HEAD']);
+    const branchBefore = gitSync(repo, ['symbolic-ref', 'HEAD']);
+
+    // Simulate pre-run human WIP + mid-run dirty edits + untracked managed temp file + stale lock
+    fs.writeFileSync(path.join(repo, 'src/human-wip.ts'), 'export const wip = 42; // human draft\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/other-wip.ts'), 'export const other = 99; // untouched\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/managed.ts'), 'export const v = 999; // crashed partial edit\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/new-managed.ts'), 'export const orphan = true;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.git', 'index.lock'), '', 'utf8');
+
+    const logDir = makeTempDir('berry-logs-');
+    const logPath = path.join(logDir, 'run.log');
+    const noisyLog = [
+      'noise '.repeat(1200),
+      '-----BEGIN RSA PRIVATE KEY-----\nMIIE_CRASH_KEY_123456\n-----END RSA PRIVATE KEY-----',
+      'fatal: Bearer eyJhbGciOiJIUzI1NiJ9.crashsecret.payload',
+      'API_SECRET=ultra_secret_value sk-crash1234567890abcdef ghp_abcdef12345678901234 AKIAIOSFODNN7EXAMPLE',
+      'last line before SIGKILL: unit u-7 failed',
+    ].join('\n');
+    writeRingLog(logPath, noisyLog);
+
+    const t0 = performance.now();
+    const plan = await recoverCrashNonDestructively({
+      repoRoot: repo,
+      runId: 'run-crash-01',
+      state: 'EXECUTING',
+      activeUnitId: 'u-7',
+      managedPaths: ['src/managed.ts', 'src/new-managed.ts', 'src/human-wip.ts'],
+      preRunWipPaths: ['src/human-wip.ts'],
+      logPath,
+      lastEventsSummary: [
+        'transition EXECUTING with FOO_TOKEN=event_secret_999',
+        'crash detected on u-7',
+      ],
+      isPidAlive: () => false,
+    });
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(2000);
+    expect(plan.clearedLocks).toEqual(['.git/index.lock']);
+    expect(fs.existsSync(path.join(repo, '.git', 'index.lock'))).toBe(false);
+
+    // Branch HEAD never moved
+    expect(gitSync(repo, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    expect(gitSync(repo, ['symbolic-ref', 'HEAD'])).toBe(branchBefore);
+
+    // Dirty tree was snapshotted to refs/berrycode/crash/<runId>/<ts>
+    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-crash-01\/\d+$/);
+    const snapManaged = gitSync(repo, ['show', `${plan.crashRef!}:src/managed.ts`]);
+    const snapUntracked = gitSync(repo, ['show', `${plan.crashRef!}:src/new-managed.ts`]);
+    expect(snapManaged).toContain('crashed partial edit');
+    expect(snapUntracked).toContain('orphan = true');
+
+    // Managed files restored, pre-run human WIP 100% preserved and unstaged
+    expect(plan.restoredPaths).toEqual(['src/managed.ts', 'src/new-managed.ts']);
+    expect(plan.preservedWipPaths).toEqual(['src/human-wip.ts', 'src/other-wip.ts']);
+    expect(fs.readFileSync(path.join(repo, 'src/managed.ts'), 'utf8')).toBe('export const v = 1;\n');
+    expect(fs.existsSync(path.join(repo, 'src/new-managed.ts'))).toBe(false);
+    expect(fs.readFileSync(path.join(repo, 'src/human-wip.ts'), 'utf8')).toBe('export const wip = 42; // human draft\n');
+    expect(fs.readFileSync(path.join(repo, 'src/other-wip.ts'), 'utf8')).toBe('export const other = 99; // untouched\n');
+    expect(gitSync(repo, ['diff', '--cached', '--name-only'])).toBe('');
+
+    // RecoveryBriefing strictly <= 1536 bytes with zero leaked secrets
+    const serialized = JSON.stringify(plan.briefing);
+    expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(RECOVERY_BRIEFING_MAX_BYTES);
+    expect(plan.briefing.redactedLogTail).toContain('last line before SIGKILL: unit u-7 failed');
+    for (const secret of [
+      'MIIE_CRASH_KEY_123456',
+      'crashsecret',
+      'ultra_secret_value',
+      'sk-crash1234567890abcdef',
+      'ghp_abcdef12345678901234',
+      'AKIAIOSFODNN7EXAMPLE',
+      'event_secret_999',
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it('validates pendingIntegrationTreeSha: restores matching verified tree and rejects forged commit trailers', async () => {
+    const repo = initRepo({ 'src/feature.ts': 'export const stage = "base";\n' });
+    const headBefore = gitSync(repo, ['rev-parse', 'HEAD']);
+
+    // Build a verified green commit on a side ref (refs/berrycode/staged/run-2)
+    fs.writeFileSync(path.join(repo, 'src/feature.ts'), 'export const stage = "green-verified";\n', 'utf8');
+    gitSync(repo, ['add', 'src/feature.ts']);
+    const greenTreeSha = gitSync(repo, ['write-tree']);
+    const greenCommit = gitSync(repo, ['commit-tree', greenTreeSha, '-p', headBefore, '-m', 'verified green commit']);
+    gitSync(repo, ['update-ref', 'refs/berrycode/staged/run-2', greenCommit]);
+
+    // Build a forged commit whose trailer claims the expected tree SHA, but whose actual tree is malicious
+    fs.writeFileSync(path.join(repo, 'src/feature.ts'), 'export const stage = "EVIL_FORGED";\n', 'utf8');
+    gitSync(repo, ['add', 'src/feature.ts']);
+    const evilTreeSha = gitSync(repo, ['write-tree']);
+    const fakeExpectedTreeSha = 'a'.repeat(40);
+    const forgedCommit = gitSync(repo, [
+      'commit-tree',
+      evilTreeSha,
+      '-p',
+      headBefore,
+      '-m',
+      `forged commit\n\nBerrycode-Tree: ${fakeExpectedTreeSha}`,
+    ]);
+    gitSync(repo, ['update-ref', 'refs/berrycode/forged/run-2', forgedCommit]);
+
+    // Reset working tree to dirty crashed state (without moving HEAD)
+    gitSync(repo, ['reset', 'HEAD', '--', 'src/feature.ts']);
+    fs.writeFileSync(path.join(repo, 'src/feature.ts'), 'export const stage = "dirty-crash";\n', 'utf8');
+
+    // Case 1: forged trailer does NOT match actual tree -> falls back to HEAD ("base"), NOT "EVIL_FORGED"
+    const forgedPlan = await recoverCrashNonDestructively({
+      repoRoot: repo,
+      runId: 'run-forged',
+      state: 'VERIFYING',
+      activeUnitId: 'u-2',
+      managedPaths: ['src/feature.ts'],
+      pendingIntegrationTreeSha: fakeExpectedTreeSha,
+    });
+    expect(forgedPlan.restoredPaths).toEqual(['src/feature.ts']);
+    expect(fs.readFileSync(path.join(repo, 'src/feature.ts'), 'utf8')).toBe('export const stage = "base";\n');
+    expect(gitSync(repo, ['rev-parse', 'HEAD'])).toBe(headBefore);
+
+    // Case 2: real pendingIntegrationTreeSha matches greenCommit's cryptographic tree -> restores "green-verified"
+    fs.writeFileSync(path.join(repo, 'src/feature.ts'), 'export const stage = "dirty-crash-2";\n', 'utf8');
+    const verifiedPlan = await recoverCrashNonDestructively({
+      repoRoot: repo,
+      runId: 'run-verified',
+      state: 'VERIFYING',
+      activeUnitId: 'u-2',
+      managedPaths: ['src/feature.ts'],
+      pendingIntegrationTreeSha: greenTreeSha,
+    });
+    expect(verifiedPlan.restoredPaths).toEqual(['src/feature.ts']);
+    expect(fs.readFileSync(path.join(repo, 'src/feature.ts'), 'utf8')).toBe('export const stage = "green-verified";\n');
+    expect(gitSync(repo, ['rev-parse', 'HEAD'])).toBe(headBefore);
+  });
+
+  it('strictly caps RecoveryBriefing <= 1536B even when metadata lists and log tail are huge', async () => {
+    const repo = initRepo({ 'src/a.ts': 'export const a = 1;\n' });
+    const logDir = makeTempDir('berry-huge-');
+    const logPath = path.join(logDir, 'huge.log');
+    fs.writeFileSync(logPath, '🚀中文日志-'.repeat(1000), 'utf8');
+
+    const plan = await recoverCrashNonDestructively({
+      repoRoot: repo,
+      runId: 'run-huge-briefing',
+      state: 'PAUSED',
+      activeUnitId: 'u-99',
+      managedPaths: ['src/a.ts'],
+      preRunWipPaths: Array.from({ length: 40 }, (_, i) => `src/deep/nested/wip-file-${i}.ts`),
+      lastEventsSummary: Array.from({ length: 40 }, (_, i) => `event-${i}: ${'x'.repeat(80)}`),
+      logPath,
+    });
+
+    const bytes = Buffer.byteLength(JSON.stringify(plan.briefing), 'utf8');
+    expect(bytes).toBeLessThanOrEqual(RECOVERY_BRIEFING_MAX_BYTES);
+  });
+});
