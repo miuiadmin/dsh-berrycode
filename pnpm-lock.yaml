@@ -18,6 +18,8 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/node@22.20.7)
 
+  packages/client: {}
+
   packages/core: {}
 
   packages/dsh-host:
