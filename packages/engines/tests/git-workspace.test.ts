@@ -181,7 +181,9 @@ describe('resolveSafePath & verifyGitControlPlane & listDirtyPaths', () => {
       'src/a b.ts': 'export const a = 1;\n',
       'src/old.ts': 'export const old = 1;\n',
     });
-    const objectsBefore = fs.readdirSync(path.join(repo, '.git/objects')).sort();
+    const listLooseObjects = () =>
+      fs.readdirSync(path.join(repo, '.git/objects')).filter((e) => !e.endsWith('.lock')).sort();
+    const objectsBefore = listLooseObjects();
     fs.writeFileSync(path.join(repo, 'src/a b.ts'), 'export const a = 2;\n', 'utf8');
     gitSync(repo, ['mv', 'src/old.ts', 'src/renamed.ts']);
     fs.writeFileSync(path.join(repo, 'src/new file.ts'), 'export const n = 1;\n', 'utf8');
@@ -192,7 +194,7 @@ describe('resolveSafePath & verifyGitControlPlane & listDirtyPaths', () => {
     expect(byPath.get('src/renamed.ts')?.untracked).toBe(false);
     expect(byPath.get('src/old.ts')?.status).toBe('R_ORIG');
     expect(byPath.get('src/new file.ts')).toEqual({ path: 'src/new file.ts', untracked: true, status: '?' });
-    expect(fs.readdirSync(path.join(repo, '.git/objects')).sort()).toEqual(objectsBefore);
+    expect(listLooseObjects()).toEqual(objectsBefore);
   });
 });
 

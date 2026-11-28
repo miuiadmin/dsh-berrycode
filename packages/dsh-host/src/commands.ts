@@ -23,6 +23,7 @@ export interface CommandHostHooks {
   readonly onReview?: (args: { readonly runId: string | null; readonly workspaceRoot: string; readonly sessionId: string; readonly agent?: DshAgent }) => Promise<string>;
   readonly onResume?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly sessionId: string; readonly mode: 'exec' | 'replan'; readonly agent?: DshAgent }) => Promise<string | void> | string | void;
   readonly onStartUltracode?: (args: { readonly runId: string; readonly objective: string; readonly sessionId: string; readonly agent?: DshAgent }) => Promise<void> | void;
+  readonly onCancel?: (args: { readonly runId: string; readonly sessionId: string; readonly agent?: DshAgent }) => Promise<void> | void;
   readonly onAbort?: (args: { readonly runId: string; readonly sessionId: string; readonly agent?: DshAgent }) => Promise<void> | void;
   readonly runSelftest?: typeof runBerrySelftest;
 }
@@ -253,6 +254,7 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     const tr = applyFsmTransition(store, run.runId, ev, clean, parsed.kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {});
     if (!tr.ok) return fail(tr.code, tr.reason);
     if (parsed.kind === 'pause') deps.state.pauseReasons.set(run.runId, 'HUMAN_PAUSE'); else deps.state.clearSessionRun(rootSessionId);
+    if (parsed.kind === 'cancel') await deps.hooks?.onCancel?.({ runId: run.runId, sessionId: rootSessionId, ...agentOpt });
     if (parsed.kind === 'abort') await deps.hooks?.onAbort?.({ runId: run.runId, sessionId: rootSessionId, ...agentOpt });
     return { ok: true, text: `Transitioned run ${run.runId}: ${tr.from} -> ${tr.to}${tr.outcome ? ` (${tr.outcome})` : ''}.` };
   }

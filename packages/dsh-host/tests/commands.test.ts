@@ -481,6 +481,7 @@ describe('registerBerryCommands', () => {
       onAssess: vi.fn(async () => 'assessed'),
       onReview: vi.fn(async () => 'reviewed'),
       onResume: vi.fn(async () => 'resumed-briefing'),
+      onCancel: vi.fn(),
       onAbort: vi.fn(),
     };
     registerBerryCommands(ctx, env.service, env.state, { dshHome: env.dshHome }, hooks);
@@ -500,6 +501,9 @@ describe('registerBerryCommands', () => {
     await berry.execute({ agent }, 'pause');
     await berry.handler!({ agent, input: 'abort' });
     expect(hooks.onAbort).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-ag', agent }));
+    await ultra.execute({ agent }, 'ship cancel hook forwarding');
+    await berry.handler!({ agent, input: 'cancel' });
+    expect(hooks.onCancel).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-ag', agent }));
   });
 
   it('W10-02: /berry retire-debt <noteId> validates note existence and issues a single-use human debt-retire token', async () => {

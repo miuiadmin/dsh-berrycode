@@ -27,60 +27,27 @@ export interface FullAssessmentReport extends AssessmentAuditReport {
   readonly remediationTasks: readonly { readonly title: string; readonly reason: string; readonly reqIds: readonly string[]; readonly priority: 'P0' | 'P1' }[];
 }
 
-export const PREFLIGHT_WORKFLOW_META = Object.freeze({
-  name: 'ultracode-preflight-discovery',
-  description: 'Host-owned 3-way read-only preflight discovery + single-shot clarification synthesizer.',
-});
+export const PREFLIGHT_WORKFLOW_META = Object.freeze({ name: 'ultracode-preflight-discovery', description: 'Host-owned 3-way read-only preflight discovery + single-shot clarification synthesizer.' });
 
 export const PREFLIGHT_WORKFLOW_SCRIPT = `
-phase('preflight-discovery');
-const obj = String(args.objective || '');
-const root = String(args.workspaceRoot || '');
+phase('preflight-discovery'); const obj = String(args.objective || ''); const root = String(args.workspaceRoot || '');
 const [codebase, decomposed, triaged] = await parallel([
   () => agent('READ-ONLY codebase-mapper. Inspect repo ' + root + ' for objective: ' + obj + '. Use read/grep/glob to map modules, exports, tests, shared primitives, and current docs (resolve Superseded-by chains).', { label: 'codebase-mapper', phase: 'preflight-discovery' }),
   () => agent('READ-ONLY requirement-decomposer. Inspect repo ' + root + ' for objective: ' + obj + '. Decompose into candidate REQ-*, EDGE-*, NG-* items with dependencies and breaking-change risks using read/grep/glob.', { label: 'requirement-decomposer', phase: 'preflight-discovery' }),
   () => agent('READ-ONLY ambiguity-triager. Inspect repo ' + root + ' for objective: ' + obj + '. Separate codebase-derivable auto-decisions from truly blocking human forks (max 8 questions, each with Recommended option).', { label: 'ambiguity-triager', phase: 'preflight-discovery' }),
 ]);
 phase('preflight-synthesis');
-const schema = {
-  type: 'object', additionalProperties: false,
-  required: ['codebaseSummary', 'candidateRequirements', 'autoResolvedDecisions', 'blockingQuestions'],
-  properties: {
-    codebaseSummary: { type: 'string' },
-    candidateRequirements: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'kind', 'statement', 'source'], properties: { id: { type: 'string' }, kind: { type: 'string', enum: ['REQ', 'EDGE', 'NG'] }, statement: { type: 'string' }, source: { type: 'string' } } } },
-    autoResolvedDecisions: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['topic', 'decision', 'evidence'], properties: { topic: { type: 'string' }, decision: { type: 'string' }, evidence: { type: 'string' } } } },
-    blockingQuestions: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'header', 'question', 'options', 'multi_select'], properties: { id: { type: 'string' }, header: { type: 'string' }, question: { type: 'string' }, multi_select: { type: 'boolean' }, options: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['label', 'description'], properties: { label: { type: 'string' }, description: { type: 'string' } } } } } } },
-  },
-};
+const schema = { type: 'object', additionalProperties: false, required: ['codebaseSummary', 'candidateRequirements', 'autoResolvedDecisions', 'blockingQuestions'], properties: { codebaseSummary: { type: 'string' }, candidateRequirements: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'kind', 'statement', 'source'], properties: { id: { type: 'string' }, kind: { type: 'string', enum: ['REQ', 'EDGE', 'NG'] }, statement: { type: 'string' }, source: { type: 'string' } } } }, autoResolvedDecisions: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['topic', 'decision', 'evidence'], properties: { topic: { type: 'string' }, decision: { type: 'string' }, evidence: { type: 'string' } } } }, blockingQuestions: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['id', 'header', 'question', 'options', 'multi_select'], properties: { id: { type: 'string' }, header: { type: 'string' }, question: { type: 'string' }, multi_select: { type: 'boolean' }, options: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['label', 'description'], properties: { label: { type: 'string' }, description: { type: 'string' } } } } } } } } };
 const result = await agent('Synthesize preflight discovery into <=8 deduplicated blockingQuestions (using multi_select).\\nCodebase: ' + JSON.stringify(codebase) + '\\nRequirements: ' + JSON.stringify(decomposed) + '\\nTriage: ' + JSON.stringify(triaged), { label: 'preflight-synthesizer', phase: 'preflight-synthesis', schema });
 return result;
 `.trim();
 
-export const ASSESSMENT_WORKFLOW_META = Object.freeze({
-  name: 'ultracode-progress-assessment',
-  description: 'Host-owned 2-way orthogonal read-only progress, evidence, and architecture auditor.',
-});
+export const ASSESSMENT_WORKFLOW_META = Object.freeze({ name: 'ultracode-progress-assessment', description: 'Host-owned 2-way orthogonal read-only progress, evidence, and architecture auditor.' });
 
 export const ASSESSMENT_WORKFLOW_SCRIPT = `
-phase('orthogonal-audit');
-const payload = JSON.stringify({ checkpoint: args.checkpoint, epoch: args.workspaceTreeEpoch, remediationRound: args.remediationRound || 0, requirements: args.requirements || [], oracles: args.oracles || [], units: args.units || [], reuseCatalog: args.reuseCatalog || '' });
-const reqSchema = {
-  type: 'object', additionalProperties: false, required: ['completionPct', 'verdict', 'requirementAudit'],
-  properties: {
-    completionPct: { type: 'number' },
-    verdict: { type: 'string', enum: ['CONTINUE', 'REFINE_NEXT_SLICE', 'REMEDIATION_REQUIRED', 'READY_FOR_100PCT_CLOSEOUT', 'PAUSE_FOR_HUMAN'] },
-    requirementAudit: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['reqId', 'status', 'evidenceRef', 'gap'], properties: { reqId: { type: 'string' }, status: { type: 'string', enum: ['VERIFIED_100', 'PARTIAL', 'MISSING', 'DRIFTED'] }, evidenceRef: { type: 'string' }, gap: { type: 'string' } } } },
-  },
-};
-const evSchema = {
-  type: 'object', additionalProperties: false, required: ['evidenceAudit', 'architectureHealth', 'planMandatedDefects', 'remediationTasks'],
-  properties: {
-    evidenceAudit: { type: 'object', additionalProperties: false, required: ['allOraclesProvenAndFresh', 'antiSlopClean', 'blockingFindings'], properties: { allOraclesProvenAndFresh: { type: 'boolean' }, antiSlopClean: { type: 'boolean' }, blockingFindings: { type: 'array', items: { type: 'string' } } } },
-    architectureHealth: { type: 'object', additionalProperties: false, required: ['status', 'entropyRisks', 'duplicatePrimitives'], properties: { status: { type: 'string', enum: ['CLEAN', 'WATCH', 'DEGRADED'] }, entropyRisks: { type: 'array', items: { type: 'string' } }, duplicatePrimitives: { type: 'array', items: { type: 'string' } } } },
-    planMandatedDefects: { type: 'array', items: { type: 'string' } },
-    remediationTasks: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['title', 'reason', 'reqIds', 'priority'], properties: { title: { type: 'string' }, reason: { type: 'string' }, reqIds: { type: 'array', items: { type: 'string' } }, priority: { type: 'string', enum: ['P0', 'P1'] } } } },
-  },
-};
+phase('orthogonal-audit'); const payload = JSON.stringify({ checkpoint: args.checkpoint, epoch: args.workspaceTreeEpoch, remediationRound: args.remediationRound || 0, requirements: args.requirements || [], oracles: args.oracles || [], units: args.units || [], reuseCatalog: args.reuseCatalog || '' });
+const reqSchema = { type: 'object', additionalProperties: false, required: ['completionPct', 'verdict', 'requirementAudit'], properties: { completionPct: { type: 'number' }, verdict: { type: 'string', enum: ['CONTINUE', 'REFINE_NEXT_SLICE', 'REMEDIATION_REQUIRED', 'READY_FOR_100PCT_CLOSEOUT', 'PAUSE_FOR_HUMAN'] }, requirementAudit: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['reqId', 'status', 'evidenceRef', 'gap'], properties: { reqId: { type: 'string' }, status: { type: 'string', enum: ['VERIFIED_100', 'PARTIAL', 'MISSING', 'DRIFTED'] }, evidenceRef: { type: 'string' }, gap: { type: 'string' } } } } } };
+const evSchema = { type: 'object', additionalProperties: false, required: ['evidenceAudit', 'architectureHealth', 'planMandatedDefects', 'remediationTasks'], properties: { evidenceAudit: { type: 'object', additionalProperties: false, required: ['allOraclesProvenAndFresh', 'antiSlopClean', 'blockingFindings'], properties: { allOraclesProvenAndFresh: { type: 'boolean' }, antiSlopClean: { type: 'boolean' }, blockingFindings: { type: 'array', items: { type: 'string' } } } }, architectureHealth: { type: 'object', additionalProperties: false, required: ['status', 'entropyRisks', 'duplicatePrimitives'], properties: { status: { type: 'string', enum: ['CLEAN', 'WATCH', 'DEGRADED'] }, entropyRisks: { type: 'array', items: { type: 'string' } }, duplicatePrimitives: { type: 'array', items: { type: 'string' } } } }, planMandatedDefects: { type: 'array', items: { type: 'string' } }, remediationTasks: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['title', 'reason', 'reqIds', 'priority'], properties: { title: { type: 'string' }, reason: { type: 'string' }, reqIds: { type: 'array', items: { type: 'string' } }, priority: { type: 'string', enum: ['P0', 'P1'] } } } } } };
 const [reqRes, evRes] = await parallel([
   () => agent('READ-ONLY requirement-100pct-auditor. Verify EVERY active REQ/EDGE/CLAR against real files using read/grep/glob. Use exact status VERIFIED_100|PARTIAL|MISSING|DRIFTED (never VERIFIED_100%) and real disk path:line in evidenceRef.\\nTruth: ' + payload, { label: 'requirement-100pct-auditor', phase: 'orthogonal-audit', schema: reqSchema }),
   () => agent('READ-ONLY evidence-architecture-examiner. Audit oracle freshness, zero-test/weak-assertion traps, anti-slop, duplicate primitives vs reuseCatalog, and planMandatedDefects using read/grep/glob. Enforce Scope Freeze when remediationRound > 0.\\nTruth: ' + payload, { label: 'evidence-architecture-examiner', phase: 'orthogonal-audit', schema: evSchema }),

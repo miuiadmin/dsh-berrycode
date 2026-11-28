@@ -176,7 +176,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const isGit = existsSync(join(workspaceRoot, '.git'));
         const dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
         const normGlobs = globs.map((g) => g.replace(/^(?:\.\/)+/, ''));
-        const managedPaths = [...new Set([...normGlobs.filter((g) => !/[*?[\]{}]/.test(g)), ...dirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG').map((d) => d.path).filter((p) => normGlobs.some((g) => globMatches(g, p)))])];
+        const managedPaths = [...new Set([...normGlobs.filter((g) => !/[*?[\]{}]/.test(g)), ...dirty.filter((d) => d.status !== '!').map((d) => d.path).filter((p) => normGlobs.some((g) => globMatches(g, p)))])];
         const lastEventsSummary = (store?.listEvents(runId) ?? []).slice(-6).map((e) => `${e.kind}: ${e.payloadJson.slice(0, 120)}`);
         const plan = isGit
           ? await recoverCrashNonDestructively({ repoRoot: workspaceRoot, runId, state: snap?.run?.state ?? 'EXECUTING', activeUnitId: snap?.run?.activeUnitId ?? null, managedPaths, pendingIntegrationTreeSha: snap?.run?.pendingIntegrationTreeSha ?? null, lastEventsSummary })
@@ -188,6 +188,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
         return JSON.stringify({ briefing: plan?.briefing ?? null, ...(a4 ? { assessment: { ok: a4.ok, verdict: a4.verdict, mode: a4.mode, ...(a4.ok ? {} : { errorCode: a4.errorCode }) } } : {}) });
       },
+      onCancel: ({ runId }) => { meter.resetRun(runId); usageBaselines.delete(runId); },
       onAbort: async ({ runId, sessionId, agent }) => {
         meter.resetRun(runId); usageBaselines.delete(runId);
         await releaseRunGoal(ctx, resolveAgent(agent, sessionId), runId, 'aborted');

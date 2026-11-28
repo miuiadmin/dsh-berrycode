@@ -10,47 +10,25 @@ export type ReqKind = 'REQ' | 'EDGE' | 'NG' | 'AMD' | 'CLAR';
 export type ReqStatus = 'active' | 'superseded' | 'waived';
 export type LedgerNoteKind = 'decision' | 'debt' | 'ruling_precedent' | 'shared_primitive';
 export type OracleProofStatus = 'unverified' | 'proven' | 'stale_by_ripple' | 'failed' | 'retired';
-export type AssessVerdict =
-  | 'CONTINUE'
-  | 'REFINE_NEXT_SLICE'
-  | 'REMEDIATION_REQUIRED'
-  | 'READY_FOR_100PCT_CLOSEOUT'
-  | 'PAUSE_FOR_HUMAN';
-
+export type AssessVerdict = 'CONTINUE' | 'REFINE_NEXT_SLICE' | 'REMEDIATION_REQUIRED' | 'READY_FOR_100PCT_CLOSEOUT' | 'PAUSE_FOR_HUMAN';
 export type FailureCategory = 'ENV_INFRA' | 'DETERMINISTIC_CODE_DEFECT' | 'SUSPECTED_FLAKE' | 'FLAKY_REGRESSION';
 
 /** 进入 PAUSED 的确定性原因；与 BerryErrorCode 同名处保持同名。 */
 export type PauseReason =
-  | 'BUDGET_EXCEEDED'
-  | 'CONTROL_PLANE_TAMPERED'
-  | 'UNCLOSED_RUN_STALL'
-  | 'FLAKY_STORM_EXCEEDED'
-  | 'INFRA_UNHEALTHY'
-  | 'REMEDIATION_LIMIT_REACHED'
-  | 'R3_BREAKER'
-  | 'C5_DEADLOCK'
-  | 'PHYSICAL_REDLINE'
-  | 'PREFLIGHT_FAILED'
-  | 'CLARIFICATION_TIMEOUT'
-  | 'HUMAN_PAUSE';
+  | 'BUDGET_EXCEEDED' | 'CONTROL_PLANE_TAMPERED' | 'UNCLOSED_RUN_STALL' | 'FLAKY_STORM_EXCEEDED'
+  | 'INFRA_UNHEALTHY' | 'REMEDIATION_LIMIT_REACHED' | 'R3_BREAKER' | 'C5_DEADLOCK'
+  | 'PHYSICAL_REDLINE' | 'PREFLIGHT_FAILED' | 'CLARIFICATION_TIMEOUT' | 'HUMAN_PAUSE';
 
 export interface RecoveryBriefing {
-  readonly runId: string;
-  readonly state: RunState;
-  readonly activeUnitId: string | null;
-  readonly crashRef: string | null;
-  readonly restoredPaths: readonly string[];
-  readonly preservedWipPaths: readonly string[];
-  readonly lastEventsSummary: readonly string[];
+  readonly runId: string; readonly state: RunState; readonly activeUnitId: string | null; readonly crashRef: string | null;
+  readonly restoredPaths: readonly string[]; readonly preservedWipPaths: readonly string[]; readonly lastEventsSummary: readonly string[];
   readonly redactedLogTail: string; // 已脱敏，总序列化体硬上限 ≤ 1,536 B
 }
 
 export interface PrewarmContextPack {
   readonly reuseCatalog: string; // ≤ 1,200 B，冻结进 L1 前缀
-  readonly neighborExports: string;
-  readonly coChangeHints: readonly string[];
-  readonly relevantNotes: readonly string[];
-  readonly curiaActivePointers: readonly string[];
+  readonly neighborExports: string; readonly coChangeHints: readonly string[];
+  readonly relevantNotes: readonly string[]; readonly curiaActivePointers: readonly string[];
   readonly totalBytes: number; // 预热包硬上限 ≤ 2,200 B
 }
 
@@ -62,89 +40,48 @@ export interface ModelRouteDecision {
 }
 
 export interface LedgerNote {
-  readonly noteId: string;
-  readonly kind: LedgerNoteKind;
-  readonly scopePath: string;
-  readonly title: string;
+  readonly noteId: string; readonly kind: LedgerNoteKind; readonly scopePath: string; readonly title: string;
   readonly summary: string; // ≤ 400 chars
-  readonly ceiling?: string | null;
-  readonly dueAt?: number | null;
-  readonly maxFileLoc?: number | null;
-  readonly upgradePlan?: string | null;
+  readonly ceiling?: string | null; readonly dueAt?: number | null;
+  readonly maxFileLoc?: number | null; readonly upgradePlan?: string | null;
   readonly status: 'active' | 'upgrade_due' | 'retired';
 }
 
 /** 统一错误码表（宿主工具返回与守卫拒绝共用）。 */
 export const BERRY_ERROR_CODES = [
-  'INVALID_TRANSITION',
-  'GUARD_BLOCKED',
-  'RUN_LOCKED_BY_OTHER_SESSION',
-  'FIREWALL_BLOCKED',
-  'ORACLE_FAILED',
-  'ZERO_TESTS_EXECUTED',
-  'ULTRACODE_ASSESSMENT_REQUIRED',
-  'SHELL_WORKFLOW_REJECTED',
-  'REMEDIATION_LIMIT_REACHED',
-  'CONTROL_PLANE_TAMPERED',
-  'BACKGROUND_JOB_ACTIVE',
-  'WORKSPACE_MUTATED_DURING_VERIFY',
-  'INFRA_UNHEALTHY',
-  'FLAKY_STORM_EXCEEDED',
-  'SCHEMA_VERSION_TOO_NEW',
-  'UNCLOSED_RUN_STALL',
-  'BUDGET_EXCEEDED',
-  'AMENDMENT_CONFLICT',
+  'INVALID_TRANSITION', 'GUARD_BLOCKED', 'RUN_LOCKED_BY_OTHER_SESSION', 'FIREWALL_BLOCKED',
+  'ORACLE_FAILED', 'ZERO_TESTS_EXECUTED', 'ULTRACODE_ASSESSMENT_REQUIRED', 'SHELL_WORKFLOW_REJECTED',
+  'REMEDIATION_LIMIT_REACHED', 'CONTROL_PLANE_TAMPERED', 'BACKGROUND_JOB_ACTIVE', 'WORKSPACE_MUTATED_DURING_VERIFY',
+  'INFRA_UNHEALTHY', 'FLAKY_STORM_EXCEEDED', 'SCHEMA_VERSION_TOO_NEW', 'UNCLOSED_RUN_STALL',
+  'BUDGET_EXCEEDED', 'AMENDMENT_CONFLICT',
 ] as const;
 export type BerryErrorCode = (typeof BERRY_ERROR_CODES)[number];
 
 export type UnitKind = 'slice' | 'task';
-export type UnitStatus =
-  | 'sketch'
-  | 'pending'
-  | 'in_progress'
-  | 'verifying'
-  | 'done'
-  | 'blocked_by_upstream'
-  | 'retired';
+export type UnitStatus = 'sketch' | 'pending' | 'in_progress' | 'verifying' | 'done' | 'blocked_by_upstream' | 'retired';
 export type OracleKind = 'unit' | 'integration' | 'static' | 'nongoal_guard' | 'cross_exam';
 export type TimeoutTier = 'fast_30s' | 'integration_300s' | 'heavy_600s';
 
 export interface RequirementRecord {
-  readonly reqId: string;
-  readonly kind: ReqKind;
-  readonly status: ReqStatus;
-  readonly statement: string;
-  readonly revisionIntroduced: number;
+  readonly reqId: string; readonly kind: ReqKind; readonly status: ReqStatus;
+  readonly statement: string; readonly revisionIntroduced: number;
   readonly forbiddenGlobs?: readonly string[];
 }
 
 export interface WorkUnitRecord {
-  readonly unitId: string;
-  readonly parentId: string | null;
-  readonly kind: UnitKind;
-  readonly seq: number;
-  readonly wave: number;
-  readonly isSketch: boolean;
+  readonly unitId: string; readonly parentId: string | null; readonly kind: UnitKind;
+  readonly seq: number; readonly wave: number; readonly isSketch: boolean;
   /** 曾为 Sketch 的单元：Sketch 期静态锁定的需求集合，细化后 reqIds 必须是其超集。 */
   readonly sketchReqIds?: readonly string[];
-  readonly title: string;
-  readonly reqIds: readonly string[];
-  readonly dependsOn: readonly string[];
-  readonly allowedWriteGlobs: readonly string[];
-  readonly retryRung: number;
-  readonly status: UnitStatus;
-  readonly commitSha: string | null;
+  readonly title: string; readonly reqIds: readonly string[]; readonly dependsOn: readonly string[];
+  readonly allowedWriteGlobs: readonly string[]; readonly retryRung: number;
+  readonly status: UnitStatus; readonly commitSha: string | null;
 }
 
 export interface OracleRecord {
-  readonly oracleId: string;
-  readonly reqIds: readonly string[];
-  readonly kind: OracleKind;
-  readonly argv: readonly string[];
-  readonly proofStatus: OracleProofStatus;
-  readonly dirtyEpoch: number;
-  readonly provenEpoch: number | null;
-  readonly lastExitCode: number | null;
+  readonly oracleId: string; readonly reqIds: readonly string[]; readonly kind: OracleKind; readonly argv: readonly string[];
+  readonly proofStatus: OracleProofStatus; readonly dirtyEpoch: number;
+  readonly provenEpoch: number | null; readonly lastExitCode: number | null;
 }
 
 /** 5 态 14 边 FSM 的全部触发事件（docs/ARCHITECTURE.md §5.2）。 */
@@ -168,89 +105,50 @@ export type RunEventType = RunEvent['type'];
 
 /** I2–I5 由引擎与宿主物理取证后提交的证据；I1 由覆盖图从记录结构计算。 */
 export interface InvariantEvidence {
-  readonly controlPlaneOk: boolean;
-  readonly antiSlopOk: boolean;
-  readonly architectureOk: boolean;
-  readonly ledgerOk: boolean;
+  readonly controlPlaneOk: boolean; readonly antiSlopOk: boolean;
+  readonly architectureOk: boolean; readonly ledgerOk: boolean;
   /** T3 四重物理证明回执全绿；T2 恒为 true。 */
   readonly attestationOk: boolean;
 }
 
 export interface BudgetSnapshot {
-  readonly maxUsd: number | null;
-  readonly spentUsd: number;
-  readonly maxTokens: number | null;
-  readonly spentTokens: number;
-  readonly maxHours: number | null;
-  readonly elapsedHours: number;
+  readonly maxUsd: number | null; readonly spentUsd: number;
+  readonly maxTokens: number | null; readonly spentTokens: number;
+  readonly maxHours: number | null; readonly elapsedHours: number;
 }
 
 /** 状态跃迁的纯输入快照：宿主从仓外 SQLite 读出后一次性传入。 */
 export interface RunSnapshot {
-  readonly runId: string;
-  readonly tier: RunTier;
-  readonly state: RunState;
-  readonly outcome: RunOutcome;
-  readonly workspaceTreeEpoch: number;
-  readonly objectiveRevision: number;
-  readonly ultracodeClarified: boolean;
-  readonly humanAmendAuthorized: boolean;
-  readonly activeUnitId: string | null;
-  readonly activeUnitHasDiff: boolean;
-  readonly cleanWorkspace: boolean;
-  readonly backgroundWriters: number;
-  readonly pendingFirewallRollbacks: number;
-  readonly pendingAmendments: number;
-  readonly unitsDoneSinceAssess: number;
-  readonly remediationRounds: number;
-  readonly maxRemediationRounds: number;
-  readonly lastAssessEpoch: number | null;
-  readonly lastAssessVerdict: AssessVerdict | null;
+  readonly runId: string; readonly tier: RunTier; readonly state: RunState; readonly outcome: RunOutcome;
+  readonly workspaceTreeEpoch: number; readonly objectiveRevision: number;
+  readonly ultracodeClarified: boolean; readonly humanAmendAuthorized: boolean;
+  readonly activeUnitId: string | null; readonly activeUnitHasDiff: boolean;
+  readonly cleanWorkspace: boolean; readonly backgroundWriters: number;
+  readonly pendingFirewallRollbacks: number; readonly pendingAmendments: number; readonly unitsDoneSinceAssess: number;
+  readonly remediationRounds: number; readonly maxRemediationRounds: number;
+  readonly lastAssessEpoch: number | null; readonly lastAssessVerdict: AssessVerdict | null;
   readonly duplicateGapDetected?: boolean;
   readonly budget: BudgetSnapshot;
-  readonly requirements: readonly RequirementRecord[];
-  readonly units: readonly WorkUnitRecord[];
-  readonly oracles: readonly OracleRecord[];
-  readonly invariantEvidence: InvariantEvidence;
+  readonly requirements: readonly RequirementRecord[]; readonly units: readonly WorkUnitRecord[];
+  readonly oracles: readonly OracleRecord[]; readonly invariantEvidence: InvariantEvidence;
 }
 
 export type TransitionResult =
-  | {
-      readonly ok: true;
-      readonly event: RunEventType;
-      readonly from: RunState;
-      readonly to: RunState;
-      readonly outcome: RunOutcome;
-    }
-  | {
-      readonly ok: false;
-      readonly code: BerryErrorCode;
-      readonly reason: string;
-    };
+  | { readonly ok: true; readonly event: RunEventType; readonly from: RunState; readonly to: RunState; readonly outcome: RunOutcome }
+  | { readonly ok: false; readonly code: BerryErrorCode; readonly reason: string };
 
 /** 进度评估回执中与真相校验相关的字段子集（完整 Schema 见 docs/ULTRACODE_SPEC.md §3.2）。 */
 export type RequirementAuditStatus = 'VERIFIED_100' | 'PARTIAL' | 'MISSING' | 'DRIFTED';
 
 export interface RequirementAuditItem {
-  readonly reqId: string;
-  readonly status: RequirementAuditStatus;
-  readonly evidenceRef: string;
-  readonly gap: string;
+  readonly reqId: string; readonly status: RequirementAuditStatus; readonly evidenceRef: string; readonly gap: string;
 }
 
 export interface AssessmentAuditReport {
   readonly verdict: AssessVerdict;
   readonly requirementAudit: readonly RequirementAuditItem[];
-  readonly evidenceAudit?: {
-    readonly allOraclesProvenAndFresh?: boolean;
-    readonly antiSlopClean?: boolean;
-    readonly blockingFindings?: readonly string[];
-  };
-  readonly architectureHealth?: {
-    readonly status?: 'CLEAN' | 'WATCH' | 'DEGRADED';
-    readonly entropyRisks?: readonly string[];
-    readonly duplicatePrimitives?: readonly string[];
-  };
+  readonly evidenceAudit?: { readonly allOraclesProvenAndFresh?: boolean; readonly antiSlopClean?: boolean; readonly blockingFindings?: readonly string[] };
+  readonly architectureHealth?: { readonly status?: 'CLEAN' | 'WATCH' | 'DEGRADED'; readonly entropyRisks?: readonly string[]; readonly duplicatePrimitives?: readonly string[] };
   readonly planMandatedDefects?: readonly string[];
   readonly remediationTasks?: readonly { readonly title: string; readonly reqIds: readonly string[] }[];
 }

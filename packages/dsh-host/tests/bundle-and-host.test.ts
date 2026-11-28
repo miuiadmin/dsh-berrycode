@@ -729,7 +729,7 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     expect(gitReview.findings.some((f) => f.source === 'diff-guard' && f.path === 'src/untracked.ts')).toBe(true);
   });
 
-  it('W10-01: onResume excludes gitignored (!) and rename-origin (R_ORIG) paths under ./ wildcard globs without deleting ignored files or falsely escalating A4', async () => {
+  it('W10-01 & W11-AUD-01: onResume excludes gitignored (!) under ./ wildcard globs while restoring renamed tracked origins (R_ORIG) and removing dest', async () => {
     const repo = makeTmpGitRepo('berry-w1001-');
     const dshHome = mkdtempSync(join(tmpdir(), 'berry-w1001-home-'));
     tempDirs.push(dshHome);
@@ -765,14 +765,18 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     expect(payload.assessment).toMatchObject({ ok: true, mode: 'deterministic_fast_path' });
     expect(wfStarted).toBe(0);
 
-    // Tracked file under ./src/** (with leading ./) IS restored while gitignored file remains intact
+    // Tracked file renamed under ./src/** restores src/a.ts from HEAD, removes src/b.ts, clears staged D, and keeps gitignored file intact
     execFileSync('git', ['mv', 'src/a.ts', 'src/b.ts'], { cwd: repo, stdio: 'pipe' });
     expect(await berryCmd.execute({ sessionId: 'sess-w1001', workspaceRoot: repo }, 'pause')).toContain('PAUSED');
     const resumeOut2 = await berryCmd.execute({ sessionId: 'sess-w1001', workspaceRoot: repo }, 'resume');
     const payload2 = JSON.parse(resumeOut2.slice(resumeOut2.indexOf('\n') + 1)) as { briefing: { restoredPaths: string[] } };
     expect(existsSync(join(repo, 'src/.env.local'))).toBe(true);
+    expect(existsSync(join(repo, 'src/a.ts'))).toBe(true);
+    expect(readFileSync(join(repo, 'src/a.ts'), 'utf8')).toBe('export const a = 1;\n');
+    expect(existsSync(join(repo, 'src/b.ts'))).toBe(false);
+    expect(execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).trim()).toBe('');
     expect(payload2.briefing.restoredPaths).not.toContain('src/.env.local');
-    expect(payload2.briefing.restoredPaths).not.toContain('src/a.ts');
+    expect(payload2.briefing.restoredPaths).toContain('src/a.ts');
     expect(payload2.briefing.restoredPaths).toContain('src/b.ts');
   });
 
@@ -816,5 +820,31 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     expect(after.spentUsd).toBeCloseTo(5.1, 6);
     expect(after.state).toBe('PAUSED');
     expect(bucket.state.pauseReasons.get(binding.runId)).toBe('BUDGET_EXCEEDED');
+  });
+
+  it('W11-AUD-03: /berry cancel resets meter dedup state and usageBaselines so subsequent run on same session records reused dedupId', async () => {
+    const repo = makeTmpGitRepo('berry-w1103-');
+    const dshHome = mkdtempSync(join(tmpdir(), 'berry-w1103-home-'));
+    tempDirs.push(dshHome);
+    writeFileSync(join(repo, 'README.md'), '# init\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    const host = createMockDshHost();
+    apply(host.ctx, { dshHome });
+    const bucket = acquireRetainedState(name);
+    const berryCmd = host.registeredCommandDefs.find((c) => c.name === 'berry') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+    expect(await berryCmd.execute({ sessionId: 's-cancel', workspaceRoot: repo }, 'First run')).toContain('Started T2 run');
+    const store = bucket.state.stores.get(repo)!;
+    host.emit('session/event', { type: 'assistant/message', sessionId: 's-cancel', usage: { uncachedInput: 40, output: 10 }, payload: { messageId: 'm-reuse', costUsd: 1.5 } } satisfies DshSessionEvent);
+    expect(store.getActiveRun(repo)!.spentTokens).toBe(50);
+    expect(store.getActiveRun(repo)!.spentUsd).toBeCloseTo(1.5, 6);
+
+    expect(await berryCmd.execute({ sessionId: 's-cancel', workspaceRoot: repo }, 'cancel')).toContain('SCOPING -> IDLE');
+    expect(await berryCmd.execute({ sessionId: 's-cancel', workspaceRoot: repo }, 'Second run')).toContain('Started T2 run');
+    host.emit('session/event', { type: 'assistant/message', sessionId: 's-cancel', usage: { uncachedInput: 30, output: 5 }, payload: { messageId: 'm-reuse', costUsd: 0.75 } } satisfies DshSessionEvent);
+    const second = store.getActiveRun(repo)!;
+    expect(second.spentTokens).toBe(35);
+    expect(second.spentUsd).toBeCloseTo(0.75, 6);
   });
 });

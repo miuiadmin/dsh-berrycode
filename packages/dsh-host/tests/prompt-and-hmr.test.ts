@@ -372,6 +372,7 @@ describe('hmr-retainer bridge', () => {
     const bucket = acquireRetainedState(pluginKey);
 
     bucket.state.issueHumanAmendToken('run-rm', 'Pending human amend');
+    bucket.state.issueHumanDebtRetireToken('run-rm', 'debt-1');
     bucket.state.childPolicies.set('child-agent-rm', 'r1_r4');
     const store = seedActiveRun(bucket.state, {
       sessionId: 'sess-rm',
@@ -400,6 +401,7 @@ describe('hmr-retainer bridge', () => {
     expect(bucket.state.stores.size).toBe(0);
     expect(() => store.getActiveRun('/tmp/ws-rm')).toThrow();
     expect(bucket.state.pendingHumanAmendTokens.size).toBe(0);
+    expect(bucket.state.pendingHumanDebtTokens.size).toBe(0);
     expect(bucket.state.childPolicies.size).toBe(0);
 
     // Retained slot cleared; re-acquiring creates a fresh bucket

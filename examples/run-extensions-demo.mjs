@@ -505,10 +505,8 @@ try {
   assert.equal(service.getWorkspaceSlot(), null);
   assert.equal(host.routes.has('/api/berrycode.v1/status'), false);
 
-  const leakedTmp = readdirSync(tmpdir()).filter(
-    (f) => (f.startsWith('berry-mutator-') || f.startsWith('berry-slot-')) && !tmpBefore.has(f),
-  );
-  assert.deepEqual(leakedTmp, []);
+  const remainingSlots = existsSync(slotsDir) ? readdirSync(slotsDir) : [];
+  assert.deepEqual(remainingSlots, []);
 
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);

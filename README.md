@@ -73,12 +73,14 @@ dsh --profile berry-dev --dump-config | rg -n "dsh-berrycode"
 node examples/run-demo.mjs
 node examples/run-extensions-demo.mjs
 node examples/run-crash-recovery-demo.mjs
+node examples/run-monorepo-demo.mjs
 ```
 
 - [`examples/run-demo.mjs`](./examples/run-demo.mjs)：端到端演示 T3 UltraCode 启动、预研与澄清、防火墙纠偏回滚、`node --test` 与 V8 覆盖率验证、宿主直调 P1–P4 评估、结案与战报导出。
 - [`examples/run-extensions-demo.mjs`](./examples/run-extensions-demo.mjs)：演示通过 `inject = ['berrycode']` 同时挂载三大官方可选扩展——`dsh-berrycode-mutator` 捕获并击杀 `>=` 边界变异、`dsh-berrycode-cockpit` 提供只读 `/api/berrycode.v1/status` 投影、`dsh-berrycode-parallel` 在隔离 Git worktree 槽位中验证并提交集成后清理。
 - [`examples/run-crash-recovery-demo.mjs`](./examples/run-crash-recovery-demo.mjs)：演示 T3 UltraCode 在 `EXECUTING` 期遭遇 `SIGKILL` 崩溃后的无损取证恢复——清理过期 `.git/index.lock`、创建 `refs/berrycode/crash/...` 且不移动 `HEAD`、保留人类 WIP 文件、还原受管文件并输出 ≤ 1,536 B 脱敏 `RecoveryBriefing`，随后经 `/berry review` 拦截 `as any` 缺陷、完成修复验证与 P1–P4 结案并导出 `IDLE` 后 JSON 战报。
+- [`examples/run-monorepo-demo.mjs`](./examples/run-monorepo-demo.mjs)：演示三包 Monorepo（`packages/shared`、`packages/billing`、`packages/gateway`）架构治理与跨包波纹失效——Wave 0 `.berrycode/arch-manifest.yaml` 拦截向上非法导入并自愈入库 L1 Living Reuse Catalog、`ContextPrewarmerEngine.buildSubagentPack`（≤ 2,200 B）预热下游 `packages/billing`、修改共享原语经 `dep_index` 自动标脏 `orc-billing`（`stale_by_ripple`）并拦截提前 `close`、重跑复证后结案，最后经编译态 CLI `check` 与 `export --curia` 产出并通过真 `check-docs.mjs --strict` 校验。
 
 ## 当前阶段
 
-- **Status**：M0–M3 全部落地并验收通过（`v1.2.0`，基线提交 `6f3a675`）——Wave 1–7 对抗安全加固与纠偏闭环全线打通，核心五包（实测 `7,397 LOC` / 纯运行态 `7,298 LOC`）全部通过 AST 依赖方向门禁、30 组单元/集成测试（`674` 用例）、`pnpm run test:ablation`（3 组消融用例，16 项 `n = 3` 共 96 次隔离运行，总计 `677` 用例）与 12 腿 `selftest`（12/12），并通过本机 DSH `0.2.2-rc.5` 真机激活零告警验证，四条发版红线全部绿灯。
+- **Status**：M0–M3 全部落地并验收通过（`v1.2.0`，基线提交 `6f3a675`）——Wave 1–7 对抗安全加固与纠偏闭环全线打通，核心五包（实测 `7,397 LOC` / 纯运行态 `7,298 LOC`）全部通过 AST 依赖方向门禁、38 组单元/集成测试（`708` 用例）、`pnpm run test:ablation`（3 组消融用例，16 项 `n = 3` 共 96 次隔离运行，总计 `711` 用例）与 12 腿 `selftest`（12/12），并通过本机 DSH `0.2.2-rc.5` 真机激活零告警验证，四条发版红线全部绿灯。

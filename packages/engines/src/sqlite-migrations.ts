@@ -10,100 +10,23 @@ import type { BerryErrorCode } from '@berrycode/core';
 export const CODE_SCHEMA_VERSION = 1;
 
 export const SCHEMA_V1_SQL = `
-CREATE TABLE runs (
-  run_id TEXT PRIMARY KEY,
-  workspace_root TEXT NOT NULL, owner_session_id TEXT NOT NULL, owner_pid INTEGER NOT NULL,
-  lease_expires_at INTEGER NOT NULL, active_unit_id TEXT,
-  tier INTEGER NOT NULL CHECK (tier IN (2, 3)),
-  state TEXT NOT NULL CHECK (state IN ('IDLE','SCOPING','EXECUTING','VERIFYING','PAUSED')),
-  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('completed','cancelled','aborted')),
-  original_objective TEXT NOT NULL, current_objective TEXT NOT NULL,
-  objective_revision INTEGER NOT NULL DEFAULT 1, base_commit_sha TEXT NOT NULL,
-  active_checkpoint_ref TEXT, pending_integration_tree_sha TEXT,
-  workspace_tree_epoch INTEGER NOT NULL DEFAULT 0, ultracode_clarified INTEGER NOT NULL DEFAULT 0,
-  units_done_since_assess INTEGER NOT NULL DEFAULT 0, remediation_rounds INTEGER NOT NULL DEFAULT 0,
-  last_assess_workflow_id TEXT, last_assess_epoch INTEGER NOT NULL DEFAULT 0,
-  last_assess_verdict TEXT CHECK (last_assess_verdict IS NULL OR last_assess_verdict IN ('CONTINUE','REFINE_NEXT_SLICE','REMEDIATION_REQUIRED','READY_FOR_100PCT_CLOSEOUT','PAUSE_FOR_HUMAN')),
-  max_budget_usd REAL, spent_usd REAL NOT NULL DEFAULT 0, spent_tokens INTEGER NOT NULL DEFAULT 0,
-  max_hours REAL, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-);
+CREATE TABLE runs (run_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, owner_session_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, lease_expires_at INTEGER NOT NULL, active_unit_id TEXT, tier INTEGER NOT NULL CHECK (tier IN (2, 3)), state TEXT NOT NULL CHECK (state IN ('IDLE','SCOPING','EXECUTING','VERIFYING','PAUSED')), outcome TEXT CHECK (outcome IS NULL OR outcome IN ('completed','cancelled','aborted')), original_objective TEXT NOT NULL, current_objective TEXT NOT NULL, objective_revision INTEGER NOT NULL DEFAULT 1, base_commit_sha TEXT NOT NULL, active_checkpoint_ref TEXT, pending_integration_tree_sha TEXT, workspace_tree_epoch INTEGER NOT NULL DEFAULT 0, ultracode_clarified INTEGER NOT NULL DEFAULT 0, units_done_since_assess INTEGER NOT NULL DEFAULT 0, remediation_rounds INTEGER NOT NULL DEFAULT 0, last_assess_workflow_id TEXT, last_assess_epoch INTEGER NOT NULL DEFAULT 0, last_assess_verdict TEXT CHECK (last_assess_verdict IS NULL OR last_assess_verdict IN ('CONTINUE','REFINE_NEXT_SLICE','REMEDIATION_REQUIRED','READY_FOR_100PCT_CLOSEOUT','PAUSE_FOR_HUMAN')), max_budget_usd REAL, spent_usd REAL NOT NULL DEFAULT 0, spent_tokens INTEGER NOT NULL DEFAULT 0, max_hours REAL, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX idx_runs_workspace_state ON runs(workspace_root, state);
-CREATE TABLE requirements (
-  req_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-  kind TEXT NOT NULL CHECK (kind IN ('REQ','EDGE','NG','AMD','CLAR')),
-  statement TEXT NOT NULL, revision_introduced INTEGER NOT NULL,
-  forbidden_globs_json TEXT NOT NULL DEFAULT '[]',
-  status TEXT NOT NULL CHECK (status IN ('active','superseded','waived')),
-  superseded_by TEXT REFERENCES requirements(req_id), created_at INTEGER NOT NULL
-);
+CREATE TABLE requirements (req_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK (kind IN ('REQ','EDGE','NG','AMD','CLAR')), statement TEXT NOT NULL, revision_introduced INTEGER NOT NULL, forbidden_globs_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL CHECK (status IN ('active','superseded','waived')), superseded_by TEXT REFERENCES requirements(req_id), created_at INTEGER NOT NULL);
 CREATE INDEX idx_req_run_status ON requirements(run_id, status);
-CREATE TABLE work_units (
-  unit_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-  parent_id TEXT REFERENCES work_units(unit_id),
-  kind TEXT NOT NULL CHECK (kind IN ('slice','task')),
-  seq INTEGER NOT NULL, wave INTEGER NOT NULL DEFAULT 1, is_sketch INTEGER NOT NULL DEFAULT 0,
-  title TEXT NOT NULL, scope_summary TEXT NOT NULL,
-  req_ids_json TEXT NOT NULL DEFAULT '[]', depends_on_json TEXT NOT NULL DEFAULT '[]',
-  allowed_write_globs_json TEXT NOT NULL DEFAULT '[]', revision_bound INTEGER NOT NULL,
-  retry_rung INTEGER NOT NULL DEFAULT 0 CHECK (retry_rung BETWEEN 0 AND 3),
-  last_failure_sig TEXT, last_blocking_count INTEGER,
-  status TEXT NOT NULL CHECK (status IN ('sketch','pending','in_progress','verifying','done','blocked_by_upstream','retired')),
-  commit_sha TEXT, updated_at INTEGER NOT NULL
-);
+CREATE TABLE work_units (unit_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, parent_id TEXT REFERENCES work_units(unit_id), kind TEXT NOT NULL CHECK (kind IN ('slice','task')), seq INTEGER NOT NULL, wave INTEGER NOT NULL DEFAULT 1, is_sketch INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, scope_summary TEXT NOT NULL, req_ids_json TEXT NOT NULL DEFAULT '[]', depends_on_json TEXT NOT NULL DEFAULT '[]', allowed_write_globs_json TEXT NOT NULL DEFAULT '[]', revision_bound INTEGER NOT NULL, retry_rung INTEGER NOT NULL DEFAULT 0 CHECK (retry_rung BETWEEN 0 AND 3), last_failure_sig TEXT, last_blocking_count INTEGER, status TEXT NOT NULL CHECK (status IN ('sketch','pending','in_progress','verifying','done','blocked_by_upstream','retired')), commit_sha TEXT, updated_at INTEGER NOT NULL);
 CREATE INDEX idx_units_run_status ON work_units(run_id, status, wave, seq);
-CREATE TABLE oracles (
-  oracle_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-  req_ids_json TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('unit','integration','static','nongoal_guard','cross_exam')),
-  argv_json TEXT NOT NULL,
-  locked_test_paths_json TEXT NOT NULL DEFAULT '[]',
-  locked_closure_hashes_json TEXT NOT NULL DEFAULT '{}',
-  timeout_tier TEXT NOT NULL CHECK (timeout_tier IN ('fast_30s','integration_300s','heavy_600s')),
-  red_receipt_sha TEXT,
-  proof_status TEXT NOT NULL CHECK (proof_status IN ('unverified','proven','stale_by_ripple','failed','retired')),
-  v8_diff_coverage REAL, dirty_epoch INTEGER NOT NULL DEFAULT 0, proven_epoch INTEGER,
-  last_exit_code INTEGER, last_summary TEXT, updated_at INTEGER NOT NULL
-);
+CREATE TABLE oracles (oracle_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, req_ids_json TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('unit','integration','static','nongoal_guard','cross_exam')), argv_json TEXT NOT NULL, locked_test_paths_json TEXT NOT NULL DEFAULT '[]', locked_closure_hashes_json TEXT NOT NULL DEFAULT '{}', timeout_tier TEXT NOT NULL CHECK (timeout_tier IN ('fast_30s','integration_300s','heavy_600s')), red_receipt_sha TEXT, proof_status TEXT NOT NULL CHECK (proof_status IN ('unverified','proven','stale_by_ripple','failed','retired')), v8_diff_coverage REAL, dirty_epoch INTEGER NOT NULL DEFAULT 0, proven_epoch INTEGER, last_exit_code INTEGER, last_summary TEXT, updated_at INTEGER NOT NULL);
 CREATE INDEX idx_oracles_run_status ON oracles(run_id, proof_status);
-CREATE TABLE dep_index (
-  source_kind TEXT NOT NULL CHECK (source_kind IN ('oracle','spec')),
-  source_id TEXT NOT NULL,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-  repo_path TEXT NOT NULL, file_sha256 TEXT NOT NULL,
-  PRIMARY KEY (source_kind, source_id, repo_path)
-);
+CREATE TABLE dep_index (source_kind TEXT NOT NULL CHECK (source_kind IN ('oracle','spec')), source_id TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, repo_path TEXT NOT NULL, file_sha256 TEXT NOT NULL, PRIMARY KEY (source_kind, source_id, repo_path));
 CREATE INDEX idx_dep_index_lookup ON dep_index(run_id, repo_path);
-CREATE TABLE events (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-  unit_id TEXT,
-  kind TEXT NOT NULL CHECK (kind IN ('transition','amendment','checkpoint','firewall_block','verification','assessment','ruling','cost','recovery')),
-  event_hash TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
-);
+CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, unit_id TEXT, kind TEXT NOT NULL CHECK (kind IN ('transition','amendment','checkpoint','firewall_block','verification','assessment','ruling','cost','recovery')), event_hash TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX idx_events_run_seq ON events(run_id, seq);
-CREATE TABLE ledger_notes (
-  note_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('decision','debt','ruling_precedent','shared_primitive')),
-  scope_path TEXT NOT NULL, title TEXT NOT NULL,
-  summary TEXT NOT NULL CHECK (length(summary) <= 400),
-  ceiling TEXT, due_at INTEGER, max_file_loc INTEGER, upgrade_plan TEXT,
-  status TEXT NOT NULL CHECK (status IN ('active','upgrade_due','retired')),
-  updated_at INTEGER NOT NULL
-);
+CREATE TABLE ledger_notes (note_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('decision','debt','ruling_precedent','shared_primitive')), scope_path TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL CHECK (length(summary) <= 400), ceiling TEXT, due_at INTEGER, max_file_loc INTEGER, upgrade_plan TEXT, status TEXT NOT NULL CHECK (status IN ('active','upgrade_due','retired')), updated_at INTEGER NOT NULL);
 CREATE VIRTUAL TABLE ledger_notes_fts USING fts5(title, scope_path, summary, content='ledger_notes', content_rowid='rowid');
-CREATE TRIGGER ledger_notes_ai AFTER INSERT ON ledger_notes BEGIN
-  INSERT INTO ledger_notes_fts(rowid, title, scope_path, summary) VALUES (new.rowid, new.title, new.scope_path, new.summary);
-END;
-CREATE TRIGGER ledger_notes_ad AFTER DELETE ON ledger_notes BEGIN
-  INSERT INTO ledger_notes_fts(ledger_notes_fts, rowid, title, scope_path, summary) VALUES ('delete', old.rowid, old.title, old.scope_path, old.summary);
-END;
-CREATE TRIGGER ledger_notes_au AFTER UPDATE ON ledger_notes BEGIN
-  INSERT INTO ledger_notes_fts(ledger_notes_fts, rowid, title, scope_path, summary) VALUES ('delete', old.rowid, old.title, old.scope_path, old.summary);
-  INSERT INTO ledger_notes_fts(rowid, title, scope_path, summary) VALUES (new.rowid, new.title, new.scope_path, new.summary);
-END;
+CREATE TRIGGER ledger_notes_ai AFTER INSERT ON ledger_notes BEGIN INSERT INTO ledger_notes_fts(rowid, title, scope_path, summary) VALUES (new.rowid, new.title, new.scope_path, new.summary); END;
+CREATE TRIGGER ledger_notes_ad AFTER DELETE ON ledger_notes BEGIN INSERT INTO ledger_notes_fts(ledger_notes_fts, rowid, title, scope_path, summary) VALUES ('delete', old.rowid, old.title, old.scope_path, old.summary); END;
+CREATE TRIGGER ledger_notes_au AFTER UPDATE ON ledger_notes BEGIN INSERT INTO ledger_notes_fts(ledger_notes_fts, rowid, title, scope_path, summary) VALUES ('delete', old.rowid, old.title, old.scope_path, old.summary); INSERT INTO ledger_notes_fts(rowid, title, scope_path, summary) VALUES (new.rowid, new.title, new.scope_path, new.summary); END;
 `;
 
 export interface SchemaMigration { readonly toVersion: number; readonly description: string; readonly up: (db: DatabaseSync) => void; }
