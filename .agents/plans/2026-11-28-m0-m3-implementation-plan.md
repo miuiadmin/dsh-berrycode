@@ -45,9 +45,9 @@ Updated: 2026-11-28
 
 ## 未完成事项
 
-- [ ] 阶段 0.1：将 `docs/ARCHITECTURE.md` 与 `docs/ULTRACODE_SPEC.md` 修订至 `v1.1.0` 并补记决策笔记，一次性闭合 SQL 三值逻辑与 5 处断层、FSM 缺边、Skill 数量上限、双戳口径、命令面、`README.md` 别名与 LOC 预算分摊（P0-01、P0-02、P0-05、P1-01、P1-04、P1-05、P1-06、P2-02）
-- [ ] 阶段 0.2：建立 `plans/{core,engines,dsh-host,ultracode}/design.md` 四份模块设计规格，补全核心类型、3 工具 Zod 契约、Post-Bash 工作树快照、多窗口会话锁、裁判树依赖复用、非 JS/TS 覆盖率降级、Red Receipt 豁免矩阵、费用探针与 UltraCode 熔断规则（P0-03、P0-04、P0-06、P0-07、P0-08、P0-09、P1-02、P1-03、P1-07、P2-01）
-- [ ] 阶段 0.3：编写 `.agents/skills/dsh-local-dev/RUNBOOK.md` 本地隔离 Profile 开发与 Real-Host 验收手册（P0-10）
+- [x] 阶段 0.1：将 [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) 与 [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) 修订至 `v1.1.0` 并补记 [2026-11-28-standard-v1-1-gap-closure.md](../notes/implemented/2026-11-28-standard-v1-1-gap-closure.md)，一次性闭合 SQL 三值逻辑与 5 处断层、FSM 缺边、Skill 数量上限、双戳口径、命令面、`README.md` 别名与 LOC 预算分摊（P0-01、P0-02、P0-05、P1-01、P1-04、P1-05、P1-06、P2-02）
+- [x] 阶段 0.2：建立 [core/design.md](./core/design.md)、[engines/design.md](./engines/design.md)、[dsh-host/design.md](./dsh-host/design.md)、[ultracode/design.md](./ultracode/design.md) 四份模块设计规格，补全核心类型、3 工具 Zod 契约、Post-Bash 工作树快照、多窗口会话锁、裁判树依赖复用、非 JS/TS 覆盖率降级、Red Receipt 豁免矩阵、费用探针与 UltraCode 熔断规则（P0-03、P0-04、P0-06、P0-07、P0-08、P0-09、P1-02、P1-03、P1-07、P2-01）
+- [x] 阶段 0.3：编写 [dsh-local-dev/RUNBOOK.md](../skills/dsh-local-dev/RUNBOOK.md) 本地隔离 Profile 开发与 Real-Host 验收手册（P0-10）
 - [ ] 阶段 M0：搭建 pnpm Monorepo 脚手架、CI 依赖方向门禁与 `@berrycode/core` 全部纯内核实现及 100% 离线单测
 - [ ] 阶段 M1：实现 `@berrycode/engines` 与 `packages/dsh-host`（T0 到 T2）并通过本机 DSH 0.2.2-rc.5 真机拦截与 `selftest` 验收
 - [ ] 阶段 M2：实现 T3 UltraCode 全自动引擎、`workflow-assess-gate` 与极简 `packages/client`，通过 15+ 任务全链路与崩溃续跑实测

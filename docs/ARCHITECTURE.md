@@ -1,13 +1,13 @@
-# 《`dsh-berrycode` 终极架构白皮书（v1.0 Ratified）》
+# 《`dsh-berrycode` 终极架构白皮书（v1.1）》
 
 Type: standard
 Status: current
 Updated: 2026-11-28
-Version: 1.0.0
+Version: 1.1.0
 
-> **版本状态**：`v1.0 Ratified`（经 4-Phase / 11-Agent 深度研究 + 三路独立对抗式红队审计终审收敛定版，可直接指导建仓编码）  
+> **版本状态**：`v1.1.0`（在 v1.0.0 终审基线上闭合全部 19 项立项计划遗漏审计问题，经 Node 24 SQLite DDL 实测与 Curia 2.6 `--strict` 验收）  
 > **系统定位**：面向 DeepSeek Harness（DSH）的**原生进程内工程自治控制面微内核**  
-> **核心预算**：**5 态 FSM × 6+1 强类型 SQLite 表 × ≤ 3 按需工具（单向锁存）× ≤ 7,500 LOC（100% TypeScript）× T0/T1 严格 0 B 隐身**  
+> **核心预算**：**5 态 14 边 FSM × 6+1 强类型 SQLite 表 × ≤ 3 按需工具（单向锁存）× ≤ 7,500 LOC 核心生产源码（100% TypeScript）× T0/T1 严格 0 B 隐身**  
 > **适用边界**：从 10 秒日常问答（零感知）到 10 万+ LOC Monorepo、50+ 原子任务、20 小时+ 无人值守超长开发（**100% 不遗漏、不走偏、不屎山、架构优秀、可持续发展**，崩溃 < 10s 无损续跑）
 
 ---
@@ -273,13 +273,13 @@ export interface BerrycodeService {
 
 - **形式化闭环谓词**：
 
-$$\forall r \in \text{ActiveReq}(\text{REQ} \cup \text{EDGE} \cup \text{AMD}): \exists u \in \text{DoneUnits}: \text{Bound}(r,u) \land \exists o \in \text{Oracles}: \text{Bound}(r,o) \land o.\text{status}=\text{proven} \land o.\text{provenEpoch} \ge \text{MaxDirtyEpoch}(o) \land \text{PendingAmendments} = \emptyset$$
+$$\forall r \in \text{ActiveReq}(\text{REQ} \cup \text{EDGE} \cup \text{AMD} \cup \text{CLAR}): \exists u \in \text{DoneUnits}: \text{Bound}(r,u) \land \exists o \in \text{Oracles}: \text{Bound}(r,o) \land o.\text{proof\_status}=\text{proven} \land o.\text{proven\_epoch} \ge o.\text{dirty\_epoch} \land \text{PendingAmendments} = \emptyset$$
 
 - **机器保障链路**：
   1. **不可静默缩水矩阵**：`SCOPING` 将需求原子化为不可覆写 ID 的 `REQ-* / EDGE-* / NG-*` 存入 `requirements` 表。远期 Slice（`S02+`）采用渐进规划（`is_sketch = 1`），但静态锁定 `req_ids`，后续细化时机器校验 `RefinedReqs ⊇ SketchReqs`，杜绝细化悄悄砍需求。
   2. **双通道人类中途变更机制**：
      - 普通追问/微调默认走轻量 `steering`（零状态机冻结，作为高优先级指令带入下一步）；
-     - 用户调用 `/berry amend <变更>` 或模型/宿主检测到与既定 REQ 冲突时，触发一等原子图事务 **`reconcileAmendment(tx)`**：① 递增 `runs.objective_revision` 并经 `AbortController` **瞬间取消旧世代在途子代理**（彻底根除分裂脑）；② 原子将推翻的旧 `REQ` 标为 `superseded`，级联把仅归属它们的 `oracles`/`work_units`/`dep_index` 迁为 `retired` 并自动生成合法删测与 API 变更白名单；③ 将受新接口波及的 `done` 单元重置为 `pending` 并刷新基线快照，解除护栏自咬。
+     - 用户调用 `/berry amend <变更>` 或模型/宿主检测到与既定 REQ 冲突时，触发一等原子图事务 **`reconcileAmendment(tx)`**：① 递增 `runs.objective_revision` 并经 `AbortController` **瞬间取消旧世代在途子代理**（彻底根除分裂脑）；② 原子将推翻的旧 `REQ` 标为 `superseded`，级联把仅归属它们的 `oracles`/`work_units` 迁为 `retired` 并从 `dep_index` 物理删除其过期索引行，同时自动生成合法删测与 API 变更白名单；③ 将受新接口波及的 `done` 单元重置为 `pending` 并刷新基线快照，解除护栏自咬。
   3. **写后 $O(k)$ 精确波纹失效**：任意源码变更经 `tools/post-execute`（含 `bash` 后 Git 对账）提取 `changedPaths` → 递增 `workspace_tree_epoch` → 查 `dep_index(run_id, repo_path)` 倒排索引，将命中的 `proven` Oracle 原子降级为 `stale_by_ripple`（结合目标仓测试框架的 `--changed` 能力或文件级依赖图，不再盲目跨语言解析导致全量雪崩）。
   4. **三道关单物理门禁**：① `berry_step(action='close')` 纯代码遍历覆盖图，任一缺口即返回 `isError` + 精确缺口清单；② `tools/pre-execute` 拦截 DSH 内置 `update_goal(action='complete')`，未全绿直接 `deny`；③ `agent/turn-stopping` 兜底检查（若模型企图绕开 `berry_step` 直接口头结项，执行受控 `agent.inject()`，上限 2 次，遇新人类消息立即让位）。
 
@@ -297,8 +297,8 @@ $$\text{DiffFiles} \cap \bigcup_{ng \in \text{ActiveNG}} ng.\text{forbiddenGlobs
      - **R3 不可逆数据销毁红线**：命中持久态破坏模式（`DROP TABLE`/`TRUNCATE`/`rm -rf` 工作区外路径/破坏性 DB 迁移）必须有明确人工确认；
      - **R4 锁定测试防篡改**：未经 `reconcileAmendment` 或人工审批进入豁免白名单，严禁 `write/edit` 修改处于锁定态的验收测试文件。
   3. **写后 `bash` 真理对账（彻底封杀 shell 侧信道）**：
-     - 每次 `bash` 执行前，宿主在 `tools/pre-execute` 毫秒级记录 `preTreeSha = git write-tree`；
-     - 执行完成后，在 `await waterfall` 的 `tools/post-execute` 对比 `preTreeSha` 与当前工作树（`git diff-index` + 未跟踪文件）：① 若检出越界触碰 `.dsh/berrycode/**`、`NG-*` 禁区或未豁免的锁定测试，宿主**直接用 `preTreeSha` 物理回滚越界路径**并返回 `FirewallBlockError`；② 只要工作树有任何实际写入，无条件递增 `workspace_tree_epoch` 并触发 `dep_index` 波纹失效。
+     - 每次 `bash` 执行前，宿主使用独立临时 `GIT_INDEX_FILE` 快照当前完整工作树（不污染用户 `.git/index`，并捕获未暂存改动与未跟踪文件列表）得到 `preTreeSha`；目标仓初始化时自动把 `.dsh/berrycode/` 写入 `.git/info/exclude`，避免 SQLite WAL 被误判为 R1 越界；
+     - 执行完成后，在 `await waterfall` 的 `tools/post-execute` 对比 `preTreeSha` 与当前工作树（详见 [engines/design.md](../.agents/plans/engines/design.md)）：① 若检出越界触碰 `.dsh/berrycode/**`、`NG-*` 禁区或未豁免的锁定测试，宿主**直接还原至本次 `bash` 前快照**（并删除越界新建的未跟踪文件）返回 `FirewallBlockError`；② 只要工作树有任何实际写入，无条件递增 `workspace_tree_epoch` 并同步更新命中 `oracles.dirty_epoch` 与 `proof_status = 'stale_by_ripple'`；后台 `bash`（`run_in_background: true`）在 Run 写锁期间禁止触碰受保护路径，且任务提交前强制再跑一次全工作树真理对账。
   4. **基线文档变更轻量感知**：宿主追踪运行期间被外部或前置任务修改的关键设计/基线文档；仅当文档 SHA 变更时在微胶囊注入 1 行 `CHANGED_DOC: <path>`，绝不强制全量重读浪费 Token。
 
 ### 4.3 I3. 100% 不屎山（6-Rung Ladder + Patch-Shape + Anti-Theater Proof + Delete-Pass）
@@ -346,7 +346,7 @@ $$\text{DiffGuardViolations} = \emptyset \land \text{NativeAnalyzerErrors} = \em
   4. **Ponytail 端到端自基准消融门禁 & Curia 检测器自检律 / 机制冻结（Self-Benchmarking & Self-Testing）**：
      - **检测器自检律（`berrycode selftest` / `/berry selftest`，源自 Curia 2.6）**：内置 ~100 LOC 合成好/坏夹具子进程自检（覆盖 `diff-guard`、`firewall`、`judge-runner` 0 用例拦截、`workflow-assess-gate` 防绕过）——**任一守卫变哑静默放行当场报红**，不读写活树、CI 与发版必跑。
      - **Error-Only 规则命中台账与机制冻结**：`events(kind='firewall_block'|'verification')` 仅记真正阻断的 ruleId，定期按数据复算裁剪零命中或高误报规则；严格遵循「只在漏检真问题或流程税过高时动机制，拒绝『还能更好』式膨胀」。
-     - **反黑洞双戳可读投影**：导出的只读进度/模块设计投影支持 `> Verified: <date> · <commit> · N/N · tests M` + `> Assessed-by-workflow: <workflowId>` 双戳校验，禁止向已盖戳节塞入裸未完成项。
+     - **反黑洞双戳可读投影**：本仓 `.agents/plans/<模块>/design.md` 严格遵循 Curia 2.6 原版双戳协议（`> Verified: <date> · <commit> · N/N · tests M` + `> Quality reviewed: workflow:<id> <明细>`，零修改原版 `check-docs.mjs`）；运行态只读导出物 `.berrycode/STATUS.md` 可附加 `> Assessed-by-workflow: <workflowId>`；盖戳节禁止塞入裸未完成项。
      - **端到端消融四项发版硬红线（No Positive Delta, No Ship）**：内置 `/berry ablate [on|off]` 与 10–20 个真实跨仓任务基准套件（含推理模型与标准模型）：
        1. T0/T1 额外 Token = **0**，热路径 P99 延迟 **< 1.0ms**；
        2. T2/T3 全链路（含拦截/重试/评审）总 Reasoning + Input Token 相对原生 DSH 增幅 **≤ +10%**；
@@ -364,15 +364,20 @@ $$\text{DiffGuardViolations} = \emptyset \land \text{NativeAnalyzerErrors} = \em
 ```sql
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
 PRAGMA user_version = 1;
 
--- 1. runs: 目标根、不可变修订哈希链、5 态 FSM 指针、预算与 Git 基线
+-- 1. runs: 目标根、会话租约锁、不可变修订哈希链、5 态 FSM 指针、预算与 Git 基线
 CREATE TABLE runs (
   run_id TEXT PRIMARY KEY,
   workspace_root TEXT NOT NULL,
+  owner_session_id TEXT NOT NULL,            -- 绑定 DSH_SESSION_ID 单仓单活跃 Run 锁
+  owner_pid INTEGER NOT NULL,
+  lease_expires_at INTEGER NOT NULL,         -- 死进程自动接管租约时间戳 (ms)
+  active_unit_id TEXT,                       -- 当前正在执行或验证的 unit_id
   tier INTEGER NOT NULL CHECK (tier IN (2, 3)),
   state TEXT NOT NULL CHECK (state IN ('IDLE','SCOPING','EXECUTING','VERIFYING','PAUSED')),
-  outcome TEXT CHECK (outcome IN (NULL,'completed','cancelled','aborted')),
+  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('completed','cancelled','aborted')),
   original_objective TEXT NOT NULL,
   current_objective TEXT NOT NULL,
   objective_revision INTEGER NOT NULL DEFAULT 1,
@@ -381,15 +386,19 @@ CREATE TABLE runs (
   active_checkpoint_ref TEXT,                -- 最近绿灯 refs/berrycode/checkpoints/<run>/<seq>
   workspace_tree_epoch INTEGER NOT NULL DEFAULT 0,
   ultracode_clarified INTEGER NOT NULL DEFAULT 0, -- T3 UltraCode 一次性澄清锁定态
+  units_done_since_assess INTEGER NOT NULL DEFAULT 0, -- A2 周期评估持久化计数
+  remediation_rounds INTEGER NOT NULL DEFAULT 0,      -- 跨轮评估返工防死循环计数
   last_assess_workflow_id TEXT,              -- 最近一次强制 Workflow 进度评估真实回执 ID
-  last_assess_epoch INTEGER NOT NULL DEFAULT 0,   -- 最近一次 Workflow 评估覆盖的工作树代次
-  last_assess_verdict TEXT CHECK (last_assess_verdict IN (NULL,'CONTINUE','REFINE_NEXT_SLICE','REMEDIATION_REQUIRED','READY_FOR_100PCT_CLOSEOUT','PAUSE_FOR_HUMAN')),
+  last_assess_epoch INTEGER NOT NULL DEFAULT 0,       -- 最近一次 Workflow 评估覆盖的工作树代次
+  last_assess_verdict TEXT CHECK (last_assess_verdict IS NULL OR last_assess_verdict IN ('CONTINUE','REFINE_NEXT_SLICE','REMEDIATION_REQUIRED','READY_FOR_100PCT_CLOSEOUT','PAUSE_FOR_HUMAN')),
   max_budget_usd REAL,
   spent_usd REAL NOT NULL DEFAULT 0,
+  spent_tokens INTEGER NOT NULL DEFAULT 0,   -- 无价目表时退化为 Token 计量与软告警
   max_hours REAL,
   started_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE INDEX idx_runs_workspace_state ON runs(workspace_root, state);
 
 -- 2. requirements: 需求矩阵 + 一次性澄清拍板(CLAR) + Non-Goal 写禁区 + 修订血缘（只增不覆写）
 CREATE TABLE requirements (
@@ -438,9 +447,10 @@ CREATE TABLE oracles (
   argv_json TEXT NOT NULL,                   -- 严格 argv 数组，禁止 shell 拼串
   locked_test_paths_json TEXT NOT NULL DEFAULT '[]', -- 写防火墙锁定路径
   timeout_tier TEXT NOT NULL CHECK (timeout_tier IN ('fast_30s','integration_300s','heavy_600s')),
-  red_receipt_sha TEXT,                      -- 契约先行红灯实证（可空：既有回归测试）
+  red_receipt_sha TEXT,                      -- 契约先行红灯实证（豁免项为 NULL）
   proof_status TEXT NOT NULL CHECK (proof_status IN ('unverified','proven','stale_by_ripple','failed','retired')),
-  v8_diff_coverage REAL,                     -- 新增生产代码 V8 覆盖率
+  v8_diff_coverage REAL,                     -- 新增生产代码覆盖率（非支持语言为 NULL）
+  dirty_epoch INTEGER NOT NULL DEFAULT 0,    -- 最近一次受波及的工作树代次
   proven_epoch INTEGER,
   last_exit_code INTEGER,
   last_summary TEXT,
@@ -448,7 +458,7 @@ CREATE TABLE oracles (
 );
 CREATE INDEX idx_oracles_run_status ON oracles(run_id, proof_status);
 
--- 5. dep_index: O(k) 倒排依赖索引（Oracle 受影响文件 & 可选 Spec 契约路径）
+-- 5. dep_index: O(k) 倒排依赖索引（Oracle 受影响文件 & 可选 Spec 契约路径；退役时物理 DELETE）
 CREATE TABLE dep_index (
   source_kind TEXT NOT NULL CHECK (source_kind IN ('oracle','spec')),
   source_id TEXT NOT NULL,
@@ -470,7 +480,7 @@ CREATE TABLE events (
 );
 CREATE INDEX idx_events_run_seq ON events(run_id, seq);
 
--- 7. ledger_notes (+ FTS5): 跨会话架构决策、Ruling 先例与带触发谓词的活体技术债台账
+-- 7. ledger_notes (+ FTS5 + 同步触发器): 跨会话架构决策、Ruling 先例与活体技术债台账
 CREATE TABLE ledger_notes (
   note_id TEXT PRIMARY KEY,
   workspace_root TEXT NOT NULL,
@@ -478,6 +488,7 @@ CREATE TABLE ledger_notes (
   scope_path TEXT NOT NULL,                  -- 'repo' | 目录/文件前缀
   title TEXT NOT NULL,
   summary TEXT NOT NULL CHECK (length(summary) <= 400),
+  ceiling TEXT,                              -- debt 上限说明，如 'max 800 LOC'
   trigger_predicate TEXT,                    -- debt 触发条件，如 'file_loc>800' / 'age_days>30'
   upgrade_plan TEXT,
   status TEXT NOT NULL CHECK (status IN ('active','upgrade_due','retired')),
@@ -486,42 +497,60 @@ CREATE TABLE ledger_notes (
 CREATE VIRTUAL TABLE ledger_notes_fts USING fts5(
   title, scope_path, summary, content='ledger_notes', content_rowid='rowid'
 );
+CREATE TRIGGER ledger_notes_ai AFTER INSERT ON ledger_notes BEGIN
+  INSERT INTO ledger_notes_fts(rowid, title, scope_path, summary)
+  VALUES (new.rowid, new.title, new.scope_path, new.summary);
+END;
+CREATE TRIGGER ledger_notes_ad AFTER DELETE ON ledger_notes BEGIN
+  INSERT INTO ledger_notes_fts(ledger_notes_fts, rowid, title, scope_path, summary)
+  VALUES ('delete', old.rowid, old.title, old.scope_path, old.summary);
+END;
+CREATE TRIGGER ledger_notes_au AFTER UPDATE ON ledger_notes BEGIN
+  INSERT INTO ledger_notes_fts(ledger_notes_fts, rowid, title, scope_path, summary)
+  VALUES ('delete', old.rowid, old.title, old.scope_path, old.summary);
+  INSERT INTO ledger_notes_fts(rowid, title, scope_path, summary)
+  VALUES (new.rowid, new.title, new.scope_path, new.summary);
+END;
 ```
 
-### 5.2 极简 5 态有限状态机（5 States × 10 Exhaustive Transitions）
+### 5.2 极简 5 态有限状态机（5 States × 14 Exhaustive Transitions）
 
-> 将 `CROSS_EXAMINING` 折叠为 `VERIFYING` 内的有序 Stage（`diff_guard → native_analyzers → judge_tree_oracles → optional_cross_exam → closeout_gate`），将 `CLOSED` 收敛为 `runs.outcome = 'completed'` 后归位 `IDLE`，死守 **5 态 10 边**零歧义闭环。
+> 将 `CROSS_EXAMINING` 折叠为 `VERIFYING` 内的有序 Stage（`diff_guard → native_analyzers → judge_tree_oracles → optional_cross_exam → closeout_gate`），将 `CLOSED` 收敛为 `runs.outcome = 'completed'` 后归位 `IDLE`，死守 **5 态 14 条穷举迁移边**（零折叠、零死角）。
 
 ```text
-                       ┌──────────────────────┐
-                       │  cancel / abort      ▼
-  ┌──────────┐ start ┌─┴────────┐ locked  ┌───────────┐ unit_ready ┌───────────┐
-  │   IDLE   ├──────►│ SCOPING  ├────────►│ EXECUTING ├───────────►│ VERIFYING │
-  │ (T0/T1/  │       │(矩阵/细化/│◄────────┤(受控实现/  │◄───────────┤(守卫/裁判/ │
-  │  已闭环)  │       │ 修订事务) │ amend / │ 定向修复)  │ retry /    │ 质询/关单) │
-  └────▲─────┘       └────▲─────┘ next_   └─────┬─────┘ next_unit  └─────┬─────┘
-       │                  │       sketch        │                        │
-       │  all_5_pass      │ resume_replan       │ hard_stop /            │ r3_breaker /
-       │  (outcome=       │                     │ budget / pause         │ redline
-       │   completed) ┌───┴──────┐              ▼                        ▼
-       └──────────────┤  PAUSED  │◄─────────────┴────────────────────────┘
-         (VERIFYING   │(安全急停/ │
-          直接闭环)    │ 人工裁决) ├───────► EXECUTING (resume_exec)
-                      └──────────┘
+                ┌─────────────────── all_invariants_closed (outcome=completed) ──────────────────┐
+                │                                                                                │
+  ┌──────────┐  │ start   ┌──────────┐ plan_locked ┌───────────┐ unit_ready ┌───────────┐        │
+  │   IDLE   ├──┼────────►│ SCOPING  ├────────────►│ EXECUTING ├───────────►│ VERIFYING ├────────┘
+  │ (T0/T1/  │◄─┴─cancel──┤(预研/澄清/│◄──amend─────┤(受控实现/  │◄──retry /──┤(守卫/裁判/ │
+  │  已闭环)  │◄──abort─┐  │ 细化/修订)│◄──refine───┐│ 定向修复)  │   next_unit│ 评估/关单) │
+  └──────────┘         │  └────┬─▲───┘            │└─────┬─▲───┘            └─────┬─────┘
+                       │       │ │                │      │ │                      │
+                       │  pause│ │resume_replan   └──────┼─┼──────────────────────┤ (refine_next_slice)
+                       │       ▼ │                       │ │resume_exec           │
+                       │  ┌──────┴───┐      pause_or_stop│ │     breaker_or_redline
+                       └──┤  PAUSED  │◄──────────────────┘ │◄─────────────────────┘
+                          │(安全急停/ ├─────────────────────┘
+                          │ 人工裁决) │
+                          └──────────┘
 ```
 
 | # | 源状态 | 触发事件 | 目标状态 | 确定性机器守卫（Pure Guard） |
 | --- | --- | --- | --- | --- |
-| 1 | `IDLE` | `start_run` | `SCOPING` | `tier ∈ {2, 3}`，记录 `base_commit_sha` 与预算上限 |
-| 2 | `SCOPING` | `cancel` | `IDLE` | `outcome = 'cancelled'`，无未回滚脏变更 |
-| 3 | `SCOPING` | `plan_locked` | `EXECUTING` | 每个活跃 REQ/EDGE 绑定 ≥ 1 Unit & ≥ 1 Oracle；当前 Slice `is_sketch = 0` 且覆盖 Sketch REQ 超集；Wave 0 依赖无环 |
-| 4 | `EXECUTING` | `amend_or_refine` | `SCOPING` | 收到 `/berry amend`（执行 `reconcileAmendment` 取消旧世代子代理）或下一 Slice `is_sketch = 1` |
-| 5 | `EXECUTING` | `unit_ready` | `VERIFYING` | 当前单元有可验证 diff 或目标产物，无未决防火墙违规回滚 |
-| 6 | `EXECUTING` | `pause_or_stop` | `PAUSED` | 触发预算 100%、时间天花板、物理红线或 `/berry pause` |
-| 7 | `VERIFYING` | `retry_or_advance` | `EXECUTING` | ① 验证失败且 `retry_rung < 3`（记录结构化签名，递增至 R1/R2）；② 当前单元绿灯合入主干但仍有下一待办单元 |
-| 8 | `VERIFYING` | `breaker_or_redline` | `PAUSED` | R3 熔断（级联标记 DAG 下游为 `blocked_by_upstream`）、`C5` 架构死锁或命中物理硬停红线 |
-| 9 | `VERIFYING` | `all_invariants_closed` | `IDLE` | **五大不变量原子全绿**（0 未闭合 REQ、0 stale/failed Oracle、0 Non-Goal 越界、全量工作单元 done/retired），置 `outcome = 'completed'` |
-| 10 | `PAUSED` | `resume_or_abort` | `EXECUTING` / `SCOPING` / `IDLE` | 人类输入决策后，注入 `RecoveryBriefing` 热恢复或置 `outcome = 'aborted'` 归位 |
+| 1 | `IDLE` | `start_run` | `SCOPING` | `tier ∈ {2, 3}`，写入会话租约锁、`base_commit_sha` 与预算上限 |
+| 2 | `SCOPING` | `cancel` | `IDLE` | 人类 `/berry cancel`，`outcome = 'cancelled'`，无未回滚脏变更 |
+| 3 | `SCOPING` | `pause_scoping` | `PAUSED` | UltraCode 预研失败、澄清挂起超时、预算耗尽或 `/berry pause` |
+| 4 | `SCOPING` | `plan_locked` | `EXECUTING` | 每个活跃 REQ/EDGE/CLAR 绑定 ≥ 1 Unit & ≥ 1 Oracle；T3 满足 `ultracode_clarified = 1`；当前 Slice `is_sketch = 0` 且覆盖 Sketch REQ 超集；Wave 0 无环 |
+| 5 | `EXECUTING` | `amend_or_refine` | `SCOPING` | 收到 `/berry amend`（执行 `reconcileAmendment` 取消旧世代子代理）或下一 Slice `is_sketch = 1` |
+| 6 | `EXECUTING` | `unit_ready` | `VERIFYING` | 当前单元有可验证 diff 或目标产物，无未决防火墙违规回滚 |
+| 7 | `EXECUTING` | `pause_or_stop` | `PAUSED` | 触发预算/Token 天花板、时间天花板、物理红线或 `/berry pause` |
+| 8 | `VERIFYING` | `retry_or_advance` | `EXECUTING` | ① 验证失败且 `retry_rung < 3`（记录结构化签名，递增至 R1/R2）；② 当前单元绿灯合入主干但仍有下一待办单元 |
+| 9 | `VERIFYING` | `refine_next_slice` | `SCOPING` | 当前 Slice 评估通过且返回 `REFINE_NEXT_SLICE`（下一 Slice 为 `is_sketch = 1`） |
+| 10 | `VERIFYING` | `breaker_or_redline` | `PAUSED` | R3 熔断（级联标记 DAG 下游为 `blocked_by_upstream`）、跨轮 `remediation_rounds` 达上限、`C5` 架构死锁或命中物理硬停红线 |
+| 11 | `VERIFYING` | `all_invariants_closed` | `IDLE` | **五大不变量原子全绿**（T3 另须满足 `last_assess_epoch >= workspace_tree_epoch` 且 `last_assess_verdict = 'READY_FOR_100PCT_CLOSEOUT'`），置 `outcome = 'completed'` |
+| 12 | `PAUSED` | `resume_exec` | `EXECUTING` | 人类输入裁决并执行 `/berry resume`，注入 `RecoveryBriefing` 热恢复执行 |
+| 13 | `PAUSED` | `resume_replan` | `SCOPING` | 人类要求调整规划或执行 `/berry amend` 后恢复至 `SCOPING` |
+| 14 | `PAUSED` | `abort` | `IDLE` | 人类执行 `/berry abort`，置 `outcome = 'aborted'`，释放租约锁与 `ctx.goals` |
 
 ### 5.3 上下文经济学：零思考税预算与 KV-Cache 友好法则
 
@@ -557,6 +586,7 @@ CREATE VIRTUAL TABLE ledger_notes_fts USING fts5(
 | **前后端明细 RPC** | `ctx.inject(['connection'])` → `connection.fetch.register({ path: '/api/berrycode.v1', methods: ['POST'], requestBody: 'buffered', fetch })`（复用连接层自带 Host/Origin/Cookie 鉴权，**不强注 `webServer`**） | 探测 `connection.fetch?.register` | 降级至 `connection.rpc?.handle('/berrycode', ...)`；Headless 无 `connection` 时完全不挂载 RPC |
 | **大输出落盘复用** | `ctx.get('spillStore')`（`saveText()`），兼容原生 `dsh-spill-policy`（12.5K tokens）与 `tool-result-pruner`（8K chars） | `ctx.get('spillStore')` | 识别已被原生 spill/pruner 处理的结果直接放行不二次改写；仅 Berrycode 自跑 Oracle 日志落盘 `.dsh/berrycode/logs/` |
 | **Skills / Commands / Settings** | `ctx.inject(['skills'])`（唯一 `providerName: 'dsh-berrycode'`）；`ctx.inject(['commands'])`；`ctx.inject(['settings'])` | 全部作用域可选注入 | Headless / 无 `profileContext` 单测环境下不阻塞主插件激活，配置走默认值 |
+| **费用与 Token 计量** | 订阅 `session/event` 的 LLM usage 事件（主控 + `subagents` 子会话用量聚合）并读取用户可选价目配置 | 探测 usage 事件字段及价格表是否就绪 | 无价格表时自动以 `runs.spent_tokens` 记账，将 `--budget <usd>` 降级为软提示或显式 `--max-tokens` 预算上限（详见 [dsh-host/design.md](../.agents/plans/dsh-host/design.md)） |
 | **SQLite 运行时** | Node 24/22 内置 `await import('node:sqlite')`（`DatabaseSync` + `WAL` + `FTS5`） | 延迟动态导入 | DSH 进程内 100% 原生可用；独立外部 CLI 遇旧版系统 Node（<22.5）自动降级为无库纯静态检查模式 |
 
 ### 6.2 Cordis Bundle、UI Slot 装配与 HMR 保活规约
@@ -594,7 +624,7 @@ CREATE VIRTUAL TABLE ledger_notes_fts USING fts5(
 - `/berry amend <新要求>` → 显式触发 `reconcileAmendment` 原子图修订（普通对话无需此命令，直接自然插话即可 `steering`）
 - `/berry status` → 0 LLM Token、~50ms 瞬查 REQ 覆盖、预算、最近绿灯与债项
 - `/berry review` → 独立运行 Diff Guard + 原生静态分析 + 隔离对抗质询
-- `/berry pause | resume | rollback [ref]` → 人工急停、热接续或毫秒级无痕回滚
+- `/berry pause | resume | cancel | abort | rollback [ref]` → 人工急停、热接续、取消规划、中止 Run 或毫秒级无痕回滚
 - `/berry selftest` → 零活树读写合成夹具自检（检测器变哑即红）
 - `/berry ablate [on|off]` → 一键消融开关（A/B 评测与 CI 回归专用）
 
@@ -666,22 +696,23 @@ dsh-berrycode/
 ├── .agents/                            # Curia 过程文档根（plans / research / notes / skills / archive / tools）
 │   └── research/2026-11-28-benchmark-tools-and-dsh-source-survey.md
 ├── docs/                               # Curia 现行标准与外部事实根
-│   ├── ARCHITECTURE.md                 # 本架构白皮书（Type: standard, v1.0.0）
-│   └── ULTRACODE_SPEC.md               # T3 UltraCode 模式与强制 Workflow 评估协议规范（Type: standard, v1.0.0）
+│   ├── ARCHITECTURE.md                 # 本架构白皮书（Type: standard, v1.1.0）
+│   └── ULTRACODE_SPEC.md               # T3 UltraCode 模式与强制 Workflow 评估协议规范（Type: standard, v1.1.0）
 ├── packages/
-│   ├── core/                           # 【Layer 0】@berrycode/core (≤ 2,000 LOC, 0 Node/DSH 依赖)
+│   ├── core/                           # 【Layer 0】@berrycode/core (≤ 1,800 LOC, 0 Node/DSH 依赖)
 │   │   ├── src/types.ts                #   领域值对象、RunTier/RunState、ModelProfile、StructuredFailureSig
-│   │   ├── src/fsm.ts                  #   5 态 10 边纯函数状态机 + 迁移守卫
+│   │   ├── src/fsm.ts                  #   5 态 14 边纯函数状态机 + 迁移守卫
 │   │   ├── src/coverage-graph.ts       #   REQ/EDGE/NG -> Unit -> Oracle 覆盖图 + reconcileAmendment
 │   │   ├── src/classifier.ts           #   T0-T3 分档 + 模型感知微胶囊编译器 (≤260/420B)
 │   │   ├── src/firewall.ts             #   4 条零误报写前红线纯规则 + 3 阶梯故障归约器
 │   │   └── src/ports.ts                #   StateStore / WorkspaceGit / Verification / Extension Ports
-│   ├── engines/                        # 【Layer 1】@berrycode/engines (≤ 2,500 LOC, 0 DSH 依赖)
-│   │   ├── src/sqlite-store.ts         #   6+1 强类型表 (延迟 import node:sqlite) + FTS5 活体台账
-│   │   ├── src/git-workspace.ts        #   Plumbing 快照 / Post-Bash 真理对账 / 预热槽位池 / 整合门 / Trailer 恢复
+│   ├── engines/                        # 【Layer 1】@berrycode/engines (≤ 2,700 LOC, 0 DSH 依赖)
+│   │   ├── src/sqlite-store.ts         #   6+1 强类型表 + FTS5 同步触发器 + 会话锁 (延迟 import node:sqlite)
+│   │   ├── src/git-workspace.ts        #   Plumbing 快照 / 临时 GIT_INDEX_FILE Post-Bash 对账 / 预热槽位池 / 整合门 / Trailer 恢复
 │   │   ├── src/diff-guard.ts           #   <100ms Diff-Hunk Patch-Shape / 安全红线 / 后门 / 断言弱化守卫
-│   │   ├── src/native-analyzers.ts     #   仓内原生工具链适配 (tsc/oxlint/biome/eslint/ruff/clippy) + opt-in arch-manifest
-│   │   └── src/judge-runner.ts         #   不可变裁判树 Oracle 执行器 + NODE_V8_COVERAGE 覆盖率采集
+│   │   ├── src/native-analyzers.ts     #   仓内原生工具链适配 + Curia check-docs/取代链感知 + opt-in arch-manifest
+│   │   ├── src/judge-runner.ts         #   不可变裁判树 Oracle 执行器 + 0 用例空集必红 + 覆盖率采集/降级
+│   │   └── src/selftest.ts             #   合成好/坏夹具子进程自检器 (检测器变哑即红)
 │   ├── dsh-host/                       # 【Layer 2】dsh-berrycode (≤ 2,000 LOC, 唯一触达 Cordis/DSH)
 │   │   ├── src/index.ts                #   顶层 inject=['agents','tools'], provide=['berrycode'] + 作用域挂载
 │   │   ├── src/capabilities.ts         #   DshHostCapabilities 统一能力探测与降级门面
@@ -699,23 +730,23 @@ dsh-berrycode/
 │   ├── client/                         # 【Layer 3a】纯浏览器极简前端 (≤ 600 LOC, 零 Node 依赖)
 │   │   └── src/index.tsx               #   单行 Dock 胶囊 (T0/T1 零渲染) + 右侧栏精简状态抽屉
 │   └── cli/                            # 【Layer 3b】opt-in CLI (≤ 400 LOC, 绝不自动改 git hooks)
-│       └── src/bin.ts                  #   berrycode check / status / debt / rollback
-├── skills/                             # ≤ 4 个按需正向配方 Skill (每份 ≤ 120 行, 零常驻元技能)
-│   ├── berry-scope/SKILL.md
-│   ├── berry-execute/SKILL.md
-│   ├── berry-review/SKILL.md
-│   └── berry-debug/SKILL.md
-└── evals/                              # Ponytail 式端到端 A/B 消融基准套件 + 依赖方向/金丝雀 CI 门禁
+│       └── src/bin.ts                  #   berrycode check / status / debt / rollback / selftest
+├── skills/                             # 严格 ≤ 4 个按需正向配方 Skill (每份 ≤ 120 行, 零常驻元技能)
+│   ├── berry-scope/SKILL.md            #   需求拆解、Wave 0 规划与 UltraCode 预研/一次性澄清协议
+│   ├── berry-execute/SKILL.md          #   受控实现、6 级阶梯与 Red-Green 纪律
+│   ├── berry-review/SKILL.md           #   双轨正交评审与 UltraCode 3 路强制进度评估协议
+│   └── berry-debug/SKILL.md            #   7 层上钻、Patch-Shape 诊断与 3 阶梯自救
+└── evals/                              # Ponytail 式端到端 A/B 消融基准套件 + 依赖方向/金丝雀 CI 门禁（不计入核心 7,500 LOC）
     ├── arch-boundaries.test.ts         #   CI 强制校验 Layer 0->∅, Layer 1->Layer 0, Client 零 Node import
     ├── invariants-canary.test.ts       #   金丝雀红线短语与 Prompt 字节预算硬门禁
     └── ablation-suite/                 #   10-20 跨仓真实任务 A/B 评测 (Token / 通过率 / 安全红线 / 假阳性)
 ```
 
-### 8.2 四阶段工程落地路线图（每阶段皆可真实装入本机 DSH 实测）
+### 8.2 四阶段工程落地路线图（核心生产源码严格 ≤ 7,500 LOC；`evals/` 与可选扩展包独立计账）
 
-| 阶段 | 代码预算 | 核心交付物 | 硬性验收门禁（不绿不进入下一阶段） |
+| 阶段 | 核心生产代码预算 | 核心交付物 | 硬性验收门禁（不绿不进入下一阶段） |
 | --- | ---: | --- | --- |
-| **M0：纯内核与契约骨架** | ~2,000 LOC | Monorepo 脚手架 + `@berrycode/core`（5 态 10 边 FSM、覆盖图、`reconcileAmendment`、T0–T3 分档与微胶囊编译、4 红线纯规则、3 阶梯故障归约、Outbound Ports）+ CI 依赖方向 AST 门禁 | 100% 离线毫秒单测覆盖全部 10 条迁移边与异常分支；Layer 0 严格零 Node I/O / 零 `@deepseek-ai/*` import |
-| **M1：最小闭环引擎 + DSH MVP（T0–T2）** | ~3,500 LOC | `@berrycode/engines`（6+1 表 `sqlite-store`、`git-workspace` 快照 + Post-Bash 真理对账、`diff-guard`、`native-analyzers`、`judge-runner` 不可变裁判树 + V8 覆盖率）+ `dsh-host`（`DshHostCapabilities`、2 工具单向锁存、4 红线拦截、`/berry`、HMR 保活） | 实装本机 DSH 0.2.2-rc.5：`T0/T1` 严格 **0 B / P99 < 1.0ms**；真实拦下 `bash` 偷改锁定测试、生产代码 `process.env.VITEST` 后门、未重跑测试口头宣称完成及 `update_goal(complete)` 绕过 |
-| **M2：UltraCode 旗舰全自动引擎（T3）** | ~1,400 LOC | `ctx.goals` 唯一续跑集成 + `Pre-Flight Discovery Workflow` & 一次性澄清门禁 + `workflow-assess-gate`（每次进度评估强制走原生 `workflow` 回执防绕过）+ Fresh Subagent 调度（`maxDepth` + `childId -> policy` 同步 `tools.guard`）+ 固定预热 Worktree 槽位池（≤ 2）+ Single-Writer 整合门 + 3 阶梯修复 & DAG 级联 `blocked_by_upstream` + Git-First 崩溃恢复 + 按需跨家族/隔离对抗质询 + FTS5 活体台账 + 极简 Client Dock/侧边栏 | 实测 `/berry ultracode` 完整走通「深度 Workflow 调研 → 一次性澄清 → 15+ 原子任务 100% 闭环 → 周期/Slice/终审强制 Workflow 进度评估」；验证无最新 `workflow` 评估回执时物理禁止关单；中途模拟 `SIGKILL`、连续 `compaction` 与 `/berry amend` 均在 **< 10s** 内零丢状态无损续跑 |
-| **M3：端到端消融基准与可选扩展生态** | ~600 LOC | `/berry ablate` + 10–20 任务跨仓实测基准（覆盖 DeepSeek / Claude / Gemini 推理模型）+ 官方可选扩展示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`）+ `bin/berrycode` opt-in CLI | 通过全部 4 条发版红线：T0/T1 额外 Token = **0**、T2/T3 总 Token 增幅 **≤ +10%**、安全红线 **100%**、假阳性 **< 2%**、启动仪式 **< 3s** |
+| **M0：纯内核与契约骨架** | ~1,800 LOC | Monorepo 脚手架 + `@berrycode/core`（5 态 14 边 FSM、覆盖图、`reconcileAmendment`、T0–T3 分档与微胶囊编译、4 红线纯规则、3 阶梯故障归约、Outbound Ports）+ CI 依赖方向 AST 门禁 | 100% 离线毫秒单测覆盖全部 14 条迁移边与异常分支；Layer 0 严格零 Node I/O / 零 `@deepseek-ai/*` import |
+| **M1：最小闭环引擎 + DSH MVP（T0–T2）** | ~2,700 LOC | `@berrycode/engines`（6+1 表 `sqlite-store` + FTS5 触发器 + 会话锁、临时 `GIT_INDEX_FILE` Post-Bash 真理对账、`diff-guard`、`native-analyzers` 含 Curia `check-docs`、`judge-runner` 不可变裁判树 + 0 用例必红 + 覆盖率降级、`selftest`）+ `dsh-host`（`DshHostCapabilities`、2 工具单向锁存、4 红线拦截、`/berry`、HMR 保活） | 实装本机 DSH 0.2.2-rc.5 隔离 Profile：`T0/T1` 严格 **0 B / P99 < 1.0ms**；真实拦下 `bash` 偷改锁定测试、`process.env.VITEST` 后门、0 用例假绿、`update_goal(complete)` 绕过；`selftest` 全绿 |
+| **M2：UltraCode 旗舰全自动引擎（T3）** | ~2,400 LOC | `ctx.goals` 唯一续跑集成 + `Pre-Flight Discovery Workflow` & 一次性澄清门禁 + `workflow-assess-gate`（6 检查点强制原生 `workflow` 回执防绕过、A2 周期持久化、跨轮 `maxRemediationRounds` 熔断、后台 `workflow` 捕获、Curia 取代链感知）+ Fresh Subagent 调度（`maxDepth` + `childId -> policy` 同步 `tools.guard`）+ 固定预热 Worktree 槽位池（≤ 2）+ Single-Writer 整合门 + 3 阶梯修复 & DAG 级联 `blocked_by_upstream` + Git-First 崩溃恢复 + 跨家族/隔离对抗质询 + FTS5 活体台账 + 极简 Client Dock/侧边栏 | 实测 `/berry ultracode` 完整走通「深度 Workflow 调研 → 一次性澄清 → 15+ 原子任务 100% 闭环 → 周期/Slice/终审强制 Workflow 进度评估」；验证无最新 `workflow` 评估回执时物理禁止关单；中途模拟 `SIGKILL`、连续 `compaction` 与 `/berry amend` 均在 **< 10s** 内零丢状态无损续跑 |
+| **M3：端到端消融基准与 CLI / 扩展生态** | ~600 LOC | `packages/cli`（`check / status / debt / rollback / selftest`）+ `/berry ablate` + 10–20 任务跨仓实测基准（覆盖 DeepSeek / Claude / Gemini 推理模型）+ 官方独立可选扩展包示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，独立计账不占核心 7,500 LOC） | 通过全部 4 条发版红线：T0/T1 额外 Token = **0**、T2/T3 总 Token 增幅 **≤ +10%**、安全红线 **100%**、假阳性 **< 2%**、启动仪式 **< 3s** |

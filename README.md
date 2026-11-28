@@ -4,7 +4,7 @@
 
 ## 核心指标与设计预算
 
-- **5 态 FSM × 10 穷举迁移边**：`IDLE` / `SCOPING` / `EXECUTING` / `VERIFYING` / `PAUSED`
+- **5 态 14 边 FSM**：`IDLE` / `SCOPING` / `EXECUTING` / `VERIFYING` / `PAUSED`
 - **6 + 1 强类型 SQLite 表**：WAL + `BEGIN IMMEDIATE` + 宿主独占写权限（零 JSON 多态垃圾桶）
 - **≤ 3 按需工具（Run 内单向锁存）**：`berry_plan`、`berry_step`、`berry_recall`（T0/T1 = 0 工具，避免击穿 KV-Cache）
 - **≤ 7,500 LOC（100% TypeScript）**：四层严格单向解耦微内核，Layer 0 零外部/零 Node I/O 依赖
@@ -23,15 +23,16 @@
 | **T0: Ghost Chat** | 无活跃 Run + 问答/阅读 | 代码解释、架构讨论 | 0 B | 0 |
 | **T1: Silent Fast-Path** | 无活跃 Run + 1–3 文件小改 | 快速修小 Bug、局部微调 | 0 B | 0 |
 | **T2: Deep-Track** | `/berry <需求>` | 跨多文件功能、中大型重构（15m–2h） | ≤ 260/420 B | 2 |
-| **T3: UltraCode Mode** | `/berry ultracode <目标>`（别名 `/ultracode`） | 旗舰 100% 全自动大型研发：先深度 `workflow` 研究并**一次性澄清** → 无人值守 100% 闭环 → **每次进度评估强制走 `workflow` 模式** | ≤ 260/420 B | 3 |
+| **T3: UltraCode Mode** | `/berry ultracode <目标>`（别名 `/ultracode`、`/berry marathon`） | 旗舰 100% 全自动大型研发：先深度 `workflow` 研究并**一次性澄清** → 无人值守 100% 闭环 → **每次进度评估强制走 `workflow` 模式** | ≤ 260/420 B | 3 |
 
 ## 文档与工作区规范
 
 本项目文档采用 **Curia MD 2.6** 两根管理（规则入口见 [`AGENTS.md`](./AGENTS.md)，规范全文见 [`.agents/README.md`](./.agents/README.md)）：`docs/` 存放现行标准与外部事实，`.agents/` 存放计划、调研、决策笔记、技能与归档。
 
-- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — **《`dsh-berrycode` 终极架构白皮书（v1.0 Ratified）》**（`Type: standard` / `v1.0.0`，经 4-Phase / 11-Agent 深度研究与三路对抗式红队终审定版的唯一权威架构基线）
-- [`docs/ULTRACODE_SPEC.md`](./docs/ULTRACODE_SPEC.md) — **《`UltraCode` 全自动旗舰模式协议规范（v1.0）》**（`Type: standard` / `v1.0.0`，前置 `Pre-Flight Discovery Workflow` → 一次性批量澄清门禁 → 100% 零妥协全自动研发 → 6 检查点强制 `Progress Assessment Workflow` 与宿主物理防绕过回执机制）
-- [`.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md`](./.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md) — **《七大标杆工具与 DSH 0.2.2-rc.5 源码级深度研究档案》**（`Type: survey`，Aegis / Superpowers / Trellis / Ponytail / GSD-2 / LoopX / Curia MD 源码证据、对比矩阵与 7 大反直觉实证教训）
+- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — **《`dsh-berrycode` 终极架构白皮书（v1.1）》**（`Type: standard` / `v1.1.0`，经 4-Phase / 11-Agent 深度研究、三路红队终审与立项遗漏审计收敛的唯一权威架构基线）
+- [`docs/ULTRACODE_SPEC.md`](./docs/ULTRACODE_SPEC.md) — **《`UltraCode` 全自动旗舰模式协议规范（v1.1）》**（`Type: standard` / `v1.1.0`，前置 `Pre-Flight Discovery Workflow` → 一次性批量澄清门禁 → 100% 零妥协全自动研发 → 6 检查点强制 `Progress Assessment Workflow` 与宿主物理防绕过回执机制）
+- [`.agents/plans/2026-11-28-m0-m3-implementation-plan.md`](./.agents/plans/2026-11-28-m0-m3-implementation-plan.md) — **《`dsh-berrycode` M0 到 M3 实施总计划》**（`Type: plan` / `active`，唯一活跃执行清单）
+- [`.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md`](./.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md) — **《七大标杆工具与 DSH 0.2.2-rc.5 源码级深度研究档案》**（`Type: survey`）
 
 ## 当前阶段
 

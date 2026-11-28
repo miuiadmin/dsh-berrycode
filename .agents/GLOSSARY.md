@@ -59,3 +59,25 @@
 **单写者整合门（Single-Writer Integration Gate）**：多槽位并行产出合并回主干时的唯一串口——按 `rebase onto HEAD → 增量验证 → fast-forward` 顺序提交，防止语义编译污染。_Avoid_: 合并脚本、并发锁
 
 **Requirement-to-Proof 覆盖图**：将需求（`REQ-*`）、边界（`EDGE-*`）、非目标（`NG-*`）、澄清拍板（`CLAR-*`）映射到原子单元与验收 Oracle 的结构化依赖图；需求修订时由 `reconcileAmendment` 原子事务级联更新。_Avoid_: 需求清单、任务表
+
+**微胶囊（Micro-Capsule）**：T2/T3 活跃时经 `ctx.systemPrompt.context` 注入的紧凑态势块——强推理模型 ≤ 260 B（纯数据态），标准模型 ≤ 420 B，T0/T1 严格 0 B。_Avoid_: 上下文包、Prompt 模板
+
+**工具单向锁存（One-Way Tool Latch）**：Run 启动后按档位一次性固定可见工具集（T0/T1 为 0、T2 为 2、T3 为 3），Run 结束前绝不中途增删工具，防止击穿上游 KV-Cache。_Avoid_: 动态工具开关
+
+**验收契约（Oracle）**：绑定到 `REQ`/`EDGE`/`CLAR` 的可执行确定性验证命令（严格 `argv` 数组）及其锁定测试路径与证明态（`unverified` / `proven` / `stale_by_ripple` / `failed` / `retired`）。_Avoid_: 测试用例、验证脚本
+
+**红灯回执（Red Receipt）**：在编写生产实现前，证明新建验收测试在基线上真实失败（且非语法损坏）的宿主记录哈希（`oracles.red_receipt_sha`）。_Avoid_: 失败日志
+
+**工作树代次（Workspace Tree Epoch）**：`runs.workspace_tree_epoch` 单调递增整数；每次真实文件修改（含 Post-Bash 对账检出的改动）均递增，用于判定 Oracle 与进度评估是否过期。_Avoid_: 版本号、时间戳
+
+**零波共享契约层（Wave 0）**：Slice 规划中前置串行执行的共享类型、Schema 与跨模块接口层，用于消灭后续任务对共享文件的争用。_Avoid_: 准备任务
+
+**轻量转向（steering）**：Run 期间人类普通追问或微调的默认通道，不冻结状态机、不取消在途规划，直接作为高优先级约束带入下一步。_Avoid_: 修订、打断
+
+**VERIFIED_100**：`Progress Assessment Workflow` 中需求逐项对账的唯一 100% 通过枚举值（严禁加百分号写成 `VERIFIED_100%`）。_Avoid_: `VERIFIED_100%`、DONE、PASS
+
+**活体台账（Ledger Note）**：存于 `ledger_notes`（+ FTS5）的跨会话架构决策（`decision`）、带上限与触发谓词的技术债（`debt`）与裁决先例（`ruling_precedent`）。_Avoid_: 记忆条、TODO 列表
+
+**三阶梯修复（R1–R3）**：验证失败后的收敛自救路径——`R1` 原上下文定向修复 → `R2` 销毁原上下文派发 Fresh Subagent 换根因/升档修复 → `R3` 熔断进入 `PAUSED` 并将 DAG 下游标为 `blocked_by_upstream`。_Avoid_: 无限重试、5 轮修复环
+
+**检测器自检律（berrycode selftest）**：零活树读写、基于合成好/坏夹具的子进程自检模式，覆盖防火墙、Diff Guard、0 用例拦截与 `workflow-assess-gate`，任一守卫变哑即红。_Avoid_: 单元测试套件
