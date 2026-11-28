@@ -281,7 +281,7 @@ Version: 1.2.0
 
 ### 4.3 DSH 能力探测与优雅降级
 
-- **Preset 作用域动态探测**：按当前会话 `agent` 探测 `ctx.get('workflowEngine') ?? ctx.get('agentPresets')?.serviceFor(agent, 'workflowEngine')`（不依赖顶层无参缓存）；若精简 Profile 无 `workflowEngine`，自动降级为宿主并发拉起等价数量的只读隔离 `ctx.subagents.startActivation` 并执行同一四重物理证明，绝不退化为主控自评。
+- **Preset 作用域动态探测**：按当前会话 `agent` 依序探测 `agent?.ctx?.get('workflowEngine') ?? ctx.get('agentPresets')?.serviceFor(agent, 'workflowEngine') ?? ctx.get('workflowEngine')`（不依赖顶层无参缓存）；若精简 Profile 无 `workflowEngine`，自动降级为宿主并发拉起等价数量的只读隔离 `ctx.subagents.startActivation` 并执行同一四重物理证明，绝不退化为主控自评。
 - **原生 `ask_user_question`**：缺失时渲染单次结构化编号选项文本等待人类单次回复；`mode: 'timed'` 下显式处理 pending 态直到收敛。
 - **原生 `ctx.goals`**：缺失时启用内置轻量 `agent.followup` 续跑器。
 
@@ -289,4 +289,4 @@ Version: 1.2.0
 
 ## 五、预算归属
 
-UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill、核心总生产源码 ≤ 7,200 LOC）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。
+UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill、核心总生产源码严守 ≤ 7,500 LOC 硬红线，实测 7,397 LOC / 纯运行态 7,298 LOC）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。

@@ -7,7 +7,7 @@
 - **5 态 14 边 FSM**：`IDLE` / `SCOPING` / `EXECUTING` / `VERIFYING` / `PAUSED`
 - **6 + 1 强类型仓外 SQLite 表**：`$DSH_HOME/berrycode/repos/<hash>/state.db`（WAL + 短同步事务 + RAM 哨兵防篡改 + `user_version` 在线迁移器）
 - **≤ 3 按需工具（Run 内单向锁存）**：`berry_plan`、`berry_step`、`berry_recall`（T0/T1 = 0 工具，避免击穿 KV-Cache）
-- **≤ 7,200 LOC 核心生产源码（硬红线 ≤ 7,500，100% TypeScript）**：四层严格单向解耦微内核，Layer 0 零外部/零 Node I/O 依赖
+- **实测 7,397 LOC 核心生产源码（纯运行态 7,298 LOC，严守 ≤ 7,500 LOC 硬红线，100% TypeScript）**：四层严格单向解耦微内核，Layer 0 零外部/零 Node I/O 依赖
 - **T0 / T1 严格 0 B 隐身**：日常问答与局部小改零注入、零 Dock、热路径 P99 < 1.0ms
 - **五大终极工程不变量**：
   1. **100% 不遗漏（Zero Omission）** — Requirement-to-Proof 覆盖图 + 人类独占令牌 `reconcileAmendment` 原子修订
@@ -39,12 +39,14 @@
 ## 目录结构
 
 - `packages/core`（Layer 0）：`@berrycode/core` 纯领域内核（零 Node I/O、零外部依赖，5 态 14 边 FSM、覆盖图、`verifyAssessmentTruth`、SHA-256 事件链、微胶囊、风险路由、R1–R4 与 3 桶 Flaky 归约）。
-- `packages/engines`（Layer 1）：`@berrycode/engines` 确定性引擎（仓外 SQLite + RAM 哨兵 + 在线迁移器、O(dirty) 毫秒对账 + `execHardenedGit`、Diff Guard、原生分析器、传递测试闭包原地验证、崩溃取证、零 LLM 预热、战报导出与 12 腿自检）。
-- `packages/dsh-host`（Layer 2）：`dsh-berrycode` 唯一可安装 DSH 自包含 Bundle（`cordis.patch.yml`、4 按需 Skill、`lib/index.js`、`lib/client.js`，零 runtime `workspace:*`）。
+- `packages/engines`（Layer 1）：`@berrycode/engines` 确定性引擎（仓外 SQLite + RAM 哨兵 + 在线迁移器、O(dirty) 毫秒对账 + `execHardenedGit`、Diff Guard、原生分析器、传递测试闭包原地验证、架构适应度 `arch-fitness.ts`、崩溃取证、零 LLM 预热、战报导出与 12 腿自检）。
+- `packages/dsh-host`（Layer 2）：`dsh-berrycode` 唯一可安装 DSH 自包含 Bundle（esbuild 打包，含 `cordis.patch.yml`、4 按需 Skill、`lib/index.js`、`lib/client.js`，零 runtime `workspace:*`）。
 - `packages/client`（Layer 3a）：纯浏览器单行 `conversation.input.dock` 胶囊（T0/T1 零渲染）。
 - `packages/cli`（Layer 3b）：`@berrycode/cli` 可选命令行（`check / status / debt / rollback / selftest / export`，永不修改 `.git/hooks/`）。
 - `extensions/`：三大独立可选扩展示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，通过 `inject = ['berrycode']` 挂载，独立计账）。
 - `evals/`：四层 AST 依赖方向门禁（`arch-boundaries.test.ts`）与 16 项跨仓 A/B 消融套件（`ablation-suite/`）。
+- `LICENSE`：MIT 开源许可证。
+- `.github/workflows/ci.yml`：CI 门禁流水线（`build`、`verify`、`selftest` 与 `check-docs --strict`）。
 
 ## 快速开始与验证
 
@@ -65,4 +67,4 @@ dsh --profile berry-dev --dump-config | rg -n "dsh-berrycode"
 
 ## 当前阶段
 
-- **Status**：M0–M3 全部落地并验收通过（`v1.2.0`）——核心五包全部通过 AST 依赖方向门禁、30 组测试（497+ 用例）与 12 腿 `selftest`，通过本机 DSH `0.2.2-rc.5` 真机激活零告警验证，且 16 项 `n = 3` 消融评测全部四条发版红线绿灯。
+- **Status**：M0–M3 全部落地并验收通过（`v1.2.0`，基线提交 `6f3a675`）——Wave 1–7 对抗安全加固与纠偏闭环全线打通，核心五包（实测 `7,397 LOC` / 纯运行态 `7,298 LOC`）全部通过 AST 依赖方向门禁、30 组单元/集成测试（`674` 用例）、`pnpm run test:ablation`（3 组消融用例，16 项 `n = 3` 共 96 次隔离运行，总计 `677` 用例）与 12 腿 `selftest`（12/12），并通过本机 DSH `0.2.2-rc.5` 真机激活零告警验证，四条发版红线全部绿灯。

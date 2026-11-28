@@ -48,9 +48,9 @@ Ponytail 实证表明，面向强推理模型堆砌规则极易引发 +26% 到 +
 - [x] 对照组与实验组在同一 DSH 版本与隔离 Profile 下完整跑通全部 16 项任务（`n >= 3`）
 - [x] 实测数据与复算命令落盘 `.agents/research/`，且全部 4 条发版硬红线均为绿灯
 
-> Verified: 2026-11-28 · 3700387 · 3/3 · tests 3
-> Quality reviewed: lead agent 核验 16 项任务 n=3 共 96 次隔离运行实测与四条发版红线全绿（证据见 2026-11-28-m3-ablation-results.md）· 2026-11-28
+> Verified: 2026-11-28 · 6f3a675 · 3/3 · tests 3
+> Quality reviewed: lead agent 核验提交 6f3a675 下 16 项任务 n=3 共 96 次隔离运行实测（pnpm run test:ablation）与四条发版红线全绿（证据见 2026-11-28-m3-ablation-results.md）· 2026-11-28
 
 ## 适用边界
 
-本规格仅覆盖本地单仓与 Monorepo 编程任务，不涵盖 GUI 视觉主观审美评审或需要外网生产部署审批的发布流；若模型厂商更新底层权重，须重跑对照组并注明模型版本快照日期。
+本规格仅覆盖本地单仓与 Monorepo 编程任务，不涵盖 GUI 视觉主观审美评审或需要外网生产部署审批的发布流；CI 流水线执行确定性进程内任务驱动消融（`pnpm run test:ablation`），多模型实网 LLM 扫描作为人工发版前检查执行；若模型厂商更新底层权重，须重跑对照组并注明模型版本快照日期。

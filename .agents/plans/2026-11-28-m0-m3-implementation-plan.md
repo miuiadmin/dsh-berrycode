@@ -32,7 +32,7 @@ Updated: 2026-11-28
 
 ### 阶段 M2：UltraCode T3 引擎与极简 Dock（~1,300 LOC：engines 550 + host 500 + client 250）
 
-1. 实现引擎增量：`forensics.ts`（无损 `refs/berrycode/crash/` 恢复 + 脱敏 `RecoveryBriefing`）、`context-prewarmer.ts`（L1 冻结 Living Reuse Catalog + 子代理四路预热包）与 `flight-exporter.ts`（仓外战报 + `--write-curia`）。
+1. 实现引擎增量：`forensics.ts`（无损 `refs/berrycode/crash/` 恢复 + 脱敏 `RecoveryBriefing`）、`context-prewarmer.ts`（L1 冻结 Living Reuse Catalog + 子代理四路预热包）与 `flight-exporter.ts`（仓外战报 + `--curia`）。
 2. 实现宿主 T3 增量：`workflow-templates.ts` 与 `workflow-assess-gate.ts`（宿主直调 `workflowEngine.start()`、四重物理证明、A1/A5/A6 同步 LLM 与 A2/A3/A4 确定性门、跨轮 `maxRemediationRounds` / `gapSignature` 熔断）、`goal-subagent.ts`（`ctx.goals` + `model-router` + 预热包）、`projection.ts`。
 3. 实现 `packages/client` 单行 `conversation.input.dock` 胶囊（≤ 250 LOC，编译至 `packages/dsh-host/lib/client.js`，T0/T1 零渲染）。
 4. 验证：实测 `/berry ultracode` 走通预研、一次性澄清、15+ 原子任务闭环、分层强制评估、实拦空壳评估与自调 `amend`，模拟 `SIGKILL`/`compaction`/`/berry amend` 在 10 秒内无损续跑。
@@ -50,4 +50,5 @@ Updated: 2026-11-28
 - [x] 阶段 M0：搭建 pnpm Monorepo 脚手架、CI 依赖方向门禁与 `@berrycode/core` 全部纯内核实现及 100% 离线单测（~1,900 LOC，实测 1,708 LOC，308 单测全绿，提交 `c1b510d`）
 - [x] 阶段 M1：实现 M1a `@berrycode/engines` 底座与 M1b 自包含 `packages/dsh-host` MVP，通过本机 DSH `0.2.2-rc.5` 真机对抗与 12 腿 `selftest` 验收（~3,550 LOC，437 单测全绿，`berry-dev` 与 `berry-web-dev` 零报错挂载，启动 1.37s，提交 `f181abb`）
 - [x] 阶段 M2：实现 `forensics` / `context-prewarmer` / `flight-exporter`、宿主直调 `workflowEngine` 四重物理证明与极简 Dock 前端，通过 15+ 任务全链路与 < 10s 崩溃续跑实测（~1,300 LOC，全仓 482 单测全绿，提交 `fbd0c4f`）
-- [x] 阶段 M3：实现消融评测 runner、[packages/cli](../../docs/ARCHITECTURE.md) 与可选扩展生态，并将四条发版红线实测报告落盘 [2026-11-28-m3-ablation-results.md](../research/2026-11-28-m3-ablation-results.md)（`packages/cli` 179 LOC，16 项 `n=3` 消融四红线全绿，提交 `3700387`）
+- [x] 阶段 M3：实现消融评测 runner、`packages/cli` 与可选扩展生态，并将四条发版红线实测报告落盘 [2026-11-28-m3-ablation-results.md](../research/2026-11-28-m3-ablation-results.md)（`packages/cli` 179 LOC，16 项 `n=3` 消融四红线全绿，提交 `3700387`）
+- [x] M3 后硬化与发版基线：核心五包共 `7,397 LOC`（≤ `7,500 LOC` 硬红线；剔除 `dsh-types.ts` `99 LOC` 后纯运行态 `7,298 LOC`），全仓 `674` 单元/集成测试 + `3` 消融测试及 CLI 12 腿自检全绿（提交 `6f3a675`）

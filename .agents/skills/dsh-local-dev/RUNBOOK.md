@@ -9,7 +9,7 @@ Updated: 2026-11-28
 ## 前置条件
 
 - 本机已安装 DeepSeek Harness CLI（`which dsh` 可达，DSH `0.2.2-rc.5`）与 `pnpm`。
-- 本仓已完成构建（`pnpm build` 产出 `packages/dsh-host/lib/index.js`、`packages/dsh-host/lib/client.js`，且 `packages/dsh-host/package.json` 含 `dsh.bundle`、`dsh.client` 对象、`exports['./client']` 与零 runtime `workspace:*`），并通过 `pnpm test` 与 `node .agents/tools/check-docs.mjs --strict`。
+- 本仓已完成构建（`pnpm build` 产出 `packages/dsh-host/lib/index.js`、`packages/dsh-host/lib/client.js`，且 `packages/dsh-host/package.json` 含 `dsh.bundle`、`dsh.client` 对象、`exports['./client']` 与零 runtime `workspace:*`），并通过 `pnpm run verify`（含 `check:docs`、`typecheck`、`test` 与 `test:ablation`）。
 - 严禁修改日常 `~/.dsh/profiles/desktop/`，严禁把 `cordis.patch.yml` 的 `insert` 块手工复制到 profile 级 `cordis.patch.yml`。
 
 ## 步骤

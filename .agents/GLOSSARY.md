@@ -60,7 +60,7 @@
 
 **Requirement-to-Proof 覆盖图**：将需求（`REQ-*`）、边界（`EDGE-*`）、非目标（`NG-*`）、澄清拍板（`CLAR-*`）映射到原子单元与验收 Oracle 的结构化依赖图；需求修订时由 `reconcileAmendment` 原子事务级联更新。_Avoid_: 需求清单、任务表
 
-**微胶囊（Micro-Capsule）**：T2/T3 活跃时经 `ctx.systemPrompt.context` 注入的紧凑态势块——强推理模型 ≤ 260 B（纯数据态），标准模型 ≤ 420 B，T0/T1 严格 0 B。_Avoid_: 上下文包、Prompt 模板
+**微胶囊（Micro-Capsule）**：T2/T3 活跃时经 `ctx.systemPrompt.context` 注入的紧凑态势块——所有模型默认统一 ≤ 260 B（纯数据态），显式配置 `verboseCapsule: true` 时可选扩展至 ≤ 420 B，T0/T1 严格 0 B。_Avoid_: 上下文包、Prompt 模板
 
 **工具单向锁存（One-Way Tool Latch）**：Run 启动后按档位一次性固定可见工具集（T0/T1 为 0、T2 为 2、T3 为 3），Run 结束前绝不中途增删工具，防止击穿上游 KV-Cache。_Avoid_: 动态工具开关
 
@@ -68,7 +68,7 @@
 
 **红灯回执（Red Receipt）**：在编写生产实现前，证明新建验收测试在基线上真实失败（且非语法损坏）的宿主记录哈希（`oracles.red_receipt_sha`）。_Avoid_: 失败日志
 
-**工作树代次（Workspace Tree Epoch）**：`runs.workspace_tree_epoch` 单调递增整数；每次真实文件修改（含 Post-Bash 对账检出的改动）均递增，用于判定 Oracle 与进度评估是否过期。_Avoid_: 版本号、时间戳
+**工作树代次（Workspace Tree Epoch）**：`runs.workspace_tree_epoch` 单调递增整数；每次真实文件修改（含全非只读工具 `tools/execute` O(dirty) 对账检出的改动）均递增，用于判定 Oracle 与进度评估是否过期。_Avoid_: 版本号、时间戳
 
 **零波共享契约层（Wave 0）**：Slice 规划中前置串行执行的共享类型、Schema 与跨模块接口层，用于消灭后续任务对共享文件的争用。_Avoid_: 准备任务
 
@@ -76,7 +76,7 @@
 
 **VERIFIED_100**：`Progress Assessment Workflow` 中需求逐项对账的唯一 100% 通过枚举值（严禁加百分号写成 `VERIFIED_100%`）。_Avoid_: `VERIFIED_100%`、DONE、PASS
 
-**活体台账（Ledger Note）**：存于 `ledger_notes`（+ FTS5）的跨会话架构决策（`decision`）、带上限与触发谓词的技术债（`debt`）与裁决先例（`ruling_precedent`）。_Avoid_: 记忆条、TODO 列表
+**活体台账（Ledger Note）**：存于 `ledger_notes`（+ FTS5）的跨会话架构决策（`decision`）、带强类型到期/行数阈值（`due_at` / `max_file_loc`）的技术债（`debt`）、裁决先例（`ruling_precedent`）与公共原语登记（`shared_primitive`）。_Avoid_: 记忆条、TODO 列表
 
 **三阶梯修复（R1–R3）**：验证失败后的收敛自救路径——`R1` 原上下文定向修复 → `R2` 销毁原上下文派发 Fresh Subagent 换根因/升档修复 → `R3` 熔断进入 `PAUSED` 并将 DAG 下游标为 `blocked_by_upstream`。_Avoid_: 无限重试、5 轮修复环
 
@@ -84,6 +84,6 @@
 
 **仓外控制面（Externalized Control Plane）**：位于 `$DSH_HOME/berrycode/repos/<sha256(realpath(git-common-dir)).slice(0,16)>/`（`0700`/`0600`）的宿主独占 SQLite、日志与导出目录，目标仓库零点文件污染。_Avoid_: `.dsh/berrycode/`
 
-**四重物理证明（Anti-Shell-Workflow Attestation）**：宿主直调 `workflowEngine.start()` 后对 UltraCode 预研/评估结果实施的确定性验收——真实只读子代理数、真实只读取证工具数、SQLite 真相覆写合成 `verdict`、磁盘 `file:line` 真实存在性，未通过返回 `SHELL_WORKFLOW_REJECTED`。_Avoid_: Prompt 自检
+**四重物理证明（Anti-Shell-Workflow Attestation）**：宿主直调 `workflowEngine.start()` 后实施的确定性验收——`Progress Assessment` 阶段全量执行 P1–P4 四重证明（真实只读子代理数、真实只读取证工具数、SQLite 真相覆写合成 `verdict`、磁盘 `file:line` 真实存在性），`Preflight` 阶段强制执行 P1（`agentsStarted >= 3` 且 `readOnlyViolations === 0`），任一未通过均返回 `SHELL_WORKFLOW_REJECTED`。_Avoid_: Prompt 自检
 
 **活体公共原语目录（Living Reuse Catalog）**：由 `context-prewarmer.ts` 从绿灯合入提取的新增公开导出符号登记至 `ledger_notes(kind='shared_primitive')`，并在 Slice 细化时冻结编译进 L1 前缀（≤ 1.2KB）供同 Slice Fresh Subagent 复用，防止跨 Slice 重复造轮子。_Avoid_: 代码地图、向量库
