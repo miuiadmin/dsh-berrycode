@@ -18,14 +18,14 @@ Updated: 2026-11-28
 
 ```bash
 dsh --profile berry-dev --from-default-profile headless --dump-default-config > /dev/null
-dsh plugin --profile berry-dev add link:/Users/80417957/Documents/code/dsh-berrycode/packages/dsh-host
+dsh plugin --profile berry-dev add link:"$(pwd)/packages/dsh-host"
 ```
 
 若需同时验收 Web Profile（Preset 子作用域动态探测与单行 Dock 胶囊），另建 `berry-web-dev`：
 
 ```bash
 dsh --profile berry-web-dev --from-default-profile web --dump-default-config > /dev/null
-dsh plugin --profile berry-web-dev add link:/Users/80417957/Documents/code/dsh-berrycode/packages/dsh-host
+dsh plugin --profile berry-web-dev add link:"$(pwd)/packages/dsh-host"
 ```
 
 注：使用 `add link:` 可在 `pnpm build` 后直接生效；若改用 `add file:`，每次构建后须重跑安装命令。

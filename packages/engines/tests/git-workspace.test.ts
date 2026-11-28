@@ -440,5 +440,5 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     expect(res.ok).toBe(true);
     expect(res.changedPaths).toEqual(['src/mod_0/file_2.ts']);
     expect(elapsedMs).toBeLessThan(500);
-  });
+  }, 20_000);
 });

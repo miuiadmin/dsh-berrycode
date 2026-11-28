@@ -31,10 +31,38 @@
 
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — **《`dsh-berrycode` 终极架构白皮书（v1.2）》**（`Type: standard` / `v1.2.0`，经两轮 18-Agent 深度对抗审计与本机 DSH `0.2.2-rc.5` 源码核验收敛的唯一权威架构基线）
 - [`docs/ULTRACODE_SPEC.md`](./docs/ULTRACODE_SPEC.md) — **《`UltraCode` 全自动旗舰模式协议规范（v1.2）》**（`Type: standard` / `v1.2.0`，宿主直调 `workflowEngine` 前置深度预研 → 一次性批量澄清 → 100% 零妥协研发 → 分层检查点强制评估与四重物理证明）
-- [`.agents/plans/2026-11-28-m0-m3-implementation-plan.md`](./.agents/plans/2026-11-28-m0-m3-implementation-plan.md) — **《`dsh-berrycode` M0 到 M3 实施总计划》**（`Type: plan` / `active`，唯一活跃执行清单）
+- [`.agents/plans/2026-11-28-m0-m3-implementation-plan.md`](./.agents/plans/2026-11-28-m0-m3-implementation-plan.md) — **《`dsh-berrycode` M0 到 M3 实施总计划》**（`Type: plan` / `done`）
 - [`.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md`](./.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md) — **《七大标杆工具与 DSH 0.2.2-rc.5 源码级深度研究档案》**（`Type: survey`）
 - [`.agents/research/2026-11-28-v1-2-adversarial-audit.md`](./.agents/research/2026-11-28-v1-2-adversarial-audit.md) — **《`dsh-berrycode` v1.1.0 二轮深度对抗审计与架构升维调研》**（`Type: survey`）
+- [`.agents/research/2026-11-28-m3-ablation-results.md`](./.agents/research/2026-11-28-m3-ablation-results.md) — **《`dsh-berrycode` M3 消融评测与四条发版红线实测证据》**（`Type: evidence`）
+
+## 目录结构
+
+- `packages/core`（Layer 0）：`@berrycode/core` 纯领域内核（零 Node I/O、零外部依赖，5 态 14 边 FSM、覆盖图、`verifyAssessmentTruth`、SHA-256 事件链、微胶囊、风险路由、R1–R4 与 3 桶 Flaky 归约）。
+- `packages/engines`（Layer 1）：`@berrycode/engines` 确定性引擎（仓外 SQLite + RAM 哨兵 + 在线迁移器、O(dirty) 毫秒对账 + `execHardenedGit`、Diff Guard、原生分析器、传递测试闭包原地验证、崩溃取证、零 LLM 预热、战报导出与 12 腿自检）。
+- `packages/dsh-host`（Layer 2）：`dsh-berrycode` 唯一可安装 DSH 自包含 Bundle（`cordis.patch.yml`、4 按需 Skill、`lib/index.js`、`lib/client.js`，零 runtime `workspace:*`）。
+- `packages/client`（Layer 3a）：纯浏览器单行 `conversation.input.dock` 胶囊（T0/T1 零渲染）。
+- `packages/cli`（Layer 3b）：`@berrycode/cli` 可选命令行（`check / status / debt / rollback / selftest / export`，永不修改 `.git/hooks/`）。
+- `extensions/`：三大独立可选扩展示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，通过 `inject = ['berrycode']` 挂载，独立计账）。
+- `evals/`：四层 AST 依赖方向门禁（`arch-boundaries.test.ts`）与 16 项跨仓 A/B 消融套件（`ablation-suite/`）。
+
+## 快速开始与验证
+
+```bash
+pnpm install
+pnpm run build
+pnpm run verify
+node packages/cli/lib/bin.js selftest
+```
+
+本机 DSH `0.2.2-rc.5` 隔离 Profile 安装与验证（详见 [`.agents/skills/dsh-local-dev/RUNBOOK.md`](./.agents/skills/dsh-local-dev/RUNBOOK.md)）：
+
+```bash
+dsh --profile berry-dev --from-default-profile headless --dump-default-config > /dev/null
+dsh plugin --profile berry-dev add link:"$(pwd)/packages/dsh-host"
+dsh --profile berry-dev --dump-config | rg -n "dsh-berrycode"
+```
 
 ## 当前阶段
 
-- **Status**：Architecture Ratified (`v1.2.0`) — 两轮对抗审计与全部文档基线已落盘闭环，待启动 **M0（`@berrycode/core` 纯内核与依赖方向 CI 门禁）**。
+- **Status**：M0–M3 全部落地并验收通过（`v1.2.0`）——核心五包全部通过 AST 依赖方向门禁、30 组测试（497+ 用例）与 12 腿 `selftest`，通过本机 DSH `0.2.2-rc.5` 真机激活零告警验证，且 16 项 `n = 3` 消融评测全部四条发版红线绿灯。

@@ -11,9 +11,9 @@
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
     "test:boundaries": "vitest run evals/arch-boundaries.test.ts",
-    "test:ablation": "vitest run evals/ablation-suite/ablation.test.ts",
+    "test:ablation": "BERRY_INCLUDE_ABLATION=1 vitest run evals/ablation-suite/ablation.test.ts",
     "check:docs": "node .agents/tools/check-docs.mjs --strict",
-    "verify": "pnpm run check:docs && pnpm run typecheck && pnpm run test"
+    "verify": "pnpm run check:docs && pnpm run typecheck && pnpm run test && pnpm run test:ablation"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

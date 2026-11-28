@@ -123,7 +123,7 @@ export function checkGoalCompletePreExecute(exec: DshToolExecution, state: Berry
 }
 
 export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeState): () => void {
-  const offPre = ctx.on('tools/pre-execute', (exec) => checkGoalCompletePreExecute(exec, state), { prepend: true });
+  const offPre = ctx.on('tools/pre-execute', (exec, next) => checkGoalCompletePreExecute(exec, state) ?? next?.(), { prepend: true });
   const offStop = ctx.on('agent/turn-stopping', async (agent: DshAgent) => {
     if (state.ablated || !agent || agent.parentId) return;
     const binding = agent.sessionId ? state.sessionToRun.get(agent.sessionId) : undefined;

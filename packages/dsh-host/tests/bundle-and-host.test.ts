@@ -40,6 +40,8 @@ interface MockDshHost {
   readonly toolGuards: Array<(exec: DshToolExecution) => unknown>;
   readonly promptContexts: CapturedPromptContext[];
   readonly registeredCommands: string[];
+  readonly registeredCommandDefs: Array<Record<string, unknown>>;
+  readonly registeredToolOptions: Array<Record<string, unknown> | undefined>;
   readonly injectCalls: string[][];
   readonly emit: (event: string, ...args: unknown[]) => void;
   readonly runEffectCleanups: () => void;
@@ -52,6 +54,8 @@ function createMockDshHost(opts: { readonly includeProvide?: boolean } = {}): Mo
   const toolGuards: Array<(exec: DshToolExecution) => unknown> = [];
   const promptContexts: CapturedPromptContext[] = [];
   const registeredCommands: string[] = [];
+  const registeredCommandDefs: Array<Record<string, unknown>> = [];
+  const registeredToolOptions: Array<Record<string, unknown> | undefined> = [];
   const injectCalls: string[][] = [];
   const effectCleanups: Array<() => void> = [];
 
@@ -68,6 +72,7 @@ function createMockDshHost(opts: { readonly includeProvide?: boolean } = {}): Mo
   const commands: DshCommandsService = {
     register: (def) => {
       registeredCommands.push(def.name);
+      registeredCommandDefs.push(def as unknown as Record<string, unknown>);
       return () => {
         const idx = registeredCommands.indexOf(def.name);
         if (idx >= 0) registeredCommands.splice(idx, 1);
@@ -76,8 +81,9 @@ function createMockDshHost(opts: { readonly includeProvide?: boolean } = {}): Mo
   };
 
   const tools = {
-    register: (def: DshToolDefinition) => {
+    register: (def: DshToolDefinition, options?: Record<string, unknown>) => {
       registeredTools.push(def);
+      registeredToolOptions.push(options);
       return () => {
         const idx = registeredTools.indexOf(def);
         if (idx >= 0) registeredTools.splice(idx, 1);
@@ -160,6 +166,8 @@ function createMockDshHost(opts: { readonly includeProvide?: boolean } = {}): Mo
     toolGuards,
     promptContexts,
     registeredCommands,
+    registeredCommandDefs,
+    registeredToolOptions,
     injectCalls,
     emit: (event, ...args) => {
       for (const listener of [...(eventListeners.get(event) ?? [])]) {
@@ -373,6 +381,29 @@ describe('Built self-contained bundle (lib/index.js & lib/client.js)', () => {
     expect(mockHost.provided.get('berrycode')).toBe(svc);
     expect(mockHost.eventListeners.get('session/event')?.length).toBe(1);
     expect(mockHost.registeredTools.map((t) => t.name)).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
+    for (const [idx, tool] of mockHost.registeredTools.entries()) {
+      expect(tool.output).toBeDefined();
+      expect(typeof tool.output?.render).toBe('function');
+      expect(tool.output?.schema).toMatchObject({ type: 'object' });
+      expect(tool.output?.render({}, { content: 'ok' })).toBe('ok');
+      expect(typeof mockHost.registeredToolOptions[idx]?.when).toBe('function');
+    }
+    expect(mockHost.registeredCommandDefs.length).toBe(2);
+    for (const cmd of mockHost.registeredCommandDefs) {
+      expect(typeof cmd.definitionId).toBe('string');
+      expect(typeof cmd.handler).toBe('function');
+    }
+    const preExecListeners = mockHost.eventListeners.get('tools/pre-execute') ?? [];
+    expect(preExecListeners.length).toBeGreaterThanOrEqual(2);
+    for (const listener of preExecListeners) {
+      let forwarded = false;
+      const decision = await listener({ token: 'tok-wf', name: 'read', arguments: { file_path: 'README.md' } }, () => {
+        forwarded = true;
+        return undefined;
+      });
+      expect(decision).toBeUndefined();
+      expect(forwarded).toBe(true);
+    }
 
     const bundledClient = (await import(`${pathToFileURL(libClientPath).href}?t=${Date.now()}`)) as {
       readonly name?: string;

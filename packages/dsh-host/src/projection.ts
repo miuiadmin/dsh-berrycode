@@ -47,12 +47,14 @@ export function attachSessionProjection(ctx: DshContext, service: BerrycodeServi
   const outerDispose = ctx.inject(['sessionProjections'], async (projCtx) => {
     const svc = getProjectionsService(projCtx);
     if (!svc?.register) return;
-    const d = await svc.register({
-      id: BERRYCODE_PROJECTION_ID,
-      name: BERRYCODE_PROJECTION_ID,
-      project: (session) => projectActiveRun(session, service, state),
-    });
-    if (disposed) { if (typeof d === 'function') d(); } else { innerDispose = d; }
+    try {
+      const d = await svc.register({
+        id: BERRYCODE_PROJECTION_ID,
+        name: BERRYCODE_PROJECTION_ID,
+        project: (session) => projectActiveRun(session, service, state),
+      });
+      if (disposed) { if (typeof d === 'function') d(); } else { innerDispose = d; }
+    } catch { /* host projection schema mismatch — degrades to /berry status */ }
   });
   return () => {
     disposed = true;

@@ -243,9 +243,17 @@ export function registerBerryCommands(ctx: DshContext, service: BerrycodeService
         if (execCtx.reply) await execCtx.reply(res.text);
         return res.text;
       };
+      const handlerFor = (prefix: string) => async (inv: Record<string, unknown>) => {
+        const session = inv.session as { id?: string; cwd?: string } | undefined;
+        const sessionId = (typeof inv.sessionId === 'string' ? inv.sessionId : session?.id) ?? 'default';
+        const workspaceRoot = (typeof inv.cwd === 'string' ? inv.cwd : session?.cwd) ?? process.cwd();
+        const raw = (typeof inv.input === 'string' ? inv.input : typeof inv.args === 'string' ? inv.args : '').trim();
+        const res = await executeBerryCommand(raw.startsWith('/') ? raw : raw ? `${prefix} ${raw}` : prefix, { sessionId, workspaceRoot }, { state, service, ...(config ? { config } : {}), ...(hooks ? { hooks } : {}) });
+        return { kind: 'message', text: res.text, ok: res.ok };
+      };
       for (const def of [
-        { name: 'berry', description: 'BerryCode Deep-Track & UltraCode commands', usage: USAGE_HELP, execute: runWith('/berry') },
-        { name: 'ultracode', description: 'Start BerryCode T3 UltraCode autonomous run', usage: '/ultracode <objective> [--budget <usd>] [--hours <n>]', execute: runWith('/ultracode') },
+        { definitionId: 'dsh-berrycode:berry', name: 'berry', description: 'BerryCode Deep-Track & UltraCode commands', usage: USAGE_HELP, input: { hint: '[<objective>|ultracode|status|amend|assess|pause|resume|export|selftest]', attachments: false }, handler: handlerFor('/berry'), execute: runWith('/berry') },
+        { definitionId: 'dsh-berrycode:ultracode', name: 'ultracode', description: 'Start BerryCode T3 UltraCode autonomous run', usage: '/ultracode <objective> [--budget <usd>] [--hours <n>]', input: { hint: '<objective> [--budget <usd>] [--hours <n>]', attachments: false }, handler: handlerFor('/ultracode'), execute: runWith('/ultracode') },
       ]) { const d = commands.register(def); if (typeof d === 'function') disposers.push(d); }
     });
     if (typeof uninject === 'function') disposers.push(uninject);

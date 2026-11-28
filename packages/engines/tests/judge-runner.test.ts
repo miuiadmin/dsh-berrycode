@@ -349,7 +349,7 @@ describe('judge-runner: -pgid orphan process group kill & dynamic port', () => {
       ].join('\n'),
     );
 
-    const res = await spawnWithGroupKill(['node', spawner], { cwd: dir, timeoutMs: 300 });
+    const res = await spawnWithGroupKill(['node', spawner], { cwd: dir, timeoutMs: 900 });
     expect(res.timedOut).toBe(true);
     expect(res.pid).toBeDefined();
     expect(existsSync(childPidFile)).toBe(true);

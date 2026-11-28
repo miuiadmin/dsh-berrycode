@@ -350,6 +350,19 @@ function handleRecall(args: Record<string, unknown>, rc: RunContext): DshToolRes
   return errRes('GUARD_BLOCKED', `Unknown berry_recall action: ${action}`);
 }
 
+const BERRY_TOOL_OUTPUT = {
+  schema: {
+    type: 'object',
+    properties: { isError: { type: 'boolean' }, content: { type: 'string' } },
+    required: ['content'],
+    additionalProperties: true,
+  },
+  render: (_args: Record<string, unknown>, value: unknown): string =>
+    value && typeof value === 'object' && typeof (value as { content?: unknown }).content === 'string'
+      ? (value as { content: string }).content
+      : JSON.stringify(value),
+};
+
 export function createBerryToolDefinitions(service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, hooks?: ToolHostHooks): readonly DshToolDefinition[] {
   const mem: HostMem = { oracleMeta: new Map(), sketchReqIds: new Map(), attestations: new Map(), ladder: new Map(), failSigs: new Map() };
   const wrap = (fn: (a: Record<string, unknown>, e: DshToolExecution, rc: RunContext) => Promise<DshToolResult> | DshToolResult) =>
@@ -358,15 +371,20 @@ export function createBerryToolDefinitions(service: BerrycodeServiceImpl, state:
       catch (err) { return err instanceof ControlPlaneTamperedError ? errRes('CONTROL_PLANE_TAMPERED', err.message) : errRes('GUARD_BLOCKED', err instanceof Error ? err.message : String(err)); }
     };
   return [
-    { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend).', parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] } } }, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
-    { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close).', parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] } } }, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
-    { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt recording tool (search, record_debt).', parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['search', 'record_debt'] } } }, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc)) },
+    { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend).', parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] } } }, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
+    { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close).', parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] } } }, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
+    { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt recording tool (search, record_debt).', parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['search', 'record_debt'] } } }, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc)) },
   ];
 }
 
 export function registerBerryTools(ctx: DshContext, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, hooks?: ToolHostHooks): () => void {
   const toolsSvc = ctx.tools ?? ctx.get?.('tools'); const disposers: (() => void)[] = [];
-  if (toolsSvc?.register) for (const def of createBerryToolDefinitions(service, state, hooks)) { const off = toolsSvc.register(def); if (typeof off === 'function') disposers.push(off); }
+  if (toolsSvc?.register) {
+    for (const def of createBerryToolDefinitions(service, state, hooks)) {
+      const off = toolsSvc.register(def, def.when ? { when: def.when } : undefined);
+      if (typeof off === 'function') disposers.push(off);
+    }
+  }
   let disposed = false;
   return () => { if (disposed) return; disposed = true; while (disposers.length > 0) disposers.pop()?.(); };
 }

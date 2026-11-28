@@ -42,16 +42,23 @@ export interface DshToolResult { readonly content?: unknown; readonly isError?: 
 export type DshPreExecuteDecision = { readonly kind: 'deny'; readonly reason: string; readonly info?: Record<string, unknown> } | undefined;
 export type DshToolGuardDecision = { readonly reason: string; readonly info?: Record<string, unknown> } | undefined;
 
+export interface DshToolOutputContract {
+  readonly schema: Record<string, unknown>;
+  readonly render: (args: Record<string, unknown>, value: unknown) => unknown;
+  readonly presentationMeta?: (args: Record<string, unknown>, value: unknown) => unknown;
+}
+
 export interface DshToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly parameters?: Record<string, unknown>;
+  readonly output?: DshToolOutputContract;
   readonly when?: (agent?: DshAgent) => boolean;
   readonly execute: (args: Record<string, unknown>, exec: DshToolExecution) => Promise<DshToolResult> | DshToolResult;
 }
 
 export interface DshToolsService {
-  register?: (def: DshToolDefinition) => DshDisposable;
+  register?: (def: DshToolDefinition, options?: { readonly when?: (agent?: DshAgent) => boolean }) => DshDisposable;
   get?: (name: string, agent?: DshAgent) => unknown;
   guard?: (fn: (exec: DshToolExecution) => DshToolGuardDecision) => DshDisposable;
 }
@@ -119,10 +126,13 @@ export interface DshSessionProjectionsService {
 
 export interface DshCommandsService {
   register: (def: {
+    readonly definitionId?: string;
     readonly name: string;
     readonly aliases?: readonly string[];
     readonly description?: string;
     readonly usage?: string;
+    readonly input?: { readonly hint?: string; readonly attachments?: boolean };
+    readonly handler?: (invocation: Record<string, unknown>) => Promise<unknown> | unknown;
     readonly execute: (ctx: { readonly sessionId?: string; readonly agent?: DshAgent; readonly workspaceRoot?: string; readonly args?: string; readonly reply?: (text: string) => Promise<void> | void }, args: string) => Promise<string | void> | string | void;
   }) => DshDisposable;
 }
@@ -153,7 +163,7 @@ export interface DshContext extends Partial<DshServiceMap> {
   get<T = unknown>(name: string): T | undefined;
   inject: (deps: readonly string[], callback: (ctx: DshContext) => void | Promise<void>) => DshDisposable;
   on(event: 'session/event', listener: (event: DshSessionEvent) => void | Promise<void>, opts?: DshEventOptions): DshDisposable;
-  on(event: 'tools/pre-execute', listener: (exec: DshToolExecution) => DshPreExecuteDecision | Promise<DshPreExecuteDecision>, opts?: DshEventOptions): DshDisposable;
+  on(event: 'tools/pre-execute', listener: (exec: DshToolExecution, next?: () => DshPreExecuteDecision | Promise<DshPreExecuteDecision>) => DshPreExecuteDecision | Promise<DshPreExecuteDecision>, opts?: DshEventOptions): DshDisposable;
   on(event: 'tools/execute', listener: (exec: DshToolExecution, next: () => Promise<DshToolResult>) => Promise<DshToolResult> | DshToolResult, opts?: DshEventOptions): DshDisposable;
   on(event: 'tools/post-execute', listener: (exec: DshToolExecution, result: DshToolResult) => void | Promise<void>, opts?: DshEventOptions): DshDisposable;
   on(event: 'agent/created', listener: (agent: DshAgent) => void | Promise<void>, opts?: DshEventOptions): DshDisposable;

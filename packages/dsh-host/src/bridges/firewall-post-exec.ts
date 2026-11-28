@@ -287,7 +287,7 @@ export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBrid
   const disposers: DshDisposable[] = [];
   const toolsSvc = ctx.tools ?? ctx.get?.('tools');
   if (toolsSvc?.guard) disposers.push(toolsSvc.guard((exec) => evaluateToolGuard(exec, wiredDeps)));
-  disposers.push(ctx.on('tools/pre-execute', (exec) => evaluateToolPreExecute(exec, wiredDeps), { prepend: true }));
+  disposers.push(ctx.on('tools/pre-execute', async (exec, next) => (await evaluateToolPreExecute(exec, wiredDeps)) ?? next?.(), { prepend: true }));
   disposers.push(ctx.on('tools/execute', (exec, next) => wrapToolExecution(exec, next, wiredDeps)));
   disposers.push(ctx.on('agent/created', (child) => {
     const rootSession = resolveChildRootSession(ctx, wiredDeps.state, child);
