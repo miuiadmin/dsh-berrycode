@@ -2,15 +2,26 @@
  * Layer 2 DSH Cordis 插件入口（dsh-berrycode 自包含 Bundle 主模块）。
  * 契约依据：docs/ARCHITECTURE.md §2 & §6.1–§6.2、.agents/plans/dsh-host/design.md §1 & §3–§4。
  */
+import { join } from 'node:path';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { ControlPlaneTamperedError, GitWorkspaceEngine } from '@berrycode/engines';
+import {
+  ContextPrewarmerEngine,
+  ControlPlaneTamperedError,
+  GitWorkspaceEngine,
+  exportFlightReport,
+} from '@berrycode/engines';
 import { attachFirewallPostExecBridge } from './bridges/firewall-post-exec.js';
+import { ensureRunGoalDriver } from './bridges/goal-subagent.js';
 import { acquireRetainedState, attachHmrRetainer } from './bridges/hmr-retainer.js';
 import { attachPromptContextBridge } from './bridges/prompt-context.js';
 import { attachStopGateBridge } from './bridges/stop-gate.js';
+import { runHostAssessmentWorkflow, runHostPreflightWorkflow } from './bridges/workflow-assess-gate.js';
+import type { AssessCheckpoint } from './bridges/workflow-templates.js';
 import { attachSessionEventMeter, mountBundledSkills } from './capabilities.js';
 import { registerBerryCommands } from './commands.js';
 import type { DshContext, DshDisposable, DshPluginConfig } from './dsh-types.js';
+import { attachSessionProjection, emitProjectionUpdate } from './projection.js';
 import { BerrycodeServiceImpl } from './service.js';
 import { registerBerryTools } from './tools.js';
 
@@ -64,8 +75,81 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   });
   disposers.push(() => firewall.dispose());
   disposers.push(attachStopGateBridge(ctx, state));
-  disposers.push(registerBerryTools(ctx, service, state));
-  disposers.push(registerBerryCommands(ctx, service, state, config));
+  disposers.push(attachSessionProjection(ctx, service, state));
+
+  const gateDeps = { state, meter, config };
+  disposers.push(
+    registerBerryTools(ctx, service, state, {
+      runPreflightWorkflow: async ({ runId, workspaceRoot, agent }) => {
+        const res = await runHostPreflightWorkflow(ctx, gateDeps, {
+          runId,
+          workspaceRoot,
+          ...(agent ? { agent } : {}),
+        });
+        if (!res.ok) throw new Error(`${res.errorCode}: ${res.detail}`);
+        return {
+          workflowId: res.workflowId,
+          blockingQuestions: res.blockingQuestions,
+          ...(res.codebaseSummary !== undefined ? { codebaseSummary: res.codebaseSummary } : {}),
+        };
+      },
+      runAssessmentWorkflow: async ({ runId, workspaceRoot, checkpoint, agent }) => {
+        const res = await runHostAssessmentWorkflow(ctx, gateDeps, {
+          runId,
+          workspaceRoot,
+          checkpoint: checkpoint as AssessCheckpoint,
+          ...(agent ? { agent } : {}),
+        });
+        if (agent?.sessionId) {
+          emitProjectionUpdate(ctx, agent.sessionId, service.getActiveRunSummary(agent.sessionId));
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            verdict: 'REMEDIATION_REQUIRED' as const,
+            workflowId: res.workflowId,
+            errorCode: res.errorCode,
+            detail: res.detail,
+          };
+        }
+        return { ok: true, verdict: res.verdict, workflowId: res.workflowId };
+      },
+      onSliceRefined: (runId) => {
+        const binding = [...state.sessionToRun.values()].find((b) => b.runId === runId);
+        const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
+        if (binding && store) new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot }).compileSliceReuseCatalog(runId);
+      },
+      onUnitVerified: (runId, _unitId, workspaceRoot) => {
+        const store = state.stores.get(workspaceRoot);
+        if (store) new ContextPrewarmerEngine({ store, workspaceRoot }).recordGreenExports(workspaceRoot, []);
+      },
+    }),
+  );
+
+  disposers.push(
+    registerBerryCommands(ctx, service, state, config, {
+      onStartUltracode: async ({ runId, objective, sessionId }) => {
+        await ensureRunGoalDriver(ctx, undefined, { runId, objective });
+        emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
+      },
+      onAssess: async ({ runId, workspaceRoot }) => {
+        const res = await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'manual' });
+        return res.ok ? `评估完成 (${res.verdict})` : `评估未通过 (${res.errorCode ?? 'FAILED'}): ${res.detail ?? ''}`;
+      },
+      onExport: async ({ runId, workspaceRoot, format }) => {
+        const store = state.stores.get(workspaceRoot);
+        if (!store) return '无活跃存储实例';
+        const dshHome = config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
+        const out = exportFlightReport({
+          store,
+          runId,
+          exportDir: join(dshHome, 'berrycode', 'exports'),
+          ...(format === 'curia' ? { writeCuriaDir: join(workspaceRoot, '.agents') } : {}),
+        });
+        return format === 'curia' ? (out.curiaReportPath ?? out.mdPath) : format === 'json' ? out.jsonPath : out.mdPath;
+      },
+    }),
+  );
 
   ctx.effect?.(() => () => {
     for (const d of disposers.splice(0)) if (typeof d === 'function') d();
@@ -79,7 +163,11 @@ export * from './capabilities.js';
 export * from './service.js';
 export * from './tools.js';
 export * from './commands.js';
+export * from './projection.js';
 export * from './bridges/prompt-context.js';
 export * from './bridges/hmr-retainer.js';
 export * from './bridges/stop-gate.js';
 export * from './bridges/firewall-post-exec.js';
+export * from './bridges/workflow-templates.js';
+export * from './bridges/workflow-assess-gate.js';
+export * from './bridges/goal-subagent.js';
