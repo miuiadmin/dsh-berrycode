@@ -2,11 +2,12 @@
  * 写前 R1–R4 / PTY / RCE MCP 守卫、无条件 tools/execute O(dirty) 对账与子代理守卫继承（Layer 2）。
  * 契约依据：.agents/plans/dsh-host/design.md §4 与 docs/ARCHITECTURE.md §4.2 / §6.1。
  */
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  evaluateShell, evaluateWrite, type BerryErrorCode, type FirewallDecision, type FirewallViolationCode,
+  evaluateShell, evaluateWrite, normalizePosixPath, type BerryErrorCode, type FirewallDecision, type FirewallViolationCode,
   type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort,
 } from '@berrycode/core';
 import { ControlPlaneTamperedError, resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
@@ -25,6 +26,18 @@ const WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor
 const SHELL_TOOLS = new Set(['bash', 'pwsh']);
 const HOST_INTERNAL_TOOLS = new Set(['berry_plan', 'berry_step']);
 const R1_CODES: ReadonlySet<FirewallViolationCode> = new Set(['R1_CONTROL_PLANE', 'R1_CREDENTIAL']);
+const ROOT_REALPATH_CACHE = new Map<string, string>();
+function resolveRootRealpath(raw: string): string {
+  const abs = path.resolve(raw);
+  const cached = ROOT_REALPATH_CACHE.get(abs);
+  if (cached !== undefined) return cached;
+  let resolved: string;
+  try { resolved = normalizePosixPath(realpathSync(abs).replace(/\\/g, '/')); }
+  catch { resolved = resolveSafePath(abs, '.').resolvedPath; }
+  if (ROOT_REALPATH_CACHE.size >= 64) { const first = ROOT_REALPATH_CACHE.keys().next().value; if (first !== undefined) ROOT_REALPATH_CACHE.delete(first); }
+  ROOT_REALPATH_CACHE.set(abs, resolved);
+  return resolved;
+}
 
 export interface LockedPathsOverride { readonly lockedTestPaths?: readonly string[]; readonly lockedClosurePaths?: readonly string[]; }
 export interface FirewallReconcileNotice {
@@ -158,9 +171,8 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   }
   const homeDir = deps.homeDir ?? process.env.HOME ?? homedir();
   const dshHome = deps.dshHome ?? process.env.DSH_HOME ?? path.join(homeDir, '.dsh');
-  const realRepoRoot = resolveSafePath(activePolicy?.workspaceRoot ?? exec.agent?.workspaceRoot ?? exec.cwd ?? exec.agent?.cwd ?? process.cwd(), '.').resolvedPath;
-  const realHomeDir = resolveSafePath(homeDir, '.').resolvedPath;
-  const realDshHome = resolveSafePath(dshHome, '.').resolvedPath;
+  const rawRepoRoot = activePolicy?.workspaceRoot ?? exec.agent?.workspaceRoot ?? exec.cwd ?? exec.agent?.cwd ?? process.cwd();
+  const realRepoRoot = resolveRootRealpath(rawRepoRoot);
   if (SHELL_TOOLS.has(exec.name)) {
     const argv = extractShellArgv(exec);
     if (argv.length > 0) {
@@ -172,20 +184,33 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   const isReadOnly = READ_ONLY_TOOL_ALLOWLIST.has(exec.name);
   const resolvedPaths: string[] = [];
   if (rawPaths.length > 0 && (WRITE_TOOLS.has(exec.name) || activePolicy !== null || isReadOnly)) {
+    const realHomeDir = resolveRootRealpath(homeDir);
+    const realDshHome = resolveRootRealpath(dshHome);
     const baseDir = exec.cwd ?? exec.agent?.cwd ?? realRepoRoot;
+    const needsBoundaryCheck = Boolean(activePolicy && !isReadOnly);
     for (const raw of rawPaths) {
       const expanded = expandEnvPath(raw, homeDir, dshHome);
-      const safe = resolveSafePath(realRepoRoot, path.isAbsolute(expanded) ? expanded : path.resolve(baseDir, expanded));
-      resolvedPaths.push(safe.resolvedPath);
-      const fw = evaluateWrite({ paths: [safe.resolvedPath], tool: exec.name }, {
+      const absTarget = path.isAbsolute(expanded) ? expanded : path.resolve(baseDir, expanded);
+      let resolvedTarget: string;
+      let insideRepo = true;
+      let nestedSubmodule = false;
+      if (needsBoundaryCheck) {
+        const safe = resolveSafePath(realRepoRoot, absTarget);
+        resolvedTarget = safe.resolvedPath; insideRepo = safe.insideRepo; nestedSubmodule = safe.nestedSubmodule;
+      } else {
+        try { resolvedTarget = normalizePosixPath(realpathSync(absTarget).replace(/\\/g, '/')); }
+        catch { resolvedTarget = resolveSafePath(realRepoRoot, absTarget).resolvedPath; }
+      }
+      resolvedPaths.push(resolvedTarget);
+      const fw = evaluateWrite({ paths: [resolvedTarget], tool: exec.name }, {
         repoRoot: realRepoRoot, dshHome: realDshHome, homeDir: realHomeDir,
         lockedTestPaths: activePolicy?.lockedTestPaths ?? [], lockedClosurePaths: activePolicy?.lockedClosurePaths ?? [],
         forbiddenGlobs: activePolicy?.forbiddenGlobs ?? [], ...(activePolicy && activePolicy.allowedWriteGlobs.length > 0 ? { allowedWriteGlobs: activePolicy.allowedWriteGlobs } : {}),
       });
-      const relevant = !activePolicy || isReadOnly ? fw.violations.filter((v) => R1_CODES.has(v.code)) : fw.violations;
+      const relevant = !needsBoundaryCheck ? fw.violations.filter((v) => R1_CODES.has(v.code)) : fw.violations;
       if (relevant.length > 0) return out(block(relevant.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; '), 'FIREWALL_BLOCKED', { tool: exec.name, violations: relevant }), activePolicy, resolvedPaths);
-      if (activePolicy && !isReadOnly && (!safe.insideRepo || safe.nestedSubmodule)) {
-        return out(block(safe.nestedSubmodule ? `R2_ESCAPE(${raw}): nested git submodule boundary` : `R2_ESCAPE(${raw} -> ${safe.resolvedPath})`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: 'R2_ESCAPE' }), activePolicy, resolvedPaths);
+      if (needsBoundaryCheck && (!insideRepo || nestedSubmodule)) {
+        return out(block(nestedSubmodule ? `R2_ESCAPE(${raw}): nested git submodule boundary` : `R2_ESCAPE(${raw} -> ${resolvedTarget})`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: 'R2_ESCAPE' }), activePolicy, resolvedPaths);
       }
     }
   }
