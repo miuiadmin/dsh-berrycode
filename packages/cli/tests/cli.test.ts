@@ -1,0 +1,251 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { resolveExternalDbPath, SqliteStateStore } from '@berrycode/engines';
+import { runCli } from '../src/bin.js';
+
+const REPO_ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
+const BIN_PATH = resolve(REPO_ROOT, 'packages/cli/lib/bin.js');
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function initGitRepo(dir: string, files: Record<string, string>): string {
+  mkdirSync(dir, { recursive: true });
+  const git = (args: string[]): string =>
+    execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git(['init', '-b', 'main']);
+  git(['config', 'user.name', 'Berry CLI Test']);
+  git(['config', 'user.email', 'cli-test@berrycode.local']);
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(dir, rel);
+    mkdirSync(resolve(abs, '..'), { recursive: true });
+    writeFileSync(abs, content, 'utf8');
+  }
+  git(['add', '-A']);
+  git(['commit', '-m', 'initial commit']);
+  return git(['rev-parse', 'HEAD']);
+}
+
+function seedActiveRun(repoDir: string, dshHome: string, baseCommitSha: string, runId = 'run-cli-01'): void {
+  const store = SqliteStateStore.open({ gitCommonDir: join(repoDir, '.git'), dshHome });
+  try {
+    store.createRun({
+      runId,
+      workspaceRoot: repoDir,
+      ownerSessionId: 'sess-cli-1',
+      ownerPid: process.pid,
+      leaseMs: 60_000,
+      tier: 2,
+      state: 'EXECUTING',
+      originalObjective: 'Implement CLI coverage test',
+      baseCommitSha,
+    });
+    store.upsertRequirements(runId, [
+      { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'CLI exports report', revisionIntroduced: 1, forbiddenGlobs: [] },
+    ]);
+    store.upsertUnits(runId, [
+      {
+        unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 0, isSketch: false,
+        title: 'Build CLI command', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'],
+        retryRung: 0, status: 'done', commitSha: baseCommitSha,
+      },
+    ]);
+    store.upsertOracles(runId, [
+      {
+        oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'],
+        proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0,
+      },
+    ]);
+    store.runInShortTx((tx) => {
+      tx.appendEvent(runId, 'transition', JSON.stringify({ from: 'SCOPING', to: 'EXECUTING' }));
+    });
+    store.upsertLedgerNote(repoDir, {
+      noteId: 'debt-1', kind: 'debt', scopePath: 'src/auth.ts', title: 'Auth parser debt',
+      summary: 'Temporary workaround in auth token parser', ceiling: 'v0.2', dueAt: null,
+      maxFileLoc: 300, upgradePlan: 'Replace regex parser', status: 'active',
+    });
+    store.upsertLedgerNote(repoDir, {
+      noteId: 'debt-2', kind: 'debt', scopePath: 'src/retired.ts', title: 'Retired debt',
+      summary: 'Already resolved debt item', ceiling: null, dueAt: null,
+      maxFileLoc: null, upgradePlan: null, status: 'retired',
+    });
+    store.upsertLedgerNote(repoDir, {
+      noteId: 'prim-1', kind: 'shared_primitive', scopePath: 'src/util.ts', title: 'Shared helper',
+      summary: 'Reusable utility function', ceiling: null, dueAt: null,
+      maxFileLoc: null, upgradePlan: null, status: 'active',
+    });
+  } finally {
+    store.close();
+  }
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('@berrycode/cli runCli', () => {
+  it('prints usage for --help and rejects unknown commands', async () => {
+    const help = await runCli(['--help']);
+    expect(help.exitCode).toBe(0);
+    expect(help.stdout).toContain('Usage: berrycode');
+    for (const cmd of ['check', 'status', 'debt', 'rollback', 'selftest', 'export']) {
+      expect(help.stdout).toContain(cmd);
+    }
+
+    const unknown = await runCli(['bogus-cmd']);
+    expect(unknown.exitCode).toBe(1);
+    expect(unknown.stderr).toContain('Unknown command: bogus-cmd');
+  });
+
+  it('check degrades gracefully in non-Git dir and never touches .git/hooks or SQLite in Git dir', async () => {
+    const dshHome = makeTempDir('berry-cli-dsh-');
+    const nonGit = makeTempDir('berry-cli-nongit-');
+    writeFileSync(join(nonGit, 'hello.txt'), 'world\n', 'utf8');
+
+    const nonGitRes = await runCli(['check'], { cwd: nonGit, dshHome });
+    expect(nonGitRes.exitCode).toBe(0);
+    expect(nonGitRes.stdout).toContain('BerryCode check (non-git): PASS');
+    expect(existsSync(join(dshHome, 'berrycode'))).toBe(false);
+
+    const repoDir = makeTempDir('berry-cli-git-');
+    initGitRepo(repoDir, { 'src/app.ts': 'export const ok = (x: number): number => x + 1;\n' });
+    const hooksDir = join(repoDir, '.git', 'hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    const preCommit = join(hooksDir, 'pre-commit');
+    writeFileSync(preCommit, '#!/bin/sh\necho custom-hook\n', 'utf8');
+    const hooksBefore = readdirSync(hooksDir).sort();
+
+    const cleanRes = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(cleanRes.exitCode).toBe(0);
+    expect(cleanRes.stdout).toContain('BerryCode check (git): PASS');
+    expect(readdirSync(hooksDir).sort()).toEqual(hooksBefore);
+    expect(readFileSync(preCommit, 'utf8')).toBe('#!/bin/sh\necho custom-hook\n');
+    expect(existsSync(join(dshHome, 'berrycode'))).toBe(false);
+
+    writeFileSync(join(repoDir, 'src/app.ts'), 'export const bad = (x: unknown) => { try { return x as any; } catch {} };\n', 'utf8');
+    const badRes = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(badRes.exitCode).toBe(1);
+    expect(badRes.stdout).toContain('EMPTY_CATCH');
+    expect(readFileSync(preCommit, 'utf8')).toBe('#!/bin/sh\necho custom-hook\n');
+    expect(existsSync(join(dshHome, 'berrycode'))).toBe(false);
+  });
+
+  it('status prints IDLE without creating DB and reports active external DB summary', async () => {
+    const dshHome = makeTempDir('berry-cli-status-dsh-');
+    const repoDir = makeTempDir('berry-cli-status-repo-');
+    const headSha = initGitRepo(repoDir, { 'README.md': '# demo\n' });
+    const { dbPath } = resolveExternalDbPath(join(repoDir, '.git'), dshHome);
+
+    const idleRes = await runCli(['status'], { cwd: repoDir, dshHome });
+    expect(idleRes.exitCode).toBe(0);
+    expect(idleRes.stdout).toContain('IDLE');
+    expect(existsSync(dbPath)).toBe(false);
+
+    seedActiveRun(repoDir, dshHome, headSha, 'run-status-1');
+    const activeRes = await runCli(['status'], { cwd: repoDir, dshHome });
+    expect(activeRes.exitCode).toBe(0);
+    expect(activeRes.stdout).toContain('run=run-status-1');
+    expect(activeRes.stdout).toContain('state=EXECUTING');
+    expect(activeRes.stdout).toContain('tier=T2');
+    expect(activeRes.stdout).toContain('units=1/1');
+    expect(activeRes.stdout).toContain('oracles=1/1');
+    expect(activeRes.stdout).toContain('sentinel=OK');
+  });
+
+  it('debt reports absence cleanly and prints active debt ledger notes via searchLedgerNotes', async () => {
+    const dshHome = makeTempDir('berry-cli-debt-dsh-');
+    const repoDir = makeTempDir('berry-cli-debt-repo-');
+    const headSha = initGitRepo(repoDir, { 'README.md': '# debt\n' });
+    const { dbPath } = resolveExternalDbPath(join(repoDir, '.git'), dshHome);
+
+    const emptyRes = await runCli(['debt'], { cwd: repoDir, dshHome });
+    expect(emptyRes.exitCode).toBe(0);
+    expect(emptyRes.stdout).toContain('No active debt ledger');
+    expect(existsSync(dbPath)).toBe(false);
+
+    seedActiveRun(repoDir, dshHome, headSha, 'run-debt-1');
+    const listRes = await runCli(['debt'], { cwd: repoDir, dshHome });
+    expect(listRes.exitCode).toBe(0);
+    expect(listRes.stdout).toContain('debt-1');
+    expect(listRes.stdout).toContain('Auth parser debt');
+    expect(listRes.stdout).not.toContain('debt-2');
+    expect(listRes.stdout).not.toContain('prim-1');
+
+    const queryRes = await runCli(['debt', 'auth'], { cwd: repoDir, dshHome });
+    expect(queryRes.exitCode).toBe(0);
+    expect(queryRes.stdout).toContain('debt-1');
+  });
+
+  it('rollback creates non-destructive crash snapshot ref without moving HEAD', async () => {
+    const dshHome = makeTempDir('berry-cli-rb-dsh-');
+    const repoDir = makeTempDir('berry-cli-rb-repo-');
+    const headBefore = initGitRepo(repoDir, { 'src/wip.ts': 'export const v = 1;\n' });
+    writeFileSync(join(repoDir, 'src/wip.ts'), 'export const v = 2;\n', 'utf8');
+
+    const res = await runCli(['rollback', 'run-rb-7'], { cwd: repoDir, dshHome });
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain('run=run-rb-7');
+    const refMatch = /crashRef=(refs\/berrycode\/crash\/[^\s]+)/.exec(res.stdout);
+    expect(refMatch?.[1]).toBeTruthy();
+
+    const headAfter = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+    expect(headAfter).toBe(headBefore);
+    const refOid = execFileSync('git', ['rev-parse', '--verify', refMatch![1]!], { cwd: repoDir, encoding: 'utf8' }).trim();
+    expect(refOid).toMatch(/^[0-9a-f]{40}$/);
+    expect(readFileSync(join(repoDir, 'src/wip.ts'), 'utf8')).toBe('export const v = 2;\n');
+  });
+
+  it('export writes external JSON/MD flight reports and optional --curia artifacts', async () => {
+    const dshHome = makeTempDir('berry-cli-exp-dsh-');
+    const repoDir = makeTempDir('berry-cli-exp-repo-');
+    const headSha = initGitRepo(repoDir, { 'src/index.ts': 'export const ok = true;\n' });
+    seedActiveRun(repoDir, dshHome, headSha, 'run-exp-1');
+
+    const jsonRes = await runCli(['export', '--json'], { cwd: repoDir, dshHome });
+    expect(jsonRes.exitCode).toBe(0);
+    const parsed = JSON.parse(jsonRes.stdout) as { jsonPath: string; mdPath: string; eventChainValid: boolean; curiaReportPath: string | null };
+    expect(parsed.eventChainValid).toBe(true);
+    expect(parsed.jsonPath.startsWith(join(dshHome, 'berrycode', 'exports'))).toBe(true);
+    expect(existsSync(parsed.jsonPath)).toBe(true);
+    expect(existsSync(parsed.mdPath)).toBe(true);
+    expect(parsed.curiaReportPath).toBeNull();
+    const reportJson = JSON.parse(readFileSync(parsed.jsonPath, 'utf8')) as { run: { runId: string }; eventChain: { valid: boolean } };
+    expect(reportJson.run.runId).toBe('run-exp-1');
+    expect(reportJson.eventChain.valid).toBe(true);
+
+    const curiaRes = await runCli(['export', '--curia', '--run', 'run-exp-1'], { cwd: repoDir, dshHome });
+    expect(curiaRes.exitCode).toBe(0);
+    expect(curiaRes.stdout).toContain('curiaReport:');
+    expect(curiaRes.stdout).toContain('curiaNote:');
+    const reportMatch = /^curiaReport:\s*(.+)$/m.exec(curiaRes.stdout);
+    const noteMatch = /^curiaNote:\s*(.+)$/m.exec(curiaRes.stdout);
+    expect(reportMatch?.[1] && existsSync(reportMatch[1])).toBe(true);
+    expect(noteMatch?.[1] && existsSync(noteMatch[1])).toBe(true);
+  });
+
+  it('selftest runs 12/12 passing legs', async () => {
+    const res = await runCli(['selftest']);
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain('PASS (12/12)');
+  }, 30_000);
+
+  it('bundled lib/bin.js executes --help and selftest with exit code 0', () => {
+    expect(existsSync(BIN_PATH)).toBe(true);
+    const helpOut = execFileSync(process.execPath, [BIN_PATH, '--help'], { cwd: REPO_ROOT, encoding: 'utf8' });
+    expect(helpOut).toContain('Usage: berrycode');
+
+    const selfOut = execFileSync(process.execPath, [BIN_PATH, 'selftest'], { cwd: REPO_ROOT, encoding: 'utf8' });
+    expect(selfOut).toContain('PASS (12/12)');
+  }, 30_000);
+});

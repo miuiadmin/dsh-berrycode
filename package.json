@@ -7,7 +7,7 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "build": "pnpm --filter dsh-berrycode run build",
+    "build": "pnpm --filter dsh-berrycode run build && pnpm --filter @berrycode/cli run build",
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
     "test:boundaries": "vitest run evals/arch-boundaries.test.ts",
