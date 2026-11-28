@@ -1,0 +1,21 @@
+{
+  "name": "dsh-berrycode-workspace",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.4.0",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r run typecheck",
+    "test": "vitest run",
+    "test:boundaries": "vitest run evals/arch-boundaries.test.ts",
+    "check:docs": "node .agents/tools/check-docs.mjs --strict",
+    "verify": "pnpm run check:docs && pnpm run typecheck && pnpm run test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}
