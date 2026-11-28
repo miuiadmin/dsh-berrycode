@@ -1,0 +1,226 @@
+/**
+ * Rung 2 仓内原生增量分析器与退役残余引用校验（Layer 1，零 DSH 依赖）。
+ * 契约见 docs/ARCHITECTURE.md §3.3 & §4.3 与 .agents/plans/engines/design.md §4。
+ */
+import { execFile, type ExecFileOptions } from 'node:child_process';
+import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
+import { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import type { AnalyzerFinding, AnalyzerReport, CancelSignal } from '@berrycode/core';
+
+export type NativeAnalyzerName = 'curia-docs' | 'tsc' | 'oxlint' | 'biome' | 'eslint' | 'ruff' | 'cargo-clippy';
+export interface AnalyzerCommandSpec { readonly name: NativeAnalyzerName; readonly command: string; readonly args: readonly string[]; }
+export interface CommandExecInput {
+  readonly command: string; readonly args: readonly string[]; readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number; readonly signal?: CancelSignal | undefined;
+}
+export interface CommandExecResult { readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly aborted?: boolean; }
+export type CommandExecutor = (input: CommandExecInput) => Promise<CommandExecResult>;
+export interface DetectAnalyzersOptions { readonly hasBinary?: ((name: string) => boolean) | undefined; }
+export interface NativeAnalyzerOptions extends DetectAnalyzersOptions {
+  readonly signal?: CancelSignal | undefined;
+  readonly retiredSymbols?: readonly string[] | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly execCommand?: CommandExecutor | undefined;
+}
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET)$|^(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK)_/i;
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+const TS_RE = /\.[cm]?tsx?$/i;
+const JS_TS_RE = /\.[cm]?[jt]sx?$/i;
+const PY_RE = /\.pyi?$/i;
+const RS_RE = /\.rs$/i;
+const BIOME_CONFIGS = ['biome.json', 'biome.jsonc'] as const;
+const ESLINT_CONFIGS = [
+  'eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts',
+  '.eslintrc', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.json', '.eslintrc.yml', '.eslintrc.yaml',
+] as const;
+const RUFF_CONFIGS = ['pyproject.toml', 'ruff.toml', '.ruff.toml'] as const;
+const CHECK_DOCS_RE = /^\[组\s*\d+\s*·\s*[^\]]+\]\s+(.+?)(?::(\d+))?\s+—\s+(.+)$/;
+const TSC_DIAG_RE = /^(.+?)\((\d+),\d+\):\s*(error|warning)\s+(TS\d+:\s*.+)$/;
+const COLON_DIAG_RE = /^([^:\s][^:]*?):(\d+)(?::\d+)?(?::|\s+-)\s+(.+)$/;
+const WARN_MSG_RE = /^(?:warning|warn)\b|\[Warning\//i;
+
+const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
+const localBin = (repoRoot: string, tool: string): string => join(repoRoot, 'node_modules', '.bin', tool);
+const hasAnyFile = (repoRoot: string, names: readonly string[]): boolean => names.some((n) => existsSync(join(repoRoot, n)));
+const isCuriaPath = (p: string): boolean => p === 'AGENTS.md' || p.startsWith('.agents/') || p.startsWith('docs/');
+const isCancelSignal = (v: NativeAnalyzerOptions | CancelSignal | undefined): v is CancelSignal =>
+  v !== undefined && 'aborted' in v && typeof v.aborted === 'boolean';
+
+export function sanitizeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && !SECRET_ENV_RE.test(k)) clean[k] = v;
+  }
+  return clean;
+}
+
+function isBinaryOnPath(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  for (const dir of (env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue;
+    try { accessSync(join(dir, name), constants.X_OK); return true; } catch { /* next PATH entry */ }
+  }
+  return false;
+}
+
+function toRelPath(repoRoot: string, raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '.';
+  return isAbsolute(trimmed) ? normPath(relative(resolve(repoRoot), trimmed) || '.') : normPath(trimmed);
+}
+
+export function detectNativeAnalyzers(
+  repoRoot: string,
+  changedPaths: readonly string[],
+  options?: DetectAnalyzersOptions,
+): AnalyzerCommandSpec[] {
+  const normalized = changedPaths.map(normPath);
+  const allMode = normalized.length === 0;
+  const hasMatch = (re: RegExp): boolean => allMode || normalized.some((p) => re.test(p));
+  const hasBin = options?.hasBinary ?? ((name: string) => isBinaryOnPath(name));
+  const specs: AnalyzerCommandSpec[] = [];
+
+  if (existsSync(join(repoRoot, '.agents', 'tools', 'check-docs.mjs')) && (allMode || normalized.some(isCuriaPath))) {
+    specs.push({ name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] });
+  }
+  const tscBin = localBin(repoRoot, 'tsc');
+  if (existsSync(join(repoRoot, 'tsconfig.json')) && existsSync(tscBin) && hasMatch(TS_RE)) {
+    specs.push({ name: 'tsc', command: tscBin, args: ['--noEmit'] });
+  }
+  const jsTsTargets = normalized.filter((p) => JS_TS_RE.test(p));
+  const jsTsArgs = jsTsTargets.length > 0 ? jsTsTargets : ['.'];
+  const oxlintBin = localBin(repoRoot, 'oxlint');
+  if (existsSync(oxlintBin) && hasMatch(JS_TS_RE)) {
+    specs.push({ name: 'oxlint', command: oxlintBin, args: ['--format', 'unix', ...jsTsArgs] });
+  }
+  const biomeBin = localBin(repoRoot, 'biome');
+  if (existsSync(biomeBin) && hasAnyFile(repoRoot, BIOME_CONFIGS) && hasMatch(JS_TS_RE)) {
+    specs.push({ name: 'biome', command: biomeBin, args: ['check', ...jsTsArgs] });
+  }
+  const eslintBin = localBin(repoRoot, 'eslint');
+  if (existsSync(eslintBin) && hasAnyFile(repoRoot, ESLINT_CONFIGS) && hasMatch(JS_TS_RE)) {
+    specs.push({ name: 'eslint', command: eslintBin, args: ['--format', 'unix', ...jsTsArgs] });
+  }
+  if (hasAnyFile(repoRoot, RUFF_CONFIGS) && hasBin('ruff') && hasMatch(PY_RE)) {
+    const pyTargets = normalized.filter((p) => PY_RE.test(p));
+    specs.push({ name: 'ruff', command: 'ruff', args: ['check', '--output-format', 'concise', ...(pyTargets.length > 0 ? pyTargets : ['.'])] });
+  }
+  if (existsSync(join(repoRoot, 'Cargo.toml')) && hasBin('cargo') && hasMatch(RS_RE)) {
+    specs.push({ name: 'cargo-clippy', command: 'cargo', args: ['clippy', '--message-format=short'] });
+  }
+  return specs;
+}
+
+export function parseAnalyzerOutput(analyzer: string, output: string, repoRoot: string): AnalyzerFinding[] {
+  const findings: AnalyzerFinding[] = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.replace(ANSI_RE, '').trim();
+    if (!line) continue;
+    const docsMatch = CHECK_DOCS_RE.exec(line);
+    if (docsMatch?.[1] && docsMatch[3]) {
+      const lineNo = docsMatch[2] ? Number(docsMatch[2]) : undefined;
+      findings.push({ analyzer, severity: 'error', path: toRelPath(repoRoot, docsMatch[1]), ...(lineNo !== undefined ? { line: lineNo } : {}), message: docsMatch[3].trim() });
+      continue;
+    }
+    const tscMatch = TSC_DIAG_RE.exec(line);
+    if (tscMatch?.[1] && tscMatch[2] && tscMatch[4]) {
+      findings.push({ analyzer, severity: tscMatch[3] === 'warning' ? 'warn' : 'error', path: toRelPath(repoRoot, tscMatch[1]), line: Number(tscMatch[2]), message: tscMatch[4].trim() });
+      continue;
+    }
+    const colonMatch = COLON_DIAG_RE.exec(line);
+    if (colonMatch?.[1] && colonMatch[2] && colonMatch[3]) {
+      const msg = colonMatch[3].trim();
+      findings.push({ analyzer, severity: WARN_MSG_RE.test(msg) ? 'warn' : 'error', path: toRelPath(repoRoot, colonMatch[1]), line: Number(colonMatch[2]), message: msg });
+    }
+  }
+  return findings;
+}
+
+function defaultExecCommand(input: CommandExecInput): Promise<CommandExecResult> {
+  return new Promise((resolvePromise) => {
+    if (input.signal?.aborted) { resolvePromise({ exitCode: 130, stdout: '', stderr: '', aborted: true }); return; }
+    const bin = input.command === 'node' ? process.execPath : input.command;
+    const execOpts: ExecFileOptions = {
+      cwd: input.cwd, env: input.env, timeout: input.timeoutMs, maxBuffer: 4 * 1024 * 1024,
+      ...(input.signal instanceof AbortSignal ? { signal: input.signal } : {}),
+    };
+    execFile(bin, [...input.args], execOpts, (err, stdout, stderr) => {
+      const out = String(stdout ?? '');
+      const errOut = String(stderr ?? '');
+      if (!err) { resolvePromise({ exitCode: 0, stdout: out, stderr: errOut }); return; }
+      const e = err as NodeJS.ErrnoException & { code?: number | string };
+      const aborted = Boolean(input.signal?.aborted || e.name === 'AbortError' || e.code === 'ABORT_ERR');
+      const exitCode = typeof e.code === 'number' ? e.code : 1;
+      resolvePromise({ exitCode, stdout: out, stderr: errOut || (aborted ? '' : e.message), ...(aborted ? { aborted: true } : {}) });
+    });
+  });
+}
+
+function scanRetiredSymbols(repoRoot: string, changedPaths: readonly string[], symbols: readonly string[], signal?: CancelSignal): AnalyzerFinding[] {
+  const compiled = symbols.map((symbol) => {
+    const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pre = /^[A-Za-z0-9_$]/.test(symbol) ? '(?<![A-Za-z0-9_$])' : '';
+    const suf = /[A-Za-z0-9_$]$/.test(symbol) ? '(?![A-Za-z0-9_$])' : '';
+    return { symbol, re: new RegExp(`${pre}${escaped}${suf}`) };
+  });
+  const findings: AnalyzerFinding[] = [];
+  for (const relPath of changedPaths) {
+    if (signal?.aborted) break;
+    const absPath = isAbsolute(relPath) ? relPath : join(repoRoot, relPath);
+    if (!existsSync(absPath)) continue;
+    let text: string;
+    try { text = readFileSync(absPath, 'utf8'); } catch { continue; }
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const textLine = lines[i] ?? '';
+      for (const { symbol, re } of compiled) {
+        if (re.test(textLine)) {
+          findings.push({ analyzer: 'retired-refs', severity: 'error', path: normPath(relPath), line: i + 1, message: `Stale reference to retired symbol "${symbol}"` });
+        }
+      }
+    }
+  }
+  return findings;
+}
+
+export async function runNativeAnalyzers(
+  repoRoot: string,
+  changedPaths: readonly string[],
+  optionsOrSignal?: NativeAnalyzerOptions | CancelSignal,
+): Promise<AnalyzerReport> {
+  const start = performance.now();
+  const opts: NativeAnalyzerOptions = isCancelSignal(optionsOrSignal) ? { signal: optionsOrSignal } : (optionsOrSignal ?? {});
+  const { signal, retiredSymbols, timeoutMs = DEFAULT_TIMEOUT_MS, execCommand = defaultExecCommand, hasBinary } = opts;
+  if (signal?.aborted) return { ok: false, analyzersRun: [], durationMs: Math.round(performance.now() - start), findings: [] };
+
+  const specs = detectNativeAnalyzers(repoRoot, changedPaths, { hasBinary });
+  const env = sanitizeEnv();
+  const analyzersRun: string[] = [];
+  const findings: AnalyzerFinding[] = [];
+  let aborted = false;
+
+  for (const spec of specs) {
+    if (signal?.aborted) { aborted = true; break; }
+    const res = await execCommand({ command: spec.command, args: spec.args, cwd: repoRoot, env, timeoutMs, signal });
+    if (res.aborted || signal?.aborted) { aborted = true; break; }
+    analyzersRun.push(spec.name);
+    const combined = [res.stdout, res.stderr].filter(Boolean).join('\n');
+    const parsed = parseAnalyzerOutput(spec.name, combined, repoRoot);
+    findings.push(...parsed);
+    if (res.exitCode !== 0 && !parsed.some((f) => f.severity === 'error')) {
+      const summary = combined.replace(ANSI_RE, '').split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+      findings.push({ analyzer: spec.name, severity: 'error', path: '.', message: summary || `${spec.name} exited with code ${res.exitCode}` });
+    }
+  }
+
+  const activeRetired = retiredSymbols?.map((s) => s.trim()).filter(Boolean) ?? [];
+  if (!aborted && !signal?.aborted && activeRetired.length > 0) {
+    analyzersRun.push('retired-refs');
+    findings.push(...scanRetiredSymbols(repoRoot, changedPaths, activeRetired, signal));
+    if (signal?.aborted) aborted = true;
+  }
+
+  return { ok: !aborted && findings.every((f) => f.severity !== 'error'), analyzersRun, durationMs: Math.round(performance.now() - start), findings };
+}
