@@ -24,7 +24,7 @@ const norm = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
 const lineOf = (s: string, idx: number): number => s.slice(0, idx).split('\n').length;
 const unquote = (s: string): string => { const t = s.trim(); return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1) : t; };
 const parseList = (v: string): string[] => (v.startsWith('[') && v.endsWith(']') ? v.slice(1, -1).split(',').map(unquote).filter(Boolean) : v ? [unquote(v)] : []);
-const stripYaml = (line: string): string => line.replace(/("(?:\\.|[^"])*"|'(?:\\.|[^'])*')|(?:^|\s)#.*$/g, (_, q: string | undefined) => q ?? '');
+const stripYaml = (line: string): string => { for (let i = 0, q = ''; i < line.length; i += 1) { const c = line[i]!; if (q) { if (c === '\\') i += 1; else if (c === q) q = ''; } else if (c === '"' || c === "'") q = c; else if (c === '#' && (i === 0 || /\s/.test(line[i - 1]!))) return line.slice(0, i).trimEnd(); } return line; };
 const toStrs = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
 const splitKV = (s: string): [string, string] | null => { const i = s.indexOf(':'); return i < 0 ? null : [unquote(s.slice(0, i)), s.slice(i + 1).trim()]; };
 const matchesForbid = (spec: string, pat: string): boolean => !pat ? false : pat.includes('*') || pat.includes('?') ? globMatches(pat, spec) || globMatches(pat.replace(/\*+/g, '**'), spec) : spec.includes(pat);
@@ -61,15 +61,18 @@ export const findArchManifestPath = (repoRoot: string): string | null =>
   ['arch-manifest.yaml', 'arch-manifest.yml'].map((f) => join(repoRoot, '.berrycode', f)).find(existsSync) ?? null;
 
 export function parseArchManifest(raw: string): ArchManifest {
-  const trimmed = raw.trim();
-  if (!trimmed) return { layers: [], canonicalOwners: {}, publicApi: {} };
+  const trimmed = raw.trim(), empty: ArchManifest = { layers: [], canonicalOwners: {}, publicApi: {} };
+  if (!trimmed) return empty;
   if (trimmed.startsWith('{')) {
-    const o = JSON.parse(trimmed) as Record<string, unknown>, rl = o.layers;
+    const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+    let o: unknown; try { o = JSON.parse(trimmed); } catch { return empty; }
+    if (!isObj(o)) return empty;
+    const rl = o.layers, co = o.canonicalOwners ?? o.canonical_owners, pa = o.publicApi ?? o.public_api;
     const toL = (name: string, x: Record<string, unknown>): ArchLayerRule => ({ name, globs: toStrs(x.globs), forbidImports: toStrs(x.forbidImports ?? x.forbid_imports) });
-    const layers = Array.isArray(rl) ? rl.map((r) => toL(String((r as Record<string, unknown>).name ?? ''), r as Record<string, unknown>))
-      : rl && typeof rl === 'object' ? Object.entries(rl as Record<string, Record<string, unknown>>).map(([n, x]) => toL(n, x)) : [];
-    const canonicalOwners = Object.fromEntries(Object.entries((o.canonicalOwners ?? o.canonical_owners ?? {}) as Record<string, unknown>).map(([k, v]) => [k, String(v)]));
-    const publicApi = Object.fromEntries(Object.entries((o.publicApi ?? o.public_api ?? {}) as Record<string, unknown>).map(([k, v]) => [k, toStrs(v)]));
+    const layers = Array.isArray(rl) ? rl.filter(isObj).map((r) => toL(String(r.name ?? ''), r))
+      : isObj(rl) ? Object.entries(rl).filter(([, x]) => isObj(x)).map(([n, x]) => toL(n, x as Record<string, unknown>)) : [];
+    const canonicalOwners = isObj(co) ? Object.fromEntries(Object.entries(co).map(([k, v]) => [k, String(v)])) : {};
+    const publicApi = isObj(pa) ? Object.fromEntries(Object.entries(pa).map(([k, v]) => [k, toStrs(v)])) : {};
     return { layers, canonicalOwners, publicApi };
   }
   const layers: MutableLayer[] = [], canonicalOwners: Record<string, string> = {}, publicApi: Record<string, string[]> = {};

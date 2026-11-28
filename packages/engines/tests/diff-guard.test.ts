@@ -501,5 +501,14 @@ describe('runDiffGuard (Rung 1)', () => {
         { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'tests/test_hash.py', line: 2 },
       ]);
     });
+
+    it('REDOS-04 & REDOS-05: handles long whitespace after Python except in < 20ms without polynomial backtracking', () => {
+      const diffText = `--- a/foo.py\n+++ b/foo.py\n@@ -1,0 +1,1 @@\n+except${' '.repeat(1500)}\n`;
+      const start = performance.now();
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['foo.py'], diffText });
+      expect(performance.now() - start).toBeLessThan(20);
+      expect(report.ok).toBe(true);
+      expect(report.findings).toEqual([]);
+    });
   });
 });

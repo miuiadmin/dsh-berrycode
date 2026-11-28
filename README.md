@@ -79,8 +79,9 @@ node examples/run-security-gauntlet-demo.mjs
 node examples/run-amend-flaky-demo.mjs
 node examples/run-storage-resilience-demo.mjs
 node examples/run-subagent-steering-demo.mjs
+node examples/run-fuzz-and-dock-demo.mjs
 
-# 或一键顺序运行全部 8 个示例
+# 或一键顺序运行全部 9 个示例
 pnpm run demo:all
 ```
 
@@ -92,7 +93,8 @@ pnpm run demo:all
 - [`examples/run-amend-flaky-demo.mjs`](./examples/run-amend-flaky-demo.mjs)：演示运行期 `/berry amend` 人类独占修订（含 A3 `amendment` 门禁、取消在途子代理与物理清理 `dep_index`）、2 探针 Flaky 鉴伪（`SUSPECTED_FLAKE` 不耗 `retry_rung` 隔离记债对比 `FLAKY_REGRESSION` 触发 `FIX_RACE`）、HMR 重启跨会话恢复 `last_failure_sig` 实现 R0 直跳 R2 派发 `frontier` 正交子代理，以及 `/berry retire-debt <noteId>` 人类授权清债与 P1–P4 结案。
 - [`examples/run-storage-resilience-demo.mjs`](./examples/run-storage-resilience-demo.mjs)：演示五阶段仓外存储韧性与防篡改控制面——`0700` 目录 / `0600` 文件的仓外 `state.db`、FTS5 台账检索与 SHA-256 不可变事件链校验（`verifyEventHashChain`），`v1` 至 `v5` 无损在线迁移（含 WAL 检查点、`0600` 权限 `.bak` 自动裁剪至 `<= 3` 份、`PRAGMA foreign_key_check` 零违例与 100% 行保留），`user_version = 99` 前向兼容拒绝（`SCHEMA_VERSION_TOO_NEW` 且文件逐字节不变），带外 `DatabaseSync` 篡改与 inode 替换触发 RAM 三元组哨兵失败关闭（`CONTROL_PLANE_TAMPERED`），以及编译态 CLI `status`、`debt` 与 `export --json` 在健康库返回退出码 `0`、在篡改或损坏库失败关闭返回退出码 `1`。
 - `node examples/run-subagent-steering-demo.mjs`：演示 T3 UltraCode 子代理派发、运行期纠偏引导（steering）与上下文预热闭环。
-- `pnpm run demo:all`：按顺序一键执行上述全部 8 个可运行示例。
+- [`examples/run-fuzz-and-dock-demo.mjs`](./examples/run-fuzz-and-dock-demo.mjs)：演示 200 组确定性随机对抗 Fuzz 压测（覆盖 `compileCapsule` 字节上限、`sha256Hex` 差分一致性、`runDiffGuard`、`redactSensitiveText`、`evaluateWrite` 与 `evaluateShell`，零崩溃且 100% 字节合规）与编译态浏览器 Dock 客户端（`packages/dsh-host/lib/client.js`）全 7 态单行投影走查（`T0`、`T1`、`T2 SCOPING`、`T3 EXECUTING`、`VERIFYING` 含 `assessDue`、`PAUSED` 含 XSS/ANSI 净化与 `IDLE`）及斜杠命令回派验证。
+- `pnpm run demo:all`：按顺序一键执行上述全部 9 个可运行示例。
 
 ## 当前阶段
 

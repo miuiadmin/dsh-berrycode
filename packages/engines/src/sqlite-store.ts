@@ -104,7 +104,7 @@ const optNum = (v: unknown): number | null => (v === null || v === undefined ? n
 const parseArr = (raw: unknown): readonly string[] => { const p: unknown = JSON.parse(String(raw ?? '[]')); return Array.isArray(p) ? p.map(String) : []; };
 const toSnake = (key: string): string => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 const sanitizeFtsQuery = (query: string): string | null => {
-  const toks = query.replace(/["'`]/g, ' ').split(/\s+/).filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t));
+  const toks = query.replace(/[\x00-\x1f"'`]/g, ' ').split(/\s+/).filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t));
   return toks.length === 0 ? null : toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
 };
 const matchesScopePrefix = (noteScope: string, scopePath: string): boolean => {

@@ -18,11 +18,11 @@ const DEFAULT_SECURITY_PATH_RE = /(?:auth|crypto|payment|firewall|fsm|guard|perm
 const HUNK_HEADER_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const DIFF_GIT_RE = /^diff --git (?:"?a\/.+?"?) (?:"?b\/(.+?)"?)$/;
 
-const SINGLE_EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|^\s*except(?:\s+[^:#]+)?\s*:\s*pass\s*$/;
+const SINGLE_EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|^\s*except(?:\s*|\s+[^\s:#][^:#]*):\s*pass\s*$/;
 const CATCH_WITH_COMMENT_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\/\*[\s*]*[^\s*/](?:[^*]|\*(?!\/))*\*\/\s*\}/;
 const OPEN_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*$/;
 const CLOSE_BRACE_RE = /^\s*\}(?:\s*(?:finally\b|;))?\s*$/;
-const PY_OPEN_EXCEPT_RE = /^(\s*)except(?:\s+[^:#]+)?\s*:\s*$/;
+const PY_OPEN_EXCEPT_RE = /^(\s*)except(?:\s*|\s+[^\s:#][^:#]*):\s*$/;
 const PY_PASS_RE = /^(\s*)pass\s*$/;
 
 const JUSTIFICATION_RE = /(?:\b(?:reason|berry-allow)\s*:\s*[^*\s/]|\s--\s+[^*\s/])/i;

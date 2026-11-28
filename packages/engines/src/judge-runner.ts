@@ -299,14 +299,17 @@ export function collectV8Coverage(v8Dir: string, repoRoot: string): CoverageSumm
   if (!existsSync(v8Dir)) return { coveredPaths: [], lineRate: null };
   const absRoot = safeReal(repoRoot); const covered = new Set<string>(); let totalBytes = 0; let coveredBytes = 0;
   for (const name of readdirSync(v8Dir).filter((n) => n.endsWith('.json'))) {
-    let parsed: { result?: { url?: string; functions?: { ranges?: { startOffset: number; endOffset: number; count: number }[] }[] }[] };
-    try { parsed = JSON.parse(readFileSync(join(v8Dir, name), 'utf8')) as typeof parsed; } catch { continue; }
-    for (const sc of parsed.result ?? []) {
-      if (!sc.url?.startsWith('file://')) continue;
-      let fp: string; try { fp = safeReal(fileURLToPath(sc.url)); } catch { continue; }
+    let parsed: unknown; try { parsed = JSON.parse(readFileSync(join(v8Dir, name), 'utf8')); } catch { continue; }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as { result?: unknown }).result)) continue;
+    for (const sc of (parsed as { result: unknown[] }).result) {
+      if (!sc || typeof sc !== 'object') continue;
+      const { url, functions } = sc as { url?: unknown; functions?: unknown };
+      if (typeof url !== 'string' || !url.startsWith('file://') || !Array.isArray(functions)) continue;
+      let fp: string; try { fp = safeReal(fileURLToPath(url)); } catch { continue; }
       const rel = isInsideRoot(fp, absRoot) ? normPath(relative(absRoot, fp)) : '';
       if (!rel || rel.startsWith('node_modules/') || rel.startsWith('.git/')) continue;
-      const ranges = (sc.functions ?? []).flatMap((fn) => fn.ranges ?? []).filter((r) => r.endOffset > r.startOffset);
+      const ranges = functions.flatMap((fn) => (fn && typeof fn === 'object' && Array.isArray((fn as { ranges?: unknown }).ranges) ? (fn as { ranges: unknown[] }).ranges : []))
+        .filter((r): r is { startOffset: number; endOffset: number; count: number } => Boolean(r && typeof r === 'object' && typeof (r as { startOffset?: unknown }).startOffset === 'number' && typeof (r as { endOffset?: unknown }).endOffset === 'number' && typeof (r as { count?: unknown }).count === 'number' && (r as { endOffset: number }).endOffset > (r as { startOffset: number }).startOffset));
       if (ranges.length === 0) continue;
       const pts = [...new Set(ranges.flatMap((r) => [r.startOffset, r.endOffset]))].sort((a, b) => a - b);
       let sTotal = 0; let sHit = 0;

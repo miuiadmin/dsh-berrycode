@@ -604,4 +604,21 @@ describe('sqlite-store', () => {
     const [u2] = s2.runInShortTx((tx) => tx.listUnits('run-dc13'));
     expect(u2?.lastFailureSig).toBe('sig-abc');
   });
+
+  it('CRASH-01: strips NUL bytes and ASCII control characters in searchLedgerNotes in < 20ms without SQLite error', () => {
+    const store = trackStore(SqliteStateStore.open({ dbPath: ':memory:' }));
+    store.upsertLedgerNote('/repo', {
+      noteId: 'N-nul', kind: 'decision', scopePath: 'src', title: 'hello world',
+      summary: 'safe fts entry', ceiling: null, dueAt: null, maxFileLoc: null, upgradePlan: null, status: 'active',
+    });
+
+    const start = performance.now();
+    const res1 = store.searchLedgerNotes('hello\0world');
+    const res2 = store.searchLedgerNotes('a\0');
+    const res3 = store.searchLedgerNotes('\x00\x07\x1f');
+    expect(performance.now() - start).toBeLessThan(20);
+    expect(res1.map((n) => n.noteId)).toEqual(['N-nul']);
+    expect(res2).toEqual([]);
+    expect(res3).toEqual([]);
+  });
 });

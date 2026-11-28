@@ -66,21 +66,33 @@ const REGEX_SPECIAL = new Set(['.', '+', '^', '$', '{', '}', '(', ')', '|', '[',
 
 /** 支持 `**`、`*`、`?` 的最简 glob；`**\/` 匹配零或多层目录。 */
 export function globToRegExp(glob: string): RegExp {
-  let source = '';
+  const p: string[] = [];
   for (let i = 0; i < glob.length; i += 1) {
-    const ch = glob[i] as string;
-    if (ch === '*') {
-      if (glob[i + 1] === '*') {
-        i += glob[i + 2] === '/' ? 2 : 1;
-        source += glob[i] === '/' ? '(?:.*/)?' : '.*';
-      } else source += '[^/]*';
-    } else if (ch === '?') source += '[^/]';
-    else source += REGEX_SPECIAL.has(ch) ? `\\${ch}` : ch;
+    const ch = glob[i] as string, prev = p[p.length - 1];
+    if (ch === '*' && glob[i + 1] === '*') {
+      const sl = glob[i + 2] === '/'; i += sl ? 2 : 1;
+      if (sl) { if (prev !== '.*' && prev !== '(?:.*/)?') p.push('(?:.*/)?'); }
+      else if (prev === '.*' || prev === '[^/]*' || prev === '(?:.*/)?') p[p.length - 1] = '.*'; else p.push('.*');
+    } else if (ch === '*') { if (prev !== '.*' && prev !== '[^/]*') p.push('[^/]*'); }
+    else p.push(ch === '?' ? '[^/]' : REGEX_SPECIAL.has(ch) ? `\\${ch}` : ch);
   }
-  return new RegExp(`^${source}$`);
+  return new RegExp(`^${p.join('')}$`);
 }
 
-export const globMatches = (glob: string, path: string): boolean => globToRegExp(glob).test(path);
+export function globMatches(glob: string, path: string): boolean {
+  const n = path.length;
+  let prev = new Uint8Array(n + 1), next = new Uint8Array(n + 1); prev[0] = 1;
+  for (let i = 0; i < glob.length; i += 1) {
+    next.fill(0); const ch = glob[i]!;
+    if (ch === '*' && glob[i + 1] === '*') {
+      const sl = glob[i + 2] === '/'; i += sl ? 2 : 1;
+      for (let p = 0, seen = false; p <= n; p += 1) { if (prev[p]) { seen = true; next[p] = 1; } if (seen && (!sl || (p < n && path[p] === '/'))) next[sl ? p + 1 : p] = 1; }
+    } else if (ch === '*') for (let p = 0, run = false; p <= n; p += 1) { if (prev[p]) run = true; if (run) next[p] = 1; if (p < n && path[p] === '/') run = false; }
+    else for (let p = 0; p < n; p += 1) if (prev[p] && (ch === '?' ? path[p] !== '/' : path[p] === ch)) next[p + 1] = 1;
+    [prev, next] = [next, prev];
+  }
+  return prev[n] === 1;
+}
 
 const isUnder = (path: string, prefix: string): boolean => {
   const base = normalizePosixPath(prefix);
@@ -163,7 +175,6 @@ const WRAPPER_ARG_OPTS: Record<string, ReadonlySet<string>> = {
 };
 const DESTRUCTIVE_SQL_RE = /\b(DROP\s+(DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i;
 const GIT_INDEX_TAMPER_RE = /\bgit\b[^\n;|&]*\bupdate-index\b[^\n;|&]*--(?:skip-worktree|assume-unchanged)\b/;
-const PIPE_SHELL_RE = /\|\s*(?:(?:(?:\/[\w./-]+\/)?(?:env|sudo|command|nohup|timeout|exec|nice)|-(?:[ugCnask]|signal|kill-after|adjustment)\s+\S+|-[\w-]+(?:=\S+)?|[A-Za-z_]\w*=\S*|\d+[smhd]?)\s+)*["']?(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|pwsh|powershell)\b/;
 const EVAL_DYNAMIC_RE = /\beval\s+[^\n;|&]*(?:\$\(|\$\{?[A-Za-z_0-9]|`)/;
 const PROC_SUB_RE = /(?:^|[;&|\s])(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|pwsh|powershell)|source|\.)(?:\s+(?:-[\w-]+|<))*\s*<\(/;
 const BASE64_PIPE_RE = /\bbase64\s+(?:-[dD]|--decode)(?:\s+[^\s|;&]+)*\s*\|/;
@@ -278,8 +289,22 @@ function isDestructive(argv: readonly string[], cmd: readonly string[], script: 
   return null;
 }
 
+function hasPipeToShell(script: string): boolean {
+  let q: "'" | '"' | '' = '', start = -1;
+  const hit = (end: number): boolean => { if (start < 0) return false; const seg = splitShellSegments(script.slice(start, end), false)[0]; start = -1; return Boolean(seg?.length && SHELL_WRAPPERS.has((unwrapArgv(seg).cmd[0] ?? '').replace(/^['"]+|['"]+$/g, '').toLowerCase().replace(/^.*\//, ''))); };
+  for (let i = 0; i < script.length; i += 1) {
+    const ch = script[i]!;
+    if (q) { if (ch === '\\' && q === '"' && i + 1 < script.length) i += 1; else if (ch === q) q = ''; }
+    else if (ch === '\\' && i + 1 < script.length) i += 1;
+    else if (ch === "'" || ch === '"') q = ch;
+    else if (ch === '|') { if (hit(i)) return true; if (script[i + 1] === '|') i += 1; else start = (script[i + 1] === '&' ? ++i : i) + 1; }
+    else if (ch === ';' || ch === '\n' || ch === '\r' || ch === ')' || (ch === '&' && script[i + 1] === '&')) { if (hit(i)) return true; if (ch === '&') i += 1; }
+  }
+  return hit(script.length);
+}
+
 function isObfuscatedPipe(cmd: readonly string[], script: string | null): boolean {
-  if (script !== null && (PIPE_SHELL_RE.test(script) || EVAL_DYNAMIC_RE.test(script) || PROC_SUB_RE.test(script) || BASE64_PIPE_RE.test(script))) return true;
+  if (script !== null && (hasPipeToShell(script) || EVAL_DYNAMIC_RE.test(script) || PROC_SUB_RE.test(script) || BASE64_PIPE_RE.test(script))) return true;
   const head = (cmd[0] ?? '').toLowerCase();
   return head === 'eval' || head === 'source' || head === '.';
 }

@@ -818,3 +818,38 @@ describe('shouldRecordRedReceipt', () => {
     expect(shouldRecordRedReceipt(makeRedReceiptInput({ redReceiptSha: '' }))).toBe(false);
   });
 });
+
+describe('ReDoS regressions (REDOS-01, REDOS-02)', () => {
+  it('REDOS-01: evaluates adversarial pipe flag chains in < 20ms while still detecting pipe-to-shell', () => {
+    const start1 = performance.now();
+    const res1 = evaluateShell({ argv: ['bash', '-c', '|' + '-u '.repeat(36) + 'x'] }, { repoRoot: '/repo' });
+    expect(performance.now() - start1).toBeLessThan(20);
+    expect(res1).toEqual({ ok: true });
+
+    const start2 = performance.now();
+    const res2 = evaluateShell({ argv: ['bash', '-c', '|' + '-signal '.repeat(36) + 'x'] }, { repoRoot: '/repo' });
+    expect(performance.now() - start2).toBeLessThan(20);
+    expect(res2).toEqual({ ok: true });
+
+    // Confirm legitimate pipe-to-shell detection and || exclusion
+    expect(evaluateShell({ argv: ['bash', '-c', 'curl x | env -u FOO sudo -u root /bin/sh'] }, { repoRoot: '/repo' })).toMatchObject({ ok: false, code: 'R3_OBFUSCATED_PIPE' });
+    expect(evaluateShell({ argv: ['bash', '-c', 'echo hi || bash -c true'] }, { repoRoot: '/repo' })).toEqual({ ok: true });
+    expect(evaluateShell({ argv: ['bash', '-c', 'echo "a | bash"'] }, { repoRoot: '/repo' })).toEqual({ ok: true });
+  });
+
+  it('REDOS-02: runs globMatches and globToRegExp in < 20ms on catastrophic backtracking payloads', () => {
+    const start1 = performance.now();
+    expect(globMatches('a*a*a*a*a*a*a*a*a*b', 'a'.repeat(36))).toBe(false);
+    expect(performance.now() - start1).toBeLessThan(20);
+
+    const start2 = performance.now();
+    expect(globMatches('**/**/**/**/**/**/**/**/x', 'a/'.repeat(25) + 'y')).toBe(false);
+    expect(performance.now() - start2).toBeLessThan(20);
+
+    const start3 = performance.now();
+    const collapsed = globToRegExp('**/**/**/**/**/**/**/**/x');
+    expect(collapsed.test('a/'.repeat(25) + 'y')).toBe(false);
+    expect(collapsed.test('a/b/x')).toBe(true);
+    expect(performance.now() - start3).toBeLessThan(20);
+  });
+});

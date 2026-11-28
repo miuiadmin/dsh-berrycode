@@ -303,4 +303,26 @@ describe('runArchFitnessCheck & runNativeAnalyzers opt-in behavior', () => {
       ['packages/core/src/d.jsx', 2, 'Layer core forbids import "node:url"'],
     ]);
   });
+
+  it('REDOS-03 & CRASH-02: handles unclosed quotes with backslashes in < 20ms and malformed/null JSON manifests without throwing', () => {
+    const startDouble = performance.now();
+    const resDouble = parseArchManifest('layers:\n  - name: "' + '\\'.repeat(42));
+    expect(performance.now() - startDouble).toBeLessThan(20);
+    expect(resDouble.layers).toHaveLength(1);
+
+    const startSingle = performance.now();
+    const resSingle = parseArchManifest("layers:\n  - name: '" + '\\'.repeat(42));
+    expect(performance.now() - startSingle).toBeLessThan(20);
+    expect(resSingle.layers).toHaveLength(1);
+
+    const startCrash = performance.now();
+    expect(parseArchManifest('{ layers: [] }')).toEqual({ layers: [], canonicalOwners: {}, publicApi: {} });
+    expect(parseArchManifest('{"layers":[null, 123, []]}')).toEqual({ layers: [], canonicalOwners: {}, publicApi: {} });
+    expect(parseArchManifest('{"layers":{"a":null},"canonicalOwners":null,"publicApi":null}')).toEqual({
+      layers: [],
+      canonicalOwners: {},
+      publicApi: {},
+    });
+    expect(performance.now() - startCrash).toBeLessThan(20);
+  });
 });
