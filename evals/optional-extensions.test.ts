@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -280,5 +280,99 @@ describe('official optional extensions (outside 7,200 LOC core budget)', () => {
     expect(service.getVerifiers()).toEqual([]);
     expect(service.getWorkspaceSlot()).toBeNull();
     expect(cockpit.getSidebarDrawer('sess-ext').visible).toBe(false);
+  });
+
+  it('dsh-berrycode-mutator enforces strict repo containment and cleans up temp sandbox on failure', async () => {
+    const outer = makeTempDir('berry-ext-mut-outer-');
+    const repoRoot = join(outer, 'repo');
+    mkdirSync(repoRoot, { recursive: true });
+    const outsideFile = join(outer, 'secret.mjs');
+    const outsideOrig = 'export const check = (n) => n >= 10;\n';
+    writeFileSync(outsideFile, outsideOrig, 'utf8');
+    writeFileSync(join(repoRoot, 'guard.mjs'), 'export const ok = (x) => x >= 1;\n', 'utf8');
+    symlinkSync(outsideFile, join(repoRoot, 'escape-link.mjs'));
+    symlinkSync(outer, join(repoRoot, 'escape-dir'));
+
+    const baseInput = {
+      repoRoot,
+      oracleId: 'O-MUT-CONTAIN',
+      kind: 'unit' as const,
+      argv: [process.execPath, '-e', 'process.exit(1)'],
+      timeoutTier: 'fast_30s' as const,
+      lockedClosureHashes: {},
+      candidateTreeDigest: 'digest-contain',
+    };
+
+    for (const badTarget of ['../secret.mjs', outsideFile, 'escape-link.mjs', 'escape-dir/secret.mjs']) {
+      const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: [badTarget] });
+      const res = await verifier.verify(baseInput);
+      expect(res.ok).toBe(false);
+      expect(res.errorCode).toBe('FIREWALL_BLOCKED');
+      expect(readFileSync(outsideFile, 'utf8')).toBe(outsideOrig);
+    }
+
+    // Temp sandbox directory is removed even when verification runs and completes or aborts
+    const before = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-')));
+    const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'] });
+    const aborted = await verifier.verify(baseInput, { aborted: true });
+    expect(aborted.skippedCount).toBe(1);
+    const after = readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-') && !before.has(f));
+    expect(after).toEqual([]);
+  });
+
+  it('dsh-berrycode-parallel blocks symlink escape in integrateSlot and cleans up temp worktrees on error and cleanupAll', async () => {
+    const outer = makeTempDir('berry-ext-par-outer-');
+    const repoRoot = join(outer, 'repo');
+    const baseDir = join(outer, 'slots');
+    mkdirSync(repoRoot, { recursive: true });
+    mkdirSync(baseDir, { recursive: true });
+    initGitRepo(repoRoot);
+
+    const outsideSecret = join(outer, 'outside-secret.txt');
+    writeFileSync(outsideSecret, 'TOP_SECRET\n', 'utf8');
+
+    const slotPort = parallelPlugin.createParallelWorkspaceSlot({ repoRoot, baseDir });
+    const slot = await slotPort.acquireSlot('run-par', 'U-sym');
+    // Symlink inside slot pointing outside slot/repo must be rejected without copying
+    symlinkSync(outsideSecret, join(slot.slotPath, 'src/leak.txt'));
+    const blocked = await slotPort.integrateSlot(slot.slotPath, async () => true);
+    expect(blocked).toEqual({ ok: false });
+    expect(existsSync(join(repoRoot, 'src/leak.txt'))).toBe(false);
+    rmSync(join(slot.slotPath, 'src/leak.txt'), { force: true });
+
+    // Symlink destination in repoRoot pointing outside repo must be rejected without overwriting target
+    symlinkSync(outsideSecret, join(repoRoot, 'src/dst-link.txt'));
+    writeFileSync(join(slot.slotPath, 'src/dst-link.txt'), 'OVERWRITTEN\n', 'utf8');
+    expect(await slotPort.integrateSlot(slot.slotPath, async () => true)).toEqual({ ok: false });
+    expect(readFileSync(outsideSecret, 'utf8')).toBe('TOP_SECRET\n');
+    rmSync(join(repoRoot, 'src/dst-link.txt'), { force: true });
+    rmSync(join(slot.slotPath, 'src/dst-link.txt'), { force: true });
+
+    // cleanupAll removes temp slot dirs AND prunes git worktree metadata
+    slotPort.cleanupAll();
+    expect(existsSync(slot.slotPath)).toBe(false);
+    const worktreesDir = join(repoRoot, '.git', 'worktrees');
+    expect(existsSync(worktreesDir) ? readdirSync(worktreesDir) : []).toEqual([]);
+
+    // acquireSlot cleans up temp berry-slot-* dir when repoRoot is invalid
+    const badBase = join(outer, 'bad-slots');
+    mkdirSync(badBase, { recursive: true });
+    const badPort = parallelPlugin.createParallelWorkspaceSlot({ repoRoot: join(outer, 'nonexistent'), baseDir: badBase });
+    await expect(badPort.acquireSlot('run-err', 'U-err')).rejects.toThrow();
+    expect(readdirSync(badBase)).toEqual([]);
+  });
+
+  it('dsh-berrycode-cockpit rejects mismatched path, clamps percent, and strips control chars in badge', () => {
+    const repoRoot = makeTempDir('berry-ext-cockpit-edge-');
+    const { service } = createHostHarness(repoRoot);
+    const cockpit = cockpitPlugin.apply({ berrycode: service });
+    expect(cockpit.handleStatusRequest({ method: 'GET', path: '/api/other', query: { sessionId: 'sess-ext' } }).status).toBe(404);
+    const drawer = cockpitPlugin.buildSidebarDrawer('sess-ext', {
+      runId: 'r1', tier: 2, state: 'PAUSED', outcome: null, objectiveRevision: 1, workspaceTreeEpoch: 1,
+      activeUnitId: 'U1', provenReqs: 5, totalReqs: 3, staleOracles: 0, pauseReason: 'BAD\nREASON\x00',
+    });
+    expect(drawer.progress.percent).toBe(100);
+    expect(drawer.badge).toBe('T2 · PAUSED (BAD REASON)');
+    cockpit.dispose();
   });
 });

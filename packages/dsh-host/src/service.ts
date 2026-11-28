@@ -14,7 +14,7 @@ import { ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/eng
 export type ChildGuardPolicy = 'readonly' | 'r1_r4';
 export interface SessionRunBinding { readonly runId: string; readonly workspaceRoot: string; readonly tier: RunTier; readonly latchedTools: readonly string[]; }
 export interface HumanAmendToken { readonly token: string; readonly issuedAt: number; readonly note: string; }
-export interface PreflightReceipt { readonly runId: string; readonly workflowId: string; readonly blockingQuestionCount: number; readonly completedAt: number; }
+export interface PreflightReceipt { readonly runId: string; readonly workflowId: string; readonly blockingQuestionCount: number; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly completedAt: number; }
 export interface ClarificationAnswer { readonly questionId: string; readonly answer: string; }
 export interface BerrycodeRuntimeStateOptions { readonly ablated?: boolean; readonly now?: () => number; }
 
@@ -65,21 +65,14 @@ export class BerrycodeRuntimeState {
   }
 
   /** 单次消费人类修订令牌：存在则删除并返回 true，否则返回 false。 */
-  consumeHumanAmendToken(runId: string): boolean {
-    return this.pendingHumanAmendTokens.delete(runId);
-  }
-
-  hasHumanAmendToken(runId: string): boolean {
-    return this.pendingHumanAmendTokens.has(runId);
-  }
+  consumeHumanAmendToken(runId: string): boolean { return this.pendingHumanAmendTokens.delete(runId); }
+  hasHumanAmendToken(runId: string): boolean { return this.pendingHumanAmendTokens.has(runId); }
 
   /** 为会话单向锁存 Run 与工具面：显式清除前不可中途改写已锁存工具集。 */
   latchSessionRun(sessionId: string, runId: string, workspaceRoot: string, tier: RunTier): SessionRunBinding {
     const existing = this.sessionToRun.get(sessionId);
     if (existing) return existing;
-    const binding: SessionRunBinding = Object.freeze({
-      runId, workspaceRoot, tier, latchedTools: latchedToolsForTier(tier),
-    });
+    const binding: SessionRunBinding = Object.freeze({ runId, workspaceRoot, tier, latchedTools: latchedToolsForTier(tier) });
     this.sessionToRun.set(sessionId, binding);
     return binding;
   }
@@ -100,9 +93,7 @@ export class BerrycodeRuntimeState {
     return true;
   }
 
-  getLatchedTools(sessionId: string): readonly string[] {
-    return this.sessionToRun.get(sessionId)?.latchedTools ?? EMPTY_TOOLS;
-  }
+  getLatchedTools(sessionId: string): readonly string[] { return this.sessionToRun.get(sessionId)?.latchedTools ?? EMPTY_TOOLS; }
 
   /** 沿子代理会话链向上溯源至根会话（cycle-safe）。 */
   resolveRootSession(sessionId: string): string {
@@ -118,12 +109,7 @@ export class BerrycodeRuntimeState {
   }
 
   /** 关闭并清空所有已打开的仓外 SQLite 句柄。 */
-  disposeAllStores(): void {
-    for (const store of this.stores.values()) {
-      try { store.close(); } catch { /* already closed */ }
-    }
-    this.stores.clear();
-  }
+  disposeAllStores(): void { for (const s of this.stores.values()) { try { s.close(); } catch { /* closed */ } } this.stores.clear(); }
 }
 
 function registerById<T extends { readonly id: string }>(map: Map<string, T>, ext: T): () => void {
@@ -139,9 +125,7 @@ export class BerrycodeServiceImpl implements BerrycodeService {
   readonly #analyzers = new Map<string, BerrycodeAnalyzerExt>();
   readonly #workspaceSlots: WorkspaceSlotPort[] = [];
 
-  constructor(runtimeState: BerrycodeRuntimeState) {
-    this.#state = runtimeState;
-  }
+  constructor(runtimeState: BerrycodeRuntimeState) { this.#state = runtimeState; }
 
   registerGuard(ext: BerrycodeGuardExt): () => void { return registerById(this.#guards, ext); }
   registerVerifier(ext: BerrycodeVerifierExt): () => void { return registerById(this.#verifiers, ext); }

@@ -3,9 +3,9 @@
  * 通过 Cordis `inject = ['berrycode']` 注册至 BerrycodeService，绝不修改活工作树文件。
  */
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, extname, join, relative } from 'node:path';
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   BerrycodeService, BerrycodeVerifierExt, CancelSignal, InPlaceOracleInput, OracleExecutionReceipt,
 } from '../../../packages/core/src/ports.js';
@@ -49,30 +49,68 @@ export function generateGuardMutants(filePath: string, source: string, maxMutant
   return out;
 }
 
-function discoverTargets(repoRoot: string, configured?: readonly string[]): string[] {
-  if (configured && configured.length > 0) return configured.filter((rel) => existsSync(join(repoRoot, rel)));
+const isWithin = (rootReal: string, target: string): boolean => target === rootReal || target.startsWith(`${rootReal}${sep}`);
+
+function resolveContainedFile(rootReal: string, rel: string): { readonly ok: true; readonly rel: string } | { readonly ok: false; readonly escaped: boolean } {
+  if (!rel || rel.includes('\0') || isAbsolute(rel)) return { ok: false, escaped: true };
+  const candidate = resolve(rootReal, rel);
+  const norm = relative(rootReal, candidate);
+  if (!norm || norm.startsWith('..') || isAbsolute(norm)) return { ok: false, escaped: true };
+  const parts = norm.split(sep);
+  if (parts.some((p) => p === '.git' || p === '..' || p === '')) return { ok: false, escaped: true };
+  let cur = rootReal;
+  for (const part of parts) {
+    cur = join(cur, part);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return { ok: false, escaped: true };
+    } catch (err) {
+      return { ok: false, escaped: (err as NodeJS.ErrnoException).code !== 'ENOENT' };
+    }
+  }
+  try {
+    const st = lstatSync(candidate);
+    if (!st.isFile()) return { ok: false, escaped: false };
+    if (!isWithin(rootReal, realpathSync(candidate))) return { ok: false, escaped: true };
+    return { ok: true, rel: norm.replace(/\\/g, '/') };
+  } catch (err) {
+    return { ok: false, escaped: (err as NodeJS.ErrnoException).code !== 'ENOENT' };
+  }
+}
+
+function discoverTargets(repoRootReal: string, configured?: readonly string[]): { readonly targets: string[]; readonly rejected: string[] } {
+  if (configured && configured.length > 0) {
+    const targets: string[] = [];
+    const rejected: string[] = [];
+    for (const rel of configured) {
+      const res = resolveContainedFile(repoRootReal, rel);
+      if (res.ok) targets.push(res.rel);
+      else if (res.escaped) rejected.push(rel);
+    }
+    return { targets, rejected };
+  }
   const found: string[] = [];
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') continue;
+      if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist' || entry.isSymbolicLink()) continue;
       const abs = join(dir, entry.name);
       if (entry.isDirectory()) walk(abs);
       else if (entry.isFile() && SOURCE_EXTS.has(extname(entry.name)) && !/\.(?:test|spec)\./.test(entry.name)) {
-        found.push(relative(repoRoot, abs).replace(/\\/g, '/'));
+        const res = resolveContainedFile(repoRootReal, relative(repoRootReal, abs));
+        if (res.ok) found.push(res.rel);
       }
     }
   };
-  walk(repoRoot);
-  return found;
+  walk(repoRootReal);
+  return { targets: found, rejected: [] };
 }
 
 function runCommand(argv: readonly string[], cwd: string, timeoutMs: number): Promise<number> {
   const [bin, ...args] = argv;
   if (!bin) return Promise.resolve(1);
-  return new Promise((resolve) => {
+  return new Promise((done) => {
     execFile(bin, args, { cwd, timeout: Math.max(100, timeoutMs), shell: false }, (err) => {
       const code = (err as NodeJS.ErrnoException | null)?.code;
-      resolve(err ? (typeof code === 'number' ? code : 1) : 0);
+      done(err ? (typeof code === 'number' ? code : 1) : 0);
     });
   });
 }
@@ -82,14 +120,24 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
     id: name,
     async verify(input: InPlaceOracleInput, signal?: CancelSignal): Promise<OracleExecutionReceipt> {
       const started = Date.now();
-      const budgetMs = Math.min(config.timeoutMs ?? FAST_30S_CAP_MS, FAST_30S_CAP_MS);
-      const targets = discoverTargets(input.repoRoot, config.targetPaths);
+      const budgetMs = Math.max(100, Math.min(config.timeoutMs ?? FAST_30S_CAP_MS, FAST_30S_CAP_MS));
+      const repoRootReal = realpathSync(resolve(input.repoRoot));
+      const { targets, rejected } = discoverTargets(repoRootReal, config.targetPaths);
+      if (rejected.length > 0) {
+        return {
+          oracleId: input.oracleId, ok: false, exitCode: 1, durationMs: Date.now() - started,
+          passedCount: 0, failedCount: rejected.length, skippedCount: 0,
+          failureCategory: 'ENV_INFRA', errorCode: 'FIREWALL_BLOCKED',
+          coveredPaths: [], v8DiffCoverage: null,
+          summary: `Rung 5 fast_30s mutator: rejected out-of-repo target(s): ${rejected.join(', ')}`,
+        };
+      }
       const originals = new Map<string, string>();
       const mutants: GuardMutant[] = [];
-      const limit = config.maxMutants ?? 6;
+      const limit = Math.max(0, Math.trunc(config.maxMutants ?? 6));
       for (const rel of targets) {
         if (mutants.length >= limit) break;
-        const src = readFileSync(join(input.repoRoot, rel), 'utf8');
+        const src = readFileSync(join(repoRootReal, rel), 'utf8');
         originals.set(rel, src);
         mutants.push(...generateGuardMutants(rel, src, limit - mutants.length));
       }
@@ -98,17 +146,26 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
       let skipped = 0;
       const survivors: string[] = [];
       try {
-        cpSync(input.repoRoot, sandboxDir, {
+        cpSync(repoRootReal, sandboxDir, {
           recursive: true,
-          filter: (src) => { const b = basename(src); return b !== '.git' && b !== 'node_modules'; },
+          filter: (src) => {
+            if (src === repoRootReal) return true;
+            const b = basename(src);
+            if (b === '.git' || b === 'node_modules') return false;
+            try { return !lstatSync(src).isSymbolicLink(); } catch { return false; }
+          },
         });
+        const sandboxReal = realpathSync(sandboxDir);
         for (const m of mutants) {
           const remaining = budgetMs - (Date.now() - started);
           if (signal?.aborted || remaining <= 50) { skipped += 1; continue; }
-          const targetAbs = join(sandboxDir, m.filePath);
+          const safeRes = resolveContainedFile(sandboxReal, m.filePath);
+          if (!safeRes.ok) throw new Error(`${name}: target escaped sandbox: ${m.filePath}`);
+          const targetAbs = join(sandboxReal, safeRes.rel);
           writeFileSync(targetAbs, m.mutatedSource, 'utf8');
-          const code = await runCommand(input.argv, sandboxDir, remaining);
-          writeFileSync(targetAbs, originals.get(m.filePath) ?? '', 'utf8');
+          let code = 1;
+          try { code = await runCommand(input.argv, sandboxReal, remaining); }
+          finally { writeFileSync(targetAbs, originals.get(m.filePath) ?? '', 'utf8'); }
           if (code === 0) survivors.push(`${m.filePath}:${m.line}(${m.operator} -> ${m.replacement})`);
           else killed += 1;
         }

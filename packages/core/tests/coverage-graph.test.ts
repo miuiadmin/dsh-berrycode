@@ -1061,6 +1061,13 @@ describe('sha256Hex, computeEventHash, verifyEventHashChain & computeGapSignatur
     }
   });
 
+  it('matches node:crypto SHA-256 on lone high/low and reversed surrogates (L0-14)', () => {
+    const malformed = ['\ud800', '\udbff', '\ud83dabc', 'prefix\ud800', '\ud83d\ud83d\ude80', '\udc00', 'a\udfffb', '\ude80\ud83d'];
+    for (const input of malformed) {
+      expect(sha256Hex(input)).toBe(nodeSha256(input));
+    }
+  });
+
   it('computes event hashes and verifies valid and tampered multi-event chains', () => {
     expect(GENESIS_HASH).toBe('0'.repeat(64));
 

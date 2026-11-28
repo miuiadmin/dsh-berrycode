@@ -11,6 +11,7 @@ import {
   type GitControlPlaneCheck, type GitRecoveryPlan, type PostDispatchReconcileInput,
   type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort,
 } from '@berrycode/core';
+import { recoverCrashNonDestructively } from './forensics.js';
 
 export interface ExecGitOptions { readonly timeoutMs?: number; readonly maxBuffer?: number; readonly env?: NodeJS.ProcessEnv; }
 export interface ExecGitResult { readonly stdout: string; readonly stderr: string; readonly exitCode: number; }
@@ -327,18 +328,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     return rolledBack.sort();
   }
 
-  async snapshotCrashAndRecover(repoRoot: string, runId: string): Promise<GitRecoveryPlan> {
-    const realRoot = realpathNearest(path.resolve(repoRoot)).resolved;
-    const preservedWipPaths = (await listDirtyPaths(realRoot)).map((d) => toRel(realRoot, d.path)).sort();
-    let crashRef: string | null = null;
-    const treeSha = (await execHardenedGit(realRoot, ['write-tree'])).stdout.trim();
-    if (HEX_OID_RE.test(treeSha)) {
-      const head = await execHardenedGit(realRoot, ['rev-parse', '--verify', 'HEAD']);
-      const headSha = head.exitCode === 0 ? head.stdout.trim() : null;
-      const commitSha = (await execHardenedGit(realRoot, ['-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local', 'commit-tree', treeSha, ...(headSha ? ['-p', headSha] : []), '-m', `berrycode crash snapshot (${runId})`])).stdout.trim();
-      const refName = `refs/berrycode/crash/${runId.replace(/[^A-Za-z0-9._-]/g, '_')}/${Date.now()}`;
-      if (HEX_OID_RE.test(commitSha) && (await execHardenedGit(realRoot, ['update-ref', refName, commitSha])).exitCode === 0) crashRef = refName;
-    }
-    return { runId, crashRef, clearedLocks: [], restoredPaths: [], preservedWipPaths, briefing: { runId, state: 'PAUSED', activeUnitId: null, crashRef, restoredPaths: [], preservedWipPaths, lastEventsSummary: [], redactedLogTail: '' } };
+  snapshotCrashAndRecover(repoRoot: string, runId: string): Promise<GitRecoveryPlan> {
+    return recoverCrashNonDestructively({ repoRoot, runId, state: 'PAUSED', activeUnitId: null, managedPaths: [] });
   }
 }

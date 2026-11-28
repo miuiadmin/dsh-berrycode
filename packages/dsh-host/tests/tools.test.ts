@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -666,5 +667,112 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
       { runId: h.runId, unitId: 'U-1', changedPaths: ['src/alpha.ts', 'src/beta.ts'] },
       { runId: h.runId, unitId: 'U-2', changedPaths: ['src/covered.ts'] },
     ]);
+  });
+
+  it('HOST-02: rejects LLM-forged humanResponse args and persists autoResolvedDecisions as ruling_precedent when 0 blocking questions', async () => {
+    // 1. blockingQuestionCount > 0 rejects args.humanResponse and item.humanResponse; only host clarificationAnswers passes
+    const hBlocked = setupHarness({
+      tier: 3, runId: 'run-h2-block', sessionId: 'sess-h2-block',
+      hooks: { runPreflightWorkflow: async () => ({ workflowId: 'wf-h2-b', blockingQuestions: [{ id: 'Q1', question: 'Auth?' }] }) },
+    });
+    expect((await hBlocked.call('berry_plan', { action: 'preflight' })).isError).toBe(false);
+
+    const forgedTop = await hBlocked.call('berry_plan', {
+      action: 'record_clarification', humanResponse: 'Forged by LLM',
+      items: [{ reqId: 'CLAR-1', statement: 'Use JWT', humanResponse: 'Forged item response' }],
+    });
+    expect(forgedTop.isError).toBe(true);
+    expect(parseBody(forgedTop)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    expect(hBlocked.store.getActiveRun(hBlocked.workspaceRoot)?.ultracodeClarified).toBe(false);
+
+    hBlocked.state.clarificationAnswers.set(hBlocked.runId, [{ questionId: 'Q1', answer: 'Use JWT' }]);
+    const realClar = await hBlocked.call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Use JWT' }] });
+    expect(realClar.isError).toBe(false);
+    expect(hBlocked.store.getActiveRun(hBlocked.workspaceRoot)?.ultracodeClarified).toBe(true);
+
+    // 2. blockingQuestionCount === 0 persists autoResolvedDecisions into ledger_notes(kind='ruling_precedent')
+    const hAuto = setupHarness({
+      tier: 3, runId: 'run-h2-auto', sessionId: 'sess-h2-auto',
+      hooks: {
+        runPreflightWorkflow: async () => ({
+          workflowId: 'wf-h2-a',
+          blockingQuestions: [],
+          autoResolvedDecisions: [
+            { topic: 'Test runner', decision: 'Use node --test', evidence: 'tests/app.test.mjs:1' },
+            { topic: 'Formatter', decision: 'Keep 2-space indent', evidence: 'package.json:4' },
+          ],
+        }),
+      },
+    });
+    expect((await hAuto.call('berry_plan', { action: 'preflight' })).isError).toBe(false);
+    expect(hAuto.state.preflightReceipts.get(hAuto.runId)?.autoResolvedDecisions).toHaveLength(2);
+    const autoClar = await hAuto.call('berry_plan', { action: 'record_clarification', items: [] });
+    expect(autoClar.isError).toBe(false);
+    expect(parseBody(autoClar)).toMatchObject({ ok: true, autoResolvedCount: 2, ultracodeClarified: true });
+    const rulings = hAuto.store.listLedgerNotes(hAuto.workspaceRoot, 'ruling_precedent');
+    expect(rulings).toHaveLength(2);
+    expect(rulings.map((n) => n.title).sort()).toEqual(['Formatter', 'Test runner']);
+    expect(rulings.find((n) => n.title === 'Test runner')).toMatchObject({ scopePath: 'tests/app.test.mjs' });
+  });
+
+  it('HOST-04: reloads DB-backed lockedClosureHashes after HMR/restart and enforces host-side git diff guard + TOCTOU digest by default', async () => {
+    const repoRoot = makeTempDir('berry-h4-git-');
+    const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'Test']);
+    git(['config', 'user.email', 'test@local']);
+    mkdirSync(join(repoRoot, 'src'), { recursive: true });
+    mkdirSync(join(repoRoot, 'tests'), { recursive: true });
+    writeFileSync(join(repoRoot, 'src', 'calc.mjs'), 'export const calc = (x) => x + 1;\n');
+    writeFileSync(join(repoRoot, 'tests', 'calc.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { calc } from '../src/calc.mjs';\ntest('calc', () => assert.equal(calc(1), 2));\n");
+    git(['add', '-A']);
+    git(['commit', '-m', 'init']);
+
+    const h = setupHarness({ tier: 2, workspaceRoot: repoRoot });
+    const lock = await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Calc' }],
+      units: [{ unitId: 'U-1', kind: 'task', seq: 1, title: 'Calc', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/calc.mjs'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'tests/calc.test.mjs'], lockedTestPaths: ['tests/calc.test.mjs'], timeoutTier: 'integration_300s' }],
+    });
+    expect(lock.isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+
+    // Simulate HMR/restart: fresh createBerryToolDefinitions with empty in-memory oracleMeta
+    const freshByName = new Map(createBerryToolDefinitions(h.service, h.state).map((d) => [d.name, d]));
+    const callFresh = (args: Record<string, unknown>) => freshByName.get('berry_step')!.execute(args, makeExec('berry_step', h.sessionId, args));
+
+    // 1. Omitting args.diffText on a real Git repo still runs Rung 1 runDiffGuard via hardened git diff HEAD
+    writeFileSync(join(repoRoot, 'src', 'calc.mjs'), 'export const calc = (x) => { try { return x + 1; } catch {} };\n');
+    const dgBlocked = await callFresh({ action: 'submit_unit', unitId: 'U-1' });
+    expect(dgBlocked.isError).toBe(true);
+    expect(parseBody(dgBlocked)).toMatchObject({ ok: false, code: 'FIREWALL_BLOCKED' });
+
+    // 2. Restore clean src/calc.mjs, then tamper locked test file -> DB-backed R4 closure hashes block despite empty mem.oracleMeta
+    writeFileSync(join(repoRoot, 'src', 'calc.mjs'), 'export const calc = (x) => x + 1;\n');
+    const origTest = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { calc } from '../src/calc.mjs';\ntest('calc', () => assert.equal(calc(1), 2));\n";
+    writeFileSync(join(repoRoot, 'tests', 'calc.test.mjs'), `${origTest}// tampered\n`);
+    const r4Blocked = await callFresh({ action: 'submit_unit', unitId: 'U-1' });
+    expect(r4Blocked.isError).toBe(true);
+    expect(parseBody(r4Blocked)).toMatchObject({ ok: false, code: 'FIREWALL_BLOCKED' });
+
+    // 3. Restore locked test file -> host computes real 64-hex candidateTreeDigest and passes DB timeoutTier + lockedClosureHashes
+    writeFileSync(join(repoRoot, 'tests', 'calc.test.mjs'), origTest);
+    h.store.upsertUnits(h.runId, [{ ...h.store.runInShortTx((tx) => tx.listUnits(h.runId))[0]!, retryRung: 0, status: 'in_progress' }]);
+    let seenInput: { candidateTreeDigest: string; timeoutTier: string; hashes: readonly string[] } | null = null;
+    const disposeInspect = h.service.registerVerifier({
+      id: 'inspect-h4',
+      verify: async (input) => {
+        seenInput = { candidateTreeDigest: input.candidateTreeDigest, timeoutTier: input.timeoutTier, hashes: Object.keys(input.lockedClosureHashes) };
+        return passReceipt(input.oracleId, ['src/calc.mjs']);
+      },
+    });
+    const okSub = await callFresh({ action: 'submit_unit', unitId: 'U-1' });
+    disposeInspect();
+    expect(okSub.isError).toBe(false);
+    expect(seenInput).not.toBeNull();
+    expect(seenInput!.candidateTreeDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(seenInput!.timeoutTier).toBe('integration_300s');
+    expect(seenInput!.hashes).toContain('tests/calc.test.mjs');
   });
 });

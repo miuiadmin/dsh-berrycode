@@ -5,7 +5,7 @@
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,7 @@ import {
   type AssessmentAuditReport, type AssessVerdict, type OracleRecord, type RequirementRecord,
 } from '@berrycode/core';
 import { runDiffGuard } from './diff-guard.js';
+import { exportFlightReport } from './flight-exporter.js';
 import { execHardenedGit, GitWorkspaceEngine, resolveSafePath } from './git-workspace.js';
 import { computeTestClosureHashes, runOracleInPlace } from './judge-runner.js';
 import { runNativeAnalyzers } from './native-analyzers.js';
@@ -293,16 +294,23 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
       const dst = join(dir, '.agents/tools/check-docs.mjs');
       mkdirSync(dirname(dst), { recursive: true });
       copyFileSync(checkDocsSrc, dst);
-      const exported = options.exportCuriaHook
-        ? await options.exportCuriaHook(dir)
-        : (() => {
-          const rel = '.agents/research/2026-11-28-selftest-flight-report.md';
-          writeFiles(dir, { [rel]: '# Selftest 飞行战报复盘\n\nType: evidence\nStatus: current\nUpdated: 2026-11-28\n\n一句话说明：验证 Curia 导出报告通过严格检查。\n\n## 摘要\n\n所有 12 腿校验在临时工作区完成，零活树写入。\n' });
-          return [rel];
-        })();
+      const exported = options.exportCuriaHook ? await options.exportCuriaHook(dir) : (() => {
+        const store = SqliteStateStore.open({ dbPath: ':memory:' });
+        try {
+          store.createRun({ runId: 'run-leg12', workspaceRoot: dir, ownerSessionId: 's1', ownerPid: process.pid, leaseMs: 60_000, tier: 2, originalObjective: 'Validate Curia export', baseCommitSha: 'a'.repeat(40) });
+          store.upsertRequirements('run-leg12', [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Curia export passes strict check', revisionIntroduced: 1 }]);
+          store.upsertUnits('run-leg12', [{ unitId: 'u1', parentId: null, kind: 'task', seq: 1, wave: 0, isSketch: false, title: 'Export Curia docs', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['.agents/**'], retryRung: 0, status: 'done', commitSha: 'b'.repeat(40) }]);
+          store.upsertOracles('run-leg12', [{ oracleId: 'ora-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], proofStatus: 'proven', dirtyEpoch: 1, provenEpoch: 1, lastExitCode: 0 }]);
+          store.runInShortTx((tx) => { tx.appendEvent('run-leg12', 'verification', JSON.stringify({ oracleId: 'ora-1', ok: true }), 'u1'); });
+          const res = exportFlightReport({ store, runId: 'run-leg12', exportDir: join(root, 'leg12-exports'), writeCuriaDir: join(dir, '.agents') });
+          assert(res.eventChainValid && res.curiaReportPath !== null && res.curiaNotePath !== null, 'exportFlightReport failed to emit both Curia files');
+          return [relative(dir, res.curiaReportPath), relative(dir, res.curiaNotePath)];
+        } finally { store.close(); }
+      })();
+      assert(exported.length > 0 && exported.every((p) => existsSync(resolve(dir, p))), 'exportCuria produced missing files');
       const report = await runAnalyzers(dir, exported);
       assert(report.ok && report.analyzersRun.includes('curia-docs') && report.findings.length === 0, `check-docs --strict failed: ${report.findings.map((f) => f.message).join('; ')}`);
-      return `curia-docs --strict passed (${exported.length} file)`;
+      return `curia-docs --strict passed (${exported.length} files)`;
     }));
 
     const passed = legs.filter((l) => l.ok).length;

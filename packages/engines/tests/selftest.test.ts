@@ -97,4 +97,20 @@ describe('packages/engines barrel exports & 12-leg selftest engine', () => {
     expect(leg11?.ok).toBe(false);
     expect(report.legs.filter((l) => !l.ok).map((l) => l.leg)).toEqual([11]);
   }, 30_000);
+
+  it('leg 12 invokes real exportFlightReport and validates both generated Curia files against check-docs --strict (ENG-22)', async () => {
+    let observedPaths: readonly string[] = [];
+    const report = await runBerrySelftest({
+      runNativeAnalyzersFn: async (repoRoot, changedPaths, opts) => {
+        observedPaths = [...changedPaths];
+        return runNativeAnalyzers(repoRoot, changedPaths, opts);
+      },
+    });
+
+    const leg12 = report.legs.find((l) => l.leg === 12);
+    expect(leg12?.ok, leg12?.detail).toBe(true);
+    expect(observedPaths).toHaveLength(2);
+    expect(observedPaths.some((p) => p.replace(/\\/g, '/').startsWith('.agents/research/'))).toBe(true);
+    expect(observedPaths.some((p) => p.replace(/\\/g, '/').startsWith('.agents/notes/implemented/'))).toBe(true);
+  }, 30_000);
 });

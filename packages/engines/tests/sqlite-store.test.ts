@@ -550,4 +550,37 @@ describe('sqlite-store', () => {
     expect(after.run1Oracles[0]?.argv).toEqual(['vitest', 'run-1']);
     expect(store.assertIntegritySentinel()).toEqual({ ok: true });
   });
+
+  it('HOST-04: reads DB-backed oracle metadata across store restarts and fails closed on tamper', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'oracle-meta.db');
+    const store1 = trackStore(SqliteStateStore.open({ dbPath }));
+    store1.createRun(sampleRunInput({ runId: 'run-meta' }));
+    store1.upsertOracles('run-meta', [{
+      oracleId: 'O-meta', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'tests/a.test.mjs'],
+      lockedTestPaths: ['tests/a.test.mjs'], lockedClosureHashes: { 'tests/a.test.mjs': 'abc123', 'src/helper.mjs': 'def456' },
+      timeoutTier: 'integration_300s', redReceiptSha: '9'.repeat(64),
+      proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null,
+    }]);
+    store1.close();
+
+    const store2 = trackStore(SqliteStateStore.open({ dbPath }));
+    const metaMap = store2.getOracleMetaMap('run-meta');
+    expect(metaMap.size).toBe(1);
+    expect(metaMap.get('O-meta')).toEqual({
+      lockedTestPaths: ['tests/a.test.mjs'],
+      lockedClosureHashes: { 'tests/a.test.mjs': 'abc123', 'src/helper.mjs': 'def456' },
+      timeoutTier: 'integration_300s',
+      redReceiptSha: '9'.repeat(64),
+    });
+    expect(store2.getOracleMetaMap('other-run').size).toBe(0);
+
+    const attacker = new DatabaseSync(dbPath);
+    try {
+      attacker.prepare("UPDATE oracles SET locked_closure_hashes_json = '{}' WHERE oracle_id = 'O-meta'").run();
+    } finally {
+      attacker.close();
+    }
+    expect(() => store2.getOracleMetaMap('run-meta')).toThrow(ControlPlaneTamperedError);
+  });
 });

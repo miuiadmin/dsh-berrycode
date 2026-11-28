@@ -118,6 +118,43 @@ describe('BerryDock view model and single-line formatting (T2/T3)', () => {
     expect(text).toContain(' · paused: manual');
     expect(text.includes('\n')).toBe(false);
   });
+
+  it('sanitizes XSS tags, ANSI escapes, control chars, and Unicode line breaks while handling malformed fields', () => {
+    const dirty = formatDockStatusText({
+      runId: 'run-dirty',
+      tier: 2,
+      state: 'PAUSED',
+      objectiveRevision: Number.NaN,
+      workspaceTreeEpoch: -5,
+      activeUnitId: 'U2\r\n<script>alert(1)</script>\u2028\x1b[31mred\x1b[0m\x00\u202e',
+      provenReqs: undefined as unknown as number,
+      totalReqs: null as unknown as number,
+      staleOracles: Number.POSITIVE_INFINITY,
+      pauseReason: '<img src=x onerror=alert(1)>\r\nline1\u2029\x07line2<tag>',
+      assessDue: false,
+    });
+    expect(dirty).toBe('T2 · PAUSED · r0/e0 · req 0/0 · unit U2 alert(1) red · paused: line1 line2');
+    expect(dirty).not.toMatch(/[\r\n\u2028\u2029\x00-\x1f\x7f-\x9f<>]/);
+
+    // Whitespace/tag-only pauseReason and activeUnitId fall back cleanly
+    const fallback = formatDockStatusText(
+      makeProjection({ tier: 2, state: 'PAUSED', activeUnitId: '  \n\t  ', pauseReason: '<script></script>\n' }),
+    );
+    expect(fallback).toContain('unit -');
+    expect(fallback).toContain('paused: manual');
+
+    // Malformed state/tier/prototype keys are strictly rejected
+    const invalidCases = [
+      makeProjection({ tier: 99 as unknown as 2 }),
+      makeProjection({ tier: Number.NaN as unknown as 2 }),
+      makeProjection({ state: 'UNKNOWN' as unknown as 'EXECUTING' }),
+      makeProjection({ state: 'toString' as unknown as 'EXECUTING' }),
+    ];
+    for (const bad of invalidCases) {
+      expect(shouldRenderBerryDock(bad)).toBe(false);
+      expect(buildDockViewModel(bad)).toBeNull();
+    }
+  });
 });
 
 describe('Cordis browser client plugin apply()', () => {
@@ -146,11 +183,13 @@ describe('Cordis browser client plugin apply()', () => {
     expect(registerInputDock).toHaveBeenCalledTimes(1);
     expect(captured?.slot).toBe(DOCK_SLOT_NAME);
 
-    // T0, T1, IDLE, and missing projection strictly render null
+    // T0, T1, IDLE, malformed, and missing projection strictly render null
     expect(captured?.render({ projections: {} })).toBeNull();
     expect(captured?.render({ projections: { [PROJECTION_KEY]: makeProjection({ tier: 0 }) } })).toBeNull();
     expect(captured?.render({ projections: { [PROJECTION_KEY]: makeProjection({ tier: 1 }) } })).toBeNull();
     expect(captured?.render({ projections: { [PROJECTION_KEY]: makeProjection({ tier: 2, state: 'IDLE' }) } })).toBeNull();
+    expect(captured?.render({ projections: { [PROJECTION_KEY]: { runId: '   ', tier: 2, state: 'EXECUTING' } } })).toBeNull();
+    expect(captured?.render({ projections: { [PROJECTION_KEY]: { runId: 'r1', tier: 2, state: 'BOGUS' } } })).toBeNull();
 
     // Active T2 renders single-line descriptor and dispatches /berry pause via callback
     const activeT2 = captured?.render({

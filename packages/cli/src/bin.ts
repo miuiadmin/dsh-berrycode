@@ -1,8 +1,8 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { LedgerNote, RunRecord } from '@berrycode/core';
+import { verifyEventHashChain, type LedgerNote, type RunRecord } from '@berrycode/core';
 import type { SqliteStateStore } from '@berrycode/engines';
 
 export interface CliOptions { readonly cwd?: string; readonly dshHome?: string; }
@@ -38,18 +38,26 @@ async function resolveGitInfo(cwd: string): Promise<{ isGit: boolean; gitCommonD
   return { isGit: true, gitCommonDir: common.exitCode === 0 && common.stdout.trim() ? resolve(cwd, common.stdout.trim()) : resolve(cwd) };
 }
 
-async function withExistingStore<T>(
-  cwd: string, dshHome: string | undefined, fn: (ctx: SqliteCtx) => T,
-): Promise<{ readonly status: 'no_sqlite' } | { readonly status: 'no_db' } | { readonly status: 'ok'; readonly value: T }> {
+type StoreRes<T> = { readonly status: 'no_sqlite' | 'no_db' } | { readonly status: 'tampered'; readonly detail: string } | { readonly status: 'ok'; readonly value: T };
+
+async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn: (ctx: SqliteCtx) => T): Promise<StoreRes<T>> {
   let sqlite: typeof import('node:sqlite'), engines: typeof import('@berrycode/engines');
-  try { [sqlite, engines] = await Promise.all([import('node:sqlite'), import('@berrycode/engines')]); }
-  catch { return { status: 'no_sqlite' }; }
-  const { gitCommonDir } = await resolveGitInfo(cwd);
-  const { dbPath } = engines.resolveExternalDbPath(gitCommonDir, dshHome);
+  try { [sqlite, engines] = await Promise.all([import('node:sqlite'), import('@berrycode/engines')]); } catch { return { status: 'no_sqlite' }; }
+  const { dbPath } = engines.resolveExternalDbPath((await resolveGitInfo(cwd)).gitCommonDir, dshHome);
   if (!existsSync(dbPath)) return { status: 'no_db' };
-  const store = engines.SqliteStateStore.open({ dbPath });
-  try { return { status: 'ok', value: fn({ sqlite, engines, dbPath, store }) }; }
-  finally { store.close(); }
+  let store: SqliteStateStore | undefined;
+  try {
+    if (statSync(dbPath).size === 0) return { status: 'tampered', detail: 'state.db is empty (truncated)' };
+    const probe = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const qc = (probe.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined)?.quick_check;
+      const uv = Number((probe.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0);
+      if (qc !== 'ok' || uv < 1) return { status: 'tampered', detail: qc !== 'ok' ? `quick_check=${qc ?? 'failed'}` : 'uninitialized schema (user_version=0)' };
+    } finally { probe.close(); }
+    store = engines.SqliteStateStore.open({ dbPath });
+    return { status: 'ok', value: fn({ sqlite, engines, dbPath, store }) };
+  } catch (err) { return { status: 'tampered', detail: err instanceof Error ? err.message : String(err) }; }
+  finally { store?.close(); }
 }
 
 async function cmdCheck(cwd: string): Promise<CliResult> {
@@ -76,15 +84,17 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
 async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
   const res = await withExistingStore(cwd, dshHome, ({ store }) => {
     const sentinel = store.assertIntegritySentinel();
+    if (!sentinel.ok) return fail(`CONTROL_PLANE_TAMPERED: ${sentinel.detail}`);
     const run = findActiveRun(store, cwd);
-    if (!run) return { exitCode: sentinel.ok ? 0 : 1, stdout: `BerryCode status: IDLE (no active run) | sentinel=${sentinel.ok ? 'OK' : 'TAMPERED'}\n`, stderr: '' };
+    if (!run) return ok('BerryCode status: IDLE (no active run) | sentinel=OK');
+    const chain = verifyEventHashChain(store.listEvents(run.runId));
+    if (!chain.ok) return fail(`CONTROL_PLANE_TAMPERED: broken event chain at index ${chain.brokenAtIndex}`);
     const snap = store.runInShortTx((tx) => ({ reqs: tx.listRequirements(run.runId), units: tx.listUnits(run.runId), oracles: tx.listOracles(run.runId) }));
     const done = snap.units.filter((u) => u.status === 'done').length, proven = snap.oracles.filter((o) => o.proofStatus === 'proven').length;
-    const out = `BerryCode status: run=${run.runId} state=${run.state} tier=T${run.tier} rev=${run.objectiveRevision} epoch=${run.workspaceTreeEpoch} reqs=${snap.reqs.length} units=${done}/${snap.units.length} oracles=${proven}/${snap.oracles.length} sentinel=${sentinel.ok ? 'OK' : 'TAMPERED'} tokens=${run.spentTokens} usd=${run.spentUsd.toFixed(4)}\n`;
-    return { exitCode: sentinel.ok ? 0 : 1, stdout: out, stderr: '' };
+    return ok(`BerryCode status: run=${run.runId} state=${run.state} tier=T${run.tier} rev=${run.objectiveRevision} epoch=${run.workspaceTreeEpoch} reqs=${snap.reqs.length} units=${done}/${snap.units.length} oracles=${proven}/${snap.oracles.length} sentinel=OK tokens=${run.spentTokens} usd=${run.spentUsd.toFixed(4)}`);
   });
-  if (res.status === 'no_sqlite') return ok('BerryCode status: IDLE (sqlite unavailable)');
-  return res.status === 'no_db' ? ok('BerryCode status: IDLE (no active run)') : res.value;
+  if (res.status === 'tampered') return fail(`CONTROL_PLANE_TAMPERED: ${res.detail}`);
+  return res.status === 'ok' ? res.value : ok(`BerryCode status: IDLE (${res.status === 'no_sqlite' ? 'sqlite unavailable' : 'no active run'})`);
 }
 
 async function cmdDebt(cwd: string, args: readonly string[], dshHome?: string): Promise<CliResult> {
@@ -105,6 +115,7 @@ async function cmdDebt(cwd: string, args: readonly string[], dshHome?: string): 
     }
     return [...seen.values()];
   });
+  if (res.status === 'tampered') return fail(`CONTROL_PLANE_TAMPERED: ${res.detail}`);
   if (res.status !== 'ok' || res.value.length === 0) return ok('No active debt ledger');
   return ok([`Active debt ledger (${res.value.length}):`, ...res.value.map((n) => `- [${n.status}] ${n.noteId} (${n.scopePath}) ${n.title}: ${n.summary}`)].join('\n'));
 }
@@ -135,8 +146,7 @@ async function cmdExport(cwd: string, args: readonly string[], dshHome?: string)
     const arg = args[i] as string;
     if (arg === '--curia') writeCuria = true;
     else if (arg === '--json') jsonMode = true;
-    else if (arg === '--run') { explicitRunId = args[++i]; if (!explicitRunId) return fail('Missing value for --run'); }
-    else if (arg.startsWith('--run=')) explicitRunId = arg.slice(6);
+    else if (arg === '--run' || arg.startsWith('--run=')) { explicitRunId = arg === '--run' ? args[++i] : arg.slice(6); if (!explicitRunId || explicitRunId.startsWith('-')) return fail('Missing value for --run'); }
     else return fail(`Unknown export option: ${arg}`);
   }
   const res = await withExistingStore(cwd, dshHome, ({ sqlite, engines, dbPath, store }) => {
@@ -150,24 +160,25 @@ async function cmdExport(cwd: string, args: readonly string[], dshHome?: string)
       const r = engines.exportFlightReport({ store, runId, exportDir: join(resolveDshHome(dshHome), 'berrycode', 'exports'), ...(writeCuria ? { writeCuriaDir: join(cwd, '.agents') } : {}) });
       if (jsonMode) return ok(JSON.stringify(r, null, 2));
       return ok([`Exported run ${runId} (chain=${r.eventChainValid ? 'VALID' : 'BROKEN'}, ${r.durationMs}ms)`, `json: ${r.jsonPath}`, `md: ${r.mdPath}`, ...(r.curiaReportPath ? [`curiaReport: ${r.curiaReportPath}`] : []), ...(r.curiaNotePath ? [`curiaNote: ${r.curiaNotePath}`] : [])].join('\n'));
-    } catch (err) { return fail(err instanceof Error ? err.message : String(err)); }
+    } catch (err) { if (err instanceof engines.ControlPlaneTamperedError) throw err; return fail(err instanceof Error ? err.message : String(err)); }
   });
-  if (res.status === 'no_sqlite') return fail('Export requires node:sqlite support');
-  return res.status === 'no_db' ? fail(`No BerryCode state DB found for workspace: ${cwd}`) : res.value;
+  if (res.status === 'tampered') return fail(`CONTROL_PLANE_TAMPERED: ${res.detail}`);
+  return res.status === 'ok' ? res.value : fail(res.status === 'no_sqlite' ? 'Export requires node:sqlite support' : `No BerryCode state DB found for workspace: ${cwd}`);
 }
 
 export async function runCli(argv: readonly string[], options?: CliOptions): Promise<CliResult> {
   const cwd = resolve(options?.cwd ?? process.cwd()), dshHome = options?.dshHome, [cmd, ...rest] = argv;
   if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') return ok(USAGE);
-  switch (cmd) {
-    case 'check': return cmdCheck(cwd);
-    case 'status': return cmdStatus(cwd, dshHome);
-    case 'debt': return cmdDebt(cwd, rest, dshHome);
-    case 'rollback': return cmdRollback(cwd, rest, dshHome);
-    case 'selftest': return cmdSelftest();
-    case 'export': return cmdExport(cwd, rest, dshHome);
-    default: return fail(`Unknown command: ${cmd}\n${USAGE}`);
-  }
+  if (!['check', 'status', 'debt', 'rollback', 'selftest', 'export'].includes(cmd)) return fail(`Unknown command: ${cmd}\n${USAGE}`);
+  if (rest.includes('--help') || rest.includes('-h')) return ok(USAGE);
+  const badFlag = cmd !== 'export' ? rest.find((a) => a.startsWith('-')) : undefined;
+  if (badFlag) return fail(`Unknown option: ${badFlag}\n${USAGE}`);
+  if ((cmd === 'check' || cmd === 'status' || cmd === 'selftest') && rest.length > 0) return fail(`Unexpected argument: ${rest[0]}\n${USAGE}`);
+  if (cmd === 'check') return cmdCheck(cwd);
+  if (cmd === 'status') return cmdStatus(cwd, dshHome);
+  if (cmd === 'debt') return cmdDebt(cwd, rest, dshHome);
+  if (cmd === 'rollback') return cmdRollback(cwd, rest, dshHome);
+  return cmd === 'selftest' ? cmdSelftest() : cmdExport(cwd, rest, dshHome);
 }
 
 const mainArg = process.argv[1];

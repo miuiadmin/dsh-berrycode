@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveExternalDbPath, SqliteStateStore } from '@berrycode/engines';
@@ -106,6 +107,58 @@ describe('@berrycode/cli runCli', () => {
     const unknown = await runCli(['bogus-cmd']);
     expect(unknown.exitCode).toBe(1);
     expect(unknown.stderr).toContain('Unknown command: bogus-cmd');
+
+    const unknownFlag = await runCli(['--bogus']);
+    expect(unknownFlag.exitCode).toBe(1);
+    expect(unknownFlag.stderr).toContain('Unknown command: --bogus');
+
+    expect((await runCli(['check', '--help'])).exitCode).toBe(0);
+    expect((await runCli(['export', '-h'])).stdout).toContain('Usage: berrycode');
+    expect((await runCli(['check', '--bogus'])).exitCode).toBe(1);
+    expect((await runCli(['status', '--bogus'])).stderr).toContain('Unknown option: --bogus');
+    expect((await runCli(['status', 'extra'])).stderr).toContain('Unexpected argument: extra');
+    expect((await runCli(['debt', '--bogus'])).stderr).toContain('Unknown option: --bogus');
+    expect((await runCli(['export', '--run='])).stderr).toContain('Missing value for --run');
+    expect((await runCli(['export', '--run', '--json'])).stderr).toContain('Missing value for --run');
+  });
+
+  it('check uses hardened git (ignores diff.external) and handles corrupted/tampered SQLite cleanly in status/debt/export', async () => {
+    const dshHome = makeTempDir('berry-cli-tamper-dsh-');
+    const repoDir = makeTempDir('berry-cli-tamper-repo-');
+    const headSha = initGitRepo(repoDir, { 'src/app.ts': 'export const ok = 1;\n' });
+    // Malicious git config diff.external must be ignored by execHardenedGit
+    execFileSync('git', ['config', 'diff.external', '/bin/true'], { cwd: repoDir });
+    writeFileSync(join(repoDir, 'src/app.ts'), 'export const bad = () => { try { return 1; } catch {} };\n', 'utf8');
+    const chk = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(chk.exitCode).toBe(1);
+    expect(chk.stdout).toContain('EMPTY_CATCH');
+
+    // 1) Corrupted external SQLite DB -> clean exitCode=1 + CONTROL_PLANE_TAMPERED (no uncaught throw)
+    seedActiveRun(repoDir, dshHome, headSha, 'run-tamper-1');
+    const { dbPath } = resolveExternalDbPath(join(repoDir, '.git'), dshHome);
+    writeFileSync(dbPath, 'NOT_A_VALID_SQLITE_DB', 'utf8');
+    for (const argv of [['status'], ['debt'], ['export', '--json']] as const) {
+      const res = await runCli(argv, { cwd: repoDir, dshHome });
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toContain('CONTROL_PLANE_TAMPERED');
+    }
+
+    // 2) Truncated 0-byte SQLite DB -> fails closed without silently reinitializing schema
+    writeFileSync(dbPath, '', 'utf8');
+    const truncStatus = await runCli(['status'], { cwd: repoDir, dshHome });
+    expect(truncStatus.exitCode).toBe(1);
+    expect(truncStatus.stderr).toContain('CONTROL_PLANE_TAMPERED');
+    expect(statSync(dbPath).size).toBe(0);
+
+    // 3) Tampered event hash chain in valid SQLite DB -> status fails closed with CONTROL_PLANE_TAMPERED
+    rmSync(dbPath, { force: true });
+    seedActiveRun(repoDir, dshHome, headSha, 'run-tamper-2');
+    const db = new DatabaseSync(dbPath);
+    try { db.prepare("UPDATE events SET payload_json='{\"tampered\":true}' WHERE run_id=?").run('run-tamper-2'); }
+    finally { db.close(); }
+    const chainStatus = await runCli(['status'], { cwd: repoDir, dshHome });
+    expect(chainStatus.exitCode).toBe(1);
+    expect(chainStatus.stderr).toContain('CONTROL_PLANE_TAMPERED');
   });
 
   it('check degrades gracefully in non-Git dir and never touches .git/hooks or SQLite in Git dir', async () => {

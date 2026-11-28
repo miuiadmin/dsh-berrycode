@@ -39,6 +39,7 @@ export interface UpsertOracleInput extends OracleRecord {
   readonly timeoutTier?: TimeoutTier; readonly redReceiptSha?: string | null;
   readonly v8DiffCoverage?: number | null; readonly lastSummary?: string | null;
 }
+export interface StoredOracleMeta { readonly lockedTestPaths: readonly string[]; readonly lockedClosureHashes: Readonly<Record<string, string>>; readonly timeoutTier: TimeoutTier; readonly redReceiptSha: string | null; }
 export interface StoredEventRecord {
   readonly seq: number; readonly runId: string; readonly unitId: string | null;
   readonly kind: string; readonly eventHash: string; readonly payloadJson: string; readonly createdAt: number;
@@ -348,6 +349,17 @@ export class SqliteStateStore implements StateStorePort {
   upsertOracles(runId: string, oracles: readonly UpsertOracleInput[]): void {
     this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('oracles', 'oracle_id', ORACLE_COLS, ['run_id'], 'oracles.run_id=excluded.run_id')); for (const o of oracles) if (Number(s.run(o.oracleId, runId, JSON.stringify(o.reqIds), o.kind, JSON.stringify(o.argv), JSON.stringify(o.lockedTestPaths ?? []), JSON.stringify(o.lockedClosureHashes ?? {}), o.timeoutTier ?? 'fast_30s', o.redReceiptSha ?? null, o.proofStatus, o.v8DiffCoverage ?? null, o.dirtyEpoch, o.provenEpoch, o.lastExitCode, o.lastSummary ?? null, now).changes) === 0) throw new Error(`Oracle ${o.oracleId} belongs to another run`); });
   }
+  getOracleMetaMap(runId: string): ReadonlyMap<string, StoredOracleMeta> {
+    if (!this.#inTx) this.verifyBeforeWrite();
+    const out = new Map<string, StoredOracleMeta>();
+    for (const r of this.#db.prepare('SELECT oracle_id,locked_test_paths_json,locked_closure_hashes_json,timeout_tier,red_receipt_sha FROM oracles WHERE run_id=?').all(runId) as Row[]) {
+      const raw: unknown = JSON.parse(String(r.locked_closure_hashes_json ?? '{}'));
+      const lockedClosureHashes: Record<string, string> = {};
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const [k, v] of Object.entries(raw)) lockedClosureHashes[k] = String(v);
+      out.set(String(r.oracle_id), { lockedTestPaths: parseArr(r.locked_test_paths_json), lockedClosureHashes, timeoutTier: String(r.timeout_tier) as TimeoutTier, redReceiptSha: optStr(r.red_receipt_sha) });
+    }
+    return out;
+  }
   listLedgerNotes(workspaceRoot: string, kind?: LedgerNoteKind): readonly LedgerNote[] {
     if (!this.#inTx) this.verifyBeforeWrite();
     const sql = kind ? 'SELECT * FROM ledger_notes WHERE workspace_root=? AND kind=? ORDER BY updated_at DESC,note_id ASC' : 'SELECT * FROM ledger_notes WHERE workspace_root=? ORDER BY updated_at DESC,note_id ASC';
@@ -360,11 +372,7 @@ export class SqliteStateStore implements StateStorePort {
       for (const e of entries) s.run(oracleId, runId, e.repoPath, e.fileSha256);
     });
   }
-  upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void {
-    this.runInShortTx(() => {
-      this.#db.prepare(buildUpsertSql('ledger_notes', 'note_id', NOTE_COLS)).run(note.noteId, workspaceRoot, note.kind, note.scopePath, note.title, note.summary, note.ceiling ?? null, note.dueAt ?? null, note.maxFileLoc ?? null, note.upgradePlan ?? null, note.status, this.#now());
-    });
-  }
+  upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void { this.runInShortTx(() => { this.#db.prepare(buildUpsertSql('ledger_notes', 'note_id', NOTE_COLS)).run(note.noteId, workspaceRoot, note.kind, note.scopePath, note.title, note.summary, note.ceiling ?? null, note.dueAt ?? null, note.maxFileLoc ?? null, note.upgradePlan ?? null, note.status, this.#now()); }); }
   deleteLedgerNote(noteId: string): boolean { return this.runInShortTx(() => Number(this.#db.prepare('DELETE FROM ledger_notes WHERE note_id=?').run(noteId).changes) > 0); }
   listEvents(runId: string): readonly StoredEventRecord[] {
     return (this.#db.prepare('SELECT * FROM events WHERE run_id=? ORDER BY seq ASC').all(runId) as Row[]).map((r) => ({ seq: Number(r.seq), runId: String(r.run_id), unitId: optStr(r.unit_id), kind: String(r.kind), eventHash: String(r.event_hash), payloadJson: String(r.payload_json), createdAt: Number(r.created_at) }));

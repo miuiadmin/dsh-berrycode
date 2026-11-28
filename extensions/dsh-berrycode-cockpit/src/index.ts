@@ -45,11 +45,14 @@ export interface CockpitHandle {
 const JSON_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
 });
 
 const jsonResponse = (status: number, payload: unknown): CockpitResponse => ({
   status, headers: JSON_HEADERS, body: JSON.stringify(payload),
 });
+const cleanInline = (value: string): string =>
+  value.replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '').replace(/\s+/g, ' ').trim();
 
 /** 仅依据只读 RunProjectionSummary 构造可选重型侧栏抽屉载荷。 */
 export function buildSidebarDrawer(sessionId: string, summary: Readonly<RunProjectionSummary> | null): SidebarDrawerPayload {
@@ -60,11 +63,12 @@ export function buildSidebarDrawer(sessionId: string, summary: Readonly<RunProje
       run: null, alerts: Object.freeze([]),
     });
   }
-  const percent = summary.totalReqs > 0 ? Math.round((summary.provenReqs / summary.totalReqs) * 100) : 0;
+  const percent = summary.totalReqs > 0 ? Math.max(0, Math.min(100, Math.round((summary.provenReqs / summary.totalReqs) * 100))) : 0;
+  const pauseReason = summary.pauseReason ? cleanInline(summary.pauseReason) : '';
   const alerts: string[] = [];
-  if (summary.pauseReason) alerts.push(`PAUSED:${summary.pauseReason}`);
+  if (pauseReason) alerts.push(`PAUSED:${pauseReason}`);
   if (summary.staleOracles > 0) alerts.push(`STALE_ORACLES:${summary.staleOracles}`);
-  const badge = summary.pauseReason ? `T${summary.tier} · ${summary.state} (${summary.pauseReason})` : `T${summary.tier} · ${summary.state}`;
+  const badge = pauseReason ? `T${summary.tier} · ${summary.state} (${pauseReason})` : `T${summary.tier} · ${summary.state}`;
   return Object.freeze({
     visible: true, endpoint: COCKPIT_STATUS_ROUTE, sessionId, badge,
     progress: Object.freeze({ provenReqs: summary.provenReqs, totalReqs: summary.totalReqs, percent, staleOracles: summary.staleOracles }),
@@ -83,6 +87,7 @@ export function apply(ctx: CockpitContext, config: CockpitConfig = {}): CockpitH
   const handleStatusRequest: CockpitRouteHandler = (req) => {
     if (disposed) return jsonResponse(503, { ok: false, error: 'COCKPIT_DISPOSED' });
     if ((req.method ?? 'GET').toUpperCase() !== 'GET') return jsonResponse(405, { ok: false, error: 'METHOD_NOT_ALLOWED' });
+    if (req.path && req.path.split('?')[0] !== COCKPIT_STATUS_ROUTE) return jsonResponse(404, { ok: false, error: 'NOT_FOUND' });
     const sessionId = req.query?.sessionId?.trim();
     if (!sessionId) return jsonResponse(400, { ok: false, error: 'MISSING_SESSION_ID' });
     const summary = berrycode.getActiveRunSummary(sessionId);

@@ -8,6 +8,7 @@ export type TaskIntent = 'question' | 'local_edit' | 'feature' | 'ultracode';
 export interface TierSignal {
   readonly intent: TaskIntent;
   readonly hasActiveRun: boolean;
+  readonly activeRunTier?: 2 | 3;
   readonly touchedFiles: number;
   readonly crossModule: boolean;
   readonly explicitTier?: RunTier;
@@ -19,7 +20,7 @@ export interface TierSignal {
  */
 export function classifyTier(signal: TierSignal): RunTier {
   if (signal.explicitTier !== undefined) return signal.explicitTier;
-  if (signal.hasActiveRun) return 2;
+  if (signal.hasActiveRun) return signal.activeRunTier ?? (signal.intent === 'ultracode' ? 3 : 2);
   if (signal.intent === 'ultracode') return 3;
   if (signal.intent === 'feature') return 2;
   if (signal.intent === 'local_edit') {
@@ -54,7 +55,7 @@ function utf8Length(text: string): number {
     const code = text.charCodeAt(i);
     if (code < 0x80) bytes += 1;
     else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff) {
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) {
       bytes += 4;
       i += 1;
     } else bytes += 3;

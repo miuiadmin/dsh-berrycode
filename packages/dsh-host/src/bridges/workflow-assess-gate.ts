@@ -163,7 +163,7 @@ export async function runHostPreflightWorkflow(ctx: DshContext, deps: WorkflowGa
   if (exec.error || exec.agentsStarted < 3 || exec.readOnlyViolations > 0) return { ok: false, errorCode: 'SHELL_WORKFLOW_REJECTED', detail: exec.error ?? `Preflight P1 failed: agentsStarted=${exec.agentsStarted}, readOnlyViolations=${exec.readOnlyViolations}`, workflowId: exec.workflowId, agentsStarted: exec.agentsStarted };
   const blockingQuestions = (Array.isArray(exec.raw.blockingQuestions) ? exec.raw.blockingQuestions : []).slice(0, 8) as BlockingQuestion[];
   const report: PreflightReport = { codebaseSummary: asStr(exec.raw.codebaseSummary), candidateRequirements: (Array.isArray(exec.raw.candidateRequirements) ? exec.raw.candidateRequirements : []) as PreflightReport['candidateRequirements'], autoResolvedDecisions: (Array.isArray(exec.raw.autoResolvedDecisions) ? exec.raw.autoResolvedDecisions : []) as PreflightReport['autoResolvedDecisions'], blockingQuestions };
-  deps.state.preflightReceipts.set(input.runId, { runId: input.runId, workflowId: exec.workflowId, blockingQuestionCount: blockingQuestions.length, completedAt: (deps.now ?? Date.now)() });
+  deps.state.preflightReceipts.set(input.runId, { runId: input.runId, workflowId: exec.workflowId, blockingQuestionCount: blockingQuestions.length, autoResolvedDecisions: report.autoResolvedDecisions, completedAt: (deps.now ?? Date.now)() });
   return { ok: true, workflowId: exec.workflowId, mode: exec.mode, report, codebaseSummary: report.codebaseSummary, blockingQuestions, agentsStarted: exec.agentsStarted };
 }
 

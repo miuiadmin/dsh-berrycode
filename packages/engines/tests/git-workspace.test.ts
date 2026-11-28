@@ -400,19 +400,27 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     expect(res2.violationCode).toBe('CONTROL_PLANE_TAMPERED');
   });
 
-  it('creates crash snapshot ref without moving HEAD or destroying WIP', async () => {
+  it('creates crash snapshot ref including unstaged & untracked WIP, clears stale locks, and preserves HEAD/index (ENG-13)', async () => {
     const repo = initRepo();
     const engine = new GitWorkspaceEngine();
     const headBefore = gitSync(repo, ['rev-parse', 'HEAD']);
+    const staleLock = path.join(repo, '.git/index.lock');
+    fs.writeFileSync(staleLock, '999999999\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'src/app.ts'), 'export const app = 777;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/wip-untracked.ts'), 'export const wip = 888;\n', 'utf8');
 
     const plan = await engine.snapshotCrashAndRecover(repo, 'run-crash-1');
     expect(plan.runId).toBe('run-crash-1');
     expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-crash-1\/\d+$/);
-    expect(plan.preservedWipPaths).toContain('src/app.ts');
+    expect(plan.clearedLocks).toContain('.git/index.lock');
+    expect(fs.existsSync(staleLock)).toBe(false);
+    expect(plan.preservedWipPaths).toEqual(['src/app.ts', 'src/wip-untracked.ts']);
     expect(gitSync(repo, ['rev-parse', 'HEAD'])).toBe(headBefore);
-    expect(gitSync(repo, ['rev-parse', plan.crashRef as string])).toMatch(/^[0-9a-f]{40,64}$/);
+    expect(gitSync(repo, ['show', `${plan.crashRef}:src/app.ts`])).toContain('app = 777');
+    expect(gitSync(repo, ['show', `${plan.crashRef}:src/wip-untracked.ts`])).toContain('wip = 888');
     expect(fs.readFileSync(path.join(repo, 'src/app.ts'), 'utf8')).toBe('export const app = 777;\n');
+    expect(fs.readFileSync(path.join(repo, 'src/wip-untracked.ts'), 'utf8')).toBe('export const wip = 888;\n');
+    expect(gitSync(repo, ['diff', '--cached', '--name-only'])).toBe('');
   });
 
   it('runs capturePreDispatchSnapshot + reconcilePostDispatch well under 200ms on a 300-file repo with 2 dirty files', async () => {

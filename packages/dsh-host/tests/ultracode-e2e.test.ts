@@ -417,7 +417,11 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(host.workflowStartSpy.mock.calls[0]?.[0]?.script).toBe(PREFLIGHT_WORKFLOW_SCRIPT);
     expect(host.workflowStartSpy.mock.calls[0]?.[0]?.meta).toEqual(PREFLIGHT_WORKFLOW_META);
 
-    // Stage 1: record_clarification writes CLAR-1 and locks ultracode_clarified = 1
+    // Stage 1: host-captured clarification answer unlocks record_clarification, writes CLAR-1, and locks ultracode_clarified = 1
+    expect(state.preflightReceipts.get(runId)?.autoResolvedDecisions).toHaveLength(1);
+    state.clarificationAnswers.set(runId, [
+      { questionId: 'Q1', answer: 'Yes, export runModN() returning N for modules 1..15' },
+    ]);
     const clarRes = await host.callBerryTool(
       'berry_plan',
       {
@@ -426,7 +430,6 @@ describe('UltraCode M2 End-to-End Integration', () => {
           {
             reqId: 'CLAR-1',
             statement: 'Every module exports runModN() returning its 1-based module index',
-            humanResponse: 'Yes, export runModN() returning N for modules 1..15',
           },
         ],
       },

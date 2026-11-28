@@ -85,21 +85,20 @@ describe('classifyTier', () => {
     },
   );
 
-  it.each<TaskIntent>(['question', 'local_edit', 'feature', 'ultracode'])(
-    'hasActiveRun=true pins intent=%s to T2 and never downgrades to T0/T1',
+  it.each<TaskIntent>(['question', 'local_edit', 'feature'])(
+    'hasActiveRun=true pins intent=%s to T2 when activeRunTier is omitted and preserves activeRunTier=3 (L0-12)',
     (intent) => {
-      expect(
-        classifyTier(
-          makeSignal({
-            intent,
-            hasActiveRun: true,
-            touchedFiles: 0,
-            crossModule: false,
-          }),
-        ),
-      ).toBe(2);
+      expect(classifyTier(makeSignal({ intent, hasActiveRun: true, touchedFiles: 0, crossModule: false }))).toBe(2);
+      expect(classifyTier(makeSignal({ intent, hasActiveRun: true, activeRunTier: 3 }))).toBe(3);
+      expect(classifyTier(makeSignal({ intent, hasActiveRun: true, activeRunTier: 2 }))).toBe(2);
     },
   );
+
+  it('never downgrades an active T3 UltraCode run when activeRunTier=3 or intent=ultracode (L0-12)', () => {
+    expect(classifyTier(makeSignal({ intent: 'ultracode', hasActiveRun: true }))).toBe(3);
+    expect(classifyTier(makeSignal({ intent: 'ultracode', hasActiveRun: true, activeRunTier: 3 }))).toBe(3);
+    expect(classifyTier(makeSignal({ intent: 'ultracode', hasActiveRun: true, activeRunTier: 2 }))).toBe(2);
+  });
 
   it('classifies ultracode -> T3, feature -> T2, and question -> T0 when no active run', () => {
     expect(classifyTier(makeSignal({ intent: 'ultracode', touchedFiles: 0, crossModule: false }))).toBe(3);
@@ -174,6 +173,17 @@ describe('capsuleBytes and truncateUtf8', () => {
 
     for (const sample of samples) {
       expect(capsuleBytes(sample)).toBe(Buffer.byteLength(sample, 'utf8'));
+    }
+  });
+
+  it('matches Buffer.byteLength (U+FFFD = 3 bytes) on unpaired surrogates (L0-13)', () => {
+    const malformed = ['\ud800', '\udbff', '\ud800a', 'a\ud83db', '\ud83d\ud83d\ude80', '\udc00', '\udfff', '\ude80\ud83d'];
+    for (const sample of malformed) {
+      expect(capsuleBytes(sample)).toBe(Buffer.byteLength(sample, 'utf8'));
+      for (let limit = 0; limit <= Buffer.byteLength(sample, 'utf8'); limit += 1) {
+        const truncated = truncateUtf8(sample, limit);
+        expect(Buffer.byteLength(truncated, 'utf8')).toBeLessThanOrEqual(limit);
+      }
     }
   });
 

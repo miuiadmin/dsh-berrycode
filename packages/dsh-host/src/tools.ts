@@ -3,8 +3,8 @@
  * 契约依据：.agents/plans/dsh-host/design.md §2、docs/ARCHITECTURE.md §4–§5 & §7.1。
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import {
   computeDownstreamBlocked, computeInvariants, lockPlanGaps, reduceFailureRung, sha256Hex,
   shouldRecordRedReceipt, transitionRun,
@@ -14,16 +14,16 @@ import {
   type TimeoutTier, type TransitionResult, type UnitKind, type WorkUnitRecord,
 } from '@berrycode/core';
 import {
-  computeTestClosureHashes, ControlPlaneTamperedError, runDiffGuard, runNativeAnalyzers,
-  runOracleInPlace, type SqliteStateStore, type UpsertOracleInput, type UpsertRequirementInput,
-  type UpsertUnitInput,
+  computeTestClosureHashes, ControlPlaneTamperedError, execHardenedGit, listDirtyPaths, runDiffGuard,
+  runNativeAnalyzers, runOracleInPlace, type SqliteStateStore, type UpsertOracleInput,
+  type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
 import { isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import type { DshAgent, DshContext, DshToolDefinition, DshToolExecution, DshToolResult } from './dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from './service.js';
 
 export interface ToolHostHooks {
-  readonly runPreflightWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<{ readonly workflowId: string; readonly blockingQuestions: readonly unknown[]; readonly codebaseSummary?: string }>;
+  readonly runPreflightWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<{ readonly workflowId: string; readonly blockingQuestions: readonly unknown[]; readonly codebaseSummary?: string; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[] }>;
   readonly runAssessmentWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: string; readonly agent?: DshAgent }) => Promise<{ readonly ok: boolean; readonly verdict: AssessVerdict; readonly workflowId: string; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
   readonly onSliceRefined?: (runId: string, sliceId: string) => void;
   readonly onUnitVerified?: (runId: string, unitId: string, workspaceRoot: string, changedPaths?: readonly string[]) => Promise<void> | void;
@@ -43,6 +43,19 @@ const okRes = (d: Record<string, unknown>): DshToolResult => ({ isError: false, 
 const errRes = (code: BerryErrorCode, detail: string, extra?: Record<string, unknown>): DshToolResult => ({ isError: true, content: JSON.stringify({ ok: false, code, detail, ...(extra ?? {}) }) });
 const mergeBy = <T>(a: readonly T[], b: readonly T[], k: (x: T) => string): T[] => { const m = new Map<string, T>(); for (const x of a) m.set(k(x), x); for (const x of b) m.set(k(x), x); return [...m.values()]; };
 const shaFile = (root: string, rel: string): string => { const p = join(root, rel); if (existsSync(p)) { try { return createHash('sha256').update(readFileSync(p)).digest('hex'); } catch { /* fallback */ } } return sha256Hex(rel); };
+async function computeGitTreeDigest(repoRoot: string): Promise<string> {
+  try {
+    const absRoot = realpathSync(repoRoot);
+    const [head, dirty] = await Promise.all([execHardenedGit(absRoot, ['rev-parse', '--verify', 'HEAD']), listDirtyPaths(absRoot)]);
+    const h = createHash('sha256').update(head.exitCode === 0 ? head.stdout.trim() : '<unborn>').update('\0');
+    for (const d of [...dirty].sort((a, b) => a.path.localeCompare(b.path) || a.status.localeCompare(b.status))) {
+      let entry = '';
+      try { const p = resolve(absRoot, d.path); const st = lstatSync(p); entry = st.isSymbolicLink() ? `L:${readlinkSync(p)}` : st.isFile() ? createHash('sha256').update(readFileSync(p)).digest('hex') : ''; } catch { /* deleted */ }
+      h.update(d.status).update('\0').update(d.path).update('\0').update(entry).update('\n');
+    }
+    return h.digest('hex');
+  } catch { return ''; }
+}
 const logEv = (s: SqliteStateStore, id: string, k: string, p: Record<string, unknown>, u: string | null = null): void => { s.runInShortTx((tx) => { tx.appendEvent(id, k, JSON.stringify(p), u); }); };
 const applyTr = (s: SqliteStateStore, id: string, tr: Extract<TransitionResult, { ok: true }>, meta: Record<string, unknown> = {}, u: string | null = null): void => {
   s.runInShortTx((tx) => { tx.updateRunState(id, tr.to, tr.outcome); tx.appendEvent(id, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, ...(tr.outcome ? { outcome: tr.outcome } : {}), ...meta }), u); });
@@ -132,21 +145,31 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     const res = hooks?.runPreflightWorkflow
       ? await hooks.runPreflightWorkflow({ runId: run.runId, workspaceRoot: binding.workspaceRoot, ...(exec.agent ? { agent: exec.agent } : {}) })
       : { workflowId: 'local-preflight', blockingQuestions: [] as readonly unknown[] };
-    state.preflightReceipts.set(run.runId, { runId: run.runId, workflowId: res.workflowId, blockingQuestionCount: res.blockingQuestions.length, completedAt: Date.now() });
+    const prev = state.preflightReceipts.get(run.runId);
+    const autoResolvedDecisions = res.autoResolvedDecisions ?? (prev?.workflowId === res.workflowId ? prev.autoResolvedDecisions : undefined);
+    state.preflightReceipts.set(run.runId, { runId: run.runId, workflowId: res.workflowId, blockingQuestionCount: res.blockingQuestions.length, ...(autoResolvedDecisions ? { autoResolvedDecisions } : {}), completedAt: Date.now() });
     logEv(store, run.runId, 'assessment', { phase: 'preflight', workflowId: res.workflowId, blockingQuestionCount: res.blockingQuestions.length });
     return okRes({ action, runId: run.runId, workflowId: res.workflowId, blockingQuestions: res.blockingQuestions, ...(res.codebaseSummary !== undefined ? { codebaseSummary: res.codebaseSummary } : {}) });
   }
   if (action === 'record_clarification') {
     const receipt = state.preflightReceipts.get(run.runId);
     if (!receipt) return errRes('GUARD_BLOCKED', 'preflight must complete before record_clarification');
+    if (receipt.blockingQuestionCount > 0 && (state.clarificationAnswers.get(run.runId)?.length ?? 0) === 0) return errRes('GUARD_BLOCKED', 'Blocking preflight questions require host-recorded human clarification answers');
     const rawItems = Array.isArray(args.items) ? args.items.map(asRec) : [];
-    const hasHumanAns = (state.clarificationAnswers.get(run.runId)?.length ?? 0) > 0 || (asStr(args.humanResponse).length > 0 && rawItems.length > 0) || (rawItems.length > 0 && rawItems.every((i) => asStr(i.humanResponse).length > 0));
-    if (receipt.blockingQuestionCount > 0 && !hasHumanAns) return errRes('GUARD_BLOCKED', 'Blocking preflight questions require recorded human clarification answers');
     const clars: UpsertRequirementInput[] = rawItems.map((i, idx) => { const id = asStr(i.reqId) || `CLAR-${idx + 1}`; return { reqId: id.startsWith('CLAR-') ? id : `CLAR-${id}`, kind: 'CLAR', status: 'active', statement: asStr(i.statement), revisionIntroduced: run.objectiveRevision }; });
     if (clars.length > 0) store.upsertRequirements(run.runId, clars);
+    let autoResolvedCount = 0;
+    if (receipt.blockingQuestionCount === 0 && receipt.autoResolvedDecisions?.length) {
+      for (const [idx, d] of receipt.autoResolvedDecisions.entries()) {
+        const topic = asStr(d.topic); const decision = asStr(d.decision); const evidence = asStr(d.evidence);
+        if (!topic && !decision) continue;
+        store.upsertLedgerNote(binding.workspaceRoot, { noteId: `ruling-${sha256Hex(`${run.runId}:${idx}:${topic}:${decision}`).slice(0, 12)}`, kind: 'ruling_precedent', scopePath: evidence.split(':')[0]?.trim() || '.', title: topic || decision, summary: `${decision}${evidence ? ` (evidence: ${evidence})` : ''}`.slice(0, 400), status: 'active' });
+        autoResolvedCount += 1;
+      }
+    }
     store.updateRunFields(run.runId, { ultracodeClarified: true });
-    logEv(store, run.runId, 'assessment', { phase: 'clarification', clarifiedCount: clars.length });
-    return okRes({ action, runId: run.runId, clarifiedCount: clars.length, ultracodeClarified: true });
+    logEv(store, run.runId, 'assessment', { phase: 'clarification', clarifiedCount: clars.length, autoResolvedCount });
+    return okRes({ action, runId: run.runId, clarifiedCount: clars.length, autoResolvedCount, ultracodeClarified: true });
   }
   if (action === 'lock_plan') {
     const reqs = parseReqs(args.reqs, run.objectiveRevision); const units = parseUnits(args.units, run.objectiveRevision);
@@ -196,8 +219,11 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
 
 async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; receipts: OracleExecutionReceipt[] }> {
   const { run, store, binding } = rc; const changedPaths = asArr(args.changedPaths); const receipts: OracleExecutionReceipt[] = [];
-  if (typeof args.diffText === 'string' && args.diffText.trim().length > 0) {
-    const dg = runDiffGuard({ repoRoot: binding.workspaceRoot, changedPaths, diffText: args.diffText });
+  const isGitRepo = existsSync(join(binding.workspaceRoot, '.git'));
+  let diffText = typeof args.diffText === 'string' && args.diffText.trim().length > 0 ? args.diffText : '';
+  if (!diffText && isGitRepo) { const gd = await execHardenedGit(binding.workspaceRoot, ['diff', 'HEAD']); if (gd.exitCode === 0) diffText = gd.stdout; }
+  if (diffText.trim().length > 0) {
+    const dg = runDiffGuard({ repoRoot: binding.workspaceRoot, changedPaths, diffText });
     if (!dg.ok) return { failCode: 'FIREWALL_BLOCKED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: dg.findings.map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts };
   }
   if (args.runAnalyzers === true) {
@@ -209,11 +235,14 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
     if (errs.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: errs.map((f) => `${ext.id}: ${f.message}`).join('; '), receipts };
   }
   const verifiers = service.getVerifiers();
+  const dbMeta = store.getOracleMetaMap(run.runId);
+  const candidateTreeDigest = asStr(args.candidateTreeDigest) || (isGitRepo ? await computeGitTreeDigest(binding.workspaceRoot) : '');
   for (const o of rc.oracles.filter((x) => x.proofStatus !== 'retired' && x.reqIds.some((id) => unit.reqIds.includes(id)))) {
     const key = `${run.runId}:${o.oracleId}`;
-    const meta = mem.oracleMeta.get(key) ?? { lockedTestPaths: [], lockedClosureHashes: {}, timeoutTier: 'fast_30s' as TimeoutTier, redReceiptSha: null, runCount: 0 };
+    const dbm = dbMeta.get(o.oracleId); const memm = mem.oracleMeta.get(key);
+    const meta: OracleMeta = dbm ? { ...dbm, runCount: memm?.runCount ?? 0 } : (memm ?? { lockedTestPaths: [], lockedClosureHashes: {}, timeoutTier: 'fast_30s' as TimeoutTier, redReceiptSha: null, runCount: 0 });
     mem.oracleMeta.set(key, meta);
-    const input: InPlaceOracleInput = { repoRoot: binding.workspaceRoot, oracleId: o.oracleId, kind: o.kind, argv: o.argv, timeoutTier: meta.timeoutTier, lockedClosureHashes: meta.lockedClosureHashes, candidateTreeDigest: asStr(args.candidateTreeDigest) };
+    const input: InPlaceOracleInput = { repoRoot: binding.workspaceRoot, oracleId: o.oracleId, kind: o.kind, argv: o.argv, timeoutTier: meta.timeoutTier, lockedClosureHashes: meta.lockedClosureHashes, candidateTreeDigest };
     let receipt = verifiers.length > 0 ? await verifiers[0]!.verify(input) : await runOracleInPlace(input);
     for (let i = 1; i < verifiers.length && receipt.ok; i += 1) receipt = await verifiers[i]!.verify(input);
     receipts.push(receipt); const firstRun = meta.runCount === 0; meta.runCount += 1;
@@ -357,16 +386,8 @@ function handleRecall(args: Record<string, unknown>, rc: RunContext): DshToolRes
 }
 
 const BERRY_TOOL_OUTPUT = {
-  schema: {
-    type: 'object',
-    properties: { isError: { type: 'boolean' }, content: { type: 'string' } },
-    required: ['content'],
-    additionalProperties: true,
-  },
-  render: (_args: Record<string, unknown>, value: unknown): string =>
-    value && typeof value === 'object' && typeof (value as { content?: unknown }).content === 'string'
-      ? (value as { content: string }).content
-      : JSON.stringify(value),
+  schema: { type: 'object', properties: { isError: { type: 'boolean' }, content: { type: 'string' } }, required: ['content'], additionalProperties: true },
+  render: (_args: Record<string, unknown>, value: unknown): string => value && typeof value === 'object' && typeof (value as { content?: unknown }).content === 'string' ? (value as { content: string }).content : JSON.stringify(value),
 };
 
 export function createBerryToolDefinitions(service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, hooks?: ToolHostHooks): readonly DshToolDefinition[] {
@@ -385,12 +406,7 @@ export function createBerryToolDefinitions(service: BerrycodeServiceImpl, state:
 
 export function registerBerryTools(ctx: DshContext, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, hooks?: ToolHostHooks): () => void {
   const toolsSvc = ctx.tools ?? ctx.get?.('tools'); const disposers: (() => void)[] = [];
-  if (toolsSvc?.register) {
-    for (const def of createBerryToolDefinitions(service, state, hooks)) {
-      const off = toolsSvc.register(def, def.when ? { when: def.when } : undefined);
-      if (typeof off === 'function') disposers.push(off);
-    }
-  }
+  if (toolsSvc?.register) for (const def of createBerryToolDefinitions(service, state, hooks)) { const off = toolsSvc.register(def, def.when ? { when: def.when } : undefined); if (typeof off === 'function') disposers.push(off); }
   let disposed = false;
   return () => { if (disposed) return; disposed = true; while (disposers.length > 0) disposers.pop()?.(); };
 }
