@@ -39,15 +39,15 @@ Updated: 2026-11-28
 
 ### 阶段 M3：CLI、消融基准与可选扩展生态（~450 LOC；`evals/` 与可选扩展独立计账）
 
-1. 新建 `.agents/plans/yyyy-mm-dd-ablation-eval-spec.md` 定义 10 到 20 个跨仓评测任务与成本采集口径。
+1. 按已落盘规格 [2026-11-28-ablation-eval-spec.md](./2026-11-28-ablation-eval-spec.md) 实现 16 项跨仓消融评测 runner 与指标采集器。
 2. 实现 `packages/cli`（`check / status / debt / rollback / selftest / export`）、`/berry ablate` 与官方独立可选扩展示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`）。
 3. 验证：消融实测报告落盘 `.agents/research/`，全部满足四条发版红线（T0/T1 0 Token、T2/T3 总 Token 增幅 ≤ +10%、安全 100%、假阳性 < 2%、启动 < 3s）。
 
 ## 未完成事项
 
 - [x] 阶段 0.1–0.3：完成首轮 19 项遗漏清障、Git 与对拍档钩子落地及 `v1.1.0` 标准升版（提交 `11785f2`）
-- [x] 阶段 0.4：完成二轮对抗审计与 `v1.2.0` 架构强韧升维——升级 [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) 与 [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) 至 `v1.2.0`、三份模块设计至 `v1.1.0`、翻 `plans/ultracode/design.md` 为 `superseded`、补记决策笔记 [2026-11-28-architecture-v1-2-resilience-upgrade.md](../notes/implemented/2026-11-28-architecture-v1-2-resilience-upgrade.md) 与更新 [RUNBOOK.md](../skills/dsh-local-dev/RUNBOOK.md)
+- [x] 阶段 0.4：完成二轮对抗审计与 `v1.2.0` 架构强韧升维——升级 [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) 与 [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) 至 `v1.2.0`、三份模块设计至 `v1.1.0`、翻 `plans/ultracode/design.md` 为 `superseded`、补记决策笔记 [2026-11-28-architecture-v1-2-resilience-upgrade.md](../notes/implemented/2026-11-28-architecture-v1-2-resilience-upgrade.md)、更新 [RUNBOOK.md](../skills/dsh-local-dev/RUNBOOK.md) 并落盘消融评测规格 [2026-11-28-ablation-eval-spec.md](./2026-11-28-ablation-eval-spec.md)（提交 `333da46` 及本批）
 - [ ] 阶段 M0：搭建 pnpm Monorepo 脚手架、CI 依赖方向门禁与 `@berrycode/core` 全部纯内核实现及 100% 离线单测（~1,900 LOC）
 - [ ] 阶段 M1：实现 M1a `@berrycode/engines` 底座与 M1b 自包含 `packages/dsh-host` MVP，通过本机 DSH `0.2.2-rc.5` 真机对抗与 12 腿 `selftest` 验收（~3,550 LOC）
 - [ ] 阶段 M2：实现 `forensics` / `context-prewarmer` / `flight-exporter`、宿主直调 `workflowEngine` 四重物理证明与极简 Dock 前端，通过 15+ 任务全链路与 < 10s 崩溃续跑实测（~1,300 LOC）
-- [ ] 阶段 M3：完成消融评测规格、`packages/cli`、可选扩展生态与四条发版红线实测报告落盘（~450 LOC）
+- [ ] 阶段 M3：实现消融评测 runner、[packages/cli](../../docs/ARCHITECTURE.md) 与可选扩展生态，并将四条发版红线实测报告落盘 `.agents/research/`（~450 LOC）
