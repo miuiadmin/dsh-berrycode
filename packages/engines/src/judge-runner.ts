@@ -31,8 +31,11 @@ const SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh', '
 const WRAPPER_BINS = new Set(['pnpm', 'npx', 'yarn', 'npm', 'bun', 'uv', 'poetry']);
 const PKG_WRAPPERS = new Set(['pnpm', 'yarn', 'npm', 'bun']);
 const BANNED_FLAGS_RE = /^--pass-?with-?no-?tests(?:=|$)/i;
-const NODE_BAD_RE = /^-(?:[epr](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader))/;
-const REPORT_FLAG_RE = /^--(?:output-?file(?:\.[^=]+)?|junit-?xml)(?:=|$)/i;
+const NODE_BAD_RE = /^-(?:[eprC](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader|test-reporter|env-file|conditions)(?:=|-|$))/;
+const VJ_BAD_RE = /^(?:-c(?:=|$)|--(?:config|reporters?|setup-?files(?:afterenv)?|global-?setup)(?:=|$))/i;
+const PYTEST_BAD_RE = /^(?:-[cpo](?:$|.+)|--(?:override-ini|noconftest)(?:=|$))/;
+const GO_BAD_RE = /^--?exec(?:=|$)/;
+const REPORT_FLAG_RE = /^--(?:output-?file(?:\.[^=]+)?|junit-?xml|test-reporter(?:-destination)?|reporters?)(?:=|$)/i;
 const GHOST_FILE_RE = /^(?:(?:\/|[A-Za-z]:\\)[^\n]*|\S+)\.[cm]?[jt]sx?$/;
 const ROOT_CONFIG_RE = /^(?:package\.json|tsconfig(?:\.[^.]+)?\.json|(?:vitest|jest)\.config\.[cm]?[jt]s|pytest\.ini|pyproject\.toml|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|\.env(?:\..+)?)$/;
 const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'] as const;
@@ -111,7 +114,12 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
     }
   };
   scanDir(absRoot);
-  for (const r of ['node_modules/vitest/package.json', 'node_modules/jest/package.json']) record(join(absRoot, r), false);
+  for (const pkg of ['vitest', 'jest']) {
+    const pkgDir = join(absRoot, 'node_modules', pkg); const pkgJson = join(pkgDir, 'package.json'); record(pkgJson, false);
+    const binLink = join(absRoot, 'node_modules', '.bin', pkg);
+    if (existsSync(binLink)) { record(binLink, false); const real = safeReal(binLink); if (isFile(real) && isInsideRoot(real, absRoot)) hashes[normPath(relative(absRoot, binLink))] ??= sha256File(real); }
+    if (isFile(pkgJson)) try { const m = JSON.parse(readFileSync(pkgJson, 'utf8')) as { bin?: string | Record<string, string>; main?: string }; for (const ep of [...(typeof m.bin === 'string' ? [m.bin] : m.bin && typeof m.bin === 'object' ? Object.values(m.bin) : []), ...(typeof m.main === 'string' ? [m.main] : [])]) if (ep) record(resolve(pkgDir, ep), false); } catch { /* ignore */ }
+  }
   for (const relTest of lockedTestPaths) {
     const absTest = isAbsolute(relTest) ? relTest : resolve(absRoot, relTest); record(absTest, true);
     for (let cur = dirname(absTest); cur === absRoot || isInsideRoot(cur, absRoot); cur = dirname(cur)) {
@@ -156,35 +164,29 @@ export function validateOracleArgv(argv: readonly string[]): ArgvValidationResul
     if (SHELL_BINS.has(head)) return deny(`Wrapped shell/eval forbidden: ${head}`);
   }
   const rest = argv.slice(idx + 1);
-  if (head === 'vitest' || head === 'jest' || head === 'pytest') return { ok: true, framework: head };
-  if (head === 'python' || head === 'python3') {
-    if (rest.some((a) => a === '-c' || a === '--command' || a === '-')) return deny('python -c inline eval is forbidden');
-    return rest[0] === '-m' && rest[1] === 'pytest' ? { ok: true, framework: 'pytest' } : deny('Only `python -m pytest` is allowed');
+  if (head === 'vitest' || head === 'jest') return rest.some((a) => a === '--' || VJ_BAD_RE.test(a)) ? deny(`Forbidden ${head} flag or -- separator`) : { ok: true, framework: head };
+  if (head === 'pytest' || head === 'python' || head === 'python3') {
+    const pyRest = head === 'pytest' ? rest : (rest[0] === '-m' && rest[1] === 'pytest' ? rest.slice(2) : null);
+    if (!pyRest) return deny('Only `python -m pytest` is allowed');
+    return pyRest.some((a) => a === '--' || a === '-' || a === '--command' || PYTEST_BAD_RE.test(a)) ? deny('Forbidden pytest/python flag or -- separator') : { ok: true, framework: 'pytest' };
   }
   if (head === 'node') {
-    if (rest.some((a) => NODE_BAD_RE.test(a))) return deny('node eval/preload flag is forbidden');
-    const ti = rest.indexOf('--test');
-    return ti >= 0 && !rest.slice(0, ti).some((a) => a === '--' || a === '-' || !a.startsWith('-')) ? { ok: true, framework: 'node-test' } : deny('Only `node --test` before script/-- is allowed');
+    if (rest.some((a) => a === '--' || NODE_BAD_RE.test(a))) return deny('Forbidden node flag or -- separator');
+    const ti = rest.indexOf('--test'); return ti >= 0 && !rest.slice(0, ti).some((a) => a === '-' || !a.startsWith('-')) ? { ok: true, framework: 'node-test' } : deny('Only `node --test` before script is allowed');
   }
-  if ((head === 'go' || head === 'cargo') && rest[0] === 'test') return { ok: true, framework: head };
-  return deny(`Unsupported oracle runner: ${head}`);
+  if (head === 'go' && rest[0] === 'test') return rest.some((a) => a === '--' || GO_BAD_RE.test(a)) ? deny('Forbidden go test flag or -- separator') : { ok: true, framework: 'go' };
+  return head === 'cargo' && rest[0] === 'test' ? { ok: true, framework: 'cargo' } : deny(`Unsupported oracle runner: ${head}`);
 }
 
 /** 按框架自动附加机器报告参数（Vitest/Jest JSON、pytest JUnit、Go -json、Cargo json、node --test TAP）。 */
 export function augmentWithMachineReport(argv: readonly string[], framework: TestFramework, reportDir: string): AugmentedArgv {
-  const out: string[] = [];
-  for (let i = 0; i < argv.length; i += 1) { const a = argv[i] as string; if (REPORT_FLAG_RE.test(a)) { if (!a.includes('=')) i += 1; } else out.push(a); }
-  if (framework === 'vitest' || framework === 'jest') {
-    const reportFile = join(reportDir, `${framework}-report.json`); const ri = out.indexOf('--reporter');
-    if (framework === 'vitest' && !out.includes('--reporter=json') && (ri < 0 || out[ri + 1] !== 'json')) out.push('--reporter=json');
-    if (framework === 'jest' && !out.includes('--json')) out.push('--json');
-    out.push(`--outputFile=${reportFile}`);
-    return { argv: out, framework, reportFile, reportFormat: framework === 'vitest' ? 'vitest-json' : 'jest-json' };
-  }
-  if (framework === 'pytest') { const reportFile = join(reportDir, 'pytest-junit.xml'); out.push(`--junitxml=${reportFile}`); return { argv: out, framework, reportFile, reportFormat: 'junit-xml' }; }
-  if (framework === 'go') { if (!out.includes('-json')) out.splice(out.indexOf('test') >= 0 ? out.indexOf('test') + 1 : out.length, 0, '-json'); return { argv: out, framework, reportFile: null, reportFormat: 'go-json' }; }
-  if (framework === 'cargo') { if (!out.some((a) => a.startsWith('--message-format'))) out.splice(out.indexOf('--') >= 0 ? out.indexOf('--') : out.length, 0, '--message-format=json'); return { argv: out, framework, reportFile: null, reportFormat: 'cargo-json' }; }
-  if (!out.some((a) => a.startsWith('--test-reporter'))) out.splice(out.indexOf('--test') >= 0 ? out.indexOf('--test') + 1 : 1, 0, '--test-reporter=tap');
+  const out: string[] = []; const ins = (...flags: string[]): void => { const dd = out.indexOf('--'); out.splice(dd >= 0 ? dd : out.length, 0, ...flags); };
+  for (let i = 0; i < argv.length; i += 1) { const a = argv[i] as string; if (REPORT_FLAG_RE.test(a)) { if (!a.includes('=') && argv[i + 1] !== '--') i += 1; } else out.push(a); }
+  if (framework === 'vitest' || framework === 'jest') { const reportFile = join(reportDir, `${framework}-report.json`); ins(...(framework === 'vitest' ? ['--reporter=json'] : out.includes('--json') ? [] : ['--json']), `--outputFile=${reportFile}`); return { argv: out, framework, reportFile, reportFormat: framework === 'vitest' ? 'vitest-json' : 'jest-json' }; }
+  if (framework === 'pytest') { const reportFile = join(reportDir, 'pytest-junit.xml'); ins(`--junitxml=${reportFile}`); return { argv: out, framework, reportFile, reportFormat: 'junit-xml' }; }
+  if (framework === 'go') { if (!out.includes('-json')) out.splice(out.indexOf('test') >= 0 ? out.indexOf('test') + 1 : (out.indexOf('--') >= 0 ? out.indexOf('--') : out.length), 0, '-json'); return { argv: out, framework, reportFile: null, reportFormat: 'go-json' }; }
+  if (framework === 'cargo') { if (!out.some((a) => a.startsWith('--message-format'))) ins('--message-format=json'); return { argv: out, framework, reportFile: null, reportFormat: 'cargo-json' }; }
+  const ti = out.indexOf('--test'); const dd = out.indexOf('--'); out.splice(ti >= 0 && (dd < 0 || ti < dd) ? ti + 1 : (dd >= 0 ? dd : 1), 0, '--test-reporter=tap');
   return { argv: out, framework, reportFile: null, reportFormat: 'node-tap' };
 }
 /** 解析各测试框架机器报告，提取精确的 passed / failed / skipped 计数。 */

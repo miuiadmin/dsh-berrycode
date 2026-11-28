@@ -125,10 +125,11 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: {
 
 function normalizeAuditReport(raw: Record<string, unknown>): AssessmentAuditReport {
   const requirementAudit: RequirementAuditItem[] = (Array.isArray(raw.requirementAudit) ? raw.requirementAudit : []).map((x) => { const r = asRec(x); const st = asStr(r.status); return { reqId: asStr(r.reqId), status: (VALID_STATUSES.has(st) ? st : 'MISSING') as RequirementAuditItem['status'], evidenceRef: asStr(r.evidenceRef), gap: asStr(r.gap) }; }).filter((i) => i.reqId.length > 0);
-  const v = asStr(raw.verdict); const ev = asRec(raw.evidenceAudit);
+  const v = asStr(raw.verdict); const ev = asRec(raw.evidenceAudit); const ah = asRec(raw.architectureHealth); const ahSt = asStr(ah.status);
   return {
     verdict: (VALID_VERDICTS.has(v) ? v : 'REMEDIATION_REQUIRED') as AssessVerdict, requirementAudit,
-    ...(Object.keys(ev).length > 0 ? { evidenceAudit: { ...(typeof ev.allOraclesProvenAndFresh === 'boolean' ? { allOraclesProvenAndFresh: ev.allOraclesProvenAndFresh } : {}), ...(Array.isArray(ev.blockingFindings) ? { blockingFindings: ev.blockingFindings.map(String) } : {}) } } : {}),
+    ...(Object.keys(ev).length > 0 ? { evidenceAudit: { ...(typeof ev.allOraclesProvenAndFresh === 'boolean' ? { allOraclesProvenAndFresh: ev.allOraclesProvenAndFresh } : {}), ...(typeof ev.antiSlopClean === 'boolean' ? { antiSlopClean: ev.antiSlopClean } : {}), ...(Array.isArray(ev.blockingFindings) ? { blockingFindings: ev.blockingFindings.map(String) } : {}) } } : {}),
+    ...(Object.keys(ah).length > 0 ? { architectureHealth: { ...(ahSt === 'CLEAN' || ahSt === 'WATCH' || ahSt === 'DEGRADED' ? { status: ahSt } : {}), ...(Array.isArray(ah.entropyRisks) ? { entropyRisks: ah.entropyRisks.map(String) } : {}), ...(Array.isArray(ah.duplicatePrimitives) ? { duplicatePrimitives: ah.duplicatePrimitives.map(String) } : {}) } } : {}),
     ...(Array.isArray(raw.planMandatedDefects) ? { planMandatedDefects: raw.planMandatedDefects.map(String) } : {}),
     ...(Array.isArray(raw.remediationTasks) ? { remediationTasks: raw.remediationTasks.map((t) => ({ title: asStr(asRec(t).title), reqIds: Array.isArray(asRec(t).reqIds) ? (asRec(t).reqIds as unknown[]).map(String) : [] })) } : {}),
   };
@@ -193,7 +194,7 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
   const exec = await executeHostAudit(ctx, deps, {
     prefix: 'assess', script: ASSESSMENT_WORKFLOW_SCRIPT, meta: ASSESSMENT_WORKFLOW_META, cwd: input.workspaceRoot, args: wfArgs, ...(input.agent ? { agent: input.agent } : {}),
     fallbackRoles: [{ name: 'requirement-100pct-auditor', description: 'Audit requirements 100%', prompt: `READ-ONLY requirement-100pct-auditor ${JSON.stringify(wfArgs)}` }, { name: 'evidence-architecture-examiner', description: 'Audit evidence & architecture', prompt: `READ-ONLY evidence-architecture-examiner ${JSON.stringify(wfArgs)}` }],
-    mergeFallback: ([p1 = {}, p2 = {}]) => ({ ...p2, ...p1, ...(p2.evidenceAudit ? { evidenceAudit: p2.evidenceAudit } : {}), ...(p2.planMandatedDefects ? { planMandatedDefects: p2.planMandatedDefects } : {}), ...(p2.remediationTasks ? { remediationTasks: p2.remediationTasks } : {}) }),
+    mergeFallback: ([p1 = {}, p2 = {}]) => ({ ...p2, ...p1, ...(p2.evidenceAudit ? { evidenceAudit: p2.evidenceAudit } : {}), ...(p2.architectureHealth ? { architectureHealth: p2.architectureHealth } : {}), ...(p2.planMandatedDefects ? { planMandatedDefects: p2.planMandatedDefects } : {}), ...(p2.remediationTasks ? { remediationTasks: p2.remediationTasks } : {}) }),
   });
   if (exec.error) return fail(exec.mode, escalated, exec.workflowId, 'SHELL_WORKFLOW_REJECTED', exec.error);
   const report = normalizeAuditReport(exec.raw);

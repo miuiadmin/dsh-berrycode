@@ -201,6 +201,7 @@ const DESTRUCTIVE_BINARIES = ['mkfs', 'mkfs.ext4', 'shred', 'wipefs'];
 const SHELL_WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'pwsh', 'powershell']);
 const CMD_WRAPPERS = new Set(['env', 'sudo', 'command', 'nohup']);
 const DESTRUCTIVE_SQL_RE = /\b(DROP\s+(DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i;
+const GIT_INDEX_TAMPER_RE = /\bgit\b[^\n;|&]*\bupdate-index\b[^\n;|&]*--(?:skip-worktree|assume-unchanged)\b/;
 const SCRIPT_RM_RE = /\brm\s+((?:-[^\s;&|\n]+\s+)+)["']?(?:\/(?:\*|["']?(?:\s|$|[;&|]))|\/etc(?:\/|["']?(?:\s|$|[;&|]))|~|\$\{?HOME\}?|\.\.(?:\/|["']?(?:\s|$|[;&|])))/g;
 
 function unwrapArgv(argv: readonly string[]): readonly string[] {
@@ -273,6 +274,7 @@ function isObfuscatedPipe(argv: readonly string[]): boolean {
 
 /** R3 底线：危险命令在无 OS 沙箱时只收紧为「需确认」，不静默放行。 */
 export function evaluateShell(command: ShellCommand, ctx: Pick<FirewallContext, 'repoRoot'>): ShellDecision {
+  if (GIT_INDEX_TAMPER_RE.test(extractShellScript(command.argv) ?? command.argv.join(' '))) return { ok: false, code: 'R1_CONTROL_PLANE', detail: '禁止 git update-index --skip-worktree/--assume-unchanged 隐匿工作区变更', requiresConfirmation: false };
   const destructive = isDestructive(command.argv, ctx.repoRoot);
   if (destructive) {
     return { ok: false, code: 'R3_DESTRUCTIVE', detail: destructive, requiresConfirmation: true };

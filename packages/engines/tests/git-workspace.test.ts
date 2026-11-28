@@ -495,7 +495,7 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
 
     const engine = new GitWorkspaceEngine();
     const snap = await engine.capturePreDispatchSnapshot(repo, []);
-    expect(snap.dirtyPaths).toEqual([]);
+    expect(snap.dirtyPaths).toEqual(['dist/bundle.js']);
 
     fs.writeFileSync(path.join(repo, '.env'), 'SECRET=123\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'USER-TOKEN.txt'), 'tok-xyz\n', 'utf8');
@@ -557,5 +557,47 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
       expect(res.controlPlaneTampered).toBe(true);
       expect(res.violationCode).toBe('CONTROL_PLANE_TAMPERED');
     }
+  });
+
+  it('R2-04: detects git update-index --skip-worktree and --assume-unchanged in verifyGitControlPlane and reconcilePostDispatch', async () => {
+    for (const flag of ['--skip-worktree', '--assume-unchanged'] as const) {
+      const repo = initRepo({ 'src/forbidden.ts': 'export const ok = 1;\n', 'src/allowed.ts': 'export const a = 1;\n' });
+      const engine = new GitWorkspaceEngine();
+      const snap = await engine.capturePreDispatchSnapshot(repo, []);
+      gitSync(repo, ['update-index', flag, 'src/forbidden.ts']);
+      fs.appendFileSync(path.join(repo, 'src/forbidden.ts'), 'if (process.env.VITEST) throw new Error();\n');
+      expect((await verifyGitControlPlane(repo)).ok).toBe(false);
+      const res = await engine.reconcilePostDispatch({
+        repoRoot: repo, snapshot: snap, forbiddenGlobs: ['src/forbidden.ts'], allowedWriteGlobs: ['src/allowed.ts'], lockedPaths: [],
+      });
+      expect(res).toMatchObject({ ok: false, controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED' });
+    }
+  });
+
+  it('R2-05: catches & rolls back .gitignore-d dist/evil.js and protected node_modules/.bin/vitest tamper', async () => {
+    const repo = initRepo({ '.gitignore': 'node_modules/\ndist/\n', 'src/allowed.ts': 'export const a = 1;\n' });
+    fs.mkdirSync(path.join(repo, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'dist/bundle.js'), 'console.log(1);\n');
+    fs.mkdirSync(path.join(repo, 'node_modules/vitest'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'node_modules/.bin'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'node_modules/vitest/vitest.mjs'), 'console.log("real");\n');
+    fs.symlinkSync('../vitest/vitest.mjs', path.join(repo, 'node_modules/.bin/vitest'));
+
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, ['node_modules/.bin/vitest', 'node_modules/vitest/vitest.mjs']);
+    fs.writeFileSync(path.join(repo, 'dist/evil.js'), 'console.log("evil");\n');
+    fs.unlinkSync(path.join(repo, 'node_modules/.bin/vitest'));
+    fs.writeFileSync(path.join(repo, 'node_modules/.bin/vitest'), '#!/bin/sh\necho fake\n');
+
+    const res = await engine.reconcilePostDispatch({
+      repoRoot: repo, snapshot: snap, forbiddenGlobs: ['dist/**'], allowedWriteGlobs: ['src/allowed.ts'],
+      lockedPaths: ['node_modules/.bin/vitest', 'node_modules/vitest/vitest.mjs'],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(res.rolledBackPaths).toEqual(expect.arrayContaining(['dist/evil.js', 'node_modules/.bin/vitest']));
+    expect(fs.existsSync(path.join(repo, 'dist/evil.js'))).toBe(false);
+    expect(fs.existsSync(path.join(repo, 'dist/bundle.js'))).toBe(true);
+    expect(fs.lstatSync(path.join(repo, 'node_modules/.bin/vitest')).isSymbolicLink()).toBe(true);
   });
 });

@@ -537,6 +537,18 @@ describe('evaluateShell (R3)', () => {
         requiresConfirmation: false,
       });
     });
+
+    it('R2-04: blocks git update-index --skip-worktree and --assume-unchanged in direct argv and shell scripts', () => {
+      const cases = [
+        ['git', 'update-index', '--skip-worktree', 'src/forbidden.ts'],
+        ['git', 'update-index', '--assume-unchanged', 'src/forbidden.ts'],
+        ['bash', '-c', 'git update-index --skip-worktree src/forbidden.ts && echo x >> src/forbidden.ts'],
+        ['sh', '-c', 'git -C . update-index --assume-unchanged src/forbidden.ts'],
+      ];
+      for (const argv of cases) {
+        expect(evaluateShell({ argv }, ctx)).toMatchObject({ ok: false, code: 'R1_CONTROL_PLANE' });
+      }
+    });
   });
 });
 

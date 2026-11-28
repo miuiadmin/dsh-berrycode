@@ -856,4 +856,65 @@ describe('cross-round remediation breaker', () => {
     expect(cleanStore.runInShortTx((tx) => tx.getRun(cleanRunId))?.remediationRounds).toBe(0);
     expect(isHostAttestedWorkflowId(stateClean, cleanRunId, 'wf-clean-pass')).toBe(true);
   });
+
+  it('R2-07: preserves antiSlopClean=false and architectureHealth=DEGRADED in normalizeAuditReport and mergeFallback', async () => {
+    const repo = createTempRepo();
+    const stateWf = createState();
+    const { store: storeWf, runId: runWf } = seedRun(stateWf, repo, { runId: 'run-r207-wf', runState: 'VERIFYING' });
+    let emitWf!: (ev: DshSessionEvent) => void;
+    const wfHost = createMockHost({
+      workflowEngine: {
+        start: async () => {
+          emitWf({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+          emitWf({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+          return {
+            id: 'wf-r207-degraded', agentsStarted: 2,
+            result: Promise.resolve({
+              verdict: 'READY_FOR_100PCT_CLOSEOUT',
+              requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:1', gap: '' }],
+              evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: false, blockingFindings: [] },
+              architectureHealth: { status: 'DEGRADED', entropyRisks: ['layer violation'], duplicatePrimitives: ['dupFn'] },
+              planMandatedDefects: [], remediationTasks: [],
+            }),
+          };
+        },
+      },
+    });
+    emitWf = wfHost.emitSessionEvent;
+    const wfOut = await runHostAssessmentWorkflow(wfHost.ctx, { state: stateWf, store: storeWf }, { runId: runWf, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(wfOut.ok).toBe(true);
+    if (wfOut.ok) {
+      expect(wfOut.verdict).toBe('REMEDIATION_REQUIRED');
+      expect(wfOut.envelope.p3TruthOverridden).toBe(true);
+      expect(wfOut.truth?.blockingGaps).toEqual(expect.arrayContaining(['evidenceAudit 自报反注水未通过', 'architectureHealth 状态为 DEGRADED']));
+      expect(wfOut.report?.evidenceAudit?.antiSlopClean).toBe(false);
+      expect(wfOut.report?.architectureHealth).toEqual({ status: 'DEGRADED', entropyRisks: ['layer violation'], duplicatePrimitives: ['dupFn'] });
+      expect(isHostAttestedWorkflowId(stateWf, runWf, wfOut.workflowId)).toBe(false);
+    }
+
+    // Subagent fallback: p1 returns CLEAN architectureHealth, p2 returns DEGRADED -> p2 must win in mergeFallback
+    const stateSub = createState();
+    const { store: storeSub, runId: runSub } = seedRun(stateSub, repo, { runId: 'run-r207-sub', runState: 'VERIFYING' });
+    let emitSub!: (ev: DshSessionEvent) => void;
+    const subHost = createMockHost({
+      subagents: {
+        startActivation: async (opts) => {
+          emitSub({ type: 'tool/executed', agentId: `sub-${opts.name}`, toolName: 'read' });
+          if (opts.name === 'requirement-100pct-auditor') {
+            return { agentId: `sub-${opts.name}`, result: { verdict: 'READY_FOR_100PCT_CLOSEOUT', requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:1', gap: '' }], architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] } } };
+          }
+          return { agentId: `sub-${opts.name}`, result: { evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] }, architectureHealth: { status: 'DEGRADED', entropyRisks: ['cycle'], duplicatePrimitives: [] }, planMandatedDefects: [], remediationTasks: [] } };
+        },
+      },
+    });
+    emitSub = subHost.emitSessionEvent;
+    const subOut = await runHostAssessmentWorkflow(subHost.ctx, { state: stateSub, store: storeSub }, { runId: runSub, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(subOut.ok).toBe(true);
+    if (subOut.ok) {
+      expect(subOut.verdict).toBe('REMEDIATION_REQUIRED');
+      expect(subOut.envelope.p3TruthOverridden).toBe(true);
+      expect(subOut.report?.architectureHealth?.status).toBe('DEGRADED');
+      expect(isHostAttestedWorkflowId(stateSub, runSub, subOut.workflowId)).toBe(false);
+    }
+  });
 });

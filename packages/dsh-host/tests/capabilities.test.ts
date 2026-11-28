@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   attachSessionEventMeter,
   detectAvailableModelFamilies,
+  extractAskUserClarificationAnswers,
   extractModelFamily,
   isWeakSandbox,
   mountBundledSkills,
@@ -24,12 +25,15 @@ import type {
   DshSessionEvent,
   DshSubagentsService,
   DshTokenMeterService,
+  DshToolExecution,
+  DshToolResult,
   DshWorkflowEngine,
 } from '../src/dsh-types.js';
 
 interface MockHostContext {
   readonly ctx: DshContext;
   readonly emitSessionEvent: (event: DshSessionEvent & Record<string, unknown>) => void;
+  readonly emitPostExecute: (exec: DshToolExecution, result: DshToolResult) => void;
   readonly sessionEventRegistrations: () => number;
   readonly pluginCalls: Array<{ readonly plugin: unknown; readonly config?: Record<string, unknown> }>;
   readonly disposed: () => boolean;
@@ -42,6 +46,7 @@ function createMockContext(opts: {
 } = {}): MockHostContext {
   const services = new Map<string, unknown>(Object.entries(opts.services ?? {}));
   const listeners: Array<(event: DshSessionEvent) => void> = [];
+  const postExecListeners: Array<(exec: DshToolExecution, result: DshToolResult) => void> = [];
   const pluginCalls: Array<{ readonly plugin: unknown; readonly config?: Record<string, unknown> }> = [];
   let sessionRegs = 0;
   let unsubscribed = false;
@@ -74,6 +79,14 @@ function createMockContext(opts: {
           if (idx >= 0) listeners.splice(idx, 1);
         };
       }
+      if (event === 'tools/post-execute') {
+        const typed = listener as unknown as (exec: DshToolExecution, result: DshToolResult) => void;
+        postExecListeners.push(typed);
+        return () => {
+          const idx = postExecListeners.indexOf(typed);
+          if (idx >= 0) postExecListeners.splice(idx, 1);
+        };
+      }
       return undefined;
     },
     plugin: (plugin: unknown, config?: Record<string, unknown>) => {
@@ -86,6 +99,9 @@ function createMockContext(opts: {
     ctx,
     emitSessionEvent: (event) => {
       for (const fn of [...listeners]) fn(event);
+    },
+    emitPostExecute: (exec, result) => {
+      for (const fn of [...postExecListeners]) fn(exec, result);
     },
     sessionEventRegistrations: () => sessionRegs,
     pluginCalls,
@@ -423,5 +439,172 @@ describe('Model family discovery & sandbox tightening', () => {
     expect(isWeakSandbox({ id: 'a3', sandboxMode: 'danger-full-access' })).toBe(true);
     expect(isWeakSandbox({ id: 'a4', sandboxMode: 'workspace-write' })).toBe(false);
     expect(isWeakSandbox({ id: 'a5', sandboxMode: 'read-only' })).toBe(false);
+  });
+});
+
+describe('Live ask_user_question clarification extraction & capture', () => {
+  it('extracts immediate answer batch (selected, multi-select + custom, custom-only, skipped default) from JSON string or object content', () => {
+    const jsonResult: DshToolResult = {
+      isError: false,
+      content: JSON.stringify({
+        status: 'answered',
+        answers: [
+          { id: 'Q1', selected: ['PostgreSQL (Recommended)'] },
+          { id: 'Q2', selected: ['Auth', 'RBAC'], custom: 'JWT with 1h TTL' },
+          { id: 'Q3', selected: [], custom: 'Keep existing webhook format' },
+          { id: 'Q4', selected: [], custom: '' },
+          { id: 'Q5', selected: [] },
+        ],
+      }),
+    };
+
+    expect(extractAskUserClarificationAnswers(jsonResult)).toEqual([
+      { questionId: 'Q1', answer: 'PostgreSQL (Recommended)' },
+      { questionId: 'Q2', answer: 'Auth, RBAC; JWT with 1h TTL' },
+      { questionId: 'Q3', answer: 'Keep existing webhook format' },
+      { questionId: 'Q4', answer: '(skipped — default recommended)' },
+      { questionId: 'Q5', answer: '(skipped — default recommended)' },
+    ]);
+
+    const objResult: DshToolResult = {
+      isError: false,
+      content: {
+        answers: [{ id: 'Q1', selected: ['Yes'] }],
+      },
+    };
+    expect(extractAskUserClarificationAnswers(objResult)).toEqual([
+      { questionId: 'Q1', answer: 'Yes' },
+    ]);
+  });
+
+  it('returns null for mode: timed pending state, errored results, malformed JSON, or empty answers', () => {
+    expect(extractAskUserClarificationAnswers({
+      isError: false,
+      content: JSON.stringify({ status: 'pending', requestId: 'req-1' }),
+    })).toBeNull();
+    expect(extractAskUserClarificationAnswers({
+      isError: false,
+      content: JSON.stringify({ status: 'pending', answers: [{ id: 'Q1', selected: ['A'] }] }),
+    })).toBeNull();
+    expect(extractAskUserClarificationAnswers({
+      isError: false,
+      content: { pending: true, answers: [{ id: 'Q1', selected: ['A'] }] },
+    })).toBeNull();
+    expect(extractAskUserClarificationAnswers({
+      isError: true,
+      content: JSON.stringify({ answers: [{ id: 'Q1', selected: ['A'] }] }),
+    })).toBeNull();
+    expect(extractAskUserClarificationAnswers({
+      isError: false,
+      content: JSON.stringify({ isError: true, answers: [{ id: 'Q1', selected: ['A'] }] }),
+    })).toBeNull();
+    expect(extractAskUserClarificationAnswers({
+      isError: false,
+      content: JSON.stringify({ answers: [] }),
+    })).toBeNull();
+    expect(extractAskUserClarificationAnswers({ isError: false, content: '{not-json' })).toBeNull();
+    expect(extractAskUserClarificationAnswers(null)).toBeNull();
+  });
+
+  it('captures tools/post-execute (ask_user_question + mcp__hapi__ask_user_question), ignores pending/error, and converges mode: timed via session/event', () => {
+    const mockHost = createMockContext();
+    const captured: Array<{ readonly runId: string; readonly answers: readonly { readonly questionId: string; readonly answer: string }[] }> = [];
+
+    const meter = attachSessionEventMeter(mockHost.ctx, {
+      resolveRunId: (sid) => (sid === 'sess-t3' ? 'run-t3' : null),
+      onClarificationResolved: (runId, answers) => captured.push({ runId, answers }),
+    });
+
+    // 1) mode: timed pending post-execute must be ignored
+    mockHost.emitPostExecute(
+      { token: 't1', name: 'ask_user_question', arguments: {}, sessionId: 'sess-t3' },
+      { isError: false, content: JSON.stringify({ status: 'pending', pending: true, requestId: 'req-timed' }) },
+    );
+    expect(captured).toHaveLength(0);
+
+    // 2) errored post-execute must be ignored
+    mockHost.emitPostExecute(
+      { token: 't2', name: 'ask_user_question', arguments: {}, sessionId: 'sess-t3' },
+      { isError: true, content: JSON.stringify({ answers: [{ id: 'Q1', selected: ['A'] }] }) },
+    );
+    expect(captured).toHaveLength(0);
+
+    // 3) unrelated tool or unbound session must be ignored
+    mockHost.emitPostExecute(
+      { token: 't3', name: 'read', arguments: {}, sessionId: 'sess-t3' },
+      { isError: false, content: JSON.stringify({ answers: [{ id: 'Q1', selected: ['A'] }] }) },
+    );
+    mockHost.emitPostExecute(
+      { token: 't4', name: 'ask_user_question', arguments: {}, sessionId: 'sess-unbound' },
+      { isError: false, content: JSON.stringify({ answers: [{ id: 'Q1', selected: ['A'] }] }) },
+    );
+    expect(captured).toHaveLength(0);
+
+    // 4) mode: timed async convergence via session/event ask_user/resolved
+    mockHost.emitSessionEvent({
+      type: 'ask_user/resolved',
+      sessionId: 'sess-t3',
+      status: 'pending',
+      payload: { answers: [{ id: 'Q1', selected: ['Premature'] }] },
+    });
+    expect(captured).toHaveLength(0);
+
+    mockHost.emitSessionEvent({
+      type: 'ask_user/resolved',
+      sessionId: 'sess-t3',
+      payload: {
+        status: 'resolved',
+        answers: [
+          { id: 'Q1', selected: ['Option A'] },
+          { id: 'Q2', selected: [], custom: '' },
+        ],
+      },
+    });
+    expect(captured).toEqual([
+      {
+        runId: 'run-t3',
+        answers: [
+          { questionId: 'Q1', answer: 'Option A' },
+          { questionId: 'Q2', answer: '(skipped — default recommended)' },
+        ],
+      },
+    ]);
+
+    // 5) mcp__hapi__ask_user_question alias via tools/post-execute (resolved via agent.sessionId)
+    mockHost.emitPostExecute(
+      { token: 't5', name: 'mcp__hapi__ask_user_question', arguments: {}, agent: { id: 'lead', sessionId: 'sess-t3' } },
+      { isError: false, content: JSON.stringify({ answers: [{ id: 'Q9', selected: ['Yes'], custom: 'strict' }] }) },
+    );
+    expect(captured).toHaveLength(2);
+    expect(captured[1]).toEqual({
+      runId: 'run-t3',
+      answers: [{ questionId: 'Q9', answer: 'Yes; strict' }],
+    });
+
+    // 6) session/event tool/result for ask_user_question
+    mockHost.emitSessionEvent({
+      type: 'tool/result',
+      sessionId: 'sess-t3',
+      toolName: 'ask_user_question',
+      payload: {
+        result: {
+          isError: false,
+          content: JSON.stringify({ answers: [{ id: 'Q10', selected: ['From tool/result'] }] }),
+        },
+      },
+    });
+    expect(captured).toHaveLength(3);
+    expect(captured[2]).toEqual({
+      runId: 'run-t3',
+      answers: [{ questionId: 'Q10', answer: 'From tool/result' }],
+    });
+
+    // 7) dispose removes both session/event and tools/post-execute listeners
+    meter.dispose();
+    mockHost.emitPostExecute(
+      { token: 't6', name: 'ask_user_question', arguments: {}, sessionId: 'sess-t3' },
+      { isError: false, content: JSON.stringify({ answers: [{ id: 'Q11', selected: ['After dispose'] }] }) },
+    );
+    expect(captured).toHaveLength(3);
   });
 });

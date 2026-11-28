@@ -11,6 +11,7 @@ import type {
 const DEFAULT_SKILL_FS_MODULE = '@deepseek-ai/dsh-skill-filesystem';
 const DEFAULT_PROVIDER_NAME = 'dsh-berrycode';
 const TOOL_EVENT_TYPES = new Set(['tool/call', 'tool/result', 'tool/executed', 'tool/completed', 'tools/post-execute']);
+const ASK_USER_TOOLS = new Set(['ask_user_question', 'mcp__hapi__ask_user_question']);
 const NON_FINAL_STATUSES = new Set(['streaming', 'pending', 'in_progress']);
 const FAMILY_RULES: readonly (readonly [RegExp, string])[] = [
   [/^claude/, 'claude'], [/^deepseek/, 'deepseek'], [/^(?:gpt|o[1-9]|chatgpt|codex)(?:[-._]|$)/, 'openai'],
@@ -29,6 +30,7 @@ export interface SessionEventMeterOptions {
   readonly resolveRunId: (sessionId: string) => string | null | undefined;
   readonly onJobSettled?: (event: DshSessionEvent) => void;
   readonly onUsageUpdated?: (runId: string, deltaTokens: number, snapshot: RunUsageSnapshot, event: DshSessionEvent) => void;
+  readonly onClarificationResolved?: (runId: string, answers: readonly { readonly questionId: string; readonly answer: string }[]) => void;
   readonly resolveCostUsd?: (buckets: UsageBuckets, event: DshSessionEvent) => number | null | undefined;
 }
 export interface SessionEventMeter {
@@ -79,12 +81,24 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 const asStr = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
 const asCount = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
 const sumBuckets = (b: UsageBuckets): number => b.uncachedInput + b.output + b.cacheRead + b.cacheWrite;
+const parseObj = (v: unknown): Record<string, unknown> | null => { if (typeof v === 'string') { try { const p: unknown = JSON.parse(v); return isRecord(p) ? p : null; } catch { return null; } } return isRecord(v) ? v : null; };
+const isPendingOrErr = (r: Record<string, unknown>): boolean => r.isError === true || r.status === 'pending' || r.pending === true;
 
 function extractBuckets(event: DshSessionEvent): UsageBuckets | null {
   const raw = event.usage ?? (isRecord(event.payload?.usage) ? event.payload.usage : undefined);
   if (!isRecord(raw)) return null;
   // 仅累加 4 个互斥桶，严禁叠加 reasoningTokens
   return { uncachedInput: asCount(raw.uncachedInput), output: asCount(raw.output), cacheRead: asCount(raw.cacheRead), cacheWrite: asCount(raw.cacheWrite) };
+}
+export function extractAskUserClarificationAnswers(result: unknown): readonly { readonly questionId: string; readonly answer: string }[] | null {
+  let cur = parseObj(result);
+  for (let i = 0; i < 2 && cur; i += 1) { if (isPendingOrErr(cur)) return null; const n = cur.content ?? cur.result; if (n === undefined) break; cur = parseObj(n); }
+  if (!cur || isPendingOrErr(cur) || !Array.isArray(cur.answers)) return null;
+  const out = cur.answers.filter(isRecord).map((a, i) => {
+    const sel = Array.isArray(a.selected) ? a.selected.map((v) => (typeof v === 'string' ? v.trim() : '')).filter(Boolean).join(', ') : (asStr(a.selected)?.trim() ?? '');
+    return { questionId: asStr(a.id) ?? asStr(a.questionId) ?? `Q${i + 1}`, answer: [sel, asStr(a.custom)?.trim() ?? ''].filter(Boolean).join('; ') || (a.selected === undefined && a.custom === undefined ? (asStr(a.answer)?.trim() ?? '') : '') || '(skipped — default recommended)' };
+  });
+  return out.length > 0 ? out : null;
 }
 
 export function attachSessionEventMeter(ctx: DshContext, options: SessionEventMeterOptions): SessionEventMeter {
@@ -114,12 +128,15 @@ export function attachSessionEventMeter(ctx: DshContext, options: SessionEventMe
     return sumBuckets(next) - (prev ? sumBuckets(prev) : 0);
   };
 
+  const emitClarification = (sid: string | undefined, raw: unknown): void => { const runId = sid && options.onClarificationResolved ? options.resolveRunId(sid) : undefined; const answers = runId ? extractAskUserClarificationAnswers(raw) : null; if (runId && answers) options.onClarificationResolved?.(runId, answers); };
   const unsubscribe = ctx.on('session/event', (event: ExtendedSessionEvent) => {
     const payload = event.payload;
     if (event.type === 'job/settled') { options.onJobSettled?.(event); return; }
+    if (event.type === 'ask_user/resolved') { if (event.status !== 'denied' && event.status !== 'error' && event.status !== 'pending') emitClarification(asStr(event.sessionId) ?? asStr(payload?.sessionId), payload ?? event); return; }
     if (TOOL_EVENT_TYPES.has(event.type)) {
       const agentId = asStr(event.agentId) ?? asStr(payload?.agentId);
       const toolName = (asStr(event.toolName) ?? asStr(payload?.toolName) ?? asStr(payload?.name))?.toLowerCase();
+      if (event.type !== 'tool/call' && toolName && ASK_USER_TOOLS.has(toolName)) { if (event.status !== 'denied' && event.status !== 'error' && event.status !== 'pending') emitClarification(asStr(event.sessionId) ?? asStr(payload?.sessionId), payload ?? event); return; }
       if (!agentId || !toolName || !READ_ONLY_AUDIT_TOOLS.has(toolName) || event.status === 'denied' || event.status === 'error' || payload?.isError === true) return;
       const callId = asStr(payload?.callId) ?? asStr(payload?.toolCallId) ?? asStr(payload?.token);
       if (callId) {
@@ -167,6 +184,7 @@ export function attachSessionEventMeter(ctx: DshContext, options: SessionEventMe
     }
     options.onUsageUpdated?.(runId, deltaTokens, toSnapshot(runId), event);
   });
+  const unsubscribePostExec = options.onClarificationResolved ? ctx.on('tools/post-execute', (exec, result) => { if (ASK_USER_TOOLS.has(exec.name.toLowerCase())) emitClarification(asStr(exec.sessionId) ?? asStr(exec.agent?.sessionId), result); }) : undefined;
 
   return {
     getUsage: toSnapshot,
@@ -177,7 +195,7 @@ export function attachSessionEventMeter(ctx: DshContext, options: SessionEventMe
       if (keys) { for (const k of keys) recordedByKey.delete(k); runKeys.delete(runId); }
       for (const [sid, anon] of anonAttemptBySession) if (anon.runId === runId) anonAttemptBySession.delete(sid);
     },
-    dispose: () => { if (typeof unsubscribe === 'function') unsubscribe(); },
+    dispose: () => { if (typeof unsubscribe === 'function') unsubscribe(); if (typeof unsubscribePostExec === 'function') unsubscribePostExec(); },
   };
 }
 

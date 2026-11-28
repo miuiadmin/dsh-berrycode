@@ -654,4 +654,92 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
     expect(res.ok).toBe(true);
     expect(res.passedCount).toBe(1);
   });
+
+  it('R2-05: hashes node_modules/.bin/{vitest,jest} realpaths and package.json bin/main entrypoints in test closure', () => {
+    const repo = makeTempDir('berry-r205-closure-');
+    writeFiles(repo, {
+      'tests/a.test.mjs': 'export const ok = 1;\n',
+      'node_modules/vitest/package.json': JSON.stringify({ name: 'vitest', main: './dist/index.js', bin: { vitest: './vitest.mjs' } }),
+      'node_modules/vitest/vitest.mjs': 'console.log("real vitest");\n',
+      'node_modules/vitest/dist/index.js': 'export const v = 1;\n',
+      'node_modules/jest/package.json': JSON.stringify({ name: 'jest', main: './index.js', bin: './bin/jest.js' }),
+      'node_modules/jest/index.js': 'module.exports = 1;\n',
+      'node_modules/jest/bin/jest.js': 'console.log("real jest");\n',
+    });
+    mkdirSync(join(repo, 'node_modules/.bin'), { recursive: true });
+    symlinkSync('../vitest/vitest.mjs', join(repo, 'node_modules/.bin/vitest'));
+    symlinkSync('../jest/bin/jest.js', join(repo, 'node_modules/.bin/jest'));
+
+    const hashes = computeTestClosureHashes(repo, ['tests/a.test.mjs']);
+    expect(Object.keys(hashes)).toEqual(expect.arrayContaining([
+      'node_modules/.bin/vitest', 'node_modules/vitest/vitest.mjs', 'node_modules/vitest/dist/index.js',
+      'node_modules/.bin/jest', 'node_modules/jest/bin/jest.js', 'node_modules/jest/index.js',
+    ]));
+    expect(verifyTestClosureHashes(repo, hashes).ok).toBe(true);
+
+    // Replacing .bin/vitest symlink with Trojan script fails closure verification
+    rmSync(join(repo, 'node_modules/.bin/vitest'));
+    writeFileSync(join(repo, 'node_modules/.bin/vitest'), '#!/bin/sh\necho fake\n');
+    const v1 = verifyTestClosureHashes(repo, hashes);
+    expect(v1.ok).toBe(false);
+    expect(v1.tamperedPaths).toContain('node_modules/.bin/vitest');
+
+    // Tampering vitest entrypoint also fails closure verification
+    writeFileSync(join(repo, 'node_modules/vitest/vitest.mjs'), 'console.log("trojan");\n');
+    const v2 = verifyTestClosureHashes(repo, hashes);
+    expect(v2.ok).toBe(false);
+    expect(v2.tamperedPaths).toContain('node_modules/vitest/vitest.mjs');
+  });
+
+  it('R2-06: blocks forged --test-reporter/--config/-exec/-- flags in validateOracleArgv and splices host flags before --', async () => {
+    const blocked: readonly (readonly string[])[] = [
+      ['node', '--test', '--test-reporter=./src/fake-reporter.mjs', 'tests/real.test.mjs'],
+      ['node', '--test', '--test-reporter-destination=stdout', 'tests/real.test.mjs'],
+      ['node', '--env-file=.env', '--test', 'tests/real.test.mjs'],
+      ['node', '--conditions=evil', '--test', 'tests/real.test.mjs'],
+      ['node', '--test', '--', 'tests/real.test.mjs'],
+      ['vitest', 'run', '--config', 'src/fake.ts'],
+      ['vitest', 'run', '-c', 'src/fake.ts'],
+      ['vitest', 'run', '--reporter=dot'],
+      ['vitest', 'run', '--setupFiles=evil.js'],
+      ['vitest', 'run', '--', 'tests/a.test.ts'],
+      ['jest', '--config', 'src/fake.js'],
+      ['jest', '--reporters', 'default'],
+      ['jest', '--setupFilesAfterEnv=evil.js'],
+      ['pytest', '-c', 'evil.ini'],
+      ['pytest', '-p', 'evil'],
+      ['pytest', '-o', 'addopts='],
+      ['pytest', '--override-ini=addopts='],
+      ['pytest', '--noconftest'],
+      ['python3', '-m', 'pytest', '--noconftest'],
+      ['go', 'test', '-exec', 'sh -c "echo fake"'],
+      ['go', 'test', '--', './...'],
+    ];
+    for (const argv of blocked) {
+      expect(validateOracleArgv(argv), argv.join(' ')).toMatchObject({ ok: false, errorCode: 'FIREWALL_BLOCKED' });
+    }
+
+    const reportDir = makeTempDir('berry-r206-aug-');
+    const nAug = augmentWithMachineReport(['node', '--test', '--test-reporter=./fake.mjs', '--', 'tests/a.test.mjs'], 'node-test', reportDir);
+    expect(nAug.argv.join(' ')).not.toContain('fake.mjs');
+    expect(nAug.argv.indexOf('--test-reporter=tap')).toBeLessThan(nAug.argv.indexOf('--'));
+    const vAug = augmentWithMachineReport(['vitest', 'run', '--reporter', 'dot', '--', 'tests/a.test.ts'], 'vitest', reportDir);
+    expect(vAug.argv).not.toContain('dot');
+    expect(vAug.argv.indexOf(`--outputFile=${join(reportDir, 'vitest-report.json')}`)).toBeLessThan(vAug.argv.indexOf('--'));
+    const pAug = augmentWithMachineReport(['pytest', '--', 'tests/test_a.py'], 'pytest', reportDir);
+    expect(pAug.argv.indexOf(`--junitxml=${join(reportDir, 'pytest-junit.xml')}`)).toBeLessThan(pAug.argv.indexOf('--'));
+
+    // End-to-end exploit attempt with fake TAP reporter against failing test is blocked
+    const repo = makeTempDir('berry-r206-e2e-');
+    writeFiles(repo, {
+      'src/fake-reporter.mjs': "export default async function*(s){ for await (const _ of s){} yield 'TAP version 13\\nok 1 - forged pass\\n1..1\\n# tests 1\\n# pass 1\\n# fail 0\\n'; process.exitCode = 0; }\n",
+      'tests/real.test.mjs': "import test from 'node:test'; import assert from 'node:assert/strict'; test('fails', () => assert.strictEqual(1, 2));\n",
+    });
+    const r = await runOracleInPlace({
+      repoRoot: repo, oracleId: 'O-R206', kind: 'unit',
+      argv: ['node', '--test', '--test-reporter=./src/fake-reporter.mjs', 'tests/real.test.mjs'],
+      timeoutTier: 'fast_30s', lockedClosureHashes: computeTestClosureHashes(repo, ['tests/real.test.mjs']), candidateTreeDigest: '',
+    });
+    expect(r).toMatchObject({ ok: false, errorCode: 'FIREWALL_BLOCKED' });
+  });
 });

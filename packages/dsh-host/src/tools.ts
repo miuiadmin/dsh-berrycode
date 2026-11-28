@@ -36,6 +36,7 @@ interface HostMem { readonly oracleMeta: Map<string, OracleMeta>; readonly sketc
 
 const RECALL_CAP = 1536;
 const SYNTAX_ERR_RE = /\b(?:SyntaxError|IndentationError|TS\d{4}|Cannot find module)\b/i;
+const TEST_FILE_ARG_RE = /\.(?:[cm]?[jt]sx?|py|go|rs)$/i;
 const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const asArr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String).filter(Boolean) : []);
 const asRec = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {});
@@ -55,6 +56,17 @@ async function computeGitTreeDigest(repoRoot: string): Promise<string> {
     }
     return h.digest('hex');
   } catch { return ''; }
+}
+async function buildHostGitDiff(root: string): Promise<string> {
+  const [gd, dirty] = await Promise.all([execHardenedGit(root, ['diff', 'HEAD']), listDirtyPaths(root)]);
+  const parts: string[] = [];
+  if (gd.exitCode === 0 && gd.stdout.trim()) parts.push(gd.stdout);
+  else if (gd.exitCode !== 0) { const cd = await execHardenedGit(root, ['diff', '--cached']); if (cd.exitCode === 0 && cd.stdout.trim()) parts.push(cd.stdout); }
+  for (const d of dirty) {
+    if (!d.untracked || d.status !== '?') continue;
+    try { const p = resolve(root, d.path); const st = lstatSync(p); if (!st.isFile() || st.size > 2 * 1024 * 1024) continue; const buf = readFileSync(p); if (buf.includes(0)) continue; const lines = buf.toString('utf8').replace(/\r?\n$/, '').split(/\r?\n/); parts.push(`diff --git a/${d.path} b/${d.path}\n--- /dev/null\n+++ b/${d.path}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`); } catch { /* ignore */ }
+  }
+  return parts.join('\n');
 }
 const logEv = (s: SqliteStateStore, id: string, k: string, p: Record<string, unknown>, u: string | null = null): void => { s.runInShortTx((tx) => { tx.appendEvent(id, k, JSON.stringify(p), u); }); };
 const applyTr = (s: SqliteStateStore, id: string, tr: Extract<TransitionResult, { ok: true }>, meta: Record<string, unknown> = {}, u: string | null = null): void => {
@@ -123,17 +135,22 @@ function parseUnits(raw: unknown, rev: number, parent: string | null = null, for
 
 function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: number): { oracles: UpsertOracleInput[]; metas: [string, OracleMeta][] } {
   if (!Array.isArray(raw)) return { oracles: [], metas: [] };
+  const absRoot = existsSync(root) ? realpathSync(root) : resolve(root);
+  const inRepoFile = (p: string): string | null => { try { const r = realpathSync(resolve(absRoot, p)); return lstatSync(r).isFile() && (r.startsWith(`${absRoot}/`) || r.startsWith(`${absRoot}\\`)) ? r : null; } catch { return null; } };
   const oracles: UpsertOracleInput[] = []; const metas: [string, OracleMeta][] = [];
   for (const x of raw) {
     const o = asRec(x); const oracleId = asStr(o.oracleId); if (!oracleId) continue;
-    const lockedTestPaths = asArr(o.lockedTestPaths);
+    const kind = (asStr(o.kind) || 'unit') as OracleKind; const argv = asArr(o.argv); const lockedTestPaths = asArr(o.lockedTestPaths); const behavioral = kind === 'unit' || kind === 'integration';
+    if (behavioral) {
+      if (lockedTestPaths.length === 0) throw new Error(`Behavioral oracle ${oracleId} requires non-empty lockedTestPaths`);
+      const lockedReals = new Set(lockedTestPaths.map((lp) => { const r = inRepoFile(lp); if (!r) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must resolve to an existing in-repo file`); return r; }));
+      for (const tok of argv.slice(1)) { if (!tok || tok.startsWith('-')) continue; const cand = tok.split('::')[0] ?? ''; const r = inRepoFile(cand); if ((r || TEST_FILE_ARG_RE.test(cand)) && (!r || !lockedReals.has(r))) throw new Error(`Oracle ${oracleId} argv test path "${cand}" is not covered by lockedTestPaths`); }
+    }
     const lockedClosureHashes = lockedTestPaths.length > 0 ? computeTestClosureHashes(root, lockedTestPaths) : {};
+    if (behavioral && Object.keys(lockedClosureHashes).length === 0) throw new Error(`Behavioral oracle ${oracleId} produced empty lockedClosureHashes`);
     const timeoutTier = (asStr(o.timeoutTier) || 'fast_30s') as TimeoutTier;
     metas.push([`${runId}:${oracleId}`, { lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, runCount: 0 }]);
-    oracles.push({
-      oracleId, reqIds: asArr(o.reqIds), kind: (asStr(o.kind) || 'unit') as OracleKind, argv: asArr(o.argv), lockedTestPaths, lockedClosureHashes, timeoutTier,
-      redReceiptSha: null, proofStatus: 'unverified', dirtyEpoch: treeEpoch, provenEpoch: null, lastExitCode: null,
-    });
+    oracles.push({ oracleId, reqIds: asArr(o.reqIds), kind, argv, lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, proofStatus: 'unverified', dirtyEpoch: treeEpoch, provenEpoch: null, lastExitCode: null });
   }
   return { oracles, metas };
 }
@@ -186,20 +203,28 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     return okRes({ action, runId: run.runId, state: tr.to, reqsUpserted: reqs.length, unitsUpserted: units.length, oraclesUpserted: oracles.length });
   }
   if (action === 'refine_sketch') {
-    const sliceId = asStr(args.sliceId); const slice = rc.units.find((u) => u.unitId === sliceId && u.kind === 'slice');
+    if (run.state !== 'SCOPING') return errRes('GUARD_BLOCKED', `refine_sketch requires SCOPING state (current: ${run.state})`);
+    const sliceId = asStr(args.sliceId); const slice = rc.units.find((u) => u.unitId === sliceId && u.kind === 'slice' && u.isSketch);
     if (!slice) return errRes('GUARD_BLOCKED', `Sketch slice ${sliceId || '(empty)'} not found`);
     const tasks = parseUnits(args.tasks, run.objectiveRevision, sliceId, 'task').map((t) => ({ ...t, isSketch: false }));
+    if (tasks.length === 0) return errRes('GUARD_BLOCKED', `refine_sketch requires non-empty tasks for slice ${sliceId}`);
+    const existingU = new Set(rc.units.map((u) => u.unitId)); const dupU = tasks.find((t) => existingU.has(t.unitId));
+    if (dupU) return errRes('GUARD_BLOCKED', `refine_sketch cannot overwrite existing unit ${dupU.unitId}`);
     const { oracles, metas } = parseOracles(args.oracles, binding.workspaceRoot, run.runId, run.workspaceTreeEpoch);
+    const existingO = new Set(rc.oracles.map((o) => o.oracleId)); const dupO = oracles.find((o) => existingO.has(o.oracleId));
+    if (dupO) return errRes('GUARD_BLOCKED', `refine_sketch cannot overwrite existing oracle ${dupO.oracleId}`);
     const sketchReqs = mem.sketchReqIds.get(`${run.runId}:${sliceId}`) ?? slice.reqIds;
     const refined = new Set([...asArr(args.reqIds), ...tasks.flatMap((t) => t.reqIds)]);
     const missing = sketchReqs.filter((id) => !refined.has(id));
     if (missing.length > 0) return errRes('GUARD_BLOCKED', `Refined slice ${sliceId} dropped sketch requirements: ${missing.join(', ')}`, { missingReqIds: missing });
+    const covered = new Set([...rc.oracles, ...oracles].filter((o) => o.proofStatus !== 'retired' && (o.kind === 'unit' || o.kind === 'integration')).flatMap((o) => o.reqIds));
+    const uncovered = [...refined].filter((id) => !covered.has(id));
+    if (uncovered.length > 0) return errRes('GUARD_BLOCKED', `Refined slice ${sliceId} missing behavioral oracle coverage: ${uncovered.join(', ')}`, { uncoveredReqIds: uncovered });
     for (const [k, v] of metas) mem.oracleMeta.set(k, v);
     mem.sketchReqIds.set(`${run.runId}:${sliceId}`, [...sketchReqs]);
     store.upsertUnits(run.runId, [{ ...slice, isSketch: false, reqIds: [...refined], status: slice.status === 'sketch' ? 'pending' : slice.status }, ...tasks]);
     if (oracles.length > 0) store.upsertOracles(run.runId, oracles);
-    logEv(store, run.runId, 'checkpoint', { action, sliceId, tasksUpserted: tasks.length });
-    hooks?.onSliceRefined?.(run.runId, sliceId);
+    logEv(store, run.runId, 'checkpoint', { action, sliceId, tasksUpserted: tasks.length }); hooks?.onSliceRefined?.(run.runId, sliceId);
     return okRes({ action, runId: run.runId, sliceId, tasksUpserted: tasks.length, oraclesUpserted: oracles.length });
   }
   if (action === 'amend') {
@@ -220,8 +245,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
 async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; receipts: OracleExecutionReceipt[] }> {
   const { run, store, binding } = rc; const changedPaths = asArr(args.changedPaths); const receipts: OracleExecutionReceipt[] = [];
   const isGitRepo = existsSync(join(binding.workspaceRoot, '.git'));
-  let diffText = typeof args.diffText === 'string' && args.diffText.trim().length > 0 ? args.diffText : '';
-  if (!diffText && isGitRepo) { const gd = await execHardenedGit(binding.workspaceRoot, ['diff', 'HEAD']); if (gd.exitCode === 0) diffText = gd.stdout; }
+  const diffText = isGitRepo ? await buildHostGitDiff(binding.workspaceRoot) : (typeof args.diffText === 'string' && args.diffText.trim().length > 0 ? args.diffText : '');
   if (diffText.trim().length > 0) {
     const dg = runDiffGuard({ repoRoot: binding.workspaceRoot, changedPaths, diffText });
     if (!dg.ok) return { failCode: 'FIREWALL_BLOCKED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: dg.findings.map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts };

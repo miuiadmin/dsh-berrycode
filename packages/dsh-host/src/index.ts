@@ -49,6 +49,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
       if (!event.jobId) return;
       for (const writers of state.activeBackgroundWriters.values()) writers.delete(event.jobId);
     },
+    onClarificationResolved: (runId, answers) => { if ([...state.sessionToRun.values()].some((b) => b.runId === runId && b.tier === 3)) state.clarificationAnswers.set(runId, answers); },
     onUsageUpdated: (runId, _deltaTokens, totals) => {
       const binding = [...state.sessionToRun.values()].find((b) => b.runId === runId);
       const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;

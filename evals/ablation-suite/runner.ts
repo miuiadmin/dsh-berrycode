@@ -1187,6 +1187,11 @@ async function executeSingleTaskArm(
             throw new Error('Expected 0-token deterministic periodic assess');
           }
 
+          // Lawful FSM Edge 5 (EXECUTING -> SCOPING) before refining sketch slice-2, then lock_plan back to EXECUTING
+          store.runInShortTx((tx) => {
+            tx.updateRunState(runId, 'SCOPING', null);
+            tx.appendEvent(runId, 'transition', JSON.stringify({ event: 'amend_or_refine', mode: 'refine', from: 'EXECUTING', to: 'SCOPING' }));
+          });
           const refineRes = await host.callBerryTool('berry_plan', {
             action: 'refine_sketch',
             sliceId: 'slice-2',
@@ -1196,6 +1201,8 @@ async function executeSingleTaskArm(
             })),
           }, execCtx);
           if (refineRes.isError) throw new Error(`T3-01 refine_sketch failed: ${String(refineRes.content)}`);
+          const relockRes = await host.callBerryTool('berry_plan', { action: 'lock_plan', sliceId: 'slice-2' }, execCtx);
+          if (relockRes.isError) throw new Error(`T3-01 re-lock after refine_sketch failed: ${String(relockRes.content)}`);
           // Explicitly verify ContextPrewarmerEngine reuse catalog compiles cleanly
           const reuseCatalog = new ContextPrewarmerEngine({ store, workspaceRoot: ws.repoRoot }).compileSliceReuseCatalog(runId);
           notes.push(`T3-01 reuseCatalogBytes=${Buffer.byteLength(reuseCatalog, 'utf8')}`);

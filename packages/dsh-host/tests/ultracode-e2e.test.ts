@@ -56,6 +56,7 @@ interface MockE2EHost {
   runCommand: (commandName: string, args: string, ctx: { readonly sessionId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<string>;
   callBerryTool: (toolName: 'berry_plan' | 'berry_step' | 'berry_recall', args: Record<string, unknown>, execCtx: { readonly sessionId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<DshToolResult>;
   dispatchWriteTool: (relPath: string, content: string, execCtx: { readonly sessionId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<DshToolResult>;
+  dispatchAskUserTool: (result: DshToolResult, execCtx: { readonly sessionId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }, toolName?: 'ask_user_question' | 'mcp__hapi__ask_user_question') => Promise<DshToolResult>;
   dispose: () => void;
 }
 
@@ -237,7 +238,11 @@ function createMockE2EHost(): MockE2EHost {
       if (mw) return mw(exec, runNext);
       return leaf();
     };
-    return runNext();
+    const result = await runNext();
+    for (const listener of [...(eventListeners.get('tools/post-execute') ?? [])]) {
+      await listener(exec, result);
+    }
+    return result;
   };
 
   const host: MockE2EHost = {
@@ -288,6 +293,17 @@ function createMockE2EHost(): MockE2EHost {
         writeFileSync(absPath, content, 'utf8');
         return { isError: false, content: `wrote ${relPath}` };
       });
+    },
+    dispatchAskUserTool: async (result, execCtx, toolName = 'ask_user_question') => {
+      const exec: DshToolExecution = {
+        token: `tok-${++tokenSeq}`,
+        name: toolName,
+        arguments: {},
+        sessionId: execCtx.sessionId,
+        cwd: execCtx.workspaceRoot,
+        ...(execCtx.agent ? { agent: execCtx.agent } : {}),
+      };
+      return dispatchPipeline(exec, async () => result);
     },
     dispose: () => {
       while (effectCleanups.length > 0) effectCleanups.pop()?.();
@@ -417,10 +433,33 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(host.workflowStartSpy.mock.calls[0]?.[0]?.script).toBe(PREFLIGHT_WORKFLOW_SCRIPT);
     expect(host.workflowStartSpy.mock.calls[0]?.[0]?.meta).toEqual(PREFLIGHT_WORKFLOW_META);
 
-    // Stage 1: host-captured clarification answer unlocks record_clarification, writes CLAR-1, and locks ultracode_clarified = 1
+    // Stage 1: live host-side tools/post-execute ask_user_question capture unlocks record_clarification (pending stays blocked)
     expect(state.preflightReceipts.get(runId)?.autoResolvedDecisions).toHaveLength(1);
-    state.clarificationAnswers.set(runId, [
-      { questionId: 'Q1', answer: 'Yes, export runModN() returning N for modules 1..15' },
+    await host.dispatchAskUserTool(
+      { isError: false, content: JSON.stringify({ status: 'pending', pending: true, requestId: 'req-timed-1' }) },
+      { sessionId, workspaceRoot: repoRoot, agent: leadAgent },
+    );
+    expect(state.clarificationAnswers.get(runId)).toBeUndefined();
+    const blockedClarRes = await host.callBerryTool(
+      'berry_plan',
+      { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Premature' }] },
+      { sessionId, workspaceRoot: repoRoot, agent: leadAgent },
+    );
+    expect(blockedClarRes.isError).toBe(true);
+    expect(parseToolBody(blockedClarRes)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+
+    await host.dispatchAskUserTool(
+      {
+        isError: false,
+        content: JSON.stringify({
+          status: 'answered',
+          answers: [{ id: 'Q1', selected: ['Yes (Recommended)'], custom: 'export runModN() returning N for modules 1..15' }],
+        }),
+      },
+      { sessionId, workspaceRoot: repoRoot, agent: leadAgent },
+    );
+    expect(state.clarificationAnswers.get(runId)).toEqual([
+      { questionId: 'Q1', answer: 'Yes (Recommended); export runModN() returning N for modules 1..15' },
     ]);
     const clarRes = await host.callBerryTool(
       'berry_plan',
@@ -883,5 +922,71 @@ describe('UltraCode M2 End-to-End Integration', () => {
     );
     expect(replayAmendRes.isError).toBe(true);
     expect(parseToolBody(replayAmendRes)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+  });
+
+  it('converges mode: timed ask_user_question via session/event ask_user/resolved for T3 only (never populates T2 runs)', async () => {
+    const { repoRoot, dshHome } = createTempGitWorkspace({ 'src/app.ts': 'export const ok = true;\n' });
+    const host = createMockE2EHost();
+    apply(host.ctx, { dshHome });
+    const state = acquireRetainedState(pluginName).state;
+
+    // T2 run must NOT capture clarificationAnswers
+    const t2Session = 'sess-t2-only';
+    const t2Agent: DshAgent = { id: 'lead-t2', sessionId: t2Session, workspaceRoot: repoRoot, cwd: repoRoot };
+    await host.runCommand('berry', 'start "Small T2 task"', { sessionId: t2Session, workspaceRoot: repoRoot, agent: t2Agent });
+    const t2RunId = state.sessionToRun.get(t2Session)!.runId;
+    await host.dispatchAskUserTool(
+      { isError: false, content: JSON.stringify({ answers: [{ id: 'Q1', selected: ['Yes'] }] }) },
+      { sessionId: t2Session, workspaceRoot: repoRoot, agent: t2Agent },
+      'mcp__hapi__ask_user_question',
+    );
+    expect(state.clarificationAnswers.get(t2RunId)).toBeUndefined();
+    state.clearSessionRun(t2Session);
+
+    // T3 run with mode: timed pending -> blocked -> resolved via session/event ask_user/resolved -> unlocked
+    const { repoRoot: t3Repo, dshHome: t3Home } = createTempGitWorkspace({ 'src/app.ts': 'export const ok = true;\n' });
+    host.dispose();
+    resetRetainedPluginBucket();
+    const t3Host = createMockE2EHost();
+    apply(t3Host.ctx, { dshHome: t3Home });
+    const t3State = acquireRetainedState(pluginName).state;
+    const t3Session = 'sess-t3-timed';
+    const t3Agent: DshAgent = { id: 'lead-t3', sessionId: t3Session, workspaceRoot: t3Repo, cwd: t3Repo };
+    await t3Host.runCommand('berry', 'ultracode "Timed clarification test"', { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent });
+    const t3RunId = t3State.sessionToRun.get(t3Session)!.runId;
+
+    t3Host.setWorkflowHandler(async () => ({
+      id: 'wf-preflight-timed',
+      agentsStarted: 3,
+      result: Promise.resolve({
+        codebaseSummary: 'Minimal repo',
+        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Do work', source: 'objective' }],
+        autoResolvedDecisions: [],
+        blockingQuestions: [{ id: 'Q1', header: 'Choice', question: 'Pick one', multi_select: false, options: [{ label: 'A (Recommended)', description: 'Default' }] }],
+      }),
+    }));
+    expect((await t3Host.callBerryTool('berry_plan', { action: 'preflight' }, { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent })).isError).toBe(false);
+
+    // Pending timed tool return leaves record_clarification blocked
+    await t3Host.dispatchAskUserTool(
+      { isError: false, content: JSON.stringify({ status: 'pending', pending: true }) },
+      { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent },
+    );
+    expect((await t3Host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent })).isError).toBe(true);
+
+    // Async convergence via session/event ask_user/resolved with skipped answer unlocks record_clarification
+    t3Host.emit('session/event', {
+      type: 'ask_user/resolved',
+      sessionId: t3Session,
+      payload: { status: 'resolved', answers: [{ id: 'Q1', selected: [], custom: '' }] },
+    } satisfies DshSessionEvent);
+    expect(t3State.clarificationAnswers.get(t3RunId)).toEqual([{ questionId: 'Q1', answer: '(skipped — default recommended)' }]);
+    const okClar = await t3Host.callBerryTool(
+      'berry_plan',
+      { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Use default recommended option A' }] },
+      { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent },
+    );
+    expect(okClar.isError).toBe(false);
+    expect(parseToolBody(okClar)).toMatchObject({ ok: true, clarifiedCount: 1, ultracodeClarified: true });
   });
 });
