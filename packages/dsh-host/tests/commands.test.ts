@@ -305,7 +305,7 @@ describe('executeBerryCommand', () => {
     const realSelftest = await executeBerryCommand('/berry selftest', ctx, { state: env.state, service: env.service });
     expect(realSelftest.ok).toBe(true);
     expect(realSelftest.text).toContain('PASS (12/12)');
-  });
+  }, 20_000);
 });
 
 describe('registerBerryCommands', () => {

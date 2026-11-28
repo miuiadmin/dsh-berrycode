@@ -11,6 +11,7 @@
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
     "test:boundaries": "vitest run evals/arch-boundaries.test.ts",
+    "test:ablation": "vitest run evals/ablation-suite/ablation.test.ts",
     "check:docs": "node .agents/tools/check-docs.mjs --strict",
     "verify": "pnpm run check:docs && pnpm run typecheck && pnpm run test"
   },

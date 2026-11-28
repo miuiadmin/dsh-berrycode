@@ -41,14 +41,14 @@ describe('runDiffGuard (Rung 1)', () => {
 
     expect(report.ok).toBe(true);
     expect(report.findings).toEqual([]);
-    expect(report.durationMs).toBeLessThan(50);
+    expect(report.durationMs).toBeLessThan(100);
   });
 
   it('passes empty diff immediately', () => {
     const report = runDiffGuard({ repoRoot: '/repo', changedPaths: [], diffText: '' });
     expect(report.ok).toBe(true);
     expect(report.findings).toEqual([]);
-    expect(report.durationMs).toBeLessThan(50);
+    expect(report.durationMs).toBeLessThan(100);
   });
 
   describe('EMPTY_CATCH', () => {

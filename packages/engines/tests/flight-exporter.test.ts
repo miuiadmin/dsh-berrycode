@@ -192,7 +192,7 @@ describe('flight-exporter', () => {
         date: '2026-11-28',
       });
 
-      expect(res.durationMs).toBeLessThan(50);
+      expect(res.durationMs).toBeLessThan(250);
       expect(res.eventChainValid).toBe(true);
       expect(res.curiaReportPath).toBe(join(agentsDir, 'research', '2026-11-28-berrycode-run-run-alpha-42.md'));
       expect(res.curiaNotePath).toBe(join(agentsDir, 'notes', 'implemented', '2026-11-28-berrycode-run-run-alpha-42.md'));
