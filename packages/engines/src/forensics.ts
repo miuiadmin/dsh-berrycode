@@ -73,10 +73,14 @@ const defaultIsPidAlive = (pid: number): boolean => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
 };
-const toRepoRel = (realRoot: string, raw: string): string => {
-  const resolved = path.resolve(realRoot, raw);
-  return normalizePosixPath(path.relative(realRoot, resolved));
+const toRepoRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
+const hasSymlinkAncestor = (realRoot: string, rel: string): boolean => {
+  for (let i = 0, cur = realRoot, parts = rel.split('/'); i < parts.length - 1; i += 1) {
+    try { if (fs.lstatSync((cur = path.join(cur, parts[i]!))).isSymbolicLink()) return true; } catch { return false; }
+  }
+  return false;
 };
+const parseLsTree = (out: string): [string, string][] => out.split('\0').filter(Boolean).map((r) => { const t = r.indexOf('\t'); return [t > 0 ? (r.slice(0, t).split(' ')[1] ?? '') : '', t > 0 ? r.slice(t + 1) : '']; });
 
 /** 清理 `.git/*.lock`（及 `.git/refs/**.lock`）中属主 PID 已死或无存活属主的陈旧锁文件。 */
 export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) => boolean): readonly string[] {
@@ -144,14 +148,23 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
     }
   }
   const preRunWipSet = new Set((options.preRunWipPaths ?? []).map((p) => toRepoRel(realRoot, p)).filter(Boolean)), restored: string[] = [];
+  const isWip = (p: string): boolean => preRunWipSet.has(p) || [...preRunWipSet].some((w) => p.startsWith(`${w}/`));
   for (const rel of new Set(options.managedPaths.map((p) => toRepoRel(realRoot, p)))) {
-    if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel) || preRunWipSet.has(rel)) continue;
+    if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel) || isWip(rel)) continue;
     const full = path.join(realRoot, rel);
-    if ((restoreTarget !== 'HEAD' || headSha !== null) && (await execHardenedGit(realRoot, ['cat-file', '-e', `${restoreTarget}:${rel}`])).exitCode === 0) {
-      fs.rmSync(full, { recursive: true, force: true });
-      if ((await execHardenedGit(realRoot, ['checkout', restoreTarget, '--', rel])).exitCode === 0) { restored.push(rel); continue; }
+    if (restoreTarget !== 'HEAD' || headSha !== null) {
+      const ls = await execHardenedGit(realRoot, ['--literal-pathspecs', 'ls-tree', '-r', '--full-tree', '-z', restoreTarget, '--', rel]);
+      const tracked = ls.exitCode === 0 ? parseLsTree(ls.stdout).filter(([, p]) => p === rel || p.startsWith(`${rel}/`)) : [];
+      if (tracked.length > 0) {
+        const targets = tracked.filter(([, p]) => !isWip(p));
+        for (const [tp, p] of targets) if (tp === 'blob' && !hasSymlinkAncestor(realRoot, p)) { try { const f = path.join(realRoot, p); if (!fs.lstatSync(f).isDirectory()) fs.rmSync(f, { force: true }); } catch { /* ignore */ } }
+        const paths = targets.map(([, p]) => p);
+        if (paths.length > 0 && (await execHardenedGit(realRoot, ['--literal-pathspecs', 'checkout', restoreTarget, '--', ...paths])).exitCode === 0) restored.push(...paths);
+        continue;
+      }
     }
-    if (headSha) await execHardenedGit(realRoot, ['reset', 'HEAD', '--', rel]);
+    if (headSha) await execHardenedGit(realRoot, ['--literal-pathspecs', 'reset', 'HEAD', '--', rel]);
+    if (hasSymlinkAncestor(realRoot, rel) || [...preRunWipSet].some((w) => w.startsWith(`${rel}/`))) continue;
     try { fs.lstatSync(full); fs.rmSync(full, { recursive: true, force: true }); restored.push(rel); } catch { /* ignore */ }
   }
   const restoredPaths = [...new Set(restored)].sort(), restoredSet = new Set(restoredPaths);

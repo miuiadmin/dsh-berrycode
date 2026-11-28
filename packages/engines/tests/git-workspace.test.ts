@@ -602,4 +602,38 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     expect(fs.existsSync(path.join(repo, 'dist/bundle.js'))).toBe(true);
     expect(fs.lstatSync(path.join(repo, 'node_modules/.bin/vitest')).isSymbolicLink()).toBe(true);
   });
+
+  it('rolls back clean tracked binary file mutated with identical size and mtime (racy-git stat-cache immunity)', async () => {
+    const repo = initRepo({ 'src/allowed.ts': 'export const a = 1;\n' });
+    const binPath = path.join(repo, 'assets/blob.bin');
+    const origBytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(60, 0xaa)]);
+    const evilBytes = Buffer.concat([Buffer.from([0x00, 0xff, 0xde, 0xad]), Buffer.alloc(60, 0x55)]);
+    fs.mkdirSync(path.dirname(binPath), { recursive: true });
+    fs.writeFileSync(binPath, origBytes);
+    gitSync(repo, ['add', 'assets/blob.bin']);
+    gitSync(repo, ['commit', '-m', 'add tracked binary']);
+    const stBefore = fs.statSync(binPath);
+
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, []);
+    expect(snap.dirtyPaths).toEqual([]);
+
+    // Same-size, same-mtime in-place binary overwrite within the racy-git window
+    fs.writeFileSync(binPath, evilBytes);
+    fs.utimesSync(binPath, stBefore.atime, stBefore.mtime);
+    expect(fs.statSync(binPath).size).toBe(origBytes.length);
+
+    const res = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot: snap,
+      forbiddenGlobs: ['assets/**'],
+      allowedWriteGlobs: ['src/allowed.ts'],
+      lockedPaths: [],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(res.rolledBackPaths).toEqual(['assets/blob.bin']);
+    expect(fs.readFileSync(binPath).equals(origBytes)).toBe(true);
+    expect(await listDirtyPaths(repo)).toEqual([]);
+  });
 });

@@ -1,151 +1,60 @@
-/**
- * @berrycode/engines 仓外防篡改 SQLite 状态存储（Layer 1，零 DSH 依赖）。
- * 契约权威见 docs/ARCHITECTURE.md §3.3、§5.1 与 .agents/plans/engines/design.md §1。
- */
+/** @berrycode/engines 仓外防篡改 SQLite 状态存储（Layer 1，零 DSH 依赖）；契约见 docs/ARCHITECTURE.md §3.3、§5.1。 */
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import {
-  computeEventHash, GENESIS_HASH,
-  type AmendmentReconcileInput, type AmendmentReconcileResult, type AssessVerdict, type BerryErrorCode,
-  type IntegritySentinelResult, type LedgerNote, type LedgerNoteKind, type OracleKind, type OracleProofStatus,
-  type OracleRecord, type ReqKind, type ReqStatus, type RequirementRecord, type RunOutcome, type RunRecord,
-  type RunState, type RunTier, type StateStorePort, type StateTx, type TimeoutTier, type UnitKind,
-  type UnitStatus, type WorkUnitRecord,
-} from '@berrycode/core';
+import { computeEventHash, GENESIS_HASH, type AmendmentReconcileInput, type AmendmentReconcileResult, type AssessVerdict, type BerryErrorCode, type IntegritySentinelResult, type LedgerNote, type LedgerNoteKind, type OracleKind, type OracleProofStatus, type OracleRecord, type ReqKind, type ReqStatus, type RequirementRecord, type RunOutcome, type RunRecord, type RunState, type RunTier, type StateStorePort, type StateTx, type TimeoutTier, type UnitKind, type UnitStatus, type WorkUnitRecord } from '@berrycode/core';
 import { runSqliteMigrations } from './sqlite-migrations.js';
 
 export interface ExternalDbPath { readonly dir: string; readonly dbPath: string; readonly repoHash: string; }
 export interface DepIndexEntry { readonly repoPath: string; readonly fileSha256: string; }
-export interface SqliteStateStoreOptions {
-  readonly dbPath?: string; readonly gitCommonDir?: string; readonly dshHome?: string;
-  readonly isPidAlive?: (pid: number) => boolean; readonly now?: () => number;
-}
-export interface CreateRunInput {
-  readonly runId: string; readonly workspaceRoot: string; readonly ownerSessionId: string; readonly ownerPid: number;
-  readonly leaseMs: number; readonly tier: 2 | 3; readonly state?: Exclude<RunState, 'IDLE'>;
-  readonly originalObjective: string; readonly currentObjective?: string; readonly baseCommitSha: string;
-  readonly maxBudgetUsd?: number | null; readonly maxHours?: number | null; readonly isPidAlive?: (pid: number) => boolean;
-}
+export interface SqliteStateStoreOptions { readonly dbPath?: string; readonly gitCommonDir?: string; readonly dshHome?: string; readonly isPidAlive?: (pid: number) => boolean; readonly now?: () => number; }
+export interface CreateRunInput { readonly runId: string; readonly workspaceRoot: string; readonly ownerSessionId: string; readonly ownerPid: number; readonly leaseMs: number; readonly tier: 2 | 3; readonly state?: Exclude<RunState, 'IDLE'>; readonly originalObjective: string; readonly currentObjective?: string; readonly baseCommitSha: string; readonly maxBudgetUsd?: number | null; readonly maxHours?: number | null; readonly isPidAlive?: (pid: number) => boolean; }
 export interface UpsertRequirementInput extends RequirementRecord { readonly supersededBy?: string | null; }
-export interface UpsertUnitInput extends WorkUnitRecord {
-  readonly scopeSummary?: string; readonly revisionBound?: number;
-  readonly lastFailureSig?: string | null; readonly lastBlockingCount?: number | null;
-}
-export interface UpsertOracleInput extends OracleRecord {
-  readonly lockedTestPaths?: readonly string[]; readonly lockedClosureHashes?: Readonly<Record<string, string>>;
-  readonly timeoutTier?: TimeoutTier; readonly redReceiptSha?: string | null;
-  readonly v8DiffCoverage?: number | null; readonly lastSummary?: string | null;
-}
+export interface UpsertUnitInput extends WorkUnitRecord { readonly scopeSummary?: string; readonly revisionBound?: number; readonly lastFailureSig?: string | null; readonly lastBlockingCount?: number | null; }
+export interface UpsertOracleInput extends OracleRecord { readonly lockedTestPaths?: readonly string[]; readonly lockedClosureHashes?: Readonly<Record<string, string>>; readonly timeoutTier?: TimeoutTier; readonly redReceiptSha?: string | null; readonly v8DiffCoverage?: number | null; readonly lastSummary?: string | null; }
 export interface StoredOracleMeta { readonly lockedTestPaths: readonly string[]; readonly lockedClosureHashes: Readonly<Record<string, string>>; readonly timeoutTier: TimeoutTier; readonly redReceiptSha: string | null; }
-export interface StoredEventRecord {
-  readonly seq: number; readonly runId: string; readonly unitId: string | null;
-  readonly kind: string; readonly eventHash: string; readonly payloadJson: string; readonly createdAt: number;
-}
-export type RunFieldPatch = Partial<Pick<RunRecord,
-  | 'activeUnitId' | 'state' | 'outcome' | 'currentObjective' | 'objectiveRevision' | 'activeCheckpointRef'
-  | 'pendingIntegrationTreeSha' | 'workspaceTreeEpoch' | 'ultracodeClarified' | 'unitsDoneSinceAssess'
-  | 'remediationRounds' | 'lastAssessWorkflowId' | 'lastAssessEpoch' | 'lastAssessVerdict'
-  | 'maxBudgetUsd' | 'spentUsd' | 'spentTokens' | 'maxHours' | 'leaseExpiresAt'
->>;
+export interface StoredEventRecord { readonly seq: number; readonly runId: string; readonly unitId: string | null; readonly kind: string; readonly eventHash: string; readonly payloadJson: string; readonly createdAt: number; }
+export type RunFieldPatch = Partial<Pick<RunRecord, 'activeUnitId' | 'state' | 'outcome' | 'currentObjective' | 'objectiveRevision' | 'activeCheckpointRef' | 'pendingIntegrationTreeSha' | 'workspaceTreeEpoch' | 'ultracodeClarified' | 'unitsDoneSinceAssess' | 'remediationRounds' | 'lastAssessWorkflowId' | 'lastAssessEpoch' | 'lastAssessVerdict' | 'maxBudgetUsd' | 'spentUsd' | 'spentTokens' | 'maxHours' | 'leaseExpiresAt'>>;
 
 export class ControlPlaneTamperedError extends Error {
   readonly code: Extract<BerryErrorCode, 'CONTROL_PLANE_TAMPERED'> = 'CONTROL_PLANE_TAMPERED';
   override readonly name = 'ControlPlaneTamperedError';
   constructor(detail: string) { super(detail); }
 }
-
 export class RunLockedError extends Error {
   readonly code: Extract<BerryErrorCode, 'RUN_LOCKED_BY_OTHER_SESSION'> = 'RUN_LOCKED_BY_OTHER_SESSION';
   override readonly name = 'RunLockedError';
   readonly activeRunId: string; readonly ownerSessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number;
-  constructor(run: RunRecord) {
-    super(`Workspace locked by session ${run.ownerSessionId} (pid=${run.ownerPid}, run=${run.runId})`);
-    this.activeRunId = run.runId; this.ownerSessionId = run.ownerSessionId; this.ownerPid = run.ownerPid; this.leaseExpiresAt = run.leaseExpiresAt;
-  }
+  constructor(run: RunRecord) { super(`Workspace locked by session ${run.ownerSessionId} (pid=${run.ownerPid}, run=${run.runId})`); this.activeRunId = run.runId; this.ownerSessionId = run.ownerSessionId; this.ownerPid = run.ownerPid; this.leaseExpiresAt = run.leaseExpiresAt; }
 }
 
 interface SentinelTriple { readonly ino: number; readonly dataVersion: number; readonly criticalTableSha256: string; }
 type Row = Record<string, unknown>;
 
-const PATCH_KEYS = new Set<string>([
-  'activeUnitId', 'state', 'outcome', 'currentObjective', 'objectiveRevision', 'activeCheckpointRef',
-  'pendingIntegrationTreeSha', 'workspaceTreeEpoch', 'ultracodeClarified', 'unitsDoneSinceAssess',
-  'remediationRounds', 'lastAssessWorkflowId', 'lastAssessEpoch', 'lastAssessVerdict',
-  'maxBudgetUsd', 'spentUsd', 'spentTokens', 'maxHours', 'leaseExpiresAt',
-]);
+const PATCH_KEYS = new Set<string>(['activeUnitId', 'state', 'outcome', 'currentObjective', 'objectiveRevision', 'activeCheckpointRef', 'pendingIntegrationTreeSha', 'workspaceTreeEpoch', 'ultracodeClarified', 'unitsDoneSinceAssess', 'remediationRounds', 'lastAssessWorkflowId', 'lastAssessEpoch', 'lastAssessVerdict', 'maxBudgetUsd', 'spentUsd', 'spentTokens', 'maxHours', 'leaseExpiresAt']);
 const REQ_COLS = ['req_id', 'run_id', 'kind', 'statement', 'revision_introduced', 'forbidden_globs_json', 'status', 'superseded_by', 'created_at'] as const;
 const UNIT_COLS = ['unit_id', 'run_id', 'parent_id', 'kind', 'seq', 'wave', 'is_sketch', 'title', 'scope_summary', 'req_ids_json', 'depends_on_json', 'allowed_write_globs_json', 'revision_bound', 'retry_rung', 'last_failure_sig', 'last_blocking_count', 'status', 'commit_sha', 'updated_at'] as const;
 const ORACLE_COLS = ['oracle_id', 'run_id', 'req_ids_json', 'kind', 'argv_json', 'locked_test_paths_json', 'locked_closure_hashes_json', 'timeout_tier', 'red_receipt_sha', 'proof_status', 'v8_diff_coverage', 'dirty_epoch', 'proven_epoch', 'last_exit_code', 'last_summary', 'updated_at'] as const;
 const NOTE_COLS = ['note_id', 'workspace_root', 'kind', 'scope_path', 'title', 'summary', 'ceiling', 'due_at', 'max_file_loc', 'upgrade_plan', 'status', 'updated_at'] as const;
 
-const buildUpsertSql = (table: string, pk: string, cols: readonly string[], skip: readonly string[] = [], where = ''): string => {
-  const skipSet = new Set([pk, ...skip]);
-  return `INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')}) ON CONFLICT(${pk}) DO UPDATE SET ${cols.filter((c) => !skipSet.has(c)).map((c) => `${c}=excluded.${c}`).join(',')}${where ? ` WHERE ${where}` : ''}`;
-};
-
-export function resolveExternalDbPath(gitCommonDir: string, dshHome?: string): ExternalDbPath {
-  const repoHash = createHash('sha256').update(realpathSync(gitCommonDir)).digest('hex').slice(0, 16);
-  const dir = join(dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'berrycode', 'repos', repoHash);
-  return { dir, dbPath: join(dir, 'state.db'), repoHash };
-}
-
-function defaultIsPidAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
-}
-
-const isThenable = (v: unknown): v is PromiseLike<unknown> =>
-  (typeof v === 'object' || typeof v === 'function') && v !== null && typeof (v as { then?: unknown }).then === 'function';
+const buildUpsertSql = (table: string, pk: string, cols: readonly string[], skip: readonly string[] = [], where = ''): string => { const skipSet = new Set([pk, ...skip]); return `INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')}) ON CONFLICT(${pk}) DO UPDATE SET ${cols.filter((c) => !skipSet.has(c)).map((c) => `${c}=excluded.${c}`).join(',')}${where ? ` WHERE ${where}` : ''}`; };
+export function resolveExternalDbPath(gitCommonDir: string, dshHome?: string): ExternalDbPath { const repoHash = createHash('sha256').update(realpathSync(gitCommonDir)).digest('hex').slice(0, 16); const dir = join(dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'berrycode', 'repos', repoHash); return { dir, dbPath: join(dir, 'state.db'), repoHash }; }
+function defaultIsPidAlive(pid: number): boolean { if (!Number.isSafeInteger(pid) || pid <= 0) return false; try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; } }
+const isThenable = (v: unknown): v is PromiseLike<unknown> => (typeof v === 'object' || typeof v === 'function') && v !== null && typeof (v as { then?: unknown }).then === 'function';
 const optStr = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
 const optNum = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 const parseArr = (raw: unknown): readonly string[] => { const p: unknown = JSON.parse(String(raw ?? '[]')); return Array.isArray(p) ? p.map(String) : []; };
 const toSnake = (key: string): string => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
-const sanitizeFtsQuery = (query: string): string | null => {
-  const toks = query.replace(/[\x00-\x1f"'`]/g, ' ').split(/\s+/).filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t));
-  return toks.length === 0 ? null : toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
-};
-const matchesScopePrefix = (noteScope: string, scopePath: string): boolean => {
-  const norm = scopePath.replace(/\/+$/, '');
-  return norm === '' || (scopePath.endsWith('/') ? noteScope.startsWith(scopePath) : noteScope === norm || noteScope.startsWith(`${norm}/`));
-};
+const sanitizeFtsQuery = (query: string): string | null => { const toks = query.replace(/[\x00-\x1f"'`]/g, ' ').split(/\s+/).filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t)); return toks.length === 0 ? null : toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(' '); };
+const matchesScopePrefix = (noteScope: string, scopePath: string): boolean => { const norm = scopePath.replace(/\/+$/, ''); return norm === '' || (scopePath.endsWith('/') ? noteScope.startsWith(scopePath) : noteScope === norm || noteScope.startsWith(`${norm}/`)); };
 
-const mapRunRow = (r: Row): RunRecord => ({
-  runId: String(r.run_id), workspaceRoot: String(r.workspace_root), ownerSessionId: String(r.owner_session_id),
-  ownerPid: Number(r.owner_pid), leaseExpiresAt: Number(r.lease_expires_at), activeUnitId: optStr(r.active_unit_id),
-  tier: Number(r.tier) as RunTier, state: String(r.state) as RunState, outcome: optStr(r.outcome) as RunOutcome,
-  originalObjective: String(r.original_objective), currentObjective: String(r.current_objective),
-  objectiveRevision: Number(r.objective_revision), baseCommitSha: String(r.base_commit_sha),
-  activeCheckpointRef: optStr(r.active_checkpoint_ref), pendingIntegrationTreeSha: optStr(r.pending_integration_tree_sha),
-  workspaceTreeEpoch: Number(r.workspace_tree_epoch), ultracodeClarified: Number(r.ultracode_clarified) !== 0,
-  unitsDoneSinceAssess: Number(r.units_done_since_assess), remediationRounds: Number(r.remediation_rounds),
-  lastAssessWorkflowId: optStr(r.last_assess_workflow_id), lastAssessEpoch: Number(r.last_assess_epoch),
-  lastAssessVerdict: optStr(r.last_assess_verdict) as AssessVerdict | null, maxBudgetUsd: optNum(r.max_budget_usd),
-  spentUsd: Number(r.spent_usd), spentTokens: Number(r.spent_tokens), maxHours: optNum(r.max_hours),
-  startedAt: Number(r.started_at), updatedAt: Number(r.updated_at),
-});
-const mapReqRow = (r: Row): RequirementRecord => ({
-  reqId: String(r.req_id), kind: String(r.kind) as ReqKind, status: String(r.status) as ReqStatus,
-  statement: String(r.statement), revisionIntroduced: Number(r.revision_introduced), forbiddenGlobs: parseArr(r.forbidden_globs_json),
-});
-const mapUnitRow = (r: Row): WorkUnitRecord => ({
-  unitId: String(r.unit_id), parentId: optStr(r.parent_id), kind: String(r.kind) as UnitKind, seq: Number(r.seq),
-  wave: Number(r.wave), isSketch: Number(r.is_sketch) !== 0, title: String(r.title), reqIds: parseArr(r.req_ids_json),
-  dependsOn: parseArr(r.depends_on_json), allowedWriteGlobs: parseArr(r.allowed_write_globs_json),
-  retryRung: Number(r.retry_rung), status: String(r.status) as UnitStatus, commitSha: optStr(r.commit_sha), lastFailureSig: optStr(r.last_failure_sig),
-});
-const mapOracleRow = (r: Row): OracleRecord => ({
-  oracleId: String(r.oracle_id), reqIds: parseArr(r.req_ids_json), kind: String(r.kind) as OracleKind,
-  argv: parseArr(r.argv_json), proofStatus: String(r.proof_status) as OracleProofStatus,
-  dirtyEpoch: Number(r.dirty_epoch), provenEpoch: optNum(r.proven_epoch), lastExitCode: optNum(r.last_exit_code),
-});
-const mapNoteRow = (r: Row): LedgerNote => ({
-  noteId: String(r.note_id), kind: String(r.kind) as LedgerNoteKind, scopePath: String(r.scope_path),
-  title: String(r.title), summary: String(r.summary), ceiling: optStr(r.ceiling), dueAt: optNum(r.due_at),
-  maxFileLoc: optNum(r.max_file_loc), upgradePlan: optStr(r.upgrade_plan), status: String(r.status) as LedgerNote['status'],
-});
+const mapRunRow = (r: Row): RunRecord => ({ runId: String(r.run_id), workspaceRoot: String(r.workspace_root), ownerSessionId: String(r.owner_session_id), ownerPid: Number(r.owner_pid), leaseExpiresAt: Number(r.lease_expires_at), activeUnitId: optStr(r.active_unit_id), tier: Number(r.tier) as RunTier, state: String(r.state) as RunState, outcome: optStr(r.outcome) as RunOutcome, originalObjective: String(r.original_objective), currentObjective: String(r.current_objective), objectiveRevision: Number(r.objective_revision), baseCommitSha: String(r.base_commit_sha), activeCheckpointRef: optStr(r.active_checkpoint_ref), pendingIntegrationTreeSha: optStr(r.pending_integration_tree_sha), workspaceTreeEpoch: Number(r.workspace_tree_epoch), ultracodeClarified: Number(r.ultracode_clarified) !== 0, unitsDoneSinceAssess: Number(r.units_done_since_assess), remediationRounds: Number(r.remediation_rounds), lastAssessWorkflowId: optStr(r.last_assess_workflow_id), lastAssessEpoch: Number(r.last_assess_epoch), lastAssessVerdict: optStr(r.last_assess_verdict) as AssessVerdict | null, maxBudgetUsd: optNum(r.max_budget_usd), spentUsd: Number(r.spent_usd), spentTokens: Number(r.spent_tokens), maxHours: optNum(r.max_hours), startedAt: Number(r.started_at), updatedAt: Number(r.updated_at) });
+const mapReqRow = (r: Row): RequirementRecord => ({ reqId: String(r.req_id), kind: String(r.kind) as ReqKind, status: String(r.status) as ReqStatus, statement: String(r.statement), revisionIntroduced: Number(r.revision_introduced), forbiddenGlobs: parseArr(r.forbidden_globs_json) });
+const mapUnitRow = (r: Row): WorkUnitRecord => ({ unitId: String(r.unit_id), parentId: optStr(r.parent_id), kind: String(r.kind) as UnitKind, seq: Number(r.seq), wave: Number(r.wave), isSketch: Number(r.is_sketch) !== 0, title: String(r.title), reqIds: parseArr(r.req_ids_json), dependsOn: parseArr(r.depends_on_json), allowedWriteGlobs: parseArr(r.allowed_write_globs_json), retryRung: Number(r.retry_rung), status: String(r.status) as UnitStatus, commitSha: optStr(r.commit_sha), lastFailureSig: optStr(r.last_failure_sig) });
+const mapOracleRow = (r: Row): OracleRecord => ({ oracleId: String(r.oracle_id), reqIds: parseArr(r.req_ids_json), kind: String(r.kind) as OracleKind, argv: parseArr(r.argv_json), proofStatus: String(r.proof_status) as OracleProofStatus, dirtyEpoch: Number(r.dirty_epoch), provenEpoch: optNum(r.proven_epoch), lastExitCode: optNum(r.last_exit_code) });
+const mapNoteRow = (r: Row): LedgerNote => ({ noteId: String(r.note_id), kind: String(r.kind) as LedgerNoteKind, scopePath: String(r.scope_path), title: String(r.title), summary: String(r.summary), ceiling: optStr(r.ceiling), dueAt: optNum(r.due_at), maxFileLoc: optNum(r.max_file_loc), upgradePlan: optStr(r.upgrade_plan), status: String(r.status) as LedgerNote['status'] });
 
 export class SqliteStateStore implements StateStorePort {
   readonly dbPath: string;

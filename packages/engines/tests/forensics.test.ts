@@ -432,4 +432,90 @@ describe('recoverCrashNonDestructively', () => {
       fs.rmSync(outsideFile, { force: true });
     }
   });
+
+  it('W21-FOR-01: does not traverse symlink parent directories when restoring tracked or untracked managedPaths', async () => {
+    const repo = initRepo({ 'dir/victim.txt': 'tracked-content\n' });
+    const outsideDir = makeTempDir('berry-outside-dir-');
+    const outsideVictim = path.join(outsideDir, 'victim.txt');
+    const outsideUntracked = path.join(outsideDir, 'untracked.txt');
+    fs.writeFileSync(outsideVictim, 'outside-secret\n', 'utf8');
+    fs.writeFileSync(outsideUntracked, 'outside-untracked\n', 'utf8');
+
+    // Replace tracked directory `dir` with a symlink pointing outside repoRoot
+    fs.rmSync(path.join(repo, 'dir'), { recursive: true, force: true });
+    fs.symlinkSync(outsideDir, path.join(repo, 'dir'));
+
+    // First verify untracked path through symlink parent is NOT deleted
+    await recoverCrashNonDestructively({
+      repoRoot: repo,
+      runId: 'run-w21-for-01-untracked',
+      state: 'EXECUTING',
+      activeUnitId: 'u-1',
+      managedPaths: ['dir/untracked.txt'],
+    });
+    expect(fs.existsSync(outsideUntracked)).toBe(true);
+    expect(fs.readFileSync(outsideUntracked, 'utf8')).toBe('outside-untracked\n');
+
+    // Then verify tracked path through symlink parent restores safely inside repo without deleting outside file
+    const plan = await recoverCrashNonDestructively({
+      repoRoot: repo,
+      runId: 'run-w21-for-01',
+      state: 'EXECUTING',
+      activeUnitId: 'u-1',
+      managedPaths: ['dir/victim.txt'],
+    });
+
+    expect(fs.existsSync(outsideVictim)).toBe(true);
+    expect(fs.readFileSync(outsideVictim, 'utf8')).toBe('outside-secret\n');
+    expect(fs.existsSync(outsideUntracked)).toBe(true);
+    expect(fs.readFileSync(outsideUntracked, 'utf8')).toBe('outside-untracked\n');
+    expect(plan.restoredPaths).toContain('dir/victim.txt');
+    expect(fs.readFileSync(path.join(repo, 'dir/victim.txt'), 'utf8')).toBe('tracked-content\n');
+  });
+
+  it('W21-FOR-02: preserves untracked files and preRunWipPaths when managedPaths contains a tracked directory', async () => {
+    const repo = initRepo({
+      'src/a.ts': 'export const a = 1;\n',
+      'src/wip.ts': 'export const wip = 0;\n',
+    });
+    fs.writeFileSync(path.join(repo, 'src/a.ts'), 'export const a = 999;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/wip.ts'), 'export const wip = 42;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/untracked.txt'), 'keep-me\n', 'utf8');
+
+    const plan = await recoverCrashNonDestructively({
+      repoRoot: repo,
+      runId: 'run-w21-for-02',
+      state: 'EXECUTING',
+      activeUnitId: 'u-2',
+      managedPaths: ['src'],
+      preRunWipPaths: ['src/wip.ts'],
+    });
+
+    expect(fs.readFileSync(path.join(repo, 'src/a.ts'), 'utf8')).toBe('export const a = 1;\n');
+    expect(fs.readFileSync(path.join(repo, 'src/wip.ts'), 'utf8')).toBe('export const wip = 42;\n');
+    expect(fs.existsSync(path.join(repo, 'src/untracked.txt'))).toBe(true);
+    expect(fs.readFileSync(path.join(repo, 'src/untracked.txt'), 'utf8')).toBe('keep-me\n');
+    expect(plan.restoredPaths).toEqual(['src/a.ts']);
+    expect(plan.preservedWipPaths).toContain('src/wip.ts');
+    expect(plan.preservedWipPaths).toContain('src/untracked.txt');
+  });
+
+  it('W21-FOR-03: preserves tracked git submodule (160000 gitlink) instead of deleting it', async () => {
+    const subOrigin = initRepo({ 'lib.txt': 'sub-v1\n' });
+    const repo = initRepo({ 'README.md': '# super\n' });
+    gitSync(repo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', subOrigin, 'vendor/sub']);
+    gitSync(repo, ['commit', '-m', 'add submodule']);
+
+    const plan = await recoverCrashNonDestructively({
+      repoRoot: repo,
+      runId: 'run-w21-for-03',
+      state: 'EXECUTING',
+      activeUnitId: 'u-3',
+      managedPaths: ['vendor/sub'],
+    });
+
+    expect(fs.existsSync(path.join(repo, 'vendor/sub'))).toBe(true);
+    expect(fs.readFileSync(path.join(repo, 'vendor/sub/lib.txt'), 'utf8')).toBe('sub-v1\n');
+    expect(plan.restoredPaths).toContain('vendor/sub');
+  });
 });

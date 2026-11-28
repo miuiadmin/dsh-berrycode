@@ -14,7 +14,7 @@ interface ParsedFileDiff { path: string; readonly added: DiffLine[]; readonly re
 interface PatternRule { readonly re: RegExp; readonly label: string; }
 
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests)\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|rs|py)$/i;
-const DEFAULT_SECURITY_PATH_RE = /(?:auth|crypto|payment|firewall|fsm|guard|permission|policy)/i;
+const DEFAULT_SECURITY_PATH_RE = /(?:^|[/._-])(auth|crypto|payment|migrations?|firewall|fsm|guard|permission|policy)(?:[/._-]|$)/i;
 const HUNK_HEADER_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const DIFF_GIT_RE = /^diff --git (?:"?a\/.+?"?) (?:"?b\/(.+?)"?)$/;
 
@@ -168,7 +168,7 @@ function checkTypeSuppression(file: ParsedFileDiff, findings: DiffGuardFinding[]
 }
 
 function checkSecurityGuardRegression(file: ParsedFileDiff, globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
-  const isCritical = globs?.length ? globs.some((g) => globMatches(g, file.path)) : !isTestFile(file.path) && DEFAULT_SECURITY_PATH_RE.test(file.path);
+  const isCritical = globs?.length ? globs.some((g) => globMatches(g, file.path)) : !isTestFile(file.path) && DEFAULT_SECURITY_PATH_RE.test(file.path.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1/$2'));
   if (!isCritical) return;
   const removedGuards = file.removed.filter((e) => GUARD_CHECK_RE.test(stripComments(e.text, file.path)));
   if (removedGuards.length && !file.added.some((e) => GUARD_CHECK_RE.test(stripComments(e.text, file.path)))) {

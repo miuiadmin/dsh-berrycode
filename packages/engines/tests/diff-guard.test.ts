@@ -272,6 +272,28 @@ describe('runDiffGuard (Rung 1)', () => {
       expect(report.ok).toBe(true);
       expect(report.findings).toEqual([]);
     });
+
+    it('matches camelCase and segment boundaries without false positives on author/authorities paths', () => {
+      const diffText = [
+        makeDiff('src/author.ts', '@@ -1,3 +1,2 @@', [' export function getAuthor(id: string) {', '-  if (!id) throw new Error("missing");', '   return id;', ' }']),
+        makeDiff('src/authorities-list.ts', '@@ -1,3 +1,2 @@', [' export function list(x: string) {', '-  validate(x);', '   return [x];', ' }']),
+        makeDiff('src/authService.ts', '@@ -1,3 +1,2 @@', [' export function login(tok: string) {', '-  if (!tok) throw new Error("unauth");', '   return true;', ' }']),
+        makeDiff('src/payment/charge.ts', '@@ -1,3 +1,2 @@', [' export function pay(amt: number) {', '-  verify(amt);', '   return amt;', ' }']),
+        makeDiff('src/firewall.ts', '@@ -1,3 +1,2 @@', [' export function gate(ok: boolean) {', '-  if (!ok) deny();', '   return true;', ' }']),
+      ].join('\n');
+
+      const report = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/author.ts', 'src/authorities-list.ts', 'src/authService.ts', 'src/payment/charge.ts', 'src/firewall.ts'],
+        diffText,
+      });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path }))).toEqual([
+        { ruleId: 'SECURITY_GUARD_REGRESSION', path: 'src/authService.ts' },
+        { ruleId: 'SECURITY_GUARD_REGRESSION', path: 'src/payment/charge.ts' },
+        { ruleId: 'SECURITY_GUARD_REGRESSION', path: 'src/firewall.ts' },
+      ]);
+    });
   });
 
   describe('TEST_SKIP_OR_TAUTOLOGY', () => {
