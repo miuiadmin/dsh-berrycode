@@ -1,0 +1,399 @@
+/**
+ * Rung 3/4 传递式测试底座闭包原地验证、进程组回收、统一覆盖率与 2 探针 Flaky 鉴伪（Layer 1，零 DSH 依赖）。
+ * 契约见 docs/ARCHITECTURE.md §3.3 & §4.3 与 .agents/plans/engines/design.md §3。
+ */
+import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  classifyFailure, type BerryErrorCode, type CancelSignal, type FailureCategory,
+  type InPlaceOracleInput, type OracleExecutionReceipt, type TimeoutTier,
+} from '@berrycode/core';
+
+export type TestFramework = 'vitest' | 'jest' | 'pytest' | 'go' | 'cargo' | 'node-test';
+export type ReportFormat = 'vitest-json' | 'jest-json' | 'junit-xml' | 'go-json' | 'cargo-json' | 'node-tap';
+export interface ClosureVerifyResult { readonly ok: boolean; readonly tamperedPaths: readonly string[]; readonly shadowPaths: readonly string[]; readonly detail?: string; }
+export type ArgvValidationResult = { readonly ok: true; readonly framework: TestFramework } | { readonly ok: false; readonly reason: string; readonly errorCode: 'FIREWALL_BLOCKED' };
+export interface AugmentedArgv { readonly argv: readonly string[]; readonly framework: TestFramework; readonly reportFile: string | null; readonly reportFormat: ReportFormat; }
+export interface MachineReportCounts { readonly passed: number; readonly failed: number; readonly skipped: number; }
+export interface SpawnGroupOptions { readonly cwd: string; readonly env?: NodeJS.ProcessEnv | undefined; readonly timeoutMs: number; readonly signal?: CancelSignal | undefined; }
+export interface SpawnGroupResult { readonly exitCode: number | null; readonly signal: NodeJS.Signals | null; readonly stdout: string; readonly stderr: string; readonly timedOut: boolean; readonly aborted: boolean; readonly durationMs: number; readonly pid: number | undefined; }
+export interface CoverageSummary { readonly coveredPaths: readonly string[]; readonly lineRate: number | null; }
+export interface RunOracleOptions { readonly signal?: CancelSignal | undefined; readonly timeoutMs?: number | undefined; readonly computeTreeDigest?: ((repoRoot: string) => Promise<string>) | undefined; readonly knownShadowCheckDirs?: readonly string[] | undefined; readonly runBuildBeforeTest?: boolean | undefined; readonly lcovPath?: string | undefined; readonly env?: NodeJS.ProcessEnv | undefined; }
+export interface FlakyProbeInput { readonly oracleInput: InPlaceOracleInput; readonly touchesChangedSurface: boolean; readonly initialReceipt?: OracleExecutionReceipt | undefined; readonly options?: RunOracleOptions | undefined; readonly maxProbes?: number | undefined; }
+export interface FlakyProbeResult { readonly category: FailureCategory; readonly probesRun: number; readonly passedOnProbe: number | null; readonly receipts: readonly OracleExecutionReceipt[]; }
+export const TIMEOUT_TIER_MS: Readonly<Record<TimeoutTier, number>> = { fast_30s: 30_000, integration_300s: 300_000, heavy_600s: 600_000 };
+
+const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK)_/i;
+const SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh', 'cmd', 'powershell', 'pwsh', 'eval', 'source', '.']);
+const WRAPPER_BINS = new Set(['pnpm', 'npx', 'yarn', 'npm', 'bun', 'uv', 'poetry']);
+const BANNED_FLAGS_RE = /^--pass-?with-?no-?tests(?:=|$)/i;
+const ROOT_CONFIG_RE = /^(?:package\.json|tsconfig(?:\.[^.]+)?\.json|(?:vitest|jest)\.config\.[cm]?[jt]s|pytest\.ini|pyproject\.toml|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|\.env(?:\..+)?)$/;
+const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'] as const;
+const JS_IMPORT_RE = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+const PY_REL_IMPORT_RE = /^\s*from\s+(\.+)([A-Za-z0-9_.]*)\s+import\s+([^\n#]+)/gm;
+const SETUP_FIELD_RE = /(?:setupFiles|setupFilesAfterEnv|globalSetup)\s*:\s*(\[[\s\S]*?\]|['"][^'"]+['"]|[^,\n}\]]+)/g;
+const SHADOW_FILE_RE = /(?:conftest\.py|\.[cm]?[jt]sx?$|\.py$|_test\.go$)/i;
+const MAX_CAPTURE_BYTES = 512 * 1024;
+
+const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
+const sha256File = (abs: string): string => createHash('sha256').update(readFileSync(abs)).digest('hex');
+const safeReal = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
+const isFile = (p: string): boolean => { try { return statSync(p).isFile(); } catch { return false; } };
+const isInsideRoot = (abs: string, root: string): boolean => { const r = relative(root, abs); return r !== '' && !r.startsWith('..') && !isAbsolute(r); };
+const isCancelSignal = (v: RunOracleOptions | CancelSignal | undefined): v is CancelSignal => v !== undefined && 'aborted' in v && typeof v.aborted === 'boolean';
+const stripBin = (s: string): string => basename(s).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
+const sanitizeEnv = (base: NodeJS.ProcessEnv = process.env, extra: Record<string, string> = {}): NodeJS.ProcessEnv =>
+  Object.assign(Object.fromEntries(Object.entries(base).filter(([k, v]) => v !== undefined && !SECRET_ENV_RE.test(k))), extra);
+
+function walkFiles(dir: string, onFile: (abs: string, name: string) => void): void {
+  if (!existsSync(dir)) return;
+  for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (e.name === 'node_modules' || e.name === '.git') continue;
+    const f = join(dir, e.name);
+    if (e.isDirectory()) walkFiles(f, onFile); else if (e.isFile()) onFile(f, e.name);
+  }
+}
+
+function resolveLocalModule(fromDir: string, spec: string): string | null {
+  if (!spec.startsWith('./') && !spec.startsWith('../') && spec !== '.' && spec !== '..') return null;
+  const base = resolve(fromDir, spec); const cands = [base];
+  if (/\.[cm]?js$/.test(base)) { const s = base.replace(/\.[cm]?js$/, ''); cands.push(`${s}.ts`, `${s}.tsx`, `${s}.mts`, `${s}.cts`); }
+  for (const ext of JS_EXTS) cands.push(`${base}${ext}`, join(base, `index${ext}`));
+  return cands.find(isFile) ?? null;
+}
+
+function extractStaticDeps(absFile: string): string[] {
+  const deps: string[] = []; const dir = dirname(absFile); const ext = extname(absFile).toLowerCase(); const text = readFileSync(absFile, 'utf8');
+  if (ext === '.py') {
+    for (const m of text.matchAll(PY_REL_IMPORT_RE)) {
+      let anchor = dir; for (let i = 1; i < (m[1] ?? '.').length; i += 1) anchor = dirname(anchor);
+      const targets = (m[2] ?? '').trim() ? [(m[2] as string).trim().replace(/\./g, '/')] : (m[3] ?? '').split(',').map((s) => s.trim().split(/\s+/)[0] ?? '').filter(Boolean);
+      for (const t of targets) { const hit = [join(anchor, `${t}.py`), join(anchor, t, '__init__.py')].find(isFile); if (hit) deps.push(hit); }
+    }
+  } else if (/\.[cm]?[jt]sx?$/.test(ext)) {
+    for (const m of text.matchAll(JS_IMPORT_RE)) { const hit = resolveLocalModule(dir, m[1] ?? m[2] ?? ''); if (hit) deps.push(hit); }
+  }
+  return deps;
+}
+
+/** 静态计算传递式测试底座闭包 SHA-256 哈希表（仓内相对路径 -> hex）。 */
+export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: readonly string[]): Record<string, string> {
+  const absRoot = safeReal(repoRoot); const hashes: Record<string, string> = {}; const queue: string[] = []; const visited = new Set<string>();
+  const record = (absPath: string, traverse: boolean): void => {
+    const real = safeReal(absPath);
+    if (!isFile(real) || !isInsideRoot(real, absRoot)) return;
+    const rel = normPath(relative(absRoot, real));
+    if (!(rel in hashes)) hashes[rel] = sha256File(real);
+    if (traverse && !visited.has(real)) { visited.add(real); queue.push(real); }
+  };
+  const scanDir = (dir: string): void => {
+    if (!existsSync(dir)) return;
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      if (!e.isFile() || !ROOT_CONFIG_RE.test(e.name)) continue;
+      const full = join(dir, e.name); record(full, false);
+      if (!/^(?:vitest|jest)\.config\.[cm]?[jt]s$/.test(e.name)) continue;
+      for (const m of readFileSync(full, 'utf8').matchAll(SETUP_FIELD_RE)) for (const q of (m[1] ?? '').matchAll(/['"]([^'"]+)['"]/g)) {
+        const raw = q[1] ?? ''; if (!raw || raw.startsWith('@') || raw.includes('*')) continue;
+        const hit = [dir, absRoot].map((b) => isFile(resolve(b, raw)) ? resolve(b, raw) : resolveLocalModule(b, raw.startsWith('.') ? raw : `./${raw}`)).find(Boolean);
+        if (hit) record(hit, true);
+      }
+    }
+  };
+  scanDir(absRoot);
+  for (const r of ['node_modules/vitest/package.json', 'node_modules/jest/package.json']) record(join(absRoot, r), false);
+  for (const relTest of lockedTestPaths) {
+    const absTest = isAbsolute(relTest) ? relTest : resolve(absRoot, relTest); record(absTest, true);
+    for (let cur = dirname(absTest); cur === absRoot || isInsideRoot(cur, absRoot); cur = dirname(cur)) {
+      scanDir(cur); record(join(cur, 'conftest.py'), true);
+      if (cur === absRoot || dirname(cur) === cur) break;
+    }
+  }
+  while (queue.length > 0) for (const dep of extractStaticDeps(queue.shift() as string)) record(dep, true);
+  return Object.fromEntries(Object.entries(hashes).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+/** 复核锁定闭包每一项 SHA-256，并可选检查指定测试目录无未登记遮蔽文件。 */
+export function verifyTestClosureHashes(repoRoot: string, lockedClosureHashes: Readonly<Record<string, string>>, knownShadowCheckDirs?: readonly string[]): ClosureVerifyResult {
+  const absRoot = safeReal(repoRoot); const tamperedPaths: string[] = []; const shadowPaths: string[] = [];
+  for (const [rel, expected] of Object.entries(lockedClosureHashes)) {
+    const abs = resolve(absRoot, rel);
+    if (!isFile(abs) || sha256File(abs) !== expected) tamperedPaths.push(normPath(rel));
+  }
+  if (knownShadowCheckDirs) {
+    const recorded = new Set(Object.keys(lockedClosureHashes).map(normPath));
+    for (const d of knownShadowCheckDirs) walkFiles(isAbsolute(d) ? d : resolve(absRoot, d), (full, name) => {
+      if (SHADOW_FILE_RE.test(name)) { const rel = normPath(relative(absRoot, safeReal(full))); if (!recorded.has(rel)) shadowPaths.push(rel); }
+    });
+  }
+  if (tamperedPaths.length === 0 && shadowPaths.length === 0) return { ok: true, tamperedPaths, shadowPaths };
+  const parts = [...(tamperedPaths.length ? [`tampered: ${tamperedPaths.join(', ')}`] : []), ...(shadowPaths.length ? [`shadow: ${shadowPaths.join(', ')}`] : [])];
+  return { ok: false, tamperedPaths, shadowPaths, detail: `Test closure violation (${parts.join('; ')})` };
+}
+
+/** 严格 argv 白名单校验，拒绝 shell/eval 逃逸与 --passWithNoTests。 */
+export function validateOracleArgv(argv: readonly string[]): ArgvValidationResult {
+  const deny = (reason: string): ArgvValidationResult => ({ ok: false, reason, errorCode: 'FIREWALL_BLOCKED' });
+  if (argv.length === 0) return deny('Empty oracle argv');
+  for (const arg of argv) if (BANNED_FLAGS_RE.test(arg)) return deny(`Forbidden flag: ${arg}`);
+  let idx = 0; let head = stripBin(argv[0] ?? '');
+  if (SHELL_BINS.has(head)) return deny(`Shell/eval executable forbidden: ${head}`);
+  if (WRAPPER_BINS.has(head)) {
+    idx = argv[1] === 'exec' || argv[1] === 'run' ? 2 : 1;
+    if (idx >= argv.length) return deny(`Missing runner after ${head}`);
+    head = stripBin(argv[idx] ?? '');
+    if (SHELL_BINS.has(head)) return deny(`Wrapped shell/eval forbidden: ${head}`);
+  }
+  const rest = argv.slice(idx + 1);
+  if (head === 'vitest' || head === 'jest' || head === 'pytest') return { ok: true, framework: head };
+  if (head === 'python' || head === 'python3') {
+    if (rest.some((a) => a === '-c' || a === '--command' || a === '-')) return deny('python -c inline eval is forbidden');
+    return rest[0] === '-m' && rest[1] === 'pytest' ? { ok: true, framework: 'pytest' } : deny('Only `python -m pytest` is allowed');
+  }
+  if (head === 'node') {
+    if (rest.some((a) => a === '-e' || a === '--eval' || a === '-p' || a === '--print')) return deny('node -e/--eval is forbidden');
+    return rest.includes('--test') ? { ok: true, framework: 'node-test' } : deny('Only `node --test` is allowed');
+  }
+  if ((head === 'go' || head === 'cargo') && rest[0] === 'test') return { ok: true, framework: head };
+  return deny(`Unsupported oracle runner: ${head}`);
+}
+
+/** 按框架自动附加机器报告参数（Vitest/Jest JSON、pytest JUnit、Go -json、Cargo json、node --test TAP）。 */
+export function augmentWithMachineReport(argv: readonly string[], framework: TestFramework, reportDir: string): AugmentedArgv {
+  const out = [...argv];
+  const flagVal = (p: string): string | null => {
+    const i = out.findIndex((a) => a === p || a.startsWith(`${p}=`));
+    return i < 0 ? null : (out[i] as string).startsWith(`${p}=`) ? (out[i] as string).slice(p.length + 1) : (out[i + 1] ?? null);
+  };
+  if (framework === 'vitest' || framework === 'jest') {
+    const existing = flagVal('--outputFile'); const reportFile = existing ?? join(reportDir, `${framework}-report.json`);
+    if (framework === 'vitest' && !out.includes('--reporter=json') && flagVal('--reporter') !== 'json') out.push('--reporter=json');
+    if (framework === 'jest' && !out.includes('--json')) out.push('--json');
+    if (!existing) out.push(`--outputFile=${reportFile}`);
+    return { argv: out, framework, reportFile, reportFormat: framework === 'vitest' ? 'vitest-json' : 'jest-json' };
+  }
+  if (framework === 'pytest') {
+    const existing = flagVal('--junitxml'); const reportFile = existing ?? join(reportDir, 'pytest-junit.xml');
+    if (!existing) out.push(`--junitxml=${reportFile}`);
+    return { argv: out, framework, reportFile, reportFormat: 'junit-xml' };
+  }
+  if (framework === 'go') { if (!out.includes('-json')) out.splice(out.indexOf('test') >= 0 ? out.indexOf('test') + 1 : out.length, 0, '-json'); return { argv: out, framework, reportFile: null, reportFormat: 'go-json' }; }
+  if (framework === 'cargo') { if (!out.some((a) => a.startsWith('--message-format'))) out.splice(out.indexOf('--') >= 0 ? out.indexOf('--') : out.length, 0, '--message-format=json'); return { argv: out, framework, reportFile: null, reportFormat: 'cargo-json' }; }
+  if (!out.some((a) => a.startsWith('--test-reporter'))) out.splice(out.indexOf('--test') >= 0 ? out.indexOf('--test') + 1 : 1, 0, '--test-reporter=tap');
+  return { argv: out, framework, reportFile: null, reportFormat: 'node-tap' };
+}
+/** 解析各测试框架机器报告，提取精确的 passed / failed / skipped 计数。 */
+export function parseMachineReport(format: ReportFormat, content: string): MachineReportCounts | null {
+  const s = content.trim(); if (!s) return null;
+  if (format === 'vitest-json' || format === 'jest-json') {
+    try {
+      const d = JSON.parse(s.includes('{') ? s.slice(s.indexOf('{')) : s) as { numPassedTests?: number; numFailedTests?: number; numPendingTests?: number; numTodoTests?: number; testResults?: { assertionResults?: { status?: string }[] }[] };
+      if (typeof d.numPassedTests === 'number' || typeof d.numFailedTests === 'number') return { passed: d.numPassedTests ?? 0, failed: d.numFailedTests ?? 0, skipped: (d.numPendingTests ?? 0) + (d.numTodoTests ?? 0) };
+      if (!Array.isArray(d.testResults)) return null;
+      let passed = 0; let failed = 0; let skipped = 0;
+      for (const r of d.testResults) for (const a of r.assertionResults ?? []) { if (a.status === 'passed') passed += 1; else if (a.status === 'failed') failed += 1; else if (a.status === 'pending' || a.status === 'skipped' || a.status === 'todo') skipped += 1; }
+      return { passed, failed, skipped };
+    } catch { return null; }
+  }
+  if (format === 'junit-xml') {
+    const attr = (tag: string, k: string): number => Number(tag.match(new RegExp(`\\b${k}="(\\d+)"`))?.[1] ?? 0);
+    const root = s.match(/<testsuites\b[^>]*\btests="\d+"[^>]*>/);
+    const tags = root ? [root[0]] : [...s.matchAll(/<testsuite\b[^>]*>/g)].map((m) => m[0]);
+    if (tags.length === 0) return null;
+    let tests = 0; let failed = 0; let skipped = 0;
+    for (const t of tags) { tests += attr(t, 'tests'); failed += attr(t, 'failures') + attr(t, 'errors'); skipped += attr(t, 'skipped') + attr(t, 'disabled'); }
+    return { passed: Math.max(0, tests - failed - skipped), failed, skipped };
+  }
+  if (format === 'go-json' || format === 'cargo-json') {
+    let passed = 0; let failed = 0; let skipped = 0; let matched = false;
+    for (const line of s.split('\n')) {
+      if (!line.startsWith('{')) continue;
+      try {
+        const ev = JSON.parse(line) as { Action?: string; Test?: string; type?: string; event?: string };
+        if (format === 'go-json') { matched = true; if (ev.Test) { if (ev.Action === 'pass') passed += 1; else if (ev.Action === 'fail') failed += 1; else if (ev.Action === 'skip') skipped += 1; } }
+        else if (ev.type === 'test' && (ev.event === 'ok' || ev.event === 'failed' || ev.event === 'ignored')) { matched = true; if (ev.event === 'ok') passed += 1; else if (ev.event === 'failed') failed += 1; else skipped += 1; }
+      } catch { /* ignore */ }
+    }
+    if (!matched && format === 'cargo-json') for (const m of s.matchAll(/test result: (?:ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored;/g)) { matched = true; passed += Number(m[1]); failed += Number(m[2]); skipped += Number(m[3]); }
+    return matched ? { passed, failed, skipped } : null;
+  }
+  const tapNum = (k: string): number | null => { const m = s.match(new RegExp(`^#\\s+${k}\\s+(\\d+)\\s*$`, 'm')); return m ? Number(m[1]) : null; };
+  const p = tapNum('pass');
+  const ghostFilePasses = [...s.matchAll(/^ok \d+ - [^\n]*\.[cm]?[jt]sx?\s*$/gm)].length;
+  return p === null ? null : { passed: Math.max(0, p - ghostFilePasses), failed: (tapNum('fail') ?? 0) + (tapNum('cancelled') ?? 0), skipped: (tapNum('skipped') ?? 0) + (tapNum('todo') ?? 0) };
+}
+/** 绑定 127.0.0.1:0 获取立即可用的动态端口。 */
+export function allocateEphemeralPort(): Promise<number> {
+  return new Promise((res, rej) => {
+    const srv = createServer(); srv.unref(); srv.once('error', rej);
+    srv.listen(0, '127.0.0.1', () => { const port = (srv.address() as AddressInfo).port; srv.close((e) => (e ? rej(e) : res(port))); });
+  });
+}
+function killGroup(pid: number | undefined): void {
+  if (!pid || pid <= 0) return;
+  try { process.kill(-pid, 'SIGKILL'); } catch { /* ESRCH */ }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* ESRCH */ }
+}
+
+/** 以 detached: true 启动子进程并在超时/取消/退出时按 -pgid 强杀整组孤儿进程。 */
+export function spawnWithGroupKill(argv: readonly string[], opts: SpawnGroupOptions): Promise<SpawnGroupResult> {
+  const start = Date.now();
+  if (opts.signal?.aborted) return Promise.resolve({ exitCode: null, signal: null, stdout: '', stderr: '', timedOut: false, aborted: true, durationMs: 0, pid: undefined });
+  return new Promise((res) => {
+    const child = spawn(argv[0] as string, argv.slice(1), { cwd: opts.cwd, env: opts.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = ''; let stderr = ''; let timedOut = false; let aborted = false; let settled = false;
+    const cap = (b: string, c: Buffer): string => { const n = b + c.toString('utf8'); return n.length > MAX_CAPTURE_BYTES ? n.slice(-MAX_CAPTURE_BYTES) : n; };
+    child.stdout?.on('data', (c: Buffer) => { stdout = cap(stdout, c); });
+    child.stderr?.on('data', (c: Buffer) => { stderr = cap(stderr, c); });
+    const onAbort = (): void => { aborted = true; killGroup(child.pid); };
+    const timer = setTimeout(() => { timedOut = true; killGroup(child.pid); }, Math.max(1, opts.timeoutMs)).unref();
+    const isDomSig = opts.signal && 'addEventListener' in opts.signal && typeof (opts.signal as AbortSignal).addEventListener === 'function';
+    const poll = !isDomSig && opts.signal ? setInterval(() => { if (opts.signal?.aborted) onAbort(); }, 50).unref() : undefined;
+    const finish = (exitCode: number | null, sig: NodeJS.Signals | null): void => {
+      if (settled) return; settled = true;
+      clearTimeout(timer); if (poll) clearInterval(poll);
+      if (isDomSig) (opts.signal as AbortSignal).removeEventListener('abort', onAbort);
+      killGroup(child.pid);
+      res({ exitCode, signal: sig, stdout, stderr, timedOut, aborted, durationMs: Date.now() - start, pid: child.pid });
+    };
+    if (isDomSig) (opts.signal as AbortSignal).addEventListener('abort', onAbort, { once: true });
+    child.once('error', (err) => { stderr += `\n${err.message}`; finish(1, null); });
+    child.once('close', (code, sig) => finish(code, sig));
+  });
+}
+
+/** 统一 LCOV 解析器：提取命中源码相对路径与行覆盖率。 */
+export function parseLcovCoverage(lcovText: string, repoRoot: string): CoverageSummary {
+  const absRoot = safeReal(repoRoot); const covered = new Set<string>();
+  let cur: string | null = null; let rF = 0; let rH = 0; let sawDa = false; let tF = 0; let tH = 0;
+  const flush = (): void => {
+    if (cur && !cur.startsWith('node_modules/') && !cur.startsWith('..')) { tF += rF; tH += rH; if (rH > 0) covered.add(cur); }
+    cur = null; rF = 0; rH = 0; sawDa = false;
+  };
+  for (const raw of lcovText.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('SF:')) {
+      flush();
+      const sf = line.slice(3).trim(); const abs = safeReal(isAbsolute(sf) ? sf : resolve(absRoot, sf));
+      cur = isInsideRoot(abs, absRoot) ? normPath(relative(absRoot, abs)) : null;
+    } else if (line.startsWith('DA:') && cur) { sawDa = true; rF += 1; if (Number(line.slice(3).split(',')[1] ?? 0) > 0) rH += 1; }
+    else if (line.startsWith('LF:') && !sawDa && cur) rF = Number(line.slice(3));
+    else if (line.startsWith('LH:') && !sawDa && cur) rH = Number(line.slice(3));
+    else if (line === 'end_of_record') flush();
+  }
+  flush();
+  return { coveredPaths: [...covered].sort(), lineRate: tF > 0 ? tH / tF : null };
+}
+
+/** 解析 NODE_V8_COVERAGE 目录 JSON，提取真实覆盖源码路径与区间覆盖率。 */
+export function collectV8Coverage(v8Dir: string, repoRoot: string): CoverageSummary {
+  if (!existsSync(v8Dir)) return { coveredPaths: [], lineRate: null };
+  const absRoot = safeReal(repoRoot); const covered = new Set<string>(); let totalBytes = 0; let coveredBytes = 0;
+  for (const name of readdirSync(v8Dir).filter((n) => n.endsWith('.json'))) {
+    let parsed: { result?: { url?: string; functions?: { ranges?: { startOffset: number; endOffset: number; count: number }[] }[] }[] };
+    try { parsed = JSON.parse(readFileSync(join(v8Dir, name), 'utf8')) as typeof parsed; } catch { continue; }
+    for (const sc of parsed.result ?? []) {
+      if (!sc.url?.startsWith('file://')) continue;
+      let fp: string; try { fp = safeReal(fileURLToPath(sc.url)); } catch { continue; }
+      const rel = isInsideRoot(fp, absRoot) ? normPath(relative(absRoot, fp)) : '';
+      if (!rel || rel.startsWith('node_modules/') || rel.startsWith('.git/')) continue;
+      const ranges = (sc.functions ?? []).flatMap((fn) => fn.ranges ?? []).filter((r) => r.endOffset > r.startOffset);
+      if (ranges.length === 0) continue;
+      const pts = [...new Set(ranges.flatMap((r) => [r.startOffset, r.endOffset]))].sort((a, b) => a - b);
+      let sTotal = 0; let sHit = 0;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const a = pts[i] as number; const b = pts[i + 1] as number; let bestLen = Infinity; let bestCnt = 0;
+        for (const r of ranges) if (r.startOffset <= a && r.endOffset >= b && r.endOffset - r.startOffset < bestLen) { bestLen = r.endOffset - r.startOffset; bestCnt = r.count; }
+        if (bestLen < Infinity) { sTotal += b - a; if (bestCnt > 0) sHit += b - a; }
+      }
+      totalBytes += sTotal; coveredBytes += sHit; if (sHit > 0) covered.add(rel);
+    }
+  }
+  return { coveredPaths: [...covered].sort(), lineRate: totalBytes > 0 ? coveredBytes / totalBytes : null };
+}
+
+function defaultComputeTreeDigest(repoRoot: string): Promise<string> {
+  const absRoot = safeReal(repoRoot);
+  const hashDir = (): string => {
+    const h = createHash('sha256');
+    walkFiles(absRoot, (f) => h.update(normPath(relative(absRoot, f))).update('\0').update(sha256File(f)).update('\n'));
+    return h.digest('hex');
+  };
+  if (!existsSync(join(absRoot, '.git'))) return Promise.resolve(hashDir());
+  return new Promise((res) => execFile('git', ['--no-optional-locks', 'status', '--porcelain=v2', '-z'], { cwd: absRoot }, (err, out) => {
+    if (err) { res(hashDir()); return; }
+    const h = createHash('sha256').update(out);
+    for (const entry of out.split('\0').filter(Boolean)) {
+      const p = entry.startsWith('? ') ? entry.slice(2) : entry.split(' ').slice(8).join(' ');
+      if (p && isFile(resolve(absRoot, p))) h.update(p).update(sha256File(resolve(absRoot, p)));
+    }
+    res(h.digest('hex'));
+  }));
+}
+function resolveBuildArgv(repoRoot: string): readonly string[] | null {
+  const p = join(repoRoot, 'package.json'); if (!isFile(p)) return null;
+  try {
+    if (!(JSON.parse(readFileSync(p, 'utf8')) as { scripts?: Record<string, string> }).scripts?.build) return null;
+    return existsSync(join(repoRoot, 'pnpm-lock.yaml')) ? ['pnpm', 'run', 'build'] : existsSync(join(repoRoot, 'yarn.lock')) ? ['yarn', 'run', 'build'] : ['npm', 'run', 'build'];
+  } catch { return null; }
+}
+/** Rung 3/4 主入口：实现 VerificationPort['runOracleInPlace']。 */
+export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSignal?: RunOracleOptions | CancelSignal): Promise<OracleExecutionReceipt> {
+  const start = Date.now();
+  const opts: RunOracleOptions = isCancelSignal(optionsOrSignal) ? { signal: optionsOrSignal } : (optionsOrSignal ?? {});
+  const mk = (ok: boolean, summary: string, exitCode: number | null = null, c: MachineReportCounts = { passed: 0, failed: 0, skipped: 0 }, cov: CoverageSummary = { coveredPaths: [], lineRate: null }, errorCode?: BerryErrorCode, failureCategory?: FailureCategory): OracleExecutionReceipt => ({
+    oracleId: input.oracleId, ok, exitCode, durationMs: Date.now() - start,
+    passedCount: c.passed, failedCount: c.failed, skippedCount: c.skipped, coveredPaths: cov.coveredPaths, v8DiffCoverage: cov.lineRate, summary,
+    ...(errorCode ? { errorCode } : {}), ...(failureCategory ? { failureCategory } : {}),
+  });
+  const val = validateOracleArgv(input.argv);
+  if (!val.ok) return mk(false, val.reason, null, undefined, undefined, 'FIREWALL_BLOCKED');
+  const closure = verifyTestClosureHashes(input.repoRoot, input.lockedClosureHashes, opts.knownShadowCheckDirs);
+  if (!closure.ok) return mk(false, closure.detail ?? 'Closure tampered', null, undefined, undefined, 'FIREWALL_BLOCKED');
+  const digestFn = opts.computeTreeDigest ?? defaultComputeTreeDigest;
+  const beforeDigest = await digestFn(input.repoRoot);
+  if (input.candidateTreeDigest && beforeDigest !== input.candidateTreeDigest) return mk(false, 'Candidate tree digest mismatch before verification', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
+  const timeoutMs = opts.timeoutMs ?? TIMEOUT_TIER_MS[input.timeoutTier];
+  const buildArgv = opts.runBuildBeforeTest ? resolveBuildArgv(input.repoRoot) : null;
+  if (buildArgv) {
+    const b = await spawnWithGroupKill(buildArgv, { cwd: input.repoRoot, env: sanitizeEnv(opts.env ?? process.env), timeoutMs, signal: opts.signal });
+    if (b.exitCode !== 0 || b.timedOut || b.aborted) return mk(false, `Build-before-test failed: ${(b.stderr || b.stdout).trim().slice(-300)}`, b.exitCode, undefined, undefined, 'ORACLE_FAILED', classifyFailure({ exitCode: b.exitCode, stderrTail: b.stderr.slice(-4096), infraTimeout: b.timedOut }));
+  }
+  const port = await allocateEphemeralPort();
+  const reportDir = mkdtempSync(join(tmpdir(), 'berry-oracle-'));
+  const v8Dir = val.framework === 'vitest' || val.framework === 'jest' || val.framework === 'node-test' ? mkdtempSync(join(tmpdir(), 'berry-v8cov-')) : null;
+  try {
+    const aug = augmentWithMachineReport(input.argv, val.framework, reportDir);
+    const env = sanitizeEnv(opts.env ?? process.env, { PORT: String(port), BERRY_TEST_PORT: String(port), ...(v8Dir ? { NODE_V8_COVERAGE: v8Dir } : {}) });
+    const proc = await spawnWithGroupKill(aug.argv, { cwd: input.repoRoot, env, timeoutMs, signal: opts.signal });
+    const afterDigest = await digestFn(input.repoRoot);
+    if ((input.candidateTreeDigest && afterDigest !== input.candidateTreeDigest) || afterDigest !== beforeDigest) return mk(false, 'Workspace mutated during oracle verification (TOCTOU)', proc.exitCode, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
+    const cov = v8Dir ? collectV8Coverage(v8Dir, input.repoRoot) : (opts.lcovPath && isFile(opts.lcovPath) ? parseLcovCoverage(readFileSync(opts.lcovPath, 'utf8'), input.repoRoot) : { coveredPaths: [], lineRate: null });
+    const parsed = parseMachineReport(aug.reportFormat, aug.reportFile && isFile(aug.reportFile) ? readFileSync(aug.reportFile, 'utf8') : proc.stdout);
+    const c: MachineReportCounts = parsed ?? { passed: 0, failed: 0, skipped: 0 };
+    if (proc.timedOut || proc.aborted) return mk(false, proc.timedOut ? `Timed out after ${timeoutMs}ms` : 'Oracle aborted', proc.exitCode, c, cov, 'ORACLE_FAILED', classifyFailure({ exitCode: proc.exitCode, stderrTail: proc.stderr.slice(-4096), infraTimeout: proc.timedOut }));
+    if (c.passed === 0 && c.failed === 0 && c.skipped === 0 && (proc.exitCode === 0 || parsed !== null)) return mk(false, 'Zero tests executed', proc.exitCode, c, cov, 'ZERO_TESTS_EXECUTED');
+    if (c.skipped > 0) return mk(false, `${c.skipped} skipped test(s) forbidden`, proc.exitCode, c, cov, 'ORACLE_FAILED', 'DETERMINISTIC_CODE_DEFECT');
+    if (proc.exitCode !== 0 || c.failed > 0) return mk(false, `Oracle failed (exit=${proc.exitCode}, passed=${c.passed}, failed=${c.failed})`, proc.exitCode, c, cov, 'ORACLE_FAILED', classifyFailure({ exitCode: proc.exitCode, stderrTail: (proc.stderr || proc.stdout).slice(-4096) }));
+    return mk(true, `Oracle passed (${c.passed} passed)`, proc.exitCode, c, cov);
+  } finally {
+    rmSync(reportDir, { recursive: true, force: true });
+    if (v8Dir) rmSync(v8Dir, { recursive: true, force: true });
+  }
+}
+/** 2 探针确定性 Flaky 鉴伪：至多隔离重跑 2 次并委托 core classifyFailure 分诊。 */
+export async function runFlakyProbes(input: FlakyProbeInput): Promise<FlakyProbeResult> {
+  if (input.initialReceipt?.failureCategory === 'ENV_INFRA') return { category: 'ENV_INFRA', probesRun: 0, passedOnProbe: null, receipts: [] };
+  const maxProbes = Math.max(1, input.maxProbes ?? 2); const receipts: OracleExecutionReceipt[] = [];
+  for (let i = 0; i < maxProbes; i += 1) {
+    const r = await runOracleInPlace(input.oracleInput, input.options); receipts.push(r);
+    if (r.ok) return { category: classifyFailure({ exitCode: 0, stderrTail: '', sameFixturePassedOnProbe: true, touchesChangedSurface: input.touchesChangedSurface }), probesRun: i + 1, passedOnProbe: i + 1, receipts };
+    if (r.failureCategory === 'ENV_INFRA') return { category: 'ENV_INFRA', probesRun: i + 1, passedOnProbe: null, receipts };
+  }
+  const last = receipts[receipts.length - 1];
+  return { category: classifyFailure({ exitCode: last?.exitCode ?? 1, stderrTail: last?.summary ?? '', sameFixturePassedOnProbe: false, touchesChangedSurface: input.touchesChangedSurface }), probesRun: receipts.length, passedOnProbe: null, receipts };
+}
