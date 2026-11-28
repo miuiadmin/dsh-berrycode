@@ -103,8 +103,8 @@ export interface LedgerNote {
 
 ### 4. R1–R4 防火墙、3 桶 Flaky 故障分诊与被动 Red Receipt（`firewall.ts`）
 
-- 写前 4 条零误报红线（`evaluateWrite`）：先将 `~` 与 `~/` 按 `homeDir` 展开并规范化路径，再校验 R1（仓外 `$DSH_HOME/berrycode/**` + 敏感凭据禁区 `~/.ssh/**`、`~/.aws/**`、`~/.oppo-agent/**`、`*USER-TOKEN.txt`、`**/.env*`）、R2（Non-Goal 与租约边界）、R3（不可逆数据销毁、高信噪比混淆管道如 `base64 -d | sh` 与本地新建危险脚本）、R4（传递式测试底座闭包与 POSIX 硬链接 `nlink !== 1`）。
-- Shell 命令深度解析（`evaluateShell`）：递归剥离最多 16 层包装器（`env`/`sudo`/`command`/`nohup`/`timeout`/`exec`/`nice`、前导环境变量赋值与 `env -S`/`--split-string` 参数拆解）并提取嵌套 `sh`/`bash`/`zsh`/`dash`/`pwsh` `-c` 脚本分段校验；硬阻断 `git update-index --skip-worktree` 与 `--assume-unchanged` 隐匿工作区变更（`R1_CONTROL_PLANE`，`requiresConfirmation: false`），并拦截 `rm -rf ~`/`$HOME`/越出 `repoRoot`、磁盘/SQL 销毁、混淆管道与危险本地脚本。
+- 写前 4 条零误报红线（`evaluateWrite`）：先将 `~` 与 `~/` 按 `homeDir` 展开并规范化路径，经线性时间 DP `globMatches` 匹配（免疫回溯型 ReDoS），再校验 R1（仓外 `$DSH_HOME/berrycode/**` + 敏感凭据禁区 `~/.ssh/**`、`~/.aws/**`、`~/.oppo-agent/**`、`*USER-TOKEN.txt`、`**/.env*`）、R2（Non-Goal 与租约边界）、R3（不可逆数据销毁、高信噪比混淆管道如 `base64 -d | sh` 与本地新建危险脚本）、R4（传递式测试底座闭包与 POSIX 硬链接 `nlink !== 1`）。
+- Shell 命令深度解析（`evaluateShell`）：递归剥离最多 16 层包装器（`env`/`sudo`/`command`/`nohup`/`timeout`/`exec`/`nice`、前导环境变量赋值与 `env -S`/`--split-string` 参数拆解）并提取嵌套 `sh`/`bash`/`zsh`/`dash`/`pwsh` `-c` 脚本分段校验；管道到 Shell 识别由单遍线性扫描器 `hasPipeToShell` 执行（闭合 POSIX 管道与 `O(N^2)` 边缘）；硬阻断 `git update-index --skip-worktree` 与 `--assume-unchanged` 隐匿工作区变更（`R1_CONTROL_PLANE`，`requiresConfirmation: false`），并拦截 `rm -rf ~`/`$HOME`/越出 `repoRoot`、磁盘/SQL 销毁、混淆管道与危险本地脚本。
 - 3 桶前置故障分诊（`classifyFailure` + `reduceFailureRung`）：
   1. `ENV_INFRA`（`EADDRINUSE`、`OOM 137`、容器/依赖拉取超时）：自动环境恢复 ≤ 2 次，**不消耗 `retry_rung`**，超限报 `INFRA_UNHEALTHY` 切 `PAUSED`；
   2. `DETERMINISTIC_CODE_DEFECT`：正常沿 `R1 → R2 → R3` 推进并按结构化签名去重，R3 熔断并将 DAG 下游标 `blocked_by_upstream`；
@@ -119,8 +119,8 @@ export interface LedgerNote {
 - [x] `classifier.ts` 与 `model-router.ts` 单测覆盖 T0/T1 0 B、`activeRunTier` 单向锁定、默认 ≤ 260 B 微胶囊、camelCase 高危路径拆分/R2 锁 `frontier` 及单模型 `inherit`
 - [x] `firewall.ts` 单测覆盖 R1 凭据禁区、`~` 展开、Shell 包装器递归剥离（含 `env -S`）、`git update-index --skip-worktree` 阻断、R4 传递闭包/硬链接与 3 桶 Flaky 分诊硬帽
 
-> Verified: 2026-11-28 · b973e5e · 5/5 · tests 403
-> Quality reviewed: lead agent 经 Wave 15 零缺陷收敛复审 packages/core/src/*（1,511 LOC，严格通过 AST 边界门禁与 403 条离线单测）· 2026-11-28
+> Verified: 2026-11-28 · 38c6074 · 5/5 · tests 459
+> Quality reviewed: lead agent 经 Wave 15–19 对抗加固复审 packages/core/src/*（1,581 LOC，线性时间 DP globMatches 与单遍扫描 hasPipeToShell 闭合 ReDoS/POSIX 管道边缘，严格通过 AST 边界门禁与 459 条离线单测）· 2026-11-28
 
 ## 适用边界
 

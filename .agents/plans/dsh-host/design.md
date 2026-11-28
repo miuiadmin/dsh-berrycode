@@ -84,8 +84,8 @@ Version: 1.1.0
 - [x] `workflow-assess-gate.ts` 单测覆盖宿主直调 `workflowEngine.start()`、四重物理证明拦截空壳/幻觉 `file:line`、`remediationTasks` 自动落库以及模型自调通用 `workflow` 不计关单回执
 - [x] Real-Host 与命令单测覆盖 Preset 动态探测顺序、`skillCtx.plugin(skillFilesystem, ...)`、`ask_user_question`（含 `mode: 'timed'` 收敛）、预算熔断、`/berry review`、`/berry resume` 恢复与 HMR `'replacement'` 保活
 
-> Verified: 2026-11-28 · b973e5e · 5/5 · tests 137
-> Quality reviewed: lead agent 经 Wave 15 零缺陷收敛复审 packages/dsh-host/src/*（2,818 LOC，含 dsh-types.ts 99 LOC）、esbuild 自包含 Bundle（255.0 kB / 10 文件）与 DSH 0.2.2-rc.5 隔离 headless/web Profile 实测（137 单测全绿，零 Cordis 告警）· 2026-11-28
+> Verified: 2026-11-28 · 38c6074 · 5/5 · tests 137
+> Quality reviewed: lead agent 经 Wave 15–19 对抗加固复审 packages/dsh-host/src/*（2,818 LOC，含 dsh-types.ts 99 LOC）、esbuild 自包含 Bundle（255.0 kB / 10 文件）与 DSH 0.2.2-rc.5 隔离 headless/web Profile 实测（137 单测全绿，零 Cordis 告警）· 2026-11-28
 
 ## 适用边界
 

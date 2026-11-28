@@ -47,7 +47,7 @@ Version: 1.1.0
 ### 4. Diff Guard、原生分析器、架构适应度、上下文预热与战报导出
 
 - **`diff-guard.ts`（<100ms）**：拦截空 `catch`、无因 `as any`/`@ts-ignore`、生产环境测试嗅探后门（`VITEST/JEST/NODE_ENV/process.argv/import.meta.vitest/globalThis.expect/process.exit(0)`）、安全关键路径净删校验、跳测/永真断言（`xit`/`it.todo`/`xfail`/`t.Skip`/`#[ignore]`）及新增私钥/Token 前缀。
-- **`native-analyzers.ts` & `arch-fitness.ts`**：自动调用仓内 `tsc`/`oxlint`/`biome`/`eslint`/`ruff`/`cargo clippy` 与 `.agents/tools/check-docs.mjs --strict`（存在即启用，含退役残余引用校验，取消信号采用与 `AbortSignal` 结构化兼容的 `CancelSignal`）；若仓内存在 `.berrycode/arch-manifest.yaml` 或 `.berrycode/arch-manifest.yml`，自动调用 `arch-fitness.ts`（`findArchManifestPath`/`parseArchManifest`/`runArchFitnessCheck`）执行 `arch-manifest` 检查，校验 `layers`（`globs` 与 `forbid_imports`）、`canonical_owners` 与 `public_api`（含重导出追踪），缺省静默。
+- **`native-analyzers.ts` & `arch-fitness.ts`**：自动调用仓内 `tsc`/`oxlint`/`biome`/`eslint`/`ruff`/`cargo clippy` 与 `.agents/tools/check-docs.mjs --strict`（存在即启用，含退役残余引用校验，取消信号采用与 `AbortSignal` 结构化兼容的 `CancelSignal`）；若仓内存在 `.berrycode/arch-manifest.yaml` 或 `.berrycode/arch-manifest.yml`，自动调用 `arch-fitness.ts`（`findArchManifestPath`/`parseArchManifest`/`runArchFitnessCheck`，内置线性时间 `stripYaml` 免疫 ReDoS）执行 `arch-manifest` 检查，校验 `layers`（`globs` 与 `forbid_imports`）、`canonical_owners` 与 `public_api`（含重导出追踪），缺省静默。
 - **`context-prewarmer.ts`（<80ms，0 LLM）**：绿灯合入提取新增公开导出符号登记 `ledger_notes(kind='shared_primitive')`；Slice `refine_sketch` 冻结编译 Living Reuse Catalog（≤1.2KB）；派发 Fresh Subagent 时组装四路预热包（≤2.2KB：Wave 0/邻域导出签名 + `git log` 共变文件 + FTS5 债/决策 + Curia 头块/取代链解析后的现行标准指针，以及 opt-in `.berrycode/specs/*.md` 规范指针）。
 - **`flight-exporter.ts`（<50ms，0 LLM）**：只读编译 SQLite + Git Trailer 输出仓外 `exports/<runId>.{md,json}`；显式 CLI `--curia`（程序化 API 选项 `writeCuriaDir`）输出严格通过 `check-docs.mjs --strict` 的 Curia `research/` 复盘报告与决策笔记草稿。
 
@@ -63,9 +63,9 @@ Version: 1.1.0
 - [x] `context-prewarmer.ts` 与 `flight-exporter.ts` 单测覆盖 L1 复用目录 ≤1.2KB、预热包 ≤2.2KB、Curia 取代链与 opt-in `.berrycode/specs/*.md` 解析及 `writeCuriaDir`（CLI `--curia`）通过 `check-docs.mjs --strict`
 - [x] `selftest.ts` 独立子进程 12 腿全绿，故意破坏任一守卫逻辑时自检必报红
 
-> Verified: 2026-11-28 · b973e5e · 5/5 · tests 126
-> Quality reviewed: lead agent 经 Wave 15 零缺陷收敛复审 packages/engines/src/*：11 模块（含 index.ts 共 12 文件）合计 2,675 LOC ≤ 2,950 LOC，126 条单测与 12 腿自检全绿 · 2026-11-28
+> Verified: 2026-11-28 · 38c6074 · 5/5 · tests 132
+> Quality reviewed: lead agent 经 Wave 15–19 对抗加固复审 packages/engines/src/*：11 模块（含 index.ts 共 12 文件）合计 2,681 LOC ≤ 2,950 LOC，提供零 SQLite 子路径导出与线性时间 stripYaml，132 条单测与 12 腿自检全绿 · 2026-11-28
 
 ## 适用边界
 
-本引擎面向 POSIX 本地 Git 仓库；无 Git 目录的纯静态检查由 CLI 延迟导入降级运行，不提供 O(dirty) 对账与崩溃 ref 快照。
+本引擎面向 POSIX 本地 Git 仓库（含主仓与链接 `git worktree`）；`@berrycode/engines` 额外提供 `./diff-guard`、`./native-analyzers`、`./git-workspace`、`./forensics` 四个零 `node:sqlite` 子路径导出，供 CLI 代码分割后对无 Git 或纯静态检查场景延迟导入降级运行，不触发 `node:sqlite` 加载且不提供 O(dirty) 对账与崩溃 ref 快照。
