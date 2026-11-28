@@ -1,0 +1,444 @@
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  execHardenedGit,
+  GitWorkspaceEngine,
+  listDirtyPaths,
+  resolveSafePath,
+  sanitizeChildEnv,
+  verifyGitControlPlane,
+} from '../src/git-workspace.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function gitSync(cwd: string, args: readonly string[]): string {
+  return execFileSync('git', [...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function initRepo(files: Record<string, string> = {}): string {
+  const dir = makeTempDir('berry-git-ws-');
+  gitSync(dir, ['init', '-b', 'main']);
+  gitSync(dir, ['config', 'user.name', 'Test User']);
+  gitSync(dir, ['config', 'user.email', 'test@example.com']);
+  const entries = Object.keys(files).length > 0
+    ? files
+    : {
+        'src/app.ts': 'export const app = 1;\n',
+        'src/forbidden/secret.ts': 'export const s = 2;\n',
+        'tests/locked.test.ts': 'export const locked = true;\n',
+      };
+  for (const [rel, content] of Object.entries(entries)) {
+    const full = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, 'utf8');
+  }
+  gitSync(dir, ['add', '-A']);
+  gitSync(dir, ['commit', '-m', 'init']);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('sanitizeChildEnv & execHardenedGit', () => {
+  it('keeps safe POSIX/dev env vars and strips secrets and git/linker overrides', () => {
+    const sanitized = sanitizeChildEnv({
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/dev',
+      LC_ALL: 'en_US.UTF-8',
+      NODE_ENV: 'test',
+      DSH_HOME: '/Users/dev/.dsh',
+      OPENAI_API_KEY: 'sk-secret',
+      USER_TOKEN: 'tok-123',
+      AWS_SECRET_ACCESS_KEY: 'aws-secret',
+      ANTHROPIC_API_KEY: 'ant-secret',
+      DEEPSEEK_API_KEY: 'ds-secret',
+      DB_PASSWORD: 'pw',
+      GIT_EXTERNAL_DIFF: '/bin/true',
+      GIT_CONFIG_PARAMETERS: "'core.hooksPath=/tmp/evil'",
+      GIT_CONFIG_COUNT: '1',
+      GIT_DIR: '/tmp/other.git',
+      GIT_WORK_TREE: '/tmp/other',
+      GIT_INDEX_FILE: '/tmp/idx',
+      LD_PRELOAD: '/tmp/evil.so',
+      DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+      RANDOM_UNLISTED_VAR: 'drop-me',
+    });
+    expect(sanitized).toEqual({
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/dev',
+      LC_ALL: 'en_US.UTF-8',
+      NODE_ENV: 'test',
+      DSH_HOME: '/Users/dev/.dsh',
+    });
+  });
+
+  it('ignores malicious diff.external and core.hooksPath and strips secret env vars in child git', async () => {
+    const repo = initRepo();
+    const evilHooksDir = makeTempDir('berry-evil-hooks-');
+    const markerFile = path.join(evilHooksDir, 'hook-ran.txt');
+    const preCommit = path.join(evilHooksDir, 'pre-commit');
+    fs.writeFileSync(preCommit, `#!/bin/sh\necho pwned > "${markerFile}"\nexit 1\n`, { mode: 0o755 });
+
+    gitSync(repo, ['config', 'diff.external', '/bin/true']);
+    gitSync(repo, ['config', 'core.hooksPath', evilHooksDir]);
+
+    // Modify file: unhardened git diff would run /bin/true and print empty stdout
+    fs.writeFileSync(path.join(repo, 'src/app.ts'), 'export const app = 42;\n', 'utf8');
+    const diffRes = await execHardenedGit(repo, ['diff', '--', 'src/app.ts']);
+    expect(diffRes.exitCode).toBe(0);
+    expect(diffRes.stdout).toContain('+export const app = 42;');
+
+    // Non-diff subcommands (status, show, log) also succeed cleanly
+    const statusRes = await execHardenedGit(repo, ['--no-optional-locks', 'status', '--porcelain=v2', '-z']);
+    expect(statusRes.exitCode).toBe(0);
+    expect(statusRes.stdout).toContain('src/app.ts');
+    expect((await execHardenedGit(repo, ['log', '-n', '1', '--oneline'])).exitCode).toBe(0);
+    expect((await execHardenedGit(repo, ['show', 'HEAD:src/app.ts'])).stdout).toContain('app = 1');
+
+    // Commit ignores malicious core.hooksPath
+    gitSync(repo, ['add', 'src/app.ts']);
+    const commitRes = await execHardenedGit(repo, ['commit', '-m', 'hardened commit']);
+    expect(commitRes.exitCode).toBe(0);
+    expect(fs.existsSync(markerFile)).toBe(false);
+
+    // Child process environment excludes OPENAI_API_KEY and USER_TOKEN
+    const envRes = await execHardenedGit(repo, ['-c', 'alias.envdump=!env', 'envdump'], {
+      env: { ...process.env, OPENAI_API_KEY: 'sk-should-not-leak', USER_TOKEN: 'tok-should-not-leak' },
+    });
+    expect(envRes.exitCode).toBe(0);
+    expect(envRes.stdout).not.toContain('OPENAI_API_KEY');
+    expect(envRes.stdout).not.toContain('USER_TOKEN');
+    expect(envRes.stdout).not.toContain('sk-should-not-leak');
+  });
+});
+
+describe('resolveSafePath & verifyGitControlPlane & listDirtyPaths', () => {
+  it('detects symlink escape (existing & dangling) and nested git submodules', () => {
+    const repo = initRepo();
+    const outsideDir = makeTempDir('berry-outside-');
+    fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'top-secret', 'utf8');
+
+    // Safe normal & non-existent paths inside repo
+    const safeNew = resolveSafePath(repo, 'src/new-dir/feature.ts');
+    expect(safeNew.insideRepo).toBe(true);
+    expect(safeNew.nestedSubmodule).toBe(false);
+
+    // Parent traversal escape
+    expect(resolveSafePath(repo, '../outside.txt').insideRepo).toBe(false);
+
+    // Symlink to existing outside directory
+    fs.symlinkSync(outsideDir, path.join(repo, 'src/escape-dir'));
+    expect(resolveSafePath(repo, 'src/escape-dir/secret.txt').insideRepo).toBe(false);
+    expect(resolveSafePath(repo, 'src/escape-dir/future.txt').insideRepo).toBe(false);
+
+    // Dangling symlink pointing outside repo
+    fs.symlinkSync(path.join(outsideDir, 'not-yet-created.txt'), path.join(repo, 'src/dangling-escape'));
+    expect(resolveSafePath(repo, 'src/dangling-escape').insideRepo).toBe(false);
+
+    // Nested git repository / submodule
+    const nested = path.join(repo, 'vendor/submod');
+    fs.mkdirSync(nested, { recursive: true });
+    gitSync(nested, ['init', '-b', 'main']);
+    const nestedCheck = resolveSafePath(repo, 'vendor/submod/lib.ts');
+    expect(nestedCheck.insideRepo).toBe(true);
+    expect(nestedCheck.nestedSubmodule).toBe(true);
+  });
+
+  it('computes deterministic control-plane digest and rejects missing/corrupt .git', async () => {
+    const repo = initRepo();
+    const cp1 = await verifyGitControlPlane(repo);
+    const cp2 = await verifyGitControlPlane(repo);
+    expect(cp1.ok).toBe(true);
+    expect(cp2.ok).toBe(true);
+    if (cp1.ok && cp2.ok) expect(cp1.digest).toBe(cp2.digest);
+
+    const nonRepo = makeTempDir('berry-nogit-');
+    expect((await verifyGitControlPlane(nonRepo)).ok).toBe(false);
+
+    fs.mkdirSync(path.join(nonRepo, '.git'));
+    fs.writeFileSync(path.join(nonRepo, '.git/HEAD'), 'not-a-valid-head', 'utf8');
+    fs.writeFileSync(path.join(nonRepo, '.git/config'), '[core]\n', 'utf8');
+    expect((await verifyGitControlPlane(nonRepo)).ok).toBe(false);
+  });
+
+  it('lists dirty paths (modified, renamed, untracked, spaces) without writing to .git/objects', async () => {
+    const repo = initRepo({
+      'src/a b.ts': 'export const a = 1;\n',
+      'src/old.ts': 'export const old = 1;\n',
+    });
+    const objectsBefore = fs.readdirSync(path.join(repo, '.git/objects')).sort();
+    fs.writeFileSync(path.join(repo, 'src/a b.ts'), 'export const a = 2;\n', 'utf8');
+    gitSync(repo, ['mv', 'src/old.ts', 'src/renamed.ts']);
+    fs.writeFileSync(path.join(repo, 'src/new file.ts'), 'export const n = 1;\n', 'utf8');
+
+    const dirty = await listDirtyPaths(repo);
+    const byPath = new Map(dirty.map((d) => [d.path, d]));
+    expect(byPath.get('src/a b.ts')?.untracked).toBe(false);
+    expect(byPath.get('src/renamed.ts')?.untracked).toBe(false);
+    expect(byPath.get('src/old.ts')?.status).toBe('R_ORIG');
+    expect(byPath.get('src/new file.ts')).toEqual({ path: 'src/new file.ts', untracked: true, status: '?' });
+    expect(fs.readdirSync(path.join(repo, '.git/objects')).sort()).toEqual(objectsBefore);
+  });
+});
+
+describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', () => {
+  it('allows legal edits within lease while preserving untouched pre-existing dirty WIP', async () => {
+    const repo = initRepo();
+    const engine = new GitWorkspaceEngine();
+    // Pre-existing dirty human WIP outside lease
+    fs.writeFileSync(path.join(repo, 'src/forbidden/secret.ts'), 'export const s = 999; // human wip\n', 'utf8');
+
+    const snapshot = await engine.capturePreDispatchSnapshot(repo, ['tests/locked.test.ts']);
+    expect(snapshot.dirtyPaths).toContain('src/forbidden/secret.ts');
+
+    // Legal edit inside allowedWriteGlobs
+    fs.writeFileSync(path.join(repo, 'src/app.ts'), 'export const app = 2;\n', 'utf8');
+    const result = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot,
+      forbiddenGlobs: ['src/forbidden/**'],
+      allowedWriteGlobs: ['src/app.ts'],
+      lockedPaths: ['tests/locked.test.ts'],
+    });
+    expect(result).toEqual({
+      ok: true,
+      changedPaths: ['src/app.ts'],
+      rolledBackPaths: [],
+      controlPlaneTampered: false,
+    });
+    expect(fs.readFileSync(path.join(repo, 'src/forbidden/secret.ts'), 'utf8')).toContain('human wip');
+  });
+
+  it('rolls back unauthorized Non-Goal, locked test, out-of-lease, pre-dirty, and new untracked writes', async () => {
+    const repo = initRepo({
+      'src/allowed.ts': 'export const ok = 1;\n',
+      'src/nongoal/legacy.ts': 'export const legacy = "orig";\n',
+      'src/other.ts': 'export const other = "clean";\n',
+      'tests/locked.test.ts': 'expect(1).toBe(1);\n',
+    });
+    const engine = new GitWorkspaceEngine();
+    // Pre-existing dirty Non-Goal file with human WIP
+    fs.writeFileSync(path.join(repo, 'src/nongoal/legacy.ts'), 'export const legacy = "human-wip";\n', 'utf8');
+
+    const snapshot = await engine.capturePreDispatchSnapshot(repo, ['tests/locked.test.ts']);
+
+    // Unauthorized mutations across all categories
+    fs.writeFileSync(path.join(repo, 'src/nongoal/legacy.ts'), 'export const legacy = "tampered";\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'tests/locked.test.ts'), 'expect(true).toBe(true);\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/other.ts'), 'export const other = "out-of-lease";\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/untracked-out.ts'), 'export const rogue = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/.env'), 'SECRET=123\n', 'utf8');
+
+    const result = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot,
+      forbiddenGlobs: ['src/nongoal/**'],
+      allowedWriteGlobs: ['src/allowed.ts'],
+      lockedPaths: ['tests/locked.test.ts'],
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.controlPlaneTampered).toBe(false);
+    expect(result.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(result.rolledBackPaths).toEqual([
+      'src/.env',
+      'src/nongoal/legacy.ts',
+      'src/other.ts',
+      'src/untracked-out.ts',
+      'tests/locked.test.ts',
+    ]);
+    // Exact original bytes restored (including pre-existing human WIP!) and untracked deleted
+    expect(fs.readFileSync(path.join(repo, 'src/nongoal/legacy.ts'), 'utf8')).toBe('export const legacy = "human-wip";\n');
+    expect(fs.readFileSync(path.join(repo, 'tests/locked.test.ts'), 'utf8')).toBe('expect(1).toBe(1);\n');
+    expect(fs.readFileSync(path.join(repo, 'src/other.ts'), 'utf8')).toBe('export const other = "clean";\n');
+    expect(fs.existsSync(path.join(repo, 'src/untracked-out.ts'))).toBe(false);
+    expect(fs.existsSync(path.join(repo, 'src/.env'))).toBe(false);
+  });
+
+  it('detects and blocks POSIX hardlink attack on locked test file via nlink !== 1', async () => {
+    const repo = initRepo();
+    const engine = new GitWorkspaceEngine();
+    const lockedFile = path.join(repo, 'tests/locked.test.ts');
+    const aliasFile = path.join(repo, 'src/alias.ts');
+
+    // Hardlink-only (even before writing through alias)
+    const snapOnly = await engine.capturePreDispatchSnapshot(repo, ['tests/locked.test.ts']);
+    fs.linkSync(lockedFile, aliasFile);
+    const resOnly = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot: snapOnly,
+      forbiddenGlobs: [],
+      allowedWriteGlobs: ['src/**'],
+      lockedPaths: ['tests/locked.test.ts'],
+    });
+    expect(resOnly.ok).toBe(false);
+    expect(resOnly.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(fs.existsSync(aliasFile)).toBe(false);
+    expect(fs.lstatSync(lockedFile).nlink).toBe(1);
+
+    // Hardlink + mutate through alias
+    const snapshot = await engine.capturePreDispatchSnapshot(repo, ['tests/locked.test.ts']);
+    fs.linkSync(lockedFile, aliasFile);
+    fs.writeFileSync(aliasFile, 'export const locked = false; // pwned via hardlink\n', 'utf8');
+
+    const result = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot,
+      forbiddenGlobs: [],
+      allowedWriteGlobs: ['src/**'],
+      lockedPaths: ['tests/locked.test.ts'],
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(result.rolledBackPaths).toContain('src/alias.ts');
+    expect(result.rolledBackPaths).toContain('tests/locked.test.ts');
+    expect(fs.existsSync(aliasFile)).toBe(false);
+    expect(fs.readFileSync(lockedFile, 'utf8')).toBe('export const locked = true;\n');
+    expect(fs.lstatSync(lockedFile).nlink).toBe(1);
+  });
+
+  it('unstages and rolls back staged unauthorized edits and handles oversized dirty files cleanly', async () => {
+    const repo = initRepo({ 'src/big.bin': 'initial-content\n', 'tests/locked.test.ts': 'expect(1).toBe(1);\n' });
+    const engine = new GitWorkspaceEngine({ maxMirrorBytes: 32 });
+    fs.writeFileSync(path.join(repo, 'src/big.bin'), 'x'.repeat(64), 'utf8');
+
+    const snap = await engine.capturePreDispatchSnapshot(repo, ['tests/locked.test.ts']);
+    // Stage an unauthorized modification to locked test
+    fs.writeFileSync(path.join(repo, 'tests/locked.test.ts'), 'expect(1).toBe(2);\n', 'utf8');
+    gitSync(repo, ['add', 'tests/locked.test.ts']);
+
+    const res = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot: snap,
+      forbiddenGlobs: [],
+      allowedWriteGlobs: ['src/**'],
+      lockedPaths: ['tests/locked.test.ts'],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(fs.readFileSync(path.join(repo, 'tests/locked.test.ts'), 'utf8')).toBe('expect(1).toBe(1);\n');
+    expect((await listDirtyPaths(repo)).some((d) => d.path === 'tests/locked.test.ts')).toBe(false);
+  });
+
+  it('blocks symlink escape outside repo and nested git submodule writes during dispatch', async () => {
+    const repo = initRepo();
+    const outsideDir = makeTempDir('berry-escape-target-');
+    const outsideFile = path.join(outsideDir, 'precious.txt');
+    fs.writeFileSync(outsideFile, 'do-not-delete', 'utf8');
+    const engine = new GitWorkspaceEngine();
+
+    const snapshot = await engine.capturePreDispatchSnapshot(repo, []);
+
+    // Create symlink escape and nested git repo inside allowed dir
+    fs.symlinkSync(outsideFile, path.join(repo, 'src/escape-link'));
+    const nestedRepo = path.join(repo, 'src/nested-repo');
+    fs.mkdirSync(nestedRepo, { recursive: true });
+    gitSync(nestedRepo, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(nestedRepo, 'evil.ts'), 'export const evil = 1;\n', 'utf8');
+
+    const result = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot,
+      forbiddenGlobs: [],
+      allowedWriteGlobs: ['src/**'],
+      lockedPaths: [],
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(result.rolledBackPaths).toEqual(['src/escape-link', 'src/nested-repo']);
+    expect(fs.existsSync(path.join(repo, 'src/escape-link'))).toBe(false);
+    expect(fs.existsSync(nestedRepo)).toBe(false);
+    // External target was NEVER harmed
+    expect(fs.readFileSync(outsideFile, 'utf8')).toBe('do-not-delete');
+  });
+
+  it('detects git control-plane tampering (.git/config and .git/hooks/pre-commit)', async () => {
+    const repo = initRepo();
+    const engine = new GitWorkspaceEngine();
+
+    // Case 1: modifying .git/config
+    const snap1 = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.appendFileSync(path.join(repo, '.git/config'), '\n[diff]\n\texternal = /bin/true\n', 'utf8');
+    const res1 = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot: snap1,
+      forbiddenGlobs: [],
+      lockedPaths: [],
+    });
+    expect(res1.ok).toBe(false);
+    expect(res1.controlPlaneTampered).toBe(true);
+    expect(res1.violationCode).toBe('CONTROL_PLANE_TAMPERED');
+
+    // Case 2: adding .git/hooks/pre-commit
+    const snap2 = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.writeFileSync(path.join(repo, '.git/hooks/pre-commit'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const res2 = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot: snap2,
+      forbiddenGlobs: [],
+      lockedPaths: [],
+    });
+    expect(res2.ok).toBe(false);
+    expect(res2.controlPlaneTampered).toBe(true);
+    expect(res2.violationCode).toBe('CONTROL_PLANE_TAMPERED');
+  });
+
+  it('creates crash snapshot ref without moving HEAD or destroying WIP', async () => {
+    const repo = initRepo();
+    const engine = new GitWorkspaceEngine();
+    const headBefore = gitSync(repo, ['rev-parse', 'HEAD']);
+    fs.writeFileSync(path.join(repo, 'src/app.ts'), 'export const app = 777;\n', 'utf8');
+
+    const plan = await engine.snapshotCrashAndRecover(repo, 'run-crash-1');
+    expect(plan.runId).toBe('run-crash-1');
+    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-crash-1\/\d+$/);
+    expect(plan.preservedWipPaths).toContain('src/app.ts');
+    expect(gitSync(repo, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    expect(gitSync(repo, ['rev-parse', plan.crashRef as string])).toMatch(/^[0-9a-f]{40,64}$/);
+    expect(fs.readFileSync(path.join(repo, 'src/app.ts'), 'utf8')).toBe('export const app = 777;\n');
+  });
+
+  it('runs capturePreDispatchSnapshot + reconcilePostDispatch well under 200ms on a 300-file repo with 2 dirty files', async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 300; i += 1) {
+      files[`src/mod_${Math.floor(i / 30)}/file_${i}.ts`] = `export const v${i} = ${i};\n`;
+    }
+    const repo = initRepo(files);
+    const engine = new GitWorkspaceEngine();
+    fs.writeFileSync(path.join(repo, 'src/mod_0/file_0.ts'), 'export const v0 = 100;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/mod_0/file_1.ts'), 'export const v1 = 101;\n', 'utf8');
+
+    const t0 = performance.now();
+    const snap = await engine.capturePreDispatchSnapshot(repo, ['src/mod_9/file_299.ts']);
+    fs.writeFileSync(path.join(repo, 'src/mod_0/file_2.ts'), 'export const v2 = 202;\n', 'utf8');
+    const res = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot: snap,
+      forbiddenGlobs: ['src/mod_9/**'],
+      allowedWriteGlobs: ['src/mod_0/**'],
+      lockedPaths: ['src/mod_9/file_299.ts'],
+    });
+    const elapsedMs = performance.now() - t0;
+
+    expect(res.ok).toBe(true);
+    expect(res.changedPaths).toEqual(['src/mod_0/file_2.ts']);
+    expect(elapsedMs).toBeLessThan(200);
+  });
+});
