@@ -68,58 +68,42 @@ const REGEX_SPECIAL = new Set(['.', '+', '^', '$', '{', '}', '(', ')', '|', '[',
 export function globToRegExp(glob: string): RegExp {
   let source = '';
   for (let i = 0; i < glob.length; i += 1) {
-    const char = glob[i] as string;
-    if (char === '*') {
+    const ch = glob[i] as string;
+    if (ch === '*') {
       if (glob[i + 1] === '*') {
-        i += 1;
-        if (glob[i + 1] === '/') {
-          i += 1;
-          source += '(?:.*/)?';
-        } else {
-          source += '.*';
-        }
-      } else {
-        source += '[^/]*';
-      }
-      continue;
-    }
-    if (char === '?') {
-      source += '[^/]';
-      continue;
-    }
-    source += REGEX_SPECIAL.has(char) ? `\\${char}` : char;
+        i += glob[i + 2] === '/' ? 2 : 1;
+        source += glob[i] === '/' ? '(?:.*/)?' : '.*';
+      } else source += '[^/]*';
+    } else if (ch === '?') source += '[^/]';
+    else source += REGEX_SPECIAL.has(ch) ? `\\${ch}` : ch;
   }
   return new RegExp(`^${source}$`);
 }
 
-export function globMatches(glob: string, path: string): boolean {
-  return globToRegExp(glob).test(path);
-}
+export const globMatches = (glob: string, path: string): boolean => globToRegExp(glob).test(path);
 
-function isUnder(path: string, prefix: string): boolean {
+const isUnder = (path: string, prefix: string): boolean => {
   const base = normalizePosixPath(prefix);
   return path === base || path.startsWith(`${base}/`);
-}
+};
 
 function isCredentialPath(path: string, homeDir: string): boolean {
   const home = normalizePosixPath(homeDir);
-  for (const dir of ['.ssh', '.aws', '.oppo-agent']) {
-    if (isUnder(path, `${home}/${dir}`)) return true;
-  }
+  if (['.ssh', '.aws', '.oppo-agent'].some((dir) => isUnder(path, `${home}/${dir}`))) return true;
   const base = path.slice(path.lastIndexOf('/') + 1);
-  if (/USER-TOKEN\.txt$/i.test(base)) return true;
-  return base.toLowerCase().startsWith('.env');
+  return /USER-TOKEN\.txt$/i.test(base) || base.toLowerCase().startsWith('.env');
 }
 
-function isControlPlane(path: string, dshHome: string): boolean {
-  return isUnder(path, `${normalizePosixPath(dshHome)}/berrycode`);
-}
-
+const isControlPlane = (path: string, dshHome: string): boolean => isUnder(path, `${normalizePosixPath(dshHome)}/berrycode`);
 const stripDotSlash = (pattern: string): string => pattern.replace(/^(?:\.\/)+/, '');
 const resolveWritePath = (raw: string, root: string, homeDir: string): string =>
   normalizePosixPath(raw === '~' || raw.startsWith('~/') ? `${homeDir}${raw.slice(1)}` : raw.startsWith('/') ? raw : `${root}/${raw}`);
 const globMatchesAny = (glob: string, rel: string, abs: string): boolean =>
   globMatches(stripDotSlash(glob), rel) || globMatches(stripDotSlash(glob), abs);
+const relativeToRepo = (path: string, repoRoot: string): string => {
+  const root = normalizePosixPath(repoRoot);
+  return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
+};
 
 function isLocked(path: string, locked: readonly string[], root: string): boolean {
   const relative = relativeToRepo(path, root);
@@ -130,52 +114,27 @@ function isLocked(path: string, locked: readonly string[], root: string): boolea
   });
 }
 
-function relativeToRepo(path: string, repoRoot: string): string {
-  const root = normalizePosixPath(repoRoot);
-  return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
-}
-
 /** 写前判定：任一违规即整体拒绝（fail-closed）。 */
 export function evaluateWrite(intent: WriteIntent, ctx: FirewallContext): FirewallDecision {
   const violations: FirewallViolation[] = [];
   const hardlinks = ctx.hardlinkViolations ?? [];
+  const allowed = ctx.allowedWriteGlobs ?? [];
   const root = normalizePosixPath(ctx.repoRoot);
+  const check = (path: string): FirewallViolation | null => {
+    if (isControlPlane(path, ctx.dshHome)) return { code: 'R1_CONTROL_PLANE', path, detail: '命中仓外控制面 $DSH_HOME/berrycode/**' };
+    if (isCredentialPath(path, ctx.homeDir)) return { code: 'R1_CREDENTIAL', path, detail: '命中敏感凭据禁区' };
+    if (path !== root && !path.startsWith(`${root}/`)) return { code: 'R2_ESCAPE', path, detail: '越出仓库边界（含 symlink 逃逸与嵌套子模块）' };
+    const rel = relativeToRepo(path, root);
+    if (ctx.forbiddenGlobs.some((g) => globMatchesAny(g, rel, path))) return { code: 'R2_NON_GOAL', path, detail: '命中 Non-Goal 写禁区' };
+    if (allowed.length > 0 && !allowed.some((g) => globMatchesAny(g, rel, path))) return { code: 'R2_OUT_OF_LEASE', path, detail: '越出当前单元允许写域租约' };
+    if (isLocked(path, ctx.lockedTestPaths, root)) return { code: 'R4_LOCKED_TEST', path, detail: '命中锁定测试' };
+    if (isLocked(path, ctx.lockedClosurePaths, root)) return { code: 'R4_LOCKED_TEST', path, detail: '命中测试底座闭包' };
+    const bad = hardlinks.find((e) => resolveWritePath(e.path, root, ctx.homeDir) === path && e.nlink !== 1);
+    return bad ? { code: 'R4_HARDLINK', path, detail: `受保护路径 nlink=${bad.nlink}，疑似硬链接穿透` } : null;
+  };
   for (const raw of intent.paths) {
-    const path = resolveWritePath(raw, root, ctx.homeDir);
-    if (isControlPlane(path, ctx.dshHome)) {
-      violations.push({ code: 'R1_CONTROL_PLANE', path, detail: '命中仓外控制面 $DSH_HOME/berrycode/**' });
-      continue;
-    }
-    if (isCredentialPath(path, ctx.homeDir)) {
-      violations.push({ code: 'R1_CREDENTIAL', path, detail: '命中敏感凭据禁区' });
-      continue;
-    }
-    if (path !== root && !path.startsWith(`${root}/`)) {
-      violations.push({ code: 'R2_ESCAPE', path, detail: '越出仓库边界（含 symlink 逃逸与嵌套子模块）' });
-      continue;
-    }
-    const relative = relativeToRepo(path, root);
-    if (ctx.forbiddenGlobs.some((glob) => globMatchesAny(glob, relative, path))) {
-      violations.push({ code: 'R2_NON_GOAL', path, detail: '命中 Non-Goal 写禁区' });
-      continue;
-    }
-    const allowed = ctx.allowedWriteGlobs ?? [];
-    if (allowed.length > 0 && !allowed.some((glob) => globMatchesAny(glob, relative, path))) {
-      violations.push({ code: 'R2_OUT_OF_LEASE', path, detail: '越出当前单元允许写域租约' });
-      continue;
-    }
-    if (isLocked(path, ctx.lockedTestPaths, root)) {
-      violations.push({ code: 'R4_LOCKED_TEST', path, detail: '命中锁定测试' });
-      continue;
-    }
-    if (isLocked(path, ctx.lockedClosurePaths, root)) {
-      violations.push({ code: 'R4_LOCKED_TEST', path, detail: '命中测试底座闭包' });
-      continue;
-    }
-    const badLink = hardlinks.find((entry) => resolveWritePath(entry.path, root, ctx.homeDir) === path && entry.nlink !== 1);
-    if (badLink) {
-      violations.push({ code: 'R4_HARDLINK', path, detail: `受保护路径 nlink=${badLink.nlink}，疑似硬链接穿透` });
-    }
+    const v = check(resolveWritePath(raw, root, ctx.homeDir));
+    if (v) violations.push(v);
   }
   return { ok: violations.length === 0, violations };
 }
@@ -190,61 +149,111 @@ export interface ShellCommand {
 
 export type ShellDecision =
   | { readonly ok: true }
-  | {
-      readonly ok: false;
-      readonly code: FirewallViolationCode;
-      readonly detail: string;
-      readonly requiresConfirmation: boolean;
-    };
+  | { readonly ok: false; readonly code: FirewallViolationCode; readonly detail: string; readonly requiresConfirmation: boolean };
 
-const DESTRUCTIVE_BINARIES = ['mkfs', 'mkfs.ext4', 'shred', 'wipefs'];
+const DESTRUCTIVE_BINARIES = new Set(['mkfs', 'shred', 'wipefs']);
 const SHELL_WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'pwsh', 'powershell']);
-const CMD_WRAPPERS = new Set(['env', 'sudo', 'command', 'nohup']);
+const CMD_WRAPPERS = new Set(['env', 'sudo', 'command', 'nohup', 'timeout', 'exec', 'nice']);
+const WRAPPER_ARG_OPTS: Record<string, ReadonlySet<string>> = {
+  env: new Set(['-u', '-C', '--unset', '--chdir']),
+  sudo: new Set(['-u', '-g', '-C', '-h', '-p', '-U']),
+  timeout: new Set(['-k', '-s', '--kill-after', '--signal']),
+  nice: new Set(['-n', '--adjustment']),
+  exec: new Set(['-a']),
+};
 const DESTRUCTIVE_SQL_RE = /\b(DROP\s+(DATABASE|SCHEMA|TABLE)|TRUNCATE\s+TABLE)\b/i;
 const GIT_INDEX_TAMPER_RE = /\bgit\b[^\n;|&]*\bupdate-index\b[^\n;|&]*--(?:skip-worktree|assume-unchanged)\b/;
-const SCRIPT_RM_RE = /\brm\s+((?:-[^\s;&|\n]+\s+)+)["']?(?:\/(?:\*|["']?(?:\s|$|[;&|]))|\/etc(?:\/|["']?(?:\s|$|[;&|]))|~|\$\{?HOME\}?|\.\.(?:\/|["']?(?:\s|$|[;&|])))/g;
+const PIPE_SHELL_RE = /\|\s*(?:(?:(?:\/[\w./-]+\/)?(?:env|sudo|command|nohup|timeout|exec|nice)|-(?:[ugCnask]|signal|kill-after|adjustment)\s+\S+|-[\w-]+(?:=\S+)?|[A-Za-z_]\w*=\S*|\d+[smhd]?)\s+)*["']?(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|pwsh|powershell)\b/;
+const EVAL_DYNAMIC_RE = /\beval\s+[^\n;|&]*(?:\$\(|\$\{?[A-Za-z_0-9]|`)/;
+const PROC_SUB_RE = /(?:^|[;&|\s])(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|pwsh|powershell)|source|\.)(?:\s+(?:-[\w-]+|<))*\s*<\(/;
+const BASE64_PIPE_RE = /\bbase64\s+(?:-[dD]|--decode)(?:\s+[^\s|;&]+)*\s*\|/;
 
-function unwrapArgv(argv: readonly string[]): readonly string[] {
+function splitShellSegments(script: string, splitOps = true): string[][] {
+  const segments: string[][] = [];
+  let cur: string[] = [];
+  let tok = '';
+  let hasTok = false;
+  let quote: "'" | '"' | '' = '';
+  const pushTok = (): void => { if (hasTok) { cur.push(tok); tok = ''; hasTok = false; } };
+  const pushSeg = (): void => { pushTok(); if (cur.length > 0) { segments.push(cur); cur = []; } };
+  for (let i = 0; i < script.length; i += 1) {
+    const ch = script[i] as string;
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < script.length) { tok += script[++i]; hasTok = true; }
+      else if (ch === quote) quote = '';
+      else { tok += ch; hasTok = true; }
+    } else if (ch === '\\' && i + 1 < script.length) { tok += script[++i]; hasTok = true; }
+    else if (ch === "'" || ch === '"') { quote = ch; hasTok = true; }
+    else if (splitOps && (ch === ';' || ch === '\n' || ch === '\r' || ch === '|')) { if (ch === '|' && script[i + 1] === '|') i += 1; pushSeg(); }
+    else if (splitOps && ch === '&' && script[i + 1] === '&') { i += 1; pushSeg(); }
+    else if (/\s/.test(ch)) pushTok();
+    else { tok += ch; hasTok = true; }
+  }
+  pushSeg();
+  return segments;
+}
+
+function unwrapArgv(argv: readonly string[]): { readonly cmd: readonly string[]; readonly envScript: string | null } {
+  let cur = [...argv];
+  let envScript: string | null = null;
   let i = 0;
-  while (i < argv.length) {
-    const tok = argv[i] ?? '';
+  for (let steps = 0; i < cur.length && steps < 16; steps += 1) {
+    const tok = cur[i] ?? '';
     if (/^[A-Za-z_]\w*=/.test(tok)) { i += 1; continue; }
-    if (!CMD_WRAPPERS.has(tok.toLowerCase().replace(/^.*\//, ''))) break;
-    for (i += 1; i < argv.length && (argv[i] ?? '').startsWith('-'); ) {
-      const opt = argv[i++] ?? '';
+    const bin = tok.toLowerCase().replace(/^.*\//, '');
+    if (!CMD_WRAPPERS.has(bin)) break;
+    const argOpts = WRAPPER_ARG_OPTS[bin];
+    let splitStr: string | null = null;
+    for (i += 1; i < cur.length && (cur[i] ?? '').startsWith('-'); ) {
+      const opt = cur[i++] ?? '';
       if (opt === '--') break;
-      if (opt === '-u' || opt === '-g' || opt === '-C') i += 1;
+      if (bin === 'env') {
+        if (opt === '-S' || opt === '--split-string' || /^-[^-]*S$/.test(opt)) { splitStr = cur[i++] ?? ''; continue; }
+        if (opt.startsWith('--split-string=')) { splitStr = opt.slice(15); continue; }
+        if (/^-[^-]*S/.test(opt)) { splitStr = opt.slice(opt.indexOf('S') + 1); continue; }
+      }
+      if (argOpts?.has(opt)) i += 1;
+    }
+    if (splitStr !== null) {
+      envScript = splitStr;
+      cur = [...(splitShellSegments(splitStr, false)[0] ?? []), ...cur.slice(i)];
+      i = 0;
+      continue;
+    }
+    if (bin === 'timeout' && i < cur.length) i += 1;
+  }
+  return { cmd: cur.slice(i), envScript };
+}
+
+function extractShellScript(argv: readonly string[], unwrapped = unwrapArgv(argv)): string | null {
+  if (argv.length === 1) return argv[0] ?? null;
+  const { cmd, envScript } = unwrapped;
+  const head = (cmd[0] ?? '').toLowerCase().replace(/^.*\//, '');
+  if (SHELL_WRAPPERS.has(head)) {
+    for (let i = 1; i < cmd.length - 1; i += 1) {
+      const flag = (cmd[i] ?? '').toLowerCase();
+      if (flag === '--') break;
+      if (flag === '-c' || flag === '-command' || (!head.startsWith('p') && /^-[a-z]*c[a-z]*$/.test(flag))) return cmd[i + 1] ?? null;
     }
   }
-  return argv.slice(i);
+  return envScript;
 }
 
-function extractShellScript(argv: readonly string[]): string | null {
-  if (argv.length === 1) return argv[0] ?? null;
-  const cmd = unwrapArgv(argv);
+function checkDestructiveCmd(cmd: readonly string[], repoRoot: string): string | null {
   const head = (cmd[0] ?? '').toLowerCase().replace(/^.*\//, '');
-  if (!SHELL_WRAPPERS.has(head)) return null;
-  for (let i = 1; i < cmd.length - 1; i += 1) {
-    const flag = (cmd[i] ?? '').toLowerCase();
-    if (flag === '--') break;
-    if (flag === '-c' || flag === '-command' || (!head.startsWith('p') && /^-[a-z]*c[a-z]*$/.test(flag))) return cmd[i + 1] ?? null;
-  }
-  return null;
-}
-
-function isDestructive(argv: readonly string[], repoRoot: string): string | null {
-  const cmd = argv.length > 1 ? unwrapArgv(argv) : argv;
-  const head = (cmd[0] ?? '').toLowerCase().replace(/^.*\//, '');
-  if (DESTRUCTIVE_BINARIES.includes(head)) return `${head} 属不可逆数据销毁`;
+  if (DESTRUCTIVE_BINARIES.has(head) || head.startsWith('mkfs.')) return `${head} 属不可逆数据销毁`;
   if (head === 'dd' && cmd.some((arg) => arg.startsWith('of='))) return 'dd 直接写设备/文件';
   if (head === 'rm') {
     const args = cmd.slice(1);
     const sep = args.indexOf('--');
     const opts = sep === -1 ? args : args.slice(0, sep);
-    const flags = opts.filter((arg) => arg.startsWith('-'));
-    const root = normalizePosixPath(repoRoot);
-    if (flags.some((f) => f === '--recursive' || (/^-[^-]/.test(f) && /[rR]/.test(f))) && flags.some((f) => f === '--force' || (/^-[^-]/.test(f) && f.includes('f')))) {
-      for (const target of [...opts.filter((arg) => !arg.startsWith('-')), ...(sep === -1 ? [] : args.slice(sep + 1))]) {
+    const flags = opts.filter((arg) => arg.startsWith('-') && arg.length > 1);
+    const hasR = flags.some((f) => f === '--recursive' || (/^-[^-]/.test(f) && /[rR]/.test(f)));
+    const hasF = flags.some((f) => f === '--force' || (/^-[^-]/.test(f) && f.includes('f')));
+    if (hasR && hasF) {
+      const root = normalizePosixPath(repoRoot);
+      const targets = [...opts.filter((arg) => !arg.startsWith('-') || arg === '-'), ...(sep === -1 ? [] : args.slice(sep + 1))];
+      for (const target of targets) {
         const resolved = normalizePosixPath(target.startsWith('/') ? target : `${root}/${target}`);
         if (target.startsWith('~') || /^\$\{?HOME\}?(?:\/|$)/.test(target) || !resolved.startsWith(`${root}/`)) {
           return `rm -rf 目标 ${target} 超出仓库边界或直指根目录`;
@@ -252,43 +261,41 @@ function isDestructive(argv: readonly string[], repoRoot: string): string | null
       }
     }
   }
-  const joined = argv.join(' ');
-  if (DESTRUCTIVE_SQL_RE.test(joined)) return '不可逆数据库销毁语句（DROP/TRUNCATE）';
-  const script = extractShellScript(argv);
+  return null;
+}
+
+function isDestructive(argv: readonly string[], cmd: readonly string[], script: string | null, repoRoot: string): string | null {
+  const direct = checkDestructiveCmd(cmd, repoRoot);
+  if (direct) return direct;
+  if (DESTRUCTIVE_SQL_RE.test(argv.join(' '))) return '不可逆数据库销毁语句（DROP/TRUNCATE）';
   if (script !== null) {
     if (/\b(mkfs(\.\w+)?|shred|wipefs)\b/.test(script)) return '脚本内含不可逆磁盘销毁命令';
-    if (/\bdd\b[^\n]*\bof=\/dev\//.test(script)) return '脚本内含 dd 直写设备';
-    if ([...script.matchAll(SCRIPT_RM_RE)].some(([, f = '']) => /(?:^|\s)(?:--recursive(?=\s)|-[^-\s]*[rR])/.test(f) && /(?:^|\s)(?:--force(?=\s)|-[^-\s]*f)/.test(f))) {
-      return '脚本内含 rm -rf 根/宿主目录销毁';
+    for (const seg of splitShellSegments(script)) {
+      const reason = checkDestructiveCmd(unwrapArgv(seg).cmd, repoRoot);
+      if (reason) return reason;
     }
   }
   return null;
 }
 
-function isObfuscatedPipe(argv: readonly string[]): boolean {
-  const script = extractShellScript(argv);
-  if (script !== null && /\|\s*(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|pwsh)\b|\beval\s+["']?\$\(|\bbase64\s+(?:-[dD]|--decode)(?:\s+[^\s|;&]+)*\s*\|/.test(script)) return true;
-  const head = ((argv.length > 1 ? unwrapArgv(argv)[0] : argv[0]) ?? '').toLowerCase();
+function isObfuscatedPipe(cmd: readonly string[], script: string | null): boolean {
+  if (script !== null && (PIPE_SHELL_RE.test(script) || EVAL_DYNAMIC_RE.test(script) || PROC_SUB_RE.test(script) || BASE64_PIPE_RE.test(script))) return true;
+  const head = (cmd[0] ?? '').toLowerCase();
   return head === 'eval' || head === 'source' || head === '.';
 }
 
 /** R3 底线：危险命令在无 OS 沙箱时只收紧为「需确认」，不静默放行。 */
 export function evaluateShell(command: ShellCommand, ctx: Pick<FirewallContext, 'repoRoot'>): ShellDecision {
-  if (GIT_INDEX_TAMPER_RE.test(extractShellScript(command.argv) ?? command.argv.join(' '))) return { ok: false, code: 'R1_CONTROL_PLANE', detail: '禁止 git update-index --skip-worktree/--assume-unchanged 隐匿工作区变更', requiresConfirmation: false };
-  const destructive = isDestructive(command.argv, ctx.repoRoot);
-  if (destructive) {
-    return { ok: false, code: 'R3_DESTRUCTIVE', detail: destructive, requiresConfirmation: true };
+  const unwrapped = command.argv.length > 1 ? unwrapArgv(command.argv) : { cmd: command.argv, envScript: null };
+  const script = extractShellScript(command.argv, unwrapped);
+  if (GIT_INDEX_TAMPER_RE.test(script ?? command.argv.join(' '))) {
+    return { ok: false, code: 'R1_CONTROL_PLANE', detail: '禁止 git update-index --skip-worktree/--assume-unchanged 隐匿工作区变更', requiresConfirmation: false };
   }
-  if (isObfuscatedPipe(command.argv)) {
-    return { ok: false, code: 'R3_OBFUSCATED_PIPE', detail: '高信噪比混淆管道或 eval 执行', requiresConfirmation: true };
-  }
+  const destructive = isDestructive(command.argv, unwrapped.cmd, script, ctx.repoRoot);
+  if (destructive) return { ok: false, code: 'R3_DESTRUCTIVE', detail: destructive, requiresConfirmation: true };
+  if (isObfuscatedPipe(unwrapped.cmd, script)) return { ok: false, code: 'R3_OBFUSCATED_PIPE', detail: '高信噪比混淆管道或 eval 执行', requiresConfirmation: true };
   if (command.createsLocalScript === true) {
-    return {
-      ok: false,
-      code: 'R3_NEW_SCRIPT',
-      detail: '本地新建危险脚本',
-      requiresConfirmation: command.weakSandbox !== false,
-    };
+    return { ok: false, code: 'R3_NEW_SCRIPT', detail: '本地新建危险脚本', requiresConfirmation: command.weakSandbox !== false };
   }
   return { ok: true };
 }
@@ -354,66 +361,27 @@ export function reduceFailureRung(
   options: FailureLadderOptions = {},
 ): LadderOutcome {
   if (category === 'ENV_INFRA') {
-    if (state.infraRetries < MAX_INFRA_RETRIES) {
-      return {
-        next: { ...state, infraRetries: state.infraRetries + 1 },
-        decision: 'AUTO_RECOVER_INFRA',
-        code: null,
-        reason: `环境自愈 ${state.infraRetries + 1}/${MAX_INFRA_RETRIES}，不消耗 retry_rung`,
-      };
-    }
-    return { next: state, decision: 'BREAKER', code: 'INFRA_UNHEALTHY', reason: '环境自愈超限' };
+    return state.infraRetries < MAX_INFRA_RETRIES
+      ? { next: { ...state, infraRetries: state.infraRetries + 1 }, decision: 'AUTO_RECOVER_INFRA', code: null, reason: `环境自愈 ${state.infraRetries + 1}/${MAX_INFRA_RETRIES}，不消耗 retry_rung` }
+      : { next: state, decision: 'BREAKER', code: 'INFRA_UNHEALTHY', reason: '环境自愈超限' };
   }
   if (category === 'FLAKY_REGRESSION') {
-    if (state.retryRung >= 2) {
-      return {
-        next: { ...state, retryRung: 3 },
-        decision: 'BREAKER',
-        code: 'ORACLE_FAILED',
-        reason: '并发竞态回归达 R3 熔断上限，下游标 blocked_by_upstream',
-      };
-    }
-    return {
-      next: { ...state, retryRung: state.retryRung + 1 },
-      decision: 'FIX_RACE',
-      code: null,
-      reason: '新竞态触及本次改动面，按 R1 定向修复',
-    };
+    return state.retryRung >= 2
+      ? { next: { ...state, retryRung: 3 }, decision: 'BREAKER', code: 'ORACLE_FAILED', reason: '并发竞态回归达 R3 熔断上限，下游标 blocked_by_upstream' }
+      : { next: { ...state, retryRung: state.retryRung + 1 }, decision: 'FIX_RACE', code: null, reason: '新竞态触及本次改动面，按 R1 定向修复' };
   }
   if (category === 'SUSPECTED_FLAKE') {
-    if (state.flakeIsolations >= MAX_FLAKE_ISOLATIONS) {
-      return { next: state, decision: 'BREAKER', code: 'FLAKY_STORM_EXCEEDED', reason: '单 Run 抖动隔离硬帽 3 次已满' };
-    }
-    return {
-      next: { ...state, flakeIsolations: state.flakeIsolations + 1 },
-      decision: 'ISOLATE_DEBT',
-      code: null,
-      reason: '无关历史抖动隔离记债，不消耗 retry_rung',
-    };
+    return state.flakeIsolations >= MAX_FLAKE_ISOLATIONS
+      ? { next: state, decision: 'BREAKER', code: 'FLAKY_STORM_EXCEEDED', reason: '单 Run 抖动隔离硬帽 3 次已满' }
+      : { next: { ...state, flakeIsolations: state.flakeIsolations + 1 }, decision: 'ISOLATE_DEBT', code: null, reason: '无关历史抖动隔离记债，不消耗 retry_rung' };
   }
   if (state.retryRung === 0) {
-    if (options.sameFailureSignature === true) {
-      return {
-        next: { ...state, retryRung: 2 },
-        decision: 'FRESH_SUBAGENT',
-        code: null,
-        reason: '重复失败签名去重，直接升级 R2 派发 Fresh Subagent 换根因',
-      };
-    }
-    return {
-      next: { ...state, retryRung: 1 },
-      decision: 'RETRY_SAME_CONTEXT',
-      code: null,
-      reason: 'R1 原上下文定向修复',
-    };
+    return options.sameFailureSignature === true
+      ? { next: { ...state, retryRung: 2 }, decision: 'FRESH_SUBAGENT', code: null, reason: '重复失败签名去重，直接升级 R2 派发 Fresh Subagent 换根因' }
+      : { next: { ...state, retryRung: 1 }, decision: 'RETRY_SAME_CONTEXT', code: null, reason: 'R1 原上下文定向修复' };
   }
   if (state.retryRung === 1) {
-    return {
-      next: { ...state, retryRung: 2 },
-      decision: 'FRESH_SUBAGENT',
-      code: null,
-      reason: 'R2 销毁原上下文派发 Fresh Subagent 换根因',
-    };
+    return { next: { ...state, retryRung: 2 }, decision: 'FRESH_SUBAGENT', code: null, reason: 'R2 销毁原上下文派发 Fresh Subagent 换根因' };
   }
   return { next: { ...state, retryRung: 3 }, decision: 'BREAKER', code: 'ORACLE_FAILED', reason: 'R3 熔断，下游标 blocked_by_upstream' };
 }
@@ -428,8 +396,7 @@ export function computeDownstreamBlocked(
   while (queue.length > 0) {
     const current = queue.shift() as string;
     for (const unit of units) {
-      if (unit.status === 'retired' || unit.status === 'done') continue;
-      if (unit.unitId === failedUnitId || blocked.has(unit.unitId)) continue;
+      if (unit.status === 'retired' || unit.status === 'done' || unit.unitId === failedUnitId || blocked.has(unit.unitId)) continue;
       if (unit.dependsOn.includes(current)) {
         blocked.add(unit.unitId);
         queue.push(unit.unitId);
@@ -451,10 +418,13 @@ export interface RedReceiptInput {
 
 /** 被动 Red Receipt：仅新建行为型 Oracle 首次非语法失败时记录。 */
 export function shouldRecordRedReceipt(input: RedReceiptInput): boolean {
-  if (input.redReceiptSha !== null) return false;
-  if (!input.isNewOracle || !input.firstRun) return false;
-  if (input.failureIsSyntaxError) return false;
-  if (input.failureCategory !== 'DETERMINISTIC_CODE_DEFECT') return false;
-  if (input.oracleKind !== 'unit' && input.oracleKind !== 'integration') return false;
-  return input.wave >= 1;
+  return (
+    input.redReceiptSha === null &&
+    input.isNewOracle &&
+    input.firstRun &&
+    !input.failureIsSyntaxError &&
+    input.failureCategory === 'DETERMINISTIC_CODE_DEFECT' &&
+    (input.oracleKind === 'unit' || input.oracleKind === 'integration') &&
+    input.wave >= 1
+  );
 }

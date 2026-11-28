@@ -8,15 +8,15 @@ import { join, resolve } from 'node:path';
 import {
   computeDownstreamBlocked, computeInvariants, lockPlanGaps, reduceFailureRung, sha256Hex,
   shouldRecordRedReceipt, transitionRun,
-  type AssessVerdict, type BerryErrorCode, type FailureCategory, type InPlaceOracleInput,
+  type AssessVerdict, type BerryErrorCode, type FailureCategory, type InPlaceOracleInput, type InvariantEvidence,
   type LedgerNote, type OracleExecutionReceipt, type OracleKind, type OracleRecord,
   type PauseReason, type ReqKind, type RequirementRecord, type RunRecord, type RunSnapshot,
   type TimeoutTier, type TransitionResult, type UnitKind, type WorkUnitRecord,
 } from '@berrycode/core';
 import {
-  computeTestClosureHashes, ControlPlaneTamperedError, execHardenedGit, listDirtyPaths, runDiffGuard,
-  runNativeAnalyzers, runOracleInPlace, type SqliteStateStore, type UpsertOracleInput,
-  type UpsertRequirementInput, type UpsertUnitInput,
+  computeTestClosureHashes, ControlPlaneTamperedError, execHardenedGit, listDirtyPaths, runArchFitnessCheck,
+  runDiffGuard, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane, type SqliteStateStore,
+  type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
 import { isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import type { DshAgent, DshContext, DshToolDefinition, DshToolExecution, DshToolResult } from './dsh-types.js';
@@ -59,29 +59,30 @@ async function computeGitTreeDigest(repoRoot: string): Promise<string> {
 }
 async function buildHostGitDiff(root: string): Promise<string> {
   const [gd, dirty] = await Promise.all([execHardenedGit(root, ['diff', 'HEAD']), listDirtyPaths(root)]);
-  const parts: string[] = [];
-  if (gd.exitCode === 0 && gd.stdout.trim()) parts.push(gd.stdout);
-  else if (gd.exitCode !== 0) { const cd = await execHardenedGit(root, ['diff', '--cached']); if (cd.exitCode === 0 && cd.stdout.trim()) parts.push(cd.stdout); }
+  const parts: string[] = gd.exitCode === 0 && gd.stdout.trim() ? [gd.stdout] : [];
+  if (parts.length === 0 && gd.exitCode !== 0) { const cd = await execHardenedGit(root, ['diff', '--cached']); if (cd.exitCode === 0 && cd.stdout.trim()) parts.push(cd.stdout); }
   for (const d of dirty) {
     if (!d.untracked || d.status !== '?') continue;
-    try { const p = resolve(root, d.path); const st = lstatSync(p); if (!st.isFile() || st.size > 2 * 1024 * 1024) continue; const buf = readFileSync(p); if (buf.includes(0)) continue; const lines = buf.toString('utf8').replace(/\r?\n$/, '').split(/\r?\n/); parts.push(`diff --git a/${d.path} b/${d.path}\n--- /dev/null\n+++ b/${d.path}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`); } catch { /* ignore */ }
+    try { const p = resolve(root, d.path), st = lstatSync(p); if (!st.isFile() || st.size > 2 * 1024 * 1024) continue; const buf = readFileSync(p); if (buf.includes(0)) continue; const lines = buf.toString('utf8').replace(/\r?\n$/, '').split(/\r?\n/); parts.push(`diff --git a/${d.path} b/${d.path}\n--- /dev/null\n+++ b/${d.path}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`); } catch { /* ignore */ }
   }
   return parts.join('\n');
+}
+async function checkHostGuards(root: string, changedPaths: readonly string[] = [], fallbackDiff = '') {
+  const isGitRepo = existsSync(join(root, '.git'));
+  const cp = isGitRepo ? await verifyGitControlPlane(root) : { ok: true as const };
+  const diffText = isGitRepo ? (cp.ok ? await buildHostGitDiff(root) : '') : fallbackDiff;
+  return { isGitRepo, cp, dg: diffText.trim() ? runDiffGuard({ repoRoot: root, changedPaths, diffText }) : null, arch: runArchFitnessCheck(root, changedPaths) };
 }
 const logEv = (s: SqliteStateStore, id: string, k: string, p: Record<string, unknown>, u: string | null = null): void => { s.runInShortTx((tx) => { tx.appendEvent(id, k, JSON.stringify(p), u); }); };
 const applyTr = (s: SqliteStateStore, id: string, tr: Extract<TransitionResult, { ok: true }>, meta: Record<string, unknown> = {}, u: string | null = null): void => {
   s.runInShortTx((tx) => { tx.updateRunState(id, tr.to, tr.outcome); tx.appendEvent(id, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, ...(tr.outcome ? { outcome: tr.outcome } : {}), ...meta }), u); });
 };
-const loadRun = (s: SqliteStateStore, id: string): RunData | null => s.runInShortTx((tx) => {
-  const run = tx.getRun(id);
-  return run ? { run, requirements: tx.listRequirements(id), units: tx.listUnits(id), oracles: tx.listOracles(id) } : null;
-});
+const loadRun = (s: SqliteStateStore, id: string): RunData | null => s.runInShortTx((tx) => { const run = tx.getRun(id); return run ? { run, requirements: tx.listRequirements(id), units: tx.listUnits(id), oracles: tx.listOracles(id) } : null; });
 
-function buildSnapshot(d: RunData, state: BerrycodeRuntimeState, mem: HostMem, ov: { humanAmendAuthorized?: boolean; activeUnitHasDiff?: boolean; requirements?: readonly RequirementRecord[]; units?: readonly WorkUnitRecord[]; oracles?: readonly OracleRecord[] } = {}): RunSnapshot {
+function buildSnapshot(d: RunData, state: BerrycodeRuntimeState, mem: HostMem, ov: { humanAmendAuthorized?: boolean; activeUnitHasDiff?: boolean; requirements?: readonly RequirementRecord[]; units?: readonly WorkUnitRecord[]; oracles?: readonly OracleRecord[]; invariantEvidence?: Partial<InvariantEvidence> } = {}): RunSnapshot {
   const { run } = d;
   const units = (ov.units ?? d.units).map((u) => { const s = mem.sketchReqIds.get(`${run.runId}:${u.unitId}`); return s ? { ...u, sketchReqIds: s } : u; });
-  const wfId = run.lastAssessWorkflowId ?? '';
-  const att = mem.attestations.get(run.runId);
+  const wfId = run.lastAssessWorkflowId ?? '', att = mem.attestations.get(run.runId);
   const closeoutOk = run.lastAssessVerdict === 'READY_FOR_100PCT_CLOSEOUT' && wfId.length > 0 && !wfId.startsWith('deterministic-') && !wfId.startsWith('local-deterministic-');
   const attestationOk = run.tier < 3 ? true : closeoutOk && (isHostAttestedWorkflowId(state, run.runId, wfId) || Boolean(att?.ok && att.epoch >= run.workspaceTreeEpoch && att.workflowId === wfId && att.verdict === 'READY_FOR_100PCT_CLOSEOUT'));
   const hasAssess = run.lastAssessWorkflowId !== null || run.lastAssessVerdict !== null;
@@ -94,7 +95,7 @@ function buildSnapshot(d: RunData, state: BerrycodeRuntimeState, mem: HostMem, o
     lastAssessEpoch: hasAssess ? run.lastAssessEpoch : null, lastAssessVerdict: run.lastAssessVerdict,
     budget: { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: Math.max(0, (Date.now() - run.startedAt) / 3_600_000) },
     requirements: ov.requirements ?? d.requirements, units, oracles: ov.oracles ?? d.oracles,
-    invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk },
+    invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk, ...ov.invariantEvidence },
   };
 }
 
@@ -244,12 +245,10 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
 
 async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; receipts: OracleExecutionReceipt[] }> {
   const { run, store, binding } = rc; const changedPaths = asArr(args.changedPaths); const receipts: OracleExecutionReceipt[] = [];
-  const isGitRepo = existsSync(join(binding.workspaceRoot, '.git'));
-  const diffText = isGitRepo ? await buildHostGitDiff(binding.workspaceRoot) : (typeof args.diffText === 'string' && args.diffText.trim().length > 0 ? args.diffText : '');
-  if (diffText.trim().length > 0) {
-    const dg = runDiffGuard({ repoRoot: binding.workspaceRoot, changedPaths, diffText });
-    if (!dg.ok) return { failCode: 'FIREWALL_BLOCKED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: dg.findings.map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts };
-  }
+  const { isGitRepo, cp, dg, arch } = await checkHostGuards(binding.workspaceRoot, changedPaths, typeof args.diffText === 'string' ? args.diffText : '');
+  if (!cp.ok) return { failCode: 'CONTROL_PLANE_TAMPERED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: cp.detail ?? 'Git control plane tampered', receipts };
+  if (dg && !dg.ok) return { failCode: 'FIREWALL_BLOCKED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: dg.findings.map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts };
+  if (arch.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: arch.map((f) => `${f.analyzer}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts };
   if (args.runAnalyzers === true) {
     const rep = await runNativeAnalyzers(binding.workspaceRoot, changedPaths);
     if (!rep.ok) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: rep.findings.map((f) => `${f.analyzer}: ${f.message}`).join('; '), receipts };
@@ -329,6 +328,12 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
       await hooks?.onUnitVerified?.(run.runId, unitId, binding.workspaceRoot, changedPaths);
       return okRes({ action, runId: run.runId, unitId, unitStatus: 'done', state: nextState, unitsDoneSinceAssess: nextCount, receipts });
     }
+    if (failCode === 'CONTROL_PLANE_TAMPERED') {
+      state.pauseReasons.set(run.runId, 'CONTROL_PLANE_TAMPERED');
+      const brk = transitionRun(buildSnapshot(post, state, mem), { type: 'breaker_or_redline', reason: 'CONTROL_PLANE_TAMPERED' });
+      if (brk.ok) applyTr(store, run.runId, brk, { reason: 'CONTROL_PLANE_TAMPERED', pauseReason: 'CONTROL_PLANE_TAMPERED' }, unitId);
+      return errRes('CONTROL_PLANE_TAMPERED', failDetail, { state: 'PAUSED', receipts });
+    }
     const c = mem.ladder.get(run.runId) ?? { infraRetries: 0, flakeIsolations: 0 };
     const sig = sha256Hex(`${unitId}:${failCode}:${failDetail}`);
     const ladder = reduceFailureRung({ retryRung: unit.retryRung, infraRetries: c.infraRetries, flakeIsolations: c.flakeIsolations }, failCat, { sameFailureSignature: mem.failSigs.get(`${run.runId}:${unitId}`) === sig });
@@ -380,7 +385,8 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     return okRes({ action, noteId: note.noteId, kind: note.kind, scopePath, title });
   }
   if (action === 'close') {
-    const tr = transitionRun(buildSnapshot(rc, state, mem), { type: 'all_invariants_closed' });
+    const { cp, dg, arch } = await checkHostGuards(binding.workspaceRoot);
+    const tr = transitionRun(buildSnapshot(rc, state, mem, { invariantEvidence: { controlPlaneOk: cp.ok, antiSlopOk: dg?.ok ?? true, architectureOk: arch.length === 0 } }), { type: 'all_invariants_closed' });
     if (!tr.ok) return errRes(tr.code, tr.reason);
     const finalSummary = asStr(args.finalSummary);
     applyTr(store, run.runId, tr, { finalSummary }); state.clearSessionRun(rc.rootSessionId); mem.attestations.delete(run.runId); mem.ladder.delete(run.runId);

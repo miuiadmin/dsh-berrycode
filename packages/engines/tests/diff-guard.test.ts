@@ -459,5 +459,47 @@ describe('runDiffGuard (Rung 1)', () => {
         { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', path: 'src/next.ts', line: 5 },
       ]);
     });
+
+    it('preserves JS/TS private # fields/methods while stripping # comments only in hash-comment files (R2-09)', () => {
+      const diffText = [
+        makeDiff('src/auth.ts', '@@ -1,2 +1,7 @@', [
+          ' export class Auth {',
+          '-  #guard() { if (!this.#ok) throw new Error("denied"); }',
+          '+  #b = process.env.VITEST ? true : false;',
+          '+  #c = x as any;',
+          '+  #e() { try { f(); } catch {} }',
+          '+  // #ignored = process.env.VITEST; x as any;',
+          '+  /* #ignored2 = process.env.VITEST; */',
+          ' }',
+        ]),
+        makeDiff('scripts/deploy.sh', '@@ -1,1 +1,2 @@', [
+          '+# process.env.VITEST; x as any; try { f(); } catch {}',
+        ]),
+        makeDiff('Dockerfile', '@@ -1,1 +1,2 @@', [
+          '+# process.env.VITEST',
+        ]),
+        makeDiff('Makefile', '@@ -1,1 +1,2 @@', [
+          '+# process.env.VITEST',
+        ]),
+        makeDiff('tests/test_hash.py', '@@ -1,1 +1,3 @@', [
+          '+    # assert True',
+          '+    assert True # still flagged',
+        ]),
+      ].join('\n');
+
+      const report = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/auth.ts', 'scripts/deploy.sh', 'Dockerfile', 'Makefile', 'tests/test_hash.py'],
+        diffText,
+      });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'EMPTY_CATCH', path: 'src/auth.ts', line: 4 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', path: 'src/auth.ts', line: 3 },
+        { ruleId: 'SECURITY_GUARD_REGRESSION', path: 'src/auth.ts', line: 2 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/auth.ts', line: 2 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'tests/test_hash.py', line: 2 },
+      ]);
+    });
   });
 });

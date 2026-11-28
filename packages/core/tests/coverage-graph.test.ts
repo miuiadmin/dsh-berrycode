@@ -460,8 +460,8 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
         makeUnit({
           unitId: 'u2',
           isSketch: true,
-          sketchReqIds: ['REQ-9'],
-          reqIds: [],
+          sketchReqIds: ['REQ-2'],
+          reqIds: ['REQ-1'],
         }),
       ],
       oracles: [makeOracle({ oracleId: 'o1', kind: 'unit', reqIds: ['REQ-1', 'REQ-2', 'REQ-3'] })],
@@ -502,9 +502,9 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
     // Acyclic diamond DAG + unknown external dep reference
     const dagUnits = [
       makeUnit({ unitId: 'u1', reqIds: ['REQ-1'], dependsOn: ['non-existent-id'] }),
-      makeUnit({ unitId: 'u2', dependsOn: ['u1'] }),
-      makeUnit({ unitId: 'u3', dependsOn: ['u1'] }),
-      makeUnit({ unitId: 'u4', dependsOn: ['u2', 'u3'] }),
+      makeUnit({ unitId: 'u2', reqIds: ['REQ-1'], dependsOn: ['u1'] }),
+      makeUnit({ unitId: 'u3', reqIds: ['REQ-1'], dependsOn: ['u1'] }),
+      makeUnit({ unitId: 'u4', reqIds: ['REQ-1'], dependsOn: ['u2', 'u3'] }),
     ];
     expect(findDependencyCycles(dagUnits)).toEqual([]);
     expect(lockPlanGaps(makeSnapshot({ requirements: reqs, units: dagUnits, oracles }))).toEqual([]);
@@ -512,9 +512,9 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
     // 2-node cycle (plus a downstream node blocked by the cycle)
     const twoNodeCycle = [
       makeUnit({ unitId: 'u1', reqIds: ['REQ-1'], dependsOn: ['u2'] }),
-      makeUnit({ unitId: 'u2', dependsOn: ['u1'] }),
-      makeUnit({ unitId: 'u3', dependsOn: ['u2'] }),
-      makeUnit({ unitId: 'u0', dependsOn: [] }),
+      makeUnit({ unitId: 'u2', reqIds: ['REQ-1'], dependsOn: ['u1'] }),
+      makeUnit({ unitId: 'u3', reqIds: ['REQ-1'], dependsOn: ['u2'] }),
+      makeUnit({ unitId: 'u0', reqIds: ['REQ-1'], dependsOn: [] }),
     ];
     expect(findDependencyCycles(twoNodeCycle)).toEqual(['u1', 'u2', 'u3']);
     expect(lockPlanGaps(makeSnapshot({ requirements: reqs, units: twoNodeCycle, oracles })).map((g) => g.code)).toEqual([
@@ -536,6 +536,40 @@ describe('computeRequirementCoverage, currentSlice, findDependencyCycles & lockP
     ];
     expect(findDependencyCycles(retiredCycle)).toEqual([]);
     expect(lockPlanGaps(makeSnapshot({ requirements: reqs, units: retiredCycle, oracles }))).toEqual([]);
+  });
+
+  it('R2-12: rejects detached live non-doc task units with DETACHED_CODE_UNIT while permitting doc/config, slice, and retired units', () => {
+    const reqs = [
+      makeReq({ reqId: 'REQ-1', kind: 'REQ', status: 'active' }),
+      makeReq({ reqId: 'NG-1', kind: 'NG', status: 'active' }),
+      makeReq({ reqId: 'REQ-OLD', kind: 'REQ', status: 'superseded' }),
+    ];
+    const oracles = [makeOracle({ oracleId: 'o1', kind: 'unit', reqIds: ['REQ-1'] })];
+    const baseUnit = makeUnit({ unitId: 'u-main', reqIds: ['REQ-1'] });
+
+    for (const badReqIds of [[], ['NG-1'], ['REQ-OLD'], ['REQ-UNKNOWN']]) {
+      const gaps = lockPlanGaps(
+        makeSnapshot({
+          requirements: reqs,
+          units: [baseUnit, makeUnit({ unitId: 'u-detached', reqIds: badReqIds, allowedWriteGlobs: ['src/extra.ts'] })],
+          oracles,
+        }),
+      );
+      expect(gaps.map((g) => g.code)).toEqual(['DETACHED_CODE_UNIT']);
+      expect(gaps[0]?.detail).toContain('u-detached');
+    }
+
+    const allowedSnapshot = makeSnapshot({
+      requirements: reqs,
+      units: [
+        baseUnit,
+        makeUnit({ unitId: 'u-doc', kind: 'task', reqIds: [], allowedWriteGlobs: ['docs/notes.md'] }),
+        makeUnit({ unitId: 's-1', kind: 'slice', reqIds: [], allowedWriteGlobs: ['src/**'] }),
+        makeUnit({ unitId: 'u-ret', kind: 'task', status: 'retired', reqIds: [], allowedWriteGlobs: ['src/old.ts'] }),
+      ],
+      oracles,
+    });
+    expect(lockPlanGaps(allowedSnapshot)).toEqual([]);
   });
 });
 
@@ -743,6 +777,35 @@ describe('computeInvariants', () => {
     );
     expect(greenWithGuards.i1RequirementToProof).toBe(true);
     expect(greenWithGuards.allClosed).toBe(true);
+  });
+
+  it('R2-12: marks i1RequirementToProof=false when any live non-doc task unit has zero active audited requirements', () => {
+    const base = closedSnapshot();
+    for (const badReqIds of [[], ['NG-1'], ['REQ-OLD']]) {
+      const report = computeInvariants(
+        closedSnapshot({
+          units: [
+            ...base.units,
+            makeUnit({ unitId: 'u-rogue', kind: 'task', status: 'done', reqIds: badReqIds, allowedWriteGlobs: ['src/rogue.ts'] }),
+          ],
+        }),
+      );
+      expect(report.i1RequirementToProof).toBe(false);
+      expect(report.allClosed).toBe(false);
+    }
+
+    const cleanReport = computeInvariants(
+      closedSnapshot({
+        units: [
+          ...base.units,
+          makeUnit({ unitId: 'u-doc', kind: 'task', status: 'done', reqIds: [], allowedWriteGlobs: ['docs/readme.md'] }),
+          makeUnit({ unitId: 's-1', kind: 'slice', status: 'done', reqIds: [], allowedWriteGlobs: ['src/**'] }),
+          makeUnit({ unitId: 'u-ret', kind: 'task', status: 'retired', reqIds: [], allowedWriteGlobs: ['src/dead.ts'] }),
+        ],
+      }),
+    );
+    expect(cleanReport.i1RequirementToProof).toBe(true);
+    expect(cleanReport.allClosed).toBe(true);
   });
 });
 

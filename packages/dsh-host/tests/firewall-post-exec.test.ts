@@ -11,6 +11,7 @@ import {
   attachFirewallPostExecBridge,
   evaluateToolGuard,
   evaluateToolPreExecute,
+  extractTargetPaths,
   HIGH_RISK_RCE_MCP_TOOLS,
   PERSISTENT_PTY_TOOLS,
   READ_ONLY_TOOL_ALLOWLIST,
@@ -319,6 +320,41 @@ describe('constants and pre-execute / tools.guard contracts', () => {
     const activeCred = await evaluateToolPreExecute({ token: 't2-env', name: 'bash', arguments: { command: 'cat .env' }, sessionId: active.sessionId, cwd: active.repoRoot }, active.deps);
     expect(activeCred?.kind).toBe('deny');
     expect(activeCred?.reason).toContain('R1_CREDENTIAL');
+  });
+
+  it('R2-10: normalizes /./, //, and backslashes in shell R1 checks and strips quotes before a/b prefix in diff headers', async () => {
+    const active = setupActiveRun();
+    for (const command of [
+      'cat $DSH_HOME/./berrycode/repos/x/state.db',
+      'cat ~/.dsh//berrycode/repos/x/state.db',
+      'cat $DSH_HOME//./berrycode/state.db',
+      `cat ${active.dshHome}\\berrycode\\state.db`,
+    ]) {
+      const dec = await evaluateToolPreExecute({ token: 'r210-cp', name: 'bash', arguments: { command }, sessionId: active.sessionId, cwd: active.repoRoot }, active.deps);
+      expect(dec?.kind).toBe('deny');
+      expect(dec?.info?.violationCode).toBe('R1_CONTROL_PLANE');
+    }
+    const credNorm = await evaluateToolPreExecute({ token: 'r210-cred', name: 'bash', arguments: { command: 'cat ~/./.ssh//id_rsa' }, sessionId: active.sessionId, cwd: active.repoRoot }, active.deps);
+    expect(credNorm?.kind).toBe('deny');
+    expect(credNorm?.info?.violationCode).toBe('R1_CREDENTIAL');
+
+    const patchExec: DshToolExecution = {
+      token: 'r210-patch', name: 'apply_patch',
+      arguments: { patch: '--- /dev/null\n+++ "b/../.ssh/authorized_keys"\n@@ -0,0 +1 @@\n+ssh-ed25519 AAAA\n' },
+      sessionId: active.sessionId, cwd: active.repoRoot,
+    };
+    expect(extractTargetPaths(patchExec)).toEqual(['../.ssh/authorized_keys']);
+    const patchDec = await evaluateToolPreExecute(patchExec, active.deps);
+    expect(patchDec?.kind).toBe('deny');
+    expect(patchDec?.info?.code).toBe('FIREWALL_BLOCKED');
+
+    const singleQuotedPatch: DshToolExecution = {
+      token: 'r210-patch-sq', name: 'apply_patch',
+      arguments: { patch: "--- 'a/tests/locked.test.ts'\n+++ 'b/tests/locked.test.ts'\n@@ -1 +1 @@\n-a\n+b\n" },
+      sessionId: active.sessionId, cwd: active.repoRoot,
+    };
+    expect(extractTargetPaths(singleQuotedPatch)).toEqual(['tests/locked.test.ts']);
+    expect(evaluateToolGuard(singleQuotedPatch, active.deps)?.reason).toContain('R4_LOCKED_TEST');
   });
 });
 

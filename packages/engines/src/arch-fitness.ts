@@ -11,15 +11,17 @@ export interface ArchManifest { readonly layers: readonly ArchLayerRule[]; reado
 
 type MutableLayer = { name: string; globs: string[]; forbidImports: string[] };
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'lib', '.git']);
-const SRC_RE = /\.(?:tsx?|m?js)$/i;
-const IMPORT_RE = /(?:import|export)\s+(?:type\s+)?(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\}|[\w$]+(?:\s*,\s*(?:\{[^}]*\}|\*\s+as\s+[\w$]+))?)\s+from\s*['"]([^'"]+)['"]|\bimport\s*['"]([^'"]+)['"]|\b(?:import|require)\s*\(\s*(?:['"]([^'"]+)['"]|`([^`]+)`)\s*\)/g;
-const EXPORT_SYM_RE = /\bexport\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)|\bexport\s+(?:type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*['"][^'"]+['"]/g;
-const NAMED_EXPORT_RE = /\bexport\s+(?:type\s+)?\{([^}]*)\}/g;
-const LOCAL_NAMED_EXPORT_RE = /\bexport\s+(?:type\s+)?\{([^}]*)\}(?!\s*from\s*['"])/g;
-const STAR_EXPORT_RE = /\bexport\s+(?:type\s+)?\*\s+from\s*['"]([^'"]+)['"]/g;
+const SRC_RE = /\.[cm]?[jt]sx?$/i;
+const IMPORT_RE = /\b(?:import|export)(?:(?:\s+type)?\s*(?:\*(?:\s*as\s+[\w$]+)?\s+|\*|\{[^}]*\})\s*|\s+(?:type\s+)?[\w$]+(?:\s*,\s*(?:\{[^}]*\}\s*|\*\s*as\s+[\w$]+\s+)|\s+))from\s*['"]([^'"]+)['"]|\bimport\s*['"]([^'"]+)['"]|\b(?:import|require)\s*\(\s*(?:['"]([^'"]+)['"]|`([^`]+)`)\s*(?:,\s*[^)]*)?\)/g;
+const EXPORT_SYM_RE = /\bexport\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)|\bexport(?:\s+type)?\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['"][^'"]+['"]/g;
+const DECL_EXPORT_RE = /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+class|function\s*\*?|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)\b/gm;
+const NAMED_EXPORT_RE = /\bexport(?:\s+type)?\s*\{([^}]*)\}/g;
+const LOCAL_NAMED_EXPORT_RE = /\bexport(?:\s+type)?\s*\{([^}]*)\}(?!\s*from\s*['"])/g;
+const STAR_EXPORT_RE = /\bexport(?:\s+type)?\s*\*\s*from\s*['"]([^'"]+)['"]/g;
+const RESOLVE_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 
 const norm = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
-const escRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const lineOf = (s: string, idx: number): number => s.slice(0, idx).split('\n').length;
 const unquote = (s: string): string => { const t = s.trim(); return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1) : t; };
 const parseList = (v: string): string[] => (v.startsWith('[') && v.endsWith(']') ? v.slice(1, -1).split(',').map(unquote).filter(Boolean) : v ? [unquote(v)] : []);
 const stripYaml = (line: string): string => line.replace(/("(?:\\.|[^"])*"|'(?:\\.|[^'])*')|(?:^|\s)#.*$/g, (_, q: string | undefined) => q ?? '');
@@ -127,8 +129,8 @@ function collectExports(realRoot: string, absFile: string, visited: Set<string>)
   for (const m of text.matchAll(STAR_EXPORT_RE)) {
     const spec = m[1];
     if (!spec || (!spec.startsWith('./') && !spec.startsWith('../'))) continue;
-    const raw = resolve(dirname(absFile), spec), stem = raw.replace(/\.[cm]?[jt]sx?$/i, '');
-    const hit = [raw, `${stem}.ts`, `${stem}.tsx`, `${stem}.js`, `${stem}.mjs`, `${stem}/index.ts`, `${stem}/index.tsx`, `${stem}/index.js`, `${stem}/index.mjs`].map((c) => insideRoot(realRoot, c)).find((c): c is string => c !== null && statSync(c).isFile());
+    const raw = resolve(dirname(absFile), spec), stem = raw.replace(SRC_RE, '');
+    const hit = [raw, ...RESOLVE_EXTS.flatMap((e) => [`${stem}${e}`, `${stem}/index${e}`])].map((c) => insideRoot(realRoot, c)).find((c): c is string => c !== null && statSync(c).isFile());
     if (hit) for (const s of collectExports(realRoot, hit, visited)) syms.add(s);
   }
   return syms;
@@ -140,7 +142,7 @@ export function runArchFitnessCheck(repoRoot: string, changedPaths?: readonly st
   const realRoot = realpathSync(resolve(repoRoot));
   if (!insideRoot(realRoot, manifestPath)) return [];
   const manifest = parseArchManifest(readFileSync(manifestPath, 'utf8')), targets = new Set<string>();
-  const all = !changedPaths || changedPaths.length === 0 ? (() => { const o: string[] = []; collectFiles(realRoot, realRoot, o); return o.sort(); })() : [...changedPaths, ...Object.keys(manifest.publicApi)];
+  const all = !changedPaths?.length ? (() => { const o: string[] = []; collectFiles(realRoot, realRoot, o); return o.sort(); })() : [...changedPaths, ...Object.keys(manifest.publicApi)];
   for (const raw of all) {
     const real = insideRoot(realRoot, isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw));
     if (!real) continue;
@@ -148,10 +150,12 @@ export function runArchFitnessCheck(repoRoot: string, changedPaths?: readonly st
     if (SRC_RE.test(rel) && !rel.split('/').some((seg) => SKIP_DIRS.has(seg))) targets.add(rel);
   }
   const findings: AnalyzerFinding[] = [];
-  const owners = Object.entries(manifest.canonicalOwners).map(([sym, owner]) => ({
-    sym, owner: norm(owner), re: new RegExp(`^\\s*export\\s+(?:default\\s+)?(?:declare\\s+)?(?:async\\s+)?(?:abstract\\s+class|function\\s*\\*?|class|interface|type|const|let|var|enum)\\s+${escRe(sym)}\\b`),
-  }));
-  const ownerMap = new Map(owners.map((o) => [o.sym, o.owner]));
+  const add = (path: string, message: string, line?: number): void => { findings.push({ analyzer: 'arch-manifest', severity: 'error', path, ...(line !== undefined ? { line } : {}), message }); };
+  const ownerMap = new Map(Object.entries(manifest.canonicalOwners).map(([sym, owner]) => [sym, norm(owner)]));
+  const checkOwner = (relPath: string, sym: string, line: number): void => {
+    const owner = ownerMap.get(sym);
+    if (owner && relPath !== owner) add(relPath, `Canonical owner violation: ${sym} belongs to ${owner}`, line);
+  };
   for (const relPath of targets) {
     let clean: string;
     try { clean = stripComments(readFileSync(join(realRoot, relPath), 'utf8')); } catch { continue; }
@@ -159,20 +163,19 @@ export function runArchFitnessCheck(repoRoot: string, changedPaths?: readonly st
     for (const m of matched.length > 0 ? clean.matchAll(IMPORT_RE) : []) {
       const spec = m[1] ?? m[2] ?? m[3] ?? m[4];
       if (!spec) continue;
-      const line = clean.slice(0, m.index ?? 0).split('\n').length;
-      for (const l of matched) if (l.forbidImports.some((p) => matchesForbid(spec, p))) findings.push({ analyzer: 'arch-manifest', severity: 'error', path: relPath, line, message: `Layer ${l.name} forbids import "${spec}"` });
+      const line = lineOf(clean, m.index ?? 0);
+      for (const l of matched) if (l.forbidImports.some((p) => matchesForbid(spec, p))) add(relPath, `Layer ${l.name} forbids import "${spec}"`, line);
     }
-    const lines = clean.split(/\r?\n/);
-    for (const { sym, owner, re } of owners) if (relPath !== owner) for (let i = 0; i < lines.length; i++) if (re.test(lines[i] ?? '')) findings.push({ analyzer: 'arch-manifest', severity: 'error', path: relPath, line: i + 1, message: `Canonical owner violation: ${sym} belongs to ${owner}` });
+    for (const m of clean.matchAll(DECL_EXPORT_RE)) checkOwner(relPath, m[1]!, lineOf(clean, m.index ?? 0));
     for (const m of clean.matchAll(LOCAL_NAMED_EXPORT_RE)) {
-      const line = clean.slice(0, m.index ?? 0).split('\n').length;
-      for (const sym of parseNamedExports(m[1] ?? '')) { const owner = ownerMap.get(sym); if (owner && relPath !== owner) findings.push({ analyzer: 'arch-manifest', severity: 'error', path: relPath, line, message: `Canonical owner violation: ${sym} belongs to ${owner}` }); }
+      const line = lineOf(clean, m.index ?? 0);
+      for (const sym of parseNamedExports(m[1] ?? '')) checkOwner(relPath, sym, line);
     }
   }
   for (const [entry, reqs] of Object.entries(manifest.publicApi)) {
     const entryReal = insideRoot(realRoot, isAbsolute(entry) ? resolve(entry) : resolve(realRoot, entry));
     const exported = entryReal ? collectExports(realRoot, entryReal, new Set()) : new Set<string>();
-    for (const sym of reqs) if (!exported.has(sym)) findings.push({ analyzer: 'arch-manifest', severity: 'error', path: norm(entry), message: `Public API regression: missing required export "${sym}"` });
+    for (const sym of reqs) if (!exported.has(sym)) add(norm(entry), `Public API regression: missing required export "${sym}"`);
   }
   return findings;
 }

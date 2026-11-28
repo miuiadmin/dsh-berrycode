@@ -378,7 +378,7 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
       reqs: [{ reqId: 'REQ-A', kind: 'REQ', statement: 'Core' }],
       units: [
         { unitId: 'U-A', kind: 'task', seq: 1, wave: 1, title: 'Root', reqIds: ['REQ-A'], dependsOn: [] },
-        { unitId: 'U-B', kind: 'task', seq: 2, wave: 1, title: 'Child', reqIds: [], dependsOn: ['U-A'] },
+        { unitId: 'U-B', kind: 'task', seq: 2, wave: 1, title: 'Child', reqIds: ['REQ-A'], dependsOn: ['U-A'] },
       ],
       oracles: [{ oracleId: 'O-A', reqIds: ['REQ-A'], kind: 'unit', argv: ['vitest', 'run'], lockedTestPaths: ['a.test.mjs'] }],
     });
@@ -892,5 +892,70 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S2', tasks: [{ unitId: 'U1', reqIds: ['REQ-2'] }] })).isError).toBe(true);
     expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S2', tasks: [{ unitId: 'U2', reqIds: ['REQ-2'] }], oracles: [{ oracleId: 'O1', reqIds: ['REQ-2'], kind: 'unit', argv: ['node', '--test', 'tests/app.test.mjs'], lockedTestPaths: ['tests/app.test.mjs'] }] })).isError).toBe(true);
     expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S2', tasks: [{ unitId: 'U2', reqIds: ['REQ-2', 'REQ-UNCOVERED'] }] })).isError).toBe(true);
+  });
+
+  it('R2-08: unconditionally enforces arch-manifest & git control-plane/diff invariants in submit_unit and close even when runAnalyzers omitted', async () => {
+    const repoRoot = makeTempDir('berry-r208-');
+    const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
+    git(['init', '-b', 'main']); git(['config', 'user.name', 'Test']); git(['config', 'user.email', 'test@local']);
+    mkdirSync(join(repoRoot, '.berrycode'), { recursive: true });
+    mkdirSync(join(repoRoot, 'src/core'), { recursive: true });
+    mkdirSync(join(repoRoot, 'src/host'), { recursive: true });
+    mkdirSync(join(repoRoot, 'tests'), { recursive: true });
+    writeFileSync(join(repoRoot, '.berrycode/arch-manifest.yaml'), 'layers:\n  core:\n    globs: ["src/core/**"]\n    forbid_imports: ["../host/*"]\n');
+    writeFileSync(join(repoRoot, 'src/host/svc.ts'), 'export const svc = 1;\n');
+    writeFileSync(join(repoRoot, 'src/core/mod.ts'), 'export const val = 1;\n');
+    writeFileSync(join(repoRoot, 'tests/mod.test.mjs'), "import test from 'node:test'; test('ok', () => {});\n");
+    git(['add', '-A']); git(['commit', '-m', 'init']);
+
+    const h = setupHarness({ tier: 2, workspaceRoot: repoRoot });
+    h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Core' }],
+      units: [{ unitId: 'U1', kind: 'task', title: 'Core', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] }],
+      oracles: [{ oracleId: 'O1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'tests/mod.test.mjs'], lockedTestPaths: ['tests/mod.test.mjs'] }],
+    })).isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U1' });
+
+    // Layer violation blocks submit_unit even when runAnalyzers is omitted
+    writeFileSync(join(repoRoot, 'src/core/mod.ts'), "import { svc } from '../host/svc.js';\nexport const val = svc;\n");
+    const subBad = await h.call('berry_step', { action: 'submit_unit', unitId: 'U1' });
+    expect(subBad.isError).toBe(true);
+    expect(parseBody(subBad)).toMatchObject({ ok: false, code: 'ORACLE_FAILED' });
+
+    // Clean code passes submit_unit -> VERIFYING
+    writeFileSync(join(repoRoot, 'src/core/mod.ts'), 'export const val = 2;\n');
+    const subOk = await h.call('berry_step', { action: 'submit_unit', unitId: 'U1' });
+    expect(subOk.isError).toBe(false);
+    expect(parseBody(subOk).state).toBe('VERIFYING');
+
+    // Active arch-manifest layer violation blocks close with GUARD_BLOCKED (I4) even when runAnalyzers omitted
+    writeFileSync(join(repoRoot, 'src/core/mod.ts'), "import { svc } from '../host/svc.js';\nexport const val = svc;\n");
+    const closeArch = await h.call('berry_step', { action: 'close', finalSummary: 'Arch violated' });
+    expect(closeArch.isError).toBe(true);
+    expect(parseBody(closeArch)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    expect(String(parseBody(closeArch).detail)).toContain('I4');
+
+    // Anti-slop violation on current git diff blocks close with GUARD_BLOCKED (I3)
+    writeFileSync(join(repoRoot, 'src/core/mod.ts'), 'export const val = () => { try { return 2; } catch {} };\n');
+    const closeSlop = await h.call('berry_step', { action: 'close', finalSummary: 'Slop present' });
+    expect(closeSlop.isError).toBe(true);
+    expect(parseBody(closeSlop)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    expect(String(parseBody(closeSlop).detail)).toContain('I3');
+
+    // Git control-plane violation (skip-worktree) blocks close with GUARD_BLOCKED (I2)
+    writeFileSync(join(repoRoot, 'src/core/mod.ts'), 'export const val = 2;\n');
+    git(['update-index', '--skip-worktree', 'src/core/mod.ts']);
+    const closeCp = await h.call('berry_step', { action: 'close', finalSummary: 'CP tampered' });
+    expect(closeCp.isError).toBe(true);
+    expect(parseBody(closeCp)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    expect(String(parseBody(closeCp).detail)).toContain('I2');
+    git(['update-index', '--no-skip-worktree', 'src/core/mod.ts']);
+
+    // Restoring clean tree allows close -> IDLE / completed
+    const closeOk = await h.call('berry_step', { action: 'close', finalSummary: 'All clean' });
+    expect(closeOk.isError).toBe(false);
+    expect(parseBody(closeOk)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
   });
 });

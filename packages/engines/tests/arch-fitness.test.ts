@@ -264,4 +264,43 @@ describe('runArchFitnessCheck & runNativeAnalyzers opt-in behavior', () => {
       ['../outside.ts', undefined, 'Public API regression: missing required export "secretExport"'],
     ]);
   });
+
+  it('R2-13: scans .mts/.cts/.cjs/.jsx, tight import/export syntax, and 2-arg dynamic import()', () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, '.berrycode/arch-manifest.yaml', [
+      'layers:',
+      '  - name: core',
+      '    globs: ["packages/core/src/**"]',
+      '    forbid_imports: ["node:*"]',
+      'canonical_owners:',
+      '  secretOwner: packages/core/src/owner.mts',
+    ].join('\n'));
+    writeRepoFile(repo, 'packages/core/src/owner.mts', 'export const secretOwner = 1;\n');
+    writeRepoFile(repo, 'packages/core/src/a.mts', [
+      'import{readFileSync}from"node:fs";',
+      'const d = () => import("node:fs", {});',
+      'const w = () => import("node:os", { with: { type: "json" } });',
+    ].join('\n'));
+    writeRepoFile(repo, 'packages/core/src/b.cts', [
+      'const secretOwner = 2;',
+      'export{secretOwner};',
+      'export{secretOwner}from"./owner.mts";',
+    ].join('\n'));
+    writeRepoFile(repo, 'packages/core/src/c.cjs', 'const fs = require("node:fs");\n');
+    writeRepoFile(repo, 'packages/core/src/d.jsx', [
+      'import*as path from"node:path";',
+      'export*from"node:url";',
+    ].join('\n'));
+
+    const findings = runArchFitnessCheck(repo);
+    expect(findings.map((f) => [f.path, f.line, f.message])).toEqual([
+      ['packages/core/src/a.mts', 1, 'Layer core forbids import "node:fs"'],
+      ['packages/core/src/a.mts', 2, 'Layer core forbids import "node:fs"'],
+      ['packages/core/src/a.mts', 3, 'Layer core forbids import "node:os"'],
+      ['packages/core/src/b.cts', 2, 'Canonical owner violation: secretOwner belongs to packages/core/src/owner.mts'],
+      ['packages/core/src/c.cjs', 1, 'Layer core forbids import "node:fs"'],
+      ['packages/core/src/d.jsx', 1, 'Layer core forbids import "node:path"'],
+      ['packages/core/src/d.jsx', 2, 'Layer core forbids import "node:url"'],
+    ]);
+  });
 });

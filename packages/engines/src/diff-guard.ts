@@ -62,34 +62,34 @@ const SECRET_RULES: readonly PatternRule[] = [
   { re: /\bBearer\s+[A-Za-z0-9._-]{20,}/, label: 'hardcoded Bearer token' },
 ];
 
-const STRIP_COMMENTS_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|\/\*.*?(?:\*\/|$)|(?:(?<!\\)\/\/|(?<!\.)#(?!\[)).*$/g;
+const HASH_COMMENT_FILE_RE = /(?:\.(?:pyi?|sh|bash|zsh|ya?ml|toml|rb|r|ini|conf)|(?:^|\/)(?:Dockerfile|Makefile))$/i;
+const SLASH_COMMENT_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|\/\*.*?(?:\*\/|$)|(?<!\\)\/\/.*$/g;
+const HASH_COMMENT_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|#.*$/g;
 const isTestFile = (path: string): boolean => TEST_FILE_RE.test(path);
-const stripComments = (text: string): string => text.replace(STRIP_COMMENTS_RE, (m) => (m[0] === "'" || m[0] === '"' || m[0] === '`' ? m : ' '));
+const stripComments = (text: string, filePath: string): string =>
+  text.replace(HASH_COMMENT_FILE_RE.test(filePath) ? HASH_COMMENT_RE : SLASH_COMMENT_RE, (m) => (`'"\``.includes(m[0]!) ? m : ' '));
 const matchRule = (text: string, rules: readonly PatternRule[]): PatternRule | undefined => rules.find((r) => r.re.test(text));
 const cleanDiffPath = (raw: string): string => (raw.split('\t')[0] ?? raw).replace(/^"+|"+$/g, '').replace(/^(?:a\/|b\/|\.\/)+/, '');
+const pushError = (findings: DiffGuardFinding[], ruleId: DiffGuardRuleId, path: string, message: string, line?: number): void => {
+  findings.push({ ruleId, severity: 'error', path, ...(line !== undefined ? { line } : {}), message });
+};
 
 function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
   const byPath = new Map<string, ParsedFileDiff>();
-  const ordered: ParsedFileDiff[] = [];
   const getOrCreate = (raw: string): ParsedFileDiff => {
     const path = cleanDiffPath(raw);
     let entry = byPath.get(path);
-    if (!entry) {
-      entry = { path, added: [], removed: [] };
-      byPath.set(path, entry);
-      ordered.push(entry);
-    }
+    if (!entry) { entry = { path, added: [], removed: [] }; byPath.set(path, entry); }
     return entry;
   };
-  const lines = diffText.split(/\r?\n/);
   let current: ParsedFileDiff | null = null;
   let inHunk = false, hasDiffGit = false, newLine = 0, oldRemaining = 0, newRemaining = 0;
 
-  for (const line of lines) {
+  for (const line of diffText.split(/\r?\n/)) {
     const diffMatch = DIFF_GIT_RE.exec(line);
     if (diffMatch) {
-      current = getOrCreate(diffMatch[1] as string);
-      inHunk = false; hasDiffGit = true; newLine = 0; oldRemaining = 0; newRemaining = 0;
+      current = getOrCreate(diffMatch[1]!);
+      inHunk = false; hasDiffGit = true; newLine = oldRemaining = newRemaining = 0;
       continue;
     }
     if ((!inHunk || (oldRemaining <= 0 && newRemaining <= 0)) && (line.startsWith('--- ') || line.startsWith('+++ '))) {
@@ -102,99 +102,77 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
     const hunkMatch = HUNK_HEADER_RE.exec(line);
     if (hunkMatch) {
       inHunk = true; hasDiffGit = false;
-      oldRemaining = Number(hunkMatch[1] ?? 1);
-      newLine = Number(hunkMatch[2]);
-      newRemaining = Number(hunkMatch[3] ?? 1);
+      oldRemaining = Number(hunkMatch[1] ?? 1); newLine = Number(hunkMatch[2]); newRemaining = Number(hunkMatch[3] ?? 1);
       continue;
     }
     if (!inHunk || !current) continue;
-    if (line.startsWith('+')) {
-      current.added.push({ line: newLine, text: line.slice(1) });
-      newLine += 1; newRemaining -= 1;
-    } else if (line.startsWith('-')) {
-      current.removed.push({ line: newLine, text: line.slice(1) });
-      oldRemaining -= 1;
-    } else if (line.startsWith(' ') || line === '') {
-      newLine += 1; oldRemaining -= 1; newRemaining -= 1;
-    }
+    if (line.startsWith('+')) { current.added.push({ line: newLine++, text: line.slice(1) }); newRemaining -= 1; }
+    else if (line.startsWith('-')) { current.removed.push({ line: newLine, text: line.slice(1) }); oldRemaining -= 1; }
+    else if (line.startsWith(' ') || line === '') { newLine += 1; oldRemaining -= 1; newRemaining -= 1; }
   }
-  return ordered;
+  return [...byPath.values()];
 }
 
 function nextContiguousNonBlank(added: readonly DiffLine[], fromIdx: number): { readonly idx: number; readonly entry: DiffLine } | null {
   let j = fromIdx + 1;
-  while (j < added.length && (added[j] as DiffLine).line === (added[j - 1] as DiffLine).line + 1 && (added[j] as DiffLine).text.trim() === '') j += 1;
+  while (j < added.length && added[j]!.line === added[j - 1]!.line + 1 && added[j]!.text.trim() === '') j += 1;
   const entry = added[j];
-  return entry && entry.line === (added[j - 1] as DiffLine).line + 1 ? { idx: j, entry } : null;
+  return entry && entry.line === added[j - 1]!.line + 1 ? { idx: j, entry } : null;
 }
 
-function hasJustification(text: string, prev?: DiffLine, currentLine?: number): boolean {
-  if (JUSTIFICATION_RE.test(text)) return true;
-  return Boolean(prev && currentLine !== undefined && prev.line === currentLine - 1 && !stripComments(prev.text).trim() && JUSTIFICATION_RE.test(prev.text));
-}
+const hasJustification = (text: string, filePath: string, prev?: DiffLine, line?: number): boolean =>
+  JUSTIFICATION_RE.test(text) || Boolean(prev && line !== undefined && prev.line === line - 1 && !stripComments(prev.text, filePath).trim() && JUSTIFICATION_RE.test(prev.text));
 
 function checkEmptyCatch(file: ParsedFileDiff, findings: DiffGuardFinding[]): void {
-  const { added } = file;
+  const { added, path } = file;
   for (let i = 0; i < added.length; i += 1) {
-    const entry = added[i] as DiffLine;
-    const code = stripComments(entry.text);
+    const entry = added[i]!, code = stripComments(entry.text, path);
     if (!code.trim()) continue;
     if (SINGLE_EMPTY_CATCH_RE.test(code) && !CATCH_WITH_COMMENT_RE.test(entry.text)) {
-      findings.push({ ruleId: 'EMPTY_CATCH', severity: 'error', path: file.path, line: entry.line, message: 'Added empty catch/except block without handling or explanation.' });
-      continue;
-    }
-    if (OPEN_CATCH_RE.test(code)) {
+      pushError(findings, 'EMPTY_CATCH', path, 'Added empty catch/except block without handling or explanation.', entry.line);
+    } else if (OPEN_CATCH_RE.test(code)) {
       const next = nextContiguousNonBlank(added, i);
-      if (next && CLOSE_BRACE_RE.test(stripComments(next.entry.text))) {
-        findings.push({ ruleId: 'EMPTY_CATCH', severity: 'error', path: file.path, line: entry.line, message: 'Added empty multi-line catch block without handling or explanation.' });
+      if (next && CLOSE_BRACE_RE.test(stripComments(next.entry.text, path))) {
+        pushError(findings, 'EMPTY_CATCH', path, 'Added empty multi-line catch block without handling or explanation.', entry.line);
       }
-      continue;
-    }
-    const pyExcept = PY_OPEN_EXCEPT_RE.exec(code);
-    if (!pyExcept) continue;
-    const baseIndent = (pyExcept[1] as string).length;
-    const next = nextContiguousNonBlank(added, i);
-    const passMatch = next ? PY_PASS_RE.exec(next.entry.text) : null;
-    if (passMatch && (passMatch[1] as string).length > baseIndent) {
-      const after = added[next!.idx + 1];
-      const hasMore = after !== undefined && after.line === next!.entry.line + 1 && after.text.trim() !== '' && (after.text.match(/^(\s*)/)?.[1]?.length ?? 0) > baseIndent;
-      if (!hasMore) findings.push({ ruleId: 'EMPTY_CATCH', severity: 'error', path: file.path, line: entry.line, message: 'Added empty Python except: pass block without handling or explanation.' });
+    } else {
+      const pyExcept = PY_OPEN_EXCEPT_RE.exec(code);
+      if (!pyExcept) continue;
+      const baseIndent = pyExcept[1]!.length, next = nextContiguousNonBlank(added, i);
+      const passMatch = next ? PY_PASS_RE.exec(next.entry.text) : null;
+      if (passMatch && passMatch[1]!.length > baseIndent) {
+        const after = added[next!.idx + 1];
+        const hasMore = after !== undefined && after.line === next!.entry.line + 1 && after.text.trim() !== '' && (after.text.match(/^(\s*)/)?.[1]?.length ?? 0) > baseIndent;
+        if (!hasMore) pushError(findings, 'EMPTY_CATCH', path, 'Added empty Python except: pass block without handling or explanation.', entry.line);
+      }
     }
   }
 }
 
 function checkTypeSuppression(file: ParsedFileDiff, findings: DiffGuardFinding[]): void {
-  for (let i = 0; i < file.added.length; i += 1) {
-    const entry = file.added[i] as DiffLine;
-    const justified = hasJustification(entry.text, i > 0 ? file.added[i - 1] : undefined, entry.line);
-    if (AS_ANY_RE.test(stripComments(entry.text)) && !justified) {
-      findings.push({ ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', severity: 'error', path: file.path, line: entry.line, message: 'Unjustified `as any` cast; add `// reason:` or `// berry-allow:`.' });
-      continue;
-    }
-    if (TS_SUPPRESS_RE.test(entry.text) && !justified) {
-      findings.push({ ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', severity: 'error', path: file.path, line: entry.line, message: 'Unjustified `@ts-ignore`, `@ts-nocheck`, or `eslint-disable`; provide explicit justification.' });
-      continue;
-    }
-    const expectErr = TS_EXPECT_ERROR_RE.exec(entry.text);
-    if (expectErr && !justified && (expectErr[1] as string).replace(/\*\/\s*$/, '').trim().length === 0) {
-      findings.push({ ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', severity: 'error', path: file.path, line: entry.line, message: 'Bare `@ts-expect-error` without explicit reason text.' });
+  const { added, path } = file;
+  for (let i = 0; i < added.length; i += 1) {
+    const entry = added[i]!;
+    if (hasJustification(entry.text, path, added[i - 1], entry.line)) continue;
+    if (AS_ANY_RE.test(stripComments(entry.text, path))) {
+      pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Unjustified `as any` cast; add `// reason:` or `// berry-allow:`.', entry.line);
+    } else if (TS_SUPPRESS_RE.test(entry.text)) {
+      pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Unjustified `@ts-ignore`, `@ts-nocheck`, or `eslint-disable`; provide explicit justification.', entry.line);
+    } else {
+      const expectErr = TS_EXPECT_ERROR_RE.exec(entry.text);
+      if (expectErr && expectErr[1]!.replace(/\*\/\s*$/, '').trim().length === 0) {
+        pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Bare `@ts-expect-error` without explicit reason text.', entry.line);
+      }
     }
   }
 }
 
-function pushError(findings: DiffGuardFinding[], ruleId: DiffGuardRuleId, path: string, message: string, line?: number): void {
-  findings.push({ ruleId, severity: 'error', path, ...(line !== undefined ? { line } : {}), message });
-}
-
 function checkSecurityGuardRegression(file: ParsedFileDiff, globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
-  const isCritical = globs && globs.length > 0 ? globs.some((g) => globMatches(g, file.path)) : !isTestFile(file.path) && DEFAULT_SECURITY_PATH_RE.test(file.path);
+  const isCritical = globs?.length ? globs.some((g) => globMatches(g, file.path)) : !isTestFile(file.path) && DEFAULT_SECURITY_PATH_RE.test(file.path);
   if (!isCritical) return;
-  const removedGuards = file.removed.filter((e) => GUARD_CHECK_RE.test(stripComments(e.text)));
-  if (removedGuards.length === 0) return;
-  const addedGuards = file.added.filter((e) => GUARD_CHECK_RE.test(stripComments(e.text))).length;
-  if (addedGuards === 0) {
-    const firstLine = removedGuards.find((e) => e.line > 0)?.line;
-    pushError(findings, 'SECURITY_GUARD_REGRESSION', file.path, `Security-critical path removed ${removedGuards.length} guard/validation check(s) with 0 added.`, firstLine);
+  const removedGuards = file.removed.filter((e) => GUARD_CHECK_RE.test(stripComments(e.text, file.path)));
+  if (removedGuards.length && !file.added.some((e) => GUARD_CHECK_RE.test(stripComments(e.text, file.path)))) {
+    pushError(findings, 'SECURITY_GUARD_REGRESSION', file.path, `Security-critical path removed ${removedGuards.length} guard/validation check(s) with 0 added.`, removedGuards.find((e) => e.line > 0)?.line);
   }
 }
 
@@ -202,28 +180,18 @@ function checkSecurityGuardRegression(file: ParsedFileDiff, globs: readonly stri
 export function runDiffGuard(input: DiffGuardInput): DiffGuardReport {
   const started = performance.now();
   const findings: DiffGuardFinding[] = [];
-  if (input.diffText.trim() !== '') {
-    for (const file of parseUnifiedDiff(input.diffText)) {
-      const testFile = isTestFile(file.path);
-      checkEmptyCatch(file, findings);
-      checkTypeSuppression(file, findings);
-      checkSecurityGuardRegression(file, input.securityCriticalGlobs, findings);
-      for (const entry of file.added) {
-        const secret = matchRule(entry.text, SECRET_RULES);
-        if (secret) pushError(findings, 'SECRET_EXPOSURE', file.path, `Detected added ${secret.label}.`, entry.line);
-        const code = stripComments(entry.text);
-        if (!code.trim()) continue;
-        const hit = matchRule(code, testFile ? TEST_SKIP_RULES : TEST_SNIFF_RULES);
-        if (hit) {
-          pushError(
-            findings,
-            testFile ? 'TEST_SKIP_OR_TAUTOLOGY' : 'TEST_SNIFF_BACKDOOR',
-            file.path,
-            testFile ? `Test file contains ${hit.label}.` : `Production code contains test-environment backdoor (${hit.label}).`,
-            entry.line,
-          );
-        }
-      }
+  for (const file of parseUnifiedDiff(input.diffText)) {
+    const testFile = isTestFile(file.path);
+    checkEmptyCatch(file, findings);
+    checkTypeSuppression(file, findings);
+    checkSecurityGuardRegression(file, input.securityCriticalGlobs, findings);
+    for (const entry of file.added) {
+      const secret = matchRule(entry.text, SECRET_RULES);
+      if (secret) pushError(findings, 'SECRET_EXPOSURE', file.path, `Detected added ${secret.label}.`, entry.line);
+      const code = stripComments(entry.text, file.path);
+      if (!code.trim()) continue;
+      const hit = matchRule(code, testFile ? TEST_SKIP_RULES : TEST_SNIFF_RULES);
+      if (hit) pushError(findings, testFile ? 'TEST_SKIP_OR_TAUTOLOGY' : 'TEST_SNIFF_BACKDOOR', file.path, testFile ? `Test file contains ${hit.label}.` : `Production code contains test-environment backdoor (${hit.label}).`, entry.line);
     }
   }
   return { ok: findings.every((f) => f.severity !== 'error'), durationMs: Math.round((performance.now() - started) * 100) / 100, findings };

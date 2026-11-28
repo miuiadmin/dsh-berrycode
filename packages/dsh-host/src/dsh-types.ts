@@ -1,163 +1,85 @@
-/**
- * DSH 0.2.2-rc.5 Cordis 运行时实测结构化类型定义（Layer 2 宿主适配层）。
- * 契约依据：.agents/plans/dsh-host/design.md §3–§4 与 docs/ARCHITECTURE.md §6.1。
- */
+/** DSH 0.2.2-rc.5 Cordis 运行时实测结构化类型定义（Layer 2 宿主适配层）。契约依据：.agents/plans/dsh-host/design.md §3–§4 与 docs/ARCHITECTURE.md §6.1。 */
 
 export type DshDisposable = (() => void) | void;
 export interface DshEventOptions { readonly prepend?: boolean; }
-
 export interface DshPluginConfig {
-  readonly verboseCapsule?: boolean;
-  readonly economyMechanical?: boolean;
-  readonly maxRemediationRounds?: number;
-  readonly periodicAssessInterval?: number;
-  readonly dshHome?: string;
-  readonly ablated?: boolean;
+  readonly verboseCapsule?: boolean; readonly economyMechanical?: boolean; readonly maxRemediationRounds?: number;
+  readonly periodicAssessInterval?: number; readonly dshHome?: string; readonly ablated?: boolean;
 }
-
 export interface DshAgent {
-  readonly id: string;
-  readonly sessionId?: string;
-  readonly parentId?: string | null;
-  readonly workspaceRoot?: string;
-  readonly cwd?: string;
-  readonly provider?: string;
-  readonly model?: string;
-  readonly sandboxMode?: string;
+  readonly id: string; readonly sessionId?: string; readonly parentId?: string | null; readonly workspaceRoot?: string; readonly cwd?: string;
+  readonly provider?: string; readonly model?: string; readonly sandboxMode?: string;
   inject?: (message: string) => void | Promise<void>;
   followup?: (message: string) => void | Promise<void>;
   readonly ctx?: DshContext;
 }
-
-export interface DshToolExecution {
-  readonly token: string;
-  readonly name: string;
-  readonly arguments: Record<string, unknown>;
-  readonly agent?: DshAgent;
-  readonly sessionId?: string;
-  readonly cwd?: string;
-}
-
+export interface DshToolExecution { readonly token: string; readonly name: string; readonly arguments: Record<string, unknown>; readonly agent?: DshAgent; readonly sessionId?: string; readonly cwd?: string; }
 export interface DshToolResult { readonly content?: unknown; readonly isError?: boolean; readonly error?: unknown; }
 export type DshPreExecuteDecision = { readonly kind: 'deny'; readonly reason: string; readonly info?: Record<string, unknown> } | undefined;
 export type DshToolGuardDecision = { readonly reason: string; readonly info?: Record<string, unknown> } | undefined;
-
 export interface DshToolOutputContract {
   readonly schema: Record<string, unknown>;
   readonly render: (args: Record<string, unknown>, value: unknown) => unknown;
   readonly presentationMeta?: (args: Record<string, unknown>, value: unknown) => unknown;
 }
-
 export interface DshToolDefinition {
-  readonly name: string;
-  readonly description: string;
-  readonly parameters?: Record<string, unknown>;
-  readonly output?: DshToolOutputContract;
+  readonly name: string; readonly description: string; readonly parameters?: Record<string, unknown>; readonly output?: DshToolOutputContract;
   readonly when?: (agent?: DshAgent) => boolean;
   readonly execute: (args: Record<string, unknown>, exec: DshToolExecution) => Promise<DshToolResult> | DshToolResult;
 }
-
 export interface DshToolsService {
   register?: (def: DshToolDefinition, options?: { readonly when?: (agent?: DshAgent) => boolean }) => DshDisposable;
   get?: (name: string, agent?: DshAgent) => unknown;
   guard?: (fn: (exec: DshToolExecution) => DshToolGuardDecision) => DshDisposable;
 }
-
-export interface DshSystemPromptService {
-  context: (opts: { readonly name: string; readonly order?: number; readonly interpolate?: boolean; readonly text: (agent?: DshAgent) => string }) => DshDisposable;
-}
-
+export interface DshSystemPromptService { context: (opts: { readonly name: string; readonly order?: number; readonly interpolate?: boolean; readonly text: (agent?: DshAgent) => string }) => DshDisposable; }
 export interface DshWorkflowRun { readonly id: string; readonly result: Promise<unknown>; readonly agentsStarted?: number; }
 export interface DshWorkflowEngine {
-  start: (opts: {
-    readonly script: string;
-    readonly meta: { readonly name: string; readonly description: string };
-    readonly args?: Record<string, unknown>;
-    readonly parent?: DshAgent;
-  }) => Promise<DshWorkflowRun> | DshWorkflowRun;
+  start: (opts: { readonly script: string; readonly meta: { readonly name: string; readonly description: string }; readonly args?: Record<string, unknown>; readonly parent?: DshAgent }) => Promise<DshWorkflowRun> | DshWorkflowRun;
 }
-
 export interface DshSessionEvent {
-  readonly type: string;
-  readonly sessionId?: string;
-  readonly agentId?: string;
-  readonly usage?: {
-    readonly uncachedInput?: number;
-    readonly output?: number;
-    readonly cacheRead?: number;
-    readonly cacheWrite?: number;
-    readonly reasoningTokens?: number;
-  };
-  readonly toolName?: string;
-  readonly jobId?: string;
-  readonly status?: string;
-  readonly payload?: Record<string, unknown>;
+  readonly type: string; readonly sessionId?: string; readonly agentId?: string;
+  readonly usage?: { readonly uncachedInput?: number; readonly output?: number; readonly cacheRead?: number; readonly cacheWrite?: number; readonly reasoningTokens?: number };
+  readonly toolName?: string; readonly jobId?: string; readonly status?: string; readonly payload?: Record<string, unknown>;
 }
-
 export interface DshGoalsService {
   get?: (sessionId?: string) => Promise<unknown> | unknown;
   create?: (opts: { readonly objective: string; readonly sessionId?: string; readonly maxGoalRounds?: number }) => Promise<unknown> | unknown;
   update?: (opts: { readonly goalId: string; readonly revision?: number; readonly action: string; readonly objective?: string; readonly blockedReason?: string }) => Promise<unknown> | unknown;
 }
-
 export interface DshSubagentsService {
   startActivation?: (opts: {
-    readonly parent?: DshAgent;
-    readonly prompt?: string;
-    readonly description?: string;
-    readonly name?: string;
-    readonly cwd?: string;
-    readonly maxDepth?: number;
-    readonly readOnly?: boolean;
-    readonly agentOptions?: { readonly provider?: string; readonly model?: string; readonly [key: string]: unknown };
+    readonly parent?: DshAgent; readonly prompt?: string; readonly description?: string; readonly name?: string; readonly cwd?: string;
+    readonly maxDepth?: number; readonly readOnly?: boolean; readonly agentOptions?: { readonly provider?: string; readonly model?: string; readonly [key: string]: unknown };
   }) => Promise<unknown> | unknown;
   cancel?: (agentId: string, reason?: string) => Promise<void> | void;
   list?: (parentId?: string) => readonly DshAgent[];
 }
-
 export interface DshTokenMeterService { contextPressure?: (session: unknown) => Promise<unknown> | unknown; }
 export interface DshLlmModelInfo { readonly id: string; readonly provider?: string; readonly family?: string; readonly name?: string; }
 export interface DshLlmService { listModels?: (provider?: string) => Promise<readonly (string | DshLlmModelInfo)[]> | readonly (string | DshLlmModelInfo)[]; }
-
 export interface DshSessionProjectionsService {
   register: (spec: { readonly name: string; readonly kind?: string; readonly reduce?: (state: unknown, event: unknown) => unknown; readonly project?: (session: unknown) => Promise<unknown> | unknown; readonly initialState?: () => unknown }) => Promise<DshDisposable> | DshDisposable;
   appendPluginRecord?: (session: unknown, kind: string, payload: Record<string, unknown>) => Promise<void> | void;
 }
-
 export interface DshCommandsService {
   register: (def: {
-    readonly definitionId?: string;
-    readonly name: string;
-    readonly aliases?: readonly string[];
-    readonly description?: string;
-    readonly usage?: string;
+    readonly definitionId?: string; readonly name: string; readonly aliases?: readonly string[]; readonly description?: string; readonly usage?: string;
     readonly input?: { readonly hint?: string; readonly attachments?: boolean };
     readonly handler?: (invocation: Record<string, unknown>) => Promise<unknown> | unknown;
     readonly execute: (ctx: { readonly sessionId?: string; readonly agent?: DshAgent; readonly workspaceRoot?: string; readonly args?: string; readonly reply?: (text: string) => Promise<void> | void }, args: string) => Promise<string | void> | string | void;
   }) => DshDisposable;
 }
-
 export interface DshAgentPresetsService { serviceFor?: <T = unknown>(agent: DshAgent | undefined, serviceName: string) => T | undefined; }
 export interface DshAgentsService { get?: (id: string) => DshAgent | undefined; list?: () => readonly DshAgent[]; bySession?: (sessionId: string) => DshAgent | undefined; }
 export interface DshPluginFiber { readonly uid: number | string | null; readonly callback?: unknown; readonly runtime?: { readonly callback?: unknown }; readonly state?: string; }
 export interface DshRegistry { readonly has: (callback: unknown) => boolean; readonly get?: (callback: unknown) => unknown; }
-
 export interface DshServiceMap {
-  readonly tools: DshToolsService;
-  readonly agents: DshAgentsService;
-  readonly systemPrompt: DshSystemPromptService;
-  readonly workflowEngine: DshWorkflowEngine;
-  readonly goals: DshGoalsService;
-  readonly subagents: DshSubagentsService;
-  readonly tokenMeter: DshTokenMeterService;
-  readonly llm: DshLlmService;
-  readonly sessionProjections: DshSessionProjectionsService;
-  readonly commands: DshCommandsService;
-  readonly agentPresets: DshAgentPresetsService;
-  readonly skills: unknown;
-  readonly spillStore: unknown;
+  readonly tools: DshToolsService; readonly agents: DshAgentsService; readonly systemPrompt: DshSystemPromptService;
+  readonly workflowEngine: DshWorkflowEngine; readonly goals: DshGoalsService; readonly subagents: DshSubagentsService;
+  readonly tokenMeter: DshTokenMeterService; readonly llm: DshLlmService; readonly sessionProjections: DshSessionProjectionsService;
+  readonly commands: DshCommandsService; readonly agentPresets: DshAgentPresetsService; readonly skills: unknown; readonly spillStore: unknown;
 }
-
 export interface DshContext extends Partial<DshServiceMap> {
   get<K extends keyof DshServiceMap>(name: K): DshServiceMap[K] | undefined;
   get<T = unknown>(name: string): T | undefined;
