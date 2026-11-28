@@ -1,0 +1,166 @@
+/**
+ * 关单门禁与停机兜底桥接（Layer 2：tools/pre-execute + agent/turn-stopping）。
+ * 契约依据：.agents/plans/dsh-host/design.md §4、docs/ARCHITECTURE.md §4.1 & §6.1。
+ */
+import {
+  computeInvariants, transitionRun,
+  type BerryErrorCode, type OracleRecord, type PauseReason, type RequirementRecord,
+  type RunEvent, type RunRecord, type RunSnapshot, type RunState, type WorkUnitRecord,
+} from '@berrycode/core';
+import { ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/engines';
+import type { DshAgent, DshContext, DshPreExecuteDecision, DshToolExecution } from '../dsh-types.js';
+import type { BerrycodeRuntimeState } from '../service.js';
+
+export const MAX_STOP_INTERVENTIONS = 2;
+
+interface LoadedRunData {
+  readonly run: RunRecord | null;
+  readonly requirements: readonly RequirementRecord[];
+  readonly units: readonly WorkUnitRecord[];
+  readonly oracles: readonly OracleRecord[];
+}
+
+type CheckedRunLoad = { readonly ok: true; readonly data: LoadedRunData } | { readonly ok: false; readonly detail: string };
+
+function pauseEventForState(runState: RunState, reason: PauseReason): RunEvent | null {
+  if (runState === 'SCOPING') return { type: 'pause_scoping', reason };
+  if (runState === 'EXECUTING') return { type: 'pause_or_stop', reason };
+  if (runState === 'VERIFYING') return { type: 'breaker_or_redline', reason };
+  return null;
+}
+
+function buildSnapshot(data: Omit<LoadedRunData, 'run'> & { readonly run: RunRecord }): RunSnapshot {
+  const { run, requirements, units, oracles } = data;
+  return {
+    runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome,
+    workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision,
+    ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false,
+    activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true,
+    backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0,
+    unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds: run.remediationRounds,
+    maxRemediationRounds: 3, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict,
+    budget: {
+      maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null,
+      spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: 0,
+    },
+    requirements, units, oracles,
+    invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: run.tier < 3 },
+  };
+}
+
+function transitionRunToPaused(
+  store: SqliteStateStore, state: BerrycodeRuntimeState, runId: string,
+  reason: PauseReason, meta: Record<string, unknown>,
+): void {
+  state.pauseReasons.set(runId, reason);
+  try {
+    store.runInShortTx((tx) => {
+      const run = tx.getRun(runId);
+      const ev = run ? pauseEventForState(run.state, reason) : null;
+      if (!run || !ev) return;
+      const snap = buildSnapshot({ run, requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId) });
+      const res = transitionRun(snap, ev);
+      if (!res.ok) return;
+      tx.updateRunState(runId, res.to, res.outcome);
+      tx.appendEvent(runId, 'transition', JSON.stringify({ event: res.event, from: res.from, to: res.to, reason, pauseReason: reason, ...meta }));
+    });
+  } catch (err) {
+    if (err instanceof ControlPlaneTamperedError) return;
+    throw err;
+  }
+}
+
+function loadCheckedRun(store: SqliteStateStore, state: BerrycodeRuntimeState, runId: string): CheckedRunLoad {
+  const sentinel = store.assertIntegritySentinel();
+  if (!sentinel.ok) {
+    transitionRunToPaused(store, state, runId, 'CONTROL_PLANE_TAMPERED', { detail: sentinel.detail });
+    return { ok: false, detail: sentinel.detail };
+  }
+  try {
+    return {
+      ok: true,
+      data: store.runInShortTx((tx) => ({
+        run: tx.getRun(runId), requirements: tx.listRequirements(runId),
+        units: tx.listUnits(runId), oracles: tx.listOracles(runId),
+      })),
+    };
+  } catch (err) {
+    if (err instanceof ControlPlaneTamperedError) {
+      state.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
+      return { ok: false, detail: err.message };
+    }
+    throw err;
+  }
+}
+
+export function checkGoalCompletePreExecute(exec: DshToolExecution, state: BerrycodeRuntimeState): DshPreExecuteDecision {
+  if (exec.name !== 'update_goal' || exec.arguments.action !== 'complete' || state.ablated) return undefined;
+  const rawSessionId = exec.sessionId ?? exec.agent?.sessionId;
+  if (!rawSessionId) return undefined;
+  const binding = state.sessionToRun.get(state.resolveRootSession(rawSessionId));
+  const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
+  if (!binding || !store) return undefined;
+
+  const checked = loadCheckedRun(store, state, binding.runId);
+  if (!checked.ok) {
+    return {
+      kind: 'deny',
+      reason: `CONTROL_PLANE_TAMPERED: ${checked.detail}`,
+      info: { code: 'CONTROL_PLANE_TAMPERED', runId: binding.runId, detail: checked.detail },
+    };
+  }
+  const { run } = checked.data;
+  if (!run || (run.state === 'IDLE' && run.outcome === 'completed')) return undefined;
+
+  const code: BerryErrorCode = run.tier >= 3 ? 'ULTRACODE_ASSESSMENT_REQUIRED' : 'GUARD_BLOCKED';
+  const inv = computeInvariants(buildSnapshot({ ...checked.data, run }));
+  const gapSuffix = inv.uncoveredReqIds.length > 0 ? `（未覆盖需求：${inv.uncoveredReqIds.join(', ')}）` : '';
+  return {
+    kind: 'deny',
+    reason: `${code}: Run ${run.runId} (state=${run.state}) 尚未通过 berry_step(close) 闭合五大不变量${gapSuffix}`,
+    info: { code, runId: run.runId, state: run.state },
+  };
+}
+
+export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeState): () => void {
+  const offPre = ctx.on('tools/pre-execute', (exec) => checkGoalCompletePreExecute(exec, state), { prepend: true });
+  const offStop = ctx.on('agent/turn-stopping', async (agent: DshAgent) => {
+    if (state.ablated || !agent || agent.parentId) return;
+    const binding = agent.sessionId ? state.sessionToRun.get(agent.sessionId) : undefined;
+    const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
+    if (!binding || !store) return;
+
+    const checked = loadCheckedRun(store, state, binding.runId);
+    if (!checked.ok) {
+      state.turnStopInterventions.delete(binding.runId);
+      await agent.inject?.(`[BERRYCODE CONTROL_PLANE_TAMPERED] Run ${binding.runId} forced into PAUSED (${checked.detail}). Human inspection required.`);
+      return;
+    }
+    const { run } = checked.data;
+    if (!run) return;
+    if (run.state === 'IDLE' || run.state === 'PAUSED') {
+      state.turnStopInterventions.delete(run.runId);
+      return;
+    }
+
+    const count = (state.turnStopInterventions.get(run.runId) ?? 0) + 1;
+    state.turnStopInterventions.set(run.runId, count);
+    const inv = computeInvariants(buildSnapshot({ ...checked.data, run }));
+    const gapHint = inv.uncoveredReqIds.length > 0 ? ` Uncovered requirements: ${inv.uncoveredReqIds.join(', ')}.` : '';
+    if (count < MAX_STOP_INTERVENTIONS) {
+      await agent.inject?.(
+        `[BERRYCODE STOP_GATE ${count}/${MAX_STOP_INTERVENTIONS}] Run ${run.runId} is still in ${run.state}.${gapHint} Finish remaining work and close via berry_step(close) before stopping.`,
+      );
+      return;
+    }
+    transitionRunToPaused(store, state, run.runId, 'UNCLOSED_RUN_STALL', { interventions: count, previousState: run.state });
+    await agent.inject?.(
+      `[BERRYCODE UNCLOSED_RUN_STALL] Run ${run.runId} forced into PAUSED after ${count}/${MAX_STOP_INTERVENTIONS} unclosed turn-stop attempts (was ${run.state}).${gapHint} Human action required: run /berry status, /berry resume, or /berry abort.`,
+    );
+  });
+
+  return () => {
+    if (typeof offPre === 'function') offPre();
+    if (typeof offStop === 'function') offStop();
+  };
+}
