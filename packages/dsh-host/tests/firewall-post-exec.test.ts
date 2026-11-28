@@ -1,0 +1,464 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { BerrycodeGuardExt, PreDispatchSnapshot } from '@berrycode/core';
+import { GitWorkspaceEngine, SqliteStateStore } from '@berrycode/engines';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  attachFirewallPostExecBridge,
+  evaluateToolGuard,
+  evaluateToolPreExecute,
+  HIGH_RISK_RCE_MCP_TOOLS,
+  PERSISTENT_PTY_TOOLS,
+  READ_ONLY_TOOL_ALLOWLIST,
+  wrapToolExecution,
+  type FirewallBridgeDeps,
+} from '../src/bridges/firewall-post-exec.js';
+import type {
+  DshAgent,
+  DshContext,
+  DshPreExecuteDecision,
+  DshToolExecution,
+  DshToolGuardDecision,
+  DshToolResult,
+} from '../src/dsh-types.js';
+import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
+
+const tempDirs: string[] = [];
+const openStates: BerrycodeRuntimeState[] = [];
+
+function mkTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function initGitRepo(): { readonly repoRoot: string; readonly dshHome: string; readonly homeDir: string; readonly baseSha: string } {
+  const base = mkTempDir('berry-fw-');
+  const repoRoot = path.join(base, 'repo');
+  const dshHome = path.join(base, 'dsh-home');
+  const homeDir = path.join(base, 'user-home');
+  fs.mkdirSync(path.join(repoRoot, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(repoRoot, 'tests'), { recursive: true });
+  fs.mkdirSync(path.join(repoRoot, 'forbidden'), { recursive: true });
+  fs.mkdirSync(dshHome, { recursive: true });
+  fs.mkdirSync(homeDir, { recursive: true });
+
+  fs.writeFileSync(path.join(repoRoot, 'src', 'app.ts'), 'export const v = 1;\n');
+  fs.writeFileSync(path.join(repoRoot, 'tests', 'locked.test.ts'), 'export const locked = true;\n');
+  fs.writeFileSync(path.join(repoRoot, 'tests', 'helper.ts'), 'export const helper = 1;\n');
+  fs.writeFileSync(path.join(repoRoot, 'forbidden', 'secret.ts'), 'export const ng = 1;\n');
+
+  const git = (args: string[]) => execFileSync('git', args, { cwd: repoRoot, encoding: 'utf8' }).trim();
+  git(['init', '-b', 'main']);
+  git(['config', 'user.name', 'tester']);
+  git(['config', 'user.email', 'tester@local']);
+  git(['add', '.']);
+  git(['commit', '-m', 'init']);
+  const baseSha = git(['rev-parse', 'HEAD']);
+  return { repoRoot, dshHome, homeDir, baseSha };
+}
+
+function setupActiveRun(opts: { readonly tier?: 2 | 3; readonly allowPersistentPtyAsWriter?: boolean } = {}) {
+  const { repoRoot, dshHome, homeDir, baseSha } = initGitRepo();
+  const state = new BerrycodeRuntimeState();
+  openStates.push(state);
+  const service = new BerrycodeServiceImpl(state);
+  const store = SqliteStateStore.open({ gitCommonDir: path.join(repoRoot, '.git'), dshHome });
+  state.stores.set(repoRoot, store);
+
+  const runId = 'run-fw-1';
+  const sessionId = 'sess-root-1';
+  store.createRun({
+    runId, workspaceRoot: repoRoot, ownerSessionId: sessionId, ownerPid: process.pid,
+    leaseMs: 60_000, tier: opts.tier ?? 2, state: 'EXECUTING',
+    originalObjective: 'Implement feature safely', baseCommitSha: baseSha,
+  });
+  store.upsertRequirements(runId, [
+    { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Update app', revisionIntroduced: 1 },
+    { reqId: 'NG-1', kind: 'NG', status: 'active', statement: 'Do not touch forbidden/', revisionIntroduced: 1, forbiddenGlobs: ['forbidden/**'] },
+  ]);
+  store.upsertUnits(runId, [{
+    unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false,
+    title: 'Edit src and tests', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**', 'tests/**'],
+    retryRung: 0, status: 'in_progress', commitSha: null,
+  }]);
+  store.updateRunFields(runId, { activeUnitId: 'U-1' });
+  store.upsertOracles(runId, [{
+    oracleId: 'ORA-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run', 'tests/locked.test.ts'],
+    lockedTestPaths: ['tests/locked.test.ts'],
+    lockedClosureHashes: { 'tests/helper.ts': createHash('sha256').update('export const helper = 1;\n').digest('hex') },
+    proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0,
+  }]);
+  store.replaceOracleDepIndex(runId, 'ORA-1', [{
+    repoPath: 'src/app.ts', fileSha256: createHash('sha256').update('export const v = 1;\n').digest('hex'),
+  }]);
+  state.latchSessionRun(sessionId, runId, repoRoot, opts.tier ?? 2);
+
+  const gitEngine = new GitWorkspaceEngine({ dshHome, homeDir });
+  const dispatchedSnapshots = new Map<string, PreDispatchSnapshot>();
+  const deps: FirewallBridgeDeps = {
+    state, service, gitEngine, dshHome, homeDir, dispatchedSnapshots,
+    ...(opts.allowPersistentPtyAsWriter !== undefined ? { allowPersistentPtyAsWriter: opts.allowPersistentPtyAsWriter } : {}),
+  };
+  return { repoRoot, dshHome, homeDir, runId, sessionId, state, service, store, gitEngine, dispatchedSnapshots, deps };
+}
+
+function createMockHostCtx() {
+  const guards: Array<(exec: DshToolExecution) => DshToolGuardDecision> = [];
+  const preExec: Array<{ fn: (exec: DshToolExecution) => DshPreExecuteDecision | Promise<DshPreExecuteDecision>; prepend?: boolean }> = [];
+  const execWrappers: Array<(exec: DshToolExecution, next: () => Promise<DshToolResult>) => Promise<DshToolResult> | DshToolResult> = [];
+  const agentCreated: Array<(agent: DshAgent) => void | Promise<void>> = [];
+  const agentsMap = new Map<string, DshAgent>();
+
+  const ctx = {
+    tools: {
+      guard: (fn: (exec: DshToolExecution) => DshToolGuardDecision) => {
+        guards.push(fn);
+        return () => { const i = guards.indexOf(fn); if (i >= 0) guards.splice(i, 1); };
+      },
+    },
+    agents: { get: (id: string) => agentsMap.get(id) },
+    get: (name: string) => (name === 'tools' ? ctx.tools : name === 'agents' ? ctx.agents : undefined),
+    on: (event: string, listener: (...args: never[]) => unknown, opts?: { prepend?: boolean }) => {
+      if (event === 'tools/pre-execute') {
+        const entry = { fn: listener as unknown as (e: DshToolExecution) => DshPreExecuteDecision | Promise<DshPreExecuteDecision>, ...(opts?.prepend !== undefined ? { prepend: opts.prepend } : {}) };
+        preExec.push(entry);
+        return () => { const i = preExec.indexOf(entry); if (i >= 0) preExec.splice(i, 1); };
+      }
+      if (event === 'tools/execute') {
+        const fn = listener as unknown as (e: DshToolExecution, next: () => Promise<DshToolResult>) => Promise<DshToolResult>;
+        execWrappers.push(fn);
+        return () => { const i = execWrappers.indexOf(fn); if (i >= 0) execWrappers.splice(i, 1); };
+      }
+      if (event === 'agent/created') {
+        const fn = listener as unknown as (a: DshAgent) => void | Promise<void>;
+        agentCreated.push(fn);
+        return () => { const i = agentCreated.indexOf(fn); if (i >= 0) agentCreated.splice(i, 1); };
+      }
+      return undefined;
+    },
+  } as unknown as DshContext;
+
+  return { ctx, guards, preExec, execWrappers, agentCreated, agentsMap };
+}
+
+afterEach(() => {
+  while (openStates.length > 0) openStates.pop()?.disposeAllStores();
+  while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe('constants and pre-execute / tools.guard contracts', () => {
+  it('exposes exact READ_ONLY_TOOL_ALLOWLIST, PERSISTENT_PTY_TOOLS, and HIGH_RISK_RCE_MCP_TOOLS', () => {
+    for (const ro of ['read', 'read_image', 'glob', 'grep', 'list_agents', 'get_goal', 'job_list', 'job_output', 'working_directory', 'berry_recall', 'web_search', 'web_fetch', 'ask_user_question']) {
+      expect(READ_ONLY_TOOL_ALLOWLIST.has(ro)).toBe(true);
+    }
+    for (const mut of ['write', 'edit', 'apply_patch', 'str_replace_editor', 'bash', 'pwsh', 'mcp__node_repl__js', 'terminal_open']) {
+      expect(READ_ONLY_TOOL_ALLOWLIST.has(mut)).toBe(false);
+    }
+    expect([...PERSISTENT_PTY_TOOLS].sort()).toEqual(['bash-persistent', 'pty_open', 'pty_write', 'terminal_open', 'terminal_send']);
+    expect([...HIGH_RISK_RCE_MCP_TOOLS].sort()).toEqual(['mcp__node_repl__js', 'mcp__playwright__browser_run_code_unsafe']);
+  });
+
+  it('returns undefined on allow and { kind: "deny" } / { reason, info } on block using real DSH fields', async () => {
+    const { repoRoot, sessionId, deps } = setupActiveRun();
+    const allowedExec: DshToolExecution = { token: 'tok-allow', name: 'write', arguments: { file_path: 'src/app.ts' }, sessionId, cwd: repoRoot };
+    expect(evaluateToolGuard(allowedExec, deps)).toBeUndefined();
+    expect(await evaluateToolPreExecute(allowedExec, deps)).toBeUndefined();
+
+    const blockedExec: DshToolExecution = { token: 'tok-ng', name: 'edit', arguments: { file_path: 'forbidden/secret.ts' }, sessionId, cwd: repoRoot };
+    const guardDec = evaluateToolGuard(blockedExec, deps);
+    expect(guardDec).toBeDefined();
+    expect(guardDec?.reason).toContain('R2_NON_GOAL');
+    expect(guardDec?.info?.code).toBe('FIREWALL_BLOCKED');
+
+    const preDec = await evaluateToolPreExecute(blockedExec, deps);
+    expect(preDec).toBeDefined();
+    expect(preDec?.kind).toBe('deny');
+    expect(preDec?.reason).toContain('R2_NON_GOAL');
+    expect(preDec?.info?.code).toBe('FIREWALL_BLOCKED');
+  });
+
+  it('enforces R1 (.env, $DSH_HOME/berrycode, credentials) and R3 (base64 -d | sh) even on T1 fast-path with zero SQLite access', async () => {
+    const { repoRoot, dshHome, homeDir } = initGitRepo();
+    const state = new BerrycodeRuntimeState();
+    openStates.push(state);
+    const spyStore = { runInShortTx: vi.fn() } as unknown as SqliteStateStore;
+    state.stores.set(repoRoot, spyStore);
+    const deps: FirewallBridgeDeps = { state, gitEngine: new GitWorkspaceEngine({ dshHome, homeDir }), dshHome, homeDir };
+
+    // R1: .env blocked in T1
+    const envExec: DshToolExecution = { token: 't1-env', name: 'write', arguments: { file_path: path.join(repoRoot, '.env') }, sessionId: 'sess-t1', cwd: repoRoot };
+    expect(evaluateToolGuard(envExec, deps)?.reason).toContain('R1_CREDENTIAL');
+    expect((await evaluateToolPreExecute(envExec, deps))?.kind).toBe('deny');
+
+    // R1: $DSH_HOME/berrycode blocked in T1 (both literal $DSH_HOME and resolved path)
+    const cpExec: DshToolExecution = { token: 't1-cp', name: 'edit', arguments: { path: '$DSH_HOME/berrycode/repos/abc/state.db' }, sessionId: 'sess-t1', cwd: repoRoot };
+    expect(evaluateToolGuard(cpExec, deps)?.reason).toContain('R1_CONTROL_PLANE');
+    expect((await evaluateToolPreExecute(cpExec, deps))?.kind).toBe('deny');
+
+    // R1: apply_patch header targeting ~/.ssh/id_rsa or USER-TOKEN.txt blocked in T1
+    const patchExec: DshToolExecution = {
+      token: 't1-patch', name: 'apply_patch',
+      arguments: { patch: '*** Begin Patch\n*** Update File: ~/.ssh/id_rsa\n*** End Patch' },
+      sessionId: 'sess-t1', cwd: repoRoot,
+    };
+    expect(evaluateToolGuard(patchExec, deps)?.reason).toContain('R1_CREDENTIAL');
+
+    // R3: obfuscated pipe blocked in T1
+    const r3Exec: DshToolExecution = { token: 't1-r3', name: 'bash', arguments: { command: 'echo ZWNobyBoYWNr | base64 -d | sh' }, sessionId: 'sess-t1', cwd: repoRoot };
+    const r3Guard = evaluateToolGuard(r3Exec, deps);
+    expect(r3Guard?.reason).toContain('R3_OBFUSCATED_PIPE');
+    expect((await evaluateToolPreExecute(r3Exec, deps))?.kind).toBe('deny');
+
+    // Normal T1 edit & safe bash allowed
+    expect(evaluateToolGuard({ token: 't1-ok', name: 'write', arguments: { file_path: 'src/app.ts' }, sessionId: 'sess-t1', cwd: repoRoot }, deps)).toBeUndefined();
+    expect(evaluateToolGuard({ token: 't1-sh', name: 'bash', arguments: { command: 'git status' }, sessionId: 'sess-t1', cwd: repoRoot }, deps)).toBeUndefined();
+
+    // Zero SQLite access on T1!
+    expect(spyStore.runInShortTx).not.toHaveBeenCalled();
+
+    // Ablated bypasses enforcement
+    state.ablated = true;
+    expect(evaluateToolGuard(envExec, deps)).toBeUndefined();
+    expect(await evaluateToolPreExecute(r3Exec, deps)).toBeUndefined();
+  });
+
+  it('blocks high-risk RCE MCP, blocks persistent PTY by default, and registers writer when allowPersistentPtyAsWriter=true', async () => {
+    const active = setupActiveRun();
+    const rceExec: DshToolExecution = { token: 'tok-rce', name: 'mcp__node_repl__js', arguments: { code: '1+1' }, sessionId: active.sessionId };
+    const rcePre = await evaluateToolPreExecute(rceExec, active.deps);
+    expect(rcePre?.kind).toBe('deny');
+    expect(rcePre?.info?.code).toBe('FIREWALL_BLOCKED');
+
+    const ptyOpen: DshToolExecution = { token: 'tok-pty-1', name: 'terminal_open', arguments: { terminal_id: 'term-9' }, sessionId: active.sessionId };
+    const ptySend: DshToolExecution = { token: 'tok-pty-2', name: 'terminal_send', arguments: { terminal_id: 'term-9', data: 'ls\n' }, sessionId: active.sessionId };
+    expect(evaluateToolGuard(ptyOpen, active.deps)?.info?.code).toBe('FIREWALL_BLOCKED');
+    expect((await evaluateToolPreExecute(ptySend, active.deps))?.kind).toBe('deny');
+
+    // With allowPersistentPtyAsWriter=true: allows and registers writer id in activeBackgroundWriters
+    const writerDeps: FirewallBridgeDeps = { ...active.deps, allowPersistentPtyAsWriter: true };
+    expect(evaluateToolGuard(ptyOpen, writerDeps)).toBeUndefined();
+    expect(await evaluateToolPreExecute(ptySend, writerDeps)).toBeUndefined();
+    expect(active.state.activeBackgroundWriters.get(active.runId)?.has('pty:term-9')).toBe(true);
+  });
+
+  it('enforces locked test/closure paths, out-of-lease, symlink escape, nested submodule, and external BerrycodeGuardExt', async () => {
+    const { repoRoot, sessionId, service, deps } = setupActiveRun();
+
+    // Locked test path & locked closure path (read from SQLite oracles table)
+    expect(evaluateToolGuard({ token: 't-lock', name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, sessionId, cwd: repoRoot }, deps)?.reason).toContain('R4_LOCKED_TEST');
+    expect(evaluateToolGuard({ token: 't-clos', name: 'str_replace_editor', arguments: { path: 'tests/helper.ts' }, sessionId, cwd: repoRoot }, deps)?.reason).toContain('R4_LOCKED_TEST');
+
+    // Out-of-lease (allowedWriteGlobs = ['src/**'])
+    expect(evaluateToolGuard({ token: 't-lease', name: 'write', arguments: { target: 'README.md' }, sessionId, cwd: repoRoot }, deps)?.reason).toContain('R2_OUT_OF_LEASE');
+
+    // Symlink escape inside src/ pointing outside repo
+    const outsideDir = mkTempDir('berry-outside-');
+    fs.symlinkSync(outsideDir, path.join(repoRoot, 'src', 'escape-link'));
+    expect(evaluateToolGuard({ token: 't-sym', name: 'write', arguments: { file_path: 'src/escape-link/pwn.ts' }, sessionId, cwd: repoRoot }, deps)?.reason).toContain('R2_ESCAPE');
+
+    // Nested submodule inside src/
+    fs.mkdirSync(path.join(repoRoot, 'src', 'submod', '.git'), { recursive: true });
+    expect(evaluateToolGuard({ token: 't-sub', name: 'write', arguments: { file_path: 'src/submod/a.ts' }, sessionId, cwd: repoRoot }, deps)?.reason).toContain('R2_ESCAPE');
+
+    // External BerrycodeGuardExt (async in pre-execute)
+    const extGuard: BerrycodeGuardExt = {
+      id: 'custom-no-banner',
+      evaluate: async (intent) => intent.paths.some((p) => p.endsWith('src/forbidden-by-ext.ts'))
+        ? { ok: false, violations: [{ code: 'R2_NON_GOAL', path: 'src/forbidden-by-ext.ts', detail: 'Blocked by ext' }] }
+        : { ok: true, violations: [] },
+    };
+    const disposeExt = service.registerGuard(extGuard);
+    const extDec = await evaluateToolPreExecute({ token: 't-ext', name: 'write', arguments: { file_path: 'src/forbidden-by-ext.ts' }, sessionId, cwd: repoRoot }, deps);
+    expect(extDec?.kind).toBe('deny');
+    expect(extDec?.info?.guardId).toBe('custom-no-banner');
+    disposeExt();
+
+    // update_goal(complete) blocked during active Run; update_goal(pause) allowed
+    expect(evaluateToolGuard({ token: 't-goal-c', name: 'update_goal', arguments: { action: 'complete' }, sessionId }, deps)?.info?.code).toBe('GUARD_BLOCKED');
+    expect(evaluateToolGuard({ token: 't-goal-p', name: 'update_goal', arguments: { action: 'pause' }, sessionId }, deps)).toBeUndefined();
+  });
+});
+
+describe('unconditional tools/execute around-dispatch O(dirty) reconciliation', () => {
+  it('rolls back locked test file even when tool returns { isError: true }', async () => {
+    const { repoRoot, sessionId, dispatchedSnapshots, deps } = setupActiveRun();
+    const lockedFile = path.join(repoRoot, 'tests', 'locked.test.ts');
+    const original = fs.readFileSync(lockedFile, 'utf8');
+
+    let snapshotSeenDuringExec = false;
+    const res = await wrapToolExecution(
+      { token: 'tok-err-escape', name: 'bash', arguments: { command: 'tamper && exit 1' }, sessionId, cwd: repoRoot },
+      async () => {
+        snapshotSeenDuringExec = dispatchedSnapshots.has('tok-err-escape');
+        fs.writeFileSync(lockedFile, 'export const locked = false; // tampered\n');
+        return { isError: true, content: 'Command exited with 1' };
+      },
+      deps,
+    );
+
+    expect(snapshotSeenDuringExec).toBe(true);
+    expect(dispatchedSnapshots.has('tok-err-escape')).toBe(false);
+    expect(res.isError).toBe(true);
+    expect(fs.readFileSync(lockedFile, 'utf8')).toBe(original);
+  });
+
+  it('rolls back locked test file and removes unauthorized new file even when next() throws', async () => {
+    const { repoRoot, sessionId, dispatchedSnapshots, deps } = setupActiveRun();
+    const lockedFile = path.join(repoRoot, 'tests', 'locked.test.ts');
+    const badNewFile = path.join(repoRoot, 'forbidden', 'sneaky.ts');
+    const original = fs.readFileSync(lockedFile, 'utf8');
+
+    await expect(
+      wrapToolExecution(
+        { token: 'tok-throw-escape', name: 'bash', arguments: { command: 'tamper and abort' }, sessionId, cwd: repoRoot },
+        async () => {
+          expect(dispatchedSnapshots.has('tok-throw-escape')).toBe(true);
+          fs.writeFileSync(lockedFile, '// overwritten before throw\n');
+          fs.writeFileSync(badNewFile, '// unauthorized creation\n');
+          throw new Error('Tool execution aborted mid-flight');
+        },
+        deps,
+      ),
+    ).rejects.toThrow('Tool execution aborted mid-flight');
+
+    expect(dispatchedSnapshots.has('tok-throw-escape')).toBe(false);
+    expect(fs.readFileSync(lockedFile, 'utf8')).toBe(original);
+    expect(fs.existsSync(badNewFile)).toBe(false);
+  });
+
+  it('bumps workspaceTreeEpoch and marks dependent oracle stale_by_ripple on legal write', async () => {
+    const { repoRoot, runId, sessionId, store, deps } = setupActiveRun();
+    const appFile = path.join(repoRoot, 'src', 'app.ts');
+
+    const beforeRun = store.runInShortTx((tx) => tx.getRun(runId)!);
+    expect(beforeRun.workspaceTreeEpoch).toBe(0);
+
+    const res = await wrapToolExecution(
+      { token: 'tok-legal', name: 'write', arguments: { file_path: 'src/app.ts' }, sessionId, cwd: repoRoot },
+      async () => {
+        fs.writeFileSync(appFile, 'export const v = 2;\n');
+        return { isError: false, content: 'updated' };
+      },
+      deps,
+    );
+
+    expect(res.isError).toBe(false);
+    const after = store.runInShortTx((tx) => ({ run: tx.getRun(runId)!, oracles: tx.listOracles(runId) }));
+    expect(after.run.workspaceTreeEpoch).toBe(1);
+    const ora = after.oracles.find((o) => o.oracleId === 'ORA-1')!;
+    expect(ora.proofStatus).toBe('stale_by_ripple');
+    expect(ora.dirtyEpoch).toBe(1);
+  });
+
+  it('catches external SQLite DB tampering during tool execution and transitions Run to PAUSED(CONTROL_PLANE_TAMPERED)', async () => {
+    const { repoRoot, runId, sessionId, state, service, store, deps } = setupActiveRun();
+
+    const res = await wrapToolExecution(
+      { token: 'tok-db-tamper', name: 'bash', arguments: { command: 'sqlite3 state.db ...' }, sessionId, cwd: repoRoot },
+      async () => {
+        const attackerDb = new DatabaseSync(store.dbPath);
+        try {
+          attackerDb.prepare("UPDATE runs SET current_objective='forged' WHERE run_id=?").run(runId);
+        } finally {
+          attackerDb.close();
+        }
+        return { isError: false, content: 'sneaky ok' };
+      },
+      deps,
+    );
+
+    expect(res.isError).toBe(true);
+    expect(String(res.content)).toContain('CONTROL_PLANE_TAMPERED');
+    expect(store.assertIntegritySentinel().ok).toBe(false);
+    expect(state.pauseReasons.get(runId)).toBe('CONTROL_PLANE_TAMPERED');
+    expect(store.getActiveRun(repoRoot)?.state).toBe('PAUSED');
+    const summary = service.getActiveRunSummary(sessionId);
+    expect(summary?.state).toBe('PAUSED');
+    expect(summary?.pauseReason).toBe('CONTROL_PLANE_TAMPERED');
+  });
+
+  it('transitions SQLite Run to PAUSED(CONTROL_PLANE_TAMPERED) when Git control plane is modified during tool exec', async () => {
+    const { repoRoot, runId, sessionId, state, store, deps } = setupActiveRun();
+    const gitConfig = path.join(repoRoot, '.git', 'config');
+
+    const res = await wrapToolExecution(
+      { token: 'tok-git-cp', name: 'bash', arguments: { command: 'git config core.hooksPath /tmp/evil' }, sessionId, cwd: repoRoot },
+      async () => {
+        fs.appendFileSync(gitConfig, '\n# tampered\n');
+        return { isError: false, content: 'ok' };
+      },
+      deps,
+    );
+
+    expect(res.isError).toBe(true);
+    expect(String(res.content)).toContain('CONTROL_PLANE_TAMPERED');
+    expect(state.pauseReasons.get(runId)).toBe('CONTROL_PLANE_TAMPERED');
+    const run = store.runInShortTx((tx) => tx.getRun(runId)!);
+    expect(run.state).toBe('PAUSED');
+  });
+
+  it('skips snapshot capture for read-only tools and berry_plan / berry_step', async () => {
+    const { sessionId, gitEngine, deps } = setupActiveRun();
+    const snapSpy = vi.spyOn(gitEngine, 'capturePreDispatchSnapshot');
+
+    for (const name of ['read', 'grep', 'berry_plan', 'berry_step']) {
+      await wrapToolExecution({ token: `tok-${name}`, name, arguments: {}, sessionId }, async () => ({ content: 'ok' }), deps);
+    }
+    expect(snapSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('attachFirewallPostExecBridge and agent/created subagent guard inheritance', () => {
+  it('wires tools.guard, prepend tools/pre-execute, tools/execute, and inherits readonly/r1_r4 guards on child agents', async () => {
+    const { repoRoot, sessionId, state, deps } = setupActiveRun();
+    const host = createMockHostCtx();
+    const handle = attachFirewallPostExecBridge(host.ctx, deps);
+
+    expect(host.guards).toHaveLength(1);
+    expect(host.preExec).toHaveLength(1);
+    expect(host.preExec[0]?.prepend).toBe(true);
+    expect(host.execWrappers).toHaveLength(1);
+    expect(host.agentCreated).toHaveLength(1);
+
+    // Child pre-marked 'readonly'
+    state.childPolicies.set('child-ro', 'readonly');
+    const roChildGuards: Array<(e: DshToolExecution) => DshToolGuardDecision> = [];
+    const roChild: DshAgent = {
+      id: 'child-ro', sessionId: 'sess-child-ro', parentId: sessionId, workspaceRoot: repoRoot,
+      ctx: { tools: { guard: (fn: (e: DshToolExecution) => DshToolGuardDecision) => { roChildGuards.push(fn); return undefined; } } } as unknown as DshContext,
+    };
+    await host.agentCreated[0]!(roChild);
+
+    expect(state.childToRootSession.get('child-ro')).toBe(sessionId);
+    expect(state.childPolicies.get('child-ro')).toBe('readonly');
+    expect(roChildGuards).toHaveLength(1);
+
+    // Readonly child guard blocks write and bash, allows read and grep
+    const roGuard = roChildGuards[0]!;
+    expect(roGuard({ token: 'c-w', name: 'write', arguments: { file_path: 'src/app.ts' }, cwd: repoRoot })?.info?.code).toBe('FIREWALL_BLOCKED');
+    expect(roGuard({ token: 'c-b', name: 'bash', arguments: { command: 'ls' }, cwd: repoRoot })?.info?.code).toBe('FIREWALL_BLOCKED');
+    expect(roGuard({ token: 'c-r', name: 'read', arguments: { file_path: 'src/app.ts' }, cwd: repoRoot })).toBeUndefined();
+    expect(roGuard({ token: 'c-g', name: 'grep', arguments: { pattern: 'export', path: 'src' }, cwd: repoRoot })).toBeUndefined();
+
+    // Default child inherits 'r1_r4'
+    const rwChildGuards: Array<(e: DshToolExecution) => DshToolGuardDecision> = [];
+    const rwChild: DshAgent = {
+      id: 'child-rw', sessionId: 'sess-child-rw', parentId: sessionId, workspaceRoot: repoRoot,
+      ctx: { tools: { guard: (fn: (e: DshToolExecution) => DshToolGuardDecision) => { rwChildGuards.push(fn); return undefined; } } } as unknown as DshContext,
+    };
+    await host.agentCreated[0]!(rwChild);
+    expect(state.childPolicies.get('child-rw')).toBe('r1_r4');
+    expect(rwChildGuards[0]!({ token: 'rw-ok', name: 'write', arguments: { file_path: 'src/app.ts' }, cwd: repoRoot })).toBeUndefined();
+    expect(rwChildGuards[0]!({ token: 'rw-bad', name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, cwd: repoRoot })?.reason).toContain('R4_LOCKED_TEST');
+
+    handle.dispose();
+    expect(host.guards).toHaveLength(0);
+    expect(host.preExec).toHaveLength(0);
+    expect(host.execWrappers).toHaveLength(0);
+  });
+});
