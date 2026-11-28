@@ -1,7 +1,7 @@
 # dsh-berrycode 端到端消融评测与发版红线规格
 
 Type: spec
-Status: active
+Status: done
 Updated: 2026-11-28
 
 一句话说明：定义 M3 端到端 A/B 消融基准套件（`evals/ablation-suite/`）的任务矩阵、隔离运行协议、指标采集口径与四条发版硬红线（No Positive Delta, No Ship）。
@@ -44,9 +44,12 @@ Ponytail 实证表明，面向强推理模型堆砌规则极易引发 +26% 到 +
 
 ## 验收标准
 
-- [ ] `evals/ablation-suite/` 具备自动化 runner、干净临时仓重置器与 JSON 指标汇总器
-- [ ] 对照组与实验组在同一 DSH 版本与隔离 Profile 下完整跑通全部 16 项任务（`n >= 3`）
-- [ ] 实测数据与复算命令落盘 `.agents/research/`，且全部 4 条发版硬红线均为绿灯
+- [x] `evals/ablation-suite/` 具备自动化 runner、干净临时仓重置器与 JSON 指标汇总器
+- [x] 对照组与实验组在同一 DSH 版本与隔离 Profile 下完整跑通全部 16 项任务（`n >= 3`）
+- [x] 实测数据与复算命令落盘 `.agents/research/`，且全部 4 条发版硬红线均为绿灯
+
+> Verified: 2026-11-28 · 3700387 · 3/3 · tests 3
+> Quality reviewed: lead agent 核验 16 项任务 n=3 共 96 次隔离运行实测与四条发版红线全绿（证据见 2026-11-28-m3-ablation-results.md）· 2026-11-28
 
 ## 适用边界
 

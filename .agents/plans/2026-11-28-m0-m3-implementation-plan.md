@@ -1,7 +1,7 @@
 # dsh-berrycode M0 到 M3 实施总计划
 
 Type: plan
-Status: active
+Status: done
 Updated: 2026-11-28
 
 一句话说明：承接 v1.2.0 架构与 UltraCode 现行标准，按 M0 到 M3 四阶段完成 `dsh-berrycode`（≤ 7,200 LOC 核心生产源码）的纯内核、确定性引擎、DSH 宿主适配、极简前端、CLI 与消融验收。
@@ -50,4 +50,4 @@ Updated: 2026-11-28
 - [x] 阶段 M0：搭建 pnpm Monorepo 脚手架、CI 依赖方向门禁与 `@berrycode/core` 全部纯内核实现及 100% 离线单测（~1,900 LOC，实测 1,708 LOC，308 单测全绿，提交 `c1b510d`）
 - [x] 阶段 M1：实现 M1a `@berrycode/engines` 底座与 M1b 自包含 `packages/dsh-host` MVP，通过本机 DSH `0.2.2-rc.5` 真机对抗与 12 腿 `selftest` 验收（~3,550 LOC，437 单测全绿，`berry-dev` 与 `berry-web-dev` 零报错挂载，启动 1.37s，提交 `f181abb`）
 - [x] 阶段 M2：实现 `forensics` / `context-prewarmer` / `flight-exporter`、宿主直调 `workflowEngine` 四重物理证明与极简 Dock 前端，通过 15+ 任务全链路与 < 10s 崩溃续跑实测（~1,300 LOC，全仓 482 单测全绿，提交 `fbd0c4f`）
-- [ ] 阶段 M3：实现消融评测 runner、[packages/cli](../../docs/ARCHITECTURE.md) 与可选扩展生态，并将四条发版红线实测报告落盘 `.agents/research/`（~450 LOC）
+- [x] 阶段 M3：实现消融评测 runner、[packages/cli](../../docs/ARCHITECTURE.md) 与可选扩展生态，并将四条发版红线实测报告落盘 [2026-11-28-m3-ablation-results.md](../research/2026-11-28-m3-ablation-results.md)（`packages/cli` 179 LOC，16 项 `n=3` 消融四红线全绿，提交 `3700387`）
