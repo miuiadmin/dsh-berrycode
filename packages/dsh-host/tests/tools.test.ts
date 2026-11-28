@@ -1,0 +1,529 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { BerrycodeVerifierExt, OracleExecutionReceipt } from '@berrycode/core';
+import { SqliteStateStore } from '@berrycode/engines';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DshContext, DshToolDefinition, DshToolExecution, DshToolResult } from '../src/dsh-types.js';
+import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
+import { createBerryToolDefinitions, registerBerryTools, type ToolHostHooks } from '../src/tools.js';
+
+const cleanupPaths: string[] = [];
+const cleanupStates: BerrycodeRuntimeState[] = [];
+
+afterEach(() => {
+  while (cleanupStates.length > 0) cleanupStates.pop()?.disposeAllStores();
+  while (cleanupPaths.length > 0) rmSync(cleanupPaths.pop()!, { recursive: true, force: true });
+});
+
+function makeTempDir(prefix = 'berry-tools-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanupPaths.push(dir);
+  return dir;
+}
+
+function parseBody(res: DshToolResult): Record<string, unknown> {
+  expect(typeof res.content).toBe('string');
+  return JSON.parse(res.content as string) as Record<string, unknown>;
+}
+
+function makeExec(name: string, sessionId: string, args: Record<string, unknown> = {}): DshToolExecution {
+  return { token: `tok-${Math.random().toString(36).slice(2)}`, name, arguments: args, sessionId, agent: { id: `agent-${sessionId}`, sessionId } };
+}
+
+function setupHarness(opts: { tier?: 2 | 3; runId?: string; sessionId?: string; dbPath?: string; workspaceRoot?: string; hooks?: ToolHostHooks; state?: 'SCOPING' | 'EXECUTING' } = {}) {
+  const workspaceRoot = opts.workspaceRoot ?? makeTempDir('berry-ws-');
+  const dbPath = opts.dbPath ?? ':memory:';
+  const sessionId = opts.sessionId ?? 'sess-main';
+  const runId = opts.runId ?? 'run-1';
+  const tier = opts.tier ?? 3;
+  const state = new BerrycodeRuntimeState({ now: () => 1_700_000_000_000 });
+  cleanupStates.push(state);
+  const service = new BerrycodeServiceImpl(state);
+  const store = SqliteStateStore.open({ dbPath });
+  state.stores.set(workspaceRoot, store);
+  state.latchSessionRun(sessionId, runId, workspaceRoot, tier);
+  store.createRun({
+    runId, workspaceRoot, ownerSessionId: sessionId, ownerPid: process.pid, leaseMs: 60_000,
+    tier, state: opts.state ?? 'SCOPING', originalObjective: 'Ship berry tools', baseCommitSha: '0000000000000000',
+  });
+  const defs = createBerryToolDefinitions(service, state, opts.hooks);
+  const byName = new Map(defs.map((d) => [d.name, d]));
+  const call = async (tool: 'berry_plan' | 'berry_step' | 'berry_recall', args: Record<string, unknown>, sess = sessionId) => {
+    const def = byName.get(tool)!;
+    return def.execute(args, makeExec(tool, sess, args));
+  };
+  return { state, service, store, defs, byName, call, workspaceRoot, sessionId, runId };
+}
+
+function passReceipt(oracleId: string, coveredPaths: readonly string[] = []): OracleExecutionReceipt {
+  return {
+    oracleId, ok: true, exitCode: 0, durationMs: 12, passedCount: 2, failedCount: 0, skippedCount: 0,
+    coveredPaths, v8DiffCoverage: 0.92, summary: 'Oracle passed (2 passed)',
+  };
+}
+
+describe('BerryCode tool latching & registration', () => {
+  it('enforces one-way latched tool visibility by tier and ablation switch', () => {
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+    const registered: DshToolDefinition[] = [];
+    const disposedNames: string[] = [];
+    const ctx = {
+      tools: {
+        register: (def: DshToolDefinition) => {
+          registered.push(def);
+          return () => { disposedNames.push(def.name); };
+        },
+      },
+    } as unknown as DshContext;
+
+    const dispose = registerBerryTools(ctx, service, state);
+    expect(registered.map((d) => d.name)).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
+
+    const visibleFor = (sessionId?: string) =>
+      registered.filter((d) => d.when?.(sessionId ? { id: 'a', sessionId } : undefined)).map((d) => d.name);
+
+    state.latchSessionRun('s0', 'r0', '/ws', 0);
+    state.latchSessionRun('s1', 'r1', '/ws', 1);
+    state.latchSessionRun('s2', 'r2', '/ws', 2);
+    state.latchSessionRun('s3', 'r3', '/ws', 3);
+
+    expect(visibleFor(undefined)).toEqual([]);
+    expect(visibleFor('unknown')).toEqual([]);
+    expect(visibleFor('s0')).toEqual([]);
+    expect(visibleFor('s1')).toEqual([]);
+    expect(visibleFor('s2')).toEqual(['berry_plan', 'berry_step']);
+    expect(visibleFor('s3')).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
+
+    state.ablated = true;
+    expect(visibleFor('s2')).toEqual([]);
+    expect(visibleFor('s3')).toEqual([]);
+    state.ablated = false;
+
+    dispose();
+    dispose(); // idempotent
+    expect(disposedNames.sort()).toEqual(['berry_plan', 'berry_recall', 'berry_step']);
+  });
+});
+
+describe('berry_plan actions', () => {
+  it('rejects model self-call amend, allows once with human token, and rejects replay', async () => {
+    const h = setupHarness({ tier: 2, state: 'EXECUTING' });
+    h.store.upsertRequirements(h.runId, [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Old', revisionIntroduced: 1 }]);
+    h.store.upsertUnits(h.runId, [{
+      unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false,
+      title: 'Old unit', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/a.ts'], retryRung: 0, status: 'pending', commitSha: null,
+    }]);
+    h.store.upsertOracles(h.runId, [{
+      oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0,
+    }]);
+
+    // 1. Model self-call without human token -> GUARD_BLOCKED
+    const denied = await h.call('berry_plan', {
+      action: 'amend', newObjective: 'Hijack', supersededReqIds: ['REQ-1'], addedReqs: [], impactedUnitIds: ['U-1'],
+    });
+    expect(denied.isError).toBe(true);
+    expect(parseBody(denied)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    expect(String(parseBody(denied).detail)).toContain('/berry amend');
+
+    // 2. Human issues single-use token -> SUCCEEDS once and transitions to SCOPING
+    h.state.issueHumanAmendToken(h.runId, 'Switch to OAuth2');
+    const ok = await h.call('berry_plan', {
+      action: 'amend', newObjective: 'Ship OAuth2', supersededReqIds: ['REQ-1'],
+      addedReqs: [{ reqId: 'AMD-1', kind: 'AMD', statement: 'Support OAuth2' }], impactedUnitIds: ['U-1'],
+    });
+    expect(ok.isError).toBe(false);
+    expect(parseBody(ok)).toMatchObject({
+      ok: true, action: 'amend', state: 'SCOPING', objectiveRevision: 2,
+      retiredReqIds: ['REQ-1'], retiredUnitIds: ['U-1'], retiredOracleIds: ['O-1'],
+    });
+    expect(h.store.getActiveRun(h.workspaceRoot)?.state).toBe('SCOPING');
+
+    // 3. Replay immediately fails -> GUARD_BLOCKED
+    const replay = await h.call('berry_plan', {
+      action: 'amend', newObjective: 'Replay', supersededReqIds: [], addedReqs: [], impactedUnitIds: [],
+    });
+    expect(replay.isError).toBe(true);
+    expect(parseBody(replay)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+  });
+
+  it('enforces preflight -> record_clarification -> lock_plan -> refine_sketch invariants', async () => {
+    const refinedSlices: string[] = [];
+    const hooks: ToolHostHooks = {
+      runPreflightWorkflow: vi.fn(async ({ runId }) => ({
+        workflowId: `wf-pre-${runId}`,
+        blockingQuestions: [{ id: 'q1', prompt: 'JWT or Session?' }],
+        codebaseSummary: 'Clean TS workspace',
+      })),
+      onSliceRefined: (runId, sliceId) => { refinedSlices.push(`${runId}:${sliceId}`); },
+    };
+    const h = setupHarness({ tier: 3, hooks });
+
+    // Create a real test file so computeTestClosureHashes computes non-empty closure hashes
+    mkdirSync(join(h.workspaceRoot, 'tests'), { recursive: true });
+    writeFileSync(join(h.workspaceRoot, 'tests', 'auth.test.mjs'), 'export const x = 1;\n');
+
+    // record_clarification before preflight -> GUARD_BLOCKED
+    const earlyClar = await h.call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Use JWT' }] });
+    expect(earlyClar.isError).toBe(true);
+    expect(parseBody(earlyClar).code).toBe('GUARD_BLOCKED');
+
+    // preflight executes hook, stores receipt, logs assessment event
+    const pre = await h.call('berry_plan', { action: 'preflight' });
+    expect(pre.isError).toBe(false);
+    expect(parseBody(pre)).toMatchObject({ ok: true, workflowId: 'wf-pre-run-1', codebaseSummary: 'Clean TS workspace' });
+    expect(h.state.preflightReceipts.get(h.runId)?.blockingQuestionCount).toBe(1);
+    expect(h.store.listEvents(h.runId).some((e) => e.kind === 'assessment')).toBe(true);
+
+    // blockingQuestionCount > 0 without human answer -> GUARD_BLOCKED
+    const fakeClar = await h.call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Guess JWT' }] });
+    expect(fakeClar.isError).toBe(true);
+    expect(parseBody(fakeClar).code).toBe('GUARD_BLOCKED');
+
+    // Provide recorded human answer -> succeeds & sets ultracode_clarified = 1
+    h.state.clarificationAnswers.set(h.runId, [{ questionId: 'q1', answer: 'JWT' }]);
+    const clar = await h.call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Use JWT tokens' }] });
+    expect(clar.isError).toBe(false);
+    expect(parseBody(clar)).toMatchObject({ ok: true, clarifiedCount: 1, ultracodeClarified: true });
+    expect(h.store.getActiveRun(h.workspaceRoot)?.ultracodeClarified).toBe(true);
+
+    // lock_plan missing behavioral oracle -> GUARD_BLOCKED + rollback (nothing written!)
+    const badLock = await h.call('berry_plan', {
+      action: 'lock_plan', sliceId: 'S-1',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Sign JWT' }],
+      units: [{ unitId: 'U-1', kind: 'task', title: 'Impl JWT', reqIds: ['REQ-1', 'CLAR-1'], allowedWriteGlobs: ['src/jwt.ts'] }],
+      oracles: [{ oracleId: 'O-STAT', reqIds: ['REQ-1', 'CLAR-1'], kind: 'static', argv: ['tsc', '--noEmit'] }],
+    });
+    expect(badLock.isError).toBe(true);
+    expect(parseBody(badLock).code).toBe('GUARD_BLOCKED');
+    expect(h.store.runInShortTx((tx) => tx.listUnits(h.runId))).toEqual([]);
+    expect(h.store.getActiveRun(h.workspaceRoot)?.state).toBe('SCOPING');
+
+    // lock_plan with behavioral oracle + sketch S-2 -> transitions SCOPING -> EXECUTING
+    const goodLock = await h.call('berry_plan', {
+      action: 'lock_plan', sliceId: 'S-1',
+      reqs: [
+        { reqId: 'REQ-1', kind: 'REQ', statement: 'Sign JWT' },
+        { reqId: 'REQ-2', kind: 'REQ', statement: 'Refresh JWT' },
+      ],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, title: 'Slice 1', reqIds: ['REQ-1', 'CLAR-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, title: 'Impl JWT', reqIds: ['REQ-1', 'CLAR-1'], allowedWriteGlobs: ['src/jwt.ts'] },
+        { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, title: 'Slice 2', reqIds: ['REQ-2'] },
+      ],
+      oracles: [
+        { oracleId: 'O-1', reqIds: ['REQ-1', 'CLAR-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 'tests/auth.test.mjs'], lockedTestPaths: ['tests/auth.test.mjs'] },
+      ],
+    });
+    expect(goodLock.isError).toBe(false);
+    expect(parseBody(goodLock)).toMatchObject({ ok: true, state: 'EXECUTING' });
+    expect(h.store.getActiveRun(h.workspaceRoot)?.state).toBe('EXECUTING');
+
+    // refine_sketch dropping sketch reqIds -> GUARD_BLOCKED
+    const shrinkSketch = await h.call('berry_plan', {
+      action: 'refine_sketch', sliceId: 'S-2',
+      tasks: [{ unitId: 'U-2', title: 'Missing REQ-2', reqIds: ['REQ-1'] }],
+      oracles: [],
+    });
+    expect(shrinkSketch.isError).toBe(true);
+    expect(parseBody(shrinkSketch)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED', missingReqIds: ['REQ-2'] });
+
+    // refine_sketch with superset reqIds -> marks isSketch = false & invokes onSliceRefined
+    const okRefine = await h.call('berry_plan', {
+      action: 'refine_sketch', sliceId: 'S-2',
+      tasks: [{ unitId: 'U-2', title: 'Impl refresh', reqIds: ['REQ-2'], allowedWriteGlobs: ['src/refresh.ts'] }],
+      oracles: [],
+    });
+    expect(okRefine.isError).toBe(false);
+    expect(refinedSlices).toEqual(['run-1:S-2']);
+    const s2 = h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'S-2');
+    expect(s2?.isSketch).toBe(false);
+  });
+});
+
+describe('berry_step lifecycle, verification, failure ladder & closeout', () => {
+  it('blocks submit_unit on active background writers, verifies real node --test oracle, backfills dep_index, assesses, records ruling, and closes T3 run', async () => {
+    const verifiedUnits: string[] = [];
+    let allowAssess = false;
+    const hooks: ToolHostHooks = {
+      onUnitVerified: (runId, unitId) => { verifiedUnits.push(`${runId}:${unitId}`); },
+      runAssessmentWorkflow: async ({ checkpoint }) => allowAssess
+        ? { ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT', workflowId: `wf-${checkpoint}` }
+        : { ok: false, verdict: 'REMEDIATION_REQUIRED', workflowId: `wf-shell-${checkpoint}`, errorCode: 'SHELL_WORKFLOW_REJECTED', detail: 'Shell workflow detected' },
+    };
+    const h = setupHarness({ tier: 3, hooks });
+
+    // Create a real passing node:test fixture + source module
+    mkdirSync(join(h.workspaceRoot, 'src'), { recursive: true });
+    writeFileSync(join(h.workspaceRoot, 'src', 'add.mjs'), 'export function add(a, b) { return a + b; }\n');
+    writeFileSync(join(h.workspaceRoot, 'add.test.mjs'), `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './src/add.mjs';\ntest('adds numbers', () => { assert.equal(add(2, 3), 5); });\n`);
+
+    // Preflight (local fallback path) & clarify
+    await h.call('berry_plan', { action: 'preflight' });
+    await h.call('berry_plan', { action: 'record_clarification', items: [] });
+
+    // Lock plan with 2 tasks
+    const lock = await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Add function' }],
+      units: [
+        { unitId: 'U-1', kind: 'task', seq: 1, title: 'Implement add', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/add.mjs'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, title: 'Docs', reqIds: [], allowedWriteGlobs: ['docs/add.md'] },
+      ],
+      oracles: [
+        { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'add.test.mjs'], lockedTestPaths: ['add.test.mjs'] },
+      ],
+    });
+    expect(lock.isError).toBe(false);
+
+    // claim_unit
+    const claim1 = await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    expect(claim1.isError).toBe(false);
+    expect(h.store.getActiveRun(h.workspaceRoot)?.activeUnitId).toBe('U-1');
+
+    // submit_unit blocked by active background writer -> BACKGROUND_JOB_ACTIVE
+    h.state.activeBackgroundWriters.set(h.runId, new Set(['job-bg-1']));
+    const bgBlocked = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1', summary: 'Done' });
+    expect(bgBlocked.isError).toBe(true);
+    expect(parseBody(bgBlocked).code).toBe('BACKGROUND_JOB_ACTIVE');
+    h.state.activeBackgroundWriters.delete(h.runId);
+
+    // submit_unit runs Rung 3 real `node --test`, proves O-1, backfills dep_index, advances to EXECUTING (U-2 pending)
+    const sub1 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1', summary: 'Implemented add' });
+    expect(sub1.isError).toBe(false);
+    expect(parseBody(sub1)).toMatchObject({ ok: true, unitStatus: 'done', state: 'EXECUTING', unitsDoneSinceAssess: 1 });
+    expect(verifiedUnits).toEqual(['run-1:U-1']);
+
+    // Verify dep_index was backfilled from V8 coverage (src/add.mjs -> O-1)
+    const o1 = h.store.runInShortTx((tx) => tx.listOracles(h.runId)).find((o) => o.oracleId === 'O-1');
+    expect(o1?.proofStatus).toBe('proven');
+    expect(h.store.invalidateOraclesByPaths(h.runId, ['src/add.mjs'])).toEqual(['O-1']);
+    // Re-prove O-1 at new epoch by claiming & submitting U-1 or re-verifying? Let's re-claim U-2 and re-prove O-1 cleanly
+    h.store.upsertOracles(h.runId, [{ ...o1!, proofStatus: 'proven', provenEpoch: 1, dirtyEpoch: 1 }]);
+
+    // Complete U-2 -> stays in VERIFYING (no more pending units)
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-2' });
+    const sub2 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-2', summary: 'Docs done' });
+    expect(sub2.isError).toBe(false);
+    expect(parseBody(sub2)).toMatchObject({ ok: true, unitStatus: 'done', state: 'VERIFYING', unitsDoneSinceAssess: 2 });
+
+    // Close before assessment -> ULTRACODE_ASSESSMENT_REQUIRED
+    const earlyClose = await h.call('berry_step', { action: 'close', finalSummary: 'Too early' });
+    expect(earlyClose.isError).toBe(true);
+    expect(parseBody(earlyClose).code).toBe('ULTRACODE_ASSESSMENT_REQUIRED');
+
+    // Rejected shell assessment -> SHELL_WORKFLOW_REJECTED
+    const badAssess = await h.call('berry_step', { action: 'assess', checkpoint: 'A6' });
+    expect(badAssess.isError).toBe(true);
+    expect(parseBody(badAssess).code).toBe('SHELL_WORKFLOW_REJECTED');
+
+    // Passing assessment resets units_done_since_assess = 0
+    allowAssess = true;
+    const goodAssess = await h.call('berry_step', { action: 'assess', checkpoint: 'A6' });
+    expect(goodAssess.isError).toBe(false);
+    expect(parseBody(goodAssess)).toMatchObject({ ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT', workflowId: 'wf-A6' });
+    expect(h.store.getActiveRun(h.workspaceRoot)?.unitsDoneSinceAssess).toBe(0);
+
+    // record_ruling writes ruling_precedent note
+    const ruling = await h.call('berry_step', {
+      action: 'record_ruling', scopePath: 'src/add.mjs', title: 'Pure math', summary: 'Keep add pure and synchronous.',
+    });
+    expect(ruling.isError).toBe(false);
+    expect(h.store.searchLedgerNotes('synchronous', 'src/add.mjs')).toHaveLength(1);
+
+    // close succeeds -> IDLE / completed & clears session latch
+    const closed = await h.call('berry_step', { action: 'close', finalSummary: 'All green' });
+    expect(closed.isError).toBe(false);
+    expect(parseBody(closed)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
+    expect(h.state.getLatchedTools(h.sessionId)).toEqual([]);
+    expect(h.store.getActiveRun(h.workspaceRoot)).toBeNull();
+  });
+
+  it('records passive Red Receipt on first deterministic failure, trips R3 breaker blocking downstream units, and supports T2 deterministic assess/close', async () => {
+    const h = setupHarness({ tier: 2 });
+    let failNum = 0;
+    const mockVerifier: BerrycodeVerifierExt = {
+      id: 'mock-v',
+      verify: async (input) => {
+        failNum += 1;
+        return {
+          oracleId: input.oracleId, ok: false, exitCode: 1, durationMs: 5,
+          passedCount: 0, failedCount: 1, skippedCount: 0,
+          failureCategory: 'DETERMINISTIC_CODE_DEFECT', errorCode: 'ORACLE_FAILED',
+          coveredPaths: [], v8DiffCoverage: null, summary: `Assertion failed #${failNum}`,
+        };
+      },
+    };
+    const disposeVerifier = h.service.registerVerifier(mockVerifier);
+
+    await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-A', kind: 'REQ', statement: 'Core' }],
+      units: [
+        { unitId: 'U-A', kind: 'task', seq: 1, wave: 1, title: 'Root', reqIds: ['REQ-A'], dependsOn: [] },
+        { unitId: 'U-B', kind: 'task', seq: 2, wave: 1, title: 'Child', reqIds: [], dependsOn: ['U-A'] },
+      ],
+      oracles: [{ oracleId: 'O-A', reqIds: ['REQ-A'], kind: 'unit', argv: ['vitest', 'run'] }],
+    });
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-A' });
+
+    // Failure 1 -> R1 RETRY_SAME_CONTEXT + passive Red Receipt logged
+    const f1 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-A' });
+    expect(f1.isError).toBe(true);
+    expect(parseBody(f1)).toMatchObject({ code: 'ORACLE_FAILED', decision: 'RETRY_SAME_CONTEXT', retryRung: 1, state: 'EXECUTING' });
+    const verEvs = h.store.listEvents(h.runId).filter((e) => e.kind === 'verification');
+    expect(JSON.parse(verEvs[0]!.payloadJson).redReceiptSha).toMatch(/^[0-9a-f]{64}$/);
+
+    // Failure 2 -> R2 FRESH_SUBAGENT
+    const f2 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-A' });
+    expect(parseBody(f2)).toMatchObject({ decision: 'FRESH_SUBAGENT', retryRung: 2, state: 'EXECUTING' });
+
+    // Failure 3 -> R3 BREAKER -> PAUSED & downstream U-B marked blocked_by_upstream
+    const f3 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-A' });
+    expect(parseBody(f3)).toMatchObject({ decision: 'BREAKER', retryRung: 3, state: 'PAUSED', blockedUnitIds: ['U-B'] });
+    expect(h.store.getActiveRun(h.workspaceRoot)?.state).toBe('PAUSED');
+    const uB = h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'U-B');
+    expect(uB?.status).toBe('blocked_by_upstream');
+
+    // Deterministic assess without hook returns REMEDIATION_REQUIRED when oracle failed
+    const detAssess = await h.call('berry_step', { action: 'assess', checkpoint: 'A2' });
+    expect(detAssess.isError).toBe(false);
+    expect(parseBody(detAssess)).toMatchObject({ ok: true, verdict: 'REMEDIATION_REQUIRED', workflowId: 'local-deterministic-A2' });
+
+    // T2 close fails while PAUSED (INVALID_TRANSITION) and after resuming with unclosed reqs fails GUARD_BLOCKED
+    disposeVerifier();
+    h.service.registerVerifier({ id: 'pass-v', verify: async (i) => passReceipt(i.oracleId) });
+    h.store.updateRunFields(h.runId, { state: 'VERIFYING' });
+    const badT2Close = await h.call('berry_step', { action: 'close', finalSummary: 'Unclosed' });
+    expect(badT2Close.isError).toBe(true);
+    expect(parseBody(badT2Close).code).toBe('GUARD_BLOCKED');
+
+    // Also verify Rung 1 diff guard catches empty catch
+    h.store.updateRunFields(h.runId, { state: 'EXECUTING', activeUnitId: 'U-A' });
+    h.store.upsertUnits(h.runId, [{ ...h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'U-A')!, retryRung: 0 }]);
+    const dgFail = await h.call('berry_step', {
+      action: 'submit_unit', unitId: 'U-A',
+      diffText: 'diff --git a/src/a.ts b/src/a.ts\n@@ -1,1 +1,2 @@\n+try { run(); } catch {}',
+    });
+    expect(dgFail.isError).toBe(true);
+    expect(parseBody(dgFail).code).toBe('FIREWALL_BLOCKED');
+
+    // Now pass U-A cleanly and complete U-B to verify full T2 closeout -> IDLE / completed
+    h.store.upsertUnits(h.runId, [{ ...h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'U-B')!, status: 'pending' }]);
+    const passA = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-A' });
+    expect(passA.isError).toBe(false);
+    expect(parseBody(passA).state).toBe('EXECUTING');
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-B' });
+    const passB = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-B' });
+    expect(passB.isError).toBe(false);
+    expect(parseBody(passB).state).toBe('VERIFYING');
+    const t2Closed = await h.call('berry_step', { action: 'close', finalSummary: 'T2 done' });
+    expect(t2Closed.isError).toBe(false);
+    expect(parseBody(t2Closed)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
+  });
+
+  it('routes ENV_INFRA and SUSPECTED_FLAKE through failure ladder without burning retryRung until caps', async () => {
+    const h = setupHarness({ tier: 2 });
+    let mode: 'ENV_INFRA' | 'SUSPECTED_FLAKE' = 'ENV_INFRA';
+    h.service.registerVerifier({
+      id: 'flaky-v',
+      verify: async (input) => ({
+        oracleId: input.oracleId, ok: false, exitCode: 1, durationMs: 5,
+        passedCount: 0, failedCount: 1, skippedCount: 0,
+        failureCategory: mode, errorCode: 'ORACLE_FAILED',
+        coveredPaths: [], v8DiffCoverage: null, summary: `Failure mode ${mode}`,
+      }),
+    });
+    await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-F', kind: 'REQ', statement: 'Resilience' }],
+      units: [{ unitId: 'U-F', kind: 'task', seq: 1, title: 'Impl', reqIds: ['REQ-F'] }],
+      oracles: [{ oracleId: 'O-F', reqIds: ['REQ-F'], kind: 'unit', argv: ['vitest', 'run'] }],
+    });
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-F' });
+
+    // ENV_INFRA retries 1 & 2 do NOT increment retryRung
+    const e1 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-F' });
+    expect(parseBody(e1)).toMatchObject({ decision: 'AUTO_RECOVER_INFRA', retryRung: 0, state: 'EXECUTING' });
+    const e2 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-F' });
+    expect(parseBody(e2)).toMatchObject({ decision: 'AUTO_RECOVER_INFRA', retryRung: 0, state: 'EXECUTING' });
+
+    // SUSPECTED_FLAKE 1..3 -> ISOLATE_DEBT without incrementing retryRung; 4th -> FLAKY_STORM_EXCEEDED + PAUSED
+    mode = 'SUSPECTED_FLAKE';
+    for (let i = 0; i < 3; i += 1) {
+      const fl = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-F' });
+      expect(parseBody(fl)).toMatchObject({ decision: 'ISOLATE_DEBT', retryRung: 0, state: 'EXECUTING' });
+    }
+    const storm = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-F' });
+    expect(parseBody(storm)).toMatchObject({ code: 'FLAKY_STORM_EXCEEDED', decision: 'BREAKER', state: 'PAUSED' });
+    expect(h.state.pauseReasons.get(h.runId)).toBe('FLAKY_STORM_EXCEEDED');
+  });
+});
+
+describe('berry_recall & external DB tamper fail-closed', () => {
+  it('records typed debt and enforces 1,536 B cap on berry_recall(search)', async () => {
+    const h = setupHarness({ tier: 3 });
+
+    for (let i = 1; i <= 10; i += 1) {
+      const rec = await h.call('berry_recall', {
+        action: 'record_debt',
+        scopePath: `packages/mod-${i}/index.ts`,
+        title: `Debt item ${i} cache fallback`,
+        summary: `Temporary fallback cache implementation number ${i} pending Redis cluster migration ${'x'.repeat(120)}`,
+        ceiling: 'max 500 req/s',
+        dueAt: 1_800_000_000_000 + i,
+        maxFileLoc: 350,
+        upgradePlan: 'Migrate to shared Redis cache',
+      });
+      expect(rec.isError).toBe(false);
+      expect(parseBody(rec)).toMatchObject({ ok: true, kind: 'debt', ceiling: 'max 500 req/s', maxFileLoc: 350 });
+    }
+
+    // Requesting maxBytes > 1536 is clamped to 1536 B
+    const found = await h.call('berry_recall', { action: 'search', query: 'fallback cache', maxBytes: 99_999 });
+    expect(found.isError).toBe(false);
+    const body = parseBody(found);
+    expect(body.limitBytes).toBe(1536);
+    const notes = body.notes as readonly unknown[];
+    expect(notes.length).toBeGreaterThan(0);
+    expect(notes.length).toBeLessThan(10);
+    const totalBytes = notes.reduce<number>((sum, n) => sum + Buffer.byteLength(JSON.stringify(n), 'utf8'), 0);
+    expect(totalBytes).toBeLessThanOrEqual(1536);
+
+    // T2 run invoking berry_recall directly is rejected
+    const h2 = setupHarness({ tier: 2, runId: 'run-t2', sessionId: 'sess-t2' });
+    const t2Recall = await h2.call('berry_recall', { action: 'search', query: 'cache' });
+    expect(t2Recall.isError).toBe(true);
+    expect(parseBody(t2Recall).code).toBe('GUARD_BLOCKED');
+  });
+
+  it('immediately fails closed with CONTROL_PLANE_TAMPERED when external process mutates state.db', async () => {
+    const dir = makeTempDir('berry-tamper-');
+    const dbPath = join(dir, 'state.db');
+    const h = setupHarness({ tier: 3, dbPath });
+
+    // External raw connection tampers with the DB
+    const rogue = new DatabaseSync(dbPath);
+    try {
+      rogue.prepare('UPDATE runs SET ultracode_clarified = 1 WHERE run_id = ?').run(h.runId);
+    } finally {
+      rogue.close();
+    }
+
+    const rPlan = await h.call('berry_plan', { action: 'preflight' });
+    expect(rPlan.isError).toBe(true);
+    expect(parseBody(rPlan)).toMatchObject({ ok: false, code: 'CONTROL_PLANE_TAMPERED' });
+
+    const rStep = await h.call('berry_step', { action: 'assess', checkpoint: 'A5' });
+    expect(rStep.isError).toBe(true);
+    expect(parseBody(rStep)).toMatchObject({ ok: false, code: 'CONTROL_PLANE_TAMPERED' });
+
+    const rRecall = await h.call('berry_recall', { action: 'search', query: 'anything' });
+    expect(rRecall.isError).toBe(true);
+    expect(parseBody(rRecall)).toMatchObject({ ok: false, code: 'CONTROL_PLANE_TAMPERED' });
+    expect(h.state.pauseReasons.get(h.runId)).toBe('CONTROL_PLANE_TAMPERED');
+  });
+});
