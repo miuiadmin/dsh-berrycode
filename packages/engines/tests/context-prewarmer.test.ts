@@ -1,0 +1,431 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { capsuleBytes } from '@berrycode/core';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  ContextPrewarmerEngine,
+  PREWARM_PACK_MAX_BYTES,
+  REUSE_CATALOG_MAX_BYTES,
+  extractPublicExports,
+  resolveCuriaActivePointers,
+} from '../src/context-prewarmer.js';
+import { SqliteStateStore } from '../src/sqlite-store.js';
+
+const tempDirs: string[] = [];
+const openStores: SqliteStateStore[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFile(root: string, rel: string, content: string): void {
+  const full = join(root, rel);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content, 'utf8');
+}
+
+function git(cwd: string, args: readonly string[]): void {
+  execFileSync('git', [...args], {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Berry Test',
+      GIT_AUTHOR_EMAIL: 'berry@test.local',
+      GIT_COMMITTER_NAME: 'Berry Test',
+      GIT_COMMITTER_EMAIL: 'berry@test.local',
+    },
+    stdio: 'pipe',
+  });
+}
+
+function openTempStore(dir: string): SqliteStateStore {
+  const store = SqliteStateStore.open({ dbPath: join(dir, 'state.db') });
+  openStores.push(store);
+  return store;
+}
+
+afterEach(() => {
+  while (openStores.length > 0) {
+    try { openStores.pop()?.close(); } catch { /* ignore */ }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('extractPublicExports', () => {
+  it('extracts concise TS/JS, Python, and Go public signatures and skips comments/private symbols', () => {
+    const tsSource = [
+      '// export function commentedOut(): void {}',
+      '/* export class InBlockComment {}',
+      '   export type AlsoCommented = string; */',
+      'function internalHelper() { return 1; }',
+      'export function formatIso(d: Date): string { return d.toISOString(); }',
+      'export async function loadProfile(id: string): Promise<Profile> {',
+      '  return { id };',
+      '}',
+      'export class TokenBucket {',
+      '  consume() {}',
+      '}',
+      'export interface RatePolicy { readonly rpm: number; }',
+      'export type RetryRung = 0 | 1 | 2 | 3;',
+      'export const DEFAULT_TTL_MS: number = 30_000;',
+    ].join('\n');
+
+    expect(extractPublicExports(tsSource)).toEqual([
+      'export function formatIso(d: Date): string',
+      'export async function loadProfile(id: string): Promise<Profile>',
+      'export class TokenBucket',
+      'export interface RatePolicy',
+      'export type RetryRung',
+      'export const DEFAULT_TTL_MS: number',
+    ]);
+
+    const pySource = [
+      '# def commented(): pass',
+      'def _private_fn(x):',
+      '    return x',
+      'def compute_score(items: list[str]) -> float:',
+      '    return 1.0',
+      'async def fetch_batch(limit: int = 10) -> list:',
+      '    return []',
+      'class LedgerIndex(BaseIndex):',
+      '    def indented_method(self):',
+      '        pass',
+    ].join('\n');
+
+    expect(extractPublicExports(pySource)).toEqual([
+      'def compute_score(items: list[str]) -> float',
+      'async def fetch_batch(limit: int = 10) -> list',
+      'class LedgerIndex(BaseIndex)',
+    ]);
+
+    const goSource = [
+      'package cache',
+      'func localHelper() {}',
+      'func NewStore(path string) (*Store, error) {',
+      '    return nil, nil',
+      '}',
+      'func (s *Store) Flush() error {',
+      '    return nil',
+      '}',
+    ].join('\n');
+
+    expect(extractPublicExports(goSource)).toEqual([
+      'func NewStore(path string) (*Store, error)',
+      'func (s *Store) Flush() error',
+    ]);
+  });
+});
+
+describe('recordGreenExports & compileSliceReuseCatalog', () => {
+  it('persists shared_primitive notes from production files and caps catalog strictly <= 1,200 B even with 50 primitives', () => {
+    const repo = makeTempDir('berry-prewarm-reuse-');
+    const dbDir = makeTempDir('berry-prewarm-db-');
+    const store = openTempStore(dbDir);
+    const engine = new ContextPrewarmerEngine({ store, workspaceRoot: repo });
+
+    // 1. Production file + test file (test file must be ignored)
+    writeFile(
+      repo,
+      'src/crypto.ts',
+      [
+        'export function hashPayload(input: string): string { return input; }',
+        'export class SignerEngine {}',
+        'export type DigestHex = string;',
+      ].join('\n'),
+    );
+    writeFile(repo, 'src/crypto.test.ts', 'export function shouldNotBeRecorded(): void {}');
+
+    const recorded = engine.recordGreenExports(repo, ['src/crypto.ts', 'src/crypto.test.ts']);
+    expect(recorded).toEqual([
+      'export function hashPayload(input: string): string',
+      'export class SignerEngine',
+      'export type DigestHex',
+    ]);
+
+    // Persisted in SQLite ledger_notes(kind='shared_primitive') and searchable via FTS5
+    const found = store.searchLedgerNotes('hashPayload');
+    expect(found).toHaveLength(1);
+    expect(found[0]?.kind).toBe('shared_primitive');
+    expect(found[0]?.scopePath).toBe('src/crypto.ts');
+
+    const firstCatalog = engine.compileSliceReuseCatalog('run-1');
+    expect(firstCatalog).toContain('src/crypto.ts: hashPayload — export function hashPayload(input: string): string');
+    expect(firstCatalog).toContain('src/crypto.ts: SignerEngine — export class SignerEngine');
+    expect(firstCatalog).not.toContain('shouldNotBeRecorded');
+
+    // 2. Add 50 more primitives with longer signatures + UTF-8 chars and verify strict <= 1,200 B cap
+    const manyFuncs = Array.from(
+      { length: 50 },
+      (_, idx) => `export function sharedPrimitiveHelper_${String(idx).padStart(2, '0')}(payload: Record<string, unknown>, tag: string): string { return tag; }`,
+    ).join('\n');
+    writeFile(repo, 'src/primitives.ts', manyFuncs);
+    const recorded50 = engine.recordGreenExports(repo, ['src/primitives.ts']);
+    expect(recorded50).toHaveLength(50);
+
+    const catalogA = engine.compileSliceReuseCatalog('run-1');
+    const catalogB = engine.compileSliceReuseCatalog('run-1');
+    expect(catalogA.length).toBeGreaterThan(0);
+    expect(capsuleBytes(catalogA)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
+    expect(Buffer.byteLength(catalogA, 'utf8')).toBeLessThanOrEqual(1200);
+    // Deterministic L1 prefix
+    expect(catalogA).toBe(catalogB);
+    // Read-only catalog compilation must never trip RAM integrity sentinel
+    expect(store.assertIntegritySentinel()).toEqual({ ok: true });
+  });
+});
+
+describe('resolveCuriaActivePointers', () => {
+  it('follows Status: superseded + Superseded-by chains to active endpoints, skips Archived docs, and never returns superseded docs', () => {
+    const repo = makeTempDir('berry-prewarm-curia-');
+
+    // Chain: docs/OLD_V1.md -> docs/OLD_V2.md -> docs/CURRENT_STD.md
+    writeFile(
+      repo,
+      'docs/OLD_V1.md',
+      [
+        '# Old Standard v1',
+        '',
+        'Type: standard',
+        'Status: superseded',
+        'Updated: 2026-01-01',
+        'Version: 1.0.0',
+        'Superseded-by: [OLD_V2.md](./OLD_V2.md)',
+      ].join('\n'),
+    );
+    writeFile(
+      repo,
+      'docs/OLD_V2.md',
+      [
+        '# Old Standard v2',
+        '',
+        'Type: standard',
+        'Status: superseded',
+        'Updated: 2026-06-01',
+        'Version: 1.1.0',
+        'Superseded-by: ./CURRENT_STD.md#section-1',
+      ].join('\n'),
+    );
+    writeFile(
+      repo,
+      'docs/CURRENT_STD.md',
+      [
+        '# Current Standard',
+        '',
+        'Type: standard',
+        'Status: current',
+        'Updated: 2026-11-28',
+        'Version: 2.0.0',
+      ].join('\n'),
+    );
+    // Archived doc (must be skipped)
+    writeFile(
+      repo,
+      'docs/ARCHIVED_NOTE.md',
+      [
+        '# Archived Standard',
+        '',
+        'Type: standard',
+        'Status: historical',
+        'Updated: 2025-01-01',
+        'Archived: 2026-01-01',
+      ].join('\n'),
+    );
+    // Free-knowledge README without Type header (must be skipped)
+    writeFile(repo, 'docs/README.md', '# Docs Index\n\n```md\nType: standard\nStatus: current\n```\n');
+    // Plan design doc superseded by a doc outside docs/ (nested active target)
+    writeFile(
+      repo,
+      '.agents/plans/legacy/design.md',
+      [
+        '# Legacy Plan',
+        '',
+        'Type: spec',
+        'Status: superseded',
+        'Updated: 2026-10-01',
+        'Version: 1.0.0',
+        'Superseded-by: [Active Spec](../modern/design.md)',
+      ].join('\n'),
+    );
+    writeFile(
+      repo,
+      '.agents/plans/modern/design.md',
+      [
+        '# Modern Plan',
+        '',
+        'Type: spec',
+        'Status: active',
+        'Updated: 2026-11-28',
+        'Version: 1.3.0',
+      ].join('\n'),
+    );
+    // Superseded cycle (must terminate safely and return nothing)
+    writeFile(
+      repo,
+      'docs/CYCLE_A.md',
+      '# Cycle A\n\nType: standard\nStatus: superseded\nSuperseded-by: ./CYCLE_B.md\n',
+    );
+    writeFile(
+      repo,
+      'docs/CYCLE_B.md',
+      '# Cycle B\n\nType: standard\nStatus: superseded\nSuperseded-by: ./CYCLE_A.md\n',
+    );
+
+    const pointers = resolveCuriaActivePointers(repo);
+    expect(pointers).toEqual([
+      'docs/CURRENT_STD.md (standard v2.0.0)',
+      '.agents/plans/modern/design.md (spec v1.3.0)',
+    ]);
+    expect(pointers.some((p) => p.includes('OLD_V1') || p.includes('OLD_V2') || p.includes('legacy'))).toBe(false);
+    expect(pointers.some((p) => p.includes('ARCHIVED_NOTE') || p.includes('CYCLE_') || p.includes('README'))).toBe(false);
+  });
+
+  it('resolves active pointers on the actual dsh-berrycode repository without returning superseded ultracode design', () => {
+    const actualRoot = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
+    const pointers = resolveCuriaActivePointers(actualRoot);
+    expect(pointers).toContain('docs/ARCHITECTURE.md (standard v1.2.0)');
+    expect(pointers).toContain('docs/ULTRACODE_SPEC.md (standard v1.2.0)');
+    expect(pointers.some((p) => p.includes('plans/ultracode/design.md'))).toBe(false);
+  });
+});
+
+describe('buildSubagentPack', () => {
+  it('builds all 4 channels on a real temp Git repo in < 200ms with exact totalBytes <= 2,200 B', async () => {
+    const repo = makeTempDir('berry-prewarm-git-');
+    const dbDir = makeTempDir('berry-prewarm-git-db-');
+    const store = openTempStore(dbDir);
+    const engine = new ContextPrewarmerEngine({ store, workspaceRoot: repo });
+
+    git(repo, ['init']);
+    git(repo, ['config', 'user.name', 'Berry Test']);
+    git(repo, ['config', 'user.email', 'berry@test.local']);
+
+    // Curia docs: one active standard + one superseded plan pointing to it + one archived doc
+    writeFile(repo, 'docs/ARCHITECTURE.md', '# Arch\n\nType: standard\nStatus: current\nUpdated: 2026-11-28\nVersion: 1.2.0\n');
+    writeFile(repo, '.agents/plans/old-auth/design.md', '# Old Auth\n\nType: spec\nStatus: superseded\nUpdated: 2026-11-01\nSuperseded-by: [Arch](../../../docs/ARCHITECTURE.md)\n');
+    writeFile(repo, 'docs/OLD_ARCHIVED.md', '# Archived\n\nType: standard\nStatus: historical\nArchived: 2026-11-01\n');
+
+    // Source files & real git co-change history
+    writeFile(repo, 'src/auth/token.ts', 'export function signToken(sub: string): string { return sub; }\nexport interface AuthClaims { sub: string; }\n');
+    writeFile(repo, 'src/auth/session.ts', 'export class SessionManager {}\nexport async function revokeSession(id: string): Promise<void> {}\n');
+    writeFile(repo, 'src/audit.ts', 'export function writeAudit(event: string): void {}\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init auth and audit']);
+
+    // Commit 2: token.ts + session.ts co-changed
+    writeFile(repo, 'src/auth/token.ts', 'export function signToken(sub: string, ttl: number): string { return `${sub}:${ttl}`; }\nexport interface AuthClaims { sub: string; exp: number; }\n');
+    writeFile(repo, 'src/auth/session.ts', 'export class SessionManager { active = true; }\nexport async function revokeSession(id: string): Promise<void> {}\n');
+    git(repo, ['add', 'src/auth/token.ts', 'src/auth/session.ts']);
+    git(repo, ['commit', '-m', 'add ttl to token and session']);
+
+    // Commit 3: token.ts + session.ts co-changed again (so session.ts has highest frequency)
+    writeFile(repo, 'src/auth/token.ts', 'export function signToken(sub: string, ttl = 60): string { return `${sub}:${ttl}`; }\nexport interface AuthClaims { sub: string; exp: number; }\n');
+    writeFile(repo, 'src/auth/session.ts', 'export class SessionManager { active = true; count = 0; }\nexport async function revokeSession(id: string): Promise<void> {}\n');
+    git(repo, ['add', 'src/auth/token.ts', 'src/auth/session.ts']);
+    git(repo, ['commit', '-m', 'default ttl']);
+
+    // Commit 4: unrelated file committed completely independently (never co-changed with token.ts)
+    writeFile(repo, 'src/unrelated.ts', 'export const UNRELATED = 1;\n');
+    git(repo, ['add', 'src/unrelated.ts']);
+    git(repo, ['commit', '-m', 'add unrelated']);
+
+    // Record green exports for Living Reuse Catalog
+    engine.recordGreenExports(repo, ['src/audit.ts']);
+
+    // Add FTS5 ledger notes (active decision + retired note that should be ignored)
+    store.upsertLedgerNote(repo, {
+      noteId: 'dec-auth-1',
+      kind: 'decision',
+      scopePath: 'src/auth',
+      title: 'Token rotation policy',
+      summary: 'Rotate auth token signing keys every 24h and never store raw secrets in logs.',
+      status: 'active',
+    });
+    store.upsertLedgerNote(repo, {
+      noteId: 'dec-auth-retired',
+      kind: 'debt',
+      scopePath: 'src/auth',
+      title: 'Retired token hack',
+      summary: 'Old retired token workaround that must not appear.',
+      status: 'retired',
+    });
+
+    const t0 = performance.now();
+    const pack = await engine.buildSubagentPack({
+      repoRoot: repo,
+      runId: 'run-m2',
+      unitId: 'unit-auth-token',
+      targetPaths: ['src/auth/token.ts'],
+    });
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(200);
+    // Channel 1: Living Reuse Catalog
+    expect(pack.reuseCatalog).toContain('src/audit.ts: writeAudit');
+    expect(capsuleBytes(pack.reuseCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
+    // Channel 2: Neighbor exports (target + sibling session.ts)
+    expect(pack.neighborExports).toContain('src/auth/token.ts');
+    expect(pack.neighborExports).toContain('signToken');
+    expect(pack.neighborExports).toContain('src/auth/session.ts');
+    expect(pack.neighborExports).toContain('SessionManager');
+    // Channel 3: Git co-change hints (session.ts most frequent, unrelated.ts absent)
+    expect(pack.coChangeHints[0]).toBe('src/auth/session.ts');
+    expect(pack.coChangeHints).not.toContain('src/auth/token.ts');
+    expect(pack.coChangeHints).not.toContain('src/unrelated.ts');
+    // Channel 4: FTS5 relevant notes + Curia active pointers
+    expect(pack.relevantNotes.some((n) => n.includes('Token rotation policy'))).toBe(true);
+    expect(pack.relevantNotes.some((n) => n.includes('Retired token hack'))).toBe(false);
+    expect(pack.curiaActivePointers).toEqual(['docs/ARCHITECTURE.md (standard v1.2.0)']);
+    // Exact byte accounting <= 2,200 B
+    expect(pack.totalBytes).toBeLessThanOrEqual(PREWARM_PACK_MAX_BYTES);
+    expect(pack.totalBytes).toBe(Buffer.byteLength(JSON.stringify(pack), 'utf8'));
+    expect(store.assertIntegritySentinel()).toEqual({ ok: true });
+
+    // Tight maxBytes budget trims deterministically and still reports exact totalBytes
+    const tightPack = await engine.buildSubagentPack({
+      repoRoot: repo,
+      runId: 'run-m2',
+      unitId: 'unit-auth-token',
+      targetPaths: ['src/auth/token.ts'],
+      maxBytes: 420,
+    });
+    expect(tightPack.totalBytes).toBeLessThanOrEqual(420);
+    expect(tightPack.totalBytes).toBe(Buffer.byteLength(JSON.stringify(tightPack), 'utf8'));
+
+    // Requested maxBytes above PREWARM_PACK_MAX_BYTES is clamped to 2,200 B even with heavy 4-channel payload
+    const bulkPrimitives = Array.from(
+      { length: 40 },
+      (_, idx) => `export function bulkAuthPrimitive_${String(idx).padStart(2, '0')}(token: string, scope: string): boolean { return true; }`,
+    ).join('\n');
+    writeFile(repo, 'src/auth/bulk.ts', bulkPrimitives);
+    engine.recordGreenExports(repo, ['src/auth/bulk.ts']);
+    for (let i = 0; i < 6; i += 1) {
+      store.upsertLedgerNote(repo, {
+        noteId: `dec-heavy-${i}`,
+        kind: 'decision',
+        scopePath: 'src/auth',
+        title: `Auth token invariant #${i}`,
+        summary: `Ensure auth token validation rule #${i} is enforced consistently across all middleware entrypoints and refresh flows.`,
+        status: 'active',
+      });
+    }
+    const clampedPack = await engine.buildSubagentPack({
+      repoRoot: repo,
+      runId: 'run-m2',
+      unitId: 'unit-auth-token',
+      targetPaths: ['src/auth/token.ts'],
+      maxBytes: 9999,
+    });
+    expect(clampedPack.totalBytes).toBeLessThanOrEqual(PREWARM_PACK_MAX_BYTES);
+    expect(clampedPack.totalBytes).toBe(Buffer.byteLength(JSON.stringify(clampedPack), 'utf8'));
+    expect(clampedPack.reuseCatalog.length).toBeGreaterThan(0);
+    expect(capsuleBytes(clampedPack.reuseCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
+  });
+});
