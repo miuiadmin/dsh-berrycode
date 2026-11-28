@@ -690,6 +690,12 @@ describe('evaluateShell (R3)', () => {
       ['W21-FW-04 empty array a=() does not spoof function header', ['bash', '-c', 'echo "$(a=() case x in )" ; echo \'echo PWNED\' | sh']],
       ['W21-FW-05 unclosed [[ inside sh $(...) terminates at )', ['sh', '-c', 'echo "$([[ a == b )" ; echo \'echo PWNED\' | sh']],
       ['W21-FW-05 unclosed [[ with trailing ]] outside $()', ['sh', '-c', 'echo "$([[ a == b )" ; echo "]]" ; echo \'echo PWNED\' | sh']],
+      ['W22-AUD-01 multiline $(( 0\\n&& case )) arithmetic', ['bash', '-c', 'echo "$(( 0\n&& case ))" ; echo \'echo PWNED\' | sh']],
+      ['W22-AUD-01 C-style for (( i=0; i<0; case )) arithmetic', ['bash', '-c', 'echo "$(for (( i=0; i<0; case )); do :; done)" ; echo \'echo PWNED\' | sh']],
+      ['W22-AUD-01 >=1025-byte padded [[ ... ]] conditional', ['bash', '-c', `echo "$([[ ${' '.repeat(1025)}a == a && case != in ]])" ; echo 'echo PWNED' | sh`]],
+      ['W22-AUD-01 >=1025-byte padded $(( ... )) arithmetic', ['bash', '-c', `echo "$(( ${' '.repeat(1025)}0 && case ))" ; echo 'echo PWNED' | sh`]],
+      ['W22-AUD-01 $(case ...) nested inside [[ ... ]] conditional', ['bash', '-c', 'echo "$([[ $(case x in a) : ;; esac) == x && case != in ]])" ; echo \'echo PWNED\' | sh']],
+      ['W22-AUD-01 sh unclosed [[ followed by ; case inside $(...)', ['sh', '-c', 'echo "$([[ a; case x in a) # "\n;; esac)" ; echo \'echo PWNED\' | sh']],
     ])('blocks %s with R3_OBFUSCATED_PIPE', (_label, argv) => {
       const decision = evaluateShell({ argv }, ctx);
       expect(decision.ok).toBe(false);
@@ -1071,6 +1077,20 @@ describe('ReDoS regressions (REDOS-01, REDOS-02)', () => {
       const start = performance.now();
       expect(evaluateShell({ argv: ['bash', '-c', s] }, { repoRoot: '/repo' })).toEqual({ ok: true });
       expect(performance.now() - start).toBeLessThan(150);
+    }
+  });
+
+  it('W22-AUD-02: evaluates repeated parens and line-continuation suffixes in O(N) (< 250ms each)', () => {
+    const payloads = [
+      '('.repeat(50000),
+      `${'('.repeat(1020)}$${'\\\n'.repeat(100000)}`,
+      `${'('.repeat(25000)}${')'.repeat(25000)}`,
+      `${'('.repeat(1020)}$${'\\\n'.repeat(100000)})`,
+    ];
+    for (const s of payloads) {
+      const start = performance.now();
+      expect(evaluateShell({ argv: ['bash', '-c', s] }, { repoRoot: '/repo' })).toEqual({ ok: true });
+      expect(performance.now() - start).toBeLessThan(250);
     }
   });
 });

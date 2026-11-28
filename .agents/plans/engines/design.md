@@ -2,7 +2,7 @@
 
 Type: spec
 Status: active
-Updated: 2026-11-28
+Updated: 2026-11-29
 Version: 1.1.0
 
 一句话说明：定义 Layer 1（`@berrycode/engines`，≤ 2,950 LOC）零 DSH 依赖的仓外防篡改 SQLite 与在线迁移器、O(dirty) 全非只读工具对账与加固 Git、传递式测试底座闭包原地验证、崩溃取证、零 LLM 上下文预热、仓外战报导出与 12 腿 `selftest`。
@@ -63,8 +63,8 @@ Version: 1.1.0
 - [x] `context-prewarmer.ts` 与 `flight-exporter.ts` 单测覆盖 L1 复用目录 ≤1.2KB、预热包 ≤2.2KB、Curia 取代链与 opt-in `.berrycode/specs/*.md` 解析及 `writeCuriaDir`（CLI `--curia`）通过 `check-docs.mjs --strict`
 - [x] `selftest.ts` 独立子进程 12 腿全绿，故意破坏任一守卫逻辑时自检必报红
 
-> Verified: 2026-11-28 · 38c6074 · 5/5 · tests 132
-> Quality reviewed: lead agent 经 Wave 15–19 对抗加固复审 packages/engines/src/*：11 模块（含 index.ts 共 12 文件）合计 2,681 LOC ≤ 2,950 LOC，提供零 SQLite 子路径导出与线性时间 stripYaml，132 条单测与 12 腿自检全绿 · 2026-11-28
+> Verified: 2026-11-29 · ee52154 · 5/5 · tests 136
+> Quality reviewed: lead agent 经 Wave 15–22 对抗加固复审 packages/engines/src/*：11 模块（含 index.ts 共 12 文件）合计 2,620 LOC ≤ 2,950 LOC，提供零 SQLite 子路径导出、线性时间 stripYaml 与 Racy-Git/符号链接祖先/子模块安全恢复，136 条单测与 12 腿自检全绿 · 2026-11-29
 
 ## 适用边界
 

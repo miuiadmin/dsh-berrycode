@@ -294,6 +294,47 @@ describe('runDiffGuard (Rung 1)', () => {
         { ruleId: 'SECURITY_GUARD_REGRESSION', path: 'src/firewall.ts' },
       ]);
     });
+
+    it('W22-AUD-04: protects plural and full-word security paths without regressing author/authorities exclusion', () => {
+      const protectedPaths = [
+        'src/payments/charge.ts',
+        'src/permissions/rbac.ts',
+        'src/guards/admin.ts',
+        'src/authentication/login.ts',
+        'src/authorization/check.ts',
+        'src/oauth/callback.ts',
+        'src/oauth2/token.ts',
+        'src/authn/session.ts',
+        'src/authz/policy.ts',
+        'src/cryptography/aes.ts',
+        'src/policies/access.ts',
+        'src/firewalls/rules.ts',
+      ];
+      const diffText = [
+        ...protectedPaths.map((p) => makeDiff(p, '@@ -1,3 +1,2 @@', [' export function f(x: string) {', '-  if (!x) throw new Error("bad");', '   return x;', ' }'])),
+        makeDiff('src/author.ts', '@@ -1,3 +1,2 @@', [' export function a(x: string) {', '-  if (!x) throw new Error("bad");', '   return x;', ' }']),
+        makeDiff('src/authorities/list.ts', '@@ -1,3 +1,2 @@', [' export function b(x: string) {', '-  if (!x) throw new Error("bad");', '   return x;', ' }']),
+      ].join('\n');
+
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: [...protectedPaths, 'src/author.ts', 'src/authorities/list.ts'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path }))).toEqual(
+        protectedPaths.map((path) => ({ ruleId: 'SECURITY_GUARD_REGRESSION', path })),
+      );
+    });
+
+    it('W22-AUD-03: normalizes long uppercase paths in O(N) (< 100ms) without ReDoS', () => {
+      const p = 'A'.repeat(50000);
+      const start = performance.now();
+      const report = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: [p],
+        diffText: `+++ b/${p}\n@@ -1,1 +1,1 @@\n-x\n+y\n`,
+      });
+      expect(performance.now() - start).toBeLessThan(100);
+      expect(report.ok).toBe(true);
+      expect(report.findings).toEqual([]);
+    });
   });
 
   describe('TEST_SKIP_OR_TAUTOLOGY', () => {
