@@ -41,6 +41,7 @@ const parseStructured = (raw: unknown): Record<string, unknown> => { if (typeof 
 const recordAttestedWorkflowId = (state: BerrycodeRuntimeState, runId: string, workflowId: string): void => { if (!workflowId || workflowId.startsWith('deterministic-')) return; const mem = getHostMem(state); const ids = mem.attestedIds.get(runId) ?? new Set<string>(); ids.add(workflowId); mem.attestedIds.set(runId, ids); };
 /** 通用 workflow 工具隔离：仅由宿主直调 runHostAssessmentWorkflow 且通过证明的 workflowId 返回 true。 */
 export const isHostAttestedWorkflowId = (state: BerrycodeRuntimeState, runId: string, workflowId: string): boolean => Boolean(workflowId) && !workflowId.startsWith('deterministic-') && (HOST_MEM.get(state)?.attestedIds.get(runId)?.has(workflowId) ?? false);
+export const clearRunGapSignature = (state: BerrycodeRuntimeState, runId: string): void => { HOST_MEM.get(state)?.lastGapSigs.delete(runId); };
 
 /** P4：校验每条 VERIFIED_100 的 evidenceRef（path:line）在仓内真实存在且 1 <= line <= fileLineCount。 */
 export function verifyEvidenceRefsOnDisk(repoRoot: string, items: readonly RequirementAuditItem[]): EvidenceRefCheckResult {
@@ -87,7 +88,8 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: {
   const offAgent = ctx.on?.('agent/created', (child: DshAgent) => {
     if (!child?.id || child.id === spec.agent?.id) return;
     spawned.add(child.id); baseCounts.set(child.id, deps.meter?.getReadOnlyToolCount(child.id) ?? 0); deps.state.childPolicies.set(child.id, 'readonly');
-    if (child.sessionId) { deps.state.childPolicies.set(child.sessionId, 'readonly'); if (spec.agent?.sessionId) deps.state.childToRootSession.set(child.sessionId, spec.agent.sessionId); }
+    if (child.sessionId) { deps.state.childPolicies.set(child.sessionId, 'readonly'); deps.state.childAgentToSession.set(child.id, child.sessionId); }
+    if (spec.agent?.sessionId) { deps.state.childToRootSession.set(child.id, spec.agent.sessionId); if (child.sessionId) deps.state.childToRootSession.set(child.sessionId, spec.agent.sessionId); }
   });
   const offEv = ctx.on?.('session/event', (ev: DshSessionEvent) => {
     if (ev.type === 'firewall/violation') { readOnlyViolations += 1; return; }
@@ -154,6 +156,7 @@ function pauseRun(store: SqliteStateStore, state: BerrycodeRuntimeState, run: Ru
 function getLastGapSignature(state: BerrycodeRuntimeState, store: SqliteStateStore, runId: string): string | null {
   const cached = HOST_MEM.get(state)?.lastGapSigs.get(runId); if (cached) return cached;
   for (const ev of [...store.listEvents(runId)].reverse()) {
+    if (ev.kind === 'amendment') return null;
     if (ev.kind !== 'assessment') continue;
     try { const p = JSON.parse(ev.payloadJson) as Record<string, unknown>; if (p.mode !== 'deterministic_fast_path' && typeof p.verdict === 'string' && CLEAN_VERDICTS.has(p.verdict as AssessVerdict)) return null; if (typeof p.gapSignature === 'string' && p.gapSignature) return p.gapSignature; } catch { /* ignore */ }
   }
@@ -211,6 +214,11 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
   if (!att.ok) { logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: false, errorCode: att.errorCode, detail: att.detail, epoch: run.workspaceTreeEpoch }); return fail(exec.mode, escalated, exec.workflowId, att.errorCode, att.detail, att.envelope); }
   const mem = getHostMem(deps.state); const remTasks = report.remediationTasks ?? []; const maxRounds = deps.maxRemediationRounds ?? 3;
   if (att.verdict === 'REMEDIATION_REQUIRED') {
+    if (input.checkpoint === 'amendment' && run.state === 'SCOPING') {
+      store.updateRunFields(run.runId, { lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: 'REMEDIATION_REQUIRED', lastAssessWorkflowId: exec.workflowId });
+      logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: 'REMEDIATION_REQUIRED', advisory: true, remediationRounds: run.remediationRounds, paused: false, epoch: run.workspaceTreeEpoch });
+      return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: 'REMEDIATION_REQUIRED', paused: false, remediationRounds: run.remediationRounds, ...(remTasks.length > 0 ? { remediationTasks: remTasks } : {}), report, truth: att.truth, envelope: att.envelope };
+    }
     const gapSig = computeGapSignature(report.requirementAudit); const prevSig = getLastGapSignature(deps.state, store, run.runId);
     const nextRounds = run.remediationRounds + 1;
     const duplicateGap = prevSig !== null && gapSig === prevSig; const tripped = nextRounds >= maxRounds || duplicateGap;

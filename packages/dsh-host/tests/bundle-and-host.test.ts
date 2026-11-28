@@ -933,4 +933,111 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     expect(bucket.state.childToRootSession.get('child-other')).toBe('s-other');
     expect(seenCheckpoints).toEqual(['amendment']);
   });
+
+  it('W13-01 & W13-02: /berry amend recovers PAUSED(REMEDIATION_LIMIT_REACHED), propagates A3 failure, cancels unique multi-hop agent IDs, and keeps surviving guard chains', async () => {
+    const cancelled: Array<{ readonly id: string; readonly reason?: string }> = [];
+    let failA3 = false;
+    const agents = [
+      { id: 'a-main', sessionId: 's-w13' },
+      { id: 'ag-c1', sessionId: 'sess-c1', parentId: 'a-main' },
+      { id: 'ag-gc1', sessionId: 'sess-gc1', parentId: 'ag-c1' },
+      { id: 'ag-gc-fail', sessionId: 'sess-gc-fail', parentId: 'ag-c1' },
+    ];
+    const host = createMockDshHost({
+      bySession: (sid) => agents.find((a) => a.sessionId === sid),
+      extraServices: {
+        agents: { list: () => agents, get: (id: string) => agents.find((a) => a.id === id), bySession: (sid: string) => agents.find((a) => a.sessionId === sid) },
+        subagents: {
+          cancel: vi.fn(async (id: string, reason?: string) => {
+            cancelled.push({ id, reason });
+            if (id === 'ag-gc-fail') throw new Error('still running');
+          }),
+        },
+        workflowEngine: {
+          start: vi.fn(async () => {
+            if (failA3) return { id: 'wf-w13-shell', agentsStarted: 0, result: Promise.resolve({ verdict: 'CONTINUE', requirementAudit: [] }) };
+            host.emit('agent/created', { id: 'a3-w13-1', sessionId: 's-a3-w13-1' });
+            host.emit('agent/created', { id: 'a3-w13-2', sessionId: 's-a3-w13-2' });
+            host.emit('session/event', { type: 'tool/completed', agentId: 'a3-w13-1', toolName: 'read', payload: { callId: 'w13-r1' } });
+            host.emit('session/event', { type: 'tool/completed', agentId: 'a3-w13-2', toolName: 'grep', payload: { callId: 'w13-g1' } });
+            return {
+              id: 'wf-w13-ok', agentsStarted: 2,
+              result: Promise.resolve({
+                verdict: 'REMEDIATION_REQUIRED',
+                requirementAudit: [{ reqId: 'AMD-W13', status: 'MISSING', evidenceRef: '', gap: 'not yet planned' }],
+                remediationTasks: [{ title: 'Should stay advisory in SCOPING', reqIds: ['AMD-W13'] }],
+              }),
+            };
+          }),
+        },
+      },
+    });
+    apply(host.ctx, { maxRemediationRounds: 2 });
+    const bucket = acquireRetainedState(name);
+    const ws = makeTmpGitRepo('berry-w13-01-02-');
+    writeFileSync(join(ws, 't.test.mjs'), 'export {};\n');
+    const store = SqliteStateStore.open({ dbPath: ':memory:' });
+    bucket.state.stores.set(ws, store);
+    bucket.state.latchSessionRun('s-w13', 'run-w13', ws, 3);
+    store.createRun({ runId: 'run-w13', workspaceRoot: ws, ownerSessionId: 's-w13', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'PAUSED', originalObjective: 'W13', baseCommitSha: '0'.repeat(40) });
+    store.updateRunFields('run-w13', { ultracodeClarified: true, remediationRounds: 2 });
+    store.upsertRequirements('run-w13', [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'R1', revisionIntroduced: 1 }]);
+    store.upsertUnits('run-w13', [
+      { unitId: 'S-1', parentId: null, kind: 'slice', seq: 1, wave: 1, isSketch: false, title: 'S1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: [], retryRung: 0, status: 'pending', commitSha: null },
+      { unitId: 'S-2', parentId: null, kind: 'slice', seq: 2, wave: 1, isSketch: true, title: 'S2', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: [], retryRung: 0, status: 'sketch', commitSha: null },
+    ]);
+    store.upsertOracles('run-w13', [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null }]);
+
+    // Register paired agent+session entries + multi-hop grandchildren (grandchild -> child session -> root)
+    bucket.state.childToRootSession.set('ag-c1', 's-w13');
+    bucket.state.childToRootSession.set('sess-c1', 's-w13');
+    bucket.state.childAgentToSession.set('ag-c1', 'sess-c1');
+    bucket.state.childPolicies.set('ag-c1', 'r1_r4');
+    bucket.state.childPolicies.set('sess-c1', 'r1_r4');
+    bucket.state.childToRootSession.set('ag-gc1', 'sess-c1');
+    bucket.state.childToRootSession.set('sess-gc1', 'sess-c1');
+    bucket.state.childAgentToSession.set('ag-gc1', 'sess-gc1');
+    bucket.state.childPolicies.set('ag-gc1', 'readonly');
+    bucket.state.childPolicies.set('sess-gc1', 'readonly');
+    bucket.state.childToRootSession.set('sess-gc-fail', 'sess-c1'); // only sessionId tracked; resolved via agents.bySession
+    bucket.state.childPolicies.set('ag-gc-fail', 'readonly');
+    bucket.state.childPolicies.set('sess-gc-fail', 'readonly');
+
+    const callTool = async (toolName: string, args: Record<string, unknown>) => {
+      const def = host.registeredTools.find((t) => t.name === toolName)!;
+      const res = await def.execute(args, { token: 't', name: toolName, arguments: args, sessionId: 's-w13', agent: { id: 'a-main', sessionId: 's-w13', workspaceRoot: ws } });
+      return { isError: Boolean(res.isError), body: JSON.parse(String(res.content)) as Record<string, unknown> };
+    };
+
+    // 1) Recover PAUSED(remediationRounds=2) via cross-slice amend: stays SCOPING, resets rounds=0, 0 rem-* units, cancels unique agent IDs once
+    bucket.state.issueHumanAmendToken('run-w13', 'recover paused run');
+    const r1 = await callTool('berry_plan', {
+      action: 'amend', newObjective: 'Recovered objective', supersededReqIds: [],
+      addedReqs: [{ reqId: 'AMD-W13', kind: 'AMD', statement: 'Added during recovery' }],
+      impactedUnitIds: ['S-1', 'S-2'],
+    });
+    expect(r1.isError).toBe(false);
+    expect(r1.body).toMatchObject({ ok: true, state: 'SCOPING', cancelledSubagents: 2, a3Verdict: 'REMEDIATION_REQUIRED' });
+    expect(store.runInShortTx((tx) => tx.getRun('run-w13'))).toMatchObject({ state: 'SCOPING', remediationRounds: 0 });
+    expect(store.runInShortTx((tx) => tx.listUnits('run-w13')).filter((u) => u.unitId.startsWith('rem-'))).toHaveLength(0);
+    // W13-02: sub.cancel called once per unique agentId (never sessionIds)
+    expect(cancelled.map((c) => c.id)).toEqual(['ag-c1', 'ag-gc1', 'ag-gc-fail']);
+    expect(bucket.state.childToRootSession.has('ag-c1')).toBe(false);
+    expect(bucket.state.childToRootSession.has('sess-c1')).toBe(false);
+    expect(bucket.state.childPolicies.has('ag-gc1')).toBe(false);
+    expect(bucket.state.childPolicies.has('sess-gc1')).toBe(false);
+    // Surviving failed-cancel grandchild retains guard chain to rootSession despite parent deletion
+    expect(bucket.state.resolveRootSession('sess-gc-fail')).toBe('s-w13');
+    expect(bucket.state.childPolicies.get('ag-gc-fail')).toBe('readonly');
+    expect(bucket.state.childPolicies.get('sess-gc-fail')).toBe('readonly');
+
+    // 2) W13-01: A3 failure (SHELL_WORKFLOW_REJECTED) propagates ok: false + errorCode instead of silently returning ok
+    failA3 = true;
+    bucket.state.issueHumanAmendToken('run-w13', 'a3 failure propagation');
+    const r2 = await callTool('berry_plan', {
+      action: 'amend', newObjective: 'A3 shell fail', supersededReqIds: [], addedReqs: [], impactedUnitIds: ['S-1', 'S-2'],
+    });
+    expect(r2.isError).toBe(true);
+    expect(r2.body).toMatchObject({ ok: false, code: 'SHELL_WORKFLOW_REJECTED' });
+  });
 });

@@ -298,7 +298,7 @@ export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBrid
     const rootSession = resolveChildRootSession(ctx, wiredDeps.state, child);
     if (!rootSession) return;
     wiredDeps.state.childToRootSession.set(child.id, rootSession);
-    if (child.sessionId && child.sessionId !== child.id) wiredDeps.state.childToRootSession.set(child.sessionId, rootSession);
+    if (child.sessionId) { wiredDeps.state.childAgentToSession.set(child.id, child.sessionId); if (child.sessionId !== child.id) wiredDeps.state.childToRootSession.set(child.sessionId, rootSession); }
     const existing = wiredDeps.state.childPolicies.get(child.id) ?? (child.sessionId ? wiredDeps.state.childPolicies.get(child.sessionId) : undefined);
     const inherited = existing ?? (child.parentId && wiredDeps.state.childPolicies.get(child.parentId) === 'readonly' ? 'readonly' : 'r1_r4');
     wiredDeps.state.childPolicies.set(child.id, inherited);

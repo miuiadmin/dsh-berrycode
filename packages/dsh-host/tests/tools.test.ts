@@ -1444,4 +1444,87 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect(parseBody(res)).toMatchObject({ ok: true, state: 'SCOPING', cancelledSubagents: 2, a3Verdict: 'CONTINUE' });
     expect(seen).toEqual([{ impactedUnitIds: ['U-1a', 'U-1b', 'S-2'], affectedSlices: 2 }]);
   });
+
+  it('W13-03: refine_sketch blocks tied-seq and multi-wave sketches until preceding non-sketch and earlier tied-seq sketches finish', async () => {
+    const h = setupHarness({ tier: 3 });
+    writeFileSync(join(h.workspaceRoot, 'w1303.test.mjs'), 'export {};\n');
+    await h.call('berry_plan', { action: 'preflight' });
+    await h.call('berry_plan', { action: 'record_clarification', items: [] });
+    h.store.upsertRequirements(h.runId, [
+      { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'R1', revisionIntroduced: 1 },
+      { reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'R2', revisionIntroduced: 1 },
+      { reqId: 'REQ-3', kind: 'REQ', status: 'active', statement: 'R3', revisionIntroduced: 1 },
+    ]);
+    h.store.upsertUnits(h.runId, [
+      { unitId: 'S-1', parentId: null, kind: 'slice', seq: 1, wave: 1, isSketch: false, title: 'S1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: [], retryRung: 0, status: 'verifying', commitSha: null },
+      { unitId: 'S-2', parentId: null, kind: 'slice', seq: 1, wave: 2, isSketch: true, title: 'S2', reqIds: ['REQ-2'], dependsOn: [], allowedWriteGlobs: [], retryRung: 0, status: 'sketch', commitSha: null },
+      { unitId: 'S-3', parentId: null, kind: 'slice', seq: 1, wave: 2, isSketch: true, title: 'S3', reqIds: ['REQ-3'], dependsOn: [], allowedWriteGlobs: [], retryRung: 0, status: 'sketch', commitSha: null },
+    ]);
+    h.store.upsertOracles(h.runId, [
+      { oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2', 'REQ-3'], kind: 'unit', argv: ['node', '--test', 'w1303.test.mjs'], lockedTestPaths: ['w1303.test.mjs'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+    ]);
+
+    // S-1 (non-sketch, seq=1, wave=1, verifying) must block S-2 (sketch, seq=1, wave=2)
+    const blk1 = await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', reqIds: ['REQ-2'], tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'] }] });
+    expect(blk1.isError).toBe(true);
+    expect(parseBody(blk1).detail).toContain('S-1');
+
+    // Mark S-1 done; S-3 (tied seq=1, wave=2) must still be blocked by earlier sketch S-2 (unitId S-2 < S-3)
+    const s1 = h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'S-1')!;
+    h.store.upsertUnits(h.runId, [{ ...s1, status: 'done' }]);
+    const blk2 = await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-3', reqIds: ['REQ-3'], tasks: [{ unitId: 'U-3', reqIds: ['REQ-3'] }] });
+    expect(blk2.isError).toBe(true);
+    expect(parseBody(blk2).detail).toContain('S-2');
+
+    // Refining S-2 now succeeds
+    const ok2 = await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', reqIds: ['REQ-2'], tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'] }] });
+    expect(ok2.isError).toBe(false);
+  });
+
+  it('W13-04: clears lastFailureSig & mem.failSigs on done/lock_plan and prefers hydrated DB null over stale mem.failSigs', async () => {
+    let shouldFail = true;
+    const h = setupHarness({ tier: 2 });
+    writeFileSync(join(h.workspaceRoot, 'w1304.test.mjs'), 'export {};\n');
+    h.service.registerVerifier({
+      id: 'v-w1304',
+      verify: async (inp) => ({
+        ok: !shouldFail, oracleId: inp.oracleId, kind: inp.kind, exitCode: shouldFail ? 1 : 0, durationMs: 1,
+        passedCount: shouldFail ? 0 : 1, failedCount: shouldFail ? 1 : 0, skippedCount: 0,
+        v8DiffCoverage: 1, coveredPaths: ['src/a.ts'], summary: shouldFail ? 'boom' : 'ok',
+        ...(shouldFail ? { errorCode: 'ORACLE_FAILED' as const, failureCategory: 'DETERMINISTIC_CODE_DEFECT' as const } : {}),
+      }),
+    });
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }],
+      units: [
+        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-1'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'w1304.test.mjs'], lockedTestPaths: ['w1304.test.mjs'] }],
+    })).isError).toBe(false);
+
+    // 1) Fail U-1 once -> R0 -> R1, then pass -> done clears DB lastFailureSig and mem.failSigs
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    expect(parseBody(await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }))).toMatchObject({ decision: 'RETRY_SAME_CONTEXT', retryRung: 1 });
+    shouldFail = false;
+    expect(parseBody(await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }))).toMatchObject({ ok: true, unitStatus: 'done' });
+    expect(h.store.runInShortTx((tx) => tx.listUnits(h.runId))[0]?.lastFailureSig).toBeNull();
+
+    // 2) Amend + lock_plan resets U-1 to R0; same failure must enter R1 (RETRY_SAME_CONTEXT), not jump to R2
+    h.state.issueHumanAmendToken(h.runId, 'replan U-1');
+    expect((await h.call('berry_plan', { action: 'amend', newObjective: 'Replan', supersededReqIds: [], addedReqs: [], impactedUnitIds: ['U-1'] })).isError).toBe(false);
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      units: [{ unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] }],
+    })).isError).toBe(false);
+    shouldFail = true;
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    expect(parseBody(await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }))).toMatchObject({ decision: 'RETRY_SAME_CONTEXT', retryRung: 1 });
+
+    // 3) Direct DB reset (retryRung=0, lastFailureSig=null) while mem.failSigs still holds old sig -> hydrated DB null wins (R0 -> R1)
+    const u1 = h.store.runInShortTx((tx) => tx.listUnits(h.runId))[0]!;
+    h.store.upsertUnits(h.runId, [{ ...u1, retryRung: 0, lastFailureSig: null, status: 'in_progress' }]);
+    expect(parseBody(await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }))).toMatchObject({ decision: 'RETRY_SAME_CONTEXT', retryRung: 1 });
+  });
 });

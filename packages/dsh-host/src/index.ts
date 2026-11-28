@@ -140,16 +140,34 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const sub = probeSubagentsService(ctx, resolved);
         let cancelledSubagents = 0;
         if (rootSession && sub?.cancel) {
-          for (const [childId, parentRoot] of [...state.childToRootSession.entries()]) {
-            if (parentRoot !== rootSession) continue;
-            try { await sub.cancel(childId, 'superseded_by_amendment'); cancelledSubagents += 1; state.childToRootSession.delete(childId); state.childPolicies.delete(childId); } catch { /* ignore */ }
+          const descKeys = [...state.childToRootSession.keys()].filter((k) => k !== rootSession && state.resolveRootSession(k) === rootSession);
+          const agentsSvc = ctx.agents ?? ctx.get?.('agents');
+          const agentToSess = new Map<string, string>(state.childAgentToSession), sessToAgent = new Map<string, string>();
+          for (const [aid, sid] of agentToSess) sessToAgent.set(sid, aid);
+          for (const a of [...(agentsSvc?.list?.() ?? []), ...(sub.list?.(resolved?.id) ?? []), ...(resolved?.id ? (sub.list?.() ?? []) : [])]) if (a?.id && a.sessionId) { agentToSess.set(a.id, a.sessionId); sessToAgent.set(a.sessionId, a.id); }
+          const targets = new Map<string, Set<string>>();
+          for (const k of descKeys) {
+            const bySess = !agentToSess.has(k) && !sessToAgent.has(k) ? agentsSvc?.bySession?.(k) : undefined;
+            const byId = !agentToSess.has(k) && !sessToAgent.has(k) && !bySess ? agentsSvc?.get?.(k) : undefined;
+            const aid = agentToSess.has(k) ? k : (sessToAgent.get(k) ?? bySess?.id ?? k);
+            if (!aid || aid === resolved?.id) continue;
+            const keys = targets.get(aid) ?? new Set<string>();
+            keys.add(aid); keys.add(k);
+            const paired = agentToSess.get(aid) ?? byId?.sessionId;
+            if (paired) keys.add(paired);
+            targets.set(aid, keys);
           }
+          for (const [aid, keys] of targets) {
+            try { await sub.cancel(aid, 'superseded_by_amendment'); cancelledSubagents += 1; state.childAgentToSession.delete(aid); for (const k of keys) if (k !== rootSession) { state.childToRootSession.delete(k); state.childPolicies.delete(k); } } catch { /* keep live guard entries */ }
+          }
+          for (const k of descKeys) if (state.childToRootSession.has(k) && state.resolveRootSession(k) !== rootSession) state.childToRootSession.set(k, rootSession);
         }
         const catalog = state.reuseCatalogs.get(runId);
         const a3 = (entry?.[1].tier ?? 0) >= 3
           ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'amendment', affectedSlices, ...(resolved ? { agent: resolved } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
           : undefined;
         if (rootSession) emitProjectionUpdate(ctx, rootSession, service.getActiveRunSummary(rootSession));
+        if (a3 && !a3.ok) return { ok: false, cancelledSubagents, a3Verdict: a3.verdict, errorCode: a3.errorCode, detail: a3.detail };
         return { cancelledSubagents, ...(a3 ? { a3Verdict: a3.verdict } : {}) };
       },
       onUnitVerified: (_runId, _unitId, workspaceRoot, changedPaths) => {

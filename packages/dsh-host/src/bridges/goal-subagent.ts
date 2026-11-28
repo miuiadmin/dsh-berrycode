@@ -54,6 +54,7 @@ function registerChildActivation(state: BerrycodeRuntimeState, activation: unkno
   const nested = rec && typeof rec.agent === 'object' && rec.agent !== null ? (rec.agent as Record<string, unknown>) : null;
   const childId = pickStr(activation) ?? pickStr(rec?.agentId) ?? pickStr(rec?.id) ?? pickStr(nested?.id);
   const childSessionId = pickStr(rec?.sessionId) ?? pickStr(nested?.sessionId);
+  if (childId && childSessionId) state.childAgentToSession.set(childId, childSessionId);
   for (const id of new Set([childId, childSessionId].filter((v): v is string => v !== null))) {
     state.childPolicies.set(id, policy);
     if (rootSession) state.childToRootSession.set(id, rootSession);

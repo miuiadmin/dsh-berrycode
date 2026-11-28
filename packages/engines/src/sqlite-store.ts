@@ -282,7 +282,7 @@ export class SqliteStateStore implements StateStorePort {
       if (!run) throw new Error(`Run not found: ${input.runId}`);
       const now = this.#now();
       const objectiveRevision = run.objectiveRevision + 1;
-      this.#db.prepare('UPDATE runs SET objective_revision=?,current_objective=?,updated_at=? WHERE run_id=?').run(objectiveRevision, input.newObjective, now, input.runId);
+      this.#db.prepare('UPDATE runs SET objective_revision=?,current_objective=?,remediation_rounds=0,updated_at=? WHERE run_id=?').run(objectiveRevision, input.newObjective, now, input.runId);
       const retiredReqIds: string[] = [];
       const supStmt = this.#db.prepare("UPDATE requirements SET status='superseded' WHERE run_id=? AND req_id=? AND status!='superseded'");
       for (const reqId of input.supersededReqIds) if (Number(supStmt.run(input.runId, reqId).changes) > 0) retiredReqIds.push(reqId);

@@ -75,6 +75,7 @@ node examples/run-extensions-demo.mjs
 node examples/run-crash-recovery-demo.mjs
 node examples/run-monorepo-demo.mjs
 node examples/run-security-gauntlet-demo.mjs
+node examples/run-amend-flaky-demo.mjs
 
 # 或一键顺序运行全部示例
 pnpm run demo:all
@@ -85,6 +86,7 @@ pnpm run demo:all
 - [`examples/run-crash-recovery-demo.mjs`](./examples/run-crash-recovery-demo.mjs)：演示 T3 UltraCode 在 `EXECUTING` 期遭遇 `SIGKILL` 崩溃后的无损取证恢复——清理过期 `.git/index.lock`、创建 `refs/berrycode/crash/...` 且不移动 `HEAD`、保留人类 WIP 文件、还原受管文件并输出 ≤ 1,536 B 脱敏 `RecoveryBriefing`，随后经 `/berry review` 拦截 `as any` 缺陷、完成修复验证与 P1–P4 结案并导出 `IDLE` 后 JSON 战报。
 - [`examples/run-monorepo-demo.mjs`](./examples/run-monorepo-demo.mjs)：演示三包 Monorepo（`packages/shared`、`packages/billing`、`packages/gateway`）架构治理与跨包波纹失效——Wave 0 `.berrycode/arch-manifest.yaml` 拦截向上非法导入并自愈入库 L1 Living Reuse Catalog、`ContextPrewarmerEngine.buildSubagentPack`（≤ 2,200 B）预热下游 `packages/billing`、修改共享原语经 `dep_index` 自动标脏 `orc-billing`（`stale_by_ripple`）并拦截提前 `close`、重跑复证后结案，最后经编译态 CLI `check` 与 `export --curia` 产出并通过真 `check-docs.mjs --strict` 校验。
 - `examples/run-security-gauntlet-demo.mjs`：端到端演示安全防线与红线拦截闯关验证。
+- [`examples/run-amend-flaky-demo.mjs`](./examples/run-amend-flaky-demo.mjs)：演示运行期 `/berry amend` 人类独占修订（含 A3 `amendment` 门禁、取消在途子代理与物理清理 `dep_index`）、2 探针 Flaky 鉴伪（`SUSPECTED_FLAKE` 不耗 `retry_rung` 隔离记债对比 `FLAKY_REGRESSION` 触发 `FIX_RACE`）、HMR 重启跨会话恢复 `last_failure_sig` 实现 R0 直跳 R2 派发 `frontier` 正交子代理，以及 `/berry retire-debt <noteId>` 人类授权清债与 P1–P4 结案。
 - `pnpm run demo:all`：按顺序一键执行上述全部可运行示例。
 
 ## 当前阶段

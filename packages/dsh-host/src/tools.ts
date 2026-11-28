@@ -18,7 +18,7 @@ import {
   runArchFitnessCheck, runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane,
   type SqliteStateStore, type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
-import { isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
+import { clearRunGapSignature, isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import type { DshAgent, DshContext, DshToolDefinition, DshToolExecution, DshToolResult } from './dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from './service.js';
 
@@ -27,7 +27,7 @@ export interface ToolHostHooks {
   readonly runAssessmentWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: string; readonly agent?: DshAgent }) => Promise<{ readonly ok: boolean; readonly verdict: AssessVerdict; readonly workflowId: string; readonly paused?: boolean; readonly pauseReason?: PauseReason; readonly remediationTasks?: readonly unknown[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
   readonly dispatchR2Subagent?: (args: { readonly runId: string; readonly unitId: string; readonly touchedPaths: readonly string[]; readonly failureSummary: string; readonly agent?: DshAgent }) => Promise<{ readonly dispatched: boolean; readonly selection?: string }>;
   readonly onSliceRefined?: (runId: string, sliceId: string) => void;
-  readonly onAmended?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly impactedUnitIds: readonly string[]; readonly affectedSlices: number; readonly agent?: DshAgent }) => Promise<{ readonly cancelledSubagents: number; readonly a3Verdict?: AssessVerdict }>;
+  readonly onAmended?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly impactedUnitIds: readonly string[]; readonly affectedSlices: number; readonly agent?: DshAgent }) => Promise<{ readonly ok?: boolean; readonly cancelledSubagents: number; readonly a3Verdict?: AssessVerdict; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
   readonly onUnitVerified?: (runId: string, unitId: string, workspaceRoot: string, changedPaths?: readonly string[]) => Promise<void> | void;
   readonly onRunClosed?: (runId: string) => void;
   readonly runAnalyzers?: boolean;
@@ -230,7 +230,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     if (reqs.length > 0) store.upsertRequirements(run.runId, reqs);
     if (units.length > 0) store.upsertUnits(run.runId, units);
     if (oracles.length > 0) store.upsertOracles(run.runId, oracles);
-    for (const u of units) if (u.isSketch) mem.sketchReqIds.set(`${run.runId}:${u.unitId}`, [...u.reqIds]);
+    for (const u of units) { mem.failSigs.delete(`${run.runId}:${u.unitId}`); if (u.isSketch) mem.sketchReqIds.set(`${run.runId}:${u.unitId}`, [...u.reqIds]); }
     applyTr(store, run.runId, tr, { sliceId: asStr(args.sliceId) || null }); state.turnStopInterventions.delete(run.runId);
     return okRes({ action, runId: run.runId, state: tr.to, reqsUpserted: reqs.length, unitsUpserted: units.length, oraclesUpserted: oracles.length });
   }
@@ -238,7 +238,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     if (run.state !== 'SCOPING') return errRes('GUARD_BLOCKED', `refine_sketch requires SCOPING state (current: ${run.state})`);
     const sliceId = asStr(args.sliceId); const slice = rc.units.find((u) => u.unitId === sliceId && u.kind === 'slice' && u.isSketch);
     if (!slice) return errRes('GUARD_BLOCKED', `Sketch slice ${sliceId || '(empty)'} not found`);
-    const prevSlice = run.tier >= 3 ? rc.units.find((u) => u.kind === 'slice' && u.seq < slice.seq && u.status !== 'done' && u.status !== 'retired') : undefined;
+    const prevSlice = run.tier >= 3 ? rc.units.find((u) => u.kind === 'slice' && u.unitId !== slice.unitId && u.status !== 'done' && u.status !== 'retired' && (!u.isSketch || u.seq < slice.seq || (u.seq === slice.seq && (u.wave < slice.wave || (u.wave === slice.wave && u.unitId < slice.unitId))))) : undefined;
     if (prevSlice) return errRes('GUARD_BLOCKED', `Preceding slice ${prevSlice.unitId} must pass A1 slice_closeout before refining ${sliceId}`);
     const tasks = parseUnits(args.tasks, run.objectiveRevision, sliceId, 'task').map((t) => ({ ...t, isSketch: false }));
     if (tasks.length === 0) return errRes('GUARD_BLOCKED', `refine_sketch requires non-empty tasks for slice ${sliceId}`);
@@ -271,10 +271,13 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     const addedReqs = parseReqs(args.addedReqs, run.objectiveRevision + 1).map(({ reqId, kind, statement, forbiddenGlobs }) => ({ reqId, kind, statement, ...(forbiddenGlobs ? { forbiddenGlobs } : {}) }));
     const impactedUnitIds = asArr(args.impactedUnitIds);
     const reconciled = store.reconcileAmendment({ runId: run.runId, newObjective: asStr(args.newObjective) || run.currentObjective, supersededReqIds: asArr(args.supersededReqIds), addedReqs, impactedUnitIds });
+    clearRunGapSignature(state, run.runId);
     if (tr?.ok) applyTr(store, run.runId, tr);
     const affectedSlices = new Set(impactedUnitIds.map((id) => rc.units.find((u) => u.unitId === id)?.parentId ?? id)).size;
     const amended = hooks?.onAmended ? await hooks.onAmended({ runId: run.runId, workspaceRoot: binding.workspaceRoot, impactedUnitIds, affectedSlices, ...(exec.agent ? { agent: exec.agent } : {}) }) : undefined;
-    return okRes({ action, runId: run.runId, state: loadRun(store, run.runId)?.run.state ?? 'SCOPING', ...reconciled, ...(amended ? { cancelledSubagents: amended.cancelledSubagents, ...(amended.a3Verdict ? { a3Verdict: amended.a3Verdict } : {}) } : {}) });
+    const nextState = loadRun(store, run.runId)?.run.state ?? 'SCOPING';
+    if (amended?.ok === false) return errRes(amended.errorCode ?? 'SHELL_WORKFLOW_REJECTED', amended.detail ?? 'Amendment assessment rejected', { action, runId: run.runId, state: nextState, ...reconciled, cancelledSubagents: amended.cancelledSubagents, ...(amended.a3Verdict ? { a3Verdict: amended.a3Verdict } : {}) });
+    return okRes({ action, runId: run.runId, state: nextState, ...reconciled, ...(amended ? { cancelledSubagents: amended.cancelledSubagents, ...(amended.a3Verdict ? { a3Verdict: amended.a3Verdict } : {}) } : {}) });
   }
   return errRes('GUARD_BLOCKED', `Unknown berry_plan action: ${action}`);
 }
@@ -352,7 +355,8 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     const { failCode, failCat, failDetail, failedOracleId, receipts, changedPaths: verPaths, isGitRepo } = await runVerification(args, rc, unit, service, mem, hooks);
     const post = loadRun(store, run.runId)!;
     if (!failCode) {
-      const doneUnit: UpsertUnitInput = { ...unit, status: 'done', commitSha: asStr(args.commitSha) || unit.commitSha };
+      const doneUnit: UpsertUnitInput = { ...unit, status: 'done', lastFailureSig: null, commitSha: asStr(args.commitSha) || unit.commitSha };
+      mem.failSigs.delete(`${run.runId}:${unitId}`);
       const patches: UpsertUnitInput[] = [doneUnit]; let sliceCloseoutRequired: string | undefined;
       if (unit.parentId) {
         const parent = post.units.find((u) => u.unitId === unit.parentId && u.kind === 'slice' && !u.isSketch);
@@ -385,7 +389,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
       return errRes('CONTROL_PLANE_TAMPERED', failDetail, { state: 'PAUSED', receipts });
     }
     const c = mem.ladder.get(run.runId) ?? { infraRetries: 0, flakeIsolations: 0 };
-    const fk = `${run.runId}:${unitId}`, sig = sha256Hex(`${unitId}:${failCode}:${failDetail}`), prevSig = mem.failSigs.get(fk) ?? unit.lastFailureSig ?? null;
+    const fk = `${run.runId}:${unitId}`, sig = sha256Hex(`${unitId}:${failCode}:${failDetail}`), prevSig = unit.lastFailureSig !== undefined ? unit.lastFailureSig : (mem.failSigs.get(fk) ?? null);
     const ladder = reduceFailureRung({ retryRung: unit.retryRung, infraRetries: c.infraRetries, flakeIsolations: c.flakeIsolations }, failCat, { sameFailureSignature: prevSig === sig });
     mem.ladder.set(run.runId, { infraRetries: ladder.next.infraRetries, flakeIsolations: ladder.next.flakeIsolations }); mem.failSigs.set(fk, sig);
     if (ladder.decision === 'BREAKER') {

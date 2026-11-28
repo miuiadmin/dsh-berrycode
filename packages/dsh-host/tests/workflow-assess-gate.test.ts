@@ -1211,4 +1211,72 @@ describe('cross-round remediation breaker', () => {
     expect(remAll[1]?.reqIds).toEqual(['REQ-1', 'NG-1']);
     expect(remAll[2]?.reqIds).toEqual(['REQ-1', 'NG-1']);
   });
+
+  it('W13-01: treats amendment checkpoint in SCOPING as advisory (no round bump, no pause, no rem-* units) and clears gap signature on amend', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runId: 'run-w1301', runState: 'VERIFYING' });
+    const runMockAssess = async (checkpoint: 'final_100pct' | 'amendment', affectedSlices = 0) => {
+      let emit!: (ev: DshSessionEvent) => void;
+      const host = createMockHost({
+        workflowEngine: {
+          start: async () => {
+            emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+            emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+            return {
+              id: `wf-w1301-${checkpoint}-${Math.random().toString(36).slice(2, 6)}`, agentsStarted: 2,
+              result: Promise.resolve({
+                verdict: 'REMEDIATION_REQUIRED',
+                requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: 'same gap' }],
+                remediationTasks: [{ title: 'Fix REQ-1', reqIds: ['REQ-1'] }],
+              }),
+            };
+          },
+        },
+      });
+      emit = host.emitSessionEvent;
+      return runHostAssessmentWorkflow(host.ctx, { state, store, maxRemediationRounds: 2 }, { runId, workspaceRoot: repo, checkpoint, affectedSlices });
+    };
+
+    // Trip a real VERIFYING remediation round (round=1, records gapSignature)
+    const r1 = await runMockAssess('final_100pct');
+    expect(r1.ok && r1.verdict === 'REMEDIATION_REQUIRED' && r1.remediationRounds === 1).toBe(true);
+    const remCountBefore = store.runInShortTx((tx) => tx.listUnits(runId)).filter((u) => u.unitId.startsWith('rem-')).length;
+    expect(remCountBefore).toBe(1);
+
+    // Move to SCOPING at round=1 (nextRounds would hit maxRounds=2 AND duplicateGap would match)
+    store.runInShortTx((tx) => tx.updateRunState(runId, 'SCOPING', null));
+    const adv = await runMockAssess('amendment', 2);
+    expect(adv.ok).toBe(true);
+    if (adv.ok) {
+      expect(adv.verdict).toBe('REMEDIATION_REQUIRED');
+      expect(adv.paused).toBe(false);
+      expect(adv.remediationRounds).toBe(1);
+      expect(adv.remediationTasks).toHaveLength(1);
+    }
+    expect(store.runInShortTx((tx) => tx.getRun(runId))).toMatchObject({ state: 'SCOPING', remediationRounds: 1 });
+    expect(store.runInShortTx((tx) => tx.listUnits(runId)).filter((u) => u.unitId.startsWith('rem-'))).toHaveLength(remCountBefore);
+
+    // Human-authorized reconcileAmendment resets remediationRounds=0 and clears gap signature history
+    store.reconcileAmendment({ runId, newObjective: 'Amended obj', supersededReqIds: [], addedReqs: [], impactedUnitIds: [] });
+    const freshState = createState(); // force SQLite event fallback path
+    store.runInShortTx((tx) => tx.updateRunState(runId, 'VERIFYING', null));
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.remediationRounds).toBe(0);
+    let emit2!: (ev: DshSessionEvent) => void;
+    const host2 = createMockHost({
+      workflowEngine: {
+        start: async () => {
+          emit2({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+          emit2({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+          return {
+            id: 'wf-w1301-post-amend', agentsStarted: 2,
+            result: Promise.resolve({ verdict: 'REMEDIATION_REQUIRED', requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: 'same gap' }], remediationTasks: [{ title: 'Fix', reqIds: ['REQ-1'] }] }),
+          };
+        },
+      },
+    });
+    emit2 = host2.emitSessionEvent;
+    const postAmend = await runHostAssessmentWorkflow(host2.ctx, { state: freshState, store, maxRemediationRounds: 2 }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(postAmend.ok && postAmend.paused === false && postAmend.remediationRounds === 1).toBe(true);
+  });
 });

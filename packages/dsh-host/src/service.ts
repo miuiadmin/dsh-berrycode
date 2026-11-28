@@ -41,6 +41,7 @@ export function latchedToolsForTier(tier: RunTier): readonly string[] {
 export class BerrycodeRuntimeState {
   readonly sessionToRun = new Map<string, SessionRunBinding>();
   readonly childToRootSession = new Map<string, string>();
+  readonly childAgentToSession = new Map<string, string>();
   readonly childPolicies = new Map<string, ChildGuardPolicy>();
   readonly pendingHumanAmendTokens = new Map<string, HumanAmendToken>();
   readonly pendingHumanDebtTokens = new Map<string, Set<string>>();
