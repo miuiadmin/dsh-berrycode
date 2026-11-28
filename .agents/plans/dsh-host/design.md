@@ -45,7 +45,8 @@ Version: 1.1.0
   - `action: 'close'`：`{ finalSummary }`，由宿主实算 `checkHostGuards` 与 `evaluateDebtLedger`（核验活跃 `debt` 台账的 `dueAt` 与 `maxFileLoc`，到期或超限自动升级为 `status = 'upgrade_due'` 并使 `I5` 失败阻断关单），校验五大不变量 + T3 四重物理证明全绿，否则返回 `isError: true` 与精确欠账清单。
 - **`berry_recall`**（仅 T3 锁存）：
   - `action: 'search'`：`{ query, scopePath?, maxBytes? }`（默认 ≤ 1,536 B）；
-  - `action: 'record_debt'`：`{ scopePath, title, summary, ceiling, dueAt?, maxFileLoc?, upgradePlan }`。
+  - `action: 'record_debt'`：`{ scopePath, title, summary, ceiling, dueAt?, maxFileLoc?, upgradePlan }`；
+  - `action: 'retire_debt'`：`{ noteId }`，校验对应 `debt` 台账存在且满足 `maxFileLoc` 上限（超限返回 `GUARD_BLOCKED`），将台账置为 `status = 'retired'` 并记录检查点事件。
 - **统一错误码表（`BerryErrorCode`）**：`INVALID_TRANSITION` | `GUARD_BLOCKED` | `RUN_LOCKED_BY_OTHER_SESSION` | `FIREWALL_BLOCKED` | `ORACLE_FAILED` | `ZERO_TESTS_EXECUTED` | `ULTRACODE_ASSESSMENT_REQUIRED` | `SHELL_WORKFLOW_REJECTED` | `REMEDIATION_LIMIT_REACHED` | `CONTROL_PLANE_TAMPERED` | `BACKGROUND_JOB_ACTIVE` | `WORKSPACE_MUTATED_DURING_VERIFY` | `INFRA_UNHEALTHY` | `FLAKY_STORM_EXCEEDED` | `SCHEMA_VERSION_TOO_NEW` | `UNCLOSED_RUN_STALL` | `BUDGET_EXCEEDED` | `AMENDMENT_CONFLICT`。
 
 ### 3. DSH `0.2.2-rc.5` 实测能力探测与单一计量订阅（`capabilities.ts`）

@@ -728,4 +728,93 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     expect(gitReview.diffGuardOk).toBe(false);
     expect(gitReview.findings.some((f) => f.source === 'diff-guard' && f.path === 'src/untracked.ts')).toBe(true);
   });
+
+  it('W10-01: onResume excludes gitignored (!) and rename-origin (R_ORIG) paths under ./ wildcard globs without deleting ignored files or falsely escalating A4', async () => {
+    const repo = makeTmpGitRepo('berry-w1001-');
+    const dshHome = mkdtempSync(join(tmpdir(), 'berry-w1001-home-'));
+    tempDirs.push(dshHome);
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, '.gitignore'), 'src/.env.local\n');
+    writeFileSync(join(repo, 'src/a.ts'), 'export const a = 1;\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    let wfStarted = 0;
+    const host = createMockDshHost({ extraServices: { workflowEngine: { start: vi.fn(async () => { wfStarted += 1; return { id: 'wf-unexpected', agentsStarted: 2, result: Promise.resolve({}) }; }) } } });
+    apply(host.ctx, { dshHome });
+    const bucket = acquireRetainedState(name);
+    const berryCmd = host.registeredCommandDefs.find((c) => c.name === 'berry') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+    const ultraCmd = host.registeredCommandDefs.find((c) => c.name === 'ultracode') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+    await ultraCmd.execute({ sessionId: 'sess-w1001', workspaceRoot: repo }, 'Ignored preservation');
+    const binding = bucket.state.sessionToRun.get('sess-w1001')!;
+    const store = bucket.state.stores.get(repo)!;
+    store.upsertRequirements(binding.runId, [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'A', revisionIntroduced: 1 }]);
+    store.upsertUnits(binding.runId, [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Edit src', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['./src/**'], retryRung: 0, status: 'in_progress', commitSha: null }]);
+    store.upsertOracles(binding.runId, [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '-e', '1'], proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0 }]);
+    store.updateRunFields(binding.runId, { state: 'EXECUTING', activeUnitId: 'U-1' });
+
+    // Create gitignored file under ./src/** and pause/resume: must NOT be deleted and must NOT trigger recoveryDrift
+    writeFileSync(join(repo, 'src/.env.local'), 'SECRET=keep-me\n');
+    expect(await berryCmd.execute({ sessionId: 'sess-w1001', workspaceRoot: repo }, 'pause')).toContain('PAUSED');
+    const resumeOut = await berryCmd.execute({ sessionId: 'sess-w1001', workspaceRoot: repo }, 'resume');
+    const payload = JSON.parse(resumeOut.slice(resumeOut.indexOf('\n') + 1)) as { briefing: { restoredPaths: string[] }; assessment: { ok: boolean; mode: string } };
+
+    expect(existsSync(join(repo, 'src/.env.local'))).toBe(true);
+    expect(readFileSync(join(repo, 'src/.env.local'), 'utf8')).toBe('SECRET=keep-me\n');
+    expect(payload.briefing.restoredPaths).toEqual([]);
+    expect(payload.assessment).toMatchObject({ ok: true, mode: 'deterministic_fast_path' });
+    expect(wfStarted).toBe(0);
+
+    // Tracked file under ./src/** (with leading ./) IS restored while gitignored file remains intact
+    execFileSync('git', ['mv', 'src/a.ts', 'src/b.ts'], { cwd: repo, stdio: 'pipe' });
+    expect(await berryCmd.execute({ sessionId: 'sess-w1001', workspaceRoot: repo }, 'pause')).toContain('PAUSED');
+    const resumeOut2 = await berryCmd.execute({ sessionId: 'sess-w1001', workspaceRoot: repo }, 'resume');
+    const payload2 = JSON.parse(resumeOut2.slice(resumeOut2.indexOf('\n') + 1)) as { briefing: { restoredPaths: string[] } };
+    expect(existsSync(join(repo, 'src/.env.local'))).toBe(true);
+    expect(payload2.briefing.restoredPaths).not.toContain('src/.env.local');
+    expect(payload2.briefing.restoredPaths).not.toContain('src/a.ts');
+    expect(payload2.briefing.restoredPaths).toContain('src/b.ts');
+  });
+
+  it('W10-04 & W10-05: preserves billed cost across priced attempt -> unpriced message and re-seeds usageBaselines from SQLite on resume', async () => {
+    const repo = makeTmpGitRepo('berry-w1004-');
+    const dshHome = mkdtempSync(join(tmpdir(), 'berry-w1004-home-'));
+    tempDirs.push(dshHome);
+    writeFileSync(join(repo, 'README.md'), '# init\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    const host = createMockDshHost();
+    apply(host.ctx, { dshHome });
+    const bucket = acquireRetainedState(name);
+    const berryCmd = host.registeredCommandDefs.find((c) => c.name === 'berry') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+    const ultraCmd = host.registeredCommandDefs.find((c) => c.name === 'ultracode') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+    await ultraCmd.execute({ sessionId: 's-w1004', workspaceRoot: repo }, 'Budget monotonicity --budget 5');
+    const binding = bucket.state.sessionToRun.get('s-w1004')!;
+    const store = bucket.state.stores.get(repo)!;
+    store.updateRunFields(binding.runId, { state: 'EXECUTING' });
+
+    // W10-04 keyed: priced attempt (1.2) -> unpriced message must NOT erase 1.2
+    host.emit('session/event', { type: 'assistant/attempt', sessionId: 's-w1004', usage: { uncachedInput: 50, output: 10 }, payload: { messageId: 'm-k1', costUsd: 1.2 } } satisfies DshSessionEvent);
+    host.emit('session/event', { type: 'assistant/message', sessionId: 's-w1004', usage: { uncachedInput: 50, output: 15 }, payload: { messageId: 'm-k1' } } satisfies DshSessionEvent);
+    expect(store.getActiveRun(repo)!.spentUsd).toBeCloseTo(1.2, 6);
+    expect(store.getActiveRun(repo)!.spentTokens).toBe(65);
+
+    // W10-04 anonymous: priced attempt (0.8) -> unpriced message must NOT erase 0.8
+    host.emit('session/event', { type: 'assistant/attempt', sessionId: 's-w1004', usage: { uncachedInput: 20, output: 5 }, payload: { costUsd: 0.8 } } satisfies DshSessionEvent);
+    host.emit('session/event', { type: 'assistant/message', sessionId: 's-w1004', usage: { uncachedInput: 20, output: 10 }, payload: {} } satisfies DshSessionEvent);
+    expect(store.getActiveRun(repo)!.spentUsd).toBeCloseTo(2.0, 6);
+    expect(store.getActiveRun(repo)!.spentTokens).toBe(95);
+
+    // W10-05: Process A pauses, Process B accrues +2.5 USD / +200 tokens in SQLite, Process A resumes and emits +0.6 USD -> 5.1 >= 5.0 -> PAUSED(BUDGET_EXCEEDED)
+    expect(await berryCmd.execute({ sessionId: 's-w1004', workspaceRoot: repo }, 'pause')).toContain('PAUSED');
+    store.updateRunFields(binding.runId, { spentTokens: 295, spentUsd: 4.5 });
+    expect(await berryCmd.execute({ sessionId: 's-w1004', workspaceRoot: repo }, 'resume')).toContain('Resumed run');
+    host.emit('session/event', { type: 'assistant/message', sessionId: 's-w1004', usage: { uncachedInput: 10, output: 5 }, payload: { messageId: 'm-post', costUsd: 0.6 } } satisfies DshSessionEvent);
+    const after = store.getActiveRun(repo)!;
+    expect(after.spentTokens).toBe(310);
+    expect(after.spentUsd).toBeCloseTo(5.1, 6);
+    expect(after.state).toBe('PAUSED');
+    expect(bucket.state.pauseReasons.get(binding.runId)).toBe('BUDGET_EXCEEDED');
+  });
 });

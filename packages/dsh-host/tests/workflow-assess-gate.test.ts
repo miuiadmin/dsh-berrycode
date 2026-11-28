@@ -1160,4 +1160,55 @@ describe('cross-round remediation breaker', () => {
     expect(run2Rem).toHaveLength(1);
     expect(run2Rem[0]?.unitId.startsWith(`rem-${run2}-`)).toBe(true);
   });
+
+  it('W10-06: preserves active NG reqIds of non-proven/stale oracles in remediation units and synthesized fallback while keeping an audited reqId', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runId: 'run-w1006', runState: 'VERIFYING' });
+    store.upsertRequirements(runId, [
+      { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Primary req', revisionIntroduced: 1 },
+      { reqId: 'NG-1', kind: 'NG', status: 'active', statement: 'Do not touch legacy auth', revisionIntroduced: 1 },
+    ]);
+    store.upsertOracles(runId, [
+      { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '-e', '1'], proofStatus: 'proven', dirtyEpoch: 1, provenEpoch: 1, lastExitCode: 0 },
+      { oracleId: 'O-NG', reqIds: ['NG-1'], kind: 'nongoal_guard', argv: ['node', '-e', '1'], proofStatus: 'failed', dirtyEpoch: 1, provenEpoch: null, lastExitCode: 1 },
+    ]);
+
+    const runMockAssess = async (wfId: string, report: Record<string, unknown>) => {
+      let emit!: (ev: DshSessionEvent) => void;
+      const host = createMockHost({
+        workflowEngine: {
+          start: async () => {
+            emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+            emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+            return { id: wfId, agentsStarted: 2, result: Promise.resolve(report) };
+          },
+        },
+      });
+      emit = host.emitSessionEvent;
+      return runHostAssessmentWorkflow(host.ctx, { state, store, maxRemediationRounds: 3 }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    };
+
+    // 1. Synthesized fallback (remTasks: []) when REQ-1 is VERIFIED_100 + O-1 fresh, but O-NG is failed -> fallback includes both REQ-1 and NG-1
+    const fb = await runMockAssess('wf-w1006-fb', { ...makeCleanReport('src/real.ts:2'), remediationTasks: [] });
+    expect(fb.ok && fb.verdict === 'REMEDIATION_REQUIRED').toBe(true);
+    const remFb = store.runInShortTx((tx) => tx.listUnits(runId)).filter((u) => u.unitId.startsWith('rem-'));
+    expect(remFb).toHaveLength(1);
+    expect(remFb[0]?.reqIds).toEqual(['REQ-1', 'NG-1']);
+
+    // 2. Explicit remediationTasks with ['REQ-1', 'NG-1'] and ['NG-1'] alone both retain NG-1 and keep REQ-1 (never detached)
+    const exp = await runMockAssess('wf-w1006-exp', {
+      verdict: 'REMEDIATION_REQUIRED',
+      requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: 'Fix NG guard' }],
+      remediationTasks: [
+        { title: 'Fix paired req and NG', reqIds: ['REQ-1', 'NG-1'] },
+        { title: 'Re-run NG guard only', reqIds: ['NG-1'] },
+      ],
+    });
+    expect(exp.ok && exp.verdict === 'REMEDIATION_REQUIRED').toBe(true);
+    const remAll = store.runInShortTx((tx) => tx.listUnits(runId)).filter((u) => u.unitId.startsWith('rem-'));
+    expect(remAll).toHaveLength(3);
+    expect(remAll[1]?.reqIds).toEqual(['REQ-1', 'NG-1']);
+    expect(remAll[2]?.reqIds).toEqual(['REQ-1', 'NG-1']);
+  });
 });

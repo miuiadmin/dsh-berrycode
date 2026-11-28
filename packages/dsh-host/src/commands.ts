@@ -31,13 +31,13 @@ export interface CommandDeps { readonly state: BerrycodeRuntimeState; readonly s
 export interface CommandResult { readonly ok: boolean; readonly text: string; readonly code?: BerryErrorCode; }
 export type ParsedBerryCommand =
   | { readonly kind: 'start'; readonly tier: 2 | 3; readonly objective: string; readonly budgetUsd: number | null; readonly hours: number | null }
-  | { readonly kind: 'amend'; readonly note: string } | { readonly kind: 'resume'; readonly mode: 'exec' | 'replan' }
+  | { readonly kind: 'amend'; readonly note: string } | { readonly kind: 'retire_debt'; readonly noteId: string } | { readonly kind: 'resume'; readonly mode: 'exec' | 'replan' }
   | { readonly kind: 'rollback'; readonly ref: string | null } | { readonly kind: 'export'; readonly format: 'md' | 'json' | 'curia' }
   | { readonly kind: 'ablate'; readonly mode: 'on' | 'off' | 'toggle' } | { readonly kind: 'invalid'; readonly detail: string }
   | { readonly kind: 'status' | 'pause' | 'cancel' | 'abort' | 'selftest' | 'assess' | 'review' | 'help' };
 
 const DEFAULT_LEASE_MS = 30 * 60 * 1000;
-const USAGE_HELP = 'Usage: /berry <objective> | /berry ultracode <objective> [--budget <usd>] [--hours <n>] | /berry <status|amend|pause|resume [replan]|cancel|abort|rollback [ref]|assess|review|export [--curia|--json]|selftest|ablate [on|off]>';
+const USAGE_HELP = 'Usage: /berry <objective> | /berry ultracode <objective> [--budget <usd>] [--hours <n>] | /berry <status|amend|retire-debt <noteId>|pause|resume [replan]|cancel|abort|rollback [ref]|assess|review|export [--curia|--json]|selftest|ablate [on|off]>';
 const fail = (code: BerryErrorCode, text: string): CommandResult => ({ ok: false, code, text });
 const pauseEventFor = (st: RunState, reason: PauseReason): RunEvent =>
   st === 'SCOPING' ? { type: 'pause_scoping', reason } : st === 'VERIFYING' ? { type: 'breaker_or_redline', reason } : { type: 'pause_or_stop', reason };
@@ -75,6 +75,7 @@ export function parseBerryCommand(input: string): ParsedBerryCommand {
   switch (head) {
     case 'ultracode': case 'marathon': return parseUltracodeArgs(tail);
     case 'amend': return { kind: 'amend', note: tail };
+    case 'retire-debt': return { kind: 'retire_debt', noteId: tail.split(/\s+/)[0] ?? '' };
     case 'status': case 'pause': case 'cancel': case 'abort': case 'selftest': case 'assess': case 'review': case 'help': return { kind: head };
     case 'resume': return { kind: 'resume', mode: tail.toLowerCase().split(/\s+/)[0] === 'replan' ? 'replan' : 'exec' };
     case 'rollback': return { kind: 'rollback', ref: tail || null };
@@ -237,6 +238,13 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     const tok = deps.state.issueHumanAmendToken(run.runId, parsed.note);
     store.runInShortTx((tx) => { tx.appendEvent(run.runId, 'amendment', JSON.stringify({ phase: 'human_authorized', note: parsed.note, issuedAt: tok.issuedAt })); });
     return { ok: true, text: `Human amend token issued for ${run.runId} ("${parsed.note}"). berry_plan(action='amend') is now authorized once.` };
+  }
+  if (parsed.kind === 'retire_debt') {
+    if (!parsed.noteId) return fail('GUARD_BLOCKED', 'Usage: /berry retire-debt <noteId>');
+    if (!store.listLedgerNotes(ws, 'debt').some((n) => n.noteId === parsed.noteId)) return fail('GUARD_BLOCKED', `Debt note ${parsed.noteId} not found`);
+    deps.state.issueHumanDebtRetireToken(run.runId, parsed.noteId);
+    store.runInShortTx((tx) => { tx.appendEvent(run.runId, 'checkpoint', JSON.stringify({ action: 'retire_debt_authorized', noteId: parsed.noteId })); });
+    return { ok: true, text: `Human debt-retire token issued for ${parsed.noteId}. berry_recall(action='retire_debt') is now authorized once.` };
   }
   if (parsed.kind === 'pause' || parsed.kind === 'cancel' || parsed.kind === 'abort') {
     let clean = true;

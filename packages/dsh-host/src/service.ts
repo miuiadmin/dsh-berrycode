@@ -43,6 +43,7 @@ export class BerrycodeRuntimeState {
   readonly childToRootSession = new Map<string, string>();
   readonly childPolicies = new Map<string, ChildGuardPolicy>();
   readonly pendingHumanAmendTokens = new Map<string, HumanAmendToken>();
+  readonly pendingHumanDebtTokens = new Map<string, Set<string>>();
   readonly preflightReceipts = new Map<string, PreflightReceipt>();
   readonly clarificationAnswers = new Map<string, readonly ClarificationAnswer[]>();
   readonly activeBackgroundWriters = new Map<string, Set<string>>();
@@ -68,6 +69,8 @@ export class BerrycodeRuntimeState {
   /** 单次消费人类修订令牌：存在则删除并返回 true，否则返回 false。 */
   consumeHumanAmendToken(runId: string): boolean { return this.pendingHumanAmendTokens.delete(runId); }
   hasHumanAmendToken(runId: string): boolean { return this.pendingHumanAmendTokens.has(runId); }
+  issueHumanDebtRetireToken(runId: string, noteId: string): void { const s = this.pendingHumanDebtTokens.get(runId) ?? new Set<string>(); s.add(noteId); this.pendingHumanDebtTokens.set(runId, s); }
+  consumeHumanDebtRetireToken(runId: string, noteId: string): boolean { return this.pendingHumanDebtTokens.get(runId)?.delete(noteId) ?? false; }
 
   /** 为会话单向锁存 Run 与工具面：显式清除前不可中途改写已锁存工具集。 */
   latchSessionRun(sessionId: string, runId: string, workspaceRoot: string, tier: RunTier): SessionRunBinding {
@@ -85,6 +88,7 @@ export class BerrycodeRuntimeState {
     this.sessionToRun.delete(sessionId);
     if (![...this.sessionToRun.values()].some((b) => b.runId === existing.runId)) {
       this.pendingHumanAmendTokens.delete(existing.runId);
+      this.pendingHumanDebtTokens.delete(existing.runId);
       this.preflightReceipts.delete(existing.runId);
       this.clarificationAnswers.delete(existing.runId);
       this.activeBackgroundWriters.delete(existing.runId);

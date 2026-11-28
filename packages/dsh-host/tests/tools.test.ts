@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1276,16 +1276,68 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect(rejectRetire.isError).toBe(true);
     expect(String(parseBody(rejectRetire).detail)).toContain('maxFileLoc');
 
-    // Shrink big.ts <= 3 lines: sole-maxFileLoc upgrade_due note stops blocking even before explicit retire, while dueAt debt still blocks until retired via berry_recall(retire_debt)
+    // Shrink big.ts <= 3 lines: sole-maxFileLoc upgrade_due note restores to active and stops blocking, while dueAt debt requires human authorization to retire
     writeFileSync(join(h.workspaceRoot, 'big.ts'), '1\n2\n');
     expect((await h.call('berry_step', { action: 'close', finalSummary: 'still due' })).isError).toBe(true);
+    expect((await h.call('berry_recall', { action: 'retire_debt', noteId: dueId })).isError).toBe(true);
+    h.state.issueHumanDebtRetireToken(h.runId, dueId);
     const retiredDue = await h.call('berry_recall', { action: 'retire_debt', noteId: dueId });
     expect(retiredDue.isError).toBe(false);
     expect(parseBody(retiredDue)).toMatchObject({ ok: true, noteId: dueId, status: 'retired' });
-    // Now close succeeds because sole-maxFileLoc upgrade_due note is back within limit and dueAt note is retired
+    // Now close succeeds because sole-maxFileLoc upgrade_due note was restored to active and dueAt note is retired
     const closed = await h.call('berry_step', { action: 'close', finalSummary: 'clean' });
     expect(closed.isError).toBe(false);
     expect(parseBody(closed)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
+  });
+
+  it('W10-02 & W10-03: requires human auth for dueAt/flake/upgrade_due non-LOC debt retirement, rejects symlink/dir/escape scopePath, and restores dual maxFileLoc+future dueAt debt to active', async () => {
+    const h = setupHarness({ tier: 3, hooks: { runAssessmentWorkflow: async () => ({ ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT', workflowId: 'wf-w1002' }) } });
+    h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
+    h.store.updateRunFields(h.runId, { ultracodeClarified: true });
+    writeFileSync(join(h.workspaceRoot, 't.test.mjs'), 'export {};\n');
+    writeFileSync(join(h.workspaceRoot, 'dual.ts'), '1\n2\n3\n4\n');
+    writeFileSync(join(h.workspaceRoot, 'tiny.ts'), '1\n');
+    symlinkSync(join(h.workspaceRoot, 'tiny.ts'), join(h.workspaceRoot, 'sym.ts'));
+    mkdirSync(join(h.workspaceRoot, 'dir.ts'));
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Debt guards' }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
+    })).isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+    await h.call('berry_step', { action: 'assess', checkpoint: 'final_100pct' });
+
+    // W10-02: host-recorded flake-* and upgrade_due non-LOC debts reject unauthorized self-retire, succeed once with human token, reject replay
+    h.store.upsertLedgerNote(h.workspaceRoot, { noteId: 'flake-abc123', kind: 'debt', scopePath: 'src/a.ts', title: 'Flake', summary: 'Isolated flake', ceiling: '3', dueAt: null, maxFileLoc: null, upgradePlan: 'Fix flake', status: 'active' });
+    h.store.upsertLedgerNote(h.workspaceRoot, { noteId: 'debt-updue', kind: 'debt', scopePath: 'src/b.ts', title: 'Upgrade due', summary: 'Non-LOC upgrade due', ceiling: '1', dueAt: null, maxFileLoc: null, upgradePlan: 'Fix', status: 'upgrade_due' });
+    expect((await h.call('berry_recall', { action: 'retire_debt', noteId: 'flake-abc123' })).isError).toBe(true);
+    expect((await h.call('berry_recall', { action: 'retire_debt', noteId: 'debt-updue' })).isError).toBe(true);
+    h.state.issueHumanDebtRetireToken(h.runId, 'flake-abc123');
+    expect((await h.call('berry_recall', { action: 'retire_debt', noteId: 'flake-abc123' })).isError).toBe(false);
+    expect((await h.call('berry_recall', { action: 'retire_debt', noteId: 'flake-abc123' })).isError).toBe(true); // one-time replay rejected
+    h.state.issueHumanDebtRetireToken(h.runId, 'debt-updue');
+    expect((await h.call('berry_recall', { action: 'retire_debt', noteId: 'debt-updue' })).isError).toBe(false);
+
+    // W10-02: maxFileLoc rejects path escape, symlink, and directory instead of treating them as 0 LOC
+    for (const [id, scopePath] of [['debt-esc', '../outside.ts'], ['debt-sym', 'sym.ts'], ['debt-dir', 'dir.ts']] as const) {
+      h.store.upsertLedgerNote(h.workspaceRoot, { noteId: id, kind: 'debt', scopePath, title: id, summary: 'LOC', ceiling: '3', dueAt: null, maxFileLoc: 3, upgradePlan: 'Fix', status: 'active' });
+      const res = await h.call('berry_recall', { action: 'retire_debt', noteId: id });
+      expect(res.isError).toBe(true);
+      expect(String(parseBody(res).detail)).toContain('invalid scopePath');
+      h.store.upsertLedgerNote(h.workspaceRoot, { noteId: id, kind: 'debt', scopePath, title: id, summary: 'LOC', ceiling: '3', dueAt: null, maxFileLoc: 3, upgradePlan: 'Fix', status: 'retired' });
+    }
+
+    // W10-03: debt with BOTH maxFileLoc=3 and future dueAt upgrades to upgrade_due on breach, then restores to active & unblocks close once refactored <= 3
+    const recDual = parseBody(await h.call('berry_recall', { action: 'record_debt', scopePath: 'dual.ts', title: 'Dual debt', summary: 'Shrink dual.ts', ceiling: '3 lines', maxFileLoc: 3, dueAt: Date.now() + 3_600_000, upgradePlan: 'Refactor' }));
+    const dualId = String(recDual.noteId);
+    expect((await h.call('berry_step', { action: 'close', finalSummary: 'blocked by dual' })).isError).toBe(true);
+    expect(h.store.listLedgerNotes(h.workspaceRoot, 'debt').find((n) => n.noteId === dualId)?.status).toBe('upgrade_due');
+    writeFileSync(join(h.workspaceRoot, 'dual.ts'), '1\n2\n');
+    const closed = await h.call('berry_step', { action: 'close', finalSummary: 'unblocked after refactor' });
+    expect(closed.isError).toBe(false);
+    expect(h.store.listLedgerNotes(h.workspaceRoot, 'debt').find((n) => n.noteId === dualId)?.status).toBe('active');
   });
 
   it('W7-08: catches dispatchR2Subagent rejection so submit_unit transitions VERIFYING->EXECUTING instead of stranding the run', async () => {

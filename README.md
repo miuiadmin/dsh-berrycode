@@ -72,10 +72,12 @@ dsh --profile berry-dev --dump-config | rg -n "dsh-berrycode"
 ```bash
 node examples/run-demo.mjs
 node examples/run-extensions-demo.mjs
+node examples/run-crash-recovery-demo.mjs
 ```
 
 - [`examples/run-demo.mjs`](./examples/run-demo.mjs)：端到端演示 T3 UltraCode 启动、预研与澄清、防火墙纠偏回滚、`node --test` 与 V8 覆盖率验证、宿主直调 P1–P4 评估、结案与战报导出。
 - [`examples/run-extensions-demo.mjs`](./examples/run-extensions-demo.mjs)：演示通过 `inject = ['berrycode']` 同时挂载三大官方可选扩展——`dsh-berrycode-mutator` 捕获并击杀 `>=` 边界变异、`dsh-berrycode-cockpit` 提供只读 `/api/berrycode.v1/status` 投影、`dsh-berrycode-parallel` 在隔离 Git worktree 槽位中验证并提交集成后清理。
+- [`examples/run-crash-recovery-demo.mjs`](./examples/run-crash-recovery-demo.mjs)：演示 T3 UltraCode 在 `EXECUTING` 期遭遇 `SIGKILL` 崩溃后的无损取证恢复——清理过期 `.git/index.lock`、创建 `refs/berrycode/crash/...` 且不移动 `HEAD`、保留人类 WIP 文件、还原受管文件并输出 ≤ 1,536 B 脱敏 `RecoveryBriefing`，随后经 `/berry review` 拦截 `as any` 缺陷、完成修复验证与 P1–P4 结案并导出 `IDLE` 后 JSON 战报。
 
 ## 当前阶段
 

@@ -221,16 +221,19 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
       pauseRun(store, deps.state, run, reqs, units, oracles, 'REMEDIATION_LIMIT_REACHED', nextRounds, maxRounds, duplicateGap, { gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, maxRemediationRounds: maxRounds });
     } else {
       const auditedIds = new Set(auditTargets({ requirements: reqs }).map((r) => r.reqId));
+      const activeNgIds = new Set(activeReqs.filter((r) => r.kind === 'NG').map((r) => r.reqId));
+      const ngOracleReqIds = new Set(liveOracles.filter((o) => o.proofStatus !== 'proven' || o.provenEpoch === null || o.provenEpoch < o.dirtyEpoch).flatMap((o) => o.reqIds).filter((id) => activeNgIds.has(id)));
       const gapReqIds = [...new Set([...att.truth.uncoveredReqIds, ...report.requirementAudit.filter((i) => i.status !== 'VERIFIED_100').map((i) => i.reqId)].filter((id) => auditedIds.has(id)))];
-      const fallbackReqIds = gapReqIds.length > 0 ? gapReqIds : [...auditedIds];
+      const fallbackReqIds = gapReqIds.length > 0 ? [...new Set([...gapReqIds, ...ngOracleReqIds])] : [...new Set([...auditedIds, ...ngOracleReqIds])];
       const persistTasks: readonly RemediationTaskItem[] = remTasks.length > 0 ? remTasks
         : run.state === 'VERIFYING' ? [{ title: `Resolve assessment gaps: ${(att.truth.blockingGaps[0] ?? 'remediation required').slice(0, 120)}`, reason: att.truth.blockingGaps.join('; ').slice(0, 400), reqIds: fallbackReqIds, priority: 'P0' as const }] : [];
       outTasks = persistTasks;
       if (persistTasks.length > 0) {
         const baseSeq = units.reduce((m, u) => Math.max(m, u.seq), 0);
         const remUnits = persistTasks.map((t, idx) => {
-          const bound = [...new Set(t.reqIds.filter((id) => auditedIds.has(id)))];
-          return { unitId: `rem-${run.runId}-${run.workspaceTreeEpoch}-${nextRounds}-${idx}-${randomUUID().slice(0, 6)}`, parentId: null, kind: 'task' as const, seq: baseSeq + idx + 1, wave: 1, isSketch: false, title: t.title || `Remediation task ${idx + 1}`, scopeSummary: t.reason ?? '', reqIds: bound.length > 0 ? bound : fallbackReqIds, dependsOn: [] as readonly string[], allowedWriteGlobs: [] as readonly string[], revisionBound: run.objectiveRevision, retryRung: 0, status: 'pending' as const, commitSha: null };
+          const bound = [...new Set(t.reqIds.filter((id) => auditedIds.has(id) || ngOracleReqIds.has(id)))];
+          const reqIds = bound.some((id) => auditedIds.has(id)) ? bound : [...new Set([...fallbackReqIds, ...bound])];
+          return { unitId: `rem-${run.runId}-${run.workspaceTreeEpoch}-${nextRounds}-${idx}-${randomUUID().slice(0, 6)}`, parentId: null, kind: 'task' as const, seq: baseSeq + idx + 1, wave: 1, isSketch: false, title: t.title || `Remediation task ${idx + 1}`, scopeSummary: t.reason ?? '', reqIds, dependsOn: [] as readonly string[], allowedWriteGlobs: [] as readonly string[], revisionBound: run.objectiveRevision, retryRung: 0, status: 'pending' as const, commitSha: null };
         });
         store.upsertUnits(run.runId, remUnits);
         if (run.state === 'VERIFYING') {

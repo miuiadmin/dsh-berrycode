@@ -70,6 +70,7 @@ describe('parseBerryCommand', () => {
     expect(parseBerryCommand('/berry ablate on')).toEqual({ kind: 'ablate', mode: 'on' });
     expect(parseBerryCommand('/berry ablate')).toEqual({ kind: 'ablate', mode: 'toggle' });
     expect(parseBerryCommand('/berry rollback HEAD~1')).toEqual({ kind: 'rollback', ref: 'HEAD~1' });
+    expect(parseBerryCommand('/berry retire-debt debt-123')).toEqual({ kind: 'retire_debt', noteId: 'debt-123' });
   });
 });
 
@@ -499,5 +500,21 @@ describe('registerBerryCommands', () => {
     await berry.execute({ agent }, 'pause');
     await berry.handler!({ agent, input: 'abort' });
     expect(hooks.onAbort).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-ag', agent }));
+  });
+
+  it('W10-02: /berry retire-debt <noteId> validates note existence and issues a single-use human debt-retire token', async () => {
+    const env = createTestEnv();
+    const deps = { state: env.state, service: env.service, config: { dshHome: env.dshHome } };
+    const ctx = { sessionId: 'sess-debt', workspaceRoot: env.repo };
+    expect((await executeBerryCommand('/ultracode manage debt', ctx, deps)).ok).toBe(true);
+    const binding = env.state.sessionToRun.get('sess-debt')!;
+    const store = env.state.stores.get(env.repo)!;
+    expect((await executeBerryCommand('/berry retire-debt', ctx, deps)).ok).toBe(false);
+    expect((await executeBerryCommand('/berry retire-debt debt-missing', ctx, deps)).ok).toBe(false);
+    store.upsertLedgerNote(env.repo, { noteId: 'flake-cmd1', kind: 'debt', scopePath: 'src/a.ts', title: 'Flake', summary: 'Isolated', ceiling: '3', dueAt: null, maxFileLoc: null, upgradePlan: 'Fix', status: 'active' });
+    const issued = await executeBerryCommand('/berry retire-debt flake-cmd1', ctx, deps);
+    expect(issued.ok).toBe(true);
+    expect(env.state.consumeHumanDebtRetireToken(binding.runId, 'flake-cmd1')).toBe(true);
+    expect(env.state.consumeHumanDebtRetireToken(binding.runId, 'flake-cmd1')).toBe(false);
   });
 });

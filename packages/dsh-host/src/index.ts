@@ -48,7 +48,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   const usageBaselines = new Map<string, { readonly tokens: number; readonly usd: number }>();
   const meter = attachSessionEventMeter(ctx, {
     resolveRunId: (sid) => state.sessionToRun.get(state.resolveRootSession(sid))?.runId ?? null,
-    resolveCostUsd: (_b, ev) => (typeof ev.payload?.costUsd === 'number' && Number.isFinite(ev.payload.costUsd) && ev.payload.costUsd >= 0 ? ev.payload.costUsd : 0),
+    resolveCostUsd: (_b, ev) => (typeof ev.payload?.costUsd === 'number' && Number.isFinite(ev.payload.costUsd) && ev.payload.costUsd >= 0 ? ev.payload.costUsd : null),
     onJobSettled: (event) => {
       const jid = event.jobId ?? (typeof event.payload?.jobId === 'string' ? event.payload.jobId : '');
       const tok = typeof event.payload?.token === 'string' ? event.payload.token : '';
@@ -137,6 +137,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const store = state.stores.get(workspaceRoot);
         if (store) new ContextPrewarmerEngine({ store, workspaceRoot }).recordGreenExports(workspaceRoot, changedPaths ?? []);
       },
+      onRunClosed: (runId) => { meter.resetRun(runId); usageBaselines.delete(runId); },
       ...(config.runAnalyzers !== undefined ? { runAnalyzers: config.runAnalyzers } : {}),
     }),
   );
@@ -167,13 +168,15 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         return JSON.stringify({ ok: dg.ok && na.ok, runId, changedPaths, analyzersRun: na.analyzersRun, diffGuardOk: dg.ok, nativeAnalyzersOk: na.ok, findings });
       },
       onResume: async ({ runId, workspaceRoot, sessionId, agent }) => {
+        meter.resetRun(runId); usageBaselines.delete(runId);
         const store = state.stores.get(workspaceRoot);
         const snap = store?.runInShortTx((tx) => ({ run: tx.getRun(runId), units: tx.listUnits(runId) }));
         const activeUnit = snap?.run?.activeUnitId ? snap.units.find((u) => u.unitId === snap.run!.activeUnitId) : undefined;
         const globs = activeUnit?.allowedWriteGlobs ?? [];
         const isGit = existsSync(join(workspaceRoot, '.git'));
         const dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
-        const managedPaths = [...new Set([...globs.filter((g) => !/[*?[\]{}]/.test(g)), ...dirty.map((d) => d.path).filter((p) => globs.some((g) => globMatches(g, p)))])];
+        const normGlobs = globs.map((g) => g.replace(/^(?:\.\/)+/, ''));
+        const managedPaths = [...new Set([...normGlobs.filter((g) => !/[*?[\]{}]/.test(g)), ...dirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG').map((d) => d.path).filter((p) => normGlobs.some((g) => globMatches(g, p)))])];
         const lastEventsSummary = (store?.listEvents(runId) ?? []).slice(-6).map((e) => `${e.kind}: ${e.payloadJson.slice(0, 120)}`);
         const plan = isGit
           ? await recoverCrashNonDestructively({ repoRoot: workspaceRoot, runId, state: snap?.run?.state ?? 'EXECUTING', activeUnitId: snap?.run?.activeUnitId ?? null, managedPaths, pendingIntegrationTreeSha: snap?.run?.pendingIntegrationTreeSha ?? null, lastEventsSummary })
@@ -186,6 +189,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         return JSON.stringify({ briefing: plan?.briefing ?? null, ...(a4 ? { assessment: { ok: a4.ok, verdict: a4.verdict, mode: a4.mode, ...(a4.ok ? {} : { errorCode: a4.errorCode }) } } : {}) });
       },
       onAbort: async ({ runId, sessionId, agent }) => {
+        meter.resetRun(runId); usageBaselines.delete(runId);
         await releaseRunGoal(ctx, resolveAgent(agent, sessionId), runId, 'aborted');
         emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
       },

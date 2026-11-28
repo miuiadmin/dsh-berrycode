@@ -14,9 +14,9 @@ import {
   type TimeoutTier, type TransitionResult, type UnitKind, type WorkUnitRecord,
 } from '@berrycode/core';
 import {
-  computeTestClosureHashes, ControlPlaneTamperedError, execHardenedGit, listDirtyPaths, runArchFitnessCheck,
-  runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane, type SqliteStateStore,
-  type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
+  computeTestClosureHashes, ControlPlaneTamperedError, execHardenedGit, listDirtyPaths, resolveSafePath,
+  runArchFitnessCheck, runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane,
+  type SqliteStateStore, type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
 import { isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import type { DshAgent, DshContext, DshToolDefinition, DshToolExecution, DshToolResult } from './dsh-types.js';
@@ -28,6 +28,7 @@ export interface ToolHostHooks {
   readonly dispatchR2Subagent?: (args: { readonly runId: string; readonly unitId: string; readonly touchedPaths: readonly string[]; readonly failureSummary: string; readonly agent?: DshAgent }) => Promise<{ readonly dispatched: boolean; readonly selection?: string }>;
   readonly onSliceRefined?: (runId: string, sliceId: string) => void;
   readonly onUnitVerified?: (runId: string, unitId: string, workspaceRoot: string, changedPaths?: readonly string[]) => Promise<void> | void;
+  readonly onRunClosed?: (runId: string) => void;
   readonly runAnalyzers?: boolean;
 }
 
@@ -70,15 +71,21 @@ export async function buildHostGitDiff(root: string, preDirty?: readonly { reado
   return parts.join('\n');
 }
 const fileLineCount = (p: string): number => { try { if (!lstatSync(p).isFile()) return 0; const s = readFileSync(p, 'utf8'); return s.length === 0 ? 0 : s.replace(/\r?\n$/, '').split(/\r?\n/).length; } catch { return 0; } };
+function inspectLocFile(ws: string, scopePath: string): { ok: true; loc: number } | { ok: false; reason: string } {
+  const safe = resolveSafePath(ws, scopePath);
+  if (!safe.insideRepo || safe.nestedSubmodule) return { ok: false, reason: 'escapes repository' };
+  try { const st = lstatSync(resolve(ws, scopePath)); return st.isFile() ? { ok: true, loc: fileLineCount(safe.resolvedPath) } : { ok: false, reason: 'must be a regular file' }; }
+  catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { ok: true, loc: 0 } : { ok: false, reason: 'unreadable' }; }
+}
 function evaluateDebtLedger(store: SqliteStateStore, ws: string): boolean {
   let ledgerOk = true; const now = Date.now();
   for (const n of store.listLedgerNotes(ws, 'debt')) {
     if (n.status === 'retired') continue;
-    const full = resolve(ws, n.scopePath);
-    const locExceeded = n.maxFileLoc != null && existsSync(full) && fileLineCount(full) > n.maxFileLoc;
+    const locCheck = n.maxFileLoc != null ? inspectLocFile(ws, n.scopePath) : null;
+    const locExceeded = locCheck !== null && (!locCheck.ok || locCheck.loc > n.maxFileLoc!);
     const due = (n.dueAt != null && now >= n.dueAt) || locExceeded;
     if (n.status === 'active' && due) { store.upsertLedgerNote(ws, { ...n, status: 'upgrade_due' }); ledgerOk = false; }
-    else if (n.status === 'upgrade_due' && !(n.dueAt == null && n.maxFileLoc != null && !locExceeded)) ledgerOk = false;
+    else if (n.status === 'upgrade_due') { if (n.maxFileLoc != null && !due) store.upsertLedgerNote(ws, { ...n, status: 'active' }); else ledgerOk = false; }
   }
   return ledgerOk;
 }
@@ -445,13 +452,13 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     const tr = transitionRun(buildSnapshot(rc, state, mem, { invariantEvidence: { controlPlaneOk: cp.ok, antiSlopOk: dg?.ok ?? true, architectureOk: arch.length === 0, ledgerOk } }), { type: 'all_invariants_closed' });
     if (!tr.ok) return errRes(tr.code, tr.reason);
     const finalSummary = asStr(args.finalSummary);
-    applyTr(store, run.runId, tr, { finalSummary }); state.clearSessionRun(rc.rootSessionId); mem.attestations.delete(run.runId); mem.ladder.delete(run.runId);
+    applyTr(store, run.runId, tr, { finalSummary }); state.clearSessionRun(rc.rootSessionId); mem.attestations.delete(run.runId); mem.ladder.delete(run.runId); hooks?.onRunClosed?.(run.runId);
     return okRes({ action, runId: run.runId, state: tr.to, outcome: tr.outcome, finalSummary });
   }
   return errRes('GUARD_BLOCKED', `Unknown berry_step action: ${action}`);
 }
 
-function handleRecall(args: Record<string, unknown>, rc: RunContext): DshToolResult {
+function handleRecall(args: Record<string, unknown>, rc: RunContext, state: BerrycodeRuntimeState): DshToolResult {
   const { run, store, binding } = rc;
   if (run.tier < 3) return errRes('GUARD_BLOCKED', 'berry_recall is only available for T3 UltraCode runs');
   const action = asStr(args.action);
@@ -474,10 +481,12 @@ function handleRecall(args: Record<string, unknown>, rc: RunContext): DshToolRes
     const note = store.listLedgerNotes(binding.workspaceRoot, 'debt').find((n) => n.noteId === noteId);
     if (!note) return errRes('GUARD_BLOCKED', `Debt note ${noteId} not found`);
     if (note.maxFileLoc != null) {
-      const full = resolve(binding.workspaceRoot, note.scopePath);
-      const loc = existsSync(full) ? fileLineCount(full) : 0;
-      if (loc > note.maxFileLoc) return errRes('GUARD_BLOCKED', `Debt ${noteId} still exceeds maxFileLoc (${loc} > ${note.maxFileLoc}) at ${note.scopePath}`);
+      const locCheck = inspectLocFile(binding.workspaceRoot, note.scopePath);
+      if (!locCheck.ok) return errRes('GUARD_BLOCKED', `Debt ${noteId} invalid scopePath (${locCheck.reason}): ${note.scopePath}`);
+      if (locCheck.loc > note.maxFileLoc) return errRes('GUARD_BLOCKED', `Debt ${noteId} still exceeds maxFileLoc (${locCheck.loc} > ${note.maxFileLoc}) at ${note.scopePath}`);
     }
+    const needsHumanAuth = note.dueAt != null || note.noteId.startsWith('flake-') || (note.status === 'upgrade_due' && note.maxFileLoc == null);
+    if (needsHumanAuth && !state.consumeHumanDebtRetireToken(run.runId, noteId)) return errRes('GUARD_BLOCKED', `Retiring debt ${noteId} requires human authorization via /berry retire-debt ${noteId}`);
     store.upsertLedgerNote(binding.workspaceRoot, { ...note, status: 'retired' });
     logEv(store, run.runId, 'checkpoint', { action, noteId: note.noteId, scopePath: note.scopePath, status: 'retired' });
     return okRes({ action, noteId: note.noteId, status: 'retired', scopePath: note.scopePath });
@@ -511,7 +520,7 @@ export function createBerryToolDefinitions(service: BerrycodeServiceImpl, state:
   return [
     { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend).', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
     { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close).', parameters: STEP_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
-    { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt tool (search, record_debt, retire_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc)) },
+    { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt tool (search, record_debt, retire_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc, state)) },
   ];
 }
 

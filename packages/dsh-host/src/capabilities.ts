@@ -129,8 +129,8 @@ export function attachSessionEventMeter(ctx: DshContext, options: SessionEventMe
     totals.output += next.output - (prev?.output ?? 0);
     totals.cacheRead += next.cacheRead - (prev?.cacheRead ?? 0);
     totals.cacheWrite += next.cacheWrite - (prev?.cacheWrite ?? 0);
-    if (nextCost === null) totals.pricingUnavailable = true;
-    else totals.costUsd += nextCost - (prevCost ?? 0);
+    if (nextCost !== null) totals.costUsd += nextCost - (prevCost ?? 0);
+    else if (!options.resolveCostUsd) totals.pricingUnavailable = true;
     return sumBuckets(next) - (prev ? sumBuckets(prev) : 0);
   };
 
@@ -174,8 +174,9 @@ export function attachSessionEventMeter(ctx: DshContext, options: SessionEventMe
       const key = `${sessionId}:${dedupId}`;
       const existing = recordedByKey.get(key);
       if (existing?.finalized) return;
-      deltaTokens = applyDelta(totals, buckets, existing?.buckets ?? null, nextCost, existing?.costUsd ?? null);
-      recordedByKey.set(key, { buckets, costUsd: nextCost, finalized: isMessage });
+      const prevCost = existing?.costUsd ?? null;
+      deltaTokens = applyDelta(totals, buckets, existing?.buckets ?? null, nextCost, prevCost);
+      recordedByKey.set(key, { buckets, costUsd: nextCost ?? prevCost, finalized: isMessage });
       const keys = runKeys.get(runId) ?? new Set<string>();
       keys.add(key);
       runKeys.set(runId, keys);
