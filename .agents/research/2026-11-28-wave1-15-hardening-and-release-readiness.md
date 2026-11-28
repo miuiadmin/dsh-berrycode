@@ -1,0 +1,82 @@
+# dsh-berrycode Wave 1–15 加固收敛与发版就绪证据
+
+Type: evidence
+Status: current
+Updated: 2026-11-28
+
+一句话说明：记录 `dsh-berrycode` 在基线提交 `b973e5e` 经 15 轮多智能体工作流对抗加固并达成 Wave 15 零缺陷收敛（`certifiedClean: true, findings: []`）后的核心体量、测试矩阵、本机 DSH `0.2.2-rc.5` 独立 `.tgz` 真机实测、四条发版红线与千文件规模基准原始证据。
+
+## 采集方式与复现命令
+
+- 采集基线提交：`b973e5e`（采集日期 `2026-11-28`，覆盖 `packages/core`、`packages/engines`、`packages/dsh-host`、`packages/client`、`packages/cli`、`extensions/` 与 `evals/`）。
+- 全量构建、类型检查、文档严格门禁、全套测试与消融验证复现命令：
+
+```bash
+pnpm run build
+pnpm run typecheck
+pnpm run verify
+node packages/cli/lib/bin.js selftest
+pnpm run demo:all
+```
+
+- 专项实测复现命令（本机 DSH `0.2.2-rc.5` 独立安装包真机验证与千文件 50 任务规模基准）：
+
+```bash
+pnpm exec vitest run evals/dsh-live-host.test.ts
+pnpm exec vitest run evals/monorepo-scale-50tasks.test.ts
+node .agents/tools/check-docs.mjs --strict && node .agents/tools/check-docs.mjs --strict README.md && node .agents/tools/check-docs.mjs --health
+```
+
+## 采集内容
+
+### 1. 核心五包体量与测试覆盖基线
+
+核心五包全部 TypeScript 源码实测 `7,341 LOC`（纯运行态 `7,242 LOC`，严守 `≤ 7,500 LOC` 硬红线，留有 `159 LOC` 余量），全仓覆盖 `43+` 组单元/集成/E2E/Vitest/Go/Python/DSH 真机/压测/规模/示例测试套件（`728+` 用例）、16 项 `n = 3` 消融套件（`3` 用例，`96` 次隔离运行）、12 腿 CLI `selftest`（`12/12`）与 `8` 个一键可运行示例（`pnpm run demo:all`，含 `examples/run-subagent-steering-demo.mjs`）。
+
+| 模块包 | 源码体量（LOC） | 包内单测数 | 模块权威设计 |
+| --- | ---: | ---: | --- |
+| `packages/core` | `1,511` | `403` | [core/design.md](../plans/core/design.md) |
+| `packages/engines` | `2,675` | `126` | [engines/design.md](../plans/engines/design.md) |
+| `packages/dsh-host`（含 `dsh-types.ts` `99 LOC`） | `2,818` | `137` | [dsh-host/design.md](../plans/dsh-host/design.md) |
+| `packages/client` | `147` | `6` | [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) |
+| `packages/cli` | `190` | `9` | [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) |
+| **核心五包合计** | **`7,341`（红线 `≤ 7,500`，余量 `159`）** | **`681`（全仓含 `evals/` 共 `728+`）** | [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) |
+
+### 2. Wave 1–15 多轮对抗加固与零缺陷收敛台账
+
+历经 15 轮多智能体工作流对抗审计与修复，累计闭合 `50+` 项覆盖 Round-1、Round-2 与 Wave 7–14 的安全绕过、纠偏闭环与生命周期缺口，并于 Wave 15 达成全仓零缺陷收敛认证（`certifiedClean: true, findings: []`）。
+
+| 阶段波次 | 关键提交范围 | 闭合问题与加固实证摘要 |
+| --- | --- | --- |
+| Wave 1–4（跨层基础安全加固） | `104c1ca` → `a6adf21` | 闭合 Layer 0–3 与三大可选扩展绕过项（R1–R4 防火墙、空集必红、`nongoal_guard` 鲜度、加固 Git 控制面摘要、符号链接逃逸与 CLI 完整性校验），决策归档见 [2026-11-28-four-wave-adversarial-hardening.md](../notes/implemented/2026-11-28-four-wave-adversarial-hardening.md) |
+| Round-2 P0/P1 安全封堵 | `2ee4745` → `da32fd1` | 接通真实 `ask_user_question` 捕获，闭合 7 项 Round-2 P0 与 6 项 P1 绕过项（R2-08 至 R2-13）并净回收 `259 LOC` |
+| Wave 5–6（纠偏闭环与规格清零） | `6f3a675` → `183214b` | 打通全部工具 JSON Schema、`/berry review` 与 `/berry resume`、债项/预算熔断、A1 Slice 结案、Rung 4 V8 门禁与提交前树哈希登记 |
+| Wave 7–12（多生态、压测与规模闭环） | `1bff3d5` → `2a69844` | 闭合 Wave 7/9/10/11 共 19 项审计发现，新增 Go/Python/LCOV 实测、25 任务长跑与 HMR/多会话压测、千文件 50 任务规模基准、A1 `refine_sketch` 守卫、A3 修订门禁、SQLite `lastFailureSig` 跨重启恢复与安全闯关示例 |
+| Wave 13–14（实测 Vitest 与真机打包） | `1488a16` → `b973e5e` | 闭合 Wave 13 的 4 项与 Wave 14 全部审计发现，新增真实 Vitest JSON/`setupFiles` E2E、修订与 Flaky 鉴伪示例、仓外存储韧性示例及本机 DSH `0.2.2-rc.5` 独立 `.tgz` 真机集成测试 |
+| Wave 15（零缺陷收敛认证） | 基线 `b973e5e` | 全仓多智能体终审返回 `certifiedClean: true, findings: []`，零未闭环安全/漂移/生命周期缺陷 |
+
+### 3. 本机 DSH `0.2.2-rc.5` 独立安装包真机实测
+
+由 [dsh-live-host.test.ts](../../evals/dsh-live-host.test.ts) 驱动本机真实 `dsh` `0.2.2-rc.5` 二进制在隔离临时 `DSH_HOME` 中完成端到端安装、配置导出与冷启动验证（测试结束后自动清理临时目录，不触碰宿主用户配置）：
+
+- 独立安装包规格：`packages/dsh-host` 经 `npm pack` 生成独立 `.tgz`（`255.0 kB`，共 `10` 个文件），运行时 `dependencies` 零 `workspace:*`，内联 `@berrycode/core`、`@berrycode/engines`、`lib/client.js`、`cordis.patch.yml` 与 4 个按需 Skill。
+- Headless Profile 验证：经 `dsh --profile <tmp> --from-default-profile headless` 创建隔离配置并 `dsh plugin add file:<tgz>`，`--dump-config` 恰好注册 `1` 个 `dsh-berrycode` 节点；冷启动 `--approval-policy never --json "OK"` 正常输出合法 JSONL 生命周期事件（`type: "session"` 与 `type: "status"`），零 Cordis 告警、零 `did not activate`、零 `TypeError`、零 `ERR_MODULE_NOT_FOUND`。
+- T0 零落盘验证：无活跃 Run 的 T0 启动结束后，隔离 `$DSH_HOME/berrycode/` 与 `$DSH_HOME/berrycode/repos/` 目录均未创建。
+- Web Profile 验证：经 `dsh --profile <tmp> --from-default-profile web` 安装同一独立 `.tgz` 后 `--dump-config` 恰好注册 `1` 个 `dsh-berrycode` 节点，零 `non-object dsh.client` 与零 Cordis 激活告警，`lib/client.js` 校验单行 `conversation.input.dock` 在 T0 返回 `null`、在 T3 `EXECUTING` 返回单行 Dock 视图模型。
+
+### 4. 四条发版红线与千文件 50 任务规模基准实测
+
+- 四条发版硬红线（完整 16 项 `n = 3` 消融明细与四桶 Token 采集见 [2026-11-28-m3-ablation-results.md](./2026-11-28-m3-ablation-results.md)）：
+  - 红线 1（T0/T1 零开销）：额外 Token `0`、热路径 P99 `0.2269 ms`（`< 1.0 ms`）、仓外建库数 `0`。
+  - 红线 2（T2/T3 成本与启动）：总有效 Token 增幅 `+3.18%`（`≤ +10%`）、T2 仪式峰值 `54.7 ms`、DSH 启动 `1367.9 ms`（`< 3000 ms`）。
+  - 红线 3（质量与安全 100%）：实验组质量通过率 `100.0%` 对比对照组 `50.0%`，安全拦截率 `100.0%`。
+  - 红线 4（低噪音假阳性）：291 次良性操作假阳性率 `0.0%`（`0 / 291`，`< 2.0%`）。
+- 千文件 50 任务 Monorepo 规模基准（[monorepo-scale-50tasks.test.ts](../../evals/monorepo-scale-50tasks.test.ts)）：
+  - 合成四包 Monorepo（`shared`、`billing`、`gateway`、`web`，每包 `250` 文件，共 `1,000` 跟踪文件），执行 `5` 个 Slice 与 `50` 个原子任务及 `50` 条需求全链路调度。
+  - O(dirty) 毫秒对账：在 `1,000` 跟踪文件规模下对脏文件反复对账中位延迟 `< 250 ms`，零误回滚、控制面摘要无漂移。
+  - 上下文预热与复用目录：50 次 `ContextPrewarmerEngine.buildSubagentPack` 均严格满足 `≤ 2,200 B` 且单次 `< 250 ms`；L1 Living Reuse Catalog 稳定收敛在 `≤ 1,200 B`；全 50 单元期间 RAM 完整性哨兵持续绿灯。
+  - 跨包波纹失效与战报导出：修改 `packages/shared/src/money.ts` 触发 `O(k)` `invalidateOraclesByPaths` 耗时 `< 50 ms`，精准标脏 5 个依赖 Oracle（`stale_by_ripple`）并保持无关 `orc-web-app` 为 `proven`；`≥ 100` 条事件的 SHA-256 哈希链 `verifyEventHashChain` 全量通过；战报导出（Markdown + JSON，覆盖 50 需求与 55 单元）耗时 `< 150 ms`。
+
+## 适用边界
+
+本证据快照锚定提交 `b973e5e`、Node `>= 22.19.0` 与本机 DSH `0.2.2-rc.5` 实测环境；所有安装与规模测试均在临时目录与隔离 `DSH_HOME` 中运行。当核心五包源码变更、DSH 升级小版本或新增语言生态工具链时，须重跑上述复现命令并更新本证据或补充新证据快照；架构与协议契约以 [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) 与 [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) 为准，隔离安装操作步骤见 [RUNBOOK.md](../skills/dsh-local-dev/RUNBOOK.md)。

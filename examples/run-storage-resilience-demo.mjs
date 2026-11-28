@@ -249,7 +249,7 @@ function resetRetainedPluginBucket(mod) {
 }
 
 function runBuiltCli(args, cwd, dshHome) {
-  return spawnSync(process.execPath, [CLI_BUNDLE, ...args], {
+  return spawnSync(process.execPath, ['--no-warnings', CLI_BUNDLE, ...args], {
     cwd,
     env: { ...process.env, DSH_HOME: dshHome },
     encoding: 'utf8',
@@ -764,7 +764,11 @@ try {
     assert.ok(res.stderr.includes('CONTROL_PLANE_TAMPERED'), `Expected CONTROL_PLANE_TAMPERED in ${label} stderr: ${res.stderr}`);
   }
 
-  console.log(`CLI chain fail : status=${cliStatusBrokenChain.status} (${cliStatusBrokenChain.stderr.trim()})`);
+  const chainErrLine = cliStatusBrokenChain.stderr
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.includes('CONTROL_PLANE_TAMPERED')) ?? cliStatusBrokenChain.stderr.trim();
+  console.log(`CLI chain fail : status=${cliStatusBrokenChain.status} (${chainErrLine})`);
   console.log(
     `CLI corrupt    : status=${cliStatusCorrupt.status} | debt=${cliDebtCorrupt.status} | export --json=${cliExportCorrupt.status} (all CONTROL_PLANE_TAMPERED)`,
   );

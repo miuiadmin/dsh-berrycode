@@ -5,7 +5,7 @@ Status: active
 Updated: 2026-11-28
 Version: 1.1.0
 
-一句话说明：定义 Layer 2（`packages/dsh-host`，2,695 LOC，含 `dsh-types.ts` 99 LOC）自包含 DSH Bundle 打包清单、3 个单向锁存 JSON Schema 工具、DSH `0.2.2-rc.5` 实测能力探测、宿主直调 `workflowEngine.start()` 门禁与全部运行时桥接。
+一句话说明：定义 Layer 2（`packages/dsh-host`，2,818 LOC，含 `dsh-types.ts` 99 LOC）自包含 DSH Bundle 打包清单、3 个单向锁存 JSON Schema 工具、DSH `0.2.2-rc.5` 实测能力探测、宿主直调 `workflowEngine.start()` 门禁与全部运行时桥接。
 
 ## 背景
 
@@ -84,8 +84,8 @@ Version: 1.1.0
 - [x] `workflow-assess-gate.ts` 单测覆盖宿主直调 `workflowEngine.start()`、四重物理证明拦截空壳/幻觉 `file:line`、`remediationTasks` 自动落库以及模型自调通用 `workflow` 不计关单回执
 - [x] Real-Host 与命令单测覆盖 Preset 动态探测顺序、`skillCtx.plugin(skillFilesystem, ...)`、`ask_user_question`（含 `mode: 'timed'` 收敛）、预算熔断、`/berry review`、`/berry resume` 恢复与 HMR `'replacement'` 保活
 
-> Verified: 2026-11-28 · 6f3a675 · 5/5 · tests 118
-> Quality reviewed: lead agent 复审 packages/dsh-host/src/*（2,695 LOC，含 dsh-types.ts 99 LOC）、esbuild 自包含 Bundle 与 DSH 0.2.2-rc.5 berry-dev/berry-web-dev 隔离 Profile 实测（118 单测与 15 任务 E2E 全绿）· 2026-11-28
+> Verified: 2026-11-28 · b973e5e · 5/5 · tests 137
+> Quality reviewed: lead agent 经 Wave 15 零缺陷收敛复审 packages/dsh-host/src/*（2,818 LOC，含 dsh-types.ts 99 LOC）、esbuild 自包含 Bundle（255.0 kB / 10 文件）与 DSH 0.2.2-rc.5 隔离 headless/web Profile 实测（137 单测全绿，零 Cordis 告警）· 2026-11-28
 
 ## 适用边界
 

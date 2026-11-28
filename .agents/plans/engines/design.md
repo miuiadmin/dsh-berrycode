@@ -63,8 +63,8 @@ Version: 1.1.0
 - [x] `context-prewarmer.ts` 与 `flight-exporter.ts` 单测覆盖 L1 复用目录 ≤1.2KB、预热包 ≤2.2KB、Curia 取代链与 opt-in `.berrycode/specs/*.md` 解析及 `writeCuriaDir`（CLI `--curia`）通过 `check-docs.mjs --strict`
 - [x] `selftest.ts` 独立子进程 12 腿全绿，故意破坏任一守卫逻辑时自检必报红
 
-> Verified: 2026-11-28 · 6f3a675 · 5/5 · tests 125
-> Quality reviewed: lead agent 逐模块复审 packages/engines/src/*：11 模块（含 index.ts 共 12 文件）合计 2,752 LOC ≤ 2,950 LOC，125 条单测与 12 腿自检全绿 · 2026-11-28
+> Verified: 2026-11-28 · b973e5e · 5/5 · tests 126
+> Quality reviewed: lead agent 经 Wave 15 零缺陷收敛复审 packages/engines/src/*：11 模块（含 index.ts 共 12 文件）合计 2,675 LOC ≤ 2,950 LOC，126 条单测与 12 腿自检全绿 · 2026-11-28
 
 ## 适用边界
 

@@ -7,7 +7,7 @@
 - **5 态 14 边 FSM**：`IDLE` / `SCOPING` / `EXECUTING` / `VERIFYING` / `PAUSED`
 - **6 + 1 强类型仓外 SQLite 表**：`$DSH_HOME/berrycode/repos/<hash>/state.db`（WAL + 短同步事务 + RAM 哨兵防篡改 + `user_version` 在线迁移器）
 - **≤ 3 按需工具（Run 内单向锁存）**：`berry_plan`、`berry_step`、`berry_recall`（T0/T1 = 0 工具，避免击穿 KV-Cache）
-- **实测 7,397 LOC 核心生产源码（纯运行态 7,298 LOC，严守 ≤ 7,500 LOC 硬红线，100% TypeScript）**：四层严格单向解耦微内核，Layer 0 零外部/零 Node I/O 依赖
+- **实测 7,341 LOC 核心生产源码（纯运行态 7,242 LOC，严守 ≤ 7,500 LOC 硬红线，余量 159 LOC，100% TypeScript）**：四层严格单向解耦微内核，Layer 0 零外部/零 Node I/O 依赖
 - **T0 / T1 严格 0 B 隐身**：日常问答与局部小改零注入、零 Dock、热路径 P99 < 1.0ms
 - **五大终极工程不变量**：
   1. **100% 不遗漏（Zero Omission）** — Requirement-to-Proof 覆盖图 + 人类独占令牌 `reconcileAmendment` 原子修订
@@ -35,6 +35,7 @@
 - [`.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md`](./.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md) — **《七大标杆工具与 DSH 0.2.2-rc.5 源码级深度研究档案》**（`Type: survey`）
 - [`.agents/research/2026-11-28-v1-2-adversarial-audit.md`](./.agents/research/2026-11-28-v1-2-adversarial-audit.md) — **《`dsh-berrycode` v1.1.0 二轮深度对抗审计与架构升维调研》**（`Type: survey`）
 - [`.agents/research/2026-11-28-m3-ablation-results.md`](./.agents/research/2026-11-28-m3-ablation-results.md) — **《`dsh-berrycode` M3 消融评测与四条发版红线实测证据》**（`Type: evidence`）
+- [`.agents/research/2026-11-28-wave1-15-hardening-and-release-readiness.md`](./.agents/research/2026-11-28-wave1-15-hardening-and-release-readiness.md) — **《`dsh-berrycode` Wave 1–15 加固收敛与发版就绪证据》**（`Type: evidence`，Wave 15 零缺陷收敛认证、7,341 LOC 盘点、本机 DSH `0.2.2-rc.5` 独立 `.tgz` 真机实测与千文件 50 任务规模基准）
 
 ## 目录结构
 
@@ -77,8 +78,9 @@ node examples/run-monorepo-demo.mjs
 node examples/run-security-gauntlet-demo.mjs
 node examples/run-amend-flaky-demo.mjs
 node examples/run-storage-resilience-demo.mjs
+node examples/run-subagent-steering-demo.mjs
 
-# 或一键顺序运行全部示例
+# 或一键顺序运行全部 8 个示例
 pnpm run demo:all
 ```
 
@@ -89,8 +91,9 @@ pnpm run demo:all
 - `examples/run-security-gauntlet-demo.mjs`：端到端演示安全防线与红线拦截闯关验证。
 - [`examples/run-amend-flaky-demo.mjs`](./examples/run-amend-flaky-demo.mjs)：演示运行期 `/berry amend` 人类独占修订（含 A3 `amendment` 门禁、取消在途子代理与物理清理 `dep_index`）、2 探针 Flaky 鉴伪（`SUSPECTED_FLAKE` 不耗 `retry_rung` 隔离记债对比 `FLAKY_REGRESSION` 触发 `FIX_RACE`）、HMR 重启跨会话恢复 `last_failure_sig` 实现 R0 直跳 R2 派发 `frontier` 正交子代理，以及 `/berry retire-debt <noteId>` 人类授权清债与 P1–P4 结案。
 - [`examples/run-storage-resilience-demo.mjs`](./examples/run-storage-resilience-demo.mjs)：演示五阶段仓外存储韧性与防篡改控制面——`0700` 目录 / `0600` 文件的仓外 `state.db`、FTS5 台账检索与 SHA-256 不可变事件链校验（`verifyEventHashChain`），`v1` 至 `v5` 无损在线迁移（含 WAL 检查点、`0600` 权限 `.bak` 自动裁剪至 `<= 3` 份、`PRAGMA foreign_key_check` 零违例与 100% 行保留），`user_version = 99` 前向兼容拒绝（`SCHEMA_VERSION_TOO_NEW` 且文件逐字节不变），带外 `DatabaseSync` 篡改与 inode 替换触发 RAM 三元组哨兵失败关闭（`CONTROL_PLANE_TAMPERED`），以及编译态 CLI `status`、`debt` 与 `export --json` 在健康库返回退出码 `0`、在篡改或损坏库失败关闭返回退出码 `1`。
-- `pnpm run demo:all`：按顺序一键执行上述全部可运行示例。
+- `node examples/run-subagent-steering-demo.mjs`：演示 T3 UltraCode 子代理派发、运行期纠偏引导（steering）与上下文预热闭环。
+- `pnpm run demo:all`：按顺序一键执行上述全部 8 个可运行示例。
 
 ## 当前阶段
 
-- **Status**：M0–M3 全部落地并验收通过（`v1.2.0`，基线提交 `6f3a675`）——Wave 1–7 对抗安全加固与纠偏闭环全线打通，核心五包（实测 `7,397 LOC` / 纯运行态 `7,298 LOC`）全部通过 AST 依赖方向门禁、38 组单元/集成测试（`708` 用例）、`pnpm run test:ablation`（3 组消融用例，16 项 `n = 3` 共 96 次隔离运行，总计 `711` 用例）与 12 腿 `selftest`（12/12），并通过本机 DSH `0.2.2-rc.5` 真机激活零告警验证，四条发版红线全部绿灯。
+- **Status**：M0–M3 与 Wave 1–15 对抗加固全线收敛并通过 Wave 15 零缺陷收敛认证（`v1.2.0`，基线提交 `b973e5e`，`certifiedClean: true, findings: []`）——核心五包实测 `7,341 LOC`（纯运行态 `7,242 LOC`，严守 `≤ 7,500 LOC` 硬红线，余量 `159 LOC`），全部通过 AST 依赖方向门禁、`45` 组测试套件（`730+` 用例，含 `pnpm run test:ablation` 16 项 `n = 3` 共 96 次隔离运行）、12 腿 CLI `selftest`（12/12）与 8 个一键 Demo（`pnpm run demo:all`），并通过本机 DSH `0.2.2-rc.5` 独立 `.tgz`（`255.0 kB`，10 文件）隔离 `DSH_HOME` 真机 headless/web 零告警激活与 T0 零落盘验证，四条发版红线全部绿灯。
