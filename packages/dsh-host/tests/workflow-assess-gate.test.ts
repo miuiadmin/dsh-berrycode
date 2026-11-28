@@ -1,0 +1,722 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AssessmentAuditReport, OracleRecord, RequirementRecord } from '@berrycode/core';
+import { SqliteStateStore } from '@berrycode/engines';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  isHostAttestedWorkflowId,
+  runHostAssessmentWorkflow,
+  runHostPreflightWorkflow,
+  verifyAttestationEnvelope,
+  verifyEvidenceRefsOnDisk,
+} from '../src/bridges/workflow-assess-gate.js';
+import {
+  ASSESSMENT_WORKFLOW_META,
+  ASSESSMENT_WORKFLOW_SCRIPT,
+  PREFLIGHT_WORKFLOW_META,
+  PREFLIGHT_WORKFLOW_SCRIPT,
+  type AssessCheckpoint,
+} from '../src/bridges/workflow-templates.js';
+import { attachSessionEventMeter } from '../src/capabilities.js';
+import type {
+  DshAgent,
+  DshContext,
+  DshSessionEvent,
+  DshSubagentsService,
+  DshWorkflowEngine,
+} from '../src/dsh-types.js';
+import { BerrycodeRuntimeState } from '../src/service.js';
+
+const trackedStates: BerrycodeRuntimeState[] = [];
+const tempDirs: string[] = [];
+
+function createState(): BerrycodeRuntimeState {
+  const state = new BerrycodeRuntimeState({ now: () => 1_700_000_000_000 });
+  trackedStates.push(state);
+  return state;
+}
+
+function createTempRepo(files: Record<string, string> = { 'src/real.ts': 'export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 5;\n' }): string {
+  const dir = mkdtempSync(join(tmpdir(), 'berrycode-wf-gate-'));
+  tempDirs.push(dir);
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(dir, rel);
+    mkdirSync(join(abs, '..'), { recursive: true });
+    writeFileSync(abs, content, 'utf8');
+  }
+  return dir;
+}
+
+interface MockHost {
+  readonly ctx: DshContext;
+  readonly emitSessionEvent: (ev: DshSessionEvent) => void;
+  readonly emitAgentCreated: (child: DshAgent) => void;
+}
+
+function createMockHost(opts: {
+  readonly workflowEngine?: DshWorkflowEngine;
+  readonly presetWorkflowEngine?: DshWorkflowEngine;
+  readonly subagents?: DshSubagentsService;
+} = {}): MockHost {
+  const sessionListeners: Array<(ev: DshSessionEvent) => void> = [];
+  const agentListeners: Array<(child: DshAgent) => void> = [];
+  const services = new Map<string, unknown>();
+  if (opts.workflowEngine) services.set('workflowEngine', opts.workflowEngine);
+  if (opts.subagents) services.set('subagents', opts.subagents);
+  if (opts.presetWorkflowEngine) {
+    services.set('agentPresets', {
+      serviceFor: (_agent: DshAgent | undefined, name: string) =>
+        name === 'workflowEngine' ? opts.presetWorkflowEngine : undefined,
+    });
+  }
+
+  const ctx = {
+    get: (name: string) => services.get(name),
+    on: (event: string, listener: (...args: never[]) => unknown) => {
+      if (event === 'session/event') {
+        const fn = listener as unknown as (ev: DshSessionEvent) => void;
+        sessionListeners.push(fn);
+        return () => { const i = sessionListeners.indexOf(fn); if (i >= 0) sessionListeners.splice(i, 1); };
+      }
+      if (event === 'agent/created') {
+        const fn = listener as unknown as (child: DshAgent) => void;
+        agentListeners.push(fn);
+        return () => { const i = agentListeners.indexOf(fn); if (i >= 0) agentListeners.splice(i, 1); };
+      }
+      return undefined;
+    },
+  } as unknown as DshContext;
+
+  return {
+    ctx,
+    emitSessionEvent: (ev) => { for (const fn of [...sessionListeners]) fn(ev); },
+    emitAgentCreated: (child) => { for (const fn of [...agentListeners]) fn(child); },
+  };
+}
+
+function seedRun(state: BerrycodeRuntimeState, repoRoot: string, opts: {
+  readonly runId?: string;
+  readonly runState?: 'SCOPING' | 'EXECUTING' | 'VERIFYING' | 'PAUSED';
+  readonly unitsDoneSinceAssess?: number;
+  readonly remediationRounds?: number;
+  readonly oracleStatus?: OracleRecord['proofStatus'];
+  readonly oracleDirtyEpoch?: number;
+  readonly oracleProvenEpoch?: number | null;
+  readonly hasPendingSketch?: boolean;
+} = {}): { store: SqliteStateStore; runId: string; reqs: RequirementRecord[]; oracles: OracleRecord[] } {
+  const runId = opts.runId ?? 'run-ultracode-1';
+  const store = SqliteStateStore.open({ dbPath: ':memory:' });
+  state.stores.set(repoRoot, store);
+  state.latchSessionRun('sess-root', runId, repoRoot, 3);
+  store.createRun({
+    runId,
+    workspaceRoot: repoRoot,
+    ownerSessionId: 'sess-root',
+    ownerPid: process.pid,
+    leaseMs: 60_000,
+    tier: 3,
+    state: opts.runState ?? 'VERIFYING',
+    originalObjective: 'Ship UltraCode workflow assessment gate',
+    baseCommitSha: '0000000000000000',
+  });
+  store.updateRunFields(runId, {
+    ultracodeClarified: true,
+    workspaceTreeEpoch: 2,
+    unitsDoneSinceAssess: opts.unitsDoneSinceAssess ?? 0,
+    remediationRounds: opts.remediationRounds ?? 0,
+  });
+  const reqs: RequirementRecord[] = [
+    { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Implement core gate', revisionIntroduced: 1 },
+  ];
+  const oracles: OracleRecord[] = [
+    {
+      oracleId: 'ORC-1',
+      reqIds: ['REQ-1'],
+      kind: 'unit',
+      argv: ['vitest', 'run'],
+      proofStatus: opts.oracleStatus ?? 'proven',
+      dirtyEpoch: opts.oracleDirtyEpoch ?? 2,
+      provenEpoch: opts.oracleProvenEpoch === undefined ? 2 : opts.oracleProvenEpoch,
+      lastExitCode: 0,
+    },
+  ];
+  store.upsertRequirements(runId, reqs);
+  store.upsertUnits(runId, [
+    {
+      unitId: 'U-1',
+      parentId: null,
+      kind: 'task',
+      seq: 1,
+      wave: 1,
+      isSketch: false,
+      title: 'Implement gate',
+      reqIds: ['REQ-1'],
+      dependsOn: [],
+      allowedWriteGlobs: ['src/**'],
+      retryRung: 0,
+      status: 'done',
+      commitSha: 'abc123',
+    },
+    ...(opts.hasPendingSketch ? [{
+      unitId: 'S-2',
+      parentId: null,
+      kind: 'slice' as const,
+      seq: 2,
+      wave: 2,
+      isSketch: true,
+      title: 'Next sketch slice',
+      reqIds: ['REQ-1'],
+      dependsOn: ['U-1'],
+      allowedWriteGlobs: ['src/**'],
+      retryRung: 0,
+      status: 'sketch' as const,
+      commitSha: null,
+    }] : []),
+  ]);
+  store.upsertOracles(runId, oracles);
+  return { store, runId, reqs, oracles };
+}
+
+function makeCleanReport(evidenceRef = 'src/real.ts:3'): AssessmentAuditReport {
+  return {
+    verdict: 'READY_FOR_100PCT_CLOSEOUT',
+    requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef, gap: '' }],
+    evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
+    planMandatedDefects: [],
+    remediationTasks: [],
+  };
+}
+
+afterEach(() => {
+  while (trackedStates.length > 0) trackedStates.pop()?.disposeAllStores();
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe('workflow templates', () => {
+  it('defines syntactically valid host-authoritative preflight & assessment scripts with exact schemas', () => {
+    expect(PREFLIGHT_WORKFLOW_META.name).toBe('ultracode-preflight-discovery');
+    expect(ASSESSMENT_WORKFLOW_META.name).toBe('ultracode-progress-assessment');
+
+    // Both scripts must compile cleanly as async workflow bodies
+    expect(() => new Function('args', 'phase', 'parallel', 'agent', `return (async () => {\n${PREFLIGHT_WORKFLOW_SCRIPT}\n})();`)).not.toThrow();
+    expect(() => new Function('args', 'phase', 'parallel', 'agent', `return (async () => {\n${ASSESSMENT_WORKFLOW_SCRIPT}\n})();`)).not.toThrow();
+
+    for (const token of ['codebase-mapper', 'requirement-decomposer', 'ambiguity-triager', 'codebaseSummary', 'candidateRequirements', 'autoResolvedDecisions', 'blockingQuestions', 'multi_select']) {
+      expect(PREFLIGHT_WORKFLOW_SCRIPT).toContain(token);
+    }
+    for (const token of ['requirement-100pct-auditor', 'evidence-architecture-examiner', 'checkpoint', 'evaluatedTreeEpoch', 'completionPct', 'verdict', 'requirementAudit', 'evidenceAudit', 'architectureHealth', 'planMandatedDefects', 'remediationTasks']) {
+      expect(ASSESSMENT_WORKFLOW_SCRIPT).toContain(token);
+    }
+  });
+});
+
+describe('host-direct workflowEngine invocation & generic workflow isolation', () => {
+  it('passes built-in PREFLIGHT_WORKFLOW_SCRIPT to workflowEngine.start() via per-agent preset probe and records receipt', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { runId } = seedRun(state, repo, { runState: 'SCOPING' });
+    const startSpy = vi.fn(async () => ({
+      id: 'wf-preflight-host-1',
+      agentsStarted: 3,
+      result: Promise.resolve({
+        codebaseSummary: 'Mapped packages/dsh-host',
+        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Ship gate', source: 'objective' }],
+        autoResolvedDecisions: [{ topic: 'Storage', decision: 'SQLite', evidence: 'sqlite-store.ts:1' }],
+        blockingQuestions: [{
+          id: 'Q1',
+          header: 'Rollout',
+          question: 'Enable strict mode?',
+          multi_select: false,
+          options: [{ label: 'Yes (Recommended)', description: 'Enforce P1-P4' }],
+        }],
+      }),
+    }));
+    const host = createMockHost({ presetWorkflowEngine: { start: startSpy } });
+    const parentAgent: DshAgent = { id: 'lead-1', sessionId: 'sess-root', workspaceRoot: repo };
+
+    const out = await runHostPreflightWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, agent: parentAgent });
+
+    expect(out.ok).toBe(true);
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    const call = startSpy.mock.calls[0]?.[0];
+    expect(call?.script).toBe(PREFLIGHT_WORKFLOW_SCRIPT);
+    expect(call?.meta).toEqual(PREFLIGHT_WORKFLOW_META);
+    expect(call?.parent).toBe(parentAgent);
+    expect(state.preflightReceipts.get(runId)).toMatchObject({
+      runId,
+      workflowId: 'wf-preflight-host-1',
+      blockingQuestionCount: 1,
+    });
+  });
+
+  it('rejects preflight when agentsStarted < 3 without writing preflightReceipts', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { runId } = seedRun(state, repo, { runState: 'SCOPING' });
+    const host = createMockHost({
+      workflowEngine: { start: async () => ({ id: 'wf-pre-shell', agentsStarted: 2, result: Promise.resolve({ codebaseSummary: 'x', blockingQuestions: [] }) }) },
+    });
+
+    const out = await runHostPreflightWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo });
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(out.errorCode).toBe('SHELL_WORKFLOW_REJECTED');
+    expect(state.preflightReceipts.has(runId)).toBe(false);
+  });
+
+  it('passes built-in ASSESSMENT_WORKFLOW_SCRIPT, marks host workflowId attested, and isolates generic workflow IDs', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { unitsDoneSinceAssess: 5, remediationRounds: 1 });
+    let emit!: (ev: DshSessionEvent) => void;
+    const startSpy = vi.fn(async () => {
+      emit({ type: 'tool/executed', agentId: 'auditor-1', toolName: 'read', payload: { callId: 'c1' } });
+      emit({ type: 'tool/executed', agentId: 'auditor-2', toolName: 'grep', payload: { callId: 'c2' } });
+      return { id: 'wf-assess-host-1', agentsStarted: 2, result: Promise.resolve(makeCleanReport('src/real.ts:3')) };
+    });
+    const host = createMockHost({ workflowEngine: { start: startSpy } });
+    emit = host.emitSessionEvent;
+
+    const out = await runHostAssessmentWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+
+    expect(out.ok).toBe(true);
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(startSpy.mock.calls[0]?.[0]?.script).toBe(ASSESSMENT_WORKFLOW_SCRIPT);
+    expect(startSpy.mock.calls[0]?.[0]?.meta).toEqual(ASSESSMENT_WORKFLOW_META);
+    expect(out.verdict).toBe('READY_FOR_100PCT_CLOSEOUT');
+    expect(isHostAttestedWorkflowId(state, runId, 'wf-assess-host-1')).toBe(true);
+    expect(isHostAttestedWorkflowId(state, runId, 'wf-model-generic-999')).toBe(false);
+    expect(isHostAttestedWorkflowId(state, 'other-run', 'wf-assess-host-1')).toBe(false);
+
+    const updatedRun = store.runInShortTx((tx) => tx.getRun(runId))!;
+    expect(updatedRun.lastAssessVerdict).toBe('READY_FOR_100PCT_CLOSEOUT');
+    expect(updatedRun.lastAssessWorkflowId).toBe('wf-assess-host-1');
+    expect(updatedRun.lastAssessEpoch).toBe(2);
+    expect(updatedRun.remediationRounds).toBe(0);
+    expect(updatedRun.unitsDoneSinceAssess).toBe(0);
+    expect(store.listEvents(runId).some((e) => e.kind === 'assessment')).toBe(true);
+  });
+});
+
+describe('4-proof AttestationEnvelope (P1-P4)', () => {
+  it('P1: rejects 0 or 1 subagent shell workflow AND read-only tool violations with SHELL_WORKFLOW_REJECTED without persisting verdict', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo);
+
+    for (const agentsStarted of [0, 1]) {
+      let emit!: (ev: DshSessionEvent) => void;
+      const host = createMockHost({
+        workflowEngine: {
+          start: async () => {
+            emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+            emit({ type: 'tool/executed', agentId: 'a2', toolName: 'glob' });
+            return { id: `wf-shell-${agentsStarted}`, agentsStarted, result: Promise.resolve(makeCleanReport()) };
+          },
+        },
+      });
+      emit = host.emitSessionEvent;
+      const out = await runHostAssessmentWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+      expect(out.ok).toBe(false);
+      if (!out.ok) {
+        expect(out.errorCode).toBe('SHELL_WORKFLOW_REJECTED');
+        expect(out.envelope?.p1AgentsOk).toBe(false);
+      }
+      expect(isHostAttestedWorkflowId(state, runId, `wf-shell-${agentsStarted}`)).toBe(false);
+      expect(store.runInShortTx((tx) => tx.getRun(runId))?.lastAssessVerdict).toBeNull();
+    }
+
+    // Read-only violation (child invokes write) also fails P1
+    let emitViolation!: (ev: DshSessionEvent) => void;
+    const hostV = createMockHost({
+      workflowEngine: {
+        start: async () => {
+          emitViolation({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+          emitViolation({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+          emitViolation({ type: 'tool/executed', agentId: 'a2', toolName: 'write' });
+          return { id: 'wf-ro-violation', agentsStarted: 2, result: Promise.resolve(makeCleanReport()) };
+        },
+      },
+    });
+    emitViolation = hostV.emitSessionEvent;
+    const outV = await runHostAssessmentWorkflow(hostV.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'manual' });
+    expect(outV.ok).toBe(false);
+    if (!outV.ok) {
+      expect(outV.errorCode).toBe('SHELL_WORKFLOW_REJECTED');
+      expect(outV.envelope?.readOnlyViolations).toBeGreaterThan(0);
+      expect(outV.envelope?.p1AgentsOk).toBe(false);
+    }
+  });
+
+  it('P2: rejects 0 read-only tool calls (memory-only shell) with SHELL_WORKFLOW_REJECTED and never persists verdict', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo);
+    const host = createMockHost({
+      workflowEngine: {
+        start: async () => ({ id: 'wf-mem-only', agentsStarted: 2, result: Promise.resolve(makeCleanReport()) }),
+      },
+    });
+
+    const out = await runHostAssessmentWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(out.ok).toBe(false);
+    if (!out.ok) {
+      expect(out.errorCode).toBe('SHELL_WORKFLOW_REJECTED');
+      expect(out.envelope?.p1AgentsOk).toBe(true);
+      expect(out.envelope?.p2ToolEvidenceOk).toBe(false);
+      expect(out.envelope?.readOnlyToolCalls).toBe(0);
+    }
+    expect(isHostAttestedWorkflowId(state, runId, 'wf-mem-only')).toBe(false);
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.lastAssessVerdict).toBeNull();
+  });
+
+  it('P3: overrides empty requirementAudit: [] and stale oracle from READY_FOR_100PCT_CLOSEOUT to REMEDIATION_REQUIRED', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { runId, reqs, oracles } = seedRun(state, repo);
+
+    // Direct verifyAttestationEnvelope check for empty requirementAudit: []
+    const emptyAtt = verifyAttestationEnvelope({
+      workflowId: 'wf-empty-audit',
+      repoRoot: repo,
+      minAgents: 2,
+      agentsStarted: 2,
+      readOnlyViolations: 0,
+      readOnlyToolCalls: 2,
+      activeReqs: reqs,
+      oracles,
+      report: { verdict: 'READY_FOR_100PCT_CLOSEOUT', requirementAudit: [] },
+    });
+    expect(emptyAtt.ok).toBe(true);
+    expect(emptyAtt.verdict).toBe('REMEDIATION_REQUIRED');
+    expect(emptyAtt.envelope.p3TruthOverridden).toBe(true);
+
+    // End-to-end stale oracle check
+    const staleState = createState();
+    const { store: staleStore, runId: staleRunId } = seedRun(staleState, repo, {
+      runId: 'run-stale-1',
+      oracleStatus: 'proven',
+      oracleDirtyEpoch: 5,
+      oracleProvenEpoch: 2,
+    });
+    let emit!: (ev: DshSessionEvent) => void;
+    const host = createMockHost({
+      workflowEngine: {
+        start: async () => {
+          emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+          emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+          return { id: 'wf-stale-oracle', agentsStarted: 2, result: Promise.resolve(makeCleanReport()) };
+        },
+      },
+    });
+    emit = host.emitSessionEvent;
+
+    const out = await runHostAssessmentWorkflow(host.ctx, { state: staleState }, { runId: staleRunId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.verdict).toBe('REMEDIATION_REQUIRED');
+      expect(out.envelope.p3TruthOverridden).toBe(true);
+      expect(out.remediationRounds).toBe(1);
+    }
+    expect(staleStore.runInShortTx((tx) => tx.getRun(staleRunId))?.lastAssessVerdict).toBe('REMEDIATION_REQUIRED');
+  });
+
+  it('P4: rejects hallucinated src/ghost.ts:999, out-of-range line numbers, invalid format, and escapes; accepts real file:line', async () => {
+    const repo = createTempRepo({ 'src/real.ts': 'line1\nline2\nline3\n' });
+
+    expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/ghost.ts:999', gap: '' }]).ok).toBe(false);
+    expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:99', gap: '' }]).ok).toBe(false);
+    expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:0', gap: '' }]).ok).toBe(false);
+    expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: '', gap: '' }]).ok).toBe(false);
+    expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: '../outside.ts:1', gap: '' }]).ok).toBe(false);
+    expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:3', gap: '' }]).ok).toBe(true);
+
+    // End-to-end rejection on hallucinated path and out-of-range line
+    const state = createState();
+    const { store, runId } = seedRun(state, repo);
+    for (const badRef of ['src/ghost.ts:999', 'src/real.ts:999']) {
+      let emit!: (ev: DshSessionEvent) => void;
+      const host = createMockHost({
+        workflowEngine: {
+          start: async () => {
+            emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+            emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+            return { id: `wf-p4-${badRef}`, agentsStarted: 2, result: Promise.resolve(makeCleanReport(badRef)) };
+          },
+        },
+      });
+      emit = host.emitSessionEvent;
+      const out = await runHostAssessmentWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+      expect(out.ok).toBe(false);
+      if (!out.ok) {
+        expect(out.errorCode).toBe('SHELL_WORKFLOW_REJECTED');
+        expect(out.envelope?.p4DiskEvidenceOk).toBe(false);
+      }
+      expect(store.runInShortTx((tx) => tx.getRun(runId))?.lastAssessVerdict).toBeNull();
+    }
+  });
+});
+
+describe('tiered checkpoint routing (A1-A6)', () => {
+  it('takes 0-Token <50ms deterministic fast-path for healthy A2/A3/A4 checkpoints', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { runId } = seedRun(state, repo, { unitsDoneSinceAssess: 4 });
+    const startSpy = vi.fn();
+    const host = createMockHost({ workflowEngine: { start: startSpy } });
+
+    for (const checkpoint of ['periodic', 'amendment', 'recovery'] as const) {
+      const t0 = performance.now();
+      const out = await runHostAssessmentWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, checkpoint });
+      const elapsedMs = performance.now() - t0;
+      expect(out.ok).toBe(true);
+      expect(out.mode).toBe('deterministic_fast_path');
+      expect(out.escalated).toBe(false);
+      expect(out.verdict).toBe('CONTINUE');
+      expect(elapsedMs).toBeLessThan(50);
+    }
+    expect(startSpy).not.toHaveBeenCalled();
+  });
+
+  it('auto-escalates A2/A3/A4 to sync LLM workflow on stale_by_ripple, units_done_since_assess >= 12, affectedSlices >= 2, or recoveryDrift', async () => {
+    const cases: Array<{
+      readonly label: string;
+      readonly checkpoint: AssessCheckpoint;
+      readonly seedOpts: Parameters<typeof seedRun>[2];
+      readonly inputExtra?: { readonly affectedSlices?: number; readonly recoveryDrift?: boolean };
+    }> = [
+      { label: 'stale_by_ripple', checkpoint: 'periodic', seedOpts: { oracleStatus: 'stale_by_ripple' } },
+      { label: 'units >= 12', checkpoint: 'periodic', seedOpts: { unitsDoneSinceAssess: 12 } },
+      { label: 'affectedSlices >= 2', checkpoint: 'amendment', seedOpts: {}, inputExtra: { affectedSlices: 2 } },
+      { label: 'recoveryDrift', checkpoint: 'recovery', seedOpts: {}, inputExtra: { recoveryDrift: true } },
+    ];
+
+    for (const tc of cases) {
+      const state = createState();
+      const repo = createTempRepo();
+      const { runId } = seedRun(state, repo, { runId: `run-${tc.label}`, ...tc.seedOpts });
+      let emit!: (ev: DshSessionEvent) => void;
+      const startSpy = vi.fn(async () => {
+        emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+        emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+        return { id: `wf-esc-${tc.label}`, agentsStarted: 2, result: Promise.resolve(makeCleanReport()) };
+      });
+      const host = createMockHost({ workflowEngine: { start: startSpy } });
+      emit = host.emitSessionEvent;
+
+      const out = await runHostAssessmentWorkflow(host.ctx, { state }, {
+        runId,
+        workspaceRoot: repo,
+        checkpoint: tc.checkpoint,
+        ...tc.inputExtra,
+      });
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(out.ok).toBe(true);
+      expect(out.mode).toBe('workflow');
+      expect(out.escalated).toBe(true);
+    }
+  });
+
+  it('always runs sync LLM workflow for A1 (slice_closeout), A5 (manual), and A6 (final_100pct)', async () => {
+    for (const checkpoint of ['slice_closeout', 'manual', 'final_100pct'] as const) {
+      const state = createState();
+      const repo = createTempRepo();
+      const { runId } = seedRun(state, repo, { runId: `run-${checkpoint}` });
+      let emit!: (ev: DshSessionEvent) => void;
+      const startSpy = vi.fn(async () => {
+        emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+        emit({ type: 'tool/executed', agentId: 'a2', toolName: 'glob' });
+        return { id: `wf-${checkpoint}`, agentsStarted: 2, result: Promise.resolve(makeCleanReport()) };
+      });
+      const host = createMockHost({ workflowEngine: { start: startSpy } });
+      emit = host.emitSessionEvent;
+
+      const out = await runHostAssessmentWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, checkpoint });
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(out.ok).toBe(true);
+      expect(out.mode).toBe('workflow');
+    }
+  });
+});
+
+describe('subagents fallback when workflowEngine is absent', () => {
+  it('launches 2 concurrent read-only ctx.subagents.startActivation and runs identical P1-P4 proofs', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { runId } = seedRun(state, repo);
+    let emit!: (ev: DshSessionEvent) => void;
+    let activeNow = 0;
+    let maxConcurrent = 0;
+    const activationSpy = vi.fn(async (opts: { readonly name?: string; readonly readOnly?: boolean; readonly maxDepth?: number }) => {
+      activeNow += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeNow);
+      await new Promise((r) => setTimeout(r, 10));
+      emit({ type: 'tool/executed', agentId: `sub-${opts.name}`, toolName: 'read' });
+      activeNow -= 1;
+      if (opts.name === 'requirement-100pct-auditor') {
+        return { agentId: `sub-${opts.name}`, result: { verdict: 'READY_FOR_100PCT_CLOSEOUT', requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:2', gap: '' }] } };
+      }
+      return { agentId: `sub-${opts.name}`, result: { evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] }, planMandatedDefects: [], remediationTasks: [] } };
+    });
+    const host = createMockHost({ subagents: { startActivation: activationSpy } });
+    emit = host.emitSessionEvent;
+    const meter = attachSessionEventMeter(host.ctx, { resolveRunId: () => runId });
+
+    const out = await runHostAssessmentWorkflow(host.ctx, { state, meter }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    meter.dispose();
+
+    expect(out.ok).toBe(true);
+    expect(out.mode).toBe('subagent_fallback');
+    expect(out.verdict).toBe('READY_FOR_100PCT_CLOSEOUT');
+    expect(activationSpy).toHaveBeenCalledTimes(2);
+    expect(maxConcurrent).toBe(2);
+    for (const call of activationSpy.mock.calls) {
+      expect(call[0]?.readOnly).toBe(true);
+      expect(call[0]?.maxDepth).toBe(0);
+    }
+    expect(isHostAttestedWorkflowId(state, runId, out.workflowId)).toBe(true);
+  });
+
+  it('rejects subagent fallback via P2/P4 when no read-only tools are called or file:line is hallucinated, and forbids self-check when both engines absent', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { runId } = seedRun(state, repo);
+
+    // Fallback with 0 tool calls -> P2 fails
+    const noToolHost = createMockHost({
+      subagents: {
+        startActivation: async () => makeCleanReport('src/real.ts:2'),
+      },
+    });
+    const p2Fail = await runHostAssessmentWorkflow(noToolHost.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(p2Fail.ok).toBe(false);
+    if (!p2Fail.ok) expect(p2Fail.errorCode).toBe('SHELL_WORKFLOW_REJECTED');
+
+    // Fallback with hallucinated path -> P4 fails
+    let emit!: (ev: DshSessionEvent) => void;
+    const p4Host = createMockHost({
+      subagents: {
+        startActivation: async (opts) => {
+          emit({ type: 'tool/executed', agentId: `sub-${opts.name}`, toolName: 'read' });
+          return makeCleanReport('src/ghost.ts:999');
+        },
+      },
+    });
+    emit = p4Host.emitSessionEvent;
+    const p4Fail = await runHostAssessmentWorkflow(p4Host.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(p4Fail.ok).toBe(false);
+    if (!p4Fail.ok) {
+      expect(p4Fail.errorCode).toBe('SHELL_WORKFLOW_REJECTED');
+      expect(p4Fail.envelope?.p4DiskEvidenceOk).toBe(false);
+    }
+
+    // Both workflowEngine and subagents absent -> NEVER self-checks
+    const emptyHost = createMockHost();
+    const noEngine = await runHostAssessmentWorkflow(emptyHost.ctx, { state }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(noEngine.ok).toBe(false);
+    if (!noEngine.ok) expect(noEngine.errorCode).toBe('SHELL_WORKFLOW_REJECTED');
+
+    // Preflight fallback launches 3 concurrent read-only activations
+    const preSpy = vi.fn(async (opts: { readonly name?: string; readonly readOnly?: boolean }) => ({
+      codebaseSummary: `summary-${opts.name}`,
+      candidateRequirements: [],
+      autoResolvedDecisions: [],
+      blockingQuestions: [],
+    }));
+    const preHost = createMockHost({ subagents: { startActivation: preSpy } });
+    const preOut = await runHostPreflightWorkflow(preHost.ctx, { state }, { runId, workspaceRoot: repo });
+    expect(preOut.ok).toBe(true);
+    expect(preSpy).toHaveBeenCalledTimes(3);
+    for (const c of preSpy.mock.calls) expect(c[0]?.readOnly).toBe(true);
+  });
+});
+
+describe('cross-round remediation breaker', () => {
+  it('forces PAUSED (REMEDIATION_LIMIT_REACHED) on duplicate gapSignature across rounds', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runState: 'VERIFYING' });
+
+    const runRound = async (gapText: string, wfId: string) => {
+      let emit!: (ev: DshSessionEvent) => void;
+      const host = createMockHost({
+        workflowEngine: {
+          start: async () => {
+            emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+            emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+            return {
+              id: wfId,
+              agentsStarted: 2,
+              result: Promise.resolve({
+                verdict: 'REMEDIATION_REQUIRED',
+                requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: gapText }],
+              }),
+            };
+          },
+        },
+      });
+      emit = host.emitSessionEvent;
+      return runHostAssessmentWorkflow(host.ctx, { state, maxRemediationRounds: 3 }, { runId, workspaceRoot: repo, checkpoint: 'slice_closeout' });
+    };
+
+    const r1 = await runRound('Missing edge validation', 'wf-rem-1');
+    expect(r1.ok).toBe(true);
+    if (r1.ok) {
+      expect(r1.verdict).toBe('REMEDIATION_REQUIRED');
+      expect(r1.paused).toBe(false);
+      expect(r1.remediationRounds).toBe(1);
+    }
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('VERIFYING');
+
+    // Same gap (even with different whitespace/casing) -> identical gapSignature -> immediate PAUSED!
+    const r2 = await runRound('  missing   edge validation  ', 'wf-rem-2');
+    expect(r2.ok).toBe(true);
+    if (r2.ok) {
+      expect(r2.verdict).toBe('PAUSE_FOR_HUMAN');
+      expect(r2.paused).toBe(true);
+      expect(r2.pauseReason).toBe('REMEDIATION_LIMIT_REACHED');
+      expect(r2.remediationRounds).toBe(2);
+    }
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('PAUSED');
+    expect(state.pauseReasons.get(runId)).toBe('REMEDIATION_LIMIT_REACHED');
+  });
+
+  it('forces PAUSED (REMEDIATION_LIMIT_REACHED) when remediation_rounds reaches maxRemediationRounds with distinct gaps', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runState: 'VERIFYING' });
+
+    const runGap = async (round: number) => {
+      let emit!: (ev: DshSessionEvent) => void;
+      const host = createMockHost({
+        workflowEngine: {
+          start: async () => {
+            emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+            emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+            return {
+              id: `wf-max-${round}`,
+              agentsStarted: 2,
+              result: Promise.resolve({
+                verdict: 'REMEDIATION_REQUIRED',
+                requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/real.ts:1', gap: `Distinct gap #${round}` }],
+              }),
+            };
+          },
+        },
+      });
+      emit = host.emitSessionEvent;
+      return runHostAssessmentWorkflow(host.ctx, { state, maxRemediationRounds: 3 }, { runId, workspaceRoot: repo, checkpoint: 'slice_closeout' });
+    };
+
+    const r1 = await runGap(1);
+    const r2 = await runGap(2);
+    const r3 = await runGap(3);
+
+    expect(r1.ok && !r1.paused && r1.verdict === 'REMEDIATION_REQUIRED' && r1.remediationRounds === 1).toBe(true);
+    expect(r2.ok && !r2.paused && r2.verdict === 'REMEDIATION_REQUIRED' && r2.remediationRounds === 2).toBe(true);
+    expect(r3.ok && r3.paused && r3.verdict === 'PAUSE_FOR_HUMAN' && r3.pauseReason === 'REMEDIATION_LIMIT_REACHED' && r3.remediationRounds === 3).toBe(true);
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('PAUSED');
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.remediationRounds).toBe(3);
+    expect(state.pauseReasons.get(runId)).toBe('REMEDIATION_LIMIT_REACHED');
+  });
+});
