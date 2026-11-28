@@ -57,11 +57,14 @@ Version: 1.1.0
 
 ## 验收标准
 
-- [ ] `sqlite-store.ts` 与 `sqlite-migrations.ts` 单测覆盖仓外建库权限、RAM 哨兵外部篡改必捕、FTS5 同步触发器与 `v1→v2` 无损迁移及高版本拒写
-- [ ] `git-workspace.ts` 与 `forensics.ts` 单测覆盖 O(dirty) 对账 10 万文件级延迟、POSIX 硬链接拦截、`execHardenedGit` 免疫 `diff.external` 与无损保留 WIP 恢复 + 凭据脱敏
-- [ ] `judge-runner.ts` 单测覆盖传递测试闭包锁定（含 `setupFiles`/`conftest.py`）、机器报告 0 用例必红、`pgid` 孤儿强杀、V8/LCOV 回填 `dep_index` 与 2 探针 Flaky 鉴伪
-- [ ] `context-prewarmer.ts` 与 `flight-exporter.ts` 单测覆盖 L1 复用目录 ≤1.2KB、预热包 ≤2.2KB、Curia 取代链解析与 `--write-curia` 通过 `check-docs.mjs --strict`
-- [ ] `selftest.ts` 独立子进程 12 腿全绿，故意破坏任一守卫逻辑时自检必报红
+- [x] `sqlite-store.ts` 与 `sqlite-migrations.ts` 单测覆盖仓外建库权限、RAM 哨兵外部篡改必捕、FTS5 同步触发器与 `v1→v2` 无损迁移及高版本拒写
+- [x] `git-workspace.ts` 与 `forensics.ts` 单测覆盖 O(dirty) 对账 10 万文件级延迟、POSIX 硬链接拦截、`execHardenedGit` 免疫 `diff.external` 与无损保留 WIP 恢复 + 凭据脱敏
+- [x] `judge-runner.ts` 单测覆盖传递测试闭包锁定（含 `setupFiles`/`conftest.py`）、机器报告 0 用例必红、`pgid` 孤儿强杀、V8/LCOV 回填 `dep_index` 与 2 探针 Flaky 鉴伪
+- [x] `context-prewarmer.ts` 与 `flight-exporter.ts` 单测覆盖 L1 复用目录 ≤1.2KB、预热包 ≤2.2KB、Curia 取代链解析与 `--write-curia` 通过 `check-docs.mjs --strict`
+- [x] `selftest.ts` 独立子进程 12 腿全绿，故意破坏任一守卫逻辑时自检必报红
+
+> Verified: 2026-11-28 · c76196b · 5/5 · tests 88
+> Quality reviewed: lead agent 逐模块复审 packages/engines/src/*（10 模块合计 2,635 LOC ≤ 2,950 LOC，88 单测与 12 腿自检全绿）· 2026-11-28
 
 ## 适用边界
 
