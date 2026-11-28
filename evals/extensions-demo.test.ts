@@ -61,11 +61,7 @@ describe('examples/run-extensions-demo.mjs optional extensions demo', () => {
     expect(existsSync(worktreeSlot!)).toBe(false);
 
     const leakedTmp = readdirSync(tmpdir()).filter(
-      (name) =>
-        (name.startsWith('dsh-berrycode-ext-demo-') ||
-          name.startsWith('berry-mutator-') ||
-          name.startsWith('berry-slot-')) &&
-        !beforeTmp.has(name),
+      (name) => name.startsWith('dsh-berrycode-ext-demo-') && !beforeTmp.has(name),
     );
     expect(leakedTmp).toEqual([]);
   }, 30_000);

@@ -129,6 +129,7 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
   const dirtyPaths = [...new Set((await listDirtyPaths(realRoot)).map((d) => toRepoRel(realRoot, d.path)).filter(Boolean))].sort();
   if (dirtyPaths.length > 0 && gitDir) {
     const indexPath = path.join(gitDir, 'index'), origIndex = fs.existsSync(indexPath) ? fs.readFileSync(indexPath) : null;
+    const origStat = origIndex ? fs.statSync(indexPath) : null;
     try {
       await execHardenedGit(realRoot, ['add', '-A', '--', ...dirtyPaths]);
       const treeSha = (await execHardenedGit(realRoot, ['write-tree'])).stdout.trim();
@@ -137,14 +138,20 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
         const refName = `refs/berrycode/crash/${options.runId.replace(/[^A-Za-z0-9._-]/g, '_')}/${Date.now()}`;
         if (HEX_OID_RE.test(commitSha) && (await execHardenedGit(realRoot, ['update-ref', refName, commitSha])).exitCode === 0) crashRef = refName;
       }
-    } finally { if (origIndex) fs.writeFileSync(indexPath, origIndex); else fs.rmSync(indexPath, { force: true }); }
+    } finally {
+      if (origIndex) { fs.writeFileSync(indexPath, origIndex); if (origStat) fs.utimesSync(indexPath, origStat.atime, origStat.mtime); }
+      else fs.rmSync(indexPath, { force: true });
+    }
   }
   const preRunWipSet = new Set((options.preRunWipPaths ?? []).map((p) => toRepoRel(realRoot, p)).filter(Boolean)), restored: string[] = [];
   for (const rel of new Set(options.managedPaths.map((p) => toRepoRel(realRoot, p)))) {
     if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel) || preRunWipSet.has(rel)) continue;
-    if ((restoreTarget !== 'HEAD' || headSha !== null) && (await execHardenedGit(realRoot, ['checkout', restoreTarget, '--', rel])).exitCode === 0) { restored.push(rel); continue; }
-    if (headSha) await execHardenedGit(realRoot, ['reset', 'HEAD', '--', rel]);
     const full = path.join(realRoot, rel);
+    if ((restoreTarget !== 'HEAD' || headSha !== null) && (await execHardenedGit(realRoot, ['cat-file', '-e', `${restoreTarget}:${rel}`])).exitCode === 0) {
+      fs.rmSync(full, { recursive: true, force: true });
+      if ((await execHardenedGit(realRoot, ['checkout', restoreTarget, '--', rel])).exitCode === 0) { restored.push(rel); continue; }
+    }
+    if (headSha) await execHardenedGit(realRoot, ['reset', 'HEAD', '--', rel]);
     try { fs.lstatSync(full); fs.rmSync(full, { recursive: true, force: true }); restored.push(rel); } catch { /* ignore */ }
   }
   const restoredPaths = [...new Set(restored)].sort(), restoredSet = new Set(restoredPaths);
