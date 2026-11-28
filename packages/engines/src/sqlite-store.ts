@@ -1,0 +1,374 @@
+/**
+ * @berrycode/engines 仓外防篡改 SQLite 状态存储（Layer 1，零 DSH 依赖）。
+ * 契约权威见 docs/ARCHITECTURE.md §3.3、§5.1 与 .agents/plans/engines/design.md §1。
+ */
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import {
+  computeEventHash, GENESIS_HASH,
+  type AmendmentReconcileInput, type AmendmentReconcileResult, type AssessVerdict, type BerryErrorCode,
+  type IntegritySentinelResult, type LedgerNote, type LedgerNoteKind, type OracleKind, type OracleProofStatus,
+  type OracleRecord, type ReqKind, type ReqStatus, type RequirementRecord, type RunOutcome, type RunRecord,
+  type RunState, type RunTier, type StateStorePort, type StateTx, type TimeoutTier, type UnitKind,
+  type UnitStatus, type WorkUnitRecord,
+} from '@berrycode/core';
+import { runSqliteMigrations } from './sqlite-migrations.js';
+
+export interface ExternalDbPath { readonly dir: string; readonly dbPath: string; readonly repoHash: string; }
+export interface DepIndexEntry { readonly repoPath: string; readonly fileSha256: string; }
+export interface SqliteStateStoreOptions {
+  readonly dbPath?: string; readonly gitCommonDir?: string; readonly dshHome?: string;
+  readonly isPidAlive?: (pid: number) => boolean; readonly now?: () => number;
+}
+export interface CreateRunInput {
+  readonly runId: string; readonly workspaceRoot: string; readonly ownerSessionId: string; readonly ownerPid: number;
+  readonly leaseMs: number; readonly tier: 2 | 3; readonly state?: Exclude<RunState, 'IDLE'>;
+  readonly originalObjective: string; readonly currentObjective?: string; readonly baseCommitSha: string;
+  readonly maxBudgetUsd?: number | null; readonly maxHours?: number | null; readonly isPidAlive?: (pid: number) => boolean;
+}
+export interface UpsertRequirementInput extends RequirementRecord { readonly supersededBy?: string | null; }
+export interface UpsertUnitInput extends WorkUnitRecord {
+  readonly scopeSummary?: string; readonly revisionBound?: number;
+  readonly lastFailureSig?: string | null; readonly lastBlockingCount?: number | null;
+}
+export interface UpsertOracleInput extends OracleRecord {
+  readonly lockedTestPaths?: readonly string[]; readonly lockedClosureHashes?: Readonly<Record<string, string>>;
+  readonly timeoutTier?: TimeoutTier; readonly redReceiptSha?: string | null;
+  readonly v8DiffCoverage?: number | null; readonly lastSummary?: string | null;
+}
+export interface StoredEventRecord {
+  readonly seq: number; readonly runId: string; readonly unitId: string | null;
+  readonly kind: string; readonly eventHash: string; readonly payloadJson: string; readonly createdAt: number;
+}
+export type RunFieldPatch = Partial<Pick<RunRecord,
+  | 'activeUnitId' | 'state' | 'outcome' | 'currentObjective' | 'objectiveRevision' | 'activeCheckpointRef'
+  | 'pendingIntegrationTreeSha' | 'workspaceTreeEpoch' | 'ultracodeClarified' | 'unitsDoneSinceAssess'
+  | 'remediationRounds' | 'lastAssessWorkflowId' | 'lastAssessEpoch' | 'lastAssessVerdict'
+  | 'maxBudgetUsd' | 'spentUsd' | 'spentTokens' | 'maxHours' | 'leaseExpiresAt'
+>>;
+
+export class ControlPlaneTamperedError extends Error {
+  readonly code: Extract<BerryErrorCode, 'CONTROL_PLANE_TAMPERED'> = 'CONTROL_PLANE_TAMPERED';
+  override readonly name = 'ControlPlaneTamperedError';
+  constructor(detail: string) { super(detail); }
+}
+
+export class RunLockedError extends Error {
+  readonly code: Extract<BerryErrorCode, 'RUN_LOCKED_BY_OTHER_SESSION'> = 'RUN_LOCKED_BY_OTHER_SESSION';
+  override readonly name = 'RunLockedError';
+  readonly activeRunId: string; readonly ownerSessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number;
+  constructor(run: RunRecord) {
+    super(`Workspace locked by session ${run.ownerSessionId} (pid=${run.ownerPid}, run=${run.runId})`);
+    this.activeRunId = run.runId; this.ownerSessionId = run.ownerSessionId; this.ownerPid = run.ownerPid; this.leaseExpiresAt = run.leaseExpiresAt;
+  }
+}
+
+interface SentinelTriple { readonly ino: number; readonly dataVersion: number; readonly criticalTableSha256: string; }
+type Row = Record<string, unknown>;
+
+const PATCH_KEYS = new Set<string>([
+  'activeUnitId', 'state', 'outcome', 'currentObjective', 'objectiveRevision', 'activeCheckpointRef',
+  'pendingIntegrationTreeSha', 'workspaceTreeEpoch', 'ultracodeClarified', 'unitsDoneSinceAssess',
+  'remediationRounds', 'lastAssessWorkflowId', 'lastAssessEpoch', 'lastAssessVerdict',
+  'maxBudgetUsd', 'spentUsd', 'spentTokens', 'maxHours', 'leaseExpiresAt',
+]);
+const REQ_COLS = ['req_id', 'run_id', 'kind', 'statement', 'revision_introduced', 'forbidden_globs_json', 'status', 'superseded_by', 'created_at'] as const;
+const UNIT_COLS = ['unit_id', 'run_id', 'parent_id', 'kind', 'seq', 'wave', 'is_sketch', 'title', 'scope_summary', 'req_ids_json', 'depends_on_json', 'allowed_write_globs_json', 'revision_bound', 'retry_rung', 'last_failure_sig', 'last_blocking_count', 'status', 'commit_sha', 'updated_at'] as const;
+const ORACLE_COLS = ['oracle_id', 'run_id', 'req_ids_json', 'kind', 'argv_json', 'locked_test_paths_json', 'locked_closure_hashes_json', 'timeout_tier', 'red_receipt_sha', 'proof_status', 'v8_diff_coverage', 'dirty_epoch', 'proven_epoch', 'last_exit_code', 'last_summary', 'updated_at'] as const;
+const NOTE_COLS = ['note_id', 'workspace_root', 'kind', 'scope_path', 'title', 'summary', 'ceiling', 'due_at', 'max_file_loc', 'upgrade_plan', 'status', 'updated_at'] as const;
+
+const buildUpsertSql = (table: string, pk: string, cols: readonly string[], skip: readonly string[] = []): string => {
+  const skipSet = new Set([pk, ...skip]);
+  return `INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')}) ON CONFLICT(${pk}) DO UPDATE SET ${cols.filter((c) => !skipSet.has(c)).map((c) => `${c}=excluded.${c}`).join(',')}`;
+};
+
+export function resolveExternalDbPath(gitCommonDir: string, dshHome?: string): ExternalDbPath {
+  const repoHash = createHash('sha256').update(realpathSync(gitCommonDir)).digest('hex').slice(0, 16);
+  const dir = join(dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'berrycode', 'repos', repoHash);
+  return { dir, dbPath: join(dir, 'state.db'), repoHash };
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+const isThenable = (v: unknown): v is PromiseLike<unknown> =>
+  (typeof v === 'object' || typeof v === 'function') && v !== null && typeof (v as { then?: unknown }).then === 'function';
+const optStr = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
+const optNum = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
+const parseArr = (raw: unknown): readonly string[] => { const p: unknown = JSON.parse(String(raw ?? '[]')); return Array.isArray(p) ? p.map(String) : []; };
+const toSnake = (key: string): string => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+const sanitizeFtsQuery = (query: string): string | null => {
+  const toks = query.replace(/["'`]/g, ' ').split(/\s+/).filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t));
+  return toks.length === 0 ? null : toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
+};
+const matchesScopePrefix = (noteScope: string, scopePath: string): boolean => {
+  const norm = scopePath.replace(/\/+$/, '');
+  return norm === '' || (scopePath.endsWith('/') ? noteScope.startsWith(scopePath) : noteScope === norm || noteScope.startsWith(`${norm}/`));
+};
+
+const mapRunRow = (r: Row): RunRecord => ({
+  runId: String(r.run_id), workspaceRoot: String(r.workspace_root), ownerSessionId: String(r.owner_session_id),
+  ownerPid: Number(r.owner_pid), leaseExpiresAt: Number(r.lease_expires_at), activeUnitId: optStr(r.active_unit_id),
+  tier: Number(r.tier) as RunTier, state: String(r.state) as RunState, outcome: optStr(r.outcome) as RunOutcome,
+  originalObjective: String(r.original_objective), currentObjective: String(r.current_objective),
+  objectiveRevision: Number(r.objective_revision), baseCommitSha: String(r.base_commit_sha),
+  activeCheckpointRef: optStr(r.active_checkpoint_ref), pendingIntegrationTreeSha: optStr(r.pending_integration_tree_sha),
+  workspaceTreeEpoch: Number(r.workspace_tree_epoch), ultracodeClarified: Number(r.ultracode_clarified) !== 0,
+  unitsDoneSinceAssess: Number(r.units_done_since_assess), remediationRounds: Number(r.remediation_rounds),
+  lastAssessWorkflowId: optStr(r.last_assess_workflow_id), lastAssessEpoch: Number(r.last_assess_epoch),
+  lastAssessVerdict: optStr(r.last_assess_verdict) as AssessVerdict | null, maxBudgetUsd: optNum(r.max_budget_usd),
+  spentUsd: Number(r.spent_usd), spentTokens: Number(r.spent_tokens), maxHours: optNum(r.max_hours),
+  startedAt: Number(r.started_at), updatedAt: Number(r.updated_at),
+});
+const mapReqRow = (r: Row): RequirementRecord => ({
+  reqId: String(r.req_id), kind: String(r.kind) as ReqKind, status: String(r.status) as ReqStatus,
+  statement: String(r.statement), revisionIntroduced: Number(r.revision_introduced), forbiddenGlobs: parseArr(r.forbidden_globs_json),
+});
+const mapUnitRow = (r: Row): WorkUnitRecord => ({
+  unitId: String(r.unit_id), parentId: optStr(r.parent_id), kind: String(r.kind) as UnitKind, seq: Number(r.seq),
+  wave: Number(r.wave), isSketch: Number(r.is_sketch) !== 0, title: String(r.title), reqIds: parseArr(r.req_ids_json),
+  dependsOn: parseArr(r.depends_on_json), allowedWriteGlobs: parseArr(r.allowed_write_globs_json),
+  retryRung: Number(r.retry_rung), status: String(r.status) as UnitStatus, commitSha: optStr(r.commit_sha),
+});
+const mapOracleRow = (r: Row): OracleRecord => ({
+  oracleId: String(r.oracle_id), reqIds: parseArr(r.req_ids_json), kind: String(r.kind) as OracleKind,
+  argv: parseArr(r.argv_json), proofStatus: String(r.proof_status) as OracleProofStatus,
+  dirtyEpoch: Number(r.dirty_epoch), provenEpoch: optNum(r.proven_epoch), lastExitCode: optNum(r.last_exit_code),
+});
+const mapNoteRow = (r: Row): LedgerNote => ({
+  noteId: String(r.note_id), kind: String(r.kind) as LedgerNoteKind, scopePath: String(r.scope_path),
+  title: String(r.title), summary: String(r.summary), ceiling: optStr(r.ceiling), dueAt: optNum(r.due_at),
+  maxFileLoc: optNum(r.max_file_loc), upgradePlan: optStr(r.upgrade_plan), status: String(r.status) as LedgerNote['status'],
+});
+
+export class SqliteStateStore implements StateStorePort {
+  readonly dbPath: string;
+  readonly #db: DatabaseSync;
+  readonly #isPidAlive: (pid: number) => boolean;
+  readonly #now: () => number;
+  #sentinel: SentinelTriple;
+  #inTx = false;
+
+  private constructor(db: DatabaseSync, dbPath: string, isPidAlive: (pid: number) => boolean, now: () => number) {
+    this.#db = db; this.dbPath = dbPath; this.#isPidAlive = isPidAlive; this.#now = now;
+    this.#sentinel = this.#captureSentinel();
+  }
+
+  static open(options: SqliteStateStoreOptions): SqliteStateStore {
+    let dbPath = options.dbPath;
+    let dir: string | null = null;
+    if (!dbPath) {
+      if (!options.gitCommonDir) throw new Error('SqliteStateStore.open requires dbPath or gitCommonDir');
+      ({ dbPath, dir } = resolveExternalDbPath(options.gitCommonDir, options.dshHome));
+    } else if (dbPath !== ':memory:') dir = dirname(dbPath);
+    if (dir !== null) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
+    const db = new DatabaseSync(dbPath);
+    try {
+      runSqliteMigrations(db, { dbPath });
+      if (dir !== null) { chmodSync(dir, 0o700); chmodSync(dbPath, 0o600); }
+      return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()));
+    } catch (err) { db.close(); throw err; }
+  }
+  close(): void { this.#db.close(); }
+
+  #captureSentinel(): SentinelTriple {
+    const ino = this.dbPath === ':memory:' ? 0 : statSync(this.dbPath).ino;
+    const dv = this.#db.prepare('PRAGMA data_version').get() as { data_version?: unknown } | undefined;
+    const critical = {
+      runs: this.#db.prepare('SELECT * FROM runs ORDER BY run_id').all(),
+      requirements: this.#db.prepare('SELECT * FROM requirements ORDER BY req_id').all(),
+      work_units: this.#db.prepare('SELECT * FROM work_units ORDER BY unit_id').all(),
+      oracles: this.#db.prepare('SELECT * FROM oracles ORDER BY oracle_id').all(),
+      eventHeads: this.#db.prepare('SELECT e.run_id,e.seq,e.event_hash FROM events e INNER JOIN (SELECT run_id,MAX(seq) AS max_seq FROM events GROUP BY run_id) m ON e.run_id=m.run_id AND e.seq=m.max_seq ORDER BY e.run_id').all(),
+    };
+    return { ino, dataVersion: Number(dv?.data_version ?? 0), criticalTableSha256: createHash('sha256').update(JSON.stringify(critical)).digest('hex') };
+  }
+  assertIntegritySentinel(): IntegritySentinelResult {
+    let cur: SentinelTriple;
+    try { cur = this.#captureSentinel(); } catch (err) { return { ok: false, code: 'CONTROL_PLANE_TAMPERED', detail: `Unable to inspect state DB: ${err instanceof Error ? err.message : String(err)}` }; }
+    const diffs: string[] = [];
+    if (cur.ino !== this.#sentinel.ino) diffs.push(`ino ${this.#sentinel.ino}->${cur.ino}`);
+    if (cur.dataVersion !== this.#sentinel.dataVersion) diffs.push(`data_version ${this.#sentinel.dataVersion}->${cur.dataVersion}`);
+    if (cur.criticalTableSha256 !== this.#sentinel.criticalTableSha256) diffs.push('criticalTableSha256 mismatch');
+    return diffs.length === 0 ? { ok: true } : { ok: false, code: 'CONTROL_PLANE_TAMPERED', detail: `Control-plane tamper detected: ${diffs.join(', ')}` };
+  }
+  verifyBeforeWrite(): void { const check = this.assertIntegritySentinel(); if (!check.ok) throw new ControlPlaneTamperedError(check.detail); }
+
+  #createTx(): StateTx {
+    const db = this.#db; const now = this.#now;
+    return {
+      getRun: (id) => { const r = db.prepare('SELECT * FROM runs WHERE run_id=?').get(id) as Row | undefined; return r ? mapRunRow(r) : null; },
+      updateRunState: (id, st, out) => { db.prepare('UPDATE runs SET state=?,outcome=?,updated_at=? WHERE run_id=?').run(st, out, now(), id); },
+      bumpWorkspaceEpoch: (id) => {
+        if (Number(db.prepare('UPDATE runs SET workspace_tree_epoch=workspace_tree_epoch+1,updated_at=? WHERE run_id=?').run(now(), id).changes) === 0) throw new Error(`Run not found: ${id}`);
+        return Number((db.prepare('SELECT workspace_tree_epoch FROM runs WHERE run_id=?').get(id) as { workspace_tree_epoch: number }).workspace_tree_epoch);
+      },
+      listRequirements: (id) => (db.prepare('SELECT * FROM requirements WHERE run_id=? ORDER BY req_id').all(id) as Row[]).map(mapReqRow),
+      listUnits: (id) => (db.prepare('SELECT * FROM work_units WHERE run_id=? ORDER BY wave ASC,seq ASC,unit_id ASC').all(id) as Row[]).map(mapUnitRow),
+      listOracles: (id) => (db.prepare('SELECT * FROM oracles WHERE run_id=? ORDER BY oracle_id').all(id) as Row[]).map(mapOracleRow),
+      appendEvent: (runId, kind, payloadJson, unitId = null) => {
+        const prev = db.prepare('SELECT event_hash FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 1').get(runId) as { event_hash?: string } | undefined;
+        const hash = computeEventHash(prev?.event_hash ?? GENESIS_HASH, kind, payloadJson);
+        db.prepare('INSERT INTO events (run_id,unit_id,kind,event_hash,payload_json,created_at) VALUES (?,?,?,?,?,?)').run(runId, unitId, kind, hash, payloadJson, now());
+        return hash;
+      },
+    };
+  }
+  runInShortTx<T>(fn: (tx: StateTx) => T): T {
+    if (this.#inTx) throw new Error('Nested runInShortTx is not permitted');
+    this.#db.exec('BEGIN IMMEDIATE;');
+    this.#inTx = true;
+    try {
+      this.verifyBeforeWrite();
+      const result = fn(this.#createTx());
+      if (isThenable(result)) { Promise.resolve(result).then(undefined, () => undefined); throw new Error('runInShortTx callback must be synchronous; Promises/thenables are forbidden'); }
+      this.#db.exec('COMMIT;');
+      this.#sentinel = this.#captureSentinel();
+      return result;
+    } catch (err) {
+      try { this.#db.exec('ROLLBACK;'); } catch { /* already rolled back */ }
+      throw err;
+    } finally { this.#inTx = false; }
+  }
+
+  getActiveRun(workspaceRoot: string): RunRecord | null {
+    const row = this.#db.prepare("SELECT * FROM runs WHERE workspace_root=? AND state!='IDLE' ORDER BY updated_at DESC LIMIT 1").get(workspaceRoot) as Row | undefined;
+    return row ? mapRunRow(row) : null;
+  }
+  #assertLeaseFree(run: RunRecord, sessionId: string, isPidAlive?: (pid: number) => boolean): void {
+    if (run.state !== 'IDLE' && run.ownerSessionId !== sessionId && run.leaseExpiresAt > this.#now() && (isPidAlive ?? this.#isPidAlive)(run.ownerPid)) throw new RunLockedError(run);
+  }
+  #claimLease(runId: string, sessionId: string, pid: number, leaseMs: number, checkWs: boolean, requireActive: boolean, isPidAlive?: (pid: number) => boolean): RunRecord {
+    return this.runInShortTx((tx) => {
+      const run = tx.getRun(runId);
+      if (!run) throw new Error(`Run not found: ${runId}`);
+      if (requireActive && run.state === 'IDLE') throw new Error(`Cannot takeover IDLE run: ${runId}`);
+      if (checkWs) { const active = this.getActiveRun(run.workspaceRoot); if (active) this.#assertLeaseFree(active, sessionId, isPidAlive); }
+      this.#assertLeaseFree(run, sessionId, isPidAlive);
+      const now = this.#now();
+      this.#db.prepare('UPDATE runs SET owner_session_id=?,owner_pid=?,lease_expires_at=?,updated_at=? WHERE run_id=?').run(sessionId, pid, now + leaseMs, now, runId);
+      return tx.getRun(runId)!;
+    });
+  }
+  createRun(input: CreateRunInput): RunRecord {
+    return this.runInShortTx((tx) => {
+      const existing = this.getActiveRun(input.workspaceRoot);
+      if (existing) {
+        this.#assertLeaseFree(existing, input.ownerSessionId, input.isPidAlive);
+        throw new Error(`Active run ${existing.runId} already exists for ${input.workspaceRoot}; use takeoverRunLease or close it first`);
+      }
+      const now = this.#now();
+      this.#db.prepare('INSERT INTO runs (run_id,workspace_root,owner_session_id,owner_pid,lease_expires_at,tier,state,outcome,original_objective,current_objective,base_commit_sha,max_budget_usd,max_hours,started_at,updated_at) VALUES (?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)')
+        .run(input.runId, input.workspaceRoot, input.ownerSessionId, input.ownerPid, now + input.leaseMs, input.tier, input.state ?? 'SCOPING', input.originalObjective, input.currentObjective ?? input.originalObjective, input.baseCommitSha, input.maxBudgetUsd ?? null, input.maxHours ?? null, now, now);
+      return tx.getRun(input.runId)!;
+    });
+  }
+  acquireRunLease(runId: string, sessionId: string, pid: number, leaseMs: number, isPidAlive?: (pid: number) => boolean): RunRecord { return this.#claimLease(runId, sessionId, pid, leaseMs, true, false, isPidAlive); }
+  takeoverRunLease(runId: string, sessionId: string, pid: number, leaseMs: number, isPidAlive?: (pid: number) => boolean): RunRecord { return this.#claimLease(runId, sessionId, pid, leaseMs, false, true, isPidAlive); }
+
+  reconcileAmendment(input: AmendmentReconcileInput): AmendmentReconcileResult {
+    return this.runInShortTx((tx) => {
+      const run = tx.getRun(input.runId);
+      if (!run) throw new Error(`Run not found: ${input.runId}`);
+      const now = this.#now();
+      const objectiveRevision = run.objectiveRevision + 1;
+      this.#db.prepare('UPDATE runs SET objective_revision=?,current_objective=?,updated_at=? WHERE run_id=?').run(objectiveRevision, input.newObjective, now, input.runId);
+      const retiredReqIds: string[] = [];
+      const supStmt = this.#db.prepare("UPDATE requirements SET status='superseded' WHERE run_id=? AND req_id=? AND status!='superseded'");
+      for (const reqId of input.supersededReqIds) if (Number(supStmt.run(input.runId, reqId).changes) > 0) retiredReqIds.push(reqId);
+      const addStmt = this.#db.prepare("INSERT INTO requirements (req_id,run_id,kind,statement,revision_introduced,forbidden_globs_json,status,superseded_by,created_at) VALUES (?,?,?,?,?,?,'active',NULL,?)");
+      for (const req of input.addedReqs) addStmt.run(req.reqId, input.runId, req.kind, req.statement, objectiveRevision, JSON.stringify(req.forbiddenGlobs ?? []), now);
+      const retiredUnitIds: string[] = [];
+      const unitStmt = this.#db.prepare("UPDATE work_units SET status='retired',updated_at=? WHERE run_id=? AND unit_id=? AND status!='retired'");
+      for (const unitId of input.impactedUnitIds) if (Number(unitStmt.run(now, input.runId, unitId).changes) > 0) retiredUnitIds.push(unitId);
+      const activeReqIds = new Set(tx.listRequirements(input.runId).filter((r) => r.status === 'active').map((r) => r.reqId));
+      const retiredOracleIds: string[] = [];
+      let deletedDepIndexCount = 0;
+      const oracleStmt = this.#db.prepare("UPDATE oracles SET proof_status='retired',updated_at=? WHERE run_id=? AND oracle_id=?");
+      const depStmt = this.#db.prepare("DELETE FROM dep_index WHERE run_id=? AND source_kind='oracle' AND source_id=?");
+      for (const o of tx.listOracles(input.runId)) {
+        if (o.proofStatus === 'retired' || o.reqIds.length === 0 || !o.reqIds.every((id) => !activeReqIds.has(id))) continue;
+        oracleStmt.run(now, input.runId, o.oracleId);
+        retiredOracleIds.push(o.oracleId);
+        deletedDepIndexCount += Number(depStmt.run(input.runId, o.oracleId).changes);
+      }
+      tx.appendEvent(input.runId, 'amendment', JSON.stringify({ objectiveRevision, newObjective: input.newObjective, retiredReqIds, addedReqIds: input.addedReqs.map((r) => r.reqId), retiredUnitIds, retiredOracleIds, deletedDepIndexCount }));
+      return { objectiveRevision, retiredReqIds, retiredUnitIds, retiredOracleIds, deletedDepIndexCount };
+    });
+  }
+
+  invalidateOraclesByPaths(runId: string, changedPaths: readonly string[]): readonly string[] {
+    const uniquePaths = [...new Set(changedPaths.filter((p) => p.length > 0))];
+    if (uniquePaths.length === 0) return [];
+    return this.runInShortTx((tx) => {
+      const epoch = tx.bumpWorkspaceEpoch(runId);
+      const now = this.#now();
+      const lookup = this.#db.prepare("SELECT DISTINCT d.source_id FROM dep_index d INNER JOIN oracles o ON o.oracle_id=d.source_id AND o.run_id=d.run_id WHERE d.run_id=? AND d.source_kind='oracle' AND o.proof_status!='retired' AND d.repo_path=?");
+      const affected = new Set<string>();
+      for (const p of uniquePaths) for (const row of lookup.all(runId, p) as { source_id: string }[]) affected.add(row.source_id);
+      const ids = [...affected].sort();
+      const upd = this.#db.prepare("UPDATE oracles SET dirty_epoch=?,proof_status='stale_by_ripple',updated_at=? WHERE run_id=? AND oracle_id=? AND proof_status!='retired'");
+      for (const id of ids) upd.run(epoch, now, runId, id);
+      return ids;
+    });
+  }
+
+  searchLedgerNotes(query: string, scopePath?: string, limitBytes = 2048): readonly LedgerNote[] {
+    const safeQuery = limitBytes > 0 ? sanitizeFtsQuery(query) : null;
+    if (!safeQuery) return [];
+    const rows = this.#db.prepare('SELECT n.* FROM ledger_notes_fts f INNER JOIN ledger_notes n ON n.rowid=f.rowid WHERE ledger_notes_fts MATCH ? ORDER BY bm25(ledger_notes_fts),n.updated_at DESC,n.note_id ASC').all(safeQuery) as Row[];
+    const out: LedgerNote[] = [];
+    let used = 0;
+    for (const row of rows) {
+      const note = mapNoteRow(row);
+      if (scopePath && !matchesScopePrefix(note.scopePath, scopePath)) continue;
+      const size = Buffer.byteLength(JSON.stringify(note), 'utf8');
+      if (used + size > limitBytes) break;
+      out.push(note);
+      used += size;
+    }
+    return out;
+  }
+
+  upsertRequirements(runId: string, reqs: readonly UpsertRequirementInput[]): void {
+    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('requirements', 'req_id', REQ_COLS, ['run_id', 'created_at'])); for (const r of reqs) s.run(r.reqId, runId, r.kind, r.statement, r.revisionIntroduced, JSON.stringify(r.forbiddenGlobs ?? []), r.status, r.supersededBy ?? null, now); });
+  }
+  upsertUnits(runId: string, units: readonly UpsertUnitInput[]): void {
+    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('work_units', 'unit_id', UNIT_COLS, ['run_id'])); for (const u of units) s.run(u.unitId, runId, u.parentId, u.kind, u.seq, u.wave, u.isSketch ? 1 : 0, u.title, u.scopeSummary ?? '', JSON.stringify(u.reqIds), JSON.stringify(u.dependsOn), JSON.stringify(u.allowedWriteGlobs), u.revisionBound ?? 1, u.retryRung, u.lastFailureSig ?? null, u.lastBlockingCount ?? null, u.status, u.commitSha, now); });
+  }
+  upsertOracles(runId: string, oracles: readonly UpsertOracleInput[]): void {
+    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('oracles', 'oracle_id', ORACLE_COLS, ['run_id'])); for (const o of oracles) s.run(o.oracleId, runId, JSON.stringify(o.reqIds), o.kind, JSON.stringify(o.argv), JSON.stringify(o.lockedTestPaths ?? []), JSON.stringify(o.lockedClosureHashes ?? {}), o.timeoutTier ?? 'fast_30s', o.redReceiptSha ?? null, o.proofStatus, o.v8DiffCoverage ?? null, o.dirtyEpoch, o.provenEpoch, o.lastExitCode, o.lastSummary ?? null, now); });
+  }
+  replaceOracleDepIndex(runId: string, oracleId: string, entries: readonly DepIndexEntry[]): void {
+    this.runInShortTx(() => {
+      this.#db.prepare("DELETE FROM dep_index WHERE run_id=? AND source_kind='oracle' AND source_id=?").run(runId, oracleId);
+      const s = this.#db.prepare("INSERT OR REPLACE INTO dep_index (source_kind,source_id,run_id,repo_path,file_sha256) VALUES ('oracle',?,?,?,?)");
+      for (const e of entries) s.run(oracleId, runId, e.repoPath, e.fileSha256);
+    });
+  }
+  upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void {
+    this.runInShortTx(() => {
+      this.#db.prepare(buildUpsertSql('ledger_notes', 'note_id', NOTE_COLS)).run(note.noteId, workspaceRoot, note.kind, note.scopePath, note.title, note.summary, note.ceiling ?? null, note.dueAt ?? null, note.maxFileLoc ?? null, note.upgradePlan ?? null, note.status, this.#now());
+    });
+  }
+  deleteLedgerNote(noteId: string): boolean { return this.runInShortTx(() => Number(this.#db.prepare('DELETE FROM ledger_notes WHERE note_id=?').run(noteId).changes) > 0); }
+  listEvents(runId: string): readonly StoredEventRecord[] {
+    return (this.#db.prepare('SELECT * FROM events WHERE run_id=? ORDER BY seq ASC').all(runId) as Row[]).map((r) => ({ seq: Number(r.seq), runId: String(r.run_id), unitId: optStr(r.unit_id), kind: String(r.kind), eventHash: String(r.event_hash), payloadJson: String(r.payload_json), createdAt: Number(r.created_at) }));
+  }
+  updateRunFields(runId: string, patch: RunFieldPatch): void {
+    const entries = Object.entries(patch).filter(([k, v]) => v !== undefined && PATCH_KEYS.has(k));
+    if (entries.length === 0) return;
+    this.runInShortTx(() => {
+      const sets = entries.map(([k]) => `${toSnake(k)}=?`);
+      const vals: SQLInputValue[] = entries.map(([, v]) => (typeof v === 'boolean' ? (v ? 1 : 0) : (v as SQLInputValue)));
+      sets.push('updated_at=?');
+      vals.push(this.#now(), runId);
+      if (Number(this.#db.prepare(`UPDATE runs SET ${sets.join(',')} WHERE run_id=?`).run(...vals).changes) === 0) throw new Error(`Run not found: ${runId}`);
+    });
+  }
+}
