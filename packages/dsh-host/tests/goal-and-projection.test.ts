@@ -1,0 +1,422 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { capsuleBytes, type RunProjectionSummary } from '@berrycode/core';
+import { ContextPrewarmerEngine, SqliteStateStore } from '@berrycode/engines';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  SUBAGENT_PREWARM_MAX_BYTES,
+  dispatchFreshSubagent,
+  ensureRunGoalDriver,
+} from '../src/bridges/goal-subagent.js';
+import type { DshAgent, DshContext, DshGoalsService, DshLlmService, DshSubagentsService } from '../src/dsh-types.js';
+import {
+  BERRYCODE_PROJECTION_ID,
+  attachSessionProjection,
+  emitProjectionUpdate,
+} from '../src/projection.js';
+import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
+
+interface RegisteredProjectionSpec {
+  readonly id?: string;
+  readonly name?: string;
+  readonly project?: (session: unknown) => unknown;
+}
+
+const cleanupStates: BerrycodeRuntimeState[] = [];
+const cleanupDirs: string[] = [];
+
+afterEach(() => {
+  while (cleanupStates.length > 0) cleanupStates.pop()?.disposeAllStores();
+  while (cleanupDirs.length > 0) fs.rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+});
+
+function createTempWorkspace(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'berrycode-goal-proj-'));
+  cleanupDirs.push(dir);
+  return dir;
+}
+
+function createHostMockContext(services: {
+  readonly goals?: DshGoalsService;
+  readonly subagents?: DshSubagentsService;
+  readonly llm?: DshLlmService;
+  readonly sessionProjections?: {
+    readonly register?: (spec: RegisteredProjectionSpec) => Promise<(() => void) | void> | (() => void) | void;
+    readonly appendPluginRecord?: (session: unknown, kind: string, payload: unknown) => Promise<void> | void;
+  };
+  readonly agentPresets?: { readonly serviceFor?: <T = unknown>(agent: DshAgent | undefined, name: string) => T | undefined };
+} = {}): DshContext {
+  const map: Record<string, unknown> = {
+    ...(services.goals ? { goals: services.goals } : {}),
+    ...(services.subagents ? { subagents: services.subagents } : {}),
+    ...(services.llm ? { llm: services.llm } : {}),
+    ...(services.sessionProjections ? { sessionProjections: services.sessionProjections } : {}),
+    ...(services.agentPresets ? { agentPresets: services.agentPresets } : {}),
+  };
+  const ctx = {
+    ...map,
+    get: <T = unknown>(name: string): T | undefined => map[name] as T | undefined,
+    inject: (deps: readonly string[], callback: (subCtx: DshContext) => void | Promise<void>) => {
+      if (deps.every((d) => map[d] !== undefined)) void callback(ctx);
+      return () => {};
+    },
+    on: () => () => {},
+    plugin: () => undefined,
+  } as unknown as DshContext;
+  return ctx;
+}
+
+function seedActiveRun(
+  state: BerrycodeRuntimeState,
+  opts: {
+    readonly sessionId: string;
+    readonly runId: string;
+    readonly workspaceRoot: string;
+    readonly tier: 2 | 3;
+    readonly activeUnitId?: string;
+  },
+): SqliteStateStore {
+  const store = SqliteStateStore.open({ dbPath: ':memory:' });
+  state.stores.set(opts.workspaceRoot, store);
+  state.latchSessionRun(opts.sessionId, opts.runId, opts.workspaceRoot, opts.tier);
+  store.createRun({
+    runId: opts.runId,
+    workspaceRoot: opts.workspaceRoot,
+    ownerSessionId: opts.sessionId,
+    ownerPid: process.pid,
+    leaseMs: 60_000,
+    tier: opts.tier,
+    state: 'EXECUTING',
+    originalObjective: 'Build resilient Berrycode bridge',
+    baseCommitSha: 'abcdef1234567890',
+  });
+  store.updateRunFields(opts.runId, { activeUnitId: opts.activeUnitId ?? 'U-1', objectiveRevision: 1 });
+  store.upsertRequirements(opts.runId, [
+    { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Ship core behavior', revisionIntroduced: 1 },
+    { reqId: 'REQ-2', kind: 'EDGE', status: 'active', statement: 'Handle edge case', revisionIntroduced: 1 },
+  ]);
+  store.upsertUnits(opts.runId, [
+    {
+      unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false,
+      title: 'Core unit', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'],
+      retryRung: 0, status: 'done', commitSha: '1111111',
+    },
+    {
+      unitId: 'U-2', parentId: null, kind: 'task', seq: 2, wave: 1, isSketch: false,
+      title: 'Edge unit', reqIds: ['REQ-2'], dependsOn: ['U-1'], allowedWriteGlobs: ['src/**'],
+      retryRung: 0, status: 'in_progress', commitSha: null,
+    },
+  ]);
+  store.upsertOracles(opts.runId, [
+    {
+      oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run'],
+      proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0,
+    },
+    {
+      oracleId: 'O-2', reqIds: ['REQ-2'], kind: 'unit', argv: ['vitest', 'run'],
+      proofStatus: 'stale_by_ripple', dirtyEpoch: 1, provenEpoch: 0, lastExitCode: 0,
+    },
+  ]);
+  return store;
+}
+
+describe('goal-subagent bridge', () => {
+  it('ensureRunGoalDriver uses ctx.goals when available and falls back to agent.followup when absent', async () => {
+    const createGoal = vi.fn(async (opts: { readonly objective: string; readonly sessionId?: string }) => ({
+      id: 'goal-1',
+      objective: opts.objective,
+    }));
+    const followup = vi.fn(async () => undefined);
+    const agent: DshAgent = { id: 'agent-main', sessionId: 'sess-1', followup };
+
+    // 1. Native goals service present
+    const ctxWithGoals = createHostMockContext({ goals: { create: createGoal } });
+    const withGoals = await ensureRunGoalDriver(ctxWithGoals, agent, {
+      runId: 'run-1',
+      objective: 'Ship UltraCode M2',
+    });
+    expect(withGoals.driver).toBe('goals');
+    expect(withGoals.goal).toEqual({ id: 'goal-1', objective: 'Ship UltraCode M2' });
+    expect(createGoal).toHaveBeenCalledWith({ objective: 'Ship UltraCode M2', sessionId: 'sess-1' });
+    expect(followup).not.toHaveBeenCalled();
+
+    // 2. Lean profile without goals service -> graceful agent.followup fallback
+    const leanCtx = createHostMockContext();
+    const withFollowup = await ensureRunGoalDriver(leanCtx, agent, {
+      runId: 'run-2',
+      objective: 'Continue without goals service',
+    });
+    expect(withFollowup).toEqual({ driver: 'followup' });
+    expect(followup).toHaveBeenCalledTimes(1);
+    expect(followup.mock.calls[0]?.[0]).toContain('run-2');
+    expect(followup.mock.calls[0]?.[0]).toContain('Continue without goals service');
+
+    // 3. Throwing goals + absent followup -> zero throw
+    const brokenCtx = createHostMockContext({
+      goals: { create: vi.fn(async () => { throw new Error('goals unavailable'); }) },
+    });
+    const noDriver = await ensureRunGoalDriver(brokenCtx, { id: 'agent-lean' }, {
+      runId: 'run-3',
+      objective: 'Safe no-op',
+    });
+    expect(noDriver).toEqual({ driver: 'none' });
+  });
+
+  it('dispatchFreshSubagent routes firefighting/high-risk to frontier, degrades to inherit on single-family, and registers child policies', async () => {
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    state.latchSessionRun('sess-root', 'run-route', '/tmp/ws-route', 3);
+    const parentAgent: DshAgent = { id: 'agent-root', sessionId: 'sess-root', workspaceRoot: '/tmp/ws-route' };
+
+    const startActivation = vi.fn(async () => ({ id: 'child-ff', sessionId: 'sess-child-ff' }));
+    const multiFamilyCtx = createHostMockContext({
+      llm: { listModels: vi.fn(async () => ['claude-3.7-sonnet', 'gpt-5', 'deepseek-r1']) },
+      subagents: { startActivation },
+    });
+
+    // Firefighting -> frontier + preferOrthogonalFamily: true + readonly policy
+    const ffRes = await dispatchFreshSubagent(
+      multiFamilyCtx,
+      { state },
+      {
+        runId: 'run-route',
+        unitId: 'U-ff',
+        phase: 'firefighting',
+        touchedPaths: ['src/auth/verify.ts'],
+        mechanical: false,
+        prompt: 'Investigate auth regression',
+        parentAgent,
+        readOnly: true,
+      },
+    );
+    expect(ffRes.route.selection).toBe('frontier');
+    expect(ffRes.route.preferOrthogonalFamily).toBe(true);
+    expect(ffRes.prewarmBytes).toBe(0);
+    expect(startActivation).toHaveBeenCalledWith({
+      prompt: 'Investigate auth regression',
+      maxDepth: 1,
+      parent: parentAgent,
+      agentOptions: { selection: 'frontier', preferOrthogonalFamily: true },
+    });
+    expect(state.childPolicies.get('child-ff')).toBe('readonly');
+    expect(state.childPolicies.get('sess-child-ff')).toBe('readonly');
+    expect(state.childToRootSession.get('child-ff')).toBe('sess-root');
+    expect(state.childToRootSession.get('sess-child-ff')).toBe('sess-root');
+
+    // High-risk path execution -> frontier, default write policy r1_r4
+    startActivation.mockResolvedValueOnce({ id: 'child-hr', sessionId: 'sess-child-hr' });
+    const hrRes = await dispatchFreshSubagent(
+      multiFamilyCtx,
+      { state },
+      {
+        runId: 'run-route',
+        unitId: 'U-hr',
+        phase: 'execution',
+        touchedPaths: ['src/crypto/signer.ts'],
+        mechanical: true,
+        prompt: 'Update signer',
+        parentAgent,
+      },
+    );
+    expect(hrRes.route.selection).toBe('frontier');
+    expect(hrRes.route.preferOrthogonalFamily).toBe(false);
+    expect(state.childPolicies.get('child-hr')).toBe('r1_r4');
+    expect(state.childToRootSession.get('child-hr')).toBe('sess-root');
+
+    // Single-family environment -> degrades to inherit with empty agentOptions
+    const singleStart = vi.fn(async () => ({ id: 'child-single' }));
+    const singleFamilyCtx = createHostMockContext({
+      llm: { listModels: vi.fn(async () => ['deepseek-chat', 'deepseek-reasoner']) },
+      subagents: { startActivation: singleStart },
+    });
+    const singleRes = await dispatchFreshSubagent(
+      singleFamilyCtx,
+      { state, config: { economyMechanical: true } },
+      {
+        runId: 'run-route',
+        unitId: 'U-single',
+        phase: 'firefighting',
+        touchedPaths: ['src/fsm/core.ts'],
+        mechanical: false,
+        prompt: 'Fix state machine edge',
+        parentAgent,
+      },
+    );
+    expect(singleRes.route.selection).toBe('inherit');
+    expect(singleRes.route.preferOrthogonalFamily).toBe(false);
+    expect(singleStart).toHaveBeenCalledWith({
+      prompt: 'Fix state machine edge',
+      maxDepth: 1,
+      parent: parentAgent,
+      agentOptions: {},
+    });
+    expect(state.childPolicies.get('child-single')).toBe('r1_r4');
+    expect(state.childToRootSession.get('child-single')).toBe('sess-root');
+  });
+
+  it('dispatchFreshSubagent injects <= 2,200 B prewarm pack from ContextPrewarmerEngine without touching main prompt', async () => {
+    const repoRoot = createTempWorkspace();
+    fs.mkdirSync(path.join(repoRoot, 'src', 'billing'), { recursive: true });
+    fs.mkdirSync(path.join(repoRoot, 'docs'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoRoot, 'src', 'billing', 'ledger.ts'),
+      'export function computeInvoiceTotal(cents: number): number { return cents; }\nexport interface InvoiceRow { id: string; }\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, 'src', 'billing', 'helper.ts'),
+      'export const BILLING_CURRENCY = "USD";\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, 'docs', 'BILLING.md'),
+      '# Billing Spec\n\nType: standard\nStatus: current\nVersion: 1.0.0\n\nBody.\n',
+      'utf8',
+    );
+
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    const store = seedActiveRun(state, {
+      sessionId: 'sess-prewarm',
+      runId: 'run-prewarm',
+      workspaceRoot: repoRoot,
+      tier: 3,
+    });
+    store.upsertLedgerNote(repoRoot, {
+      noteId: 'dec-billing-1',
+      kind: 'decision',
+      scopePath: 'src/billing/ledger.ts',
+      title: 'billing rounding',
+      summary: 'Always use integer minor units for billing ledger calculations.',
+      status: 'active',
+    });
+
+    const prewarmer = new ContextPrewarmerEngine({ store, workspaceRoot: repoRoot });
+    prewarmer.recordGreenExports(repoRoot, ['src/billing/ledger.ts']);
+
+    const capturedPrompts: string[] = [];
+    const startActivation = vi.fn(async (opts: { readonly prompt?: string }) => {
+      capturedPrompts.push(opts.prompt ?? '');
+      return { id: 'child-prewarm', sessionId: 'sess-child-pw' };
+    });
+    const ctx = createHostMockContext({
+      llm: { listModels: vi.fn(async () => ['claude-sonnet', 'gpt-5']) },
+      subagents: { startActivation },
+    });
+    const parentAgent: DshAgent = { id: 'main-agent', sessionId: 'sess-prewarm', workspaceRoot: repoRoot };
+
+    const res = await dispatchFreshSubagent(
+      ctx,
+      { state, prewarmer },
+      {
+        runId: 'run-prewarm',
+        unitId: 'U-billing',
+        phase: 'execution',
+        touchedPaths: ['src/billing/ledger.ts'],
+        mechanical: false,
+        prompt: 'Implement tax calculation in ledger.ts',
+        parentAgent,
+      },
+    );
+
+    expect(res.prewarmBytes).toBeGreaterThan(0);
+    expect(res.prewarmBytes).toBeLessThanOrEqual(SUBAGENT_PREWARM_MAX_BYTES);
+    expect(capturedPrompts).toHaveLength(1);
+    const fullPrompt = capturedPrompts[0]!;
+    expect(fullPrompt).toContain('[L1 Reuse Catalog]');
+    expect(fullPrompt).toContain('computeInvoiceTotal');
+    expect(fullPrompt).toContain('[Prewarm Context]');
+    expect(fullPrompt).toContain('docs/BILLING.md');
+    expect(fullPrompt.endsWith('Implement tax calculation in ledger.ts')).toBe(true);
+    const prefix = fullPrompt.slice(0, fullPrompt.lastIndexOf('\n\nImplement tax calculation in ledger.ts'));
+    expect(capsuleBytes(prefix)).toBeLessThanOrEqual(SUBAGENT_PREWARM_MAX_BYTES);
+    // Zero main-agent prompt contamination (no systemPrompt service called/created)
+    expect(ctx.get('systemPrompt')).toBeUndefined();
+  });
+});
+
+describe('session projection bridge', () => {
+  it('registers dsh-berrycode projection returning null on T0/T1 and accurate RunProjectionSummary on T2/T3', async () => {
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+
+    let registeredSpec: RegisteredProjectionSpec | undefined;
+    const innerDispose = vi.fn();
+    const register = vi.fn(async (spec: RegisteredProjectionSpec) => {
+      registeredSpec = spec;
+      return innerDispose;
+    });
+    const appendPluginRecord = vi.fn(async () => undefined);
+    const ctx = createHostMockContext({ sessionProjections: { register, appendPluginRecord } });
+
+    const dispose = attachSessionProjection(ctx, service, state);
+    // Allow async inject callback to register
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(register).toHaveBeenCalledTimes(1);
+    expect(registeredSpec?.id).toBe(BERRYCODE_PROJECTION_ID);
+    expect(typeof registeredSpec?.project).toBe('function');
+
+    // T0 (unregistered session) -> null (zero Dock)
+    expect(registeredSpec!.project!('sess-t0')).toBeNull();
+
+    // T1 (latched tier 1) -> null (zero Dock)
+    state.latchSessionRun('sess-t1', 'run-t1', '/tmp/ws-t1', 1);
+    expect(registeredSpec!.project!('sess-t1')).toBeNull();
+
+    // Active T3 run -> accurate RunProjectionSummary (string & object session forms + child session)
+    seedActiveRun(state, {
+      sessionId: 'sess-t3',
+      runId: 'run-t3',
+      workspaceRoot: '/tmp/ws-t3',
+      tier: 3,
+      activeUnitId: 'U-2',
+    });
+    state.childToRootSession.set('sess-t3-child', 'sess-t3');
+
+    const expectedSummary: RunProjectionSummary = {
+      runId: 'run-t3',
+      tier: 3,
+      state: 'EXECUTING',
+      outcome: null,
+      objectiveRevision: 1,
+      workspaceTreeEpoch: 0,
+      activeUnitId: 'U-2',
+      provenReqs: 1,
+      totalReqs: 2,
+      staleOracles: 1,
+      pauseReason: null,
+    };
+    expect(registeredSpec!.project!('sess-t3')).toEqual(expectedSummary);
+    expect(registeredSpec!.project!({ id: 'sess-t3' })).toEqual(expectedSummary);
+    expect(registeredSpec!.project!('sess-t3-child')).toEqual(expectedSummary);
+
+    // Ablated mode suppresses projection
+    state.ablated = true;
+    expect(registeredSpec!.project!('sess-t3')).toBeNull();
+    state.ablated = false;
+
+    // emitProjectionUpdate calls appendPluginRecord cleanly
+    const emitted = await emitProjectionUpdate(ctx, 'sess-t3', expectedSummary);
+    expect(emitted).toBe(true);
+    expect(appendPluginRecord).toHaveBeenCalledWith('sess-t3', BERRYCODE_PROJECTION_ID, expectedSummary);
+
+    // Disposing tears down registered projection
+    if (typeof dispose === 'function') dispose();
+    expect(innerDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('emitProjectionUpdate gracefully no-ops when headless/sessionProjections is absent', async () => {
+    const headlessCtx = createHostMockContext();
+    const emitted = await emitProjectionUpdate(headlessCtx, 'sess-headless', null);
+    expect(emitted).toBe(false);
+
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+    expect(() => attachSessionProjection(headlessCtx, service, state)).not.toThrow();
+  });
+});
