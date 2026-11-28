@@ -76,6 +76,7 @@ node examples/run-crash-recovery-demo.mjs
 node examples/run-monorepo-demo.mjs
 node examples/run-security-gauntlet-demo.mjs
 node examples/run-amend-flaky-demo.mjs
+node examples/run-storage-resilience-demo.mjs
 
 # 或一键顺序运行全部示例
 pnpm run demo:all
@@ -87,6 +88,7 @@ pnpm run demo:all
 - [`examples/run-monorepo-demo.mjs`](./examples/run-monorepo-demo.mjs)：演示三包 Monorepo（`packages/shared`、`packages/billing`、`packages/gateway`）架构治理与跨包波纹失效——Wave 0 `.berrycode/arch-manifest.yaml` 拦截向上非法导入并自愈入库 L1 Living Reuse Catalog、`ContextPrewarmerEngine.buildSubagentPack`（≤ 2,200 B）预热下游 `packages/billing`、修改共享原语经 `dep_index` 自动标脏 `orc-billing`（`stale_by_ripple`）并拦截提前 `close`、重跑复证后结案，最后经编译态 CLI `check` 与 `export --curia` 产出并通过真 `check-docs.mjs --strict` 校验。
 - `examples/run-security-gauntlet-demo.mjs`：端到端演示安全防线与红线拦截闯关验证。
 - [`examples/run-amend-flaky-demo.mjs`](./examples/run-amend-flaky-demo.mjs)：演示运行期 `/berry amend` 人类独占修订（含 A3 `amendment` 门禁、取消在途子代理与物理清理 `dep_index`）、2 探针 Flaky 鉴伪（`SUSPECTED_FLAKE` 不耗 `retry_rung` 隔离记债对比 `FLAKY_REGRESSION` 触发 `FIX_RACE`）、HMR 重启跨会话恢复 `last_failure_sig` 实现 R0 直跳 R2 派发 `frontier` 正交子代理，以及 `/berry retire-debt <noteId>` 人类授权清债与 P1–P4 结案。
+- [`examples/run-storage-resilience-demo.mjs`](./examples/run-storage-resilience-demo.mjs)：演示五阶段仓外存储韧性与防篡改控制面——`0700` 目录 / `0600` 文件的仓外 `state.db`、FTS5 台账检索与 SHA-256 不可变事件链校验（`verifyEventHashChain`），`v1` 至 `v5` 无损在线迁移（含 WAL 检查点、`0600` 权限 `.bak` 自动裁剪至 `<= 3` 份、`PRAGMA foreign_key_check` 零违例与 100% 行保留），`user_version = 99` 前向兼容拒绝（`SCHEMA_VERSION_TOO_NEW` 且文件逐字节不变），带外 `DatabaseSync` 篡改与 inode 替换触发 RAM 三元组哨兵失败关闭（`CONTROL_PLANE_TAMPERED`），以及编译态 CLI `status`、`debt` 与 `export --json` 在健康库返回退出码 `0`、在篡改或损坏库失败关闭返回退出码 `1`。
 - `pnpm run demo:all`：按顺序一键执行上述全部可运行示例。
 
 ## 当前阶段
