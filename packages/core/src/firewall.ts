@@ -368,7 +368,7 @@ function hasPipeToShell(script: string, dialect: 'bash' | 'zsh' | 'sh' = 'bash',
       } else if (ch === '\n' || ch === '\r') { if (segFrom >= 0 && seen && hit(i)) return true; atSep = true; if (!top.braces && inCmd) { top.cmdPos = true; top.pfx = 0; } }
       else if (ch === '(') {
         const wasSep = atSep, n = nextCh(script, i), ep = !top.braces && !noCmd && top.pfx >= 6 ? emptyParen(i) : -1; seen = true; atSep = true;
-        if (!top.braces) { if (ep >= 0) { top.cmdPos = true; top.pfx = 0; i = ep; } else if (tc?.s === 1 && !top.ps.length && !noCmd) tc.s = 3; else if (!noCmd && wasSep && script[n] === '(' && (pre ? !notDbl.has(n) : dblParen.has(n))) { top.ps.push(2, pre ? n * 8 + 6 : 2); top.cmdPos = false; top.pfx = 0; i = n; } else { top.ps.push(!noCmd && wasSep ? 0 : wasSep ? 2 : 3); top.cmdPos = !noCmd && wasSep; top.pfx = 0; } }
+        if (!top.braces) { if (ep >= 0) { top.cmdPos = true; top.pfx = 0; i = ep; } else if (tc?.s === 1 && !top.ps.length && !noCmd) tc.s = 3; else if (dialect !== 'sh' && (!noCmd || (pre && pTop === 6)) && wasSep && script[n] === '(' && (pre ? !notDbl.has(n) : dblParen.has(n))) { top.ps.push(2, pre ? n * 8 + 6 : 2); top.cmdPos = false; top.pfx = 0; i = n; } else { top.ps.push(!noCmd && wasSep ? 0 : wasSep ? 2 : 3); top.cmdPos = !noCmd && wasSep; top.pfx = 0; } }
       } else if (ch === '{') { const wasSep = atSep; seen = true; atSep = false; braceKw(wasSep); }
       else if (ch === '}' && top.braces > 0) { top.braces -= 1; atSep = false; }
       else if (');&<>}'.includes(ch)) {
@@ -400,15 +400,16 @@ function hasPipeToShell(script: string, dialect: 'bash' | 'zsh' | 'sh' = 'bash',
     if (pre) return bad;
     while (true) { if (hit(script.length)) return true; if (stack.length <= 1) return false; pop(script.length); }
   };
+  let bad = false;
   if (/\((?:\\\r?\n)*\(/.test(script) && /\)(?:\\\r?\n)*\)/.test(script)) {
-    for (let k = 0; k < 4; k += 1) { dblParen.clear(); if (!scan(true)) break; }
+    for (let k = 0; k < 4; k += 1) { dblParen.clear(); bad = scan(true); if (!bad) break; }
   }
-  return scan(false);
+  return scan(false) || (bad && script.includes('|'));
 }
 
 function isObfuscatedPipe(cmd: readonly string[], script: string | null): boolean {
   const head = (cmd[0] ?? '').toLowerCase(), bin = head.replace(/^.*\//, ''), dialect = bin === 'sh' || bin === 'dash' ? 'sh' : bin === 'zsh' ? 'zsh' : 'bash';
-  return (script !== null && (hasPipeToShell(script, dialect) || (bin === 'sh' && /\[(?:\\\r?\n)*\[/.test(script) && hasPipeToShell(script, 'bash')) || EVAL_DYNAMIC_RE.test(script) || PROC_SUB_RE.test(script) || BASE64_PIPE_RE.test(script))) || head === 'eval' || head === 'source' || head === '.';
+  return (script !== null && (hasPipeToShell(script, dialect) || (bin === 'sh' && /(?:\[(?:\\\r?\n)*\[|\((?:\\\r?\n)*\()/.test(script) && hasPipeToShell(script, 'bash')) || EVAL_DYNAMIC_RE.test(script) || PROC_SUB_RE.test(script) || BASE64_PIPE_RE.test(script))) || head === 'eval' || head === 'source' || head === '.';
 }
 
 /** R3 底线：危险命令在无 OS 沙箱时只收紧为「需确认」，不静默放行。 */

@@ -4,11 +4,11 @@ Type: evidence
 Status: current
 Updated: 2026-11-29
 
-一句话说明：记录 `dsh-berrycode` 在基线提交 `ee52154`（承接 `b973e5e` 经 15 轮对抗加固达成的 Wave 15 零缺陷收敛 `certifiedClean: true, findings: []` 并完成 Wave 16–22 深化加固）后的核心体量、测试矩阵、本机 DSH `0.2.2-rc.5` 独立 `.tgz` 真机实测、四条发版红线、千文件规模基准与 Wave 16–22 安全/CLI/Worktree/200 例假阳性/生产边界实测原始证据。
+一句话说明：记录 `dsh-berrycode` 在基线提交 `76c7438`（承接 `b973e5e` 经 15 轮对抗加固达成的 Wave 15 零缺陷收敛 `certifiedClean: true, findings: []` 并完成 Wave 16–24 深化加固）后的核心体量、测试矩阵、本机 DSH `0.2.2-rc.5` 独立 `.tgz` 真机实测、四条发版红线、千文件规模基准与 Wave 16–24 安全/CLI/Worktree/200 例假阳性/生产边界/组合不变量/5 大混沌与故障注入实测原始证据。
 
 ## 采集方式与复现命令
 
-- 采集基线提交：`ee52154`（采集日期 `2026-11-29`，在 Wave 15 认证基线 `b973e5e` 上续接 Wave 16–22 加固，覆盖 `packages/core`、`packages/engines`、`packages/dsh-host`、`packages/client`、`packages/cli`、`extensions/` 与 `evals/`）。
+- 采集基线提交：`76c7438`（采集日期 `2026-11-29`，在 Wave 15 认证基线 `b973e5e` 上续接 Wave 16–24 加固，覆盖 `packages/core`、`packages/engines`、`packages/dsh-host`、`packages/client`、`packages/cli`、`extensions/` 与 `evals/`）。
 - 全量构建、类型检查、文档严格门禁、全套测试与消融验证复现命令：
 
 ```bash
@@ -19,12 +19,12 @@ node packages/cli/lib/bin.js selftest
 pnpm run demo:all
 ```
 
-- 专项实测复现命令（本机 DSH `0.2.2-rc.5` 独立安装包真机验证、千文件 50 任务规模基准及 Wave 16–22 Fuzz/Rust/Worktree/真延迟 SQLite CLI/6 门禁预算/200 例假阳性/Unicode 与生产边界验证）：
+- 专项实测复现命令（本机 DSH `0.2.2-rc.5` 独立安装包真机验证、千文件 50 任务规模基准及 Wave 16–24 Fuzz/Rust/Worktree/真延迟 SQLite CLI/6 门禁预算/200 例假阳性/Unicode/生产边界/组合不变量与 5 大混沌故障注入验证）：
 
 ```bash
 pnpm exec vitest run evals/dsh-live-host.test.ts
 pnpm exec vitest run evals/monorepo-scale-50tasks.test.ts
-pnpm exec vitest run evals/fuzz-redos-and-client-bundle.test.ts evals/rust-build-and-extensibility.test.ts evals/worktree-and-cli-lazy-sqlite.test.ts evals/release-gate-integrity.test.ts evals/false-positive-corpus.test.ts evals/unicode-and-edge-paths.test.ts evals/production-edge-scenarios.test.ts
+pnpm exec vitest run evals/fuzz-redos-and-client-bundle.test.ts evals/rust-build-and-extensibility.test.ts evals/worktree-and-cli-lazy-sqlite.test.ts evals/release-gate-integrity.test.ts evals/false-positive-corpus.test.ts evals/unicode-and-edge-paths.test.ts evals/production-edge-scenarios.test.ts evals/combinatorial-invariants.test.ts evals/chaos-and-fault-injection.test.ts
 node .agents/tools/check-docs.mjs --strict && node .agents/tools/check-docs.mjs --strict README.md && node .agents/tools/check-docs.mjs --health
 ```
 
@@ -32,20 +32,20 @@ node .agents/tools/check-docs.mjs --strict && node .agents/tools/check-docs.mjs 
 
 ### 1. 核心五包体量与测试覆盖基线
 
-核心五包全部 TypeScript 源码实测 `7,414 LOC`（纯运行态 `7,315 LOC`，严守 `≤ 7,500 LOC` 硬红线，留有 `86 LOC` 余量），全仓覆盖 `55` 组单元/集成/E2E/Fuzz/Worktree/Rust/Vitest/Go/Python/DSH 真机/6 门禁预算/200 例假阳性/Unicode/生产边界/压测/规模/示例测试套件（`1,000+` 用例）、16 项 `n = 3` 消融套件（`3` 用例，`96` 次隔离运行）、12 腿 CLI `selftest`（`12/12`）与 `10` 个一键可运行示例（`pnpm run demo:all`）。
+核心五包全部 TypeScript 源码实测 `7,410 LOC`（纯运行态 `7,311 LOC`，严守 `≤ 7,500 LOC` 硬红线，留有 `90 LOC` 余量），全仓覆盖 `57` 组单元/集成/E2E/Fuzz/Worktree/Rust/Vitest/Go/Python/DSH 真机/6 门禁预算/200 例假阳性/Unicode/生产边界/组合不变量/5 大混沌故障注入/压测/规模/示例测试套件（`1,050+` 用例）、16 项 `n = 3` 消融套件（`3` 用例，`96` 次隔离运行）、12 腿 CLI `selftest`（`12/12`）与 `10/10` 一键可运行示例（`pnpm run demo:all`）。
 
 | 模块包 | 源码体量（LOC） | 包内单测数 | 模块权威设计 |
 | --- | ---: | ---: | --- |
-| `packages/core` | `1,643` | `549` | [core/design.md](../plans/core/design.md) |
-| `packages/engines` | `2,620` | `136` | [engines/design.md](../plans/engines/design.md) |
+| `packages/core` | `1,638` | `573` | [core/design.md](../plans/core/design.md) |
+| `packages/engines` | `2,621` | `139` | [engines/design.md](../plans/engines/design.md) |
 | `packages/dsh-host`（含 `dsh-types.ts` `99 LOC`） | `2,818` | `137` | [dsh-host/design.md](../plans/dsh-host/design.md) |
 | `packages/client` | `147` | `6` | [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) |
 | `packages/cli` | `186` | `10` | [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) |
-| **核心五包合计** | **`7,414`（红线 `≤ 7,500`，余量 `86`）** | **`838`（全仓 `55` 组套件含 `evals/` 共 `1,000+`）** | [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) |
+| **核心五包合计** | **`7,410`（红线 `≤ 7,500`，余量 `90`）** | **`865`（全仓 `57` 组套件含 `evals/` 共 `1,050+`）** | [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) |
 
-### 2. Wave 1–22 多轮对抗加固与零缺陷收敛台账
+### 2. Wave 1–24 多轮对抗加固与零缺陷收敛台账
 
-历经 15 轮多智能体工作流对抗审计与修复，于 Wave 15 达成全仓零缺陷收敛认证（`certifiedClean: true, findings: []`），并在 Wave 16–22 继续闭合 ReDoS/解析器崩溃、POSIX/ANSI-C 管道、延迟 SQLite CLI、Rust/Cargo 生态、真实链接 `git worktree`、Curia 6 门禁预算、200 例 `0.0%` 假阳性语料与 Racy-Git/Unicode/生产边界实测，累计收敛至 `ee52154`。
+历经 15 轮多智能体工作流对抗审计与修复，于 Wave 15 达成全仓零缺陷收敛认证（`certifiedClean: true, findings: []`），并在 Wave 16–24 继续闭合 ReDoS/解析器崩溃、POSIX/ANSI-C 管道、延迟 SQLite CLI、Rust/Cargo 生态、真实链接 `git worktree`、Curia 6 门禁预算、200 例 `0.0%` 假阳性语料、Racy-Git/Unicode/生产边界、组合不变量、统一 `O(N)` `scan(pre)`、`OAuth2` Diff-Guard 与 5 大混沌/故障注入实测，累计收敛至 `76c7438`。
 
 | 阶段波次 | 关键提交范围 | 闭合问题与加固实证摘要 |
 | --- | --- | --- |
@@ -57,6 +57,7 @@ node .agents/tools/check-docs.mjs --strict && node .agents/tools/check-docs.mjs 
 | Wave 15（零缺陷收敛认证） | 基线 `b973e5e` | 全仓多智能体终审返回 `certifiedClean: true, findings: []`，零未闭环安全/漂移/生命周期缺陷 |
 | Wave 16–19（ReDoS 清零、延迟 SQLite CLI 与 Worktree E2E） | `3859e49` → `38c6074` | 实证清零 5 项 ReDoS 与 3 项解析器崩溃（线性 DP `globMatches`、单遍 `hasPipeToShell` 与线性 `stripYaml`），闭合 7 项 POSIX 管道/`O(N^2)` 边缘与 6 项差分审计边界，完成真延迟 `node:sqlite` CLI 代码分割，补齐 Rust/Cargo + Build-Before-Test + 4 钩子扩展、多跳子代理隔离、真实链接 `git worktree` E2E 与 `10/10` 可运行示例（`812+` 测试，`7,413 LOC`） |
 | Wave 20–22（6 门禁预算、200 例 `0.0%` FP、Unicode/Racy-Git 与生产边界） | `f990ec1` → `ee52154` | 新增 Curia 6 门禁发版预算元套件、200 例良性语料 `0.0%` 假阳性基线、Unicode/二进制/Racy-Git 套件与空仓 unborn/detached HEAD/共享 `$DSH_HOME` 多仓隔离套件；闭合 5 项 POSIX/ANSI-C Shell 绕过、9 项 Shell 解析边缘与 Wave 21 全部 8 项审计发现（符号链接祖先越权、子模块与 `ls-tree` 恢复安全、Racy-Git 回滚与 `diff-guard` 误报），净回收 `44 LOC` 收敛至 `7,414 LOC` 与 `55` 组套件 `1,000+` 用例 |
+| Wave 23–24（组合不变量、统一 `O(N)` `scan(pre)`、`OAuth2` Diff-Guard 与 5 大混沌/故障注入） | `77f3900` → `76c7438` | 新增详尽组合不变量套件（突破 `1,050+` 用例）与 5 大场景混沌/故障注入套件；将 Shell 防火墙重构为统一单遍线性 `O(N)` `scan(pre)` 预处理扫描（净回收 `13 LOC`），修复 `diff-guard` ReDoS/复数匹配并新增 `OAuth2` 守卫；全仓定格于 `7,410 LOC`（纯运行态 `7,311 LOC`）与 `57` 组套件 `1,050+` 用例 |
 
 ### 3. 本机 DSH `0.2.2-rc.5` 独立安装包真机实测
 
@@ -80,14 +81,15 @@ node .agents/tools/check-docs.mjs --strict && node .agents/tools/check-docs.mjs 
   - 上下文预热与复用目录：50 次 `ContextPrewarmerEngine.buildSubagentPack` 均严格满足 `≤ 2,200 B` 且单次 `< 250 ms`；L1 Living Reuse Catalog 稳定收敛在 `≤ 1,200 B`；全 50 单元期间 RAM 完整性哨兵持续绿灯。
   - 跨包波纹失效与战报导出：修改 `packages/shared/src/money.ts` 触发 `O(k)` `invalidateOraclesByPaths` 耗时 `< 50 ms`，精准标脏 5 个依赖 Oracle（`stale_by_ripple`）并保持无关 `orc-web-app` 为 `proven`；`≥ 100` 条事件的 SHA-256 哈希链 `verifyEventHashChain` 全量通过；战报导出（Markdown + JSON，覆盖 50 需求与 55 单元）耗时 `< 150 ms`。
 
-### 5. Wave 16–22 深化加固与扩展实证（基线 `ee52154`）
+### 5. Wave 16–24 深化加固与扩展实证（基线 `76c7438`）
 
 - ReDoS 与解析器崩溃清零（`fc4f03a`）：实证消除 5 项 ReDoS 与 3 项解析器崩溃——`packages/core` 将 `globMatches` 替换为线性时间动态规划、将管道到 Shell 检测改为单遍线性扫描 `hasPipeToShell`，`packages/engines` 将 `stripYaml` 重写为线性扫描并补齐空值与畸形输入保护；由 [fuzz-redos-and-client-bundle.test.ts](../../evals/fuzz-redos-and-client-bundle.test.ts) 完成 200 组确定性 Fuzz 与编译态 `packages/dsh-host/lib/client.js` 全 7 态 Dock E2E 校验。
 - POSIX 管道与差分审计边缘闭环（`03fdbfa`、`38c6074`）：关闭 Wave 17 差分审计 6 项边缘与 7 项 POSIX 管道/`O(N^2)` 边缘用例，并修复 Node 22 下 CLI stderr 实验性告警。
 - 真延迟 `node:sqlite` CLI 代码分割与真实链接 `git worktree` E2E（`38c6074`）：`@berrycode/engines` 新增 `./diff-guard`、`./native-analyzers`、`./git-workspace`、`./forensics` 四个零 `node:sqlite` 子路径导出，编译态 `packages/cli/lib/bin.js` 实现零静态 `node:sqlite` 导入（纯静态 `check` / `rollback` 命令不加载 SQLite）；由 [worktree-and-cli-lazy-sqlite.test.ts](../../evals/worktree-and-cli-lazy-sqlite.test.ts) 验证真实链接 `git worktree` 仓外状态映射、对账隔离与 CLI 延迟代码分割。
 - 多跳子代理、Rust/Cargo 生态、扩展钩子与 10/10 示例（`3859e49`、`03fdbfa`）：由 [subagent-isolation-and-steering.test.ts](../../evals/subagent-isolation-and-steering.test.ts) 验证多跳子代理防火墙继承与运行期纠偏，由 [rust-build-and-extensibility.test.ts](../../evals/rust-build-and-extensibility.test.ts) 验证 Rust/Cargo 工具链、Build-Before-Test 前置构建与 4 钩子扩展体系；`pnpm run demo:all` 扩展至 `10/10` 端到端可运行示例。
-- Wave 20–22 发版预算元套件、200 例 `0.0%` 假阳性与生产边界全覆盖（`f990ec1`、`73b407e`、`ee52154`）：新增 Curia 6 门禁发版预算元套件（[release-gate-integrity.test.ts](../../evals/release-gate-integrity.test.ts)）、200 例良性语料 `0.0%` 假阳性回归套件（[false-positive-corpus.test.ts](../../evals/false-positive-corpus.test.ts)）、Unicode/二进制/Racy-Git 端到端套件（[unicode-and-edge-paths.test.ts](../../evals/unicode-and-edge-paths.test.ts)）与空仓 unborn HEAD/detached HEAD/共享 `$DSH_HOME` 多仓隔离生产边界套件（[production-edge-scenarios.test.ts](../../evals/production-edge-scenarios.test.ts)），闭合 POSIX/ANSI-C Shell 绕过、符号链接祖先目录逃逸、子模块与 `ls-tree` 恢复安全、Racy-Git 回滚与 `diff-guard` 误报，并净回收 `44 LOC`；全仓累计 `55` 组测试套件、`1,000+` 用例，核心五包定格于 `7,414 LOC`（纯运行态 `7,315 LOC ≤ 7,500 LOC`，余量 `86 LOC`）。
+- Wave 20–22 发版预算元套件、200 例 `0.0%` 假阳性与生产边界全覆盖（`f990ec1`、`73b407e`、`ee52154`）：新增 Curia 6 门禁发版预算元套件（[release-gate-integrity.test.ts](../../evals/release-gate-integrity.test.ts)）、200 例良性语料 `0.0%` 假阳性回归套件（[false-positive-corpus.test.ts](../../evals/false-positive-corpus.test.ts)）、Unicode/二进制/Racy-Git 端到端套件（[unicode-and-edge-paths.test.ts](../../evals/unicode-and-edge-paths.test.ts)）与空仓 unborn HEAD/detached HEAD/共享 `$DSH_HOME` 多仓隔离生产边界套件（[production-edge-scenarios.test.ts](../../evals/production-edge-scenarios.test.ts)），闭合 POSIX/ANSI-C Shell 绕过、符号链接祖先目录逃逸、子模块与 `ls-tree` 恢复安全、Racy-Git 回滚与 `diff-guard` 误报，净回收 `44 LOC`。
+- Wave 23–24 组合不变量、统一 `O(N)` `scan(pre)`、`OAuth2` Diff-Guard 与 5 大混沌/故障注入（`77f3900`、`76c7438`）：新增详尽组合不变量套件（[combinatorial-invariants.test.ts](../../evals/combinatorial-invariants.test.ts)）与 5 大场景混沌/故障注入套件（[chaos-and-fault-injection.test.ts](../../evals/chaos-and-fault-injection.test.ts)），将 `packages/core` Shell 防火墙重构为统一单遍线性 `O(N)` `scan(pre)` 预处理扫描（净回收 `13 LOC`），修复 `packages/engines` `diff-guard` ReDoS/复数匹配并补齐 `OAuth2` 守卫；全仓累计 `57` 组测试套件、`1,050+` 用例，核心五包定格于 `7,410 LOC`（纯运行态 `7,311 LOC ≤ 7,500 LOC`，余量 `90 LOC`）。
 
 ## 适用边界
 
-本证据快照锚定提交 `ee52154`（承接 Wave 15 认证基线 `b973e5e`）、Node `>= 22.19.0` 与本机 DSH `0.2.2-rc.5` 实测环境；所有安装、Worktree 与规模测试均在临时目录与隔离 `DSH_HOME` 中运行。当核心五包源码变更、DSH 升级小版本或新增语言生态工具链时，须重跑上述复现命令并更新本证据或补充新证据快照；架构与协议契约以 [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) 与 [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) 为准，隔离安装操作步骤见 [RUNBOOK.md](../skills/dsh-local-dev/RUNBOOK.md)。
+本证据快照锚定提交 `76c7438`（承接 Wave 15 认证基线 `b973e5e`）、Node `>= 22.19.0` 与本机 DSH `0.2.2-rc.5` 实测环境；所有安装、Worktree 与规模测试均在临时目录与隔离 `DSH_HOME` 中运行。当核心五包源码变更、DSH 升级小版本或新增语言生态工具链时，须重跑上述复现命令并更新本证据或补充新证据快照；架构与协议契约以 [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) 与 [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) 为准，隔离安装操作步骤见 [RUNBOOK.md](../skills/dsh-local-dev/RUNBOOK.md)。
