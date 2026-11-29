@@ -416,6 +416,7 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
   let execCtx: LiveExecCtx;
   let beforeMutatorTmpDirs: Set<string>;
   let beforeSlotTmpDirs: Set<string>;
+  let origTmpDir: string | undefined;
 
   afterAll(async () => {
     try {
@@ -432,6 +433,8 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
         bucket?.state?.disposeAllStores?.();
         retainerMap?.delete(hostMod.name);
       }
+      if (origTmpDir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = origTmpDir;
       if (tmpRoot && existsSync(tmpRoot)) {
         rmSync(tmpRoot, { recursive: true, force: true });
       }
@@ -441,11 +444,14 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
   it('Test 1 — Live 4-Plugin Boot & cockpit Real-Time HTTP Telemetry', async () => {
     expect(existsSync(BUILT_HOST_BUNDLE), `Missing built host bundle at ${BUILT_HOST_BUNDLE}`).toBe(true);
 
+    // Seed isolated temp Git repo + external $DSH_HOME + parallel slot base dir + isolated TMPDIR
+    tmpRoot = realpathSync(mkdtempSync(join(tmpdir(), 'berry-fullstack-ext-')));
+    const isolatedTmp = join(tmpRoot, 'tmp');
+    mkdirSync(isolatedTmp, { recursive: true });
+    origTmpDir = process.env.TMPDIR;
+    process.env.TMPDIR = isolatedTmp;
     beforeMutatorTmpDirs = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-')));
     beforeSlotTmpDirs = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('berry-slot-')));
-
-    // Seed isolated temp Git repo + external $DSH_HOME + parallel slot base dir
-    tmpRoot = realpathSync(mkdtempSync(join(tmpdir(), 'berry-fullstack-ext-')));
     repoRoot = join(tmpRoot, 'repo');
     dshHome = join(tmpRoot, 'dsh-home');
     slotsBaseDir = join(tmpRoot, 'slots');
