@@ -47,7 +47,7 @@ const optStr = (v: unknown): string | null => (v === null || v === undefined ? n
 const optNum = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 const parseArr = (raw: unknown): readonly string[] => { const p: unknown = JSON.parse(String(raw ?? '[]')); return Array.isArray(p) ? p.map(String) : []; };
 const toSnake = (key: string): string => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
-const sanitizeFtsQuery = (query: string): string | null => { const toks = query.replace(/[\x00-\x1f"'`]/g, ' ').split(/\s+/).filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t)); return toks.length === 0 ? null : toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(' '); };
+const sanitizeFtsQuery = (query: string): string | null => { const toks = [...new Set(query.slice(0, 4096).replace(/[\x00-\x1f"'`]/g, ' ').split(/\s+/).map((t) => t.slice(0, 64)).filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t)))].slice(0, 32); return toks.length === 0 ? null : toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(' '); };
 const matchesScopePrefix = (noteScope: string, scopePath: string): boolean => { const norm = scopePath.replace(/\/+$/, ''); return norm === '' || (scopePath.endsWith('/') ? noteScope.startsWith(scopePath) : noteScope === norm || noteScope.startsWith(`${norm}/`)); };
 
 const mapRunRow = (r: Row): RunRecord => ({ runId: String(r.run_id), workspaceRoot: String(r.workspace_root), ownerSessionId: String(r.owner_session_id), ownerPid: Number(r.owner_pid), leaseExpiresAt: Number(r.lease_expires_at), activeUnitId: optStr(r.active_unit_id), tier: Number(r.tier) as RunTier, state: String(r.state) as RunState, outcome: optStr(r.outcome) as RunOutcome, originalObjective: String(r.original_objective), currentObjective: String(r.current_objective), objectiveRevision: Number(r.objective_revision), baseCommitSha: String(r.base_commit_sha), activeCheckpointRef: optStr(r.active_checkpoint_ref), pendingIntegrationTreeSha: optStr(r.pending_integration_tree_sha), workspaceTreeEpoch: Number(r.workspace_tree_epoch), ultracodeClarified: Number(r.ultracode_clarified) !== 0, unitsDoneSinceAssess: Number(r.units_done_since_assess), remediationRounds: Number(r.remediation_rounds), lastAssessWorkflowId: optStr(r.last_assess_workflow_id), lastAssessEpoch: Number(r.last_assess_epoch), lastAssessVerdict: optStr(r.last_assess_verdict) as AssessVerdict | null, maxBudgetUsd: optNum(r.max_budget_usd), spentUsd: Number(r.spent_usd), spentTokens: Number(r.spent_tokens), maxHours: optNum(r.max_hours), startedAt: Number(r.started_at), updatedAt: Number(r.updated_at) });
@@ -151,6 +151,7 @@ export class SqliteStateStore implements StateStorePort {
   }
 
   getActiveRun(workspaceRoot: string): RunRecord | null {
+    if (!this.#inTx) this.verifyBeforeWrite();
     const row = this.#db.prepare("SELECT * FROM runs WHERE workspace_root=? AND state!='IDLE' ORDER BY updated_at DESC LIMIT 1").get(workspaceRoot) as Row | undefined;
     return row ? mapRunRow(row) : null;
   }
@@ -233,6 +234,7 @@ export class SqliteStateStore implements StateStorePort {
   }
 
   searchLedgerNotes(query: string, scopePath?: string, limitBytes = 2048): readonly LedgerNote[] {
+    if (!this.#inTx) this.verifyBeforeWrite();
     const safeQuery = limitBytes > 0 ? sanitizeFtsQuery(query) : null;
     if (!safeQuery) return [];
     const rows = this.#db.prepare('SELECT n.* FROM ledger_notes_fts f INNER JOIN ledger_notes n ON n.rowid=f.rowid WHERE ledger_notes_fts MATCH ? ORDER BY bm25(ledger_notes_fts),n.updated_at DESC,n.note_id ASC').all(safeQuery) as Row[];
@@ -284,6 +286,7 @@ export class SqliteStateStore implements StateStorePort {
   upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void { this.runInShortTx(() => { this.#db.prepare(buildUpsertSql('ledger_notes', 'note_id', NOTE_COLS)).run(note.noteId, workspaceRoot, note.kind, note.scopePath, note.title, note.summary, note.ceiling ?? null, note.dueAt ?? null, note.maxFileLoc ?? null, note.upgradePlan ?? null, note.status, this.#now()); }); }
   deleteLedgerNote(noteId: string): boolean { return this.runInShortTx(() => Number(this.#db.prepare('DELETE FROM ledger_notes WHERE note_id=?').run(noteId).changes) > 0); }
   listEvents(runId: string): readonly StoredEventRecord[] {
+    if (!this.#inTx) this.verifyBeforeWrite();
     return (this.#db.prepare('SELECT * FROM events WHERE run_id=? ORDER BY seq ASC').all(runId) as Row[]).map((r) => ({ seq: Number(r.seq), runId: String(r.run_id), unitId: optStr(r.unit_id), kind: String(r.kind), eventHash: String(r.event_hash), payloadJson: String(r.payload_json), createdAt: Number(r.created_at) }));
   }
   updateRunFields(runId: string, patch: RunFieldPatch): void {

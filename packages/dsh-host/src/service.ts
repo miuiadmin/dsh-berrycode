@@ -189,13 +189,10 @@ export class BerrycodeServiceImpl implements BerrycodeService {
       }));
     } catch (err) {
       if (err instanceof ControlPlaneTamperedError) {
-        const active = store.getActiveRun(binding.workspaceRoot);
-        if (!active || active.runId !== binding.runId) return null;
         return Object.freeze({
-          runId: active.runId, tier: active.tier, state: 'PAUSED' as const, outcome: active.outcome,
-          objectiveRevision: active.objectiveRevision, workspaceTreeEpoch: active.workspaceTreeEpoch,
-          activeUnitId: active.activeUnitId, provenReqs: 0, totalReqs: 0, staleOracles: 0,
-          pauseReason: 'CONTROL_PLANE_TAMPERED' as const,
+          runId: binding.runId, tier: binding.tier, state: 'PAUSED' as const, outcome: null,
+          objectiveRevision: 0, workspaceTreeEpoch: 0, activeUnitId: null,
+          provenReqs: 0, totalReqs: 0, staleOracles: 0, pauseReason: 'CONTROL_PLANE_TAMPERED' as const,
         });
       }
       throw err;

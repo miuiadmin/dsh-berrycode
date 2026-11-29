@@ -197,7 +197,7 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     if (!store) return { ok: true, text: `BerryCode status: IDLE (no active run) | ablated=${deps.state.ablated ? 'on' : 'off'}` };
     const sentinel = store.assertIntegritySentinel();
     const summary = binding ? deps.service.getActiveRunSummary(rootSessionId) : null;
-    const run = store.getActiveRun(ws);
+    const run = sentinel.ok ? store.getActiveRun(ws) : null;
     const activeDebts = sentinel.ok ? store.listLedgerNotes(ws, 'debt').filter((n) => n.status !== 'retired').length : 0;
     if (!summary && !run) return { ok: true, text: `BerryCode status: IDLE (no active run) | debt=${activeDebts} | sentinel=${sentinel.ok ? 'OK' : 'TAMPERED'} | ablated=${deps.state.ablated ? 'on' : 'off'}` };
     const id = summary?.runId ?? run!.runId;

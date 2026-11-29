@@ -292,6 +292,7 @@ describe('Judge Runner & Selftest Real-World Edge-Case Stress Suite', () => {
         '    assert.equal(21 * 2, 42);',
         '  });',
         '  after(() => {',
+        "    process.exitCode = 1;",
         "    throw new Error('afterAll teardown crash');",
         '  });',
         '});',

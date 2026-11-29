@@ -46,17 +46,26 @@ export function writeRingLog(logPath: string, content: string, logDirMaxBytes = 
   }
 }
 
-/** 仅 seek 读取日志末尾 4KB 并经凭据脱敏返回，避免全量载入大日志。 */
+/** 仅 seek 读取日志末尾 4KB（带 4KB 前视脱敏窗口防跨界泄漏）并经凭据脱敏返回，避免全量载入大日志。 */
 export function readTailRedacted(logPath: string, tailBytes = 4096): string {
   if (tailBytes <= 0) return '';
   let fd: number | undefined;
   try {
     const { size } = fs.fstatSync((fd = fs.openSync(logPath, 'r')));
     if (size <= 0) return '';
-    const start = Math.max(0, size - tailBytes), buf = Buffer.allocUnsafe(size - start);
-    let off = 0;
-    for (let n = 0; off < buf.length && (n = fs.readSync(fd, buf, off, buf.length - off, start + off)) > 0; off += n) { /* read */ }
-    return redactSensitiveText(buf.subarray(0, off).toString('utf8'));
+    const start = Math.max(0, size - tailBytes), readStart = start > 0 ? Math.max(0, start - 4096) : 0, buf = Buffer.allocUnsafe(size - readStart);
+    let off = 0, skip = 0;
+    for (let n = 0; off < buf.length && (n = fs.readSync(fd, buf, off, buf.length - off, readStart + off)) > 0; off += n) { /* read */ }
+    if (readStart > 0) while (skip < off && (buf[skip]! & 0xc0) === 0x80) skip += 1;
+    let text = buf.subarray(skip, off).toString('utf8');
+    if (readStart > 0) { const nl = text.indexOf('\n'); text = nl >= 0 ? text.slice(nl + 1) : ''; }
+    text = redactSensitiveText(text).replace(/^[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED]');
+    const out = Buffer.from(text, 'utf8');
+    if (out.length <= tailBytes) return text;
+    let cut = out.length - tailBytes;
+    while (cut < out.length && (out[cut]! & 0xc0) === 0x80) cut += 1;
+    const trimmed = out.subarray(cut).toString('utf8'), nl = out[cut - 1] === 0x0a ? -1 : trimmed.indexOf('\n');
+    return nl >= 0 && nl < trimmed.length - 1 ? trimmed.slice(nl + 1) : trimmed;
   } catch { return ''; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
@@ -130,13 +139,15 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
     const hit = logRes.exitCode === 0 ? logRes.stdout.split('\n').map((l) => l.trim().split(' ')).find(([c, t]) => c && HEX_OID_RE.test(c) && t?.toLowerCase() === pendingSha) : undefined;
     if (hit?.[0]) restoreTarget = hit[0];
   }
-  const dirtyPaths = [...new Set((await listDirtyPaths(realRoot)).map((d) => toRepoRel(realRoot, d.path)).filter(Boolean))].sort();
-  if (dirtyPaths.length > 0 && gitDir) {
+  const dirtyEntries = await listDirtyPaths(realRoot), activeDirty = dirtyEntries.filter((d) => d.status !== '!');
+  const dirtyPaths = [...new Set(dirtyEntries.map((d) => toRepoRel(realRoot, d.path)).filter(Boolean))].sort();
+  const stagePaths = [...new Set(activeDirty.filter((d) => d.status !== 'R_ORIG' && d.status !== 'D.').map((d) => toRepoRel(realRoot, d.path)).filter((p) => Boolean(p) && !hasSymlinkAncestor(realRoot, p)))].sort();
+  if (activeDirty.length > 0 && gitDir) {
     const indexPath = path.join(gitDir, 'index'), origIndex = fs.existsSync(indexPath) ? fs.readFileSync(indexPath) : null;
     const origStat = origIndex ? fs.statSync(indexPath) : null;
     try {
-      await execHardenedGit(realRoot, ['add', '-A', '--', ...dirtyPaths]);
-      const treeSha = (await execHardenedGit(realRoot, ['write-tree'])).stdout.trim();
+      const addRes = stagePaths.length > 0 ? await execHardenedGit(realRoot, ['--literal-pathspecs', 'add', '-A', '--', ...stagePaths]) : { exitCode: 0 };
+      const treeSha = addRes.exitCode === 0 ? (await execHardenedGit(realRoot, ['write-tree'])).stdout.trim() : '';
       if (HEX_OID_RE.test(treeSha)) {
         const commitSha = (await execHardenedGit(realRoot, ['-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local', 'commit-tree', treeSha, ...(headSha ? ['-p', headSha] : []), '-m', `berrycode crash snapshot (${options.runId})`])).stdout.trim();
         const refName = `refs/berrycode/crash/${options.runId.replace(/[^A-Za-z0-9._-]/g, '_')}/${Date.now()}`;
@@ -149,7 +160,8 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
   }
   const preRunWipSet = new Set((options.preRunWipPaths ?? []).map((p) => toRepoRel(realRoot, p)).filter(Boolean)), restored: string[] = [];
   const isWip = (p: string): boolean => preRunWipSet.has(p) || [...preRunWipSet].some((w) => p.startsWith(`${w}/`));
-  for (const rel of new Set(options.managedPaths.map((p) => toRepoRel(realRoot, p)))) {
+  const snapshotOk = activeDirty.length === 0 || !gitDir || crashRef !== null;
+  for (const rel of snapshotOk ? new Set(options.managedPaths.map((p) => toRepoRel(realRoot, p))) : []) {
     if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel) || isWip(rel)) continue;
     const full = path.join(realRoot, rel);
     if (restoreTarget !== 'HEAD' || headSha !== null) {

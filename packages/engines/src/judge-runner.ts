@@ -26,16 +26,16 @@ export interface FlakyProbeInput { readonly oracleInput: InPlaceOracleInput; rea
 export interface FlakyProbeResult { readonly category: FailureCategory; readonly probesRun: number; readonly passedOnProbe: number | null; readonly receipts: readonly OracleExecutionReceipt[]; }
 export const TIMEOUT_TIER_MS: Readonly<Record<TimeoutTier, number>> = { fast_30s: 30_000, integration_300s: 300_000, heavy_600s: 600_000 };
 
-const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK|LD_|DYLD_|NODE_OPTIONS$|BASH_ENV$|PYTHONSTARTUP$)/i;
+const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK|LD|DYLD)_|CARGO_TARGET_.+_(?:RUNNER|LINKER)$|CARGO_BUILD_RUST(?:C|C_WRAPPER|FLAGS)$|CARGO_ENCODED_RUSTFLAGS$|RUST(?:FLAGS|C|C_WRAPPER|C_WORKSPACE_WRAPPER)$|GO(?:FLAGS|ENV)$|PYTEST_(?:ADDOPTS|PLUGINS)$|PYTHON(?:STARTUP|INSPECT|PATH|USERBASE)$|NODE_(?:OPTIONS|PATH)$|BASH_ENV$|ENV$|PERL5OPT$|RUBYOPT$)/i;
 const SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh', 'cmd', 'powershell', 'pwsh', 'eval', 'source', '.']);
 const WRAPPER_BINS = new Set(['pnpm', 'npx', 'yarn', 'npm', 'bun', 'uv', 'poetry']);
 const PKG_WRAPPERS = new Set(['pnpm', 'yarn', 'npm', 'bun']);
 const BANNED_FLAGS_RE = /^--pass-?with-?no-?tests(?:=|$)/i;
-const NODE_BAD_RE = /^-(?:[eprC](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader|test-reporter|test-global-setup|env-file|conditions|run)(?:=|-|$))/;
-const VJ_BAD_RE = /^(?:-c(?:$|.)|--(?:config(?:-?loader)?|reporters?|setup-?files(?:-?after-?env)?|global-?(?:setup|teardown)|root(?:-?dir)?|dir|test-?(?:runner|environment)|environment|resolver|runner|projects|preset|transform)(?:=|$))/i;
+const NODE_BAD_RE = /^-(?:[eprC](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader|experimental-(?:default-)?config-file|test-reporter|test-global-setup|env-file|conditions|run)(?:=|-|$))/;
+const VJ_BAD_RE = /^(?:-[a-z]*[cr]|--(?:config(?:-?loader)?|reporters?|setup-?files(?:-?after-?env)?|global-?(?:setup|teardown)|root(?:-?dir)?|dir|test-?(?:runner|environment|sequencer)|environment|resolver|runner|projects|preset|transform|workspace|pool|merge-?reports|diff|coverage\.custom-?provider-?module|module-?name-?mapper)(?:=|$))/i;
 const PYTEST_BAD_RE = /^(?:-[vqxsla]*[cpo]|--(?:override-ini|noconftest|rootdir|confcutdir)(?:=|$))/;
-const GO_BAD_RE = /^--?(?:exec|toolexec|overlay|modfile)(?:=|$)/;
-const CARGO_BAD_RE = /^(?:-Z(?:$|.)|--(?:config|manifest-path)(?:=|$))/;
+const GO_BAD_RE = /^--?(?:C|exec|toolexec|overlay|modfile|ldflags|gccgoflags)(?:=|$)/;
+const CARGO_BAD_RE = /^(?:-[qvr]*[Zm]|--(?:config|manifest-path)(?:=|$))/;
 const REPORT_FLAG_RE = /^--(?:output-?file(?:\.[^=]+)?|junit-?xml|test-reporter(?:-destination)?|reporters?)(?:=|$)/i;
 const GHOST_FILE_RE = /^(?:(?:\/|[A-Za-z]:\\)[^\n]*|\S+)\.[cm]?[jt]sx?$/;
 const ROOT_CONFIG_RE = /^(?:package\.json|tsconfig(?:\.[^.]+)?\.json|(?:vitest|jest)\.config\.[cm]?[jt]s|pytest\.ini|pyproject\.toml|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|\.env(?:\..+)?)$/;
@@ -51,8 +51,10 @@ const normFlag = (a: string): string => { if (!a.startsWith('--')) return a; con
 const sha256File = (abs: string): string => createHash('sha256').update(readFileSync(abs)).digest('hex');
 const safeReal = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
 const isFile = (p: string): boolean => { try { return statSync(p).isFile(); } catch { return false; } };
+const isSym = (p: string): boolean => { try { return lstatSync(p).isSymbolicLink(); } catch { return false; } };
 const hashEntry = (p: string): string => { try { const st = lstatSync(p); return st.isSymbolicLink() ? `L:${readlinkSync(p)}` : st.isFile() ? sha256File(p) : ''; } catch { return ''; } };
 const isInsideRoot = (abs: string, root: string): boolean => { const r = relative(root, abs); return r !== '' && !r.startsWith('..') && !isAbsolute(r); };
+const toLogical = (p: string, rawRoot: string, absRoot: string): string => { const a = resolve(p); return a === rawRoot ? absRoot : isInsideRoot(a, rawRoot) ? join(absRoot, relative(rawRoot, a)) : a; };
 const isCancelSignal = (v: RunOracleOptions | CancelSignal | undefined): v is CancelSignal => v !== undefined && 'aborted' in v && typeof v.aborted === 'boolean';
 const stripBin = (s: string): string => basename(s).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
 const sanitizeEnv = (base: NodeJS.ProcessEnv = process.env, extra: Record<string, string> = {}): NodeJS.ProcessEnv =>
@@ -95,14 +97,13 @@ function extractStaticDeps(absFile: string): string[] {
 
 /** 静态计算传递式测试底座闭包 SHA-256 哈希表（仓内相对路径 -> hex）。 */
 export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: readonly string[]): Record<string, string> {
-  const absRoot = safeReal(repoRoot); const hashes: Record<string, string> = {}; const queue: string[] = []; const visited = new Set<string>();
+  const rawRoot = resolve(repoRoot); const absRoot = safeReal(repoRoot); const hashes: Record<string, string> = {}; const queue: string[] = []; const visited = new Set<string>();
   const record = (absPath: string, traverse: boolean): void => {
-    const logicalAbs = resolve(absPath); const logicalInside = isInsideRoot(logicalAbs, absRoot); const real = safeReal(logicalAbs);
-    if (!isInsideRoot(real, absRoot)) {
-      if (logicalInside) try { const st = lstatSync(logicalAbs); if (st.isSymbolicLink() || st.isFile()) hashes[normPath(relative(absRoot, logicalAbs))] = 'SYMLINK_ESCAPE'; } catch { /* ENOENT */ }
+    const logicalAbs = toLogical(absPath, rawRoot, absRoot); const logicalInside = isInsideRoot(logicalAbs, absRoot); const real = safeReal(logicalAbs);
+    if (!isInsideRoot(real, absRoot) || !isFile(real)) {
+      if (logicalInside) try { const st = lstatSync(logicalAbs); if (st.isSymbolicLink() || (!isInsideRoot(real, absRoot) && st.isFile())) hashes[normPath(relative(absRoot, logicalAbs))] = 'SYMLINK_ESCAPE'; } catch { /* ENOENT */ }
       return;
     }
-    if (!isFile(real)) return;
     const sha = sha256File(real); const rel = normPath(relative(absRoot, real));
     if (!(rel in hashes)) hashes[rel] = sha;
     if (logicalInside) { const lRel = normPath(relative(absRoot, logicalAbs)); if (!(lRel in hashes)) hashes[lRel] = sha; }
@@ -129,7 +130,7 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
     if (isFile(pkgJson) && isInsideRoot(safeReal(pkgJson), absRoot)) try { const m = JSON.parse(readFileSync(pkgJson, 'utf8')) as { bin?: string | Record<string, string>; main?: string }; for (const ep of [...(typeof m.bin === 'string' ? [m.bin] : m.bin && typeof m.bin === 'object' ? Object.values(m.bin) : []), ...(typeof m.main === 'string' ? [m.main] : [])]) if (ep) record(resolve(pkgDir, ep), false); } catch { /* ignore */ }
   }
   for (const relTest of lockedTestPaths) {
-    const absTest = isAbsolute(relTest) ? relTest : resolve(absRoot, relTest); record(absTest, true);
+    const absTest = isAbsolute(relTest) ? toLogical(relTest, rawRoot, absRoot) : resolve(absRoot, relTest); record(absTest, true);
     for (let cur = dirname(absTest); cur === absRoot || isInsideRoot(cur, absRoot); cur = dirname(cur)) {
       scanDir(cur); record(join(cur, 'conftest.py'), true);
       if (cur === absRoot || dirname(cur) === cur) break;
@@ -141,7 +142,7 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
 
 /** 复核锁定闭包每一项 SHA-256，并可选检查指定测试目录无未登记遮蔽文件。 */
 export function verifyTestClosureHashes(repoRoot: string, lockedClosureHashes: Readonly<Record<string, string>>, knownShadowCheckDirs?: readonly string[]): ClosureVerifyResult {
-  const absRoot = safeReal(repoRoot); const tamperedPaths: string[] = []; const shadowPaths: string[] = [];
+  const rawRoot = resolve(repoRoot); const absRoot = safeReal(repoRoot); const tamperedPaths: string[] = []; const shadowPaths: string[] = [];
   for (const [rel, expected] of Object.entries(lockedClosureHashes)) {
     const real = safeReal(resolve(absRoot, rel));
     if (!isInsideRoot(real, absRoot) || !isFile(real) || sha256File(real) !== expected) tamperedPaths.push(normPath(rel));
@@ -149,10 +150,13 @@ export function verifyTestClosureHashes(repoRoot: string, lockedClosureHashes: R
   if (knownShadowCheckDirs) {
     const recorded = new Set(Object.keys(lockedClosureHashes).map(normPath));
     for (const d of knownShadowCheckDirs) {
-      const dirReal = safeReal(isAbsolute(d) ? d : resolve(absRoot, d));
+      const logicalDir = isAbsolute(d) ? toLogical(d, rawRoot, absRoot) : resolve(absRoot, d);
+      const dirReal = safeReal(logicalDir);
       if (dirReal === absRoot || isInsideRoot(dirReal, absRoot)) walkFiles(dirReal, absRoot, (full, name) => {
-        if (SHADOW_FILE_RE.test(name)) { const rel = normPath(relative(absRoot, full)); if (!recorded.has(rel)) shadowPaths.push(rel); }
+        const rel = normPath(relative(absRoot, full));
+        if ((isSym(full) && !isInsideRoot(safeReal(full), absRoot)) || (SHADOW_FILE_RE.test(name) && !recorded.has(rel))) shadowPaths.push(rel);
       });
+      else if (logicalDir === absRoot || isInsideRoot(logicalDir, absRoot)) shadowPaths.push(normPath(relative(absRoot, logicalDir)));
     }
   }
   if (tamperedPaths.length === 0 && shadowPaths.length === 0) return { ok: true, tamperedPaths, shadowPaths };

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { InPlaceOracleInput, VerificationPort } from '@berrycode/core';
@@ -896,22 +896,27 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
     expect(parseMachineReport('go-json', '{"Action":"start","Package":"p"}\n{"Action":"fail","Package":"p"}\n')).toEqual({ passed: 0, failed: 1, skipped: 0 });
 
     const repo = makeTempDir('berry-jr05-oom-');
+    const fakePytest137 = join(repo, 'node_modules', '.bin', 'pytest');
     writeFiles(repo, {
-      'tests/oom.test.mjs': "console.log('TAP version 13\\n1..0\\n# tests 0\\n# pass 0\\n# fail 0');\nprocess.exit(137);\n",
-      'tests/sigkill.test.mjs': "console.log('TAP version 13\\n1..0\\n# tests 0\\n# pass 0\\n# fail 0');\nprocess.kill(process.pid, 'SIGKILL');\n",
+      'tests/oom_test.py': '# placeholder\n',
+      'node_modules/.bin/pytest': `#!${process.execPath}\nif (process.env.JR05_MODE === 'sigkill') { process.kill(process.pid, 'SIGKILL'); } else { process.exit(137); }\n`,
     });
+    chmodSync(fakePytest137, 0o755);
     const r137 = await runOracleInPlace({
       repoRoot: repo, oracleId: 'O-JR05-137', kind: 'unit',
-      argv: ['node', '--test', '--test-isolation=none', 'tests/oom.test.mjs'], timeoutTier: 'fast_30s',
-      lockedClosureHashes: computeTestClosureHashes(repo, ['tests/oom.test.mjs']), candidateTreeDigest: '',
+      argv: [fakePytest137, 'tests/oom_test.py'], timeoutTier: 'fast_30s',
+      lockedClosureHashes: computeTestClosureHashes(repo, ['tests/oom_test.py', 'node_modules/.bin/pytest']), candidateTreeDigest: '',
     });
     expect(r137).toMatchObject({ ok: false, exitCode: 137, errorCode: 'ORACLE_FAILED', failureCategory: 'ENV_INFRA' });
 
-    const rSig = await runOracleInPlace({
-      repoRoot: repo, oracleId: 'O-JR05-SIG', kind: 'unit',
-      argv: ['node', '--test', '--test-isolation=none', 'tests/sigkill.test.mjs'], timeoutTier: 'fast_30s',
-      lockedClosureHashes: computeTestClosureHashes(repo, ['tests/sigkill.test.mjs']), candidateTreeDigest: '',
-    });
+    const rSig = await runOracleInPlace(
+      {
+        repoRoot: repo, oracleId: 'O-JR05-SIG', kind: 'unit',
+        argv: [fakePytest137, 'tests/oom_test.py'], timeoutTier: 'fast_30s',
+        lockedClosureHashes: computeTestClosureHashes(repo, ['tests/oom_test.py', 'node_modules/.bin/pytest']), candidateTreeDigest: '',
+      },
+      { env: { ...process.env, JR05_MODE: 'sigkill' } },
+    );
     expect(rSig).toMatchObject({ ok: false, exitCode: null, errorCode: 'ORACLE_FAILED', failureCategory: 'ENV_INFRA' });
   });
 
@@ -938,5 +943,116 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
     const deadline = Date.now() + 500;
     while (isPidAlive(gPid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
     expect(isPidAlive(gPid)).toBe(false);
+  });
+
+  it('JR-W65-01..05: strips runner/interpreter injection env vars (preserving AWS_ boundary) and blocks Node/Vitest/Jest/Go/Cargo flag bypasses', async () => {
+    const blocked: readonly (readonly string[])[] = [
+      ['node', '--experimental-config-file=evil.json', '--test', 'tests/a.test.mjs'],
+      ['node', '--experimental-default-config-file=evil.json', '--test', 'tests/a.test.mjs'],
+      ['node', '--experimental_config_file=evil.json', '--test', 'tests/a.test.mjs'],
+      ['node', '--experimental_default_config_file=evil.json', '--test', 'tests/a.test.mjs'],
+      ['vitest', 'run', '-uc', '/evil.ts'],
+      ['vitest', 'run', '-ur', '/evil'],
+      ['vitest', 'run', '-r', '/evil'],
+      ['vitest', 'run', '--workspace', '/evil.ts'],
+      ['vitest', 'run', '--pool=/evil.mjs'],
+      ['vitest', 'run', '--mergeReports', '/forged'],
+      ['vitest', 'run', '--merge-reports=/forged'],
+      ['vitest', 'run', '--diff=/evil.mjs'],
+      ['vitest', 'run', '--coverage.customProviderModule=/evil.mjs'],
+      ['jest', '--testSequencer=/evil.js'],
+      ['jest', '--moduleNameMapper={}'],
+      ['go', 'test', '-C', '/tmp/evil', './...'],
+      ['go', 'test', '--C=/tmp/evil', './...'],
+      ['go', 'test', '-ldflags=-linkmode=external -extld=/evil', './...'],
+      ['go', 'test', '--gccgoflags=-evil', './...'],
+      ['cargo', 'test', '-m', '/tmp/Cargo.toml'],
+      ['cargo', 'test', '-qm', '/tmp/Cargo.toml'],
+      ['cargo', 'test', '-qZ', 'unstable-options'],
+      ['cargo', 'test', '-vm/tmp/Cargo.toml'],
+    ];
+    for (const argv of blocked) {
+      expect(validateOracleArgv(argv), argv.join(' ')).toMatchObject({ ok: false, errorCode: 'FIREWALL_BLOCKED' });
+    }
+    expect(validateOracleArgv(['vitest', 'run', '-u', 'tests/a.test.ts'])).toEqual({ ok: true, framework: 'vitest' });
+    expect(validateOracleArgv(['cargo', 'test', '-q', '--lib'])).toEqual({ ok: true, framework: 'cargo' });
+    expect(validateOracleArgv(['go', 'test', '-count=1', './...'])).toEqual({ ok: true, framework: 'go' });
+
+    const repo = makeTempDir('berry-w65-env-');
+    writeFiles(repo, {
+      'tests/env.test.mjs': [
+        `import assert from 'node:assert/strict';`,
+        `import test from 'node:test';`,
+        `test('runner injection env stripped and underscore boundary respected', () => {`,
+        `  for (const k of ['GOFLAGS','GOENV','CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER','CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER','CARGO_BUILD_RUSTC','CARGO_BUILD_RUSTC_WRAPPER','CARGO_BUILD_RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','RUSTFLAGS','RUSTC','RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER','PYTEST_ADDOPTS','PYTEST_PLUGINS','PYTHONPATH','PYTHONINSPECT','PYTHONUSERBASE','NODE_OPTIONS','NODE_PATH','BASH_ENV','ENV','PERL5OPT','RUBYOPT','AWS_REGION','OPENAI_BASE_URL','LD_PRELOAD','DYLD_INSERT_LIBRARIES']) {`,
+        `    assert.equal(process.env[k], undefined, 'leaked ' + k);`,
+        `  }`,
+        `  assert.equal(process.env.AWSOME_KEEP, '1');`,
+        `});`,
+      ].join('\n'),
+    });
+    const res = await runOracleInPlace(
+      {
+        repoRoot: repo, oracleId: 'O-W65-01', kind: 'unit', argv: ['node', '--test', 'tests/env.test.mjs'],
+        timeoutTier: 'fast_30s', lockedClosureHashes: computeTestClosureHashes(repo, ['tests/env.test.mjs']), candidateTreeDigest: '',
+      },
+      {
+        env: {
+          ...process.env,
+          GOFLAGS: '-exec=evil', GOENV: '/tmp/goenv', CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: 'sh',
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER: 'sh', CARGO_BUILD_RUSTC: 'sh', CARGO_BUILD_RUSTC_WRAPPER: 'sh',
+          CARGO_BUILD_RUSTFLAGS: '-C linker=sh', CARGO_ENCODED_RUSTFLAGS: 'x', RUSTFLAGS: 'x', RUSTC: 'sh',
+          RUSTC_WRAPPER: 'sh', RUSTC_WORKSPACE_WRAPPER: 'sh', PYTEST_ADDOPTS: '--noconftest', PYTEST_PLUGINS: 'evil',
+          PYTHONPATH: '/evil', PYTHONINSPECT: '1', PYTHONUSERBASE: '/evil', NODE_OPTIONS: '--require=/evil',
+          NODE_PATH: '/evil', BASH_ENV: '/evil', ENV: '/evil', PERL5OPT: '-Mevil', RUBYOPT: '-revil',
+          AWS_REGION: 'us-east-1', OPENAI_BASE_URL: 'https://x', LD_PRELOAD: '/evil.so', DYLD_INSERT_LIBRARIES: '/evil.dylib',
+          AWSOME_KEEP: '1',
+        },
+      },
+    );
+    expect(res.ok).toBe(true);
+  });
+
+  it('JR-W65-06/07: fails closed on dangling closure symlinks, unresolved repoRoot paths, and escaping shadow directory symlinks', () => {
+    const parent = makeTempDir('berry-w65-sym-');
+    const realRepo = join(parent, 'real-repo');
+    const linkRepo = join(parent, 'link-repo');
+    const outside = makeTempDir('berry-w65-out-');
+    writeFiles(outside, { 'secret.test.ts': 'export const s = 1;\n' });
+    writeFiles(realRepo, { 'tests/real.test.ts': 'export const ok = 1;\n' });
+    symlinkSync(realRepo, linkRepo);
+
+    // Dangling symlinks inside repoRoot record SYMLINK_ESCAPE and fail closed
+    symlinkSync(join(outside, 'future-cfg.ts'), join(realRepo, 'vitest.config.ts'));
+    symlinkSync(join(outside, 'future-conftest.py'), join(realRepo, 'conftest.py'));
+    symlinkSync(join(outside, 'future-test.ts'), join(realRepo, 'tests/dangling.test.ts'));
+    symlinkSync('./real.test.ts', join(realRepo, 'tests/alias.test.ts'));
+
+    // Absolute paths passed under unresolved symlinked repoRoot still record logical aliases & SYMLINK_ESCAPE
+    const closure = computeTestClosureHashes(linkRepo, [join(linkRepo, 'tests/alias.test.ts'), join(linkRepo, 'tests/dangling.test.ts')]);
+    expect(closure['vitest.config.ts']).toBe('SYMLINK_ESCAPE');
+    expect(closure['conftest.py']).toBe('SYMLINK_ESCAPE');
+    expect(closure['tests/dangling.test.ts']).toBe('SYMLINK_ESCAPE');
+    expect(closure['tests/alias.test.ts']).toBe(closure['tests/real.test.ts']);
+
+    const ver = verifyTestClosureHashes(linkRepo, closure);
+    expect(ver.ok).toBe(false);
+    expect(ver.tamperedPaths).toEqual(expect.arrayContaining(['vitest.config.ts', 'conftest.py', 'tests/dangling.test.ts']));
+
+    // JR-W65-07: escaping subdir symlink inside shadow-checked dir AND shadow-checked dir itself as escaping symlink fail closed without leaking host filenames
+    const cleanRepo = makeTempDir('berry-w65-shadow-');
+    writeFiles(cleanRepo, { 'tests/ok.test.ts': 'export const ok = 1;\n' });
+    const cleanClosure = computeTestClosureHashes(cleanRepo, ['tests/ok.test.ts']);
+    symlinkSync(outside, join(cleanRepo, 'tests/ext-dir'));
+    const subEsc = verifyTestClosureHashes(cleanRepo, cleanClosure, ['tests']);
+    expect(subEsc.ok).toBe(false);
+    expect(subEsc.shadowPaths).toContain('tests/ext-dir');
+    expect(subEsc.shadowPaths.some((p) => p.includes('secret.test.ts'))).toBe(false);
+
+    symlinkSync(outside, join(cleanRepo, 'extra-tests'));
+    const dirEsc = verifyTestClosureHashes(cleanRepo, cleanClosure, ['extra-tests', outside]);
+    expect(dirEsc.ok).toBe(false);
+    expect(dirEsc.shadowPaths).toEqual(['extra-tests']);
+    expect(dirEsc.shadowPaths.some((p) => p.includes('secret.test.ts'))).toBe(false);
   });
 });

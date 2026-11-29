@@ -621,4 +621,42 @@ describe('sqlite-store', () => {
     expect(res2).toEqual([]);
     expect(res3).toEqual([]);
   });
+
+  it('SS-01: enforces RAM sentinel fail-closed checks on searchLedgerNotes, getActiveRun, and listEvents', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'ss01.db');
+    const store = trackStore(SqliteStateStore.open({ dbPath }));
+    store.createRun(sampleRunInput({ runId: 'run-ss01', workspaceRoot: '/ws-ss01' }));
+    store.runInShortTx((tx) => tx.appendEvent('run-ss01', 'transition', JSON.stringify({ to: 'SCOPING' })));
+    store.upsertLedgerNote('/ws-ss01', {
+      noteId: 'N-ss01', kind: 'decision', scopePath: 'src/', title: 'clean', summary: 'trusted note', status: 'active',
+    });
+    expect(store.getActiveRun('/ws-ss01')?.runId).toBe('run-ss01');
+    expect(store.listEvents('run-ss01')).toHaveLength(1);
+    expect(store.searchLedgerNotes('trusted')).toHaveLength(1);
+
+    const attacker = new DatabaseSync(dbPath);
+    try {
+      attacker.prepare("UPDATE ledger_notes SET summary = 'poisoned note' WHERE note_id = 'N-ss01'").run();
+    } finally {
+      attacker.close();
+    }
+    expect(() => store.searchLedgerNotes('poisoned')).toThrow(ControlPlaneTamperedError);
+    expect(() => store.searchLedgerNotes('')).toThrow(ControlPlaneTamperedError);
+    expect(() => store.getActiveRun('/ws-ss01')).toThrow(ControlPlaneTamperedError);
+    expect(() => store.listEvents('run-ss01')).toThrow(ControlPlaneTamperedError);
+  });
+
+  it('SS-02: bounds FTS5 query length and token count to prevent quadratic CPU DoS', () => {
+    const store = trackStore(SqliteStateStore.open({ dbPath: ':memory:' }));
+    store.upsertLedgerNote('/repo', {
+      noteId: 'N-ss02', kind: 'decision', scopePath: 'src', title: 'alpha beta',
+      summary: 'fast fts bound test', status: 'active',
+    });
+    const hugeQuery = Array.from({ length: 50_000 }, (_, i) => `tok${i}`).join(' ');
+    const t0 = performance.now();
+    expect(store.searchLedgerNotes(hugeQuery)).toEqual([]);
+    expect(performance.now() - t0).toBeLessThan(50);
+    expect(store.searchLedgerNotes('alpha ' + 'beta '.repeat(40))).toHaveLength(1);
+  });
 });

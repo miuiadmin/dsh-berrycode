@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { BerrycodeGuardExt, PreDispatchSnapshot } from '@berrycode/core';
-import { GitWorkspaceEngine, SqliteStateStore } from '@berrycode/engines';
+import { ControlPlaneTamperedError, GitWorkspaceEngine, SqliteStateStore } from '@berrycode/engines';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   attachFirewallPostExecBridge,
@@ -479,7 +479,9 @@ describe('unconditional tools/execute around-dispatch O(dirty) reconciliation', 
     expect(String(res.content)).toContain('CONTROL_PLANE_TAMPERED');
     expect(store.assertIntegritySentinel().ok).toBe(false);
     expect(state.pauseReasons.get(runId)).toBe('CONTROL_PLANE_TAMPERED');
-    expect(store.getActiveRun(repoRoot)?.state).toBe('PAUSED');
+    expect(() => store.getActiveRun(repoRoot)).toThrow(ControlPlaneTamperedError);
+    const roDb = new DatabaseSync(store.dbPath, { readOnly: true });
+    try { expect((roDb.prepare('SELECT state FROM runs WHERE run_id=?').get(runId) as { state: string } | undefined)?.state).toBe('PAUSED'); } finally { roDb.close(); }
     const summary = service.getActiveRunSummary(sessionId);
     expect(summary?.state).toBe('PAUSED');
     expect(summary?.pauseReason).toBe('CONTROL_PLANE_TAMPERED');

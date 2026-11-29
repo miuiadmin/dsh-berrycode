@@ -518,4 +518,71 @@ describe('recoverCrashNonDestructively', () => {
     expect(fs.readFileSync(path.join(repo, 'vendor/sub/lib.txt'), 'utf8')).toBe('sub-v1\n');
     expect(plan.restoredPaths).toContain('vendor/sub');
   });
+
+  it('FR-01: stages pathspec-magic/glob filenames literally, skips ignored-only entries, and aborts destructive restore if staging fails', async () => {
+    const repo = initRepo({ '.gitignore': 'ignored.log\n', 'src.ts': 'export const v = 1;\n' });
+    fs.writeFileSync(path.join(repo, 'src.ts'), 'export const v = 2; // dirty\n', 'utf8');
+    fs.writeFileSync(path.join(repo, ':(exclude)src.ts'), 'magic-exclude\n', 'utf8');
+    fs.writeFileSync(path.join(repo, ':(bogus)file.txt'), 'magic-bogus\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'glob*.txt'), 'glob-literal\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'ignored.log'), 'ignored-data\n', 'utf8');
+
+    const plan = await recoverCrashNonDestructively({
+      repoRoot: repo, runId: 'run-fr01', state: 'EXECUTING', activeUnitId: 'u-1', managedPaths: ['src.ts'],
+    });
+    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-fr01\//);
+    expect(gitSync(repo, ['show', `${plan.crashRef!}:src.ts`])).toContain('dirty');
+    expect(gitSync(repo, ['show', `${plan.crashRef!}: :(exclude)src.ts`.replace(': ', ':')])).toBe('magic-exclude');
+    expect(gitSync(repo, ['show', `${plan.crashRef!}: :(bogus)file.txt`.replace(': ', ':')])).toBe('magic-bogus');
+    expect(gitSync(repo, ['show', `${plan.crashRef!}:glob*.txt`])).toBe('glob-literal');
+    expect(fs.readFileSync(path.join(repo, 'src.ts'), 'utf8')).toBe('export const v = 1;\n');
+    expect(fs.readFileSync(path.join(repo, 'ignored.log'), 'utf8')).toBe('ignored-data\n');
+
+    // If git add fails (e.g. live-PID .git/index.lock blocks staging), must NOT forge crashRef or overwrite dirty managed files
+    fs.writeFileSync(path.join(repo, 'src.ts'), 'export const v = 3; // must-not-lose\n', 'utf8');
+    const lockPath = path.join(repo, '.git', 'index.lock');
+    fs.writeFileSync(lockPath, `pid=${process.pid}\n`, 'utf8');
+    try {
+      const blocked = await recoverCrashNonDestructively({
+        repoRoot: repo, runId: 'run-fr01-lock', state: 'EXECUTING', activeUnitId: 'u-1',
+        managedPaths: ['src.ts'], isPidAlive: (p) => p === process.pid,
+      });
+      expect(blocked.crashRef).toBeNull();
+      expect(blocked.restoredPaths).toEqual([]);
+      expect(fs.readFileSync(path.join(repo, 'src.ts'), 'utf8')).toBe('export const v = 3; // must-not-lose\n');
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
+  });
+
+  it('FR-02: redacts secrets and multi-line PEM private keys straddling the 4KB tail boundary', () => {
+    const dir = makeTempDir('berry-fr02-');
+    const pemBegin = ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' ');
+    const pemEnd = ['-----END', 'RSA PRIVATE KEY-----'].join(' ');
+    const skVal = ['sk', '-straddle1234567890abcdef'].join('');
+    const ghpVal = ['ghp', '_straddle1234567890abcdef'].join('');
+    const akiaVal = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const bearerVal = ['Bear', 'er eyJhbGciOiJIUzI1NiJ9.straddlesecret123'].join('');
+
+    // 1. Single-line secrets straddling the exact 4096-byte boundary from EOF
+    const splitPath = path.join(dir, 'split.log');
+    const tailPad = '\n' + 'Z'.repeat(4080) + '\nTAIL_OK';
+    const straddleLine = `API_SECRET=straddle_secret_999 ${bearerVal} ${skVal} ${ghpVal} ${akiaVal}`;
+    fs.writeFileSync(splitPath, 'H'.repeat(5000) + '\n' + straddleLine + tailPad, 'utf8');
+    const splitTail = readTailRedacted(splitPath, 4096);
+    expect(splitTail).toContain('TAIL_OK');
+    expect(Buffer.byteLength(splitTail, 'utf8')).toBeLessThanOrEqual(4096);
+    for (const leaked of ['straddle_secret_999', 'straddlesecret123', 'straddle1234567890abcdef', akiaVal]) {
+      expect(splitTail).not.toContain(leaked);
+    }
+
+    // 2. Oversized PEM private key whose BEGIN header precedes even the 4KB lookbehind window
+    const pemPath = path.join(dir, 'pem.log');
+    const pemBody = 'MIIE_PEM_BODY_SECRET_LINE\n'.repeat(400); // > 10KB
+    fs.writeFileSync(pemPath, `prefix\n${pemBegin}\n${pemBody}${pemEnd}\nSAFE_AFTER_PEM\n`, 'utf8');
+    const pemTail = readTailRedacted(pemPath, 4096);
+    expect(pemTail).toContain('SAFE_AFTER_PEM');
+    expect(pemTail).not.toContain('MIIE_PEM_BODY_SECRET_LINE');
+    expect(pemTail).not.toContain(pemEnd);
+  });
 });

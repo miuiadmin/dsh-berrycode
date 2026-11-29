@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { SqliteStateStore } from '@berrycode/engines';
+import { ControlPlaneTamperedError, SqliteStateStore } from '@berrycode/engines';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   attachStopGateBridge,
@@ -452,8 +452,8 @@ describe('stop-gate bridge (update_goal pre-execute & agent/turn-stopping)', () 
     expect(inject).toHaveBeenCalledTimes(1);
     expect(inject.mock.calls[0]?.[0]).toContain('[BERRYCODE CONTROL_PLANE_TAMPERED]');
     expect(rowAtInject).toEqual({ state: 'PAUSED', outcome: null });
-    expect(store.getActiveRun(dir)?.state).toBe('PAUSED');
-    expect(store.getActiveRun(dir)?.outcome).toBeNull();
+    expect(readRow()).toEqual({ state: 'PAUSED', outcome: null });
+    expect(() => store.getActiveRun(dir)).toThrow(ControlPlaneTamperedError);
     expect(state.pauseReasons.get('run-dc09')).toBe('CONTROL_PLANE_TAMPERED');
   });
 
