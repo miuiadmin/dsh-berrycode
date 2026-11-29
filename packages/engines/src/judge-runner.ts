@@ -38,7 +38,7 @@ const UNITTEST_BAD_RE = /^(?:-[^-]*t|-[^-]+s|-s.+|--t|--s(?!tart-directory(?:=.+
 const GO_BAD_RE = /^--?(?:C|exec|toolexec|overlay|modfile|ldflags|gccgoflags)(?:=|$)/;
 const CARGO_BAD_RE = /^(?:-[qvr]*[Zm]|--(?:config|manifest-path)(?:=|$))/;
 const REPORT_FLAG_RE = /^--(?:output-?file(?:\.[^=]+)?|junit-?xml|test-reporter(?:-destination)?|reporters?)(?:=|$)/i;
-const VITEST_VAL_FLAG_RE = /^(?:-[tm]|--(?:test-?name-?pattern|exclude|include|project|bail|shard|mode|retry|changed|max-?concurrency|max-?workers|min-?workers|test-?timeout|hook-?timeout|teardown-?timeout))$/i;
+const VITEST_BOOL_FLAG_RE = /^(?:-u|--(?:no-[a-z0-9.-]+|run|include-?task-?location|globals|dom|isolate|file-?parallelism|expand-?snapshot-?diff|disable-?console-?intercept|print-?console-?trace|hide-?skipped-?tests|log-?heap-?usage|update|allow-?only|clear-?screen|color|colors))$/i;
 const GHOST_FILE_RE = /^(?:(?:\/|[A-Za-z]:\\)[^\n]*|\S+)\.[cm]?[jt]sx?$/;
 const ROOT_CONFIG_RE = /^(?:package\.json|tsconfig(?:\.[^.]+)?\.json|(?:vitest|jest)\.config\.[cm]?[jt]s|pytest\.ini|pyproject\.toml|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|\.env(?:\..+)?)$/;
 const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'] as const;
@@ -426,10 +426,10 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
     const cov = v8Dir ? collectV8Coverage(v8Dir, input.repoRoot) : (opts.lcovPath && isFile(opts.lcovPath) ? parseLcovCoverage(readFileSync(opts.lcovPath, 'utf8'), input.repoRoot) : { coveredPaths: [], lineRate: null });
     const vitestLines = val.framework === 'vitest' ? new Map<string, Set<number>>() : undefined;
     if (vitestLines) {
-      const vStart = input.argv.findIndex((a) => stripBin(a) === 'vitest') + 1, unfiltered: { raw: string; real: string }[] = [];
-      for (let i = Math.max(1, vStart); i < input.argv.length; i += 1) {
-        const a = input.argv[i]!;
-        if (a.startsWith('-')) { if (!a.includes('=') && VITEST_VAL_FLAG_RE.test(normFlag(a))) i += 1; continue; }
+      const vStart = aug.argv.findIndex((a) => stripBin(a) === 'vitest') + 1, unfiltered: { raw: string; real: string }[] = [];
+      for (let i = Math.max(1, vStart); i < aug.argv.length; i += 1) {
+        const a = aug.argv[i]!;
+        if (a.startsWith('-')) { if (!a.includes('=') && !VITEST_BOOL_FLAG_RE.test(normFlag(a)) && aug.argv[i + 1] && !aug.argv[i + 1]!.startsWith('-')) i += 1; continue; }
         if (i === vStart && (a === 'run' || a === 'related')) continue;
         const m = /^(.+):(\d+)(?::\d+)?$/.exec(a);
         if (m) { const k = safeReal(resolve(runCwd, m[1]!)); (vitestLines.get(k) ?? vitestLines.set(k, new Set()).get(k)!).add(Number(m[2])); }

@@ -1,32 +1,20 @@
-/**
- * 关单门禁与停机兜底桥接（Layer 2：tools/pre-execute + agent/turn-stopping）。
- * 契约依据：.agents/plans/dsh-host/design.md §4、docs/ARCHITECTURE.md §4.1 & §6.1。
- */
+/** 关单门禁与停机兜底桥接（Layer 2：tools/pre-execute + agent/turn-stopping）。契约依据：.agents/plans/dsh-host/design.md §4、docs/ARCHITECTURE.md §4.1 & §6.1。 */
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import {
-  computeInvariants, transitionRun,
-  type BerryErrorCode, type OracleRecord, type PauseReason, type RequirementRecord,
-  type RunEvent, type RunRecord, type RunSnapshot, type RunState, type WorkUnitRecord,
-} from '@berrycode/core';
+import { computeInvariants, transitionRun, type BerryErrorCode, type OracleRecord, type PauseReason, type RequirementRecord, type RunEvent, type RunRecord, type RunSnapshot, type RunState, type WorkUnitRecord } from '@berrycode/core';
 import { ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/engines';
 import { dshAgentParentId, dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshAgentEventArg, type DshContext, type DshPreExecuteDecision, type DshToolExecution, type DshUserMessage } from '../dsh-types.js';
 import type { BerrycodeRuntimeState } from '../service.js';
-
 export const MAX_STOP_INTERVENTIONS = 2;
-
 async function deliverStopNotice(agent: DshAgent, text: string): Promise<void> {
   if (!agent.session) { await (agent.inject ? agent.inject(text) : agent.steer?.(text)); return; }
   const msg: DshUserMessage = { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'dsh-berrycode' } };
   await (agent.steer ? agent.steer(msg) : agent.inject?.(msg));
 }
-
 interface LoadedRunData { readonly run: RunRecord | null; readonly requirements: readonly RequirementRecord[]; readonly units: readonly WorkUnitRecord[]; readonly oracles: readonly OracleRecord[]; }
 type CheckedRunLoad = { readonly ok: true; readonly data: LoadedRunData } | { readonly ok: false; readonly detail: string };
-
 const pauseEventForState = (runState: RunState, reason: PauseReason): RunEvent | null =>
   runState === 'SCOPING' ? { type: 'pause_scoping', reason } : runState === 'EXECUTING' ? { type: 'pause_or_stop', reason } : runState === 'VERIFYING' ? { type: 'breaker_or_redline', reason } : null;
-
 function buildSnapshot({ run, requirements, units, oracles }: Omit<LoadedRunData, 'run'> & { readonly run: RunRecord }): RunSnapshot {
   return {
     runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome,
@@ -41,7 +29,6 @@ function buildSnapshot({ run, requirements, units, oracles }: Omit<LoadedRunData
     invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: run.tier < 3 },
   };
 }
-
 function transitionRunToPaused(store: SqliteStateStore, state: BerrycodeRuntimeState, runId: string, reason: PauseReason, meta: Record<string, unknown>): void {
   state.pauseReasons.set(runId, reason);
   try {
@@ -63,7 +50,6 @@ function transitionRunToPaused(store: SqliteStateStore, state: BerrycodeRuntimeS
     }
   }
 }
-
 function loadCheckedRun(store: SqliteStateStore, state: BerrycodeRuntimeState, runId: string): CheckedRunLoad {
   try {
     const sentinel = store.assertIntegritySentinel();
@@ -75,7 +61,6 @@ function loadCheckedRun(store: SqliteStateStore, state: BerrycodeRuntimeState, r
     return { ok: false, detail };
   }
 }
-
 export function checkGoalCompletePreExecute(exec: DshToolExecution, state: BerrycodeRuntimeState): DshPreExecuteDecision {
   try {
     if (exec?.name !== 'update_goal' || exec.arguments?.action !== 'complete' || state.ablated) return undefined;
@@ -95,7 +80,6 @@ export function checkGoalCompletePreExecute(exec: DshToolExecution, state: Berry
     return { kind: 'deny', reason, info: { name: 'BerrycodeStopGateError', code, reason, runId: run.runId, state: run.state } };
   } catch { return undefined; }
 }
-
 export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeState): () => void {
   const tamperNotified = new Set<string>();
   const offCleared = state.onRunCleared((rid) => { tamperNotified.delete(rid); });
@@ -108,11 +92,9 @@ export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeSta
       const binding = sid ? state.sessionToRun.get(sid) : undefined;
       const store = binding && binding.tier > 1 ? state.stores.get(binding.workspaceRoot) : undefined;
       if (!binding || binding.tier <= 1 || !store) return;
-
       const pauseReason = state.pauseReasons.get(binding.runId);
       if (pauseReason !== 'CONTROL_PLANE_TAMPERED') tamperNotified.delete(binding.runId);
       if (pauseReason && (pauseReason !== 'CONTROL_PLANE_TAMPERED' || tamperNotified.has(binding.runId))) { state.turnStopInterventions.delete(binding.runId); return; }
-
       const checked = loadCheckedRun(store, state, binding.runId);
       if (!checked.ok) {
         state.turnStopInterventions.delete(binding.runId);
@@ -125,7 +107,6 @@ export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeSta
       const { run } = checked.data;
       if (!run) return;
       if (run.state === 'IDLE' || run.state === 'PAUSED') { state.turnStopInterventions.delete(run.runId); return; }
-
       const count = (state.turnStopInterventions.get(run.runId) ?? 0) + 1;
       state.turnStopInterventions.set(run.runId, count);
       const inv = computeInvariants(buildSnapshot({ ...checked.data, run }));
@@ -138,8 +119,5 @@ export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeSta
       await deliverStopNotice(agent, `[BERRYCODE UNCLOSED_RUN_STALL] Run ${run.runId} forced into PAUSED after ${count}/${MAX_STOP_INTERVENTIONS} unclosed turn-stop attempts (was ${run.state}).${gapHint} Human action required: run /berry status, /berry resume, or /berry abort.`);
     } catch { /* zero-throw contract */ }
   });
-  return () => {
-    tamperNotified.clear();
-    for (const fn of [offCleared, offPre, offStop]) if (typeof fn === 'function') { try { fn(); } catch { /* ignore */ } }
-  };
+  return () => { tamperNotified.clear(); for (const fn of [offCleared, offPre, offStop]) if (typeof fn === 'function') { try { fn(); } catch { /* ignore */ } } };
 }

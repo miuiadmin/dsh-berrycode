@@ -1,21 +1,15 @@
-/**
- * 无损崩溃恢复、环形日志与凭据脱敏取证引擎（Layer 1，零 DSH 依赖）。
- * 契约权威见 docs/ARCHITECTURE.md §4.5 与 .agents/plans/engines/design.md §2。
- */
+/** 无损崩溃恢复、环形日志与凭据脱敏取证引擎（Layer 1，零 DSH 依赖）。契约权威见 docs/ARCHITECTURE.md §4.5 与 .agents/plans/engines/design.md §2。 */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { normalizePosixPath, type GitRecoveryPlan, type RecoveryBriefing, type RunState } from '@berrycode/core';
 import { execHardenedGit, listDirtyPaths } from './git-workspace.js';
-
 export const RECOVERY_BRIEFING_MAX_BYTES = 1536, RING_LOG_HEAD_BYTES = 16 * 1024, RING_LOG_TAIL_BYTES = 64 * 1024, LOG_DIR_MAX_BYTES = 50 * 1024 * 1024;
-
 export interface CrashRecoveryOptions {
   readonly repoRoot: string; readonly runId: string; readonly state: RunState; readonly activeUnitId: string | null;
   readonly managedPaths: readonly string[]; readonly preRunWipPaths?: readonly string[];
   readonly pendingIntegrationTreeSha?: string | null; readonly logPath?: string;
   readonly lastEventsSummary?: readonly string[]; readonly isPidAlive?: (pid: number) => boolean;
 }
-
 const RING_MARKER = Buffer.from('\n...[RING_TRUNCATED]...\n', 'utf8'), STALE_LOCK_AGE_MS = 60_000, HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 const REDACT_RULES: readonly (readonly [RegExp, string])[] = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, '[REDACTED]'],
@@ -23,10 +17,8 @@ const REDACT_RULES: readonly (readonly [RegExp, string])[] = [
   [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'], [/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, 'Bearer [REDACTED]'],
   [/\b([A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"`}]+)/gi, '$1[REDACTED]'],
 ];
-
 /** 强制脱敏 PEM 私钥、API Key/Token、Bearer 凭据与 KEY/TOKEN/SECRET/PASSWORD 赋值。 */
 export const redactSensitiveText = (text: string): string => REDACT_RULES.reduce((s, [re, r]) => s.replace(re, r), text);
-
 /** 环形落盘日志（超 16KB+64KB 保留首 16KB + 截断标记 + 尾 64KB），并按 mtime 淘汰超额 `.log`。 */
 export function writeRingLog(logPath: string, content: string, logDirMaxBytes = LOG_DIR_MAX_BYTES): void {
   const absPath = path.resolve(logPath), dir = path.dirname(absPath), raw = Buffer.from(content, 'utf8');
@@ -45,7 +37,6 @@ export function writeRingLog(logPath: string, content: string, logDirMaxBytes = 
     if (item.full !== absPath) { try { fs.unlinkSync(item.full); total -= item.size; } catch { /* ignore */ } }
   }
 }
-
 /** 仅 seek 读取日志末尾 4KB（带 4KB 前视脱敏窗口防跨界泄漏）并经凭据脱敏返回，避免全量载入大日志。 */
 export function readTailRedacted(logPath: string, tailBytes = 4096): string {
   if (tailBytes <= 0) return '';
@@ -68,7 +59,6 @@ export function readTailRedacted(logPath: string, tailBytes = 4096): string {
     return nl >= 0 && nl < trimmed.length - 1 ? trimmed.slice(nl + 1) : trimmed;
   } catch { return ''; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
-
 const resolveGitDir = (repoRoot: string): string | null => {
   try {
     const dotGit = path.join(repoRoot, '.git'), st = fs.lstatSync(dotGit);
@@ -90,7 +80,6 @@ const hasSymlinkAncestor = (realRoot: string, rel: string): boolean => {
   return false;
 };
 const parseLsTree = (out: string): [string, string][] => out.split('\0').filter(Boolean).map((r) => { const t = r.indexOf('\t'); return [t > 0 ? (r.slice(0, t).split(' ')[1] ?? '') : '', t > 0 ? r.slice(t + 1) : '']; });
-
 /** 清理 `.git/*.lock`（及 `.git/refs/**.lock`）中属主 PID 已死或无存活属主的陈旧锁文件。 */
 export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) => boolean): readonly string[] {
   const realRoot = fs.existsSync(repoRoot) ? fs.realpathSync(path.resolve(repoRoot)) : path.resolve(repoRoot);
@@ -112,7 +101,6 @@ export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) 
   }
   return cleared.sort();
 }
-
 function fitRecoveryBriefing(input: RecoveryBriefing): RecoveryBriefing {
   const bytesOf = (b: RecoveryBriefing): number => Buffer.byteLength(JSON.stringify(b), 'utf8');
   if (bytesOf(input) <= RECOVERY_BRIEFING_MAX_BYTES) return input;
@@ -126,7 +114,6 @@ function fitRecoveryBriefing(input: RecoveryBriefing): RecoveryBriefing {
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (bytesOf(make(sliceTail(mid))) <= RECOVERY_BRIEFING_MAX_BYTES) lo = mid; else hi = mid - 1; }
   return make(sliceTail(lo));
 }
-
 /** 无损崩溃恢复：清陈旧锁 -> 零损快照脏树 -> 校验待合入树哈希 -> 仅还原受管路径并保留 WIP -> 生成 ≤1536B 脱敏简报。 */
 export async function recoverCrashNonDestructively(options: CrashRecoveryOptions): Promise<GitRecoveryPlan> {
   const realRoot = fs.realpathSync(path.resolve(options.repoRoot)), clearedLocks = clearStaleGitLocks(realRoot, options.isPidAlive);

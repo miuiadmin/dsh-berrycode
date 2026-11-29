@@ -1,6 +1,6 @@
 /** Opt-in 架构适应度校验器（.berrycode/arch-manifest.yaml，Layer 1，零外部依赖）。契约见 docs/ARCHITECTURE.md §4.4 (I4)：缺省静默，存在即校验 Layer 矩阵、Canonical Owner 与 Public API。 */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { globMatches, type AnalyzerFinding } from '@berrycode/core';
 import { sanitizeChildEnv } from './git-workspace.js';
@@ -11,7 +11,7 @@ const SKIP_DIRS = new Set(['node_modules', 'dist', 'lib', '.git']);
 const SRC_RE = /\.[cm]?[jt]sx?$/i;
 const IMPORT_RE = /\b(?:import|export)(?:(?:\s+type)?\s*(?:\*(?:\s*as\s+[\w$]+)?\s+|\*|\{[^}]*\})\s*|\s+(?:type\s+)?[\w$]+(?:\s*,\s*(?:\{[^}]*\}\s*|\*\s*as\s+[\w$]+\s+)|\s+))from\s*['"]([^'"]+)['"]|\bimport\s*['"]([^'"]+)['"]|\b(?:import|require)\s*\(\s*(?:['"]([^'"]+)['"]|`([^`]+)`)\s*(?:,\s*[^)]*)?\)/g;
 const EXPORT_SYM_RE = /\bexport\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+class|const\s+enum|function\s*\*?|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)|\bexport(?:\s+type)?\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['"][^'"]+['"]/g;
-const DECL_EXPORT_RE = /(?:^|[;{}])[^\S\r\n]*export(?:\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+class|const\s+enum|function\s*\*?|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)\b|(?:\s+type)?\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['"][^'"]+['"])/gm;
+const DECL_EXPORT_RE = /(?:^|[;{}])[^\S\r\n]*export(?:\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+class|const\s+enum|function\s*\*?|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)(?![A-Za-z0-9_$])|(?:\s+type)?\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['"][^'"]+['"])/gm;
 const NAMED_EXPORT_RE = /\bexport(?:\s+type)?\s*\{([^}]*)\}/g;
 const LOCAL_NAMED_EXPORT_RE = /\bexport(?:\s+type)?\s*\{([^}]*)\}(?!\s*from\s*['"])/g;
 const STAR_EXPORT_RE = /\bexport(?:\s+type)?\s*\*\s*from\s*['"]([^'"]+)['"]/g;
@@ -126,22 +126,41 @@ function collectExports(realRoot: string, absFile: string, visited: Set<string>)
   }
   return syms;
 }
-function gitGrepCandidates(realRoot: string, hasForbids: boolean, ownerSyms: readonly string[]): string[] | null {
-  if (!existsSync(join(realRoot, '.git')) || ownerSyms.length > 64) return null;
-  const pats = [...(hasForbids ? ['import', 'require', 'from'] : []), ...ownerSyms]; if (pats.length === 0) return [];
-  const base = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotepath=false'];
-  const opts = { cwd: realRoot, env: sanitizeChildEnv(), encoding: 'utf8' as const, maxBuffer: 16 * 1024 * 1024 }, patArgs = pats.flatMap((p) => ['-e', p]), excl = ['--', ':(exclude)node_modules', ':(exclude)dist', ':(exclude)lib'], packDir = join(realRoot, '.git', 'objects', 'pack');
-  if (existsSync(packDir) && readdirSync(packDir).some((f) => f.endsWith('.pack'))) {
-    const g = spawnSync('git', [...base, 'grep', '-l', '-z', '-I', '-F', ...patArgs, 'HEAD', ...excl], opts), s = spawnSync('git', [...base, '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall'], opts);
-    if (!g.error && (g.status === 0 || g.status === 1) && !s.error && s.status === 0) {
-      const out = new Set<string>(g.stdout ? g.stdout.split('\0').filter(Boolean).map((p) => (p.startsWith('HEAD:') ? p.slice(5) : p)) : []), toks = s.stdout.split('\0');
-      const afterSp = (x: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = x.indexOf(' ', p + 1); if (p < 0) return null; } return x.slice(p + 1); };
-      for (let i = 0; i < toks.length; i += 1) { const r = toks[i]; if (!r) continue; const p = r.startsWith('? ') ? r.slice(2) : r.startsWith('1 ') ? afterSp(r, 8) : r.startsWith('2 ') ? (i += 1, afterSp(r, 9)) : r.startsWith('u ') ? afterSp(r, 10) : null; if (p) out.add(p); }
-      return [...out].sort();
-    }
+const forbidTokens = (layers: readonly ArchLayerRule[]): string[] | null => {
+  const toks = new Set<string>();
+  for (const l of layers) for (const pat of l.forbidImports) {
+    if (!pat) continue;
+    const lit = !pat.includes('*') && !pat.includes('?') ? pat : /^\*\*\/([^/*?]+)\/\*\*$/.exec(pat)?.[1]?.concat('/') ?? pat.replace(/\*+/g, '**').replace(/\*\*\//g, '*').split(/[*?]+/).reduce((a, b) => (b.length > a.length ? b : a), '');
+    if (lit.length < 2) return null;
+    toks.add(lit);
   }
-  const res = spawnSync('git', [...base, 'grep', '-l', '-z', '-I', '--untracked', '-F', ...patArgs, ...excl], opts);
-  return !res.error && (res.status === 0 || res.status === 1) ? (res.stdout ? res.stdout.split('\0').filter(Boolean).sort() : []) : null;
+  return [...toks];
+};
+function gitGrepCandidates(realRoot: string, forbidPats: readonly string[] | null, ownerSyms: readonly string[]): string[] | null {
+  if (!existsSync(join(realRoot, '.git'))) return null;
+  const pats = [...(forbidPats ?? ['import', 'require', 'from']), ...ownerSyms]; if (pats.length === 0) return []; if (pats.length > 128) return null;
+  const base = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotepath=false'];
+  const opts = { cwd: realRoot, env: sanitizeChildEnv(), encoding: 'utf8' as const, maxBuffer: 16 * 1024 * 1024 }, patArgs = pats.flatMap((p) => ['-e', p]);
+  const specs = ['--', ...RESOLVE_EXTS.map((e) => `:(icase)*${e}`), ':(exclude)node_modules', ':(exclude)dist', ':(exclude)lib', ':(exclude)*/node_modules/*', ':(exclude)*/dist/*', ':(exclude)*/lib/*'];
+  const s = spawnSync('git', [...base, '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching'], opts);
+  if (s.error || s.status !== 0) return null;
+  const mergeStatus = (out: Set<string>, includeDirty: boolean): void => {
+    const toks = s.stdout.split('\0'), afterSp = (x: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = x.indexOf(' ', p + 1); if (p < 0) return null; } return x.slice(p + 1); };
+    for (let i = 0; i < toks.length; i += 1) {
+      const r = toks[i]; if (!r) continue;
+      if (r.startsWith('! ')) { const p = r.slice(2); if (p.split('/').some((seg) => SKIP_DIRS.has(seg))) continue; if (p.endsWith('/')) { const dir = join(realRoot, p.slice(0, -1)); try { if (lstatSync(dir).isDirectory()) { const ign: string[] = []; collectFiles(realRoot, dir, ign); for (const f of ign) out.add(f); } } catch { /* ignore */ } } else if (SRC_RE.test(p)) out.add(p); }
+      else if (includeDirty) { const p = r.startsWith('? ') ? r.slice(2) : r.startsWith('1 ') ? afterSp(r, 8) : r.startsWith('2 ') ? (i += 1, afterSp(r, 9)) : r.startsWith('u ') ? afterSp(r, 10) : null; if (p) out.add(p); }
+    }
+  };
+  const packDir = join(realRoot, '.git', 'objects', 'pack');
+  if (existsSync(packDir) && readdirSync(packDir).some((f) => f.endsWith('.pack'))) {
+    const g = spawnSync('git', [...base, 'grep', '-l', '-z', '-a', '-F', ...patArgs, 'HEAD', ...specs], opts);
+    if (!g.error && (g.status === 0 || g.status === 1)) { const out = new Set<string>(g.stdout ? g.stdout.split('\0').filter(Boolean).map((p) => (p.startsWith('HEAD:') ? p.slice(5) : p)) : []); mergeStatus(out, true); return [...out].sort(); }
+  }
+  const res = spawnSync('git', [...base, 'grep', '-l', '-z', '-a', '--untracked', '-F', ...patArgs, ...specs], opts);
+  if (res.error || (res.status !== 0 && res.status !== 1)) return null;
+  const out = new Set<string>(res.stdout ? res.stdout.split('\0').filter(Boolean) : []);
+  mergeStatus(out, false); return [...out].sort();
 }
 export function runArchFitnessCheck(repoRoot: string, changedPaths?: readonly string[]): readonly AnalyzerFinding[] {
   const manifestPath = findArchManifestPath(repoRoot); if (!manifestPath) return [];
@@ -149,10 +168,10 @@ export function runArchFitnessCheck(repoRoot: string, changedPaths?: readonly st
   const manifest = parseArchManifest(readFileSync(manifestPath, 'utf8')), targets = new Set<string>();
   const compiledLayers = manifest.layers.map((l) => ({ name: l.name, globs: l.globs.map(compileGlob), forbids: l.forbidImports.map(compileForbid) }));
   const ownerMap = new Map(Object.entries(manifest.canonicalOwners).map(([sym, owner]) => [sym, norm(owner)])), ownerSyms = [...ownerMap.keys()];
-  const ownerRe = ownerSyms.length > 0 ? new RegExp(`\\b(?:${ownerSyms.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\b`) : null;
+  const ownerRe = ownerSyms.length > 0 ? new RegExp(`(?<![A-Za-z0-9_$])(?:${ownerSyms.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![A-Za-z0-9_$])`) : null;
   const addSafe = (raw: string): void => { const real = insideRoot(realRoot, isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw)); if (!real) return; const rel = norm(relative(realRoot, real)); if (SRC_RE.test(rel) && !rel.split('/').some((seg) => SKIP_DIRS.has(seg))) targets.add(rel); };
   if (!changedPaths?.length) {
-    const fast = gitGrepCandidates(realRoot, compiledLayers.some((l) => l.forbids.length > 0), ownerSyms);
+    const fast = gitGrepCandidates(realRoot, forbidTokens(manifest.layers), ownerSyms);
     if (fast !== null) { for (const rel of fast) if (SRC_RE.test(rel) && !rel.split('/').some((seg) => SKIP_DIRS.has(seg))) addSafe(rel); }
     else { const o: string[] = []; collectFiles(realRoot, realRoot, o); for (const rel of o.sort()) targets.add(rel); }
   } else for (const raw of [...changedPaths, ...Object.keys(manifest.publicApi)]) addSafe(raw);

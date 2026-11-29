@@ -6,20 +6,17 @@ const TOOL_EVENT_TYPES = new Set(['tool/call', 'tool/result', 'tool/executed', '
 const ASK_USER_TOOLS = new Set(['ask_user_question', 'mcp__hapi__ask_user_question']);
 const NON_FINAL_STATUSES = new Set(['streaming', 'pending', 'in_progress']);
 const FAMILY_RULES: readonly (readonly [RegExp, string])[] = [
-  [/^claude/, 'claude'], [/^deepseek/, 'deepseek'], [/^(?:gpt|o[1-9]|chatgpt|codex)(?:[-._]|$)/, 'openai'],
-  [/^gemini/, 'gemini'], [/^qwen/, 'qwen'], [/^llama/, 'llama'], [/^(?:mistral|mixtral|codestral)/, 'mistral'], [/^grok/, 'grok'], [/^(?:kimi|moonshot)/, 'kimi'], [/^glm/, 'glm'],
+  [/^claude/, 'claude'], [/^deepseek/, 'deepseek'], [/^(?:gpt|o[1-9]|chatgpt|codex)(?:[-._]|$)/, 'openai'], [/^gemini/, 'gemini'], [/^qwen/, 'qwen'], [/^llama/, 'llama'], [/^(?:mistral|mixtral|codestral)/, 'mistral'], [/^grok/, 'grok'], [/^(?:kimi|moonshot)/, 'kimi'], [/^glm/, 'glm'],
 ];
 export const READ_ONLY_AUDIT_TOOLS: ReadonlySet<string> = new Set(['read', 'read_file', 'read_image', 'grep', 'glob', 'list_files', 'ls', 'find', 'search', 'stat', 'working_directory', 'list_agents', 'get_goal', 'job_list', 'job_output', 'git_status', 'git_diff', 'git_log']);
 export interface UsageBuckets { readonly uncachedInput: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number; }
 export interface RunUsageSnapshot extends UsageBuckets { readonly totalTokens: number; readonly costUsd: number | null; readonly pricingUnavailable: boolean; }
 export interface MountBundledSkillsOptions { readonly bundledSkillDir?: string; readonly providerName?: string; readonly loadSkillFilesystem?: () => Promise<unknown>; }
 export interface SessionEventMeterOptions {
-  readonly resolveRunId: (sessionId: string) => string | null | undefined;
-  readonly onJobSettled?: (event: DshSessionEvent) => void;
+  readonly resolveRunId: (sessionId: string) => string | null | undefined; readonly onJobSettled?: (event: DshSessionEvent) => void;
   readonly onUsageUpdated?: (runId: string, deltaTokens: number, snapshot: RunUsageSnapshot, event: DshSessionEvent) => void;
   readonly onClarificationResolved?: (runId: string, answers: readonly { readonly questionId: string; readonly answer: string }[]) => void;
-  readonly onUserMessage?: (session: unknown, event: DshSessionEvent) => void;
-  readonly resolveCostUsd?: (buckets: UsageBuckets, event: DshSessionEvent) => number | null | undefined;
+  readonly onUserMessage?: (session: unknown, event: DshSessionEvent) => void; readonly resolveCostUsd?: (buckets: UsageBuckets, event: DshSessionEvent) => number | null | undefined;
 }
 export interface SessionEventMeter { readonly getUsage: (runId: string) => RunUsageSnapshot; readonly getReadOnlyToolCount: (agentId: string) => number; readonly resetRun: (runId: string) => void; readonly dispose: () => void; }
 interface ExtendedSessionEvent extends DshSessionEvent { readonly id?: string; readonly messageId?: string; readonly attemptId?: string; readonly final?: boolean; readonly isFinal?: boolean; }
@@ -69,9 +66,7 @@ const extractTextBlocks = (v: unknown): string | null => Array.isArray(v) ? (v.f
 function extractBuckets(event: DshSessionEvent): UsageBuckets | null {
   const p = event.payload ?? event.data;
   let raw: unknown = event.usage ?? (isRecord(p?.usage) ? p.usage : undefined);
-  if (!isRecord(raw) && Array.isArray(p?.stream)) {
-    for (let i = p.stream.length - 1; i >= 0; i -= 1) { const ch = p.stream[i], item = isRecord(ch) && ch.type === 'chunk' && isRecord(ch.chunk) ? ch.chunk : ch; if (isRecord(item) && (item.type === 'usage' || isRecord(item.usage))) { raw = isRecord(item.usage) ? item.usage : item; break; } }
-  }
+  if (!isRecord(raw) && Array.isArray(p?.stream)) for (let i = p.stream.length - 1; i >= 0; i -= 1) { const ch = p.stream[i], item = isRecord(ch) && ch.type === 'chunk' && isRecord(ch.chunk) ? ch.chunk : ch; if (isRecord(item) && (item.type === 'usage' || isRecord(item.usage))) { raw = isRecord(item.usage) ? item.usage : item; break; } }
   if (!isRecord(raw)) return null;
   // 仅累加 4 个互斥桶，严禁叠加 reasoningTokens
   return { uncachedInput: asCount(raw.uncachedInput ?? raw.inputTokens), output: asCount(raw.output ?? raw.outputTokens), cacheRead: asCount(raw.cacheRead ?? raw.cacheReadTokens), cacheWrite: asCount(raw.cacheWrite ?? raw.cacheWriteTokens) };
@@ -208,6 +203,5 @@ export async function detectAvailableModelFamilies(ctx: DshContext, provider?: s
   } catch { return 1; }
 }
 export function isWeakSandbox(agent?: DshAgent, ctx?: DshContext): boolean {
-  const mode = ((ctx ?? agent?.ctx)?.get?.('sandboxPolicy')?.resolve?.({ session: agent?.session })?.mode ?? agent?.sandboxMode)?.trim();
-  return !mode || mode === 'danger-full-access';
+  const mode = ((ctx ?? agent?.ctx)?.get?.('sandboxPolicy')?.resolve?.({ session: agent?.session })?.mode ?? agent?.sandboxMode)?.trim(); return !mode || mode === 'danger-full-access';
 }

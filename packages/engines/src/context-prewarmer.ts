@@ -156,7 +156,7 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
     let neighborExports = fitLines([...neighborFiles].flatMap((rel) => { const c = safeRead(path.join(root, rel)), exps = c ? extractPublicExports(c).slice(0, 6) : []; return exps.length ? [`${rel}: ${exps.join('; ')}`] : []; }), 520);
     const coChangeHints: string[] = [];
     if (relTargets.length > 0) {
-      const log = await execHardenedGit(root, ['log', '-n', '15', '--full-diff', '--name-only', '--pretty=format:', '--', ...relTargets], { timeoutMs: 3000 });
+      const log = await execHardenedGit(root, ['--literal-pathspecs', 'log', '-n', '15', '--full-diff', '--name-only', '--pretty=format:', '--', ...relTargets], { timeoutMs: 3000 });
       if (log.exitCode === 0) {
         const tSet = new Set(relTargets), counts = new Map<string, number>();
         for (const raw of log.stdout.split(/\r?\n/)) { const p = normalizePosixPath(raw.trim()); if (p && !tSet.has(p)) counts.set(p, (counts.get(p) ?? 0) + 1); }
@@ -171,11 +171,16 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
     }
     const curiaActivePointers = [...resolveCuriaActivePointers(root, 6)];
     const draft = () => ({ reuseCatalog, neighborExports, coChangeHints, relevantNotes, curiaActivePointers });
-    const shrink = (v: string, over: number): string => { const ls = v.split('\n'); return ls.length > 1 ? ls.slice(0, -1).join('\n') : truncateUtf8(v, Math.max(0, capsuleBytes(v) - Math.max(over, 16))); };
+    const shrink = (v: string, over: number, floor = 0): string => {
+      const ls = v.split('\n'), dropped = ls.length > 1 ? ls.slice(0, -1).join('\n') : '';
+      if (ls.length > 1 && capsuleBytes(dropped) >= floor) return dropped;
+      const cur = capsuleBytes(v), target = Math.max(floor, cur - Math.max(over, 16));
+      return target < cur ? truncateUtf8(v, target) : '';
+    };
     for (let sz = packBytes(draft()); sz > budget; sz = packBytes(draft())) {
       if (coChangeHints.length > 2) coChangeHints.pop(); else if (relevantNotes.length > 1) relevantNotes.pop();
-      else if (curiaActivePointers.length > 1) curiaActivePointers.pop(); else if (capsuleBytes(neighborExports) > 160) neighborExports = shrink(neighborExports, sz - budget);
-      else if (capsuleBytes(reuseCatalog) > 600) reuseCatalog = shrink(reuseCatalog, sz - budget); else if (coChangeHints.length) coChangeHints.pop();
+      else if (curiaActivePointers.length > 1) curiaActivePointers.pop(); else if (capsuleBytes(neighborExports) > 160) neighborExports = shrink(neighborExports, sz - budget, 160);
+      else if (capsuleBytes(reuseCatalog) > 600) reuseCatalog = shrink(reuseCatalog, sz - budget, 600); else if (coChangeHints.length) coChangeHints.pop();
       else if (neighborExports) neighborExports = shrink(neighborExports, sz - budget); else if (relevantNotes.length) relevantNotes.pop();
       else if (curiaActivePointers.length) curiaActivePointers.pop(); else if (reuseCatalog) reuseCatalog = shrink(reuseCatalog, sz - budget);
       else break;

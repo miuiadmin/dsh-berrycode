@@ -115,7 +115,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
 
   disposers.push(attachPromptContextBridge(ctx, service, state, config));
   const gitEngine = new GitWorkspaceEngine(config.dshHome ? { dshHome: config.dshHome } : {});
-  const firewall = attachFirewallPostExecBridge(ctx, { state, service, gitEngine, ...(config.dshHome ? { dshHome: config.dshHome } : {}) });
+  const firewall = attachFirewallPostExecBridge(ctx, { state, service, gitEngine, ...(config.dshHome ? { dshHome: config.dshHome } : {}), ...(config.allowPersistentPtyAsWriter !== undefined ? { allowPersistentPtyAsWriter: config.allowPersistentPtyAsWriter } : {}) });
   disposers.push(() => firewall.dispose());
   disposers.push(attachStopGateBridge(ctx, state));
   disposers.push(attachSessionProjection(ctx, service, state, config));

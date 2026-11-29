@@ -1,12 +1,8 @@
-/**
- * @berrycode/engines 在线 SQLite 迁移器（Layer 1）：基于 Node 22+ 原生 node:sqlite。
- * 契约权威见 docs/ARCHITECTURE.md §5.1 与 .agents/plans/engines/design.md §1。
- */
+/** @berrycode/engines 在线 SQLite 迁移器（Layer 1）：基于 Node 22+ 原生 node:sqlite。契约权威见 docs/ARCHITECTURE.md §5.1 与 .agents/plans/engines/design.md §1。 */
 import { chmodSync, copyFileSync, existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { BerryErrorCode } from '@berrycode/core';
-
 export const CODE_SCHEMA_VERSION = 1;
 
 export const SCHEMA_V1_SQL = `
@@ -43,9 +39,7 @@ export class SchemaVersionTooNewError extends Error {
   }
 }
 
-export const BUILTIN_MIGRATIONS: readonly SchemaMigration[] = [
-  { toVersion: 1, description: 'Initial v1.2.0 schema (6 core tables + ledger_notes FTS5)', up: (db) => db.exec(SCHEMA_V1_SQL) },
-];
+export const BUILTIN_MIGRATIONS: readonly SchemaMigration[] = [{ toVersion: 1, description: 'Initial v1.2.0 schema (6 core tables + ledger_notes FTS5)', up: (db) => db.exec(SCHEMA_V1_SQL) }];
 
 let backupCounter = 0;
 
@@ -63,74 +57,56 @@ function assertForeignKeysClean(db: DatabaseSync, version: number): void {
 }
 
 function createAndPruneBackup(dbPath: string, fromVersion: number, maxBackups: number): string {
-  const dir = dirname(dbPath);
-  const base = basename(dbPath);
+  const dir = dirname(dbPath), base = basename(dbPath);
   const stamp = `${String(Date.now()).padStart(15, '0')}-${String(++backupCounter).padStart(4, '0')}`;
   const backupPath = join(dir, `${base}.${stamp}.v${fromVersion}.bak`);
   copyFileSync(dbPath, backupPath);
   chmodSync(backupPath, 0o600);
-
-  const prefix = `${base}.`;
-  const backups = readdirSync(dir).filter((f) => f.startsWith(prefix) && f.endsWith('.bak')).sort();
-  for (const oldFile of backups.slice(0, Math.max(0, backups.length - Math.max(0, maxBackups)))) {
-    unlinkSync(join(dir, oldFile));
-  }
+  const prefix = `${base}.`, backups = readdirSync(dir).filter((f) => f.startsWith(prefix) && f.endsWith('.bak')).sort();
+  for (const oldFile of backups.slice(0, Math.max(0, backups.length - Math.max(0, maxBackups)))) unlinkSync(join(dir, oldFile));
   return backupPath;
 }
 
 function resolvePending(diskVersion: number, targetVersion: number, custom?: readonly SchemaMigration[]): readonly SchemaMigration[] {
-  const byVersion = new Map<number, SchemaMigration>(BUILTIN_MIGRATIONS.map((m) => [m.toVersion, m]));
-  const seen = new Set<number>();
+  const byVersion = new Map<number, SchemaMigration>(BUILTIN_MIGRATIONS.map((m) => [m.toVersion, m])), seen = new Set<number>();
   for (const m of custom ?? []) {
     if (!Number.isSafeInteger(m.toVersion) || m.toVersion < 1) throw new Error(`Invalid migration toVersion: ${String(m.toVersion)}`);
     if (seen.has(m.toVersion)) throw new Error(`Duplicate migration for version ${m.toVersion}`);
     seen.add(m.toVersion);
     byVersion.set(m.toVersion, m);
   }
-  const pending = [...byVersion.values()]
-    .filter((m) => m.toVersion > diskVersion && m.toVersion <= targetVersion)
-    .sort((a, b) => a.toVersion - b.toVersion);
-  if (pending.at(-1)?.toVersion !== targetVersion) {
-    throw new Error(`No migration path from v${diskVersion} to v${targetVersion}`);
-  }
+  const pending = [...byVersion.values()].filter((m) => m.toVersion > diskVersion && m.toVersion <= targetVersion).sort((a, b) => a.toVersion - b.toVersion);
+  if (pending.at(-1)?.toVersion !== targetVersion) throw new Error(`No migration path from v${diskVersion} to v${targetVersion}`);
   return pending;
 }
 
-function safeRollback(db: DatabaseSync): void {
-  try { db.exec('ROLLBACK;'); } catch (err) { if (!(err instanceof Error) || !err.message.includes('no transaction is active')) throw err; }
-}
+function safeRollback(db: DatabaseSync): void { try { db.exec('ROLLBACK;'); } catch (err) { if (!(err instanceof Error) || !err.message.includes('no transaction is active')) throw err; } }
 
 export function runSqliteMigrations(db: DatabaseSync, options?: RunSqliteMigrationsOptions): MigrationReport {
-  const targetVersion = options?.targetVersion ?? CODE_SCHEMA_VERSION;
-  const maxBackups = options?.maxBackups ?? 3;
-  const dbPath = options?.dbPath;
-
+  const targetVersion = options?.targetVersion ?? CODE_SCHEMA_VERSION, maxBackups = options?.maxBackups ?? 3, dbPath = options?.dbPath;
   db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
   const diskVersion = readUserVersion(db);
   if (diskVersion > targetVersion) throw new SchemaVersionTooNewError(diskVersion, targetVersion);
-
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-  if (diskVersion >= 1) {
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      const cur = readUserVersion(db);
-      if (cur > targetVersion) throw new SchemaVersionTooNewError(cur, targetVersion);
-      const cols = db.prepare('PRAGMA table_info(oracles)').all() as { name?: string }[];
-      if (cols.length > 0 && !cols.some((c) => c.name === 'cwd')) db.exec('ALTER TABLE oracles ADD COLUMN cwd TEXT;');
-      db.exec('COMMIT;');
-    } catch (err) { safeRollback(db); throw err; }
-  }
-  if (diskVersion === targetVersion) {
-    return { fromVersion: diskVersion, toVersion: diskVersion, appliedVersions: [], backupPath: null };
-  }
-
-  const pending = resolvePending(diskVersion, targetVersion, options?.migrations);
+  const missingCwd = (): boolean => { const cols = db.prepare('PRAGMA table_info(oracles)').all() as { name?: string }[]; return cols.length > 0 && !cols.some((c) => c.name === 'cwd'); };
+  const needsCwd = diskVersion >= 1 && missingCwd();
+  if (diskVersion === targetVersion && !needsCwd) return { fromVersion: diskVersion, toVersion: diskVersion, appliedVersions: [], backupPath: null };
+  const pending = diskVersion < targetVersion ? resolvePending(diskVersion, targetVersion, options?.migrations) : [];
   let backupPath: string | null = null;
   if (diskVersion > 0 && dbPath && dbPath !== ':memory:' && existsSync(dbPath)) {
     db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     backupPath = createAndPruneBackup(dbPath, diskVersion, maxBackups);
   }
-
+  if (needsCwd) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      const cur = readUserVersion(db);
+      if (cur > targetVersion) throw new SchemaVersionTooNewError(cur, targetVersion);
+      if (missingCwd()) db.exec('ALTER TABLE oracles ADD COLUMN cwd TEXT;');
+      db.exec('COMMIT;');
+    } catch (err) { safeRollback(db); throw err; }
+  }
+  if (pending.length === 0) return { fromVersion: diskVersion, toVersion: readUserVersion(db), appliedVersions: [], backupPath };
   const appliedVersions: number[] = [];
   for (const migration of pending) {
     db.exec('PRAGMA foreign_keys = OFF;');
@@ -144,16 +120,10 @@ export function runSqliteMigrations(db: DatabaseSync, options?: RunSqliteMigrati
         assertForeignKeysClean(db, migration.toVersion);
         db.exec(`PRAGMA user_version = ${migration.toVersion};`);
         db.exec('COMMIT;');
-      } catch (err) {
-        safeRollback(db);
-        throw err;
-      }
+      } catch (err) { safeRollback(db); throw err; }
       appliedVersions.push(migration.toVersion);
-    } finally {
-      db.exec('PRAGMA foreign_keys = ON;');
-    }
+    } finally { db.exec('PRAGMA foreign_keys = ON;'); }
   }
-
   assertForeignKeysClean(db, targetVersion);
   return { fromVersion: diskVersion, toVersion: readUserVersion(db), appliedVersions, backupPath };
 }

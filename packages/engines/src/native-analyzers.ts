@@ -55,8 +55,9 @@ function toRelPath(repoRoot: string, raw: string): string {
 
 const TSC_CLEAN_CACHE = new Map<string, string>(), TSC_CFG_RE = /\.jsonc?$|(?:^|\/)(?:pnpm-lock\.yaml|yarn\.lock|bun\.lock)$/i, DTS_RE = /\.d\.[cm]?ts$/i, SKIP_SCAN = new Set(['node_modules', '.git', 'dist', 'lib', 'build', 'target']);
 async function tscRepoDigest(realRoot: string): Promise<string | null> {
-  const h = createHash('sha256'), matchPath = (rel: string, inDist: boolean): boolean => (inDist ? DTS_RE.test(rel) : JS_TS_RE.test(rel) || TSC_CFG_RE.test(rel));
+  const h = createHash('sha256'), seenDirs = new Set<string>(), matchPath = (rel: string, inDist: boolean): boolean => (inDist ? DTS_RE.test(rel) : JS_TS_RE.test(rel) || TSC_CFG_RE.test(rel));
   const walk = (d: string, inDist: boolean): boolean => {
+    const dk = d.replace(/\/+$/, ''); if (seenDirs.has(dk)) return true; seenDirs.add(dk);
     for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       if (e.name === 'node_modules' || e.name === '.git') continue;
       const abs = join(d, e.name), m = matchPath(e.name, inDist);
@@ -68,10 +69,11 @@ async function tscRepoDigest(realRoot: string): Promise<string | null> {
   if (existsSync(join(realRoot, '.git'))) {
     const [hd, st, ls] = await Promise.all([execHardenedGit(realRoot, ['rev-parse', '--verify', 'HEAD']), execHardenedGit(realRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching']), execHardenedGit(realRoot, ['ls-files', '-s', '-z'])]);
     if (hd.exitCode === 0 && st.exitCode === 0 && ls.exitCode === 0) {
+      const hashFile = (rel: string): boolean => { const inDist = /(?:^|\/)dist(?:\/|$)/.test(rel), m = matchPath(rel, inDist), abs = join(realRoot, rel); try { const s = lstatSync(abs); if (s.isSymbolicLink()) { if (m) return false; try { if (statSync(abs).isDirectory()) return false; } catch { return false; } return true; } if (s.isDirectory()) return walk(abs, inDist); if (s.isFile() && m) h.update(rel).update('\0').update(readFileSync(abs)).update('\0'); } catch { h.update(`D:${rel}\0`); } return true; };
       for (const m of ls.stdout.matchAll(/(?:^|\0)120000 [0-9a-f]+ \d\t([^\0]+)/g)) { const rel = m[1]!, abs = join(realRoot, rel); if (matchPath(rel, /(?:^|\/)dist\//.test(rel))) return null; try { if (statSync(abs).isDirectory()) return null; } catch { return null; } }
+      for (const m of ls.stdout.matchAll(/(?:^|\0)160000 [0-9a-f]+ \d\t([^\0]+)/g)) if (!hashFile(m[1]!)) return null;
       h.update(hd.stdout.trim()).update('\0');
       const toks = st.stdout.split('\0'), afterSp = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p < 0) return null; } return s.slice(p + 1); };
-      const hashFile = (rel: string): boolean => { const inDist = /(?:^|\/)dist\//.test(rel), m = matchPath(rel, inDist), abs = join(realRoot, rel); try { const s = lstatSync(abs); if (s.isSymbolicLink()) { if (m) return false; try { if (statSync(abs).isDirectory()) return false; } catch { return false; } return true; } if (s.isFile() && m) h.update(rel).update('\0').update(readFileSync(abs)).update('\0'); } catch { h.update(`D:${rel}\0`); } return true; };
       for (let i = 0; i < toks.length; i += 1) {
         const rec = toks[i]; if (!rec) continue;
         if (rec.startsWith('! ')) { const p = rec.slice(2); if (/(?:^|\/)(?:node_modules|\.git)(?:\/|$)/.test(p)) continue; if (p.endsWith('/')) { const dir = join(realRoot, p.slice(0, -1)); try { if (lstatSync(dir).isSymbolicLink()) return null; } catch { continue; } if (!walk(dir, /(?:^|\/)dist\/$/.test(p))) return null; } else if (!hashFile(p)) return null; }
