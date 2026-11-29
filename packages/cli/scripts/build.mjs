@@ -1,4 +1,5 @@
-import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -15,20 +16,40 @@ for (const [dep, spec] of Object.entries(pkgJson.dependencies ?? {})) {
 const outDir = resolve(pkgRoot, 'lib');
 const stageDir = resolve(pkgRoot, `.lib-stage-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
 const lockDir = resolve(pkgRoot, '.lib-publish.lock');
-let lockHeld = false;
+let lockOwnerFile = null;
+let lockCandidateDir = null;
 
 function releasePublishLock() {
-  if (!lockHeld) return;
-  lockHeld = false;
+  const ownerFile = lockOwnerFile;
+  if (!ownerFile) return;
+  lockOwnerFile = null;
   try {
-    rmSync(lockDir, { recursive: true, force: true });
-  } catch {
-    // best-effort cleanup
+    unlinkSync(resolve(lockDir, ownerFile));
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      // best-effort cleanup
+    }
+  }
+  try {
+    rmdirSync(lockDir);
+  } catch (err) {
+    if (err?.code !== 'ENOENT' && err?.code !== 'ENOTEMPTY' && err?.code !== 'EEXIST') {
+      // best-effort cleanup
+    }
   }
 }
 
 function cleanupTempArtifacts() {
   releasePublishLock();
+  if (lockCandidateDir) {
+    const candidate = lockCandidateDir;
+    lockCandidateDir = null;
+    try {
+      rmSync(candidate, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup
+    }
+  }
   try {
     rmSync(stageDir, { recursive: true, force: true });
   } catch {
@@ -38,31 +59,78 @@ function cleanupTempArtifacts() {
 
 async function acquirePublishLock(timeoutMs = 10_000, staleMs = 30_000) {
   const deadline = Date.now() + timeoutMs;
+  const token = `${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`;
+  const ownerFile = `owner-${token}`;
+  const candidateDir = resolve(pkgRoot, `.lib-stage-lock-${token}`);
+  const candidateOwnerPath = resolve(candidateDir, ownerFile);
   let delayMs = 10;
-  while (true) {
-    try {
-      mkdirSync(lockDir);
-      lockHeld = true;
-      return;
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
+
+  lockCandidateDir = candidateDir;
+  try {
+    mkdirSync(candidateDir);
+    writeFileSync(candidateOwnerPath, `${process.pid}\n`, 'utf8');
+
+    while (true) {
       try {
-        const ageMs = Date.now() - statSync(lockDir).mtimeMs;
-        if (ageMs > staleMs) {
-          rmSync(lockDir, { recursive: true, force: true });
-          continue;
+        renameSync(candidateDir, lockDir);
+        lockOwnerFile = ownerFile;
+        lockCandidateDir = null;
+        return;
+      } catch (err) {
+        if (err?.code !== 'ENOTEMPTY' && err?.code !== 'EEXIST') throw err;
+        try {
+          const entries = readdirSync(lockDir);
+          let removedStale = false;
+          for (const entry of entries) {
+            if (!entry.startsWith('owner-')) continue;
+            const entryPath = resolve(lockDir, entry);
+            try {
+              const ageMs = Date.now() - statSync(entryPath).mtimeMs;
+              if (ageMs > staleMs) {
+                unlinkSync(entryPath);
+                removedStale = true;
+              }
+            } catch (entryErr) {
+              if (entryErr?.code === 'ENOENT') {
+                removedStale = true;
+                continue;
+              }
+              throw entryErr;
+            }
+          }
+          if (removedStale || (entries.length === 0 && Date.now() - statSync(lockDir).mtimeMs > staleMs)) {
+            try {
+              rmdirSync(lockDir);
+            } catch (rmdirErr) {
+              if (rmdirErr?.code !== 'ENOENT' && rmdirErr?.code !== 'ENOTEMPTY' && rmdirErr?.code !== 'EEXIST') {
+                throw rmdirErr;
+              }
+            }
+            continue;
+          }
+        } catch (inspectErr) {
+          if (inspectErr?.code === 'ENOENT') continue;
+          throw inspectErr;
         }
-      } catch (statErr) {
-        if (statErr?.code === 'ENOENT') continue;
-        throw statErr;
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for publish lock: ${lockDir}`);
+        }
+        const jitter = Math.floor(Math.random() * 10);
+        await new Promise((r) => setTimeout(r, delayMs + jitter));
+        writeFileSync(candidateOwnerPath, `${process.pid}\n`, 'utf8');
+        delayMs = Math.min(100, delayMs * 2);
       }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for publish lock: ${lockDir}`);
-      }
-      const jitter = Math.floor(Math.random() * 10);
-      await new Promise((r) => setTimeout(r, delayMs + jitter));
-      delayMs = Math.min(100, delayMs * 2);
     }
+  } catch (err) {
+    if (lockCandidateDir === candidateDir) {
+      lockCandidateDir = null;
+      try {
+        rmSync(candidateDir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+    throw err;
   }
 }
 
