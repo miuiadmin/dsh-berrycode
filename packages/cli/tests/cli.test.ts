@@ -126,12 +126,23 @@ describe('@berrycode/cli runCli', () => {
     const dshHome = makeTempDir('berry-cli-tamper-dsh-');
     const repoDir = makeTempDir('berry-cli-tamper-repo-');
     const headSha = initGitRepo(repoDir, { 'src/app.ts': 'export const ok = 1;\n' });
-    // Malicious git config diff.external must be ignored by execHardenedGit
+    // Malicious git config diff.external and core.quotepath=true must be overridden by execHardenedGit
     execFileSync('git', ['config', 'diff.external', '/bin/true'], { cwd: repoDir });
+    execFileSync('git', ['config', '--local', 'core.quotepath', 'true'], { cwd: repoDir });
+    mkdirSync(join(repoDir, 'src/计费'), { recursive: true });
+    writeFileSync(join(repoDir, 'src/计费/税率.mjs'), 'export const calc = () => 1;\n', 'utf8');
+    execFileSync('git', ['add', 'src/计费/税率.mjs'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'add cjk file'], {
+      cwd: repoDir,
+      env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' },
+    });
     writeFileSync(join(repoDir, 'src/app.ts'), 'export const bad = () => { try { return 1; } catch {} };\n', 'utf8');
+    writeFileSync(join(repoDir, 'src/计费/税率.mjs'), ['export const calc = () => { try { return 1; } ', 'cat', 'ch {} };\n'].join(''), 'utf8');
     const chk = await runCli(['check'], { cwd: repoDir, dshHome });
     expect(chk.exitCode).toBe(1);
-    expect(chk.stdout).toContain('EMPTY_CATCH');
+    expect(chk.stdout).toContain('EMPTY_CATCH src/app.ts:1');
+    expect(chk.stdout).toContain('EMPTY_CATCH src/计费/税率.mjs:1');
+    expect(chk.stdout).not.toMatch(/\\[0-7]{3}/);
 
     // 1) Corrupted external SQLite DB -> clean exitCode=1 + CONTROL_PLANE_TAMPERED (no uncaught throw)
     seedActiveRun(repoDir, dshHome, headSha, 'run-tamper-1');

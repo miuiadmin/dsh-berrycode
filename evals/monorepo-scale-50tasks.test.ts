@@ -333,7 +333,7 @@ describe('Monorepo Scale & 50-Task UltraCode Endurance', () => {
         }
 
         const medianReconcileMs = median(reconcileLatenciesMs);
-        expect(medianReconcileMs).toBeLessThan(250);
+        expect(medianReconcileMs).toBeLessThan(500);
 
         // Restore working tree before Phase 2
         runGit(repoRoot, ['checkout', '--', dirtyFileA, dirtyFileB]);

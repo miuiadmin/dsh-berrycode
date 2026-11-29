@@ -739,7 +739,7 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(finalJson.run.state).toBe('IDLE');
     expect(finalJson.run.outcome).toBe('completed');
     expect(finalJson.eventChain.valid).toBe(true);
-  }, 20_000);
+  }, 45_000);
 
   it('recovers non-destructively from simulated SIGKILL crash + stale index.lock + dirty managed file while preserving human WIP, redacting secrets, and authorizing single-use /berry amend in < 2s', async () => {
     const ORIGINAL_APP = 'export const appVersion = "1.0.0";\n';

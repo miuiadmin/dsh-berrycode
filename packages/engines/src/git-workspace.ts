@@ -35,7 +35,7 @@ const MAX_STORED_MIRRORS = 32;
 const HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 const ALLOWED_ENV = new Set(['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'TERM', 'TZ', 'NODE_ENV', 'CI', 'DSH_HOME']);
 const DENIED_ENV_RE = /(?:_TOKEN|_KEY|_SECRET|_PASSWORD)$|^(?:AWS_|OPENAI_|ANTHROPIC_|DEEPSEEK_|DYLD_|GIT_EXTERNAL_DIFF$|GIT_CONFIG_PARAMETERS$|GIT_CONFIG_COUNT$|GIT_DIR$|GIT_WORK_TREE$|GIT_INDEX_FILE$|LD_PRELOAD$)/i;
-const HARDENED_PREFIX = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'diff.external='] as const;
+const HARDENED_PREFIX = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'diff.external=', '-c', 'core.quotepath=false'] as const;
 const DIFF_SUBCMDS = new Set(['diff', 'show', 'log']);
 const GLOBAL_VAL_FLAGS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
 const IGNORED_CACHE_RE = /(?:^|\/)(?:node_modules|\.git)\//;

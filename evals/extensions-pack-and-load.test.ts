@@ -174,10 +174,9 @@ interface CordisPluginLike<TResult = unknown, TConfig = Record<string, unknown>>
   readonly apply: (ctx: Record<string, unknown>, config: TConfig) => TResult;
 }
 
-// Bypass Vite's module transform so Node 22+'s real native ESM + TypeScript type-stripping loader executes.
-const nativeDynamicImport = new Function('specifier', 'return import(specifier)') as <T>(
-  specifier: string,
-) => Promise<T>;
+// Use dynamic import with @vite-ignore (compatible with Node 22 Vitest VM & Node 26; pure Node native TS stripping is also verified via subprocess below).
+const nativeDynamicImport = <T>(specifier: string): Promise<T> =>
+  import(/* @vite-ignore */ specifier) as Promise<T>;
 
 function gitSync(cwd: string, args: readonly string[]): string {
   return execFileSync('git', [...args], {
@@ -655,7 +654,29 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
           assertZeroWorkspaceDeps(unpackedManifest, unpackedManifest.name ?? extUnpack);
         }
 
-        // 3) Dynamically import() all 4 unpacked entrypoints under native Node 22+ TypeScript stripping
+        // 3) Verify pure-Node 22+ native ESM + TypeScript type-stripping import of all 4 unpacked entrypoints outside Vitest (zero node_modules)
+        const pureNodeProbe = execFileSync(
+          process.execPath,
+          [
+            '--no-warnings',
+            '--input-type=module',
+            '-e',
+            'const mods = await Promise.all(process.argv.slice(1).map((u) => import(u))); console.log(JSON.stringify(mods.map((m) => m.name)));',
+            pathToFileURL(hostEntry).href,
+            pathToFileURL(mutatorEntry).href,
+            pathToFileURL(cockpitEntry).href,
+            pathToFileURL(parallelEntry).href,
+          ],
+          { cwd: tmpUnpack, encoding: 'utf8', timeout: 15_000 },
+        ).trim();
+        expect(JSON.parse(pureNodeProbe)).toEqual([
+          'dsh-berrycode',
+          'dsh-berrycode-mutator',
+          'dsh-berrycode-cockpit',
+          'dsh-berrycode-parallel',
+        ]);
+
+        // Load all 4 unpacked entrypoints into the test harness for collaborative lifecycle execution
         const cacheBust = `?pack-load=${Date.now()}`;
         hostMod = await nativeDynamicImport<UnpackedHostModule>(`${pathToFileURL(hostEntry).href}${cacheBust}`);
         const mutatorMod = await nativeDynamicImport<UnpackedMutatorModule>(

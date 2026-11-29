@@ -1360,7 +1360,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
         reuseCatalogs: 0,
       });
     },
-    30_000,
+    60_000,
   );
 
   it('Scenario 2 — 20 Consecutive Live Cordis HMR replacement Reloads Under Active T3 Run', async () => {

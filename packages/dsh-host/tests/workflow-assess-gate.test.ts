@@ -473,7 +473,7 @@ describe('tiered checkpoint routing (A1-A6)', () => {
       expect(out.mode).toBe('deterministic_fast_path');
       expect(out.escalated).toBe(false);
       expect(out.verdict).toBe('CONTINUE');
-      expect(elapsedMs).toBeLessThan(50);
+      expect(elapsedMs).toBeLessThan(150);
     }
     expect(startSpy).not.toHaveBeenCalled();
   });

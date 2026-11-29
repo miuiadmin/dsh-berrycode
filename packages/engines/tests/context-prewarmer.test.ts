@@ -467,4 +467,36 @@ describe('buildSubagentPack', () => {
     try { raw.prepare("UPDATE ledger_notes SET title='tampered' WHERE kind='shared_primitive'").run(); } finally { raw.close(); }
     expect(() => e3.compileSliceReuseCatalog('run-1')).toThrow(ControlPlaneTamperedError);
   });
+
+  it('preserves raw UTF-8 CJK coChangeHints and filters target under repo-local core.quotepath=true', async () => {
+    const repo = makeTempDir('berry-prewarm-cjk-');
+    const storeDir = makeTempDir('berry-prewarm-cjk-db-');
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', '--local', 'core.quotepath', 'true']);
+    writeFile(repo, 'src/计费/税率.mjs', 'export function calculateTax(v) { return v * 0.1; }\n');
+    writeFile(repo, 'src/计费/账单.mjs', 'export function createInvoice(v) { return v; }\n');
+    writeFile(repo, 'src/billing/ledger.mjs', 'export const ledger = [];\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init cjk billing']);
+    writeFile(repo, 'src/计费/税率.mjs', 'export function calculateTax(v) { return v * 0.13; }\n');
+    writeFile(repo, 'src/计费/账单.mjs', 'export function createInvoice(v) { return v * 1.13; }\n');
+    writeFile(repo, 'src/billing/ledger.mjs', 'export const ledger = ["cjk"];\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'update cjk billing']);
+
+    const store = openTempStore(storeDir);
+    const engine = new ContextPrewarmerEngine({ store, workspaceRoot: repo });
+    const pack = await engine.buildSubagentPack({
+      repoRoot: repo,
+      runId: 'run-cjk',
+      unitId: 'unit-cjk',
+      targetPaths: ['src/计费/税率.mjs'],
+    });
+    expect(pack.coChangeHints).toContain('src/计费/账单.mjs');
+    expect(pack.coChangeHints).toContain('src/billing/ledger.mjs');
+    expect(pack.coChangeHints).not.toContain('src/计费/税率.mjs');
+    for (const hint of pack.coChangeHints) {
+      expect(hint).not.toMatch(/^"|"$|\\[0-7]{3}/);
+    }
+  });
 });

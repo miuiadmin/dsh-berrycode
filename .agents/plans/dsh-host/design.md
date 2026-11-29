@@ -5,7 +5,7 @@ Status: active
 Updated: 2026-11-29
 Version: 1.1.0
 
-一句话说明：定义 Layer 2（`packages/dsh-host`，2,818 LOC，含 `dsh-types.ts` 99 LOC）自包含 DSH Bundle 打包清单、3 个单向锁存 JSON Schema 工具、DSH `0.2.2-rc.5` 实测能力探测、宿主直调 `workflowEngine.start()` 门禁与全部运行时桥接。
+一句话说明：定义 Layer 2（`packages/dsh-host`，2,827 LOC，含 `dsh-types.ts` 99 LOC）自包含 DSH Bundle 打包清单、3 个单向锁存 JSON Schema 工具、DSH `0.2.2-rc.5` 实测能力探测、宿主直调 `workflowEngine.start()` 门禁与全部运行时桥接。
 
 ## 背景
 
@@ -74,7 +74,7 @@ Version: 1.1.0
   - `/berry review` 实算工作区 diff 并联合运行 `runDiffGuard` 与 `runNativeAnalyzers` 输出结构化发现；`/berry resume [replan]` 原子接管失效租约后调用 `recoverCrashNonDestructively` 生成 `RecoveryBriefing`，对 T3 Run 自动触发 A4 `recovery` 检查点评估（检出恢复漂移即升档 LLM 审计）；
   - `stop-gate.ts` 在 `agent/turn-stopping` 达 `maxInterventions = 2` 仍未合法关单时强制切 `PAUSED(UNCLOSED_RUN_STALL)` 并输出显式未完结告警横幅；
   - `projection.ts` 纯用 `sessionProjections.register` + `appendPluginRecord` 驱动单行 Dock（零 `/api/berrycode.v1` RPC）；
-  - `hmr-retainer.ts` 区分 `'replacement'` 与 `'removal'`，热替换期保活 `AbortController`、RAM 哨兵基线、`pendingHumanAmendToken` 与 `childId -> policy` 表。
+  - `hmr-retainer.ts` 区分 `'replacement'` 与 `'removal'`，热替换期保活 `AbortController`、RAM 哨兵基线、`pendingHumanAmendToken` 与 `childId -> policy` 表；Run 结案/清理及 HMR `'removal'` 时经 `onRunCleared` 全量零泄漏回收全部 12 张运行时 Map、`ToolHostMemory`、`workflow-assess-gate` 及 `usageBaselines`/`meter`/`runGoals`。
 
 ## 验收标准
 
@@ -84,8 +84,8 @@ Version: 1.1.0
 - [x] `workflow-assess-gate.ts` 单测覆盖宿主直调 `workflowEngine.start()`、四重物理证明拦截空壳/幻觉 `file:line`、`remediationTasks` 自动落库以及模型自调通用 `workflow` 不计关单回执
 - [x] Real-Host 与命令单测覆盖 Preset 动态探测顺序、`skillCtx.plugin(skillFilesystem, ...)`、`ask_user_question`（含 `mode: 'timed'` 收敛）、预算熔断、`/berry review`、`/berry resume` 恢复与 HMR `'replacement'` 保活
 
-> Verified: 2026-11-29 · 5bd7abd · 5/5 · tests 142
-> Quality reviewed: lead agent 经 Wave 15–27 对抗加固与 Wave 27 二次零缺陷收敛认证（certifiedClean: true）复审 packages/dsh-host/src/*（2,818 LOC，含 dsh-types.ts 99 LOC）、esbuild 自包含 Bundle、离线解包 .tgz 独立运行冒烟与 DSH 0.2.2-rc.5 隔离 headless/web Profile 实测（142 条单测全绿，零 Cordis 告警）· 2026-11-29
+> Verified: 2026-11-29 · f6fc275 · 5/5 · tests 147
+> Quality reviewed: lead agent 于提交 f6fc275 复审 packages/dsh-host/src/*（2,827 LOC，含 dsh-types.ts 99 LOC，涵盖完整 onRunCleared 零泄漏回收——覆盖全部 12 张运行时 Map、ToolHostMemory、workflow-assess-gate、usageBaselines/meter/runGoals 与 HMR removal 清理）、esbuild 固定 absWorkingDir 自包含 Bundle、离线解包 .tgz 独立运行冒烟与 DSH 0.2.2-rc.5 隔离 headless/web Profile 实测（147 条单测全绿，零 Cordis 告警）· 2026-11-29
 
 ## 适用边界
 
