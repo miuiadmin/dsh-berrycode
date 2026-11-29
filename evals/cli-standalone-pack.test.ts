@@ -159,7 +159,7 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
       const unpackedPkg = JSON.parse(readFileSync(unpackedPkgJsonPath, 'utf8')) as PackedCliPackageJson;
       expect(unpackedPkg.name).toBe('@berrycode/cli');
       expect(unpackedPkg.license).toBe('MIT');
-      expect(unpackedPkg.engines?.node).toBe('>=22.0.0');
+      expect(unpackedPkg.engines?.node).toBe('>=22.19.0');
       expect(unpackedPkg.files).toContain('lib');
       expect(unpackedPkg.bin?.berrycode).toBe('./lib/bin.js');
 

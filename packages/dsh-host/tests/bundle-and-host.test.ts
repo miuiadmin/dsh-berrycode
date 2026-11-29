@@ -423,10 +423,12 @@ describe('Built self-contained bundle (lib/index.js & lib/client.js)', () => {
       expect(forwarded).toBe(true);
     }
 
-    const bundledClient = (await import(`${pathToFileURL(libClientPath).href}?t=${Date.now()}`)) as {
-      readonly name?: string;
-      readonly apply?: unknown;
-    };
+    let loadedClient: { readonly id: string; readonly factory: (req: (id: string) => unknown) => { readonly name?: string; readonly apply?: unknown } } | undefined;
+    new Function('window', readFileSync(libClientPath, 'utf8'))({
+      __ModuleLoader__: { load(entry: typeof loadedClient) { loadedClient = entry; } },
+    });
+    expect(loadedClient?.id).toBe('dsh-berrycode');
+    const bundledClient = loadedClient!.factory(() => { throw new Error('unexpected external require'); });
     expect(typeof bundledClient.apply).toBe('function');
   });
 });

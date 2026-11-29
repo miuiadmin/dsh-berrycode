@@ -303,6 +303,74 @@ describe('prompt-context bridge', () => {
     expect(capsuleBytes(t3VerboseTruncated)).toBeLessThanOrEqual(CAPSULE_VERBOSE_BYTE_LIMIT);
     expect(t3VerboseTruncated.endsWith(']')).toBe(true);
   });
+
+  it('PC-01: aligns assessDue with staleOracles on T2/T3 and returns empty string on DB errors', () => {
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+    const storeT2 = seedActiveRun(state, { sessionId: 'sess-pc01-t2', runId: 'run-pc01-t2', workspaceRoot: '/tmp/ws-pc01-t2', tier: 2 });
+    const storeT3 = seedActiveRun(state, { sessionId: 'sess-pc01-t3', runId: 'run-pc01-t3', workspaceRoot: '/tmp/ws-pc01-t3', tier: 3, unitsDoneSinceAssess: 1 });
+    storeT2.upsertOracles('run-pc01-t2', [{ oracleId: 'O-stale', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest'], proofStatus: 'stale_by_ripple', dirtyEpoch: 2, provenEpoch: 1, lastExitCode: 0 }]);
+    storeT3.upsertOracles('run-pc01-t3', [{ oracleId: 'O-stale', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest'], proofStatus: 'stale_by_ripple', dirtyEpoch: 2, provenEpoch: 1, lastExitCode: 0 }]);
+
+    const host = createPromptMockContext();
+    attachPromptContextBridge(host.ctx, service, state, { periodicAssessInterval: 8 });
+    const textFn = host.getRegistered()!.text;
+
+    expect(textFn({ id: 'a2', sessionId: 'sess-pc01-t2', parentId: null })).toContain('stale=1|assess=due');
+    expect(textFn({ id: 'a3', sessionId: 'sess-pc01-t3', parentId: null })).toContain('stale=1|assess=due');
+
+    // Non-tamper DB error from getActiveRunSummary degrades to '' without throwing
+    vi.spyOn(service, 'getActiveRunSummary').mockImplementation(() => { throw new Error('SQLITE_BUSY'); });
+    expect(() => textFn({ id: 'a3', sessionId: 'sess-pc01-t3', parentId: null })).not.toThrow();
+    expect(textFn({ id: 'a3', sessionId: 'sess-pc01-t3', parentId: null })).toBe('');
+  });
+
+  it('PC-02: disposes inner systemPrompt.context handle on bridge teardown and on inject re-fire', () => {
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+    const innerDisposers: Array<ReturnType<typeof vi.fn>> = [];
+    let injectCb: ((subCtx: DshContext) => void) | undefined;
+    const outerDispose = vi.fn();
+    const systemPrompt: DshSystemPromptService = {
+      context: () => {
+        const d = vi.fn();
+        innerDisposers.push(d);
+        return d;
+      },
+    };
+    const ctx = {
+      systemPrompt,
+      get: (name: string) => (name === 'systemPrompt' ? systemPrompt : undefined),
+      inject: (_deps: readonly string[], cb: (subCtx: DshContext) => void) => {
+        injectCb = cb;
+        cb(ctx);
+        return outerDispose;
+      },
+    } as unknown as DshContext;
+
+    const dispose = attachPromptContextBridge(ctx, service, state, {});
+    expect(innerDisposers).toHaveLength(1);
+    expect(innerDisposers[0]).not.toHaveBeenCalled();
+
+    // Re-firing inject (HMR/service reload) disposes prior inner registration before replacing it
+    injectCb!(ctx);
+    expect(innerDisposers).toHaveLength(2);
+    expect(innerDisposers[0]).toHaveBeenCalledTimes(1);
+    expect(innerDisposers[1]).not.toHaveBeenCalled();
+
+    // Disposing bridge invokes both inner and outer disposers even if inner throws
+    innerDisposers[1]!.mockImplementation(() => { throw new Error('inner dispose boom'); });
+    expect(() => { if (typeof dispose === 'function') dispose(); }).not.toThrow();
+    expect(innerDisposers[1]).toHaveBeenCalledTimes(1);
+    expect(outerDispose).toHaveBeenCalledTimes(1);
+
+    // Late inject callback after bridge disposal disposes immediately
+    injectCb!(ctx);
+    expect(innerDisposers).toHaveLength(3);
+    expect(innerDisposers[2]).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('hmr-retainer bridge', () => {

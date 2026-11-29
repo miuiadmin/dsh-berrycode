@@ -15,7 +15,17 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
+
+function loadClassicClientBundle<T>(bundlePath: string): T {
+  let loaded: { readonly id: string; readonly factory: (req: (id: string) => unknown) => T } | undefined;
+  runInNewContext(readFileSync(bundlePath, 'utf8'), {
+    window: { __ModuleLoader__: { load(entry: typeof loaded) { loaded = entry; } } },
+  });
+  expect(loaded?.id).toBe('dsh-berrycode');
+  return loaded!.factory(() => { throw new Error('unexpected external require'); });
+}
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const PACK_RELEASE_SCRIPT = join(REPO_ROOT, 'scripts', 'pack-release.mjs');
@@ -562,11 +572,9 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
         assertZeroRuntimeDeps(join(tmpHostUnpack, 'package', 'package.json'));
         assertZeroRuntimeDeps(join(tmpCliUnpack, 'package', 'package.json'));
 
-        // 4. Dynamically import unpacked host lib/index.js & lib/client.js outside the monorepo
+        // 4. Dynamically import unpacked host lib/index.js & evaluate classic-script lib/client.js outside the monorepo
         hostMod = (await import(/* @vite-ignore */ pathToFileURL(unpackedHostIndex).href)) as UnpackedHostModule;
-        const clientMod = (await import(
-          /* @vite-ignore */ pathToFileURL(unpackedHostClient).href
-        )) as UnpackedClientModule;
+        const clientMod = loadClassicClientBundle<UnpackedClientModule>(unpackedHostClient);
 
         expect(hostMod.name).toBe('dsh-berrycode');
         expect(hostMod.provide).toEqual(['berrycode']);

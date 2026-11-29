@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CAPSULE_BYTE_LIMIT,
@@ -207,9 +208,14 @@ async function importBuiltHost(tag: string): Promise<BundledHostModule> {
   return (await import(`${pathToFileURL(LIB_INDEX_PATH).href}?cfg=${tag}-${++importSeq}-${Date.now()}`)) as BundledHostModule;
 }
 
-async function importBuiltClient(tag: string): Promise<BundledClientModule> {
+async function importBuiltClient(_tag: string): Promise<BundledClientModule> {
   expect(existsSync(LIB_CLIENT_PATH), `Missing compiled client bundle: ${LIB_CLIENT_PATH}`).toBe(true);
-  return (await import(`${pathToFileURL(LIB_CLIENT_PATH).href}?client=${tag}-${++importSeq}-${Date.now()}`)) as BundledClientModule;
+  let loaded: { readonly id: string; readonly factory: (req: (id: string) => unknown) => BundledClientModule } | undefined;
+  runInNewContext(readFileSync(LIB_CLIENT_PATH, 'utf8'), {
+    window: { __ModuleLoader__: { load(entry: typeof loaded) { loaded = entry; } } },
+  });
+  expect(loaded?.id).toBe('dsh-berrycode');
+  return loaded!.factory(() => { throw new Error('unexpected external require'); });
 }
 
 function gitSync(cwd: string, args: readonly string[]): string {

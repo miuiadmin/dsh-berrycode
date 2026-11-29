@@ -7,7 +7,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { auditTargets, computeGapSignature, transitionRun, verifyAssessmentTruth, type AssessmentAuditReport, type AssessVerdict, type BerryErrorCode, type OracleRecord, type PauseReason, type RequirementAuditItem, type RequirementRecord, type RunEvent, type RunRecord, type RunSnapshot, type TruthVerification, type WorkUnitRecord } from '@berrycode/core';
 import { resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
 import { probeSubagentsService, probeWorkflowEngine, READ_ONLY_AUDIT_TOOLS, type SessionEventMeter } from '../capabilities.js';
-import type { DshAgent, DshContext, DshSessionEvent } from '../dsh-types.js';
+import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshAgentEventArg, type DshContext, type DshSessionEvent } from '../dsh-types.js';
 import type { BerrycodeRuntimeState } from '../service.js';
 import { ASSESSMENT_WORKFLOW_META, ASSESSMENT_WORKFLOW_SCRIPT, PREFLIGHT_WORKFLOW_META, PREFLIGHT_WORKFLOW_SCRIPT, type AssessCheckpoint, type BlockingQuestion, type PreflightReport } from './workflow-templates.js';
 
@@ -85,11 +85,13 @@ export function verifyAttestationEnvelope(input: VerifyAttestationInput): Attest
 async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: { readonly prefix: string; readonly script: string; readonly meta: { readonly name: string; readonly description: string }; readonly args: Record<string, unknown>; readonly cwd: string; readonly agent?: DshAgent; readonly fallbackRoles: readonly { readonly name: string; readonly description: string; readonly prompt: string }[]; readonly mergeFallback: (parts: readonly Record<string, unknown>[]) => Record<string, unknown> }) {
   const spawned = new Set<string>(); const baseCounts = new Map<string, number>(); const seenCalls = new Set<string>(); const extraIds: string[] = [];
   let eventReadOnlyCalls = 0; let readOnlyViolations = 0; let explicitStarted: number | undefined; let raw: Record<string, unknown> = {}; let error: string | null = null;
-  const offAgent = ctx.on?.('agent/created', (child: DshAgent) => {
+  const offAgent = ctx.on?.('agent/created', (raw: DshAgentEventArg) => {
+    const child = unwrapDshAgent(raw);
     if (!child?.id || child.id === spec.agent?.id) return;
+    const childSid = dshAgentSessionId(child); const specSid = dshAgentSessionId(spec.agent);
     spawned.add(child.id); baseCounts.set(child.id, deps.meter?.getReadOnlyToolCount(child.id) ?? 0); deps.state.childPolicies.set(child.id, 'readonly');
-    if (child.sessionId) { deps.state.childPolicies.set(child.sessionId, 'readonly'); deps.state.childAgentToSession.set(child.id, child.sessionId); }
-    if (spec.agent?.sessionId) { deps.state.childToRootSession.set(child.id, spec.agent.sessionId); if (child.sessionId) deps.state.childToRootSession.set(child.sessionId, spec.agent.sessionId); }
+    if (childSid) { deps.state.childPolicies.set(childSid, 'readonly'); deps.state.childAgentToSession.set(child.id, childSid); }
+    if (specSid) { deps.state.childToRootSession.set(child.id, specSid); if (childSid) deps.state.childToRootSession.set(childSid, specSid); }
   });
   const offEv = ctx.on?.('session/event', (ev: DshSessionEvent) => {
     if (ev.type === 'firewall/violation') { readOnlyViolations += 1; return; }

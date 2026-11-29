@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CAPSULE_BYTE_LIMIT,
@@ -207,9 +208,14 @@ async function importBuiltHost(tag: string): Promise<BundledHostModule> {
   return (await import(`${pathToFileURL(LIB_INDEX_PATH).href}?e2e=${tag}-${++importSeq}-${Date.now()}`)) as BundledHostModule;
 }
 
-async function importBuiltClient(tag: string): Promise<BundledClientModule> {
+async function importBuiltClient(_tag: string): Promise<BundledClientModule> {
   expect(existsSync(LIB_CLIENT_PATH), `Missing built client bundle: ${LIB_CLIENT_PATH}`).toBe(true);
-  return (await import(`${pathToFileURL(LIB_CLIENT_PATH).href}?client=${tag}-${++importSeq}-${Date.now()}`)) as BundledClientModule;
+  let loaded: { readonly id: string; readonly factory: (req: (id: string) => unknown) => BundledClientModule } | undefined;
+  runInNewContext(readFileSync(LIB_CLIENT_PATH, 'utf8'), {
+    window: { __ModuleLoader__: { load(entry: typeof loaded) { loaded = entry; } } },
+  });
+  expect(loaded?.id).toBe('dsh-berrycode');
+  return loaded!.factory(() => { throw new Error('unexpected external require'); });
 }
 
 function gitSync(cwd: string, args: readonly string[]): string {
@@ -1007,7 +1013,7 @@ async function assertContenderRejectedWithSessionConflict(
 ): Promise<void> {
   // 1) Live Cordis command handler rejects cleanly
   const cmdReply = await host.runCommandHandler('berry', '"Conflicting T2"', contender);
-  expect(cmdReply.kind).toBe('message');
+  expect(cmdReply.kind).toBe('error');
   expect(cmdReply.ok).toBe(false);
   expect(cmdReply.text).toContain('Workspace locked by session sess-owner');
   expect(cmdReply.text).toContain(ownerRunId);

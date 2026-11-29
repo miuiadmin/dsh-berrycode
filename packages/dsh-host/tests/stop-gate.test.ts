@@ -456,4 +456,106 @@ describe('stop-gate bridge (update_goal pre-execute & agent/turn-stopping)', () 
     expect(store.getActiveRun(dir)?.outcome).toBeNull();
     expect(state.pauseReasons.get('run-dc09')).toBe('CONTROL_PLANE_TAMPERED');
   });
+
+  it('SG-01: breaks stop-rejection loop after CONTROL_PLANE_TAMPERED and clears tracking on resume or run clear', async () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'state.db');
+    const state = createState();
+    const host = createMockHost();
+    attachStopGateBridge(host.ctx, state);
+    const store = seedRun(state, { runId: 'run-sg01', sessionId: 'sess-sg01', workspaceRoot: dir, tier: 3, runState: 'EXECUTING', dbPath });
+
+    const attacker = new DatabaseSync(dbPath);
+    try { attacker.prepare("UPDATE runs SET state = 'IDLE', outcome = 'completed' WHERE run_id = 'run-sg01'").run(); }
+    finally { attacker.close(); }
+
+    const inject = vi.fn();
+    const sentinelSpy = vi.spyOn(store, 'assertIntegritySentinel');
+    const txSpy = vi.spyOn(store, 'runInShortTx');
+
+    // 1st turn-stopping notifies once and latches tamperNotified
+    await host.fireTurnStopping({ id: 'root-sg01', sessionId: 'sess-sg01', inject });
+    expect(inject).toHaveBeenCalledTimes(1);
+
+    // 2nd & 3rd turn-stopping short-circuit immediately with zero DB access and zero injects
+    sentinelSpy.mockClear();
+    txSpy.mockClear();
+    await host.fireTurnStopping({ id: 'root-sg01', sessionId: 'sess-sg01', inject });
+    await host.fireTurnStopping({ id: 'root-sg01', sessionId: 'sess-sg01', inject });
+    expect(inject).toHaveBeenCalledTimes(1);
+    expect(sentinelSpy).not.toHaveBeenCalled();
+    expect(txSpy).not.toHaveBeenCalled();
+
+    // Clearing pauseReason (e.g. /berry resume) clears tamperNotified so re-detection notifies once again
+    state.pauseReasons.delete('run-sg01');
+    await host.fireTurnStopping({ id: 'root-sg01', sessionId: 'sess-sg01', inject });
+    expect(inject).toHaveBeenCalledTimes(2);
+    await host.fireTurnStopping({ id: 'root-sg01', sessionId: 'sess-sg01', inject });
+    expect(inject).toHaveBeenCalledTimes(2);
+
+    // Clearing session run also clears tamperNotified via state.onRunCleared
+    state.clearSessionRun('sess-sg01');
+    state.latchSessionRun('sess-sg01', 'run-sg01', dir, 3);
+    await host.fireTurnStopping({ id: 'root-sg01', sessionId: 'sess-sg01', inject });
+    expect(inject).toHaveBeenCalledTimes(3);
+  });
+
+  it('SG-02: upholds zero-throw contract on non-tamper SQLite errors, missing arguments, and rejecting agent.inject', async () => {
+    const state = createState();
+    const host = createMockHost();
+    attachStopGateBridge(host.ctx, state);
+    const store = seedRun(state, { runId: 'run-sg02', sessionId: 'sess-sg02', workspaceRoot: '/tmp/ws-sg02', tier: 3, runState: 'EXECUTING' });
+
+    // Missing exec.arguments never throws
+    expect(checkGoalCompletePreExecute({ token: 't', name: 'update_goal', arguments: undefined as unknown as Record<string, unknown>, sessionId: 'sess-sg02' }, state)).toBeUndefined();
+
+    // Rejecting agent.inject never rejects turn-stopping
+    const failingInject = vi.fn(async () => { throw new Error('inject transport closed'); });
+    await expect(host.fireTurnStopping({ id: 'root-sg02', sessionId: 'sess-sg02', inject: failingInject })).resolves.toBeUndefined();
+    expect(failingInject).toHaveBeenCalledTimes(1);
+
+    // Raw SQLite error (SQLITE_BUSY / closed DB) fails closed on pre-execute and never throws/rejects on turn-stopping
+    vi.spyOn(store, 'runInShortTx').mockImplementation(() => { throw new Error('SQLITE_BUSY: database is locked'); });
+    const busyDecision = checkGoalCompletePreExecute({ token: 't2', name: 'update_goal', arguments: { action: 'complete' }, sessionId: 'sess-sg02' }, state);
+    expect(busyDecision?.kind).toBe('deny');
+    expect(busyDecision?.reason).toContain('SQLITE_BUSY');
+    await expect(host.fireTurnStopping({ id: 'root-sg02', sessionId: 'sess-sg02', inject: vi.fn() })).resolves.toBeUndefined();
+
+    // Even when sentinel fails AND BEGIN IMMEDIATE throws a raw SQLite error, transitionRunToPaused fails closed without throwing
+    vi.spyOn(store, 'assertIntegritySentinel').mockReturnValue({ ok: false, detail: 'tampered' });
+    const tamperDecision = checkGoalCompletePreExecute({ token: 't3', name: 'update_goal', arguments: { action: 'complete' }, sessionId: 'sess-sg02' }, state);
+    expect(tamperDecision?.kind).toBe('deny');
+    expect(state.pauseReasons.get('run-sg02')).toBe('CONTROL_PLANE_TAMPERED');
+    await expect(host.fireTurnStopping({ id: 'root-sg02', sessionId: 'sess-sg02', inject: failingInject })).resolves.toBeUndefined();
+  });
+
+  it('SG-03: avoids all SQLite access on T0/T1 latched sessions and already-PAUSED runs', async () => {
+    const state = createState();
+    const host = createMockHost();
+    attachStopGateBridge(host.ctx, state);
+    const store = seedRun(state, { runId: 'run-t2-sg03', sessionId: 'sess-t2-sg03', workspaceRoot: '/tmp/ws-sg03', tier: 2, runState: 'EXECUTING' });
+    state.latchSessionRun('sess-t1-sg03', 'run-t1-sg03', '/tmp/ws-sg03', 1);
+    state.latchSessionRun('sess-t0-sg03', 'run-t0-sg03', '/tmp/ws-sg03', 0);
+
+    const sentinelSpy = vi.spyOn(store, 'assertIntegritySentinel');
+    const txSpy = vi.spyOn(store, 'runInShortTx');
+
+    // T0/T1 latched sessions must bypass DB completely in both hooks
+    for (const sid of ['sess-t0-sg03', 'sess-t1-sg03']) {
+      expect(checkGoalCompletePreExecute({ token: 't', name: 'update_goal', arguments: { action: 'complete' }, sessionId: sid }, state)).toBeUndefined();
+      await host.fireTurnStopping({ id: `a-${sid}`, sessionId: sid, inject: vi.fn() });
+    }
+    expect(sentinelSpy).not.toHaveBeenCalled();
+    expect(txSpy).not.toHaveBeenCalled();
+
+    // Already-PAUSED run in state.pauseReasons (e.g. HUMAN_PAUSE / BUDGET_EXCEEDED) bypasses DB completely and clears counter
+    state.pauseReasons.set('run-t2-sg03', 'HUMAN_PAUSE');
+    state.turnStopInterventions.set('run-t2-sg03', 1);
+    const inject = vi.fn();
+    await host.fireTurnStopping({ id: 'a-t2', sessionId: 'sess-t2-sg03', inject });
+    expect(inject).not.toHaveBeenCalled();
+    expect(state.turnStopInterventions.has('run-t2-sg03')).toBe(false);
+    expect(sentinelSpy).not.toHaveBeenCalled();
+    expect(txSpy).not.toHaveBeenCalled();
+  });
 });

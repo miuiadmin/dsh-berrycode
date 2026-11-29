@@ -453,4 +453,86 @@ describe('session projection bridge', () => {
     const service = new BerrycodeServiceImpl(state);
     expect(() => attachSessionProjection(headlessCtx, service, state)).not.toThrow();
   });
+
+  it('PR-01: short-circuits T0/T1 without DB access, catches DB errors, and honors custom periodicAssessInterval', async () => {
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+    const summarySpy = vi.spyOn(service, 'getActiveRunSummary');
+
+    let specLow: RegisteredProjectionSpec | undefined;
+    let specHigh: RegisteredProjectionSpec | undefined;
+    const ctxLow = createHostMockContext({ sessionProjections: { register: async (s) => { specLow = s; return () => {}; } } });
+    const ctxHigh = createHostMockContext({ sessionProjections: { register: async (s) => { specHigh = s; return () => {}; } } });
+    attachSessionProjection(ctxLow, service, state, { periodicAssessInterval: 2 });
+    attachSessionProjection(ctxHigh, service, state, { periodicAssessInterval: 6 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // T0/T1 latched sessions never call service.getActiveRunSummary
+    const store = seedActiveRun(state, { sessionId: 'sess-pr01', runId: 'run-pr01', workspaceRoot: '/tmp/ws-pr01', tier: 3 });
+    state.latchSessionRun('sess-pr01-t1', 'run-pr01-t1', '/tmp/ws-pr01', 1);
+    expect(specLow!.project!('sess-pr01-t1')).toBeNull();
+    expect(specLow!.project!('sess-pr01-t0')).toBeNull();
+    expect(summarySpy).not.toHaveBeenCalled();
+
+    // Clear stale oracle so assessDue depends solely on unitsDoneSinceAssess vs periodicAssessInterval
+    store.upsertOracles('run-pr01', [{ oracleId: 'O-2', reqIds: ['REQ-2'], kind: 'unit', argv: ['vitest'], proofStatus: 'proven', dirtyEpoch: 1, provenEpoch: 1, lastExitCode: 0 }]);
+    store.updateRunFields('run-pr01', { unitsDoneSinceAssess: 4 });
+
+    // Interval 2 -> due (4 >= 2); Interval 6 -> not due (4 < 6) despite service default 4
+    expect((specLow!.project!('sess-pr01') as RunProjectionSummary | null)?.assessDue).toBe(true);
+    expect((specHigh!.project!('sess-pr01') as RunProjectionSummary | null)?.assessDue).toBe(false);
+
+    // Lower threshold (unitsDoneSinceAssess=2 with interval=2) flips assessDue=true
+    store.updateRunFields('run-pr01', { unitsDoneSinceAssess: 2 });
+    expect((specLow!.project!('sess-pr01') as RunProjectionSummary | null)?.assessDue).toBe(true);
+
+    // Non-tamper DB error returns null without throwing
+    summarySpy.mockImplementation(() => { throw new Error('SQLITE_BUSY'); });
+    expect(() => specLow!.project!('sess-pr01')).not.toThrow();
+    expect(specLow!.project!('sess-pr01')).toBeNull();
+  });
+
+  it('PR-02: disposes prior projection handle on sessionProjections reload and still runs outerDispose if innerDispose throws', async () => {
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+    const innerDisposers: Array<ReturnType<typeof vi.fn>> = [];
+    const outerDispose = vi.fn();
+    let injectCb: ((subCtx: DshContext) => Promise<void>) | undefined;
+    const sessionProjections = {
+      register: async () => {
+        const d = vi.fn();
+        innerDisposers.push(d);
+        return d;
+      },
+    };
+    const ctx = {
+      sessionProjections,
+      get: (name: string) => (name === 'sessionProjections' ? sessionProjections : undefined),
+      inject: (_deps: readonly string[], cb: (subCtx: DshContext) => Promise<void>) => {
+        injectCb = cb;
+        void cb(ctx);
+        return outerDispose;
+      },
+    } as unknown as DshContext;
+
+    const dispose = attachSessionProjection(ctx, service, state);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(innerDisposers).toHaveLength(1);
+
+    // Re-firing inject on reload disposes prior registration handle
+    await injectCb!(ctx);
+    expect(innerDisposers).toHaveLength(2);
+    expect(innerDisposers[0]).toHaveBeenCalledTimes(1);
+    expect(innerDisposers[1]).not.toHaveBeenCalled();
+
+    // Throwing innerDispose must not skip outerDispose
+    innerDisposers[1]!.mockImplementation(() => { throw new Error('inner boom'); });
+    expect(() => { if (typeof dispose === 'function') dispose(); }).not.toThrow();
+    expect(innerDisposers[1]).toHaveBeenCalledTimes(1);
+    expect(outerDispose).toHaveBeenCalledTimes(1);
+  });
 });

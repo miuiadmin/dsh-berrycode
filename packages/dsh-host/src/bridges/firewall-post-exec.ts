@@ -12,7 +12,7 @@ import {
 } from '@berrycode/core';
 import { ControlPlaneTamperedError, resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
 import { isWeakSandbox } from '../capabilities.js';
-import type { DshAgent, DshContext, DshDisposable, DshPreExecuteDecision, DshToolExecution, DshToolGuardDecision, DshToolResult } from '../dsh-types.js';
+import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshDisposable, type DshPreExecuteDecision, type DshToolExecution, type DshToolGuardDecision, type DshToolResult } from '../dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from '../service.js';
 
 export const READ_ONLY_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
@@ -294,15 +294,18 @@ export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBrid
   if (toolsSvc?.guard) disposers.push(toolsSvc.guard((exec) => evaluateToolGuard(exec, wiredDeps)));
   disposers.push(ctx.on('tools/pre-execute', async (exec, next) => (await evaluateToolPreExecute(exec, wiredDeps)) ?? next?.(), { prepend: true }));
   disposers.push(ctx.on('tools/execute', (exec, next) => wrapToolExecution(exec, next, wiredDeps)));
-  disposers.push(ctx.on('agent/created', (child) => {
+  disposers.push(ctx.on('agent/created', (raw) => {
+    const child = unwrapDshAgent(raw);
+    if (!child) return;
     const rootSession = resolveChildRootSession(ctx, wiredDeps.state, child);
     if (!rootSession) return;
+    const childSid = dshAgentSessionId(child);
     wiredDeps.state.childToRootSession.set(child.id, rootSession);
-    if (child.sessionId) { wiredDeps.state.childAgentToSession.set(child.id, child.sessionId); if (child.sessionId !== child.id) wiredDeps.state.childToRootSession.set(child.sessionId, rootSession); }
-    const existing = wiredDeps.state.childPolicies.get(child.id) ?? (child.sessionId ? wiredDeps.state.childPolicies.get(child.sessionId) : undefined);
+    if (childSid) { wiredDeps.state.childAgentToSession.set(child.id, childSid); if (childSid !== child.id) wiredDeps.state.childToRootSession.set(childSid, rootSession); }
+    const existing = wiredDeps.state.childPolicies.get(child.id) ?? (childSid ? wiredDeps.state.childPolicies.get(childSid) : undefined);
     const inherited = existing ?? (child.parentId && wiredDeps.state.childPolicies.get(child.parentId) === 'readonly' ? 'readonly' : 'r1_r4');
     wiredDeps.state.childPolicies.set(child.id, inherited);
-    if (child.sessionId && child.sessionId !== child.id) wiredDeps.state.childPolicies.set(child.sessionId, inherited);
+    if (childSid && childSid !== child.id) wiredDeps.state.childPolicies.set(childSid, inherited);
     const childTools = child.ctx?.tools ?? child.ctx?.get?.('tools');
     if (childTools?.guard) disposers.push(childTools.guard((exec) => evaluateToolGuard(exec.agent ? exec : { ...exec, agent: child }, wiredDeps)));
   }));

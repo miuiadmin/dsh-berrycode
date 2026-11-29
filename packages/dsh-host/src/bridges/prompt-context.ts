@@ -3,59 +3,40 @@
  * 契约依据：.agents/plans/dsh-host/design.md §4 与 docs/ARCHITECTURE.md §5.3、§6.1。
  */
 import { compileCapsule, type RunProjectionSummary } from '@berrycode/core';
-import type { DshAgent, DshContext, DshDisposable, DshPluginConfig } from '../dsh-types.js';
+import { dshAgentSessionId, unwrapDshAgent, type DshAgentEventArg, type DshContext, type DshDisposable, type DshPluginConfig } from '../dsh-types.js';
+import { resolveAssessDue } from '../projection.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../service.js';
-
-const DEFAULT_PERIODIC_ASSESS_INTERVAL = 4;
-
-function isAssessDue(
-  state: BerrycodeRuntimeState,
-  workspaceRoot: string,
-  summary: Readonly<RunProjectionSummary>,
-  interval: number,
-): boolean {
-  if (summary.tier !== 3) return false;
-  const store = state.stores.get(workspaceRoot);
-  if (!store) return false;
-  try {
-    const run = store.getActiveRun(workspaceRoot);
-    return run !== null && run.runId === summary.runId && run.unitsDoneSinceAssess >= interval;
-  } catch {
-    return false;
-  }
-}
 
 function buildActionHint(summary: Readonly<RunProjectionSummary>, assessDue: boolean): string {
   if (summary.state === 'SCOPING') return '调用 berry_plan 完成规划锁盘';
   if (summary.state === 'PAUSED') return summary.pauseReason ? `已暂停(${summary.pauseReason})，等待人工裁决` : '已暂停，等待人工裁决';
   if (assessDue) return '调用 berry_step(assess) 执行评估';
-  if (summary.staleOracles > 0) return '复验失效 Oracle 后调用 berry_step';
   return '调用 berry_step 推进';
 }
 
 export function attachPromptContextBridge(
-  ctx: DshContext,
-  service: BerrycodeServiceImpl,
-  state: BerrycodeRuntimeState,
-  config: DshPluginConfig,
+  ctx: DshContext, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, config: DshPluginConfig,
 ): DshDisposable {
   if (typeof ctx.inject !== 'function') return undefined;
-  return ctx.inject(['systemPrompt'], (spCtx) => {
+  let disposed = false;
+  let innerDispose: DshDisposable;
+  const safeDispose = (fn: DshDisposable): void => { if (typeof fn === 'function') { try { fn(); } catch { /* ignore */ } } };
+  const outerDispose = ctx.inject(['systemPrompt'], (spCtx) => {
     const systemPrompt = spCtx.systemPrompt ?? spCtx.get?.('systemPrompt');
     if (!systemPrompt?.context) return;
-    systemPrompt.context({
-      name: 'berrycode-capsule',
-      order: 20,
-      interpolate: false,
-      text: (agent?: DshAgent): string => {
+    const d = systemPrompt.context({
+      name: 'berrycode-capsule', order: 20, interpolate: false,
+      text: (raw?: DshAgentEventArg): string => {
+        const agent = unwrapDshAgent(raw);
         if (state.ablated || !agent || agent.parentId) return '';
-        const sessionId = agent.sessionId;
+        const sessionId = dshAgentSessionId(agent);
         if (!sessionId) return '';
         const binding = state.sessionToRun.get(sessionId);
         if (!binding || binding.tier <= 1) return '';
-        const summary = service.getActiveRunSummary(sessionId);
+        let summary: Readonly<RunProjectionSummary> | null;
+        try { summary = service.getActiveRunSummary(sessionId); } catch { return ''; }
         if (!summary || summary.tier <= 1 || summary.state === 'IDLE') return '';
-        const assessDue = isAssessDue(state, binding.workspaceRoot, summary, config.periodicAssessInterval ?? DEFAULT_PERIODIC_ASSESS_INTERVAL);
+        const assessDue = resolveAssessDue(state, binding.workspaceRoot, summary, config.periodicAssessInterval);
         const verbose = config.verboseCapsule === true;
         return compileCapsule(
           {
@@ -68,5 +49,7 @@ export function attachPromptContextBridge(
         );
       },
     });
+    if (disposed) { safeDispose(d); } else { const prev = innerDispose; innerDispose = d; safeDispose(prev); }
   });
+  return () => { disposed = true; const prev = innerDispose; innerDispose = undefined; safeDispose(prev); safeDispose(outerDispose); };
 }

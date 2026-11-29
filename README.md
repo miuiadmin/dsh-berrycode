@@ -1,6 +1,10 @@
 # dsh-berrycode
 
 > 面向 **DeepSeek Harness (DSH)** 的原生进程内工程自治控制面微内核——专供**精准编程、超长全自动稳定执行、大型项目深度开发、规范开发与反屎山架构治理**。
+>
+> **English Summary**: `dsh-berrycode` (package `v0.1.1`, architecture spec `v1.2.0`, MIT License) is an in-process engineering autonomy control plane for **DeepSeek Harness (DSH `0.2.x`)**. Everyday Q&A and small edits stay zero-overhead (T0/T1: 0 B prompt injection, 0 tools, no DB), while `/berry <objective>` (T2 Deep-Track) and `/ultracode <objective>` (T3 UltraCode) activate a 5-state out-of-repo SQLite FSM, R1–R4 pre-write guardrails, Diff-Guard & native analyzers, 3 on-demand tools (`berry_plan`, `berry_step`, `berry_recall`), 4 bundled skills, and a single-line Web `conversation.input.dock` capsule. Runs 100% locally with zero telemetry and no extra API key required.
+
+![dsh-berrycode overview](./assets/screenshots/overview.png)
 
 ## 核心指标与设计预算
 
@@ -44,26 +48,36 @@
 - `packages/dsh-host`（Layer 2）：`dsh-berrycode` 唯一可安装 DSH 自包含 Bundle（esbuild 固定 `absWorkingDir: pkgRoot` 实现 CWD 无关稳定分块哈希，搭配跨平台 `macOS`/`Linux`/`win32` 原子属主令牌构建锁 `.lib-publish.lock` 与 `SIGINT`/`SIGTERM` 原子构建发布；宿主运行时具备完整 `onRunCleared` 零泄漏回收机制，覆盖全部 12 张运行时 Map、`ToolHostMemory`、`workflow-assess-gate` 及 `usageBaselines`/`meter`/`runGoals`；含 `cordis.patch.yml`、4 按需 Skill、`lib/index.js`、`lib/client.js`，零 runtime `workspace:*`）。
 - `packages/client`（Layer 3a）：纯浏览器单行 `conversation.input.dock` 胶囊（T0/T1 零渲染）。
 - `packages/cli`（Layer 3b）：`@berrycode/cli` 独立可选命令行（`check / status / debt / rollback / selftest / export`，全 6 个子命令均锚定 Git toplevel 并实现链接 worktree 导出隔离；其中 `berrycode check` 支持未跟踪文件 Diff-Guard 与增量 Monorepo `tsc` 且全程零 `node:sqlite`；零运行时 `workspace:*`、`esbuild` 固定 `absWorkingDir: pkgRoot` 实现 CWD 无关分块哈希、跨平台 `macOS`/`Linux`/`win32` 原子属主令牌构建锁 `.lib-publish.lock` + 分块先于 `bin.js` 发布 + `SIGINT`/`SIGTERM` 原子构建及陈旧分块清理、真延迟 `node:sqlite` 代码分割，`packages/cli/lib/bin.js` 零静态 `node:sqlite`，永不修改 `.git/hooks/`）。
-- `extensions/`：三大独立可选扩展示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，均纳入 `pnpm-workspace.yaml`、配置 `files: ["src"]` 发布白名单并参与全仓 `8/8` 严格类型检查与 `5/5` 仓外解包实测，通过 `inject = ['berrycode']` 挂载，独立计账）。
+- `extensions/`：三大独立可选编程参考扩展（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，均纳入 `pnpm-workspace.yaml`、配置 `files: ["src"]` 发布白名单并参与全仓 `8/8` 严格类型检查与 `5/5` 仓外解包实测，通过 `inject = ['berrycode']` 以代码方式挂载，独立计账，非独立 `dsh plugin add` 安装包）。
 - `evals/`：四层 AST 依赖方向门禁（`arch-boundaries.test.ts`）与 16 项跨仓 A/B 消融套件（`ablation-suite/`）。
 - `LICENSE`：MIT 开源许可证。
 - `.github/workflows/ci.yml`：CI 门禁流水线（`build`、`verify`、`selftest` 与 `check-docs --strict`）。
 - `.github/workflows/release.yml`：`v*.*.*` Tag 触发的自动化发版与 `SHA256SUMS.txt` 校验流水线。
-- `scripts/pack-release.mjs`：加固发版打包与 `SHA256SUMS.txt` 校验和脚本（原子产出 `dsh-berrycode-0.1.0.tgz`、`berrycode-cli-0.1.0.tgz` 与 `SHA256SUMS.txt`，根级入口 `pnpm run release:pack`）。
+- `scripts/pack-release.mjs`：加固发版打包与 `SHA256SUMS.txt` 校验和脚本（原子产出 `dsh-berrycode-0.1.1.tgz`、`berrycode-cli-0.1.1.tgz` 与 `SHA256SUMS.txt`，根级入口 `pnpm run release:pack`）。
 
 ## 安装插件（DSH）
 
-从 GitHub Release 预构建包直接安装（免源码构建，兼容 DSH `>=0.2.0-rc.2 <0.3.0-0` 与 Node `>=22.19.0`）：
+从 GitHub Release 预构建包直接安装（免 npm、免源码构建；本仓为 Monorepo 且不追踪构建产物 `packages/*/lib/`，请使用下方 Release `.tgz` 而非 `github:miuiadmin/dsh-berrycode` 源码直装；兼容 DSH `>=0.2.0-rc.2 <0.2.1 || >=0.2.1-0 <0.2.2 || >=0.2.2-0 <0.3.0-0` 与 Node `>=22.19.0`）：
 
 ```bash
 # Web Profile（包含单行 conversation.input.dock 胶囊）
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.0/dsh-berrycode-0.1.0.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.1/dsh-berrycode-0.1.1.tgz
 
 # Headless 或 TUI Profile
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.0/dsh-berrycode-0.1.0.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.1/dsh-berrycode-0.1.1.tgz
 ```
 
 安装完成后重启对应 DSH 实例（如 `dsh web`），即可在对话中使用 `/berry <目标>`、`/berry ultracode <目标>`（别名 `/ultracode`）、`/berry status`、`/berry review`、`/berry assess`、`/berry pause`、`/berry resume`、`/berry amend`、`/berry export` 与 `/berry selftest`。
+
+卸载与清理（Uninstall）：
+
+```bash
+dsh plugin --profile web remove dsh-berrycode
+dsh plugin --profile headless remove dsh-berrycode
+# 可选：清理仓外状态数据库与导出报告（$DSH_HOME/berrycode/）
+```
+
+隐私与本地运行声明（Privacy & Local-Only Execution）：本插件 100% 在本机 DSH 进程内运行，**零遥测、零主动外联请求、无需任何额外第三方 API Key**（完全复用 DSH 当前配置的模型）；所有控制面状态仅保存在仓外 `$DSH_HOME/berrycode/repos/<hash>/state.db`（目录 `0700`、文件 `0600`），T0/T1 日常使用不写入目标仓库也不创建数据库。
 
 ## 快速开始与验证
 

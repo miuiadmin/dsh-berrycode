@@ -317,10 +317,13 @@ try {
   sandbox = createTempSandbox();
   const { repoRoot, dshHome } = sandbox;
 
-  const [hostMod, clientMod] = await Promise.all([
-    import(pathToFileURL(HOST_BUNDLE).href),
-    import(pathToFileURL(CLIENT_BUNDLE).href),
-  ]);
+  const hostMod = await import(pathToFileURL(HOST_BUNDLE).href);
+  let loadedClient;
+  new Function('window', readFileSync(CLIENT_BUNDLE, 'utf8'))({
+    __ModuleLoader__: { load(entry) { loadedClient = entry; } },
+  });
+  assert.equal(loadedClient?.id, 'dsh-berrycode');
+  const clientMod = loadedClient.factory(() => { throw new Error('unexpected external require'); });
   retainedModule = hostMod;
 
   host = createDemoHost();

@@ -1,5 +1,22 @@
 {
   "name": "dsh-berrycode-workspace",
+  "description": "In-process engineering autonomy control-plane microkernel for DeepSeek Harness (DSH); installable plugin bundle lives in packages/dsh-host",
+  "license": "MIT",
+  "author": "miuiadmin",
+  "homepage": "https://github.com/miuiadmin/dsh-berrycode#readme",
+  "bugs": {
+    "url": "https://github.com/miuiadmin/dsh-berrycode/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/miuiadmin/dsh-berrycode.git"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "coding-agent"
+  ],
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.4.0",

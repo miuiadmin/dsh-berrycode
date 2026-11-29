@@ -8,11 +8,15 @@ export interface DshPluginConfig {
 }
 export interface DshAgent {
   readonly id: string; readonly sessionId?: string; readonly parentId?: string | null; readonly workspaceRoot?: string; readonly cwd?: string;
+  readonly session?: { readonly id?: string; readonly cwd?: string; readonly header?: { readonly cwd?: string }; readonly append?: (type: string, data: unknown) => unknown };
   readonly provider?: string; readonly model?: string; readonly sandboxMode?: string;
   inject?: (message: string) => void | Promise<void>;
   followup?: (message: string) => void | Promise<void>;
   readonly ctx?: DshContext;
 }
+export type DshAgentEventArg = DshAgent | { readonly agent?: DshAgent };
+export const unwrapDshAgent = (v: unknown): DshAgent | undefined => (v && typeof v === 'object' ? ('agent' in v && (v as { agent?: unknown }).agent && typeof (v as { agent?: unknown }).agent === 'object' ? ((v as { agent: DshAgent }).agent) : (v as DshAgent)) : undefined);
+export const dshAgentSessionId = (a: DshAgent | undefined): string | undefined => a?.sessionId ?? a?.session?.id;
 export interface DshToolExecution { readonly token: string; readonly name: string; readonly arguments: Record<string, unknown>; readonly agent?: DshAgent; readonly sessionId?: string; readonly cwd?: string; }
 export interface DshToolResult { readonly content?: unknown; readonly isError?: boolean; readonly error?: unknown; }
 export type DshPreExecuteDecision = { readonly kind: 'deny'; readonly reason: string; readonly info?: Record<string, unknown> } | undefined;
@@ -32,7 +36,7 @@ export interface DshToolsService {
   get?: (name: string, agent?: DshAgent) => unknown;
   guard?: (fn: (exec: DshToolExecution) => DshToolGuardDecision) => DshDisposable;
 }
-export interface DshSystemPromptService { context: (opts: { readonly name: string; readonly order?: number; readonly interpolate?: boolean; readonly text: (agent?: DshAgent) => string }) => DshDisposable; }
+export interface DshSystemPromptService { context: (opts: { readonly name: string; readonly order?: number; readonly interpolate?: boolean; readonly text: (arg?: DshAgentEventArg) => string }) => DshDisposable; }
 export interface DshWorkflowRun { readonly id: string; readonly result: Promise<unknown>; readonly agentsStarted?: number; }
 export interface DshWorkflowEngine {
   start: (opts: { readonly script: string; readonly meta: { readonly name: string; readonly description: string }; readonly args?: Record<string, unknown>; readonly parent?: DshAgent }) => Promise<DshWorkflowRun> | DshWorkflowRun;
@@ -88,8 +92,8 @@ export interface DshContext extends Partial<DshServiceMap> {
   on(event: 'tools/pre-execute', listener: (exec: DshToolExecution, next?: () => DshPreExecuteDecision | Promise<DshPreExecuteDecision>) => DshPreExecuteDecision | Promise<DshPreExecuteDecision>, opts?: DshEventOptions): DshDisposable;
   on(event: 'tools/execute', listener: (exec: DshToolExecution, next: () => Promise<DshToolResult>) => Promise<DshToolResult> | DshToolResult, opts?: DshEventOptions): DshDisposable;
   on(event: 'tools/post-execute', listener: (exec: DshToolExecution, result: DshToolResult) => void | Promise<void>, opts?: DshEventOptions): DshDisposable;
-  on(event: 'agent/created', listener: (agent: DshAgent) => void | Promise<void>, opts?: DshEventOptions): DshDisposable;
-  on(event: 'agent/turn-stopping', listener: (agent: DshAgent) => void | Promise<void>, opts?: DshEventOptions): DshDisposable;
+  on(event: 'agent/created', listener: (arg: DshAgentEventArg) => void | Promise<void>, opts?: DshEventOptions): DshDisposable;
+  on(event: 'agent/turn-stopping', listener: (arg: DshAgentEventArg) => void | Promise<void>, opts?: DshEventOptions): DshDisposable;
   on(event: 'internal/plugin', listener: (fiber: DshPluginFiber) => void, opts?: DshEventOptions): DshDisposable;
   on(event: string, listener: (...args: never[]) => unknown, opts?: DshEventOptions): DshDisposable;
   plugin: (plugin: unknown, config?: Record<string, unknown>) => unknown;

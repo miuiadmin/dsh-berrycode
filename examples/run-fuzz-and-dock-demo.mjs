@@ -7,12 +7,21 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+function loadClassicClientBundle(bundlePath) {
+  let loaded;
+  new Function('window', readFileSync(bundlePath, 'utf8'))({
+    __ModuleLoader__: { load(entry) { loaded = entry; } },
+  });
+  assert.equal(loaded?.id, 'dsh-berrycode', 'Expected classic-script __ModuleLoader__ entry for dsh-berrycode');
+  return loaded.factory(() => { throw new Error('unexpected external require'); });
+}
 
 const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(DEMO_DIR, '..');
@@ -487,12 +496,12 @@ try {
   sandbox = createTempSandbox();
   const { repoRoot, dshHome } = sandbox;
 
-  const [hostMod, clientMod, coreMod, enginesMod] = await Promise.all([
+  const [hostMod, coreMod, enginesMod] = await Promise.all([
     import(pathToFileURL(HOST_BUNDLE).href),
-    import(pathToFileURL(CLIENT_BUNDLE).href),
     import(pathToFileURL(CORE_ENTRY).href),
     import(pathToFileURL(ENGINES_ENTRY).href),
   ]);
+  const clientMod = loadClassicClientBundle(CLIENT_BUNDLE);
   retainedModule = hostMod;
 
   const {

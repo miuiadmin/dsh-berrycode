@@ -4,7 +4,17 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
+
+function loadClassicClientBundle<T>(bundlePath: string): T {
+  let loaded: { readonly id: string; readonly factory: (req: (id: string) => unknown) => T } | undefined;
+  runInNewContext(readFileSync(bundlePath, 'utf8'), {
+    window: { __ModuleLoader__: { load(entry: typeof loaded) { loaded = entry; } } },
+  });
+  expect(loaded?.id).toBe('dsh-berrycode');
+  return loaded!.factory(() => { throw new Error('unexpected external require'); });
+}
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const DSH_HOST_DIR = join(REPO_ROOT, 'packages', 'dsh-host');
@@ -339,7 +349,7 @@ describe('DSH 0.2.2-rc.5 built bundle & dsh-tools contract (portable)', () => {
   });
 
   it('verifies built lib/client.js bundle exports and web dock slot wiring', async () => {
-    const client = (await import(`${pathToFileURL(LIB_CLIENT_PATH).href}?live-client-check=${Date.now()}`)) as BundledClientModule;
+    const client = loadClassicClientBundle<BundledClientModule>(LIB_CLIENT_PATH);
 
     expect(client.name).toBe('dsh-berrycode-client');
     expect(client.inject).toEqual([

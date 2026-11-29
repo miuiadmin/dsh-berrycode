@@ -102,7 +102,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   const firewall = attachFirewallPostExecBridge(ctx, { state, service, gitEngine, ...(config.dshHome ? { dshHome: config.dshHome } : {}) });
   disposers.push(() => firewall.dispose());
   disposers.push(attachStopGateBridge(ctx, state));
-  disposers.push(attachSessionProjection(ctx, service, state));
+  disposers.push(attachSessionProjection(ctx, service, state, config));
 
   const gateDeps = { state, meter, ...(config.maxRemediationRounds !== undefined ? { maxRemediationRounds: config.maxRemediationRounds } : {}) };
   disposers.push(

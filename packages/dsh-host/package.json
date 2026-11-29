@@ -1,6 +1,6 @@
 {
   "name": "dsh-berrycode",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "In-process engineering autonomy control-plane microkernel for DeepSeek Harness (T0-T3 progressive tiers, 5-state FSM, R1-R4 firewall, and UltraCode workflow verification)",
   "license": "MIT",
   "author": "miuiadmin",
@@ -25,7 +25,7 @@
   "main": "./lib/index.js",
   "engines": {
     "node": ">=22.19.0",
-    "dsh": ">=0.2.0-rc.2 <0.3.0-0"
+    "dsh": ">=0.2.0-rc.2 <0.2.1 || >=0.2.1-0 <0.2.2 || >=0.2.2-0 <0.3.0-0"
   },
   "exports": {
     ".": "./lib/index.js",

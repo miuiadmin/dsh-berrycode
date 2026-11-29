@@ -4,8 +4,18 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
+
+function loadClassicClientBundle<T>(bundlePath: string): T {
+  let loaded: { readonly id: string; readonly factory: (req: (id: string) => unknown) => T } | undefined;
+  runInNewContext(readFileSync(bundlePath, 'utf8'), {
+    window: { __ModuleLoader__: { load(entry: typeof loaded) { loaded = entry; } } },
+  });
+  expect(loaded?.id).toBe('dsh-berrycode');
+  return loaded!.factory(() => { throw new Error('unexpected external require'); });
+}
 import {
   CAPSULE_BYTE_LIMIT,
   CAPSULE_VERBOSE_BYTE_LIMIT,
@@ -611,7 +621,7 @@ describe('Suite 2: Compiled packages/dsh-host/lib/client.js Full Browser Dock Li
     expect(bundleSource).not.toMatch(/require\s*\(\s*["']node:/);
     expect(bundleSource).not.toMatch(/(?:from|import|require)\s*\(?["']@berrycode\//);
 
-    const client = (await import(`${pathToFileURL(CLIENT_BUNDLE_PATH).href}?e2e=${Date.now()}`)) as BundledClientModule;
+    const client = loadClassicClientBundle<BundledClientModule>(CLIENT_BUNDLE_PATH);
     expect(client.name).toBe('dsh-berrycode-client');
     expect(client.DOCK_SLOT_NAME).toBe('conversation.input.dock');
     expect(client.PROJECTION_KEY).toBe('dsh-berrycode');
@@ -823,7 +833,7 @@ describe('Suite 2: Compiled packages/dsh-host/lib/client.js Full Browser Dock Li
   });
 
   it('falls back cleanly to layout.registerSlot + connection.sendCommand and unregisters on dispose', async () => {
-    const client = (await import(`${pathToFileURL(CLIENT_BUNDLE_PATH).href}?layout=${Date.now()}`)) as BundledClientModule;
+    const client = loadClassicClientBundle<BundledClientModule>(CLIENT_BUNDLE_PATH);
     const harness = createWebDshClientHarness({ enableConversationDock: false, useConversationSubmit: false });
     client.apply(harness.ctx);
 

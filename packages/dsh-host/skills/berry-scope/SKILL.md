@@ -1,6 +1,6 @@
 ---
 name: berry-scope
-description: Scope T2/T3 runs during SCOPING: run host-authoritative preflight discovery, single-shot clarification, Wave 0 + slice/task + behavioral oracle decomposition, and lock_plan.
+description: "Scope T2/T3 runs during SCOPING: run host-authoritative preflight discovery, single-shot clarification, Wave 0 + slice/task + behavioral oracle decomposition, and lock_plan."
 ---
 
 # Berry Scope (`SCOPING` Phase)

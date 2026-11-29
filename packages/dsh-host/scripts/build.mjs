@@ -178,23 +178,27 @@ try {
   });
 
   const clientEntry = resolve(pkgRoot, '../client/src/index.ts');
+  const clientBanner = `window.__ModuleLoader__.load({id:${JSON.stringify(pkgJson.name)},factory:function(require){var module={exports:{}};var exports=module.exports;`;
+  const clientFooter = 'return module.exports;}});';
   if (existsSync(clientEntry)) {
     await build({
       absWorkingDir: pkgRoot,
       entryPoints: [clientEntry],
       outfile: resolve(stageDir, 'client.js'),
       bundle: true,
-      format: 'esm',
+      format: 'cjs',
       platform: 'browser',
       target: 'es2022',
       sourcemap: true,
       external: ['@deepseek-ai/*', 'react', 'react-dom'],
+      banner: { js: clientBanner },
+      footer: { js: clientFooter },
     });
     builtClient = true;
   } else {
     writeFileSync(
       resolve(stageDir, 'client.js'),
-      "export const name = 'dsh-berrycode-client';\nexport function apply() {}\n",
+      `${clientBanner}\nexports.name='dsh-berrycode-client';exports.apply=function(){};\n${clientFooter}\n`,
       'utf8',
     );
   }

@@ -1,11 +1,11 @@
 {
   "name": "@berrycode/cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.19.0"
   },
   "bin": {
     "berrycode": "./lib/bin.js"
