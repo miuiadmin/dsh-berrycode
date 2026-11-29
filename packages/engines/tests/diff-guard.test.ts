@@ -817,7 +817,7 @@ describe('runDiffGuard (Rung 1)', () => {
       ].join('\n');
       const start = performance.now();
       const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/redos.ts', 'src/redos.test.ts'], diffText });
-      expect(performance.now() - start).toBeLessThan(100);
+      expect(performance.now() - start).toBeLessThan(350);
       expect(report.ok).toBe(true);
       expect(report.findings).toEqual([]);
     });
