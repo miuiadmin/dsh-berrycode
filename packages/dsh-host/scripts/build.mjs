@@ -63,6 +63,9 @@ async function acquirePublishLock(timeoutMs = 10_000, staleMs = 30_000) {
   const ownerFile = `owner-${token}`;
   const candidateDir = resolve(pkgRoot, `.lib-stage-lock-${token}`);
   const candidateOwnerPath = resolve(candidateDir, ownerFile);
+  const isWin32Transient = (e) =>
+    process.platform === 'win32'
+    && (e?.code === 'EBUSY' || e?.code === 'EPERM' || e?.code === 'EACCES');
   let delayMs = 10;
 
   lockCandidateDir = candidateDir;
@@ -80,7 +83,7 @@ async function acquirePublishLock(timeoutMs = 10_000, staleMs = 30_000) {
         const isContention =
           err?.code === 'ENOTEMPTY'
           || err?.code === 'EEXIST'
-          || (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EACCES'));
+          || isWin32Transient(err);
         if (!isContention) throw err;
         try {
           const entries = readdirSync(lockDir);
@@ -99,34 +102,30 @@ async function acquirePublishLock(timeoutMs = 10_000, staleMs = 30_000) {
                 removedStale = true;
                 continue;
               }
+              if (isWin32Transient(entryErr)) {
+                continue;
+              }
               throw entryErr;
             }
           }
           if (removedStale || entries.length === 0) {
-            let lockCleared = false;
             try {
               rmdirSync(lockDir);
-              lockCleared = true;
             } catch (rmdirErr) {
-              if (rmdirErr?.code === 'ENOENT') {
-                lockCleared = true;
-              } else {
-                const isRmdirBusy =
-                  rmdirErr?.code === 'ENOTEMPTY'
-                  || rmdirErr?.code === 'EEXIST'
-                  || (process.platform === 'win32' && (rmdirErr?.code === 'EBUSY' || rmdirErr?.code === 'EPERM' || rmdirErr?.code === 'EACCES'));
-                if (!isRmdirBusy) {
-                  throw rmdirErr;
-                }
+              const isRmdirIgnorable =
+                rmdirErr?.code === 'ENOENT'
+                || rmdirErr?.code === 'ENOTEMPTY'
+                || rmdirErr?.code === 'EEXIST'
+                || isWin32Transient(rmdirErr);
+              if (!isRmdirIgnorable) {
+                throw rmdirErr;
               }
-            }
-            if (lockCleared) {
-              continue;
             }
           }
         } catch (inspectErr) {
-          if (inspectErr?.code === 'ENOENT') continue;
-          throw inspectErr;
+          if (inspectErr?.code !== 'ENOENT' && !isWin32Transient(inspectErr)) {
+            throw inspectErr;
+          }
         }
         if (Date.now() >= deadline) {
           throw new Error(`Timed out waiting for publish lock: ${lockDir}`);

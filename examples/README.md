@@ -1,0 +1,50 @@
+# `dsh-berrycode` 可运行示例目录
+
+本目录收录 `dsh-berrycode` 全部 12 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo 到生产级熔断门禁的完整闭环。
+
+## 快速开始
+
+在仓库根目录执行构建并一键串联运行全部 12 个示例（需 `Node >= 22.19.0`，全量耗时约 15 秒，零仓库污染）：
+
+```bash
+pnpm run build && pnpm run demo:all
+```
+
+如需单独运行某个示例或执行其对应的 Vitest 回归测试，可使用以下命令：
+
+```bash
+# 运行单个端到端示例（若尚未构建，脚本会自动补构所需 Bundle）
+node examples/run-demo.mjs
+
+# 运行单个示例对应的 Vitest 回归套件
+pnpm vitest run evals/demo-script.test.ts
+```
+
+## 12 个示例索引
+
+下表按 [package.json](../package.json) 的 `demo:all` 执行顺序排列，每一项均附脚本相对路径、覆盖档位与架构层、核心验证能力及对应的回归测试文件：
+
+| # | 示例脚本 | 覆盖档位 / 层级 | 核心验证能力 | Vitest 回归测试 |
+| ---: | --- | --- | --- | --- |
+| 1 | [run-demo.mjs](./run-demo.mjs) | `T3` / `L0–L2` + `L3a` | UltraCode 启动、Preflight 预研与澄清、计划锁存、防火墙越界拦截与回滚、真实 `node --test` 与 V8 覆盖率、L1 复用台账、宿主直调 P1–P4 评估及结案战报导出。 | [demo-script.test.ts](../evals/demo-script.test.ts) |
+| 2 | [run-extensions-demo.mjs](./run-extensions-demo.mjs) | `T3` / `L2` + 三大扩展 | 通过 `inject = ['berrycode']` 同时挂载三大官方可选扩展：`mutator` 捕获并击杀 `>=` 边界变异、`cockpit` 提供只读 `/api/berrycode.v1/status` 与侧栏抽屉、`parallel` 在隔离 Git worktree 槽位完成验证、集成与清理。 | [extensions-demo.test.ts](../evals/extensions-demo.test.ts) |
+| 3 | [run-crash-recovery-demo.mjs](./run-crash-recovery-demo.mjs) | `T3` / `L0–L2` | `EXECUTING` 期模拟 `SIGKILL` 崩溃后的 `/berry resume` 无损取证恢复（清理过期 `.git/index.lock`、创建 `refs/berrycode/crash/...` 且不移动 `HEAD`、保留人类 WIP、产出 ≤ 1,536 B 脱敏简报）、`/berry review` 反屎山拦截、修复复证与 `IDLE` 后 JSON 战报导出。 | [crash-demo.test.ts](../evals/crash-demo.test.ts) |
+| 4 | [run-monorepo-demo.mjs](./run-monorepo-demo.mjs) | `T3` / `L0–L2` + `L3b` | 三包 Monorepo（`shared`、`billing`、`gateway`）Wave 0 架构清单门禁与 L1 复用台账、`ContextPrewarmerEngine`（≤ 2,200 B）下游预热、跨包 `dep_index` 波纹失效（`stale_by_ripple`）拦截提前结案并复证，以及编译态 CLI `check`、`export --curia` 通过真 `check-docs.mjs --strict`。 | [monorepo-demo.test.ts](../evals/monorepo-demo.test.ts) |
+| 5 | [run-security-gauntlet-demo.mjs](./run-security-gauntlet-demo.mjs) | `T3` / `L0–L2` 安全防线 | 12 项红队攻击全拦截：R1 凭据与控制面外泄、R2 符号链接越界与嵌套 `.git`、R3 混淆管道与破坏性命令、R4 仓内软链与 POSIX 硬链穿透、`git update-index --skip-worktree`、带外 SQLite 篡改 RAM 哨兵、Diff Guard 测试嗅探后门、伪造测试报告与 0 用例拒收、模型越权修订与清债，以及空壳 `workflow` 与幻觉路径拒收。 | [security-demo.test.ts](../evals/security-demo.test.ts) |
+| 6 | [run-amend-flaky-demo.mjs](./run-amend-flaky-demo.mjs) | `T3` / `L0–L2` 修订自愈 | 运行期人类独占 `/berry amend`（含 A3 门禁、在途子代理取消与 `dep_index` 物理清理）、2 探针 Flaky 鉴伪（`SUSPECTED_FLAKE` 隔离记债对比 `FLAKY_REGRESSION` 触发 `FIX_RACE`）、重启保留 `lastFailureSig` 实现 R0 → R2 正交 `frontier` 子代理派发，以及 `/berry retire-debt <noteId>` 人工清债与 P1–P4 结案。 | [amend-flaky-demo.test.ts](../evals/amend-flaky-demo.test.ts) |
+| 7 | [run-storage-resilience-demo.mjs](./run-storage-resilience-demo.mjs) | `T3` / `L0–L2` + `L3b` 存储 | 五阶段仓外存储韧性：`0700` / `0600` 权限 `state.db` 与 FTS5 台账及 SHA-256 不可变事件链校验、`v1` → `v5` 无损在线迁移与 `.bak` 裁剪、`user_version = 99` 前向兼容拒绝（`SCHEMA_VERSION_TOO_NEW`）、带外篡改触发 RAM 三元组哨兵失败关闭（`CONTROL_PLANE_TAMPERED`），以及编译态 CLI 健康退出 `0` 与篡改失败关闭退出 `1`。 | [storage-demo.test.ts](../evals/storage-demo.test.ts) |
+| 8 | [run-subagent-steering-demo.mjs](./run-subagent-steering-demo.mjs) | `T3` / `L0–L2` 多代理 | 零税微胶囊与子代理只读隔离、5 类风险感知模型路由（Wave 0 架构、`auth` 高危路径、R2 正交排障与经济机械路由）、零 LLM 4 路预热包（≤ 2,200 B）与 L1 复用台账，以及多跳 4 桶 Token 汇总与顽固孙子代理修订重挂父节点。 | [subagent-demo.test.ts](../evals/subagent-demo.test.ts) |
+| 9 | [run-fuzz-and-dock-demo.mjs](./run-fuzz-and-dock-demo.mjs) | `T0–T3` / `L0–L2` + `L3a` | 200 组确定性随机对抗 Fuzz 压测（覆盖 `compileCapsule` 字节上限、`sha256Hex` 差分一致性、`runDiffGuard`、`redactSensitiveText`、`evaluateWrite` 与 `evaluateShell`）及编译态浏览器 Dock（`packages/dsh-host/lib/client.js`）全 7 态单行投影走查、XSS 与 ANSI 净化和斜杠命令回派。 | [fuzz-dock-demo.test.ts](../evals/fuzz-dock-demo.test.ts) |
+| 10 | [run-full-lifecycle-t0-to-t3-demo.mjs](./run-full-lifecycle-t0-to-t3-demo.mjs) | `T0 → T3` / `L0–L3` 全栈 | 同仓按序走完四档渐进生命周期：`T0` Ghost Chat（0 B、0 工具、0 数据库落盘且钩子延迟 < 1 ms）、`T1` Silent Fast-Path（静默小改并拦截 R1 `.env` 与 R3 `curl \| sh`）、`T2` Deep-Track（2 工具与 ≤ 260 B 胶囊）及 `T3` UltraCode（3 工具、预研澄清、V8 覆盖率、A1 与 P1–P4 结案及 CLI `export --curia` 严格校验）。 | [t0-to-t3-demo.test.ts](../evals/t0-to-t3-demo.test.ts) |
+| 11 | [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) | `T2` / `L0–L2` + `L3b` 多语言 | 四语言多语种 Monorepo（JS/TS、Python 3、Go 与 Rust）统一 `T2` 闭环，验证原生测试执行与机器报告解析（`node --test`、`unittest` / `junit-xml`、`go test -json`、`cargo test --message-format=json` 与 0 用例拒收）、统一结案，以及编译态 CLI `check` 与 `export --json`。 | [polyglot-demo.test.ts](../evals/polyglot-demo.test.ts) |
+| 12 | [run-ci-pipeline-and-budget-demo.mjs](./run-ci-pipeline-and-budget-demo.mjs) | `T3` / `L0–L2` + `L3b` 门禁 | 债项上限与逾期 `upgrade_due` 门禁、美元与墙钟预算熔断器（`BUDGET_EXCEEDED` / `HOURS_EXCEEDED`）、重复缺口自愈上限熔断（`REMEDIATION_LIMIT_REACHED`）经人工 `/berry amend` 救援恢复，以及编译态 CLI 五命令生产门禁（`check`、`status`、`debt`、`export --curia`、`selftest`）。 | [breakers-demo.test.ts](../evals/breakers-demo.test.ts) |
+
+## 隔离与零污染保证
+
+所有 12 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
+
+多语言示例 [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) 会自动探测本机 `python3`、`go` 与 `cargo` 工具链：存在时执行真实命令并将 `CARGO_TARGET_DIR` 指向临时沙箱内目录，缺失时自动降级到确定性 `parseMachineReport` 校验或沙箱内隔离 `cargo` 垫片，因此无额外外部环境依赖即可在任意 `Node >= 22.19.0` 机器上稳定通过。
+
+## 相关参考
+
+架构基线与旗舰模式协议详见 [README.md](../README.md)、[docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) 与 [docs/ULTRACODE_SPEC.md](../docs/ULTRACODE_SPEC.md)。

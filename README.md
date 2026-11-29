@@ -7,7 +7,7 @@
 - **5 态 14 边 FSM**：`IDLE` / `SCOPING` / `EXECUTING` / `VERIFYING` / `PAUSED`
 - **6 + 1 强类型仓外 SQLite 表**：`$DSH_HOME/berrycode/repos/<hash>/state.db`（WAL + 短同步事务 + RAM 哨兵防篡改 + `user_version` 在线迁移器）
 - **≤ 3 按需工具（Run 内单向锁存）**：`berry_plan`、`berry_step`、`berry_recall`（T0/T1 = 0 工具，避免击穿 KV-Cache）
-- **实测 7,411 LOC 核心生产源码（Wave 26–37 连续十二轮零增长冻结，纯运行态 7,312 LOC ≤ 7,500 LOC 硬红线，余量 89 LOC，100% TypeScript）**：四层严格单向解耦微内核，Layer 0 零外部/零 Node I/O 依赖
+- **实测 7,411 LOC 核心生产源码（Wave 26–39 连续十四轮零增长冻结，纯运行态 7,312 LOC ≤ 7,500 LOC 硬红线，余量 89 LOC，100% TypeScript）**：四层严格单向解耦微内核，Layer 0 零外部/零 Node I/O 依赖
 - **T0 / T1 严格 0 B 隐身**：日常问答与局部小改零注入、零 Dock、热路径 P99 < 1.0ms
 - **五大终极工程不变量**：
   1. **100% 不遗漏（Zero Omission）** — Requirement-to-Proof 覆盖图 + 人类独占令牌 `reconcileAmendment` 原子修订
@@ -35,16 +35,16 @@
 - [`.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md`](./.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md) — **《七大标杆工具与 DSH 0.2.2-rc.5 源码级深度研究档案》**（`Type: survey`）
 - [`.agents/research/2026-11-28-v1-2-adversarial-audit.md`](./.agents/research/2026-11-28-v1-2-adversarial-audit.md) — **《`dsh-berrycode` v1.1.0 二轮深度对抗审计与架构升维调研》**（`Type: survey`）
 - [`.agents/research/2026-11-28-m3-ablation-results.md`](./.agents/research/2026-11-28-m3-ablation-results.md) — **《`dsh-berrycode` M3 消融评测与四条发版红线实测证据》**（`Type: evidence`）
-- [`.agents/research/2026-11-28-wave1-15-hardening-and-release-readiness.md`](./.agents/research/2026-11-28-wave1-15-hardening-and-release-readiness.md) — **《`dsh-berrycode` Wave 1–15 加固收敛与发版就绪证据》**（`Type: evidence`，Wave 31–37 全线收敛与 `packages/`、`extensions/` 双线零缺陷认证、基线 `17fd025`、核心五包连续十二轮稳守 `7,411 LOC`、9 项打包与构建修复 `REL-01..REL-09`、`.lib-publish.lock` + 分块先于入口发布 + `SIGINT`/`SIGTERM` 原子构建脚本、`@berrycode/cli` 与 `dsh-berrycode` 双包独立解包 `.tgz` 仓外执行、8/8 工作区严格类型检查含全部 3 个扩展、3 会话同仓并发与在线 HMR 接管 E2E、真实浅克隆 / `160000` 子模块 / 5,000 行 Diff `5ms` / WAL 重启压测与 4 进程并发构建加读者压测、全仓 `69` 组套件 `1,117+` 单元/E2E 用例 + `3` 条消融用例 = `1,120+` 实证用例与 `12/12` Demo、全 6 子命令运维 CLI E2E、四插件全栈集成、上下文经济学与 KV-Cache 硬上限合规、企业治理/4-Run 历史生命周期/Skills 对齐、5 大混沌/故障注入与 200 例 `0.0%` 假阳性语料、本机 DSH `0.2.2-rc.5` 真机实测、链接 `git worktree` 与千文件 50 任务规模基准）
+- [`.agents/research/2026-11-28-wave1-15-hardening-and-release-readiness.md`](./.agents/research/2026-11-28-wave1-15-hardening-and-release-readiness.md) — **《`dsh-berrycode` Wave 1–15 加固收敛与发版就绪证据》**（`Type: evidence`，Wave 31–39 全线收敛与 `packages/`、`extensions/` 双线零缺陷认证、基线 `ff7abef`、核心五包跨越 Wave 26–39 连续十四轮稳守 `7,411 LOC`、9 项打包与构建修复 `REL-01..REL-09`、跨平台（`macOS`/`Linux`/`win32`）原子属主令牌构建锁 `.lib-publish.lock` + 分块先于入口发布 + `SIGINT`/`SIGTERM` 原子构建脚本、`@berrycode/cli` 与 `dsh-berrycode` 双包独立解包 `.tgz` 仓外执行、`8/8` 工作区严格类型检查含全部 3 个扩展、3 会话同仓并发与在线 HMR 接管 E2E、真实浅克隆 / `160000` 子模块 / 5,000 行 Diff `5ms` / WAL 重启压测、4 进程并发构建加读者压测、第 70 组 `BerrycodeConfig` 配置矩阵与 100 事件客户端 Dock 压测、全仓 `70` 组单元/E2E 套件 `1,127` 条用例 + `1` 组消融套件（`3` 条用例 / `96` 次隔离运行）= `1,130` 条总实证用例、`12/12` 实运行 Demo（总览见 `examples/README.md`）、全 6 子命令运维 CLI E2E、四插件全栈集成、上下文经济学与 KV-Cache 硬上限合规、企业治理/4-Run 历史生命周期/Skills 对齐、5 大混沌/故障注入与 200 例 `0.0%` 假阳性语料、本机 DSH `0.2.2-rc.5` 真机实测、链接 `git worktree` 与千文件 50 任务规模基准）
 
 ## 目录结构
 
 - `packages/core`（Layer 0）：`@berrycode/core` 纯领域内核（零 Node I/O、零外部依赖，5 态 14 边 FSM、覆盖图、`verifyAssessmentTruth`、SHA-256 事件链、微胶囊、风险路由、R1–R4 与 3 桶 Flaky 归约）。
 - `packages/engines`（Layer 1）：`@berrycode/engines` 确定性引擎（仓外 SQLite + RAM 哨兵 + 在线迁移器、O(dirty) 毫秒对账 + `execHardenedGit`、Diff Guard、原生分析器、传递测试闭包原地验证、架构适应度 `arch-fitness.ts`、崩溃取证、零 LLM 预热、战报导出与 12 腿自检）。
-- `packages/dsh-host`（Layer 2）：`dsh-berrycode` 唯一可安装 DSH 自包含 Bundle（esbuild `.lib-publish.lock` 与 `SIGINT`/`SIGTERM` 原子构建发布，含 `cordis.patch.yml`、4 按需 Skill、`lib/index.js`、`lib/client.js`，零 runtime `workspace:*`）。
+- `packages/dsh-host`（Layer 2）：`dsh-berrycode` 唯一可安装 DSH 自包含 Bundle（esbuild 跨平台 `macOS`/`Linux`/`win32` 原子属主令牌构建锁 `.lib-publish.lock` 与 `SIGINT`/`SIGTERM` 原子构建发布，含 `cordis.patch.yml`、4 按需 Skill、`lib/index.js`、`lib/client.js`，零 runtime `workspace:*`）。
 - `packages/client`（Layer 3a）：纯浏览器单行 `conversation.input.dock` 胶囊（T0/T1 零渲染）。
-- `packages/cli`（Layer 3b）：`@berrycode/cli` 独立可选命令行（`check / status / debt / rollback / selftest / export`，零运行时 `workspace:*`、`.lib-publish.lock` + 分块先于 `bin.js` 发布 + `SIGINT`/`SIGTERM` 原子构建及陈旧分块清理、真延迟 `node:sqlite` 代码分割，`packages/cli/lib/bin.js` 零静态 `node:sqlite`，永不修改 `.git/hooks/`）。
-- `extensions/`：三大独立可选扩展示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，纳入 `pnpm-workspace.yaml` 并参与全仓 8/8 严格类型检查，通过 `inject = ['berrycode']` 挂载，独立计账）。
+- `packages/cli`（Layer 3b）：`@berrycode/cli` 独立可选命令行（`check / status / debt / rollback / selftest / export`，零运行时 `workspace:*`、跨平台 `macOS`/`Linux`/`win32` 原子属主令牌构建锁 `.lib-publish.lock` + 分块先于 `bin.js` 发布 + `SIGINT`/`SIGTERM` 原子构建及陈旧分块清理、真延迟 `node:sqlite` 代码分割，`packages/cli/lib/bin.js` 零静态 `node:sqlite`，永不修改 `.git/hooks/`）。
+- `extensions/`：三大独立可选扩展示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，纳入 `pnpm-workspace.yaml` 并参与全仓 `8/8` 严格类型检查，通过 `inject = ['berrycode']` 挂载，独立计账）。
 - `evals/`：四层 AST 依赖方向门禁（`arch-boundaries.test.ts`）与 16 项跨仓 A/B 消融套件（`ablation-suite/`）。
 - `LICENSE`：MIT 开源许可证。
 - `.github/workflows/ci.yml`：CI 门禁流水线（`build`、`verify`、`selftest` 与 `check-docs --strict`）。
@@ -68,7 +68,7 @@ dsh --profile berry-dev --dump-config | rg -n "dsh-berrycode"
 
 ## 可运行示例
 
-以下示例均在隔离临时 Git 仓库与仓外 `$DSH_HOME` 中运行并在退出时自动清理，不会污染当前仓库：
+以下 `12/12` 实运行示例（完整目录与运行指南见 `examples/README.md`）均在隔离临时 Git 仓库与仓外 `$DSH_HOME` 中运行并在退出时自动清理，不会污染当前仓库：
 
 ```bash
 node examples/run-demo.mjs
@@ -104,4 +104,4 @@ pnpm run demo:all
 
 ## 当前阶段
 
-- **Status**：M0–M3 与 Wave 1–37 对抗加固及发版就绪全线收敛（`v1.2.0`，基线提交 `17fd025` 及 Wave 37 并发构建与读者压测收官，达成 Wave 31–32 `packages/` 与 `extensions/` 双线 `certifiedClean: true` 零缺陷认证、Wave 33 `12/12` 完整示例矩阵、Wave 34 打包与构建 9 项修复 `REL-01..REL-09`、Wave 35 三会话同仓并发与在线 HMR 接管 E2E、Wave 36 `.lib-publish.lock` + 分块先于入口发布 + `SIGINT`/`SIGTERM` 原子构建脚本与真实浅克隆 / `160000` 子模块 / 5,000 行 Diff `5ms` / WAL 重启压测套件，以及 Wave 37 四进程并发构建加读者压测套件）——核心五包体量跨越 Wave 26–37 连续十二轮稳守 `7,411 LOC ≤ 7,500 LOC`（零增长冻结，纯运行态 `7,312 LOC`，余量 `89 LOC`），全仓 8/8 工作区包（含全部 3 个可选扩展 `mutator`、`cockpit`、`parallel` 且统一 `node >= 22.19.0`）均纳入 `pnpm-workspace.yaml` 并通过严格 `typecheck`；完成 `@berrycode/cli` 与 `dsh-berrycode` 双包独立解包 `.tgz` 仓外零 `node_modules` 执行实测与 `.lib-publish.lock` 原子构建发布及陈旧分块清理，全部通过 AST 依赖方向门禁、`69` 组测试（`1,117+` 单元/集成/E2E 用例 + `3` 条 16 项 `n = 3` 共 96 次隔离运行消融用例 = `1,120+` 总实证用例）+ 12 腿 CLI `selftest`（`12/12`）+ `12/12` 一键 Demo（`pnpm run demo:all`，含 TypeScript/JS + Python + Go + Rust/Cargo 四语言多语种 Monorepo 与债项上限/预算熔断/`REMEDIATION_LIMIT_REACHED` → `/berry amend` 救援及编译态 CLI 生产门禁演示）+ 3 会话同仓并发与在线 HMR 接管 E2E + 真实浅克隆/`160000` 子模块/5,000 行 Diff `5ms`/WAL 重启压测 + 4 进程并发构建加读者压测 + 全 6 子命令运维 CLI E2E + 四插件全栈集成，覆盖上下文经济学与 KV-Cache 硬上限合规、企业治理与 4-Run 历史生命周期及 Skills 契约对齐、跨工具钩子链、5 大混沌/故障注入与 200 例 `0.0%` 假阳性语料、组合不变量、统一 `O(N)` `scan(pre)` 防火墙、`OAuth2`/`HTTPOAUTH` Diff-Guard、生产边界、Racy-Git、Unicode 与多仓隔离，完成真延迟 `node:sqlite` CLI 代码分割（`packages/cli/lib/bin.js` 零静态 `node:sqlite`）、真实链接 `git worktree` 端到端验证及本机 DSH `0.2.2-rc.5` 独立 `.tgz` 隔离 `DSH_HOME` 真机 headless/web 零告警激活与 T0 零落盘验证，四条发版红线全部绿灯。
+- **Status**：M0–M3 与 Wave 1–39 对抗加固及发版就绪全线收敛（`v1.2.0`，基线提交 `ff7abef`，达成 Wave 31–32 `packages/` 与 `extensions/` 双线 `certifiedClean: true` 零缺陷认证、Wave 33 `12/12` 实运行示例矩阵（索引见 `examples/README.md`）、Wave 34 打包与构建 9 项修复 `REL-01..REL-09`、Wave 35 三会话同仓并发与在线 HMR 接管 E2E、Wave 36–37 原子属主令牌构建锁 `.lib-publish.lock`（`renameSync` + 非递归 `rmdirSync`）加分块先于入口发布与 `SIGINT`/`SIGTERM` 清理、真实浅克隆 / `160000` 子模块 / 5,000 行 Diff `5ms` / WAL 重启压测与 4 进程并发构建加读者压测套件，以及 Wave 38–39 跨平台（`macOS`/`Linux`/`win32`）原子构建锁争用修复与第 70 组 `BerrycodeConfig` 配置矩阵及 100 事件客户端 Dock 压测套件）——核心五包体量跨越 Wave 26–39 连续十四轮稳守 `7,411 LOC ≤ 7,500 LOC`（零增长冻结，纯运行态 `7,312 LOC`，余量 `89 LOC`），全仓 `8/8` 工作区包（含全部 3 个可选扩展 `mutator`、`cockpit`、`parallel` 且统一 `node >= 22.19.0`）均纳入 `pnpm-workspace.yaml` 并通过严格 `typecheck`；完成 `@berrycode/cli` 与 `dsh-berrycode` 双包独立解包 `.tgz` 仓外零 `node_modules` 执行实测与跨平台（`macOS`/`Linux`/`win32`）原子属主令牌构建锁 `.lib-publish.lock` 发布及陈旧分块清理，全部通过 AST 依赖方向门禁、`70` 组单元/集成/E2E 套件（`1,127` 条用例）+ `1` 组消融套件（`3` 条 16 项 `n = 3` 用例，共 `96` 次隔离运行）= `1,130` 条总实证用例 + 12 腿 CLI `selftest`（`12/12`）+ `12/12` 实运行 Demo（`pnpm run demo:all`，索引见 `examples/README.md`，含 TypeScript/JS + Python + Go + Rust/Cargo 四语言多语种 Monorepo 与债项上限/预算熔断/`REMEDIATION_LIMIT_REACHED` → `/berry amend` 救援及编译态 CLI 生产门禁演示）+ 3 会话同仓并发与在线 HMR 接管 E2E + 真实浅克隆/`160000` 子模块/5,000 行 Diff `5ms`/WAL 重启压测 + 4 进程并发构建加读者压测 + 第 70 组 `BerrycodeConfig` 配置矩阵与 100 事件客户端 Dock 压测 + 全 6 子命令运维 CLI E2E + 四插件全栈集成，覆盖上下文经济学与 KV-Cache 硬上限合规、企业治理与 4-Run 历史生命周期及 Skills 契约对齐、跨工具钩子链、5 大混沌/故障注入与 200 例 `0.0%` 假阳性语料、组合不变量、统一 `O(N)` `scan(pre)` 防火墙、`OAuth2`/`HTTPOAUTH` Diff-Guard、生产边界、Racy-Git、Unicode 与多仓隔离，完成真延迟 `node:sqlite` CLI 代码分割（`packages/cli/lib/bin.js` 零静态 `node:sqlite`）、真实链接 `git worktree` 端到端验证及本机 DSH `0.2.2-rc.5` 独立 `.tgz` 隔离 `DSH_HOME` 真机 headless/web 零告警激活与 T0 零落盘验证，四条发版红线全部绿灯。
