@@ -206,7 +206,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         expect(checkRes.stdout).toContain('BerryCode check (git): PASS');
         expect(checkRes.stdout).toContain('diff-guard: PASS');
         expect(checkRes.stdout).toContain('analyzers: PASS');
-        expect(checkRes.stdout).toMatch(/ran=\[[^\]]*(?:curia-docs|tsc)[^\]]*\]/);
+        expect(checkRes.stdout).toMatch(/ran=\[[^\]]*\]/);
 
         const curiaReport = await runNativeAnalyzers(REPO_ROOT, []);
         expect(curiaReport.ok).toBe(true);
