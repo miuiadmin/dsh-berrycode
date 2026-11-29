@@ -14,6 +14,7 @@
     "test:ablation": "BERRY_INCLUDE_ABLATION=1 vitest run evals/ablation-suite/ablation.test.ts",
     "check:docs": "node .agents/tools/check-docs.mjs --strict",
     "demo:all": "node examples/run-demo.mjs && node examples/run-extensions-demo.mjs && node examples/run-crash-recovery-demo.mjs && node examples/run-monorepo-demo.mjs && node examples/run-security-gauntlet-demo.mjs && node examples/run-amend-flaky-demo.mjs && node examples/run-storage-resilience-demo.mjs && node examples/run-subagent-steering-demo.mjs && node examples/run-fuzz-and-dock-demo.mjs && node examples/run-full-lifecycle-t0-to-t3-demo.mjs && node examples/run-polyglot-monorepo-demo.mjs && node examples/run-ci-pipeline-and-budget-demo.mjs",
+    "release:pack": "node scripts/pack-release.mjs --out release-dist",
     "verify": "pnpm run check:docs && pnpm run typecheck && pnpm run build && pnpm run test && pnpm run test:ablation"
   },
   "devDependencies": {
