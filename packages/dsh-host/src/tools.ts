@@ -31,6 +31,7 @@ export interface ToolHostHooks {
   readonly onUnitVerified?: (runId: string, unitId: string, workspaceRoot: string, changedPaths?: readonly string[]) => Promise<void> | void;
   readonly onRunClosed?: (runId: string) => void;
   readonly awaitPendingBoot?: (sessionId: string) => Promise<unknown> | undefined;
+  readonly canAskUser?: (agent?: DshAgent) => boolean;
   readonly runAnalyzers?: boolean;
 }
 
@@ -204,13 +205,18 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     const autoResolvedDecisions = res.autoResolvedDecisions ?? (prev?.workflowId === res.workflowId ? prev.autoResolvedDecisions : undefined);
     state.preflightReceipts.set(run.runId, { runId: run.runId, workflowId: res.workflowId, blockingQuestionCount: blockingQuestions.length, ...(autoResolvedDecisions ? { autoResolvedDecisions } : {}), completedAt: Date.now() });
     logEv(store, run.runId, 'assessment', { phase: 'preflight', workflowId: res.workflowId, blockingQuestionCount: blockingQuestions.length });
-    return okRes({ action, runId: run.runId, workflowId: res.workflowId, blockingQuestions, ...(res.codebaseSummary !== undefined ? { codebaseSummary: res.codebaseSummary } : {}) });
+    const headlessNoAskUserTool = blockingQuestions.length > 0 && hooks?.canAskUser ? !hooks.canAskUser(exec.agent) : false;
+    return okRes({ action, runId: run.runId, workflowId: res.workflowId, blockingQuestions, ...(headlessNoAskUserTool ? { headlessNoAskUserTool: true } : {}), ...(res.codebaseSummary !== undefined ? { codebaseSummary: res.codebaseSummary } : {}) });
   }
   if (action === 'record_clarification') {
     const receipt = state.preflightReceipts.get(run.runId);
     if (!receipt) return errRes('GUARD_BLOCKED', 'preflight must complete before record_clarification');
-    if (receipt.blockingQuestionCount > 0 && (state.clarificationAnswers.get(run.runId)?.length ?? 0) === 0) return errRes('GUARD_BLOCKED', 'Blocking preflight questions require host-recorded human clarification answers');
     const rawItems = Array.isArray(args.items) ? args.items.map(asRec) : [];
+    const interactiveAsk = hooks?.canAskUser ? hooks.canAskUser(exec.agent) : true;
+    const headlessDefaultClar = !interactiveAsk && receipt.blockingQuestionCount > 0 && (state.clarificationAnswers.get(run.runId)?.length ?? 0) === 0;
+    if (receipt.blockingQuestionCount > 0 && (state.clarificationAnswers.get(run.runId)?.length ?? 0) === 0 && (interactiveAsk || rawItems.length === 0)) {
+      return errRes('GUARD_BLOCKED', interactiveAsk ? 'Blocking preflight questions require host-recorded human clarification answers' : 'No ask_user_question tool in headless profile; pass explicit Recommended default CLAR-* items in record_clarification(items)');
+    }
     const clars: UpsertRequirementInput[] = rawItems.map((i, idx) => { const id = asStr(i.reqId) || `CLAR-${idx + 1}`; return { reqId: id.startsWith('CLAR-') ? id : `CLAR-${id}`, kind: 'CLAR', status: 'active', statement: asStr(i.statement), revisionIntroduced: run.objectiveRevision }; });
     if (clars.length > 0) store.upsertRequirements(run.runId, clars);
     let autoResolvedCount = 0;
@@ -223,8 +229,8 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
       }
     }
     store.updateRunFields(run.runId, { ultracodeClarified: true });
-    logEv(store, run.runId, 'assessment', { phase: 'clarification', clarifiedCount: clars.length, autoResolvedCount });
-    return okRes({ action, runId: run.runId, clarifiedCount: clars.length, autoResolvedCount, ultracodeClarified: true });
+    logEv(store, run.runId, 'assessment', { phase: 'clarification', clarifiedCount: clars.length, autoResolvedCount, ...(headlessDefaultClar ? { mode: 'headless_recommended_defaults' } : {}) });
+    return okRes({ action, runId: run.runId, clarifiedCount: clars.length, autoResolvedCount, ultracodeClarified: true, ...(headlessDefaultClar ? { mode: 'headless_recommended_defaults' } : {}) });
   }
   if (action === 'lock_plan') {
     const reqs = parseReqs(args.reqs, run.objectiveRevision); const units = parseUnits(args.units, run.objectiveRevision);

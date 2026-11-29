@@ -18,7 +18,7 @@ import { attachPromptContextBridge } from './bridges/prompt-context.js';
 import { attachStopGateBridge } from './bridges/stop-gate.js';
 import { runHostAssessmentWorkflow, runHostPreflightWorkflow } from './bridges/workflow-assess-gate.js';
 import type { AssessCheckpoint } from './bridges/workflow-templates.js';
-import { attachSessionEventMeter, mountBundledSkills, probeSubagentsService } from './capabilities.js';
+import { attachSessionEventMeter, mountBundledSkills, probeAskUserTool, probeSubagentsService } from './capabilities.js';
 import { executeBerryCommand, parseBerryCommand, registerBerryCommands } from './commands.js';
 import { disposeDsh, dshAgentSessionId, type DshAgent, type DshContext, type DshDisposable, type DshPluginConfig } from './dsh-types.js';
 import { attachSessionProjection, emitProjectionUpdate } from './projection.js';
@@ -124,6 +124,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   disposers.push(
     registerBerryTools(ctx, service, state, {
       awaitPendingBoot: (sid) => pendingBoots.get(sid),
+      canAskUser: (agent) => !(Boolean(agent?.session) && probeAskUserTool(ctx, agent) === undefined),
       runPreflightWorkflow: async ({ runId, workspaceRoot, agent }) => {
         const res = await runHostPreflightWorkflow(ctx, gateDeps, { runId, workspaceRoot, ...(agent ? { agent } : {}) });
         if (!res.ok) return { ok: false, workflowId: res.workflowId, errorCode: res.errorCode, detail: res.detail };

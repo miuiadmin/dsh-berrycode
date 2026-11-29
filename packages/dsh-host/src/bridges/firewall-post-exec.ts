@@ -103,7 +103,7 @@ const trackBgWriter = (state: BerrycodeRuntimeState, runId: string, id: string):
 const normShell = (s: string): string => s.replace(/\\+/g, '/').replace(/\/{2,}/g, '/').replace(/\/(?:\.\/)+/g, '/');
 function detectShellR1(cmd: string, dshHome: string, homeDir: string): FirewallViolationCode | null {
   const normCmd = normShell(cmd), exp = normShell(cmd.replace(/\$\{DSH_HOME\}|\$DSH_HOME\b/g, dshHome).replace(/\$\{HOME\}|\$HOME\b/g, homeDir));
-  if (SHELL_R1_CP_RE.test(normCmd) || SHELL_R1_CP_RE.test(exp) || [normalizePosixPath(dshHome.replace(/\\/g, '/')), resolveRootRealpath(dshHome)].some((b) => exp.includes(`${b}/berrycode`))) return 'R1_CONTROL_PLANE';
+  if (SHELL_R1_CP_RE.test(normCmd) || SHELL_R1_CP_RE.test(exp) || /(?:^|[\s"'=/:])berrycode\/repos(?:\/|$)|\/berrycode\/repos(?:\/|$)/i.test(normCmd) || [normalizePosixPath(dshHome.replace(/\\/g, '/')), resolveRootRealpath(dshHome)].some((b) => exp.includes(`${b}/berrycode`))) return 'R1_CONTROL_PLANE';
   return SHELL_R1_CRED_RE.test(normCmd) || SHELL_R1_CRED_RE.test(exp) ? 'R1_CREDENTIAL' : null;
 }
 function extractShellArgv(exec: DshToolExecution): readonly string[] {
