@@ -121,6 +121,7 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: {
     if (rawEv.type === 'tool/result' && cid) callNames.delete(cid);
     if (asStr(errObj.code) === 'FIREWALL_BLOCKED' || (rawEv.status === 'denied' && data?.policy === 'readonly')) { readOnlyViolations += 1; return; }
     if (!tool) return;
+    if (tool === 'structured_output') return;
     if (!READ_ONLY_AUDIT_TOOLS.has(tool)) { if (!aid || spawned.size === 0 || spawned.has(aid) || spawnedSids.has(aid)) readOnlyViolations += 1; return; }
     if (rawEv.status === 'denied' || rawEv.status === 'error' || data?.isError === true || msg.isError === true || Boolean(data?.error)) return;
     if (cid) { const k = `${aid}:${cid}`; if (seenCalls.has(k)) return; seenCalls.add(k); }

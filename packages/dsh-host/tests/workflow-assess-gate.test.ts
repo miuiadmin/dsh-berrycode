@@ -18,7 +18,7 @@ import {
   PREFLIGHT_WORKFLOW_SCRIPT,
   type AssessCheckpoint,
 } from '../src/bridges/workflow-templates.js';
-import { attachSessionEventMeter } from '../src/capabilities.js';
+import { attachSessionEventMeter, READ_ONLY_AUDIT_TOOLS } from '../src/capabilities.js';
 import type {
   DshAgent,
   DshContext,
@@ -51,6 +51,7 @@ function createTempRepo(files: Record<string, string> = { 'src/real.ts': 'export
 interface MockHost {
   readonly ctx: DshContext;
   readonly emitSessionEvent: (ev: DshSessionEvent) => void;
+  readonly emitPairSessionEvent: (session: { readonly id: string }, ev: DshSessionEvent) => void;
   readonly emitAgentCreated: (child: DshAgent) => void;
 }
 
@@ -59,7 +60,7 @@ function createMockHost(opts: {
   readonly presetWorkflowEngine?: DshWorkflowEngine;
   readonly subagents?: DshSubagentsService;
 } = {}): MockHost {
-  const sessionListeners: Array<(ev: DshSessionEvent) => void> = [];
+  const sessionListeners: Array<(...args: unknown[]) => void> = [];
   const agentListeners: Array<(child: DshAgent) => void> = [];
   const services = new Map<string, unknown>();
   if (opts.workflowEngine) services.set('workflowEngine', opts.workflowEngine);
@@ -75,7 +76,7 @@ function createMockHost(opts: {
     get: (name: string) => services.get(name),
     on: (event: string, listener: (...args: never[]) => unknown) => {
       if (event === 'session/event') {
-        const fn = listener as unknown as (ev: DshSessionEvent) => void;
+        const fn = listener as unknown as (...args: unknown[]) => void;
         sessionListeners.push(fn);
         return () => { const i = sessionListeners.indexOf(fn); if (i >= 0) sessionListeners.splice(i, 1); };
       }
@@ -91,6 +92,7 @@ function createMockHost(opts: {
   return {
     ctx,
     emitSessionEvent: (ev) => { for (const fn of [...sessionListeners]) fn(ev); },
+    emitPairSessionEvent: (session, ev) => { for (const fn of [...sessionListeners]) fn(session, ev); },
     emitAgentCreated: (child) => { for (const fn of [...agentListeners]) fn(child); },
   };
 }
@@ -1278,5 +1280,90 @@ describe('cross-round remediation breaker', () => {
     emit2 = host2.emitSessionEvent;
     const postAmend = await runHostAssessmentWorkflow(host2.ctx, { state: freshState, store, maxRemediationRounds: 2 }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
     expect(postAmend.ok && postAmend.paused === false && postAmend.remediationRounds === 1).toBe(true);
+  });
+
+  it('W57-01: exempts DSH structured_output from P1 readOnlyViolations without inflating P2 readOnlyToolCalls or meter', async () => {
+    expect(READ_ONLY_AUDIT_TOOLS.has('structured_output')).toBe(false);
+
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runId: 'run-w5701', runState: 'VERIFYING' });
+
+    // 1. Zero-inspection shell auditors calling ONLY structured_output: P1 passes (0 violations), P2 FAILS (0 read-only calls)
+    let hostZero!: MockHost;
+    hostZero = createMockHost({
+      workflowEngine: {
+        start: async () => {
+          hostZero.emitAgentCreated({ id: 'child-1', session: { id: 'csid-1' } } as DshAgent);
+          hostZero.emitAgentCreated({ id: 'child-2', session: { id: 'csid-2' } } as DshAgent);
+          hostZero.emitPairSessionEvent({ id: 'csid-1' }, { type: 'tool/call', data: { callId: 'so-1', name: 'structured_output' } } as unknown as DshSessionEvent);
+          hostZero.emitPairSessionEvent({ id: 'csid-1' }, { type: 'tool/result', data: { message: { toolCallId: 'so-1', isError: false } } } as unknown as DshSessionEvent);
+          hostZero.emitPairSessionEvent({ id: 'csid-2' }, { type: 'tool/call', data: { callId: 'so-2', name: 'structured_output' } } as unknown as DshSessionEvent);
+          hostZero.emitPairSessionEvent({ id: 'csid-2' }, { type: 'tool/result', data: { message: { toolCallId: 'so-2', isError: false } } } as unknown as DshSessionEvent);
+          return { id: 'wf-w5701-zero', agentsStarted: 2, result: Promise.resolve(makeCleanReport('src/real.ts:2')) };
+        },
+      },
+    });
+    const meterZero = attachSessionEventMeter(hostZero.ctx, { resolveRunId: () => runId });
+    const zeroOut = await runHostAssessmentWorkflow(hostZero.ctx, { state, store, meter: meterZero }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(meterZero.getReadOnlyToolCount('csid-1')).toBe(0);
+    expect(meterZero.getReadOnlyToolCount('csid-2')).toBe(0);
+    meterZero.dispose();
+    expect(zeroOut.ok).toBe(false);
+    if (!zeroOut.ok) {
+      expect(zeroOut.errorCode).toBe('SHELL_WORKFLOW_REJECTED');
+      expect(zeroOut.envelope?.readOnlyViolations).toBe(0);
+      expect(zeroOut.envelope?.p1AgentsOk).toBe(true);
+      expect(zeroOut.envelope?.readOnlyToolCalls).toBe(0);
+      expect(zeroOut.envelope?.p2ToolEvidenceOk).toBe(false);
+    }
+
+    // 2. Real auditors emitting read/grep + structured_output: P1 passes (0 violations), P2 counts ONLY read/grep (= 2, not 4)
+    let hostReal!: MockHost;
+    hostReal = createMockHost({
+      workflowEngine: {
+        start: async () => {
+          hostReal.emitAgentCreated({ id: 'child-3', session: { id: 'csid-3' } } as DshAgent);
+          hostReal.emitAgentCreated({ id: 'child-4', session: { id: 'csid-4' } } as DshAgent);
+          hostReal.emitPairSessionEvent({ id: 'csid-3' }, { type: 'tool/call', data: { callId: 'r-1', name: 'read' } } as unknown as DshSessionEvent);
+          hostReal.emitPairSessionEvent({ id: 'csid-3' }, { type: 'tool/result', data: { message: { toolCallId: 'r-1', isError: false } } } as unknown as DshSessionEvent);
+          hostReal.emitPairSessionEvent({ id: 'csid-3' }, { type: 'tool/call', data: { callId: 'so-3', name: 'structured_output' } } as unknown as DshSessionEvent);
+          hostReal.emitPairSessionEvent({ id: 'csid-3' }, { type: 'tool/result', data: { message: { toolCallId: 'so-3', isError: false } } } as unknown as DshSessionEvent);
+          hostReal.emitPairSessionEvent({ id: 'csid-4' }, { type: 'tool/call', data: { callId: 'g-1', name: 'grep' } } as unknown as DshSessionEvent);
+          hostReal.emitPairSessionEvent({ id: 'csid-4' }, { type: 'tool/result', data: { message: { toolCallId: 'g-1', isError: false } } } as unknown as DshSessionEvent);
+          hostReal.emitPairSessionEvent({ id: 'csid-4' }, { type: 'tool/call', data: { callId: 'so-4', name: 'structured_output' } } as unknown as DshSessionEvent);
+          hostReal.emitPairSessionEvent({ id: 'csid-4' }, { type: 'tool/result', data: { message: { toolCallId: 'so-4', isError: false } } } as unknown as DshSessionEvent);
+          return { id: 'wf-w5701-real', agentsStarted: 2, result: Promise.resolve(makeCleanReport('src/real.ts:2')) };
+        },
+      },
+    });
+    const meterReal = attachSessionEventMeter(hostReal.ctx, { resolveRunId: () => runId });
+    const realOut = await runHostAssessmentWorkflow(hostReal.ctx, { state, store, meter: meterReal }, { runId, workspaceRoot: repo, checkpoint: 'final_100pct' });
+    expect(meterReal.getReadOnlyToolCount('csid-3')).toBe(1);
+    expect(meterReal.getReadOnlyToolCount('csid-4')).toBe(1);
+    meterReal.dispose();
+    expect(realOut.ok).toBe(true);
+    if (realOut.ok) {
+      expect(realOut.verdict).toBe('READY_FOR_100PCT_CLOSEOUT');
+      expect(realOut.envelope.readOnlyViolations).toBe(0);
+      expect(realOut.envelope.readOnlyToolCalls).toBe(2);
+      expect(realOut.envelope.p1AgentsOk).toBe(true);
+      expect(realOut.envelope.p2ToolEvidenceOk).toBe(true);
+    }
+
+    // 3. Preflight synthesizer emitting structured_output does not trigger P1 violation
+    let hostPre!: MockHost;
+    hostPre = createMockHost({
+      workflowEngine: {
+        start: async () => {
+          hostPre.emitAgentCreated({ id: 'pre-synth', session: { id: 'psid-4' } } as DshAgent);
+          hostPre.emitPairSessionEvent({ id: 'psid-4' }, { type: 'tool/call', data: { callId: 'so-pre', name: 'structured_output' } } as unknown as DshSessionEvent);
+          hostPre.emitPairSessionEvent({ id: 'psid-4' }, { type: 'tool/result', data: { message: { toolCallId: 'so-pre', isError: false } } } as unknown as DshSessionEvent);
+          return { id: 'wf-w5701-pre', agentsStarted: 4, result: Promise.resolve({ codebaseSummary: 'ok', candidateRequirements: [], autoResolvedDecisions: [], blockingQuestions: [] }) };
+        },
+      },
+    });
+    const preOut = await runHostPreflightWorkflow(hostPre.ctx, { state, store }, { runId, workspaceRoot: repo });
+    expect(preOut.ok).toBe(true);
   });
 });
