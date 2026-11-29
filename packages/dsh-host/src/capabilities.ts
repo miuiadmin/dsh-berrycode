@@ -9,7 +9,7 @@ const FAMILY_RULES: readonly (readonly [RegExp, string])[] = [
   [/^claude/, 'claude'], [/^deepseek/, 'deepseek'], [/^(?:gpt|o[1-9]|chatgpt|codex)(?:[-._]|$)/, 'openai'],
   [/^gemini/, 'gemini'], [/^qwen/, 'qwen'], [/^llama/, 'llama'], [/^(?:mistral|mixtral|codestral)/, 'mistral'], [/^grok/, 'grok'], [/^(?:kimi|moonshot)/, 'kimi'], [/^glm/, 'glm'],
 ];
-export const READ_ONLY_AUDIT_TOOLS: ReadonlySet<string> = new Set(['read', 'read_file', 'grep', 'glob', 'list_files', 'ls', 'find', 'search', 'stat', 'git_status', 'git_diff', 'git_log']);
+export const READ_ONLY_AUDIT_TOOLS: ReadonlySet<string> = new Set(['read', 'read_file', 'read_image', 'grep', 'glob', 'list_files', 'ls', 'find', 'search', 'stat', 'working_directory', 'list_agents', 'get_goal', 'job_list', 'job_output', 'git_status', 'git_diff', 'git_log']);
 export interface UsageBuckets { readonly uncachedInput: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number; }
 export interface RunUsageSnapshot extends UsageBuckets { readonly totalTokens: number; readonly costUsd: number | null; readonly pricingUnavailable: boolean; }
 export interface MountBundledSkillsOptions { readonly bundledSkillDir?: string; readonly providerName?: string; readonly loadSkillFilesystem?: () => Promise<unknown>; }
@@ -70,7 +70,7 @@ function extractBuckets(event: DshSessionEvent): UsageBuckets | null {
   const p = event.payload ?? event.data;
   let raw: unknown = event.usage ?? (isRecord(p?.usage) ? p.usage : undefined);
   if (!isRecord(raw) && Array.isArray(p?.stream)) {
-    for (let i = p.stream.length - 1; i >= 0; i -= 1) { const ch = p.stream[i]; if (isRecord(ch) && (ch.type === 'usage' || isRecord(ch.usage))) { raw = isRecord(ch.usage) ? ch.usage : ch; break; } }
+    for (let i = p.stream.length - 1; i >= 0; i -= 1) { const ch = p.stream[i], item = isRecord(ch) && ch.type === 'chunk' && isRecord(ch.chunk) ? ch.chunk : ch; if (isRecord(item) && (item.type === 'usage' || isRecord(item.usage))) { raw = isRecord(item.usage) ? item.usage : item; break; } }
   }
   if (!isRecord(raw)) return null;
   // 仅累加 4 个互斥桶，严禁叠加 reasoningTokens

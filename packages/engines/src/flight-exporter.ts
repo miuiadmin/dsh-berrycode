@@ -10,22 +10,13 @@ import { redactSensitiveText } from './forensics.js';
 import type { SqliteStateStore, StoredEventRecord } from './sqlite-store.js';
 
 export interface FlightExportOptions {
-  readonly store: SqliteStateStore;
-  readonly runId: string;
-  readonly exportDir: string;
-  readonly writeCuriaDir?: string;
-  readonly date?: string; // YYYY-MM-DD, defaults to today
+  readonly store: SqliteStateStore; readonly runId: string; readonly exportDir: string;
+  readonly writeCuriaDir?: string; readonly date?: string; // YYYY-MM-DD, defaults to today
 }
-
 export interface FlightExportResult {
-  readonly mdPath: string;
-  readonly jsonPath: string;
-  readonly curiaReportPath: string | null;
-  readonly curiaNotePath: string | null;
-  readonly durationMs: number;
-  readonly eventChainValid: boolean;
+  readonly mdPath: string; readonly jsonPath: string; readonly curiaReportPath: string | null;
+  readonly curiaNotePath: string | null; readonly durationMs: number; readonly eventChainValid: boolean;
 }
-
 interface ReqMatrixRow {
   readonly reqId: string; readonly kind: RequirementRecord['kind']; readonly status: RequirementRecord['status']; readonly statement: string; readonly proven: boolean;
   readonly oracles: readonly { readonly oracleId: string; readonly proofStatus: OracleRecord['proofStatus']; readonly lastExitCode: number | null }[];
@@ -53,35 +44,22 @@ function buildReqMatrix(reqs: readonly RequirementRecord[], oracles: readonly Or
   const active = oracles.filter((o) => o.proofStatus !== 'retired');
   return reqs.map((req) => {
     const bound = active.filter((o) => o.reqIds.includes(req.reqId));
-    return {
-      reqId: req.reqId, kind: req.kind, status: req.status, statement: req.statement,
-      proven: bound.length > 0 && bound.every((o) => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch),
-      oracles: bound.map((o) => ({ oracleId: o.oracleId, proofStatus: o.proofStatus, lastExitCode: o.lastExitCode })),
-    };
+    return { reqId: req.reqId, kind: req.kind, status: req.status, statement: req.statement, proven: bound.length > 0 && bound.every((o) => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch), oracles: bound.map((o) => ({ oracleId: o.oracleId, proofStatus: o.proofStatus, lastExitCode: o.lastExitCode })) };
   });
 }
 
 function renderMarkdownDocs(data: RunSnapshotData, matrix: readonly ReqMatrixRow[], chain: EventChainCheck, date: string, curiaFile: string): { externalMd: string; report: string; note: string } {
   const { run, units, oracles, events, ledgerNotes } = data;
-  const reqRows = matrix.length > 0
-    ? matrix.map((r) => `| \`${escCell(r.reqId)}\` | \`${r.kind}\` | \`${r.status}\` | ${r.oracles.length > 0 ? r.oracles.map((o) => `\`${escCell(o.oracleId)}\`（\`${o.proofStatus}\`）`).join('、') : '无'} | ${r.proven ? '已证明' : '未证明'} |`)
-    : ['| 无 | 无 | 无 | 无 | 无 |'];
-  const unitRows = units.length > 0
-    ? units.map((u) => `| \`${escCell(u.unitId)}\` | ${u.wave} | \`${u.status}\` | R${u.retryRung} | ${u.commitSha ? `\`${escCell(u.commitSha.slice(0, 12))}\`` : '无'} | ${escCell(u.title)} |`)
-    : ['| 无 | 0 | 无 | R0 | 无 | 无 |'];
+  const reqRows = matrix.length > 0 ? matrix.map((r) => `| \`${escCell(r.reqId)}\` | \`${r.kind}\` | \`${r.status}\` | ${r.oracles.length > 0 ? r.oracles.map((o) => `\`${escCell(o.oracleId)}\`（\`${o.proofStatus}\`）`).join('、') : '无'} | ${r.proven ? '已证明' : '未证明'} |`) : ['| 无 | 无 | 无 | 无 | 无 |'];
+  const unitRows = units.length > 0 ? units.map((u) => `| \`${escCell(u.unitId)}\` | ${u.wave} | \`${u.status}\` | R${u.retryRung} | ${u.commitSha ? `\`${escCell(u.commitSha.slice(0, 12))}\`` : '无'} | ${escCell(u.title)} |`) : ['| 无 | 0 | 无 | R0 | 无 | 无 |'];
   const reqTable = ['| 需求编号 | 类型 | 状态 | 绑定 Oracle | 证明状态 |', '| --- | --- | --- | --- | --- |', ...reqRows].join('\n');
   const unitTable = ['| 单元编号 | Wave | 状态 | 重试阶梯 | 提交哈希 | 标题 |', '| --- | ---: | --- | --- | --- | --- |', ...unitRows].join('\n');
   const runId = cleanInline(run.runId), obj = cleanInline(run.currentObjective), baseSha = cleanInline(run.baseCommitSha.slice(0, 12));
-  const outcome = run.outcome ?? 'in_progress';
+  const outcome = run.outcome ?? 'in_progress', okLabel = chain.ok ? '通过' : '失败';
   const budget = run.maxBudgetUsd !== null ? `预算上限 ${run.maxBudgetUsd.toFixed(2)} USD` : '未设预算上限';
   const head = chain.ok ? `\`${chain.headHash.slice(0, 16)}\`` : `索引 ${chain.brokenAtIndex} 处断裂`;
-  const doneUnits = units.filter((u) => u.status === 'done').length;
-  const provenOracles = oracles.filter((o) => o.proofStatus === 'proven').length;
-  const debtCount = ledgerNotes.filter((n) => n.kind === 'debt' && n.status !== 'retired').length;
-  const okLabel = chain.ok ? '通过' : '失败';
-  const bullets = ledgerNotes.length > 0
-    ? ledgerNotes.map((n) => `- **${cleanInline(n.title)}**（\`${n.kind}\`，范围 \`${cleanInline(n.scopePath)}\`）：${cleanInline(n.summary)}`).join('\n')
-    : '- 本次运行未在台账中记录被否决的备选方案，沿既定计划完成执行与验证。';
+  const doneUnits = units.filter((u) => u.status === 'done').length, provenOracles = oracles.filter((o) => o.proofStatus === 'proven').length, debtCount = ledgerNotes.filter((n) => n.kind === 'debt' && n.status !== 'retired').length;
+  const bullets = ledgerNotes.length > 0 ? ledgerNotes.map((n) => `- **${cleanInline(n.title)}**（\`${n.kind}\`，范围 \`${cleanInline(n.scopePath)}\`）：${cleanInline(n.summary)}`).join('\n') : '- 本次运行未在台账中记录被否决的备选方案，沿既定计划完成执行与验证。';
   const externalMd = [
     `# BerryCode 飞行战报：${runId}`,
     `- 导出日期：${date}\n- 目标仓库：\`${cleanInline(run.workspaceRoot)}\`\n- 档位 / 状态 / 结果：Tier ${run.tier} / \`${run.state}\` / \`${outcome}\`\n- 当前目标：${obj}\n- 基线提交 / 修订 / 纪元：\`${baseSha}\` / rev ${run.objectiveRevision} / epoch ${run.workspaceTreeEpoch}\n- 事件链校验：${chain.ok ? `VALID（${events.length} 条，head=${head}）` : `BROKEN（${head}）`}\n- 预算与 Token：${run.spentUsd.toFixed(4)} USD（${budget}），累计 ${run.spentTokens} Token`,

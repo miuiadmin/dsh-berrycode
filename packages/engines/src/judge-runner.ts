@@ -239,13 +239,8 @@ export function parseMachineReport(format: ReportFormat, content: string): Machi
   return { passed: Math.max(0, (p ?? 0) - ghostFilePasses), failed: (tapNum('fail') ?? 0) + (tapNum('cancelled') ?? 0), skipped: (tapNum('skipped') ?? 0) + (tapNum('todo') ?? 0) };
 }
 /** 绑定 127.0.0.1:0 获取立即可用的动态端口。 */
-export function allocateEphemeralPort(): Promise<number> {
-  return new Promise((res, rej) => { const srv = createServer(); srv.unref(); srv.once('error', rej); srv.listen(0, '127.0.0.1', () => { const port = (srv.address() as AddressInfo).port; srv.close((e) => (e ? rej(e) : res(port))); }); });
-}
-function killGroup(pid: number | undefined): void {
-  if (!pid || pid <= 0) return;
-  for (const t of [-pid, pid]) { try { process.kill(t, 'SIGKILL'); } catch { /* ESRCH */ } }
-}
+export function allocateEphemeralPort(): Promise<number> { return new Promise((res, rej) => { const srv = createServer(); srv.unref(); srv.once('error', rej); srv.listen(0, '127.0.0.1', () => { const port = (srv.address() as AddressInfo).port; srv.close((e) => (e ? rej(e) : res(port))); }); }); }
+function killGroup(pid: number | undefined): void { if (pid && pid > 0) for (const t of [-pid, pid]) { try { process.kill(t, 'SIGKILL'); } catch { /* ESRCH */ } } }
 
 /** 以 detached: true 启动子进程并在超时/取消/退出时按 -pgid 强杀整组孤儿进程。 */
 export function spawnWithGroupKill(argv: readonly string[], opts: SpawnGroupOptions): Promise<SpawnGroupResult> {

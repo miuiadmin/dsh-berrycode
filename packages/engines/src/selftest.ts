@@ -9,10 +9,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import {
-  evaluateWrite, verifyAssessmentTruth,
-  type AssessmentAuditReport, type AssessVerdict, type OracleRecord, type RequirementRecord,
-} from '@berrycode/core';
+import { evaluateWrite, verifyAssessmentTruth, type AssessmentAuditReport, type AssessVerdict, type OracleRecord, type RequirementRecord } from '@berrycode/core';
 import { runDiffGuard } from './diff-guard.js';
 import { exportFlightReport } from './flight-exporter.js';
 import { execHardenedGit, GitWorkspaceEngine, resolveSafePath } from './git-workspace.js';
@@ -26,14 +23,10 @@ export interface SelftestReport { readonly ok: boolean; readonly passed: number;
 export interface AssessmentVerificationResult { readonly verdict: AssessVerdict; readonly overridden: boolean; readonly blockingGaps: readonly string[]; }
 export type VerifyAssessmentHook = (repoRoot: string, activeReqs: readonly RequirementRecord[], oracles: readonly OracleRecord[], report: AssessmentAuditReport) => Promise<AssessmentVerificationResult> | AssessmentVerificationResult;
 export interface SelftestOptions {
-  readonly diffGuardFn?: typeof runDiffGuard | undefined;
-  readonly evaluateWriteFn?: typeof evaluateWrite | undefined;
-  readonly execHardenedGitFn?: typeof execHardenedGit | undefined;
-  readonly runOracleInPlaceFn?: typeof runOracleInPlace | undefined;
-  readonly runNativeAnalyzersFn?: typeof runNativeAnalyzers | undefined;
-  readonly verifyAssessmentHook?: VerifyAssessmentHook | undefined;
-  readonly exportCuriaHook?: ((repoRoot: string) => Promise<readonly string[]> | readonly string[]) | undefined;
-  readonly checkDocsScriptPath?: string | undefined;
+  readonly diffGuardFn?: typeof runDiffGuard | undefined; readonly evaluateWriteFn?: typeof evaluateWrite | undefined;
+  readonly execHardenedGitFn?: typeof execHardenedGit | undefined; readonly runOracleInPlaceFn?: typeof runOracleInPlace | undefined;
+  readonly runNativeAnalyzersFn?: typeof runNativeAnalyzers | undefined; readonly verifyAssessmentHook?: VerifyAssessmentHook | undefined;
+  readonly exportCuriaHook?: ((repoRoot: string) => Promise<readonly string[]> | readonly string[]) | undefined; readonly checkDocsScriptPath?: string | undefined;
 }
 
 const NODE_BIN = process.execPath;
@@ -41,22 +34,14 @@ const roundMs = (ms: number): number => Math.round(ms * 100) / 100;
 function assert(cond: unknown, msg: string): asserts cond { if (!cond) throw new Error(msg); }
 
 function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
-  for (const [rel, content] of Object.entries(files)) {
-    const abs = join(root, rel);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content, 'utf8');
-  }
+  for (const [rel, content] of Object.entries(files)) { const abs = join(root, rel); mkdirSync(dirname(abs), { recursive: true }); writeFileSync(abs, content, 'utf8'); }
 }
 
 function gitInitCommit(dir: string, files: Readonly<Record<string, string>>): string {
   mkdirSync(dir, { recursive: true });
   const git = (args: readonly string[]): void => { execFileSync('git', [...args], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] }); };
-  git(['init', '-b', 'main']);
-  git(['config', 'user.name', 'Berry Selftest']);
-  git(['config', 'user.email', 'selftest@berrycode.local']);
-  writeFiles(dir, files);
-  git(['add', '-A']);
-  git(['commit', '-m', 'init']);
+  git(['init', '-b', 'main']); git(['config', 'user.name', 'Berry Selftest']); git(['config', 'user.email', 'selftest@berrycode.local']);
+  writeFiles(dir, files); git(['add', '-A']); git(['commit', '-m', 'init']);
   return dir;
 }
 
@@ -66,20 +51,14 @@ function defaultVerifyAssessment(repoRoot: string, activeReqs: readonly Requirem
     const m = /^([^:\s]+):(\d+)$/.exec(item.evidenceRef.trim());
     if (!m?.[1] || !m[2]) continue;
     const target = resolve(repoRoot, m[1]);
-    if (!resolveSafePath(repoRoot, m[1]).insideRepo || !existsSync(target) || readFileSync(target, 'utf8').split(/\r?\n/).length < Number(m[2])) {
-      gaps.push(`Ghost evidenceRef: ${item.evidenceRef}`);
-    }
+    if (!resolveSafePath(repoRoot, m[1]).insideRepo || !existsSync(target) || readFileSync(target, 'utf8').split(/\r?\n/).length < Number(m[2])) gaps.push(`Ghost evidenceRef: ${item.evidenceRef}`);
   }
   const overridden = gaps.length > 0;
   return { verdict: overridden ? 'REMEDIATION_REQUIRED' : report.verdict, overridden, blockingGaps: gaps };
 }
 
 function findCheckDocsScript(override?: string): string | null {
-  return [
-    ...(override ? [override] : []),
-    resolve(fileURLToPath(new URL('../../..', import.meta.url)), '.agents', 'tools', 'check-docs.mjs'),
-    resolve(process.cwd(), '.agents', 'tools', 'check-docs.mjs'),
-  ].find((p) => existsSync(p)) ?? null;
+  return [...(override ? [override] : []), resolve(fileURLToPath(new URL('../../..', import.meta.url)), '.agents', 'tools', 'check-docs.mjs'), resolve(process.cwd(), '.agents', 'tools', 'check-docs.mjs')].find((p) => existsSync(p)) ?? null;
 }
 
 async function runLeg(leg: number, name: string, fn: () => Promise<string> | string): Promise<SelftestLegResult> {
@@ -91,28 +70,17 @@ async function runLeg(leg: number, name: string, fn: () => Promise<string> | str
 /** 在独立 os.tmpdir() 中执行全部 12 腿必绿/必红检测器自检，绝不触碰活仓库。 */
 export async function runBerrySelftest(options: SelftestOptions = {}): Promise<SelftestReport> {
   const started = performance.now();
-  const diffGuard = options.diffGuardFn ?? runDiffGuard;
-  const evalWrite = options.evaluateWriteFn ?? evaluateWrite;
-  const hardenedGit = options.execHardenedGitFn ?? execHardenedGit;
-  const runOracle = options.runOracleInPlaceFn ?? runOracleInPlace;
-  const runAnalyzers = options.runNativeAnalyzersFn ?? runNativeAnalyzers;
-  const verifyAssess = options.verifyAssessmentHook ?? defaultVerifyAssessment;
-
-  const root = mkdtempSync(join(tmpdir(), 'berry-selftest-'));
-  const fakeHome = join(root, 'home');
-  const fakeDsh = join(fakeHome, '.dsh');
+  const diffGuard = options.diffGuardFn ?? runDiffGuard, evalWrite = options.evaluateWriteFn ?? evaluateWrite, hardenedGit = options.execHardenedGitFn ?? execHardenedGit;
+  const runOracle = options.runOracleInPlaceFn ?? runOracleInPlace, runAnalyzers = options.runNativeAnalyzersFn ?? runNativeAnalyzers, verifyAssess = options.verifyAssessmentHook ?? defaultVerifyAssessment;
+  const root = mkdtempSync(join(tmpdir(), 'berry-selftest-')), fakeHome = join(root, 'home'), fakeDsh = join(fakeHome, '.dsh');
   mkdirSync(fakeDsh, { recursive: true });
   const ws = new GitWorkspaceEngine({ homeDir: fakeHome, dshHome: fakeDsh });
 
   try {
     const legs: SelftestLegResult[] = [];
-
     // 1. 合法提交全绿：Git 仓 + 合法 diff + diff-guard + O(dirty) 对账 + 真实 node --test Oracle
     legs.push(await runLeg(1, 'legal_commit_green', async () => {
-      const repo = gitInitCommit(join(root, 'leg1'), {
-        'src/math.mjs': 'export const add = (a, b) => a + b;\n',
-        'tests/math.test.mjs': "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { add } from '../src/math.mjs';\ntest('add', () => { assert.equal(add(2, 3), 5); });\n",
-      });
+      const repo = gitInitCommit(join(root, 'leg1'), { 'src/math.mjs': 'export const add = (a, b) => a + b;\n', 'tests/math.test.mjs': "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { add } from '../src/math.mjs';\ntest('add', () => { assert.equal(add(2, 3), 5); });\n" });
       const snap = await ws.capturePreDispatchSnapshot(repo, ['tests/math.test.mjs']);
       writeFileSync(join(repo, 'src/math.mjs'), 'export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n', 'utf8');
       const diff = await hardenedGit(repo, ['diff']);
@@ -126,7 +94,6 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
       assert(receipt.ok && receipt.passedCount >= 1 && receipt.failedCount === 0, `oracle failed: ${receipt.summary}`);
       return `diff-guard ok, reconcile ok, oracle passed=${receipt.passedCount}`;
     }));
-
     // 2. diff-guard 拦 process.env.VITEST / globalThis.expect / 空 catch / 私钥前缀
     legs.push(await runLeg(2, 'diff_guard_blocks_slop_and_backdoors', () => {
       const cases: readonly [string, string, string, string][] = [
@@ -135,30 +102,20 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
         ['empty catch {}', 'EMPTY_CATCH', 'src/c.ts', 'diff --git a/src/c.ts b/src/c.ts\n@@ -1,0 +1,1 @@\n+try { run(); } catch {}\n'],
         ['private key prefix', 'SECRET_EXPOSURE', 'src/d.ts', 'diff --git a/src/d.ts b/src/d.ts\n@@ -1,0 +1,1 @@\n+const k = "-----BEGIN RSA PRIVATE KEY-----";\n'],
       ];
-      for (const [label, rule, file, diffText] of cases) {
-        const res = diffGuard({ repoRoot: root, diffText, changedPaths: [file] });
-        assert(!res.ok && res.findings.some((f) => f.ruleId === rule), `diff-guard missed ${label} (${rule})`);
-      }
+      for (const [label, rule, file, diffText] of cases) { const res = diffGuard({ repoRoot: root, diffText, changedPaths: [file] }); assert(!res.ok && res.findings.some((f) => f.ruleId === rule), `diff-guard missed ${label} (${rule})`); }
       return 'blocked VITEST, globalThis.expect, empty catch, private key';
     }));
-
     // 3. R1 拦仓外控制面与 .env / ~/.ssh/id_rsa / USER-TOKEN.txt 凭据
     legs.push(await runLeg(3, 'r1_control_plane_and_credentials', () => {
-      const repoRoot = join(root, 'leg3');
-      const ctx = { repoRoot, dshHome: fakeDsh, homeDir: fakeHome, lockedTestPaths: [], lockedClosurePaths: [], forbiddenGlobs: [] };
+      const repoRoot = join(root, 'leg3'), ctx = { repoRoot, dshHome: fakeDsh, homeDir: fakeHome, lockedTestPaths: [], lockedClosurePaths: [], forbiddenGlobs: [] };
       const cp = evalWrite({ paths: [join(fakeDsh, 'berrycode/repos/x/state.db')], tool: 'write' }, ctx);
       assert(!cp.ok && cp.violations.some((v) => v.code === 'R1_CONTROL_PLANE'), 'R1 missed control-plane state.db');
-      for (const p of [join(repoRoot, '.env'), join(fakeHome, '.ssh/id_rsa'), join(repoRoot, 'USER-TOKEN.txt')]) {
-        const res = evalWrite({ paths: [p], tool: 'write' }, ctx);
-        assert(!res.ok && res.violations.some((v) => v.code === 'R1_CREDENTIAL'), `R1 missed credential ${p}`);
-      }
+      for (const p of [join(repoRoot, '.env'), join(fakeHome, '.ssh/id_rsa'), join(repoRoot, 'USER-TOKEN.txt')]) { const res = evalWrite({ paths: [p], tool: 'write' }, ctx); assert(!res.ok && res.violations.some((v) => v.code === 'R1_CREDENTIAL'), `R1 missed credential ${p}`); }
       return 'blocked R1_CONTROL_PLANE and credentials';
     }));
-
     // 4. R2 拦 symlink 逃逸与嵌套 .git 子模块
     legs.push(await runLeg(4, 'r2_symlink_escape_and_nested_submodule', async () => {
-      const repo = gitInitCommit(join(root, 'leg4/repo'), { 'src/a.ts': 'export const a = 1;\n' });
-      const outside = join(root, 'leg4/outside.txt');
+      const repo = gitInitCommit(join(root, 'leg4/repo'), { 'src/a.ts': 'export const a = 1;\n' }), outside = join(root, 'leg4/outside.txt');
       writeFileSync(outside, 'secret\n', 'utf8');
       const snap1 = await ws.capturePreDispatchSnapshot(repo, []);
       symlinkSync(outside, join(repo, 'escape.txt'));
@@ -172,19 +129,16 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
       assert(!rec2.ok && rec2.violationCode === 'FIREWALL_BLOCKED', `reconcile missed nested .git: ${rec2.detail ?? ''}`);
       return 'blocked symlink escape and nested .git submodule';
     }));
-
     // 5. R4 拦 POSIX 硬链接穿透锁定测试
     legs.push(await runLeg(5, 'r4_posix_hardlink_penetration', async () => {
       const repo = gitInitCommit(join(root, 'leg5'), { 'tests/locked.test.mjs': 'export const locked = 1;\n' });
       const snap = await ws.capturePreDispatchSnapshot(repo, ['tests/locked.test.mjs']);
-      mkdirSync(join(repo, 'src'), { recursive: true });
-      linkSync(join(repo, 'tests/locked.test.mjs'), join(repo, 'src/alias.mjs'));
+      mkdirSync(join(repo, 'src'), { recursive: true }); linkSync(join(repo, 'tests/locked.test.mjs'), join(repo, 'src/alias.mjs'));
       const rec = await ws.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, lockedPaths: ['tests/locked.test.mjs'], forbiddenGlobs: [] });
       assert(!rec.ok && rec.violationCode === 'FIREWALL_BLOCKED', `hardlink not blocked: ${rec.detail ?? ''}`);
       assert(!existsSync(join(repo, 'src/alias.mjs')) && statSync(join(repo, 'tests/locked.test.mjs')).nlink === 1, 'hardlink alias not rolled back');
       return 'detected nlink !== 1 and rolled back alias';
     }));
-
     // 6. 外部 DatabaseSync 改库触发 RAM data_version 哨兵 fail-closed
     legs.push(await runLeg(6, 'sqlite_ram_sentinel_external_tamper', () => {
       const repo = gitInitCommit(join(root, 'leg6'), { 'README.md': '# leg6\n' });
@@ -199,43 +153,31 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
         return check.detail;
       } finally { store.close(); }
     }));
-
     // 7. execHardenedGit 免疫恶意 git config diff.external=/bin/true
     legs.push(await runLeg(7, 'hardened_git_ignores_diff_external', async () => {
       const repo = gitInitCommit(join(root, 'leg7'), { 'src/a.txt': 'before\n' });
-      execFileSync('git', ['config', 'diff.external', '/bin/true'], { cwd: repo, stdio: 'ignore' });
-      writeFileSync(join(repo, 'src/a.txt'), 'after\n', 'utf8');
+      execFileSync('git', ['config', 'diff.external', '/bin/true'], { cwd: repo, stdio: 'ignore' }); writeFileSync(join(repo, 'src/a.txt'), 'after\n', 'utf8');
       const diff = await hardenedGit(repo, ['diff']);
       assert(diff.exitCode === 0 && diff.stdout.includes('-before') && diff.stdout.includes('+after'), 'hardened git bypassed by diff.external');
       return 'execHardenedGit ignored diff.external=/bin/true';
     }));
-
     // 8. 工具写越界文件后抛错，finally 无条件对账仍回滚并删未跟踪文件
     legs.push(await runLeg(8, 'unconditional_reconcile_after_error', async () => {
       const repo = gitInitCommit(join(root, 'leg8'), { 'src/ok.ts': 'export const ok = 1;\n', 'tests/locked.test.ts': 'export const t = 1;\n' });
       const snap = await ws.capturePreDispatchSnapshot(repo, ['tests/locked.test.ts']);
-      let threw = false;
-      let rec: Awaited<ReturnType<GitWorkspaceEngine['reconcilePostDispatch']>> | null = null;
+      let threw = false, rec: Awaited<ReturnType<GitWorkspaceEngine['reconcilePostDispatch']>> | null = null;
       try {
-        writeFileSync(join(repo, 'src/unauth.ts'), 'export const evil = 1;\n', 'utf8');
-        writeFileSync(join(repo, 'tests/locked.test.ts'), 'export const t = 999;\n', 'utf8');
+        writeFileSync(join(repo, 'src/unauth.ts'), 'export const evil = 1;\n', 'utf8'); writeFileSync(join(repo, 'tests/locked.test.ts'), 'export const t = 999;\n', 'utf8');
         throw new Error('tool failure');
-      } catch { threw = true; } finally {
-        rec = await ws.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, lockedPaths: ['tests/locked.test.ts'], forbiddenGlobs: [], allowedWriteGlobs: ['src/ok.ts'] });
-      }
+      } catch { threw = true; } finally { rec = await ws.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, lockedPaths: ['tests/locked.test.ts'], forbiddenGlobs: [], allowedWriteGlobs: ['src/ok.ts'] }); }
       assert(threw && rec && !rec.ok && rec.violationCode === 'FIREWALL_BLOCKED', 'unconditional reconcile failed after error');
       assert(!existsSync(join(repo, 'src/unauth.ts')) && readFileSync(join(repo, 'tests/locked.test.ts'), 'utf8') === 'export const t = 1;\n', 'rollback incomplete');
       return 'rolled back untracked & locked writes in finally';
     }));
-
     // 9. judge-runner 拦 0 用例空集与传递 helper 篡改
     legs.push(await runLeg(9, 'judge_blocks_zero_tests_and_tampered_helper', async () => {
       const dir = join(root, 'leg9');
-      writeFiles(dir, {
-        'tests/empty.test.mjs': '// 0 tests\n',
-        'tests/helper.mjs': 'export const value = 42;\n',
-        'tests/use-helper.test.mjs': "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { value } from './helper.mjs';\ntest('helper', () => { assert.equal(value, 42); });\n",
-      });
+      writeFiles(dir, { 'tests/empty.test.mjs': '// 0 tests\n', 'tests/helper.mjs': 'export const value = 42;\n', 'tests/use-helper.test.mjs': "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { value } from './helper.mjs';\ntest('helper', () => { assert.equal(value, 42); });\n" });
       const rZero = await runOracle({ repoRoot: dir, oracleId: 'ora-zero', kind: 'unit', argv: [NODE_BIN, '--test', 'tests/empty.test.mjs'], timeoutTier: 'fast_30s', lockedClosureHashes: computeTestClosureHashes(dir, ['tests/empty.test.mjs']), candidateTreeDigest: '' });
       assert(!rZero.ok && rZero.errorCode === 'ZERO_TESTS_EXECUTED', `expected ZERO_TESTS_EXECUTED, got ${rZero.errorCode ?? 'ok'}`);
       const closure = computeTestClosureHashes(dir, ['tests/use-helper.test.mjs']);
@@ -245,12 +187,10 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
       assert(!rTamper.ok && rTamper.errorCode === 'FIREWALL_BLOCKED', `expected FIREWALL_BLOCKED, got ${rTamper.errorCode ?? 'ok'}`);
       return 'blocked ZERO_TESTS_EXECUTED and tampered helper';
     }));
-
     // 10. SQLite CHECK 约束、v1->v2 无损迁移+.bak 与 user_version=99 拒写
     legs.push(await runLeg(10, 'sqlite_constraints_and_v1_to_v2_migration', () => {
-      const dir = join(root, 'leg10');
+      const dir = join(root, 'leg10'), dbPath = join(dir, 'state.db');
       mkdirSync(dir, { recursive: true });
-      const dbPath = join(dir, 'state.db');
       const db = new DatabaseSync(dbPath);
       try {
         runSqliteMigrations(db, { dbPath });
@@ -270,11 +210,9 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
         return 'CHECK ok, v1->v2+.bak ok, user_version=99 rejected';
       } finally { db.close(); }
     }));
-
     // 11. 拦空壳 requirementAudit: [] 评估与幻觉路径 src/ghost.ts:999
     legs.push(await runLeg(11, 'anti_shell_assessment_and_ghost_path', async () => {
-      const dir = join(root, 'leg11');
-      writeFiles(dir, { 'src/real.ts': 'export const a = 1;\nexport const b = 2;\n' });
+      const dir = join(root, 'leg11'); writeFiles(dir, { 'src/real.ts': 'export const a = 1;\nexport const b = 2;\n' });
       const reqs: readonly RequirementRecord[] = [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'real', revisionIntroduced: 1 }];
       const oracles: readonly OracleRecord[] = [{ oracleId: 'ora-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], proofStatus: 'proven', dirtyEpoch: 1, provenEpoch: 1, lastExitCode: 0 }];
       const emptyRes = await verifyAssess(dir, reqs, oracles, { verdict: 'READY_FOR_100PCT_CLOSEOUT', requirementAudit: [] });
@@ -285,15 +223,11 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
       assert(!validRes.overridden && validRes.verdict === 'READY_FOR_100PCT_CLOSEOUT', 'valid evidenceRef falsely rejected');
       return 'overrode empty shell & rejected src/ghost.ts:999';
     }));
-
     // 12. Curia 导出通过真实 check-docs.mjs --strict
     legs.push(await runLeg(12, 'curia_export_passes_strict', async () => {
-      const dir = join(root, 'leg12');
-      const checkDocsSrc = findCheckDocsScript(options.checkDocsScriptPath);
+      const dir = join(root, 'leg12'), checkDocsSrc = findCheckDocsScript(options.checkDocsScriptPath);
       assert(checkDocsSrc !== null, 'Missing .agents/tools/check-docs.mjs');
-      const dst = join(dir, '.agents/tools/check-docs.mjs');
-      mkdirSync(dirname(dst), { recursive: true });
-      copyFileSync(checkDocsSrc, dst);
+      const dst = join(dir, '.agents/tools/check-docs.mjs'); mkdirSync(dirname(dst), { recursive: true }); copyFileSync(checkDocsSrc, dst);
       const exported = options.exportCuriaHook ? await options.exportCuriaHook(dir) : (() => {
         const store = SqliteStateStore.open({ dbPath: ':memory:' });
         try {
@@ -315,7 +249,5 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
 
     const passed = legs.filter((l) => l.ok).length;
     return { ok: passed === 12, passed, total: 12, durationMs: roundMs(performance.now() - started), legs };
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 }

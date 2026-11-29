@@ -70,15 +70,12 @@ const nonEmpty = (v: unknown): string | null => (typeof v === 'string' && v.trim
 const isRealDshExec = (exec: DshToolExecution): boolean => typeof exec.token === 'symbol' || Boolean(exec.agent?.session);
 const block = (reason: string, code: BerryErrorCode, extra?: Record<string, unknown>, strict = false): NonNullable<DshToolGuardDecision> => {
   const info: Record<string, unknown> = { name: 'BerrycodeFirewallError', code, ...(reason ? { reason } : {}) };
-  if (extra) {
-    if (!strict) Object.assign(info, extra);
-    else for (const [k, v] of Object.entries(extra)) if (k !== 'name' && k !== 'code' && k !== 'reason' && v !== undefined) Object.defineProperty(info, k, { value: v, enumerable: false, configurable: true });
-  }
+  if (!strict && extra) Object.assign(info, extra);
   return { reason, info };
 };
-const makeToolFailure = (text: string, code: BerryErrorCode): DshToolResult => ({
+const makeToolFailure = (text: string, code: BerryErrorCode, strict = false): DshToolResult => ({
   isError: true,
-  content: Object.defineProperty([{ type: 'text' as const, text }], 'toString', { value: () => text, configurable: true }),
+  content: strict ? [{ type: 'text' as const, text }] : text,
   error: { message: text, info: { name: 'BerrycodeFirewallError', code } },
 });
 const extractResultText = (c: unknown): string => typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b): b is { type?: unknown; text?: unknown } => typeof b === 'object' && b !== null && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string').map((b) => b.text as string).join('\n') : '';
@@ -261,7 +258,7 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
   if (deps.state.ablated || READ_ONLY_TOOL_ALLOWLIST.has(exec.name) || HOST_INTERNAL_TOOLS.has(exec.name)) return next();
   const policy = loadActiveRunPolicy(deps, exec);
   if (!policy) return next();
-  if (policy.tampered) return makeToolFailure(`[CONTROL_PLANE_TAMPERED] ${policy.tampered}`, 'CONTROL_PLANE_TAMPERED');
+  if (policy.tampered) return makeToolFailure(`[CONTROL_PLANE_TAMPERED] ${policy.tampered}`, 'CONTROL_PLANE_TAMPERED', isRealDshExec(exec));
   if (exec.arguments?.run_in_background === true) trackBgWriter(deps.state, policy.runId, `bg:${execIdStr(exec)}`);
   const snapshots = deps.dispatchedSnapshots ?? new Map<string | symbol, PreDispatchSnapshot>();
   const allLockedPaths = [...new Set([...policy.lockedTestPaths, ...policy.lockedClosurePaths])];
@@ -295,7 +292,7 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
   if (didThrow) throw thrown;
   if (!postErr) return result as DshToolResult;
   const prevErr = result?.isError ? extractResultText(result.content) : '';
-  return makeToolFailure(prevErr ? `${postErr}\n${prevErr}` : postErr, postCode);
+  return makeToolFailure(prevErr ? `${postErr}\n${prevErr}` : postErr, postCode, isRealDshExec(exec));
 }
 function resolveChildRootSession(ctx: DshContext, state: BerrycodeRuntimeState, child: DshAgent): string | null {
   const parentId = dshAgentParentId(child);

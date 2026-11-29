@@ -75,9 +75,8 @@ function extractExportEntries(fileContent: string): readonly ExportEntry[] {
 export function extractPublicExports(fileContent: string): readonly string[] { return extractExportEntries(fileContent).map((e) => e.sig); }
 
 function resolveCuriaEndpoint(root: string, startAbs: string): { readonly abs: string; readonly type: string; readonly version: string | null } | null {
-  const realRoot = realRootOf(root);
+  const realRoot = realRootOf(root), seen = new Set<string>();
   let cur = startAbs;
-  const seen = new Set<string>();
   for (let hop = 0; hop < 16; hop += 1) {
     const abs = realInside(realRoot, path.resolve(cur));
     if (!abs || seen.has(abs)) return null;
@@ -108,16 +107,14 @@ export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): r
     ...listDir(path.join(root, '.agents', 'plans')).filter((e) => e.isDirectory()).map((e) => path.join(root, '.agents', 'plans', e.name, 'design.md')).filter((p) => fs.existsSync(p)),
   ];
   for (const abs of candidates) {
-    const res = resolveCuriaEndpoint(root, abs);
-    if (!res) continue;
+    const res = resolveCuriaEndpoint(root, abs); if (!res) continue;
     const rel = normalizePosixPath(path.relative(root, res.abs));
     if (!active.has(rel)) active.set(rel, `${rel} (${res.type}${res.version ? ` v${res.version.replace(/^v/i, '')}` : ''})`);
     if (active.size >= maxPointers) break;
   }
   for (const entry of listDir(path.join(root, '.berrycode', 'specs')).filter((e) => e.isFile() && e.name.endsWith('.md'))) {
     if (active.size >= maxPointers) break;
-    const abs = realInside(root, path.join(root, '.berrycode', 'specs', entry.name));
-    if (!abs) continue;
+    const abs = realInside(root, path.join(root, '.berrycode', 'specs', entry.name)); if (!abs) continue;
     const rel = normalizePosixPath(path.relative(root, abs));
     if (!active.has(rel)) active.set(rel, `${rel} (opt-in spec)`);
   }
@@ -125,8 +122,7 @@ export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): r
 }
 
 export class ContextPrewarmerEngine implements ContextPrewarmerPort {
-  readonly #store: SqliteStateStore;
-  readonly #workspaceRoot: string;
+  readonly #store: SqliteStateStore; readonly #workspaceRoot: string;
   constructor(options: ContextPrewarmerOptions) { this.#store = options.store; this.#workspaceRoot = options.workspaceRoot; }
 
   recordGreenExports(repoRoot: string, changedPaths: readonly string[]): readonly string[] {

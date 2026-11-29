@@ -91,14 +91,15 @@ export function verifyAttestationEnvelope(input: VerifyAttestationInput): Attest
 }
 
 async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: { readonly prefix: string; readonly script: string; readonly meta: { readonly name: string; readonly description: string }; readonly args: Record<string, unknown>; readonly cwd: string; readonly agent?: DshAgent; readonly fallbackRoles: readonly { readonly name: string; readonly description: string; readonly prompt: string }[]; readonly mergeFallback: (parts: readonly Record<string, unknown>[]) => Record<string, unknown> }) {
-  const spawned = new Set<string>(), baseCounts = new Map<string, number>(), seenCalls = new Set<string>(), callNames = new Map<string, string>(), extraIds: string[] = [];
+  const spawned = new Set<string>(), spawnedSids = new Set<string>(), baseCounts = new Map<string, number>(), seenCalls = new Set<string>(), callNames = new Map<string, string>(), extraIds: string[] = [];
+  const specSid = dshAgentSessionId(spec.agent);
   let eventReadOnlyCalls = 0, readOnlyViolations = 0, explicitStarted: number | undefined, raw: Record<string, unknown> = {}, error: string | null = null;
   const offAgent = ctx.on?.('agent/created', (raw: DshAgentEventArg) => {
     const child = unwrapDshAgent(raw);
     if (!child?.id || child.id === spec.agent?.id) return;
-    const childSid = dshAgentSessionId(child), specSid = dshAgentSessionId(spec.agent);
+    const childSid = dshAgentSessionId(child);
     spawned.add(child.id); baseCounts.set(child.id, deps.meter?.getReadOnlyToolCount(child.id) ?? 0); deps.state.childPolicies.set(child.id, 'readonly');
-    if (childSid) { deps.state.childPolicies.set(childSid, 'readonly'); deps.state.childAgentToSession.set(child.id, childSid); }
+    if (childSid) { spawnedSids.add(childSid); deps.state.childPolicies.set(childSid, 'readonly'); deps.state.childAgentToSession.set(child.id, childSid); }
     if (specSid) { deps.state.childToRootSession.set(child.id, specSid); if (childSid) deps.state.childToRootSession.set(childSid, specSid); }
   });
   const offEv = ctx.on?.('session/event', (first: DshSessionEvent, second?: DshSessionEvent) => {
@@ -108,7 +109,7 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: {
     if (rawEv.type === 'firewall/violation') { readOnlyViolations += 1; return; }
     if (!TOOL_EVENTS.has(rawEv.type)) return;
     const aid = (isPair ? asStr((first as unknown as { readonly id?: unknown })?.id) : '') || asStr(rawEv.agentId) || asStr(data?.agentId);
-    if (aid && spec.agent?.id && aid === spec.agent.id) return;
+    if (aid && ((spec.agent?.id && aid === spec.agent.id) || (specSid && aid === specSid))) return;
     if (rawEv.type === 'tool/call') {
       const cid = asStr(data?.callId) || asStr(data?.toolCallId), nm = (asStr(rawEv.toolName) || asStr(data?.toolName) || asStr(data?.name)).toLowerCase();
       if (cid && nm) callNames.set(cid, nm);
@@ -120,7 +121,7 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: {
     if (rawEv.type === 'tool/result' && cid) callNames.delete(cid);
     if (asStr(errObj.code) === 'FIREWALL_BLOCKED' || (rawEv.status === 'denied' && data?.policy === 'readonly')) { readOnlyViolations += 1; return; }
     if (!tool) return;
-    if (!READ_ONLY_AUDIT_TOOLS.has(tool)) { if (!aid || spawned.size === 0 || spawned.has(aid)) readOnlyViolations += 1; return; }
+    if (!READ_ONLY_AUDIT_TOOLS.has(tool)) { if (!aid || spawned.size === 0 || spawned.has(aid) || spawnedSids.has(aid)) readOnlyViolations += 1; return; }
     if (rawEv.status === 'denied' || rawEv.status === 'error' || data?.isError === true || msg.isError === true || Boolean(data?.error)) return;
     if (cid) { const k = `${aid}:${cid}`; if (seenCalls.has(k)) return; seenCalls.add(k); }
     eventReadOnlyCalls += 1;
@@ -144,7 +145,7 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: {
         const isReal = Boolean(spec.agent?.session), parentDepth = spec.agent?.session?.header?.delegationDepth ?? 0, ac = new AbortController();
         const settled = await Promise.allSettled(spec.fallbackRoles.map(async (r) => {
           const act = await sub.startActivation!(isReal
-            ? { provider: 'spawn', label: r.description, name: r.name, prompt: [{ type: 'text', text: r.prompt }], cwd: spec.cwd, parent: spec.agent!, signal: ac.signal, delivery: 'caller', maxDepth: parentDepth + 1 }
+            ? { provider: 'spawn', label: r.description, prompt: [{ type: 'text', text: r.prompt }], cwd: spec.cwd, parent: spec.agent!, signal: ac.signal, delivery: 'caller', maxDepth: parentDepth + 1 }
             : { ...(spec.agent ? { parent: spec.agent } : {}), name: r.name, description: r.description, prompt: r.prompt, cwd: spec.cwd, maxDepth: 0, readOnly: true });
           if (act == null) return null;
           const rec = asRec(act), id = asStr(rec.childId) || asStr(rec.agentId) || asStr(rec.id);

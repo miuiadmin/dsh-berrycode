@@ -73,8 +73,8 @@ export async function releaseRunGoal(ctx: DshContext, agent: DshAgent | undefine
     if (isReal) {
       if (!agent) return false;
       const live = goals.get ? await goals.get(agent) : null, liveRec = typeof live === 'object' && live !== null ? (live as Record<string, unknown>) : null;
-      const ref = extractGoalRef(live) ?? runGoals.get(runId);
-      if (ref && typeof goals.pause === 'function' && (liveRec?.status === undefined || liveRec.status === 'active')) await goals.pause(agent, { id: ref.goalId, revision: ref.revision ?? 1 });
+      const ref = extractGoalRef(live) ?? runGoals.get(runId), phase = liveRec?.phase ?? liveRec?.status;
+      if (ref && typeof goals.pause === 'function' && (phase === undefined || phase === 'active')) await goals.pause(agent, { id: ref.goalId, revision: ref.revision ?? 1 });
       else if (typeof goals.disarm === 'function') await goals.disarm(agent);
       else return false;
       runGoals.delete(runId); return true;

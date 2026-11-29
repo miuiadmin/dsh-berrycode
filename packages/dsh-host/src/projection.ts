@@ -32,7 +32,7 @@ interface SessionProjectionsRuntime {
   }) => Promise<DshDisposable | { readonly dispose?: () => void | Promise<void> }> | DshDisposable | { readonly dispose?: () => void | Promise<void> };
   readonly appendPluginRecord?: (session: unknown, kind: string, payload: Readonly<RunProjectionSummary> | null) => Promise<void> | void;
 }
-const getProjectionsService = (ctx: DshContext): SessionProjectionsRuntime | undefined => ctx.get?.<SessionProjectionsRuntime>('sessionProjections') ?? (ctx.sessionProjections as unknown as SessionProjectionsRuntime | undefined);
+const getProjectionsService = (ctx: DshContext): SessionProjectionsRuntime | undefined => (typeof ctx.get === 'function' ? ctx.get<SessionProjectionsRuntime>('sessionProjections') : (ctx.sessionProjections as unknown as SessionProjectionsRuntime | undefined));
 const visibleProjection = (s: Readonly<RunProjectionSummary> | null | undefined): Readonly<RunProjectionSummary> | null => (!s || s.tier <= 1 || s.state === 'IDLE' ? null : s);
 function resolveSessionId(session: unknown): string | null {
   if (typeof session === 'string' && session.length > 0) return session;
@@ -96,7 +96,7 @@ export async function emitProjectionUpdate(ctx: DshContext, sessionId: string, s
   const payload = clean === null ? null : (JSON.parse(JSON.stringify(clean)) as Readonly<RunProjectionSummary>);
   const svc = getProjectionsService(ctx);
   if (svc?.appendPluginRecord) { try { await svc.appendPluginRecord(sessionId, BERRYCODE_PROJECTION_ID, payload); return true; } catch { return false; } }
-  const agents = ctx.get?.('agents') ?? ctx.agents;
+  const agents = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents;
   const sess = (agents?.get?.(sessionId) ?? agents?.bySession?.(sessionId))?.session;
   const writer = appendRecord ?? (sess ? await loadAppendPluginRecord() : null);
   if (sess && writer) { try { await writer(sess, BERRYCODE_PROJECTION_EVENT_TYPE, payload); return true; } catch { return false; } }

@@ -951,10 +951,11 @@ describe('Suite 3: Real DSH 0.2.2-rc.5 Hook & Event Payload Compatibility (Built
       agent: grandchildRo,
       arguments: { file_path: join(repoDir, 'src', 'app.ts') },
       cwd: repoDir,
-    })) as { readonly kind?: string; readonly info?: { readonly code?: string; readonly policy?: string } } | undefined;
+    })) as { readonly kind?: string; readonly reason?: string; readonly info?: { readonly name?: string; readonly code?: string; readonly reason?: string } } | undefined;
     expect(roDeny?.kind).toBe('deny');
+    expect(roDeny?.reason).toContain('Read-only subagent');
     expect(roDeny?.info?.code).toBe('FIREWALL_BLOCKED');
-    expect(roDeny?.info?.policy).toBe('readonly');
+    expect(Reflect.ownKeys(roDeny!.info!).sort()).toEqual(['code', 'name', 'reason']);
 
     // 6) workflow-assess-gate.ts rc.5 compatibility: wrapped `{ agent }` auditors + nested `session.id`
     const preflightRes = await hostMod.runHostPreflightWorkflow(
@@ -1509,5 +1510,251 @@ describe('Suite 5: Real DSH 0.2.2-rc.5 Strict Contract Regressions (Tools/Host/H
     assessBtn!.props!.onClick!();
     expect(drafts).toEqual(['/berry assess']);
     expect(submits).toBe(1);
+  });
+
+  it('covers W56-01..W56-06 real DSH 0.2.2-rc.5 snapshotJsonValue serialization, Cordis proxy, wrapped chunk usage, GoalView phase, and subagent name reuse', async () => {
+    const hostMod = (await import(`${pathToFileURL(HOST_BUNDLE_PATH).href}?w56=${Date.now()}`)) as Record<string, unknown>;
+    const evaluateToolGuard = hostMod.evaluateToolGuard as (exec: Record<string, unknown>, deps: Record<string, unknown>) => { reason?: string; info?: Record<string, unknown> } | undefined;
+    const evaluateToolPreExecute = hostMod.evaluateToolPreExecute as (exec: Record<string, unknown>, deps: Record<string, unknown>) => Promise<{ kind?: string; reason?: string; info?: Record<string, unknown> } | undefined>;
+    const wrapToolExecution = hostMod.wrapToolExecution as (exec: Record<string, unknown>, next: () => Promise<Record<string, unknown>>, deps: Record<string, unknown>) => Promise<{ isError?: boolean; content?: unknown; error?: { message: string; info: Record<string, unknown> } }>;
+    const emitProjectionUpdate = hostMod.emitProjectionUpdate as (ctx: Record<string, unknown>, sid: string, summary: unknown, append?: (s: unknown, t: string, d: unknown) => void) => Promise<boolean>;
+    const attachSessionEventMeter = hostMod.attachSessionEventMeter as (ctx: Record<string, unknown>, opts: Record<string, unknown>) => { getUsage: (r: string) => { uncachedInput: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number }; dispose: () => void };
+    const releaseRunGoal = hostMod.releaseRunGoal as (ctx: Record<string, unknown>, agent: Record<string, unknown> | undefined, runId: string) => Promise<boolean>;
+    const runHostAssessmentWorkflow = hostMod.runHostAssessmentWorkflow as (ctx: Record<string, unknown>, deps: Record<string, unknown>, input: Record<string, unknown>) => Promise<{ ok: boolean; errorCode?: string; envelope?: { agentsStarted: number; readOnlyToolCalls: number } }>;
+    const runHostPreflightWorkflow = hostMod.runHostPreflightWorkflow as (ctx: Record<string, unknown>, deps: Record<string, unknown>, input: Record<string, unknown>) => Promise<{ ok: boolean; errorCode?: string; agentsStarted: number }>;
+    const BerrycodeRuntimeStateCtor = hostMod.BerrycodeRuntimeState as new () => {
+      stores: Map<string, unknown>;
+      childPolicies: Map<string, string>;
+      latchSessionRun: (s: string, r: string, w: string, t: number) => void;
+      disposeAllStores: () => void;
+    };
+
+    // Exact mirror of real DSH @deepseek-ai/dsh-util-values snapshotJsonValue() contract
+    const assertSnapshotJsonValue = (val: unknown): void => {
+      if (val === null || typeof val === 'string' || typeof val === 'boolean') return;
+      if (typeof val === 'number') {
+        if (!Number.isFinite(val)) throw new TypeError('tool result must be losslessly JSON-serializable');
+        return;
+      }
+      if (Array.isArray(val)) {
+        if (Reflect.ownKeys(val).length !== val.length + 1) {
+          throw new TypeError('tool result must be losslessly JSON-serializable');
+        }
+        for (const item of val) assertSnapshotJsonValue(item);
+        return;
+      }
+      if (typeof val === 'object') {
+        for (const key of Reflect.ownKeys(val)) {
+          if (typeof key !== 'string') throw new TypeError('tool result must be losslessly JSON-serializable');
+          const desc = Object.getOwnPropertyDescriptor(val, key);
+          if (!desc?.enumerable) throw new TypeError('tool result must be losslessly JSON-serializable');
+          assertSnapshotJsonValue((val as Record<string, unknown>)[key]);
+        }
+        return;
+      }
+      throw new TypeError('tool result must be losslessly JSON-serializable');
+    };
+
+    const workDir = makeTempDir('berry-w56-');
+    const repoDir = initTempGitRepo(workDir, 'repo');
+    const state = new BerrycodeRuntimeStateCtor();
+    const { SqliteStateStore } = await import('../packages/engines/src/index.js');
+    const store = SqliteStateStore.open({ dbPath: ':memory:' });
+    state.stores.set(repoDir, store);
+    state.latchSessionRun('s-w56', 'r-w56', repoDir, 3);
+    store.createRun({ runId: 'r-w56', workspaceRoot: repoDir, ownerSessionId: 's-w56', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'EXECUTING', originalObjective: 'W56 regressions', baseCommitSha: '0'.repeat(40) });
+    cleanups.push(() => state.disposeAllStores());
+
+    const realAgent = { id: 's-w56', session: { id: 's-w56', header: { cwd: repoDir, delegationDepth: 0 } } };
+    const symTok = Symbol('dsh.tool.execution');
+
+    // W56-01: real DSH denials (tools.guard & tools/pre-execute) carry ONLY plain enumerable JSON keys (no non-enumerable ownKeys)
+    state.childPolicies.set('s-w56-ro', 'readonly');
+    const roGuard = evaluateToolGuard(
+      { token: symTok, callId: 'w56-ro', name: 'write', arguments: { file_path: 'src/app.ts' }, agent: { id: 's-w56-ro', session: { id: 's-w56-ro', header: { cwd: repoDir } } } },
+      { state, gitEngine: {} },
+    );
+    expect(roGuard).toBeDefined();
+    expect(Reflect.ownKeys(roGuard!.info!).sort()).toEqual(['code', 'name', 'reason']);
+    expect(() => assertSnapshotJsonValue(roGuard!.info)).not.toThrow();
+
+    const r1Pre = await evaluateToolPreExecute(
+      { token: symTok, callId: 'w56-r1', name: 'write', arguments: { file_path: '.env' }, agent: realAgent },
+      { state, gitEngine: {} },
+    );
+    expect(r1Pre?.kind).toBe('deny');
+    expect(Reflect.ownKeys(r1Pre!.info!).sort()).toEqual(['code', 'name', 'reason']);
+    expect(() => assertSnapshotJsonValue(r1Pre!.info)).not.toThrow();
+
+    const extPre = await evaluateToolPreExecute(
+      { token: symTok, callId: 'w56-ext', name: 'write', arguments: { file_path: 'src/app.ts' }, agent: realAgent },
+      { state, service: { getGuards: () => [{ id: 'custom-w56', evaluate: () => ({ ok: false, violations: [{ code: 'R2_NON_GOAL', path: 'src/app.ts', detail: 'blocked by ext' }] }) }] }, gitEngine: {} },
+    );
+    expect(extPre?.kind).toBe('deny');
+    expect(Reflect.ownKeys(extPre!.info!).sort()).toEqual(['code', 'name', 'reason']);
+    expect(() => assertSnapshotJsonValue(extPre!.info)).not.toThrow();
+
+    // W56-02: real DSH wrapToolExecution failures (rollback & CONTROL_PLANE_TAMPERED) return plain undecorated ContentBlock[] (no own 'toString')
+    const rbFail = await wrapToolExecution(
+      { token: symTok, callId: 'w56-rb', name: 'bash', arguments: { command: 'touch bad' }, agent: realAgent },
+      async () => ({ isError: false, content: [{ type: 'text', text: 'ok' }] }),
+      {
+        state,
+        gitEngine: {
+          capturePreDispatchSnapshot: async () => ({ tracked: new Map(), untracked: new Set(), locked: new Map() }),
+          reconcilePostDispatch: async () => ({ ok: false, controlPlaneTampered: false, violationCode: 'R4_LOCKED_TEST', detail: 'locked test tampered', rolledBackPaths: ['tests/a.test.ts'], changedPaths: [] }),
+        },
+      },
+    );
+    expect(rbFail.isError).toBe(true);
+    expect(Array.isArray(rbFail.content)).toBe(true);
+    expect(Reflect.ownKeys(rbFail.content as unknown[])).toEqual(['0', 'length']);
+    expect(() => assertSnapshotJsonValue(rbFail)).not.toThrow();
+
+    const cpFail = await wrapToolExecution(
+      { token: symTok, callId: 'w56-cp', name: 'bash', arguments: { command: 'git config x y' }, agent: realAgent },
+      async () => ({ isError: false, content: [{ type: 'text', text: 'ok' }] }),
+      {
+        state,
+        gitEngine: {
+          capturePreDispatchSnapshot: async () => ({ tracked: new Map(), untracked: new Set(), locked: new Map() }),
+          reconcilePostDispatch: async () => ({ ok: false, controlPlaneTampered: true, detail: 'git config mutated', rolledBackPaths: [], changedPaths: [] }),
+        },
+      },
+    );
+    expect(cpFail.isError).toBe(true);
+    expect(cpFail.error?.info?.code).toBe('CONTROL_PLANE_TAMPERED');
+    expect(Reflect.ownKeys(cpFail.content as unknown[])).toEqual(['0', 'length']);
+    expect(() => assertSnapshotJsonValue(cpFail)).not.toThrow();
+
+    // W56-03: strict Cordis proxy throws on direct ctx.sessionProjections / ctx.agents when uninjected; emitProjectionUpdate uses ctx.get() without falling through ??
+    const appended: Array<{ session: unknown; type: string; data: unknown }> = [];
+    const strictHeadlessCtx = new Proxy(
+      {
+        get: (k: string) => (k === 'agents' ? { get: (id: string) => (id === 's-w56' ? realAgent : undefined) } : undefined),
+      },
+      {
+        get(t, p, r) {
+          if (p === 'sessionProjections' || p === 'agents') throw new Error(`cannot get property "${String(p)}" without inject`);
+          return Reflect.get(t, p, r);
+        },
+      },
+    );
+    const sampleSummary = { runId: 'r-w56', tier: 3, state: 'EXECUTING', objectiveRevision: 1, workspaceTreeEpoch: 1, provenReqs: 0, totalReqs: 1, staleOracles: 0 };
+    await expect(
+      emitProjectionUpdate(strictHeadlessCtx as Record<string, unknown>, 's-w56', sampleSummary, (s, t, d) => { appended.push({ session: s, type: t, data: d }); }),
+    ).resolves.toBe(true);
+    expect(appended).toEqual([{ session: realAgent.session, type: 'plugin:dsh-berrycode/projection', data: sampleSummary }]);
+
+    const strictNoAgentsCtx = new Proxy(
+      { get: () => undefined },
+      {
+        get(t, p, r) {
+          if (p === 'sessionProjections' || p === 'agents') throw new Error(`cannot get property "${String(p)}" without inject`);
+          return Reflect.get(t, p, r);
+        },
+      },
+    );
+    await expect(emitProjectionUpdate(strictNoAgentsCtx as Record<string, unknown>, 's-w56', sampleSummary)).resolves.toBe(false);
+
+    // W56-04: real DSH assistant/attempt data.stream wraps StreamChunk in { type: 'chunk', time, chunk: { type: 'usage', usage } }
+    const capListeners = new Map<string, Array<(...a: unknown[]) => unknown>>();
+    const capCtx = {
+      get: () => undefined,
+      on: (ev: string, fn: (...a: unknown[]) => unknown) => { const l = capListeners.get(ev) ?? []; l.push(fn); capListeners.set(ev, l); return () => {}; },
+    };
+    const meter = attachSessionEventMeter(capCtx, { resolveRunId: (sid: string) => (sid === 's-w56' ? 'r-w56' : null) });
+    for (const fn of capListeners.get('session/event') ?? []) {
+      fn(
+        { id: 's-w56' },
+        {
+          type: 'assistant/attempt',
+          data: {
+            attemptId: 'att-w56-1',
+            stream: [
+              { type: 'chunk', time: 100, chunk: { type: 'text', text: 'aborted attempt' } },
+              { type: 'chunk', time: 101, chunk: { type: 'usage', usage: { inputTokens: 200, outputTokens: 50, cacheReadTokens: 25, cacheWriteTokens: 10 } } },
+            ],
+          },
+        },
+      );
+    }
+    expect(meter.getUsage('r-w56')).toMatchObject({ uncachedInput: 200, output: 50, cacheRead: 25, cacheWrite: 10, totalTokens: 285 });
+    meter.dispose();
+
+    // W56-05: real DSH GoalView exposes `phase` (not `status`); non-active phases skip goals.pause() and call goals.disarm()
+    for (const phase of ['paused', 'blocked', 'complete'] as const) {
+      const disarmed: unknown[] = [];
+      let pauseCalled = false;
+      const phaseCtx = {
+        get: (k: string) => (k === 'goals' ? {
+          get: () => ({ id: `g-${phase}`, revision: 4, phase }),
+          pause: () => { pauseCalled = true; throw new Error(`GoalError: cannot pause in phase ${phase}`); },
+          disarm: (a: unknown) => { disarmed.push(a); },
+        } : undefined),
+      };
+      expect(await releaseRunGoal(phaseCtx, realAgent, `r-w56-${phase}`)).toBe(true);
+      expect(pauseCalled).toBe(false);
+      expect(disarmed).toEqual([realAgent]);
+    }
+    const pausedRefs: unknown[] = [];
+    const activePhaseCtx = {
+      get: (k: string) => (k === 'goals' ? {
+        get: () => ({ id: 'g-active', revision: 2, phase: 'active' }),
+        pause: (_a: unknown, ref: unknown) => { pausedRefs.push(ref); },
+        disarm: () => {},
+      } : undefined),
+    };
+    expect(await releaseRunGoal(activePhaseCtx, realAgent, 'r-w56-active')).toBe(true);
+    expect(pausedRefs).toEqual([{ id: 'g-active', revision: 2 }]);
+
+    // W56-06: real DSH SiblingNameReservations rejects duplicate child names across repeated fallback assessments/preflights
+    const reservedNames = new Set<string>();
+    let autoSeq = 0;
+    const seenSpecs: Record<string, unknown>[] = [];
+    const subListeners = new Map<string, Array<(...a: unknown[]) => unknown>>();
+    const subCtx = {
+      get: (k: string) => (k === 'subagents' ? {
+        startActivation: async (spec: Record<string, unknown>) => {
+          seenSpecs.push(spec);
+          const assignedName = typeof spec.name === 'string' ? spec.name : `agent-${++autoSeq}`;
+          if (reservedNames.has(assignedName)) throw new Error('DUPLICATE_AGENT_NAME');
+          reservedNames.add(assignedName);
+          for (const fn of subListeners.get('session/event') ?? []) {
+            fn({ id: assignedName }, { type: 'tool/call', data: { callId: `c-${assignedName}`, name: 'read' } });
+            fn({ id: assignedName }, { type: 'tool/result', data: { message: { toolCallId: `c-${assignedName}`, isError: false, content: [] } } });
+          }
+          const isPre = String(spec.label ?? '').startsWith('Preflight');
+          const body = isPre
+            ? { codebaseSummary: 'ok', candidateRequirements: [], autoResolvedDecisions: [], blockingQuestions: [] }
+            : { verdict: 'CONTINUE', requirementAudit: [] };
+          return {
+            childId: assignedName,
+            result: Promise.resolve({ output: [{ type: 'text', text: JSON.stringify(body) }] }),
+            dispose: () => {},
+          };
+        },
+      } : undefined),
+      on: (ev: string, fn: (...a: unknown[]) => unknown) => { const l = subListeners.get(ev) ?? []; l.push(fn); subListeners.set(ev, l); return () => {}; },
+    };
+    const pre1 = await runHostPreflightWorkflow(subCtx, { state }, { runId: 'r-w56', workspaceRoot: repoDir, agent: realAgent });
+    const pre2 = await runHostPreflightWorkflow(subCtx, { state }, { runId: 'r-w56', workspaceRoot: repoDir, agent: realAgent });
+    expect(pre1.ok).toBe(true);
+    expect(pre2.ok).toBe(true);
+    expect(pre1.agentsStarted).toBe(3);
+    expect(pre2.agentsStarted).toBe(3);
+
+    const ass1 = await runHostAssessmentWorkflow(subCtx, { state }, { runId: 'r-w56', workspaceRoot: repoDir, checkpoint: 'manual', agent: realAgent });
+    const ass2 = await runHostAssessmentWorkflow(subCtx, { state }, { runId: 'r-w56', workspaceRoot: repoDir, checkpoint: 'manual', agent: realAgent });
+    expect(ass1.ok).toBe(true);
+    expect(ass2.ok).toBe(true);
+    expect(ass1.envelope?.agentsStarted).toBe(2);
+    expect(ass2.envelope?.agentsStarted).toBe(2);
+    expect(seenSpecs).toHaveLength(10);
+    for (const spec of seenSpecs) {
+      expect(spec.name).toBeUndefined();
+      expect(typeof spec.label).toBe('string');
+      expect((spec.label as string).length).toBeGreaterThan(0);
+    }
   });
 });
