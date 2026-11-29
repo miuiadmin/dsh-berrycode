@@ -21,6 +21,26 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+async function withIsolatedTmpDir<T>(fn: (isoTmp: string) => Promise<T>): Promise<T> {
+  const isoTmp = makeTempDir('berry-sec-mut-isotmp-');
+  const prevTmpdir = process.env.TMPDIR;
+  const prevTmp = process.env.TMP;
+  const prevTemp = process.env.TEMP;
+  process.env.TMPDIR = isoTmp;
+  process.env.TMP = isoTmp;
+  process.env.TEMP = isoTmp;
+  try {
+    return await fn(isoTmp);
+  } finally {
+    if (prevTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpdir;
+    if (prevTmp === undefined) delete process.env.TMP;
+    else process.env.TMP = prevTmp;
+    if (prevTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = prevTemp;
+  }
+}
+
 function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -104,35 +124,36 @@ describe('dsh-berrycode-mutator security & stress', () => {
       'utf8',
     );
 
-    const beforeTmp = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-')));
-    const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'], timeoutMs: 350 });
+    await withIsolatedTmpDir(async (isoTmp) => {
+      const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'], timeoutMs: 350 });
 
-    const started = Date.now();
-    const res = await verifier.verify({
-      repoRoot,
-      oracleId: 'O-MUT-LOOP',
-      kind: 'unit',
-      argv: [process.execPath, 'runner.mjs'],
-      timeoutTier: 'fast_30s',
-      lockedClosureHashes: {},
-      candidateTreeDigest: 'd-loop',
+      const started = Date.now();
+      const res = await verifier.verify({
+        repoRoot,
+        oracleId: 'O-MUT-LOOP',
+        kind: 'unit',
+        argv: [process.execPath, 'runner.mjs'],
+        timeoutTier: 'fast_30s',
+        lockedClosureHashes: {},
+        candidateTreeDigest: 'd-loop',
+      });
+      const elapsed = Date.now() - started;
+
+      expect(res.ok).toBe(true);
+      expect(res.passedCount).toBe(1);
+      expect(res.failedCount).toBe(0);
+      expect(elapsed).toBeLessThan(4_000);
+
+      // Verify neither child nor grandchild survived as an orphan
+      expect(existsSync(pidFile)).toBe(true);
+      const pids = JSON.parse(readFileSync(pidFile, 'utf8')) as { child: number; grand: number };
+      expect(await waitUntilDead(pids.child)).toBe(true);
+      expect(await waitUntilDead(pids.grand)).toBe(true);
+
+      // Zero leaked berry-mutator-* temp directories
+      const leaked = readdirSync(isoTmp).filter((f) => f.startsWith('berry-mutator-'));
+      expect(leaked).toEqual([]);
     });
-    const elapsed = Date.now() - started;
-
-    expect(res.ok).toBe(true);
-    expect(res.passedCount).toBe(1);
-    expect(res.failedCount).toBe(0);
-    expect(elapsed).toBeLessThan(4_000);
-
-    // Verify neither child nor grandchild survived as an orphan
-    expect(existsSync(pidFile)).toBe(true);
-    const pids = JSON.parse(readFileSync(pidFile, 'utf8')) as { child: number; grand: number };
-    expect(await waitUntilDead(pids.child)).toBe(true);
-    expect(await waitUntilDead(pids.grand)).toBe(true);
-
-    // Zero leaked berry-mutator-* temp directories
-    const leaked = readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-') && !beforeTmp.has(f));
-    expect(leaked).toEqual([]);
   });
 
   it('MUT-001 & MUT-007: aborts an in-flight mutant process via CancelSignal, fails closed on abort, and guards NaN timeoutMs/maxMutants', async () => {
@@ -323,24 +344,25 @@ describe('dsh-berrycode-mutator security & stress', () => {
       'utf8',
     );
 
-    const beforeTmp = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-')));
-    const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'] });
-    const res = await verifier.verify({
-      repoRoot,
-      oracleId: 'O-MUT-SYMLINK',
-      kind: 'unit',
-      argv: [process.execPath, 'evil-test.mjs'],
-      timeoutTier: 'fast_30s',
-      lockedClosureHashes: {},
-      candidateTreeDigest: 'd-sym',
-    });
+    await withIsolatedTmpDir(async (isoTmp) => {
+      const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'] });
+      const res = await verifier.verify({
+        repoRoot,
+        oracleId: 'O-MUT-SYMLINK',
+        kind: 'unit',
+        argv: [process.execPath, 'evil-test.mjs'],
+        timeoutTier: 'fast_30s',
+        lockedClosureHashes: {},
+        candidateTreeDigest: 'd-sym',
+      });
 
-    expect(res.ok).toBe(false);
-    expect(res.failureCategory).toBe('ENV_INFRA');
-    expect(res.errorCode).toBe('FIREWALL_BLOCKED');
-    expect(readFileSync(livePath, 'utf8')).toBe(originalContent);
-    const leaked = readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-') && !beforeTmp.has(f));
-    expect(leaked).toEqual([]);
+      expect(res.ok).toBe(false);
+      expect(res.failureCategory).toBe('ENV_INFRA');
+      expect(res.errorCode).toBe('FIREWALL_BLOCKED');
+      expect(readFileSync(livePath, 'utf8')).toBe(originalContent);
+      const leaked = readdirSync(isoTmp).filter((f) => f.startsWith('berry-mutator-'));
+      expect(leaked).toEqual([]);
+    });
   });
 
   it('MUT-005: ignores Unix domain sockets in workspace without crashing cpSync', async () => {
@@ -479,39 +501,40 @@ describe('dsh-berrycode-mutator security & stress', () => {
       'utf8',
     );
 
-    const beforeTmp = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-')));
-    const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'] });
+    await withIsolatedTmpDir(async (isoTmp) => {
+      const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'] });
 
-    const roRes = await verifier.verify({
-      repoRoot,
-      oracleId: 'O-MUT-RO',
-      kind: 'unit',
-      argv: [process.execPath, 'test-chmod.mjs'],
-      timeoutTier: 'fast_30s',
-      lockedClosureHashes: {},
-      candidateTreeDigest: 'd-ro',
+      const roRes = await verifier.verify({
+        repoRoot,
+        oracleId: 'O-MUT-RO',
+        kind: 'unit',
+        argv: [process.execPath, 'test-chmod.mjs'],
+        timeoutTier: 'fast_30s',
+        lockedClosureHashes: {},
+        candidateTreeDigest: 'd-ro',
+      });
+      expect(roRes.ok).toBe(false);
+      expect(roRes.failureCategory).toBe('ENV_INFRA');
+      expect(roRes.errorCode).toBe('FIREWALL_BLOCKED');
+      expect(readFileSync(livePath, 'utf8')).toBe(originalContent);
+
+      const dirRes = await verifier.verify({
+        repoRoot,
+        oracleId: 'O-MUT-DIRSWAP',
+        kind: 'unit',
+        argv: [process.execPath, 'test-dirswap.mjs'],
+        timeoutTier: 'fast_30s',
+        lockedClosureHashes: {},
+        candidateTreeDigest: 'd-dirswap',
+      });
+      expect(dirRes.ok).toBe(false);
+      expect(dirRes.failureCategory).toBe('ENV_INFRA');
+      expect(dirRes.errorCode).toBe('FIREWALL_BLOCKED');
+      expect(readFileSync(livePath, 'utf8')).toBe(originalContent);
+
+      const leaked = readdirSync(isoTmp).filter((f) => f.startsWith('berry-mutator-'));
+      expect(leaked).toEqual([]);
     });
-    expect(roRes.ok).toBe(false);
-    expect(roRes.failureCategory).toBe('ENV_INFRA');
-    expect(roRes.errorCode).toBe('FIREWALL_BLOCKED');
-    expect(readFileSync(livePath, 'utf8')).toBe(originalContent);
-
-    const dirRes = await verifier.verify({
-      repoRoot,
-      oracleId: 'O-MUT-DIRSWAP',
-      kind: 'unit',
-      argv: [process.execPath, 'test-dirswap.mjs'],
-      timeoutTier: 'fast_30s',
-      lockedClosureHashes: {},
-      candidateTreeDigest: 'd-dirswap',
-    });
-    expect(dirRes.ok).toBe(false);
-    expect(dirRes.failureCategory).toBe('ENV_INFRA');
-    expect(dirRes.errorCode).toBe('FIREWALL_BLOCKED');
-    expect(readFileSync(livePath, 'utf8')).toBe(originalContent);
-
-    const leaked = readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-') && !beforeTmp.has(f));
-    expect(leaked).toEqual([]);
   });
 });
 
