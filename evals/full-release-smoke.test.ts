@@ -734,7 +734,7 @@ describe('Full Release-Readiness Smoke Suite', () => {
     }
   });
 
-  it('Scenario 3: Curia 2.6 Workspace Self-Integrity (check-docs.mjs --strict, --health, --selftest)', () => {
+  it('Scenario 3: Curia 2.7 Workspace Self-Integrity (check-docs.mjs --strict, --health, --links-to)', () => {
     expect(existsSync(CHECK_DOCS_SCRIPT)).toBe(true);
 
     // 1. --strict: exit 0 and 0 warnings
@@ -747,7 +747,7 @@ describe('Full Release-Readiness Smoke Suite', () => {
     expect(strictRes.stderr.trim()).toBe('');
     expect(strictRes.stdout).toMatch(/告警\s+0\s+条/);
 
-    // 2. --health: exit 0, 14/14 payloads, and symlink-ok across CLAUDE.md, .claude/skills, .codex/skills
+    // 2. --health: exit 0, 10/10 upstream payloads, AGENTS.md merged, and symlink-ok across CLAUDE.md, .claude/skills, .codex/skills
     const healthRes = spawnSync(process.execPath, [CHECK_DOCS_SCRIPT, '--health'], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
@@ -755,19 +755,21 @@ describe('Full Release-Readiness Smoke Suite', () => {
     });
     expect(healthRes.status, `--health stderr:\n${healthRes.stderr}\nstdout:\n${healthRes.stdout}`).toBe(0);
     expect(healthRes.stderr.trim()).toBe('');
-    expect(healthRes.stdout).toContain('14/14');
+    expect(healthRes.stdout).toContain('10/10');
+    expect(healthRes.stdout).toContain('AGENTS.md：merged');
     expect(healthRes.stdout).toContain('CLAUDE.md=symlink-ok');
     expect(healthRes.stdout).toContain('.claude/skills=symlink-ok');
     expect(healthRes.stdout).toContain('.codex/skills=symlink-ok');
 
-    // 3. --selftest: exit 0 and PASS
-    const selftestRes = spawnSync(process.execPath, [CHECK_DOCS_SCRIPT, '--selftest'], {
+    // 3. --links-to: exit 0 and resolves inbound/outbound links for docs/ARCHITECTURE.md
+    const linksToRes = spawnSync(process.execPath, [CHECK_DOCS_SCRIPT, '--links-to', 'docs/ARCHITECTURE.md'], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
       timeout: 20_000,
     });
-    expect(selftestRes.status, `--selftest stderr:\n${selftestRes.stderr}\nstdout:\n${selftestRes.stdout}`).toBe(0);
-    expect(selftestRes.stderr.trim()).toBe('');
-    expect(selftestRes.stdout).toMatch(/check-docs 自检：PASS/);
+    expect(linksToRes.status, `--links-to stderr:\n${linksToRes.stderr}\nstdout:\n${linksToRes.stdout}`).toBe(0);
+    expect(linksToRes.stderr.trim()).toBe('');
+    expect(linksToRes.stdout).toContain('链接关系（只读）：docs/ARCHITECTURE.md');
+    expect(linksToRes.stdout).toContain('入链（');
   });
 });

@@ -1,6 +1,6 @@
 # skills/ — 可复用的干法（skill / runbook）
 
-**装什么**：按需加载的流程与准则。同一件事的两个视角同住一个技能目录——`SKILL.md` 给 Agent（frontmatter 决定何时被触发），`RUNBOOK.md` 给人（前置条件、步骤、每步验证、失败恢复）。
+**装什么**：Agent 按需加载的工作流技能（`<name>/SKILL.md`）；仅与特定技能配套的人向操作手册才同住 `<name>/RUNBOOK.md`。独立的人读运维/值班手册推荐放在根 `docs/`（避免经 `.claude/skills` / `.codex/skills` 软链暴露出不含 `SKILL.md` 的伪技能目录）。
 
 **不装什么**：事实与运行时契约（事实 → [../research/](../research/)，现行契约 → 根 `docs/` 的 `standard`）、决策因果（→ [../notes/](../notes/)）、一次性任务清单（→ [../plans/](../plans/)）、类型骨架文本（→ [规范「规范格式（骨架）」](../README.md)）。
 

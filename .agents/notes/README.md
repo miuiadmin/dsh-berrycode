@@ -8,16 +8,16 @@
 
 ## 头块与节
 
-两行头块，不带 `Type:` / `Updated:`：
+两行头块，不带 `Type:` / `Updated:`（旧决策被后续新笔记推翻时，可在 `Status:` 后补一行可选 `Superseded-by: <相对链接>`）：
 
 ```markdown
 # Agent Note: <标题>
 
-Status: <proposed | implemented | rejected — 一行原因>
+Status: <proposed | implemented | rejected — 一行静态原因>
 ```
 
-- `proposed`：尚未实现；正文节 Problem / Proposal / Alternatives considered / Consequences。
-- `implemented`：已落地；Proposal 换 Decision，用现在时描述现实，与落地保持同步。
+- `proposed`：尚未实现；正文节 Problem / Proposal / Alternatives considered / Consequences。不同步落地的决策拆篇，不捆绑。
+- `implemented`：已落地；Proposal 换 Decision，用现在时描述现实；`Status:` 尾缀只写静态裁定，不写易变进度。
 - `rejected`：考虑过并否决；`—` 后的一行原因非空；只在否决理由仍能阻止错误时保留。
 
 四节是默认（节名中英均可），可加 Related；「备选方案」只记真实考虑过的选项与落选原因，禁编造。

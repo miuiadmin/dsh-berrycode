@@ -1,7 +1,7 @@
 # core（纯领域微内核）总体设计
 
 Type: spec
-Status: active
+Status: done
 Updated: 2026-11-29
 Version: 1.1.0
 

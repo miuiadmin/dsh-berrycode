@@ -1,7 +1,7 @@
 # engines（确定性执行与验证引擎）总体设计
 
 Type: spec
-Status: active
+Status: done
 Updated: 2026-11-29
 Version: 1.1.0
 
