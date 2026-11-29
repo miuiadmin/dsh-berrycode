@@ -12,7 +12,7 @@ import {
   GitWorkspaceEngine, listDirtyPaths, recoverCrashNonDestructively, runDiffGuard, runNativeAnalyzers,
 } from '@berrycode/engines';
 import { attachFirewallPostExecBridge } from './bridges/firewall-post-exec.js';
-import { dispatchFreshSubagent, ensureRunGoalDriver, releaseRunGoal } from './bridges/goal-subagent.js';
+import { clearRunGoalRef, dispatchFreshSubagent, ensureRunGoalDriver, releaseRunGoal } from './bridges/goal-subagent.js';
 import { acquireRetainedState, attachHmrRetainer } from './bridges/hmr-retainer.js';
 import { attachPromptContextBridge } from './bridges/prompt-context.js';
 import { attachStopGateBridge } from './bridges/stop-gate.js';
@@ -95,7 +95,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
       }
     },
   });
-  disposers.push(() => meter.dispose());
+  disposers.push(() => meter.dispose(), state.onRunCleared((rid) => { usageBaselines.delete(rid); meter.resetRun(rid); queueMicrotask(() => clearRunGoalRef(rid)); }));
 
   disposers.push(attachPromptContextBridge(ctx, service, state, config));
   const gitEngine = new GitWorkspaceEngine(config.dshHome ? { dshHome: config.dshHome } : {});
@@ -174,7 +174,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const store = state.stores.get(workspaceRoot);
         if (store) new ContextPrewarmerEngine({ store, workspaceRoot }).recordGreenExports(workspaceRoot, changedPaths ?? []);
       },
-      onRunClosed: (runId) => { meter.resetRun(runId); usageBaselines.delete(runId); },
+      onRunClosed: (runId) => { meter.resetRun(runId); usageBaselines.delete(runId); clearRunGoalRef(runId); },
       ...(config.runAnalyzers !== undefined ? { runAnalyzers: config.runAnalyzers } : {}),
     }),
   );
@@ -225,10 +225,10 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
         return JSON.stringify({ briefing: plan?.briefing ?? null, ...(a4 ? { assessment: { ok: a4.ok, verdict: a4.verdict, mode: a4.mode, ...(a4.ok ? {} : { errorCode: a4.errorCode }) } } : {}) });
       },
-      onCancel: ({ runId }) => { meter.resetRun(runId); usageBaselines.delete(runId); },
+      onCancel: ({ runId }) => { meter.resetRun(runId); usageBaselines.delete(runId); clearRunGoalRef(runId); },
       onAbort: async ({ runId, sessionId, agent }) => {
         meter.resetRun(runId); usageBaselines.delete(runId);
-        await releaseRunGoal(ctx, resolveAgent(agent, sessionId), runId, 'aborted');
+        await releaseRunGoal(ctx, resolveAgent(agent, sessionId), runId, 'aborted'); clearRunGoalRef(runId);
         emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
       },
       onExport: async ({ runId, workspaceRoot, format }) => {

@@ -10,9 +10,12 @@ import {
   HMR_RETAINER_SYMBOL,
   acquireRetainedState,
   apply,
+  clearRunGoalRef,
+  ensureRunGoalDriver,
   inject,
   name,
   provide,
+  releaseRunGoal,
   type DshAgent,
   type DshCommandsService,
   type DshContext,
@@ -1039,5 +1042,111 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     });
     expect(r2.isError).toBe(true);
     expect(r2.body).toMatchObject({ ok: false, code: 'SHELL_WORKFLOW_REJECTED' });
+  });
+
+  it('zero-leak cleanup: berry_step(close) & clearSessionRun reclaim meter dedup/usageBaselines and clearRunGoalRef frees stale goal refs', async () => {
+    const repo = makeTmpGitRepo('berry-zero-leak-');
+    const dshHome = mkdtempSync(join(tmpdir(), 'berry-zero-leak-home-'));
+    tempDirs.push(dshHome);
+    writeFileSync(join(repo, 't.test.mjs'), 'export {};\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    let goalSeq = 0;
+    const goalUpdates: unknown[] = [];
+    const host = createMockDshHost({
+      extraServices: {
+        goals: {
+          create: vi.fn(async () => ({ id: `goal-zl-${++goalSeq}`, revision: goalSeq })),
+          update: vi.fn(async (opts: unknown) => { goalUpdates.push(opts); }),
+        },
+      },
+    });
+    apply(host.ctx, { dshHome });
+    const bucket = acquireRetainedState(name);
+    const berryCmd = host.registeredCommandDefs.find((c) => c.name === 'berry') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+    const callTool = async (toolName: string, args: Record<string, unknown>) => {
+      const def = host.registeredTools.find((t) => t.name === toolName)!;
+      const res = await def.execute(args, { token: 't', name: toolName, arguments: args, sessionId: 's-zl', agent: { id: 'a-zl', sessionId: 's-zl', workspaceRoot: repo } });
+      return { isError: Boolean(res.isError), body: JSON.parse(String(res.content)) as Record<string, unknown> };
+    };
+
+    // Run 1: start T2, register goal ref, meter dedupId="turn-shared-1", then close via berry_step(close)
+    expect(await berryCmd.execute({ sessionId: 's-zl', workspaceRoot: repo }, 'Run 1 close cleanup')).toContain('Started T2 run');
+    const store = bucket.state.stores.get(repo)!;
+    const run1Id = bucket.state.sessionToRun.get('s-zl')!.runId;
+    await ensureRunGoalDriver(host.ctx, { id: 'a-zl', sessionId: 's-zl' }, { runId: run1Id, objective: 'Run 1 goal', sessionId: 's-zl' });
+    host.emit('session/event', {
+      type: 'assistant/message', sessionId: 's-zl',
+      usage: { uncachedInput: 80, output: 20 },
+      payload: { messageId: 'turn-shared-1', costUsd: 1.25 },
+    } satisfies DshSessionEvent);
+    expect(store.getActiveRun(repo)).toMatchObject({ runId: run1Id, spentTokens: 100 });
+    expect(store.getActiveRun(repo)!.spentUsd).toBeCloseTo(1.25, 6);
+
+    store.upsertRequirements(run1Id, [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Ship', revisionIntroduced: 1 }]);
+    store.upsertUnits(run1Id, [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'T1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: [], retryRung: 0, status: 'done', commitSha: null }]);
+    store.upsertOracles(run1Id, [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'], proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0 }]);
+    store.updateRunFields(run1Id, { state: 'VERIFYING' });
+
+    const closeRes = await callTool('berry_step', { action: 'close', finalSummary: 'Run 1 closed cleanly' });
+    expect(closeRes.isError).toBe(false);
+    expect(closeRes.body).toMatchObject({ ok: true, runId: run1Id, state: 'IDLE', outcome: 'completed' });
+
+    // Stale goal ref for Run 1 was freed on close (releaseRunGoal no longer sees cached goal-zl-1/revision 1)
+    expect(await releaseRunGoal(host.ctx, undefined, run1Id, 'post-close')).toBe(true);
+    expect(goalUpdates.at(-1)).toEqual({ goalId: run1Id, action: 'pause' });
+
+    // Run 2 on the SAME session reusing dedupId="turn-shared-1" accurately records usage (proving meter.resetRun & usageBaselines.delete ran on close)
+    expect(await berryCmd.execute({ sessionId: 's-zl', workspaceRoot: repo }, 'Run 2 reused dedupId')).toContain('Started T2 run');
+    const run2Id = bucket.state.sessionToRun.get('s-zl')!.runId;
+    expect(run2Id).not.toBe(run1Id);
+    host.emit('session/event', {
+      type: 'assistant/message', sessionId: 's-zl',
+      usage: { uncachedInput: 25, output: 15 },
+      payload: { messageId: 'turn-shared-1', costUsd: 0.4 },
+    } satisfies DshSessionEvent);
+    expect(store.getActiveRun(repo)).toMatchObject({ runId: run2Id, spentTokens: 40 });
+    expect(store.getActiveRun(repo)!.spentUsd).toBeCloseTo(0.4, 6);
+
+    // Direct clearSessionRun also triggers onRunCleared cleanup (meter + usageBaselines + runGoals)
+    await ensureRunGoalDriver(host.ctx, { id: 'a-zl', sessionId: 's-zl' }, { runId: run2Id, objective: 'Run 2 goal', sessionId: 's-zl' });
+    expect(bucket.state.clearSessionRun('s-zl')).toBe(true);
+    await Promise.resolve();
+    expect(await releaseRunGoal(host.ctx, undefined, run2Id, 'post-clear')).toBe(true);
+    expect(goalUpdates.at(-1)).toEqual({ goalId: run2Id, action: 'pause' });
+    // Re-latching same run2Id after out-of-band SQLite spend re-seeds usageBaselines (proving usageBaselines.delete ran) and accepts reused dedupId
+    store.updateRunFields(run2Id, { spentTokens: 140, spentUsd: 1.4 });
+    bucket.state.latchSessionRun('s-zl', run2Id, repo, 2);
+    host.emit('session/event', {
+      type: 'assistant/message', sessionId: 's-zl',
+      usage: { uncachedInput: 6, output: 4 },
+      payload: { messageId: 'turn-shared-1', costUsd: 0.2 },
+    } satisfies DshSessionEvent);
+    expect(store.getActiveRun(repo)).toMatchObject({ runId: run2Id, spentTokens: 150 });
+    expect(store.getActiveRun(repo)!.spentUsd).toBeCloseTo(1.6, 6);
+
+    // Direct clearRunGoalRef synchronously frees a cached stale goal ref
+    await ensureRunGoalDriver(host.ctx, undefined, { runId: 'run-direct-clear', objective: 'Direct clear', sessionId: 's-direct' });
+    clearRunGoalRef('run-direct-clear');
+    expect(await releaseRunGoal(host.ctx, undefined, 'run-direct-clear', 'direct')).toBe(true);
+    expect(goalUpdates.at(-1)).toEqual({ goalId: 'run-direct-clear', action: 'pause' });
+
+    // /berry abort captures cached goalId/revision synchronously before onRunCleared microtask frees runGoals
+    store.updateRunFields(run2Id, { state: 'PAUSED' });
+    await ensureRunGoalDriver(host.ctx, { id: 'a-zl', sessionId: 's-zl' }, { runId: run2Id, objective: 'Run 2 abort goal', sessionId: 's-zl' });
+    const abortGoalSeq = goalSeq;
+    expect(await berryCmd.execute({ sessionId: 's-zl', workspaceRoot: repo }, 'abort')).toContain('IDLE (aborted)');
+    expect(goalUpdates.at(-1)).toEqual({ goalId: `goal-zl-${abortGoalSeq}`, revision: abortGoalSeq, action: 'pause' });
+    expect(await releaseRunGoal(host.ctx, undefined, run2Id, 'post-abort')).toBe(true);
+    expect(goalUpdates.at(-1)).toEqual({ goalId: run2Id, action: 'pause' });
+
+    // HMR removal also frees active runs' cached goal refs in runGoals
+    expect(await berryCmd.execute({ sessionId: 's-zl', workspaceRoot: repo }, 'Run 3 removal cleanup')).toContain('Started T2 run');
+    const run3Id = bucket.state.sessionToRun.get('s-zl')!.runId;
+    await ensureRunGoalDriver(host.ctx, { id: 'a-zl', sessionId: 's-zl' }, { runId: run3Id, objective: 'Run 3 goal', sessionId: 's-zl' });
+    host.emit('internal/plugin', { uid: null, callback: apply, reason: 'removal' });
+    expect(await releaseRunGoal(host.ctx, undefined, run3Id, 'post-removal')).toBe(true);
+    expect(goalUpdates.at(-1)).toEqual({ goalId: run3Id, action: 'pause' });
   });
 });

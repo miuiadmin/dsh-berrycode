@@ -4,6 +4,7 @@
  */
 import type { DshContext, DshDisposable, DshPluginFiber } from '../dsh-types.js';
 import { BerrycodeRuntimeState } from '../service.js';
+import { clearRunGoalRef } from './goal-subagent.js';
 
 export const HMR_RETAINER_SYMBOL = Symbol.for('dsh-berrycode.hmrRetainer');
 const DEFAULT_PLUGIN_KEY = 'default';
@@ -45,9 +46,8 @@ function disposeRetainedBucket(bucket: HmrRetainedBucket, pluginKey: string): vo
   bucket.abortControllers.clear();
   bucket.state.disposeAllStores();
   const s = bucket.state;
-  for (const map of [s.sessionToRun, s.childToRootSession, s.childAgentToSession, s.childPolicies, s.pendingHumanAmendTokens, s.pendingHumanDebtTokens, s.preflightReceipts, s.clarificationAnswers, s.activeBackgroundWriters, s.turnStopInterventions, s.pauseReasons, s.reuseCatalogs]) {
-    map.clear();
-  }
+  for (const b of s.sessionToRun.values()) clearRunGoalRef(b.runId);
+  for (const map of [s.sessionToRun, s.childToRootSession, s.childAgentToSession, s.childPolicies, s.pendingHumanAmendTokens, s.pendingHumanDebtTokens, s.preflightReceipts, s.clarificationAnswers, s.activeBackgroundWriters, s.turnStopInterventions, s.pauseReasons, s.reuseCatalogs]) map.clear();
   const retainer = getRetainerMap();
   if (retainer.get(pluginKey) === bucket) retainer.delete(pluginKey);
 }

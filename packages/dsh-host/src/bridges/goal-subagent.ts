@@ -83,13 +83,14 @@ export async function releaseRunGoal(ctx: DshContext, agent: DshAgent | undefine
   const goals = probeGoalsService(ctx, agent);
   if (!goals?.update) return false;
   try {
-    const ref = (goals.get ? extractGoalRef(await goals.get(agent?.sessionId)) : null) ?? runGoals.get(runId) ?? (goals.get ? null : { goalId: runId });
+    const cached = runGoals.get(runId), ref = (goals.get ? extractGoalRef(await goals.get(agent?.sessionId)) : null) ?? cached ?? (goals.get ? null : { goalId: runId });
     if (!ref) return false;
     await goals.update({ goalId: ref.goalId, ...(ref.revision !== undefined ? { revision: ref.revision } : {}), action: 'pause' });
     runGoals.delete(runId);
     return true;
   } catch { return false; }
 }
+export function clearRunGoalRef(runId: string): void { runGoals.delete(runId); }
 
 /** 派发隔离 Fresh Subagent：动态路由模型、注入 <=2.2KB 预热包（零主控污染）并登记子代理守卫策略。 */
 export async function dispatchFreshSubagent(
