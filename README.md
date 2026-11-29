@@ -49,6 +49,20 @@
 - `LICENSE`：MIT 开源许可证。
 - `.github/workflows/ci.yml`：CI 门禁流水线（`build`、`verify`、`selftest` 与 `check-docs --strict`）。
 
+## 安装插件（DSH）
+
+从 GitHub Release 预构建包直接安装（免源码构建，兼容 DSH `>=0.2.0-rc.2 <0.3.0-0` 与 Node `>=22.19.0`）：
+
+```bash
+# Web Profile（包含单行 conversation.input.dock 胶囊）
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.0/dsh-berrycode-0.1.0.tgz
+
+# Headless 或 TUI Profile
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.0/dsh-berrycode-0.1.0.tgz
+```
+
+安装完成后重启对应 DSH 实例（如 `dsh web`），即可在对话中使用 `/berry <目标>`、`/berry ultracode <目标>`（别名 `/ultracode`）、`/berry status`、`/berry review`、`/berry assess`、`/berry pause`、`/berry resume`、`/berry amend`、`/berry export` 与 `/berry selftest`。
+
 ## 快速开始与验证
 
 ```bash
