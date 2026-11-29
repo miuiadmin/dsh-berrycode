@@ -42,17 +42,49 @@ export interface CockpitHandle {
   readonly dispose: () => void;
 }
 
+const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const FORBIDDEN_SESSION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 const JSON_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
 });
+const METHOD_NOT_ALLOWED_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  ...JSON_HEADERS,
+  allow: 'GET',
+});
 
-const jsonResponse = (status: number, payload: unknown): CockpitResponse => ({
-  status, headers: JSON_HEADERS, body: JSON.stringify(payload),
+const jsonResponse = (status: number, payload: unknown, headers: Readonly<Record<string, string>> = JSON_HEADERS): CockpitResponse => ({
+  status, headers, body: JSON.stringify(payload),
 });
 const cleanInline = (value: string): string =>
   value.replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '').replace(/\s+/g, ' ').trim();
+
+type SessionIdCheck =
+  | { readonly ok: true; readonly value: string }
+  | { readonly ok: false; readonly error: 'MISSING_SESSION_ID' | 'INVALID_SESSION_ID' };
+
+function validateSessionIdValue(raw: unknown): SessionIdCheck {
+  if (raw === undefined) return { ok: false, error: 'MISSING_SESSION_ID' };
+  if (typeof raw !== 'string') return { ok: false, error: 'INVALID_SESSION_ID' };
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return { ok: false, error: 'MISSING_SESSION_ID' };
+  if (trimmed.includes('..') || FORBIDDEN_SESSION_KEYS.has(trimmed) || !SESSION_ID_RE.test(trimmed)) {
+    return { ok: false, error: 'INVALID_SESSION_ID' };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function readQuerySessionId(query: unknown): SessionIdCheck {
+  if (!query || typeof query !== 'object' || Array.isArray(query)) {
+    return { ok: false, error: 'MISSING_SESSION_ID' };
+  }
+  if (!Object.prototype.hasOwnProperty.call(query, 'sessionId')) {
+    return { ok: false, error: 'MISSING_SESSION_ID' };
+  }
+  return validateSessionIdValue((query as Record<string, unknown>).sessionId);
+}
 
 /** 仅依据只读 RunProjectionSummary 构造可选重型侧栏抽屉载荷。 */
 export function buildSidebarDrawer(sessionId: string, summary: Readonly<RunProjectionSummary> | null): SidebarDrawerPayload {
@@ -81,29 +113,73 @@ export function apply(ctx: CockpitContext, config: CockpitConfig = {}): CockpitH
   if (!berrycode) throw new Error(`${name}: missing required Cordis service "berrycode"`);
 
   let disposed = false;
-  const getSidebarDrawer = (sessionId: string): SidebarDrawerPayload =>
-    buildSidebarDrawer(sessionId, disposed ? null : berrycode.getActiveRunSummary(sessionId));
+  const getSidebarDrawer = (sessionId: string): SidebarDrawerPayload => {
+    const check = validateSessionIdValue(sessionId);
+    if (!check.ok) return buildSidebarDrawer('', null);
+    if (disposed) return buildSidebarDrawer(check.value, null);
+    try {
+      const summary = berrycode.getActiveRunSummary(check.value) ?? null;
+      return buildSidebarDrawer(check.value, summary);
+    } catch {
+      return buildSidebarDrawer(check.value, null);
+    }
+  };
 
   const handleStatusRequest: CockpitRouteHandler = (req) => {
     if (disposed) return jsonResponse(503, { ok: false, error: 'COCKPIT_DISPOSED' });
-    if ((req.method ?? 'GET').toUpperCase() !== 'GET') return jsonResponse(405, { ok: false, error: 'METHOD_NOT_ALLOWED' });
-    if (req.path && req.path.split('?')[0] !== COCKPIT_STATUS_ROUTE) return jsonResponse(404, { ok: false, error: 'NOT_FOUND' });
-    const sessionId = req.query?.sessionId?.trim();
-    if (!sessionId) return jsonResponse(400, { ok: false, error: 'MISSING_SESSION_ID' });
-    const summary = berrycode.getActiveRunSummary(sessionId);
-    return jsonResponse(200, {
-      ok: true, apiVersion: 'berrycode.v1', readOnly: true, sessionId,
-      active: summary !== null, summary, drawer: buildSidebarDrawer(sessionId, summary),
-    });
+    if (!req || typeof req !== 'object') {
+      return jsonResponse(405, { ok: false, error: 'METHOD_NOT_ALLOWED' }, METHOD_NOT_ALLOWED_HEADERS);
+    }
+    const rawMethod = (req as { readonly method?: unknown }).method;
+    if (rawMethod !== undefined && typeof rawMethod !== 'string') {
+      return jsonResponse(405, { ok: false, error: 'METHOD_NOT_ALLOWED' }, METHOD_NOT_ALLOWED_HEADERS);
+    }
+    if ((rawMethod ?? 'GET').toUpperCase() !== 'GET') {
+      return jsonResponse(405, { ok: false, error: 'METHOD_NOT_ALLOWED' }, METHOD_NOT_ALLOWED_HEADERS);
+    }
+    const rawPath = (req as { readonly path?: unknown }).path;
+    if (rawPath !== undefined) {
+      if (typeof rawPath !== 'string' || rawPath.split('?')[0] !== COCKPIT_STATUS_ROUTE) {
+        return jsonResponse(404, { ok: false, error: 'NOT_FOUND' });
+      }
+    }
+    const sessionCheck = readQuerySessionId((req as { readonly query?: unknown }).query);
+    if (!sessionCheck.ok) {
+      return jsonResponse(400, { ok: false, error: sessionCheck.error });
+    }
+    const sessionId = sessionCheck.value;
+    try {
+      const summary = berrycode.getActiveRunSummary(sessionId) ?? null;
+      return jsonResponse(200, {
+        ok: true, apiVersion: 'berrycode.v1', readOnly: true, sessionId,
+        active: summary !== null, summary, drawer: buildSidebarDrawer(sessionId, summary),
+      });
+    } catch {
+      return jsonResponse(500, { ok: false, error: 'INTERNAL_ERROR' });
+    }
   };
 
-  const routeDisposer = config.registerRoute?.(COCKPIT_STATUS_ROUTE, handleStatusRequest)
-    ?? ctx.http?.get?.(COCKPIT_STATUS_ROUTE, handleStatusRequest);
+  const routeDisposer = typeof config.registerRoute === 'function'
+    ? config.registerRoute(COCKPIT_STATUS_ROUTE, handleStatusRequest)
+    : ctx.http?.get?.(COCKPIT_STATUS_ROUTE, handleStatusRequest);
+
+  let effectDisposer: (() => void) | void;
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    if (typeof routeDisposer === 'function') routeDisposer();
+    const eff = effectDisposer;
+    effectDisposer = undefined;
+    try {
+      if (typeof routeDisposer === 'function') routeDisposer();
+    } finally {
+      if (typeof eff === 'function') eff();
+    }
   };
-  ctx.effect?.(() => dispose);
+  try {
+    effectDisposer = ctx.effect?.(() => dispose);
+  } catch (err) {
+    dispose();
+    throw err;
+  }
   return { endpoint: COCKPIT_STATUS_ROUTE, handleStatusRequest, getSidebarDrawer, dispose };
 }
