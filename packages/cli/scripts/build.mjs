@@ -165,6 +165,7 @@ try {
   mkdirSync(stageDir, { recursive: true });
 
   await build({
+    absWorkingDir: pkgRoot,
     entryPoints: { bin: resolve(pkgRoot, 'src/bin.ts') },
     outdir: stageDir,
     bundle: true,

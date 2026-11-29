@@ -166,6 +166,7 @@ try {
   mkdirSync(stageDir, { recursive: true });
 
   await build({
+    absWorkingDir: pkgRoot,
     entryPoints: [resolve(pkgRoot, 'src/index.ts')],
     outfile: resolve(stageDir, 'index.js'),
     bundle: true,
@@ -179,6 +180,7 @@ try {
   const clientEntry = resolve(pkgRoot, '../client/src/index.ts');
   if (existsSync(clientEntry)) {
     await build({
+      absWorkingDir: pkgRoot,
       entryPoints: [clientEntry],
       outfile: resolve(stageDir, 'client.js'),
       bundle: true,

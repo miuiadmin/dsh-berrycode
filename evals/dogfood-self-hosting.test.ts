@@ -205,7 +205,13 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         expect(checkRes.exitCode, `stdout:\n${checkRes.stdout}\nstderr:\n${checkRes.stderr}`).toBe(0);
         expect(checkRes.stdout).toContain('BerryCode check (git): PASS');
         expect(checkRes.stdout).toContain('diff-guard: PASS');
-        expect(checkRes.stdout).toContain('curia-docs');
+        expect(checkRes.stdout).toContain('analyzers: PASS');
+        expect(checkRes.stdout).toMatch(/ran=\[[^\]]*(?:curia-docs|tsc)[^\]]*\]/);
+
+        const curiaReport = await runNativeAnalyzers(REPO_ROOT, []);
+        expect(curiaReport.ok).toBe(true);
+        expect(curiaReport.analyzersRun).toContain('curia-docs');
+        expect(curiaReport.findings).toEqual([]);
 
         const statusRes = runCompiledCli(['status'], REPO_ROOT, dshHome);
         expect(statusRes.exitCode, `stdout:\n${statusRes.stdout}\nstderr:\n${statusRes.stderr}`).toBe(0);

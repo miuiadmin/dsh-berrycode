@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -447,4 +447,201 @@ describe('@berrycode/cli runCli', () => {
     expect(badRes.stdout).toContain('TS2322');
     expect(badRes.stdout).toContain('packages/app/src/index.ts');
   }, 20_000);
+
+  it('anchors status, debt, rollback, and export --json --curia to repoRoot when invoked from a nested subdirectory', async () => {
+    const dshHome = makeTempDir('berry-cli-subdir-dsh-');
+    const repoRoot = makeTempDir('berry-cli-subdir-repo-');
+    const realRepoRoot = realpathSync(repoRoot);
+    const headBefore = initGitRepo(repoRoot, {
+      'packages/core/src/index.ts': 'export const value = 1;\n',
+    });
+    const subdir = join(repoRoot, 'packages/core/src');
+    seedActiveRun(repoRoot, dshHome, headBefore, 'run-subdir-1');
+
+    // Add a newer run in another worktree path sharing the same gitCommonDir so export must match repoRoot via findActiveRun
+    const otherStore = SqliteStateStore.open({ gitCommonDir: join(repoRoot, '.git'), dshHome, now: () => Date.now() + 10_000 });
+    try {
+      otherStore.createRun({
+        runId: 'run-other-wt',
+        workspaceRoot: join(repoRoot, 'other-worktree'),
+        ownerSessionId: 'sess-other',
+        ownerPid: process.pid,
+        leaseMs: 60_000,
+        tier: 2,
+        state: 'EXECUTING',
+        originalObjective: 'Other worktree run',
+        baseCommitSha: headBefore,
+      });
+    } finally {
+      otherStore.close();
+    }
+
+    // 1) status from nested subdir finds active Run registered at repoRoot
+    const statusRes = await runCli(['status'], { cwd: subdir, dshHome });
+    expect(statusRes.exitCode, statusRes.stderr).toBe(0);
+    expect(statusRes.stdout).toContain('run=run-subdir-1');
+    expect(statusRes.stdout).toContain('state=EXECUTING');
+    expect(statusRes.stdout).toContain('tier=T2');
+    expect(statusRes.stdout).toContain('units=1/1');
+    expect(statusRes.stdout).toContain('oracles=1/1');
+    expect(statusRes.stdout).toContain('sentinel=OK');
+
+    // 2) debt from nested subdir lists active debt ledger notes
+    const debtRes = await runCli(['debt'], { cwd: subdir, dshHome });
+    expect(debtRes.exitCode, debtRes.stderr).toBe(0);
+    expect(debtRes.stdout).toContain('debt-1');
+    expect(debtRes.stdout).toContain('Auth parser debt');
+    expect(debtRes.stdout).not.toContain('debt-2');
+    expect(debtRes.stdout).not.toContain('prim-1');
+
+    // 3) rollback from nested subdir clears stale <repoRoot>/.git/index.lock & creates crash snapshot without moving HEAD
+    writeFileSync(join(subdir, 'index.ts'), 'export const value = 2;\n', 'utf8');
+    const lockPath = join(repoRoot, '.git', 'index.lock');
+    writeFileSync(lockPath, '', 'utf8');
+    const staleDate = new Date(Date.now() - 120_000);
+    utimesSync(lockPath, staleDate, staleDate);
+
+    const rollbackRes = await runCli(['rollback', 'run-subdir-1'], { cwd: subdir, dshHome });
+    expect(rollbackRes.exitCode, rollbackRes.stderr).toBe(0);
+    expect(rollbackRes.stdout).toContain('run=run-subdir-1');
+    expect(rollbackRes.stdout).toContain('clearedLocks=1');
+    expect(existsSync(lockPath)).toBe(false);
+    const refMatch = /crashRef=(refs\/berrycode\/crash\/[^\s]+)/.exec(rollbackRes.stdout);
+    expect(refMatch?.[1]).toBeTruthy();
+    const headAfter = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+    expect(headAfter).toBe(headBefore);
+    const refOid = execFileSync('git', ['rev-parse', '--verify', refMatch![1]!], { cwd: repoRoot, encoding: 'utf8' }).trim();
+    expect(refOid).toMatch(/^[0-9a-f]{40}$/);
+    expect(readFileSync(join(subdir, 'index.ts'), 'utf8')).toBe('export const value = 2;\n');
+
+    // 4) export --json --curia from nested subdir resolves active Run at repoRoot and writes Curia strictly under <repoRoot>/.agents/
+    const exportRes = await runCli(['export', '--json', '--curia'], { cwd: subdir, dshHome });
+    expect(exportRes.exitCode, exportRes.stderr).toBe(0);
+    const exported = JSON.parse(exportRes.stdout) as {
+      jsonPath: string;
+      mdPath: string;
+      eventChainValid: boolean;
+      curiaReportPath: string | null;
+      curiaNotePath: string | null;
+    };
+    expect(exported.eventChainValid).toBe(true);
+    expect(existsSync(exported.jsonPath)).toBe(true);
+    expect(existsSync(exported.mdPath)).toBe(true);
+    const reportJson = JSON.parse(readFileSync(exported.jsonPath, 'utf8')) as { run: { runId: string }; eventChain: { valid: boolean } };
+    expect(reportJson.run.runId).toBe('run-subdir-1');
+    expect(reportJson.eventChain.valid).toBe(true);
+    expect(exported.curiaReportPath).toBeTruthy();
+    expect(exported.curiaNotePath).toBeTruthy();
+    expect(existsSync(exported.curiaReportPath!)).toBe(true);
+    expect(existsSync(exported.curiaNotePath!)).toBe(true);
+    const rootAgentsDir = join(realRepoRoot, '.agents');
+    expect(realpathSync(exported.curiaReportPath!).startsWith(`${rootAgentsDir}/`)).toBe(true);
+    expect(realpathSync(exported.curiaNotePath!).startsWith(`${rootAgentsDir}/`)).toBe(true);
+    expect(existsSync(join(subdir, '.agents'))).toBe(false);
+    expect(existsSync(join(repoRoot, 'packages/core/.agents'))).toBe(false);
+    expect(existsSync(join(repoRoot, 'packages/.agents'))).toBe(false);
+  });
+
+  it('supports linked git worktrees, internal directory symlinks, and non-Git fallbacks without cross-worktree leakage', async () => {
+    const dshHome = makeTempDir('berry-cli-wt-dsh-');
+    const mainRepo = makeTempDir('berry-cli-wt-main-');
+    const wtRoot = join(makeTempDir('berry-cli-wt-slot-'), 'wt-a');
+    const wtEmpty = join(makeTempDir('berry-cli-wt-empty-'), 'wt-b');
+    const headBefore = initGitRepo(mainRepo, { 'packages/core/src/index.ts': 'export const n = 1;\n' });
+    execFileSync('git', ['worktree', 'add', '-b', 'wt-a', wtRoot], { cwd: mainRepo, stdio: 'ignore' });
+    execFileSync('git', ['worktree', 'add', '-b', 'wt-b', wtEmpty], { cwd: mainRepo, stdio: 'ignore' });
+
+    const wtSubdir = join(wtRoot, 'packages/core/src');
+    const realWtRoot = realpathSync(wtRoot);
+    const gitCommonDir = join(mainRepo, '.git');
+
+    // Seed an older COMPLETED (IDLE) run in wtRoot and a NEWER active run in mainRepo
+    const store = SqliteStateStore.open({ gitCommonDir, dshHome, now: () => 1_700_000_000_000 });
+    try {
+      store.createRun({
+        runId: 'run-wt-done',
+        workspaceRoot: wtRoot,
+        ownerSessionId: 'sess-wt',
+        ownerPid: process.pid,
+        leaseMs: 60_000,
+        tier: 2,
+        state: 'EXECUTING',
+        originalObjective: 'Linked worktree completed run',
+        baseCommitSha: headBefore,
+      });
+      store.runInShortTx((tx) => {
+        tx.appendEvent('run-wt-done', 'transition', JSON.stringify({ from: 'EXECUTING', to: 'IDLE' }));
+        tx.updateRunState('run-wt-done', 'IDLE', 'completed');
+      });
+    } finally {
+      store.close();
+    }
+    const newerStore = SqliteStateStore.open({ gitCommonDir, dshHome, now: () => 1_700_000_050_000 });
+    try {
+      newerStore.createRun({
+        runId: 'run-main-active',
+        workspaceRoot: mainRepo,
+        ownerSessionId: 'sess-main',
+        ownerPid: process.pid,
+        leaseMs: 60_000,
+        tier: 2,
+        state: 'EXECUTING',
+        originalObjective: 'Main repo active run',
+        baseCommitSha: headBefore,
+      });
+      newerStore.runInShortTx((tx) => {
+        tx.appendEvent('run-main-active', 'transition', JSON.stringify({ from: 'SCOPING', to: 'EXECUTING' }));
+      });
+    } finally {
+      newerStore.close();
+    }
+
+    // 1) status in linked worktree subdir reports IDLE (does not leak mainRepo's active run)
+    const wtStatus = await runCli(['status'], { cwd: wtSubdir, dshHome });
+    expect(wtStatus.exitCode, wtStatus.stderr).toBe(0);
+    expect(wtStatus.stdout).toContain('IDLE (no active run)');
+
+    // 2) export --json --curia in linked worktree subdir exports wtRoot's completed run (not mainRepo's newer run) under wtRoot/.agents
+    const wtExport = await runCli(['export', '--json', '--curia'], { cwd: wtSubdir, dshHome });
+    expect(wtExport.exitCode, wtExport.stderr).toBe(0);
+    const parsed = JSON.parse(wtExport.stdout) as { jsonPath: string; curiaReportPath: string | null; curiaNotePath: string | null };
+    const reportJson = JSON.parse(readFileSync(parsed.jsonPath, 'utf8')) as { run: { runId: string } };
+    expect(reportJson.run.runId).toBe('run-wt-done');
+    expect(realpathSync(parsed.curiaReportPath!).startsWith(`${join(realWtRoot, '.agents')}/`)).toBe(true);
+    expect(realpathSync(parsed.curiaNotePath!).startsWith(`${join(realWtRoot, '.agents')}/`)).toBe(true);
+    expect(existsSync(join(mainRepo, '.agents'))).toBe(false);
+
+    // 3) Unused linked worktree without --run fails cleanly rather than exporting another worktree's run
+    const emptyExport = await runCli(['export', '--json'], { cwd: wtEmpty, dshHome });
+    expect(emptyExport.exitCode).toBe(1);
+    expect(emptyExport.stderr).toContain('No run found to export');
+
+    // 4) rollback from linked worktree subdir clears worktree-specific stale index.lock and snapshots without moving HEAD
+    writeFileSync(join(wtSubdir, 'index.ts'), 'export const n = 2;\n', 'utf8');
+    const wtGitDir = execFileSync('git', ['rev-parse', '--git-dir'], { cwd: wtRoot, encoding: 'utf8' }).trim();
+    const wtLock = resolve(wtRoot, wtGitDir, 'index.lock');
+    writeFileSync(wtLock, '', 'utf8');
+    const staleDate = new Date(Date.now() - 120_000);
+    utimesSync(wtLock, staleDate, staleDate);
+    const wtRollback = await runCli(['rollback', 'run-wt-rb'], { cwd: wtSubdir, dshHome });
+    expect(wtRollback.exitCode, wtRollback.stderr).toBe(0);
+    expect(wtRollback.stdout).toContain('clearedLocks=1');
+    expect(wtRollback.stdout).toContain('crashRef=refs/berrycode/crash/run-wt-rb/');
+    expect(existsSync(wtLock)).toBe(false);
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wtRoot, encoding: 'utf8' }).trim()).toBe(headBefore);
+
+    // 5) Internal directory symlink inside mainRepo resolves gitCommonDir relative to realpath(cwd)
+    symlinkSync(join(mainRepo, 'packages/core/src'), join(mainRepo, 'short-link'));
+    const symStatus = await runCli(['status'], { cwd: join(mainRepo, 'short-link'), dshHome });
+    expect(symStatus.exitCode, symStatus.stderr).toBe(0);
+    expect(symStatus.stdout).toContain('run=run-main-active');
+
+    // 6) Non-Git directory fallback: status/debt/rollback/export behave cleanly without creating DB
+    const nonGit = makeTempDir('berry-cli-nongit-all-');
+    expect((await runCli(['status'], { cwd: nonGit, dshHome })).stdout).toContain('IDLE');
+    expect((await runCli(['debt'], { cwd: nonGit, dshHome })).stdout).toContain('No active debt ledger');
+    expect((await runCli(['rollback'], { cwd: nonGit, dshHome })).exitCode).toBe(1);
+    expect((await runCli(['export'], { cwd: nonGit, dshHome })).exitCode).toBe(1);
+    expect(existsSync(resolveExternalDbPath(nonGit, dshHome).dbPath)).toBe(false);
+  });
 });
