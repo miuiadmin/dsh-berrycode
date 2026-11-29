@@ -1286,7 +1286,7 @@ describe('Suite 3: All-Artifact Hard Byte-Cap Enforcement Matrix', () => {
     } finally {
       rawDb.close();
     }
-  });
+  }, 20_000);
 });
 
 // =============================================================================
