@@ -122,6 +122,98 @@ describe('detectNativeAnalyzers', () => {
     expect(detectNativeAnalyzers(repo, []).map((s) => s.name)).toEqual(['curia-docs']);
     expect(detectNativeAnalyzers(repo, ['src/app.ts'])).toEqual([]);
   });
+
+  it('discovers nearest per-package tsconfig.json in a monorepo without root tsconfig.json (deduped, sorted, capped at 4)', () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, 'tsconfig.base.json', '{}');
+    writeRepoFile(repo, 'node_modules/.bin/tsc', '');
+    for (const pkg of ['a', 'b', 'c', 'd', 'e']) {
+      writeRepoFile(repo, `packages/${pkg}/tsconfig.json`, '{}');
+      writeRepoFile(repo, `packages/${pkg}/src/index.ts`, `export const ${pkg} = 1;\n`);
+    }
+    writeRepoFile(repo, 'packages/a/src/nested/extra.ts', 'export const extra = 2;\n');
+
+    const twoPkgs = detectNativeAnalyzers(repo, [
+      'packages/b/src/index.ts',
+      'packages/a/src/nested/extra.ts',
+      'packages/a/src/index.ts',
+    ]);
+    expect(twoPkgs).toEqual([
+      { name: 'tsc', command: join(repo, 'node_modules', '.bin', 'tsc'), args: ['-p', 'packages/a/tsconfig.json', '--noEmit'] },
+      { name: 'tsc', command: join(repo, 'node_modules', '.bin', 'tsc'), args: ['-p', 'packages/b/tsconfig.json', '--noEmit'] },
+    ]);
+
+    const capped = detectNativeAnalyzers(repo, [
+      'packages/e/src/index.ts',
+      'packages/d/src/index.ts',
+      'packages/c/src/index.ts',
+      'packages/b/src/index.ts',
+      'packages/a/src/index.ts',
+    ]);
+    expect(capped.map((s) => s.args)).toEqual([
+      ['-p', 'packages/a/tsconfig.json', '--noEmit'],
+      ['-p', 'packages/b/tsconfig.json', '--noEmit'],
+      ['-p', 'packages/c/tsconfig.json', '--noEmit'],
+      ['-p', 'packages/d/tsconfig.json', '--noEmit'],
+    ]);
+  });
+
+  it('rejects symlinked tsconfig.json escaping outside repoRoot', () => {
+    const repo = makeTempRepo();
+    const outside = makeTempRepo();
+    writeRepoFile(outside, 'tsconfig.json', '{}');
+    writeRepoFile(repo, 'node_modules/.bin/tsc', '');
+    writeRepoFile(repo, 'packages/evil/src/index.ts', 'export const x = 1;\n');
+    symlinkSync(join(outside, 'tsconfig.json'), join(repo, 'packages/evil/tsconfig.json'));
+    writeRepoFile(repo, 'packages/good/tsconfig.json', '{}');
+    writeRepoFile(repo, 'packages/good/src/index.ts', 'export const y = 2;\n');
+
+    expect(detectNativeAnalyzers(repo, ['packages/evil/src/index.ts'])).toEqual([]);
+    expect(detectNativeAnalyzers(repo, ['packages/evil/src/index.ts', 'packages/good/src/index.ts'])).toEqual([
+      { name: 'tsc', command: join(repo, 'node_modules', '.bin', 'tsc'), args: ['-p', 'packages/good/tsconfig.json', '--noEmit'] },
+    ]);
+  });
+
+  it('rejects root tsconfig.json symlink escape and root/package tsconfig.json nested submodule bypasses', () => {
+    const repo = makeTempRepo();
+    const outside = makeTempRepo();
+    writeRepoFile(outside, 'tsconfig.json', '{}');
+    writeRepoFile(repo, 'node_modules/.bin/tsc', '');
+    writeRepoFile(repo, 'src/index.ts', 'export const a = 1;\n');
+    symlinkSync(join(outside, 'tsconfig.json'), join(repo, 'tsconfig.json'));
+    expect(detectNativeAnalyzers(repo, ['src/index.ts'])).toEqual([]);
+    expect(detectNativeAnalyzers(repo, [])).toEqual([]);
+
+    const subRepo = makeTempRepo();
+    writeRepoFile(subRepo, 'node_modules/.bin/tsc', '');
+    writeRepoFile(subRepo, 'vendor/sub/.git', 'gitdir: ../../.git/modules/sub\n');
+    writeRepoFile(subRepo, 'vendor/sub/tsconfig.json', '{}');
+    writeRepoFile(subRepo, 'src/index.ts', 'export const a = 1;\n');
+    writeRepoFile(subRepo, 'packages/app/src/index.ts', 'export const b = 2;\n');
+    symlinkSync(join(subRepo, 'vendor/sub/tsconfig.json'), join(subRepo, 'tsconfig.json'));
+    symlinkSync(join(subRepo, 'vendor/sub/tsconfig.json'), join(subRepo, 'packages/app/tsconfig.json'));
+    expect(detectNativeAnalyzers(subRepo, ['src/index.ts'])).toEqual([]);
+    expect(detectNativeAnalyzers(subRepo, ['packages/app/src/index.ts'])).toEqual([]);
+  });
+
+  it('deduplicates directory symlinks and analyzersRun across multiple monorepo projects', async () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, 'node_modules/.bin/tsc', '');
+    writeRepoFile(repo, 'packages/a/tsconfig.json', '{}');
+    writeRepoFile(repo, 'packages/a/src/index.ts', 'export const a = 1;\n');
+    writeRepoFile(repo, 'packages/b/tsconfig.json', '{}');
+    writeRepoFile(repo, 'packages/b/src/index.ts', 'export const b = 2;\n');
+    symlinkSync(join(repo, 'packages/a'), join(repo, 'packages/a-alias'));
+
+    expect(detectNativeAnalyzers(repo, ['packages/a/src/index.ts', 'packages/a-alias/src/index.ts'])).toEqual([
+      { name: 'tsc', command: join(repo, 'node_modules', '.bin', 'tsc'), args: ['-p', 'packages/a/tsconfig.json', '--noEmit'] },
+    ]);
+
+    const execCommand = vi.fn(async () => ({ exitCode: 0, stdout: '', stderr: '' }));
+    const report = await runNativeAnalyzers(repo, ['packages/a/src/index.ts', 'packages/b/src/index.ts'], { execCommand });
+    expect(execCommand).toHaveBeenCalledTimes(2);
+    expect(report.analyzersRun).toEqual(['tsc']);
+  });
 });
 
 describe('output parsing & tsc / linter execution', () => {
@@ -166,6 +258,47 @@ describe('output parsing & tsc / linter execution', () => {
     expect(findings).toEqual([
       { analyzer: 'cargo-clippy', severity: 'warn', path: 'src/main.rs', line: 5, message: 'warning: unused variable: `x`' },
       { analyzer: 'cargo-clippy', severity: 'error', path: 'src/lib.rs', line: 19, message: 'error[E0308]: mismatched types' },
+    ]);
+
+    const tempRepo = makeTempRepo();
+    writeRepoFile(tempRepo, 'packages/b/src/ok.ts', 'export const x = 1;\n');
+    const normFindings = parseAnalyzerOutput(
+      'tsc',
+      [
+        '.\\packages\\a\\..\\b\\src\\ok.ts(3,1): error TS2322: bad',
+        `${join(tempRepo, 'packages/b/src/ok.ts')}(4,2): warning TS6133: unused`,
+      ].join('\n'),
+      tempRepo,
+    );
+    expect(normFindings).toEqual([
+      { analyzer: 'tsc', severity: 'error', path: 'packages/b/src/ok.ts', line: 3, message: 'TS2322: bad' },
+      { analyzer: 'tsc', severity: 'warn', path: 'packages/b/src/ok.ts', line: 4, message: 'TS6133: unused' },
+    ]);
+  });
+
+  it('runs real workspace tsc against a monorepo package without root tsconfig.json and catches TS2322', async () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, 'tsconfig.base.json', JSON.stringify({ compilerOptions: { strict: true, noEmit: true } }));
+    writeRepoFile(
+      repo,
+      'packages/pkg-a/tsconfig.json',
+      JSON.stringify({ extends: '../../tsconfig.base.json', include: ['src/**/*.ts'] }),
+    );
+    writeRepoFile(repo, 'packages/pkg-a/src/broken.ts', 'export const count: number = "bad";\n');
+    mkdirSync(join(repo, 'node_modules', '.bin'), { recursive: true });
+    symlinkSync(join(WORKSPACE_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), join(repo, 'node_modules', '.bin', 'tsc'));
+
+    const report = await runNativeAnalyzers(repo, ['packages/pkg-a/src/broken.ts']);
+    expect(report.ok).toBe(false);
+    expect(report.analyzersRun).toEqual(['tsc']);
+    expect(report.findings).toEqual([
+      expect.objectContaining({
+        analyzer: 'tsc',
+        severity: 'error',
+        path: 'packages/pkg-a/src/broken.ts',
+        line: 1,
+        message: expect.stringContaining('TS2322'),
+      }),
     ]);
   });
 });

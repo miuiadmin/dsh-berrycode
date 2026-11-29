@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   ContextPrewarmerEngine,
+  detectNativeAnalyzers,
   GitWorkspaceEngine,
   PREWARM_PACK_MAX_BYTES,
   RECOVERY_BRIEFING_MAX_BYTES,
@@ -195,8 +196,8 @@ public_api:
 
 describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', () => {
   it(
-    'Dogfood 1: live workspace zero-touch CLI check & status exit 0, report IDLE, and create zero state.db files',
-    () => {
+    'Dogfood 1: live workspace zero-touch CLI check & status exit 0, report IDLE, create zero state.db files, and run real monorepo tsc on @berrycode/core',
+    async () => {
       expect(existsSync(CLI_BIN_PATH)).toBe(true);
       const dshHome = mkdtempSync(join(tmpdir(), 'berry-dogfood-live-dsh-'));
       try {
@@ -209,6 +210,18 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         const statusRes = runCompiledCli(['status'], REPO_ROOT, dshHome);
         expect(statusRes.exitCode, `stdout:\n${statusRes.stdout}\nstderr:\n${statusRes.stderr}`).toBe(0);
         expect(statusRes.stdout).toContain('IDLE');
+
+        const coreSpecs = detectNativeAnalyzers(REPO_ROOT, ['packages/core/src/fsm.ts']);
+        expect(coreSpecs).toContainEqual(
+          expect.objectContaining({
+            name: 'tsc',
+            args: ['-p', 'packages/core/tsconfig.json', '--noEmit'],
+          }),
+        );
+        const coreTscReport = await runNativeAnalyzers(REPO_ROOT, ['packages/core/src/fsm.ts']);
+        expect(coreTscReport.ok).toBe(true);
+        expect(coreTscReport.analyzersRun).toContain('tsc');
+        expect(coreTscReport.findings).toEqual([]);
 
         const stateDbFiles = findFilesRecursive(
           dshHome,
@@ -275,9 +288,16 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
     'Dogfood 3: real local git co-change + real Curia pointers via ContextPrewarmerEngine.buildSubagentPack (< 500ms, <= 2,200 B)',
     async () => {
       await withIsolatedLocalClone('prewarmer', async ({ tmpClone, dshHome }) => {
-        // Confirm real commit history was cloned (40+ commits)
+        // Support both full clones (40+ real commits) and shallow clones (seed 2 local co-change commits if depth=1)
         const commitCount = Number(gitSync(tmpClone, ['rev-list', '--count', 'HEAD']).trim());
-        expect(commitCount).toBeGreaterThanOrEqual(40);
+        expect(commitCount).toBeGreaterThanOrEqual(1);
+        if (commitCount < 2) {
+          const toolsPath = join(tmpClone, 'packages/dsh-host/src/tools.ts');
+          const indexPath = join(tmpClone, 'packages/dsh-host/src/index.ts');
+          writeFileSync(toolsPath, `${readFileSync(toolsPath, 'utf8')}\n// shallow co-change seed 1\n`, 'utf8');
+          writeFileSync(indexPath, `${readFileSync(indexPath, 'utf8')}\n// shallow co-change seed 1\n`, 'utf8');
+          gitSync(tmpClone, ['-c', 'user.name=dogfood', '-c', 'user.email=dogfood@local', 'commit', '-am', 'dogfood co-change seed']);
+        }
 
         // Also plant a synthetic Archived: doc inside tmpClone to prove both real superseded and Archived docs are excluded
         writeRel(
@@ -443,8 +463,11 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
     'Dogfood 5: runDiffGuard across real HEAD~1..HEAD, recent production packages/*/src commits, and live fsm.ts diffs',
     async () => {
       await withIsolatedLocalClone('diff-guard', async ({ tmpClone }) => {
-        // 5a. Real HEAD~1..HEAD diff parses cleanly with zero crashes
-        const headDiff = gitSync(tmpClone, ['diff', 'HEAD~1..HEAD']);
+        // 5a. Real HEAD~1..HEAD diff (or git show HEAD on a shallow depth=1 checkout) parses cleanly with zero crashes
+        const commitCount = Number(gitSync(tmpClone, ['rev-list', '--count', 'HEAD']).trim());
+        const headDiff = commitCount >= 2
+          ? gitSync(tmpClone, ['diff', 'HEAD~1..HEAD'])
+          : gitSync(tmpClone, ['show', '--format=', 'HEAD']);
         expect(headDiff.length).toBeGreaterThan(0);
         const headReport = runDiffGuard({
           repoRoot: tmpClone,

@@ -40,8 +40,9 @@ async function resolveGitInfo(cwd: string): Promise<{ isGit: boolean; gitCommonD
 type StoreRes<T> = { readonly status: 'no_sqlite' | 'no_db' } | { readonly status: 'tampered'; readonly detail: string } | { readonly status: 'ok'; readonly value: T };
 
 async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn: (ctx: SqliteCtx) => T): Promise<StoreRes<T>> {
-  let sqlite: typeof import('node:sqlite'), engines: typeof import('@berrycode/engines');
-  try { [sqlite, engines] = await Promise.all([import('node:sqlite'), import('@berrycode/engines')]); } catch { return { status: 'no_sqlite' }; }
+  let sqlite: typeof import('node:sqlite');
+  try { sqlite = await import('node:sqlite'); } catch { return { status: 'no_sqlite' }; }
+  const engines = await import('@berrycode/engines');
   const { dbPath } = engines.resolveExternalDbPath((await resolveGitInfo(cwd)).gitCommonDir, dshHome);
   if (!existsSync(dbPath)) return { status: 'no_db' };
   let store: SqliteCtx['store'] | undefined;

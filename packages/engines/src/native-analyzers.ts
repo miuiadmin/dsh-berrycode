@@ -3,8 +3,8 @@
  * 契约见 docs/ARCHITECTURE.md §3.3 & §4.3 与 .agents/plans/engines/design.md §4。
  */
 import { execFile, type ExecFileOptions } from 'node:child_process';
-import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
-import { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { delimiter, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { AnalyzerFinding, AnalyzerReport, CancelSignal } from '@berrycode/core';
 import { findArchManifestPath, runArchFitnessCheck } from './arch-fitness.js';
@@ -43,12 +43,13 @@ const TSC_DIAG_RE = /^(.+?)\((\d+),\d+\):\s*(error|warning)\s+(TS\d+:\s*.+)$/;
 const COLON_DIAG_RE = /^([^:\s][^:]*?):(\d+)(?::\d+)?(?::|\s+-)\s+(.+)$/;
 const WARN_MSG_RE = /^(?:warning|warn)\b|\[Warning\//i;
 
-const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
+const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
 const localBin = (repoRoot: string, tool: string): string => join(repoRoot, 'node_modules', '.bin', tool);
 const hasAnyFile = (repoRoot: string, names: readonly string[]): boolean => names.some((n) => existsSync(join(repoRoot, n)));
 const isCuriaPath = (p: string): boolean => p === 'AGENTS.md' || p.startsWith('.agents/') || p.startsWith('docs/');
-const isCancelSignal = (v: NativeAnalyzerOptions | CancelSignal | undefined): v is CancelSignal =>
-  v !== undefined && 'aborted' in v && typeof v.aborted === 'boolean';
+const isCancelSignal = (v: NativeAnalyzerOptions | CancelSignal | undefined): v is CancelSignal => v !== undefined && 'aborted' in v && typeof v.aborted === 'boolean';
+const realNative = (p: string): string => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+const isSafeTsconfig = (repoRoot: string, cfg: string): boolean => { const s = resolveSafePath(repoRoot, cfg); try { return s.insideRepo && !s.nestedSubmodule && statSync(s.resolvedPath).isFile(); } catch { return false; } };
 
 export const sanitizeEnv = sanitizeChildEnv;
 
@@ -72,9 +73,19 @@ function isBinaryOnPath(name: string, env: NodeJS.ProcessEnv = process.env): boo
 }
 
 function toRelPath(repoRoot: string, raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '.';
-  return isAbsolute(trimmed) ? normPath(relative(resolve(repoRoot), trimmed) || '.') : normPath(trimmed);
+  const t = raw.trim();
+  if (!t) return '.';
+  const abs = isAbsolute(t), root = abs ? resolveSafePath(repoRoot, '.').resolvedPath : resolve(repoRoot);
+  return normPath(relative(root, abs ? resolveSafePath(repoRoot, t).resolvedPath : resolve(root, normPath(t))) || '.');
+}
+
+function findNearestTsconfigs(repoRoot: string, tsPaths: readonly string[]): string[] {
+  const found = new Set<string>(), realRoot = realNative(repoRoot);
+  for (const rel of tsPaths) for (let dir = posix.dirname(normPath(rel)), prev = ''; dir && dir !== '.' && dir !== '..' && !dir.startsWith('../') && dir !== prev; prev = dir, dir = posix.dirname(dir)) {
+    const cfg = `${dir}/tsconfig.json`;
+    if (existsSync(join(repoRoot, cfg))) { if (isSafeTsconfig(repoRoot, cfg)) { const d = normPath(relative(realRoot, realNative(join(repoRoot, dir)))); if (d && !d.startsWith('..')) found.add(`${d}/tsconfig.json`); } break; }
+  }
+  return [...found].sort().slice(0, 4);
 }
 
 export function detectNativeAnalyzers(repoRoot: string, changedPaths: readonly string[], options?: DetectAnalyzersOptions): AnalyzerCommandSpec[] {
@@ -85,7 +96,9 @@ export function detectNativeAnalyzers(repoRoot: string, changedPaths: readonly s
   const specs: AnalyzerCommandSpec[] = [];
   if (existsSync(join(repoRoot, '.agents', 'tools', 'check-docs.mjs')) && (allMode || normalized.some(isCuriaPath))) specs.push({ name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] });
   const tscBin = localBin(repoRoot, 'tsc');
-  if (existsSync(join(repoRoot, 'tsconfig.json')) && existsSync(tscBin) && hasMatch(TS_RE)) specs.push({ name: 'tsc', command: tscBin, args: ['--noEmit'] });
+  if (existsSync(tscBin) && hasMatch(TS_RE)) for (const cfg of isSafeTsconfig(repoRoot, 'tsconfig.json') ? [''] : findNearestTsconfigs(repoRoot, normalized.filter((p) => TS_RE.test(p)))) {
+    specs.push({ name: 'tsc', command: tscBin, args: cfg ? ['-p', cfg, '--noEmit'] : ['--noEmit'] });
+  }
   const jsTsTargets = normalized.filter((p) => JS_TS_RE.test(p)), jsTsArgs = jsTsTargets.length > 0 ? jsTsTargets : ['.'];
   const oxlintBin = localBin(repoRoot, 'oxlint');
   if (existsSync(oxlintBin) && hasMatch(JS_TS_RE)) specs.push({ name: 'oxlint', command: oxlintBin, args: ['--format', 'unix', '--', ...jsTsArgs] });
@@ -135,8 +148,7 @@ function defaultExecCommand(input: CommandExecInput): Promise<CommandExecResult>
       ...(input.signal instanceof AbortSignal ? { signal: input.signal } : {}),
     };
     execFile(bin, [...input.args], execOpts, (err, stdout, stderr) => {
-      const out = String(stdout ?? '');
-      const errOut = String(stderr ?? '');
+      const out = String(stdout ?? ''), errOut = String(stderr ?? '');
       if (!err) { resolvePromise({ exitCode: 0, stdout: out, stderr: errOut }); return; }
       const e = err as NodeJS.ErrnoException & { code?: number | string };
       const aborted = Boolean(input.signal?.aborted || e.name === 'AbortError' || e.code === 'ABORT_ERR');
@@ -182,7 +194,7 @@ export async function runNativeAnalyzers(
     if (signal?.aborted) { aborted = true; break; }
     const res = await execCommand({ command: spec.command, args: spec.args, cwd: repoRoot, env, timeoutMs, signal });
     if (res.aborted || signal?.aborted) { aborted = true; break; }
-    analyzersRun.push(spec.name);
+    if (!analyzersRun.includes(spec.name)) analyzersRun.push(spec.name);
     const combined = [res.stdout, res.stderr].filter(Boolean).join('\n');
     const parsed = parseAnalyzerOutput(spec.name, combined, repoRoot);
     findings.push(...parsed);
