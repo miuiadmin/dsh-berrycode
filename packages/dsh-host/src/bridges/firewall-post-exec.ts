@@ -100,9 +100,10 @@ const makeToolFailure = (text: string, code: BerryErrorCode, strict = false): Ds
 });
 const extractResultText = (c: unknown): string => typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b): b is { type?: unknown; text?: unknown } => typeof b === 'object' && b !== null && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string').map((b) => b.text as string).join('\n') : '';
 const execIdStr = (exec: DshToolExecution): string => nonEmpty(exec.callId) ?? (typeof exec.token === 'string' ? exec.token : 'exec');
+const joinRaw = (base: string, rel: string): string => `${base.replace(/[\\/]+$/, '')}/${rel.replace(/^[\\/]+/, '')}`;
 const expandEnvPath = (raw: string, homeDir: string, dshHome: string): string => {
   const s = raw.replace(/\$\{DSH_HOME\}|\$DSH_HOME\b/g, dshHome).replace(/\$\{HOME\}|\$HOME\b/g, homeDir);
-  return s === '~' ? homeDir : s.startsWith('~/') ? path.join(homeDir, s.slice(2)) : s;
+  return s === '~' ? homeDir : s.startsWith('~/') ? joinRaw(homeDir, s.slice(2)) : s;
 };
 const decisionFromExt = (extId: string, tool: string, res: FirewallDecision, strict = false): DshToolGuardDecision =>
   res.ok ? undefined : block(res.violations.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; ') || `Blocked by guard "${extId}"`, 'FIREWALL_BLOCKED', { tool, guardId: extId, violations: res.violations }, strict);
@@ -252,9 +253,10 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   if (rawPaths.length > 0 && (WRITE_TOOLS.has(exec.name) || activePolicy !== null || isReadOnly)) {
     const realHomeDir = resolveRootRealpath(homeDir), realDshHome = resolveRootRealpath(dshHome);
     const baseDir = wdCwd ?? exec.cwd ?? exec.agent?.session?.header?.cwd ?? exec.agent?.cwd ?? realRepoRoot;
+    const rawBase = path.isAbsolute(baseDir) ? baseDir : joinRaw(realRepoRoot, baseDir);
     const needsBoundaryCheck = Boolean(activePolicy && !isReadOnly);
     for (const raw of rawPaths) {
-      const expanded = expandEnvPath(raw, homeDir, dshHome), absTarget = path.isAbsolute(expanded) ? expanded : path.resolve(baseDir, expanded);
+      const expanded = expandEnvPath(raw, homeDir, dshHome), absTarget = path.isAbsolute(expanded) ? expanded : joinRaw(rawBase, expanded);
       const safe = needsBoundaryCheck ? resolveSafePath(realRepoRoot, absTarget) : null;
       let resolvedTarget = safe?.resolvedPath ?? '';
       if (!safe) { try { resolvedTarget = normalizePosixPath(realpathSync(absTarget).replace(/\\/g, '/')); } catch { resolvedTarget = resolveSafePath(realRepoRoot, absTarget).resolvedPath; } }

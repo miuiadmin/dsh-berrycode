@@ -187,18 +187,19 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
   return { ok: true, digest: h.update('INDEX_FLAGS\0\0').digest('hex') };
 }
 
-async function loadSubmoduleMeta(realRoot: string): Promise<{ readonly modRoots: readonly string[]; readonly byPath: ReadonlyMap<string, string> }> {
-  const [gd, gm] = await Promise.all([execHardenedGit(realRoot, ['rev-parse', '--git-dir', '--git-common-dir']), execHardenedGit(realRoot, ['config', '--blob', 'HEAD:.gitmodules', '--null', '--get-regexp', '^submodule\\..*\\.path$'])]);
-  const modRoots = gd.exitCode === 0 ? [...new Set(gd.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((d) => path.join(realAbs(path.resolve(realRoot, d)), 'modules')))] : [];
+async function loadSubmoduleMeta(realRoot: string): Promise<{ readonly modRoot: string; readonly byPath: ReadonlyMap<string, string> }> {
+  const [gd, gm] = await Promise.all([execHardenedGit(realRoot, ['rev-parse', '--git-dir']), execHardenedGit(realRoot, ['config', '--blob', 'HEAD:.gitmodules', '--null', '--get-regexp', '^submodule\\..*\\.path$'])]);
+  const modRoot = gd.exitCode === 0 && gd.stdout.trim() ? `${realAbs(path.resolve(realRoot, gd.stdout.trim()))}/modules` : '';
   const byPath = new Map<string, string>();
   if (gm.exitCode === 0) for (const rec of gm.stdout.split('\0')) { const nl = rec.indexOf('\n'); if (nl > 15) byPath.set(normalizePosixPath(rec.slice(nl + 1)), rec.slice(10, nl - 5)); }
-  return { modRoots, byPath };
+  return { modRoot, byPath };
 }
-function inspectSubmodulePtr(realRoot: string, rel: string, modRoots: readonly string[], byPath: ReadonlyMap<string, string>): { readonly modDir: string; readonly inMods: boolean; readonly okPtr: boolean } {
+function inspectSubmodulePtr(realRoot: string, rel: string, modRoot: string, byPath: ReadonlyMap<string, string>): { readonly modDir: string; readonly inMods: boolean; readonly okPtr: boolean } {
   const fullPath = path.join(realRoot, rel), dotGit = path.join(fullPath, '.git'), name = byPath.get(rel) ?? rel;
-  const hit = modRoots.map((r) => [r, realAbs(path.join(r, name))] as const).find(([r, c]) => c.startsWith(`${r}/`) && fs.existsSync(path.join(c, 'HEAD')));
-  const inMods = Boolean(hit), embedded = !inMods && (() => { try { return fs.lstatSync(fullPath).isDirectory() && fs.lstatSync(dotGit).isDirectory(); } catch { return false; } })();
-  const modDir = hit ? hit[1] : embedded ? dotGit : '';
+  const cand = modRoot ? realAbs(path.join(modRoot, name)) : '';
+  const inMods = Boolean(cand && cand.startsWith(`${modRoot}/`) && fs.existsSync(path.join(cand, 'HEAD')));
+  const embedded = !inMods && (() => { try { return fs.lstatSync(fullPath).isDirectory() && fs.lstatSync(dotGit).isDirectory(); } catch { return false; } })();
+  const modDir = inMods ? cand : embedded ? dotGit : '';
   const okPtr = inMods ? (() => { try { if (!fs.lstatSync(fullPath).isDirectory() || !fs.lstatSync(dotGit).isFile()) return false; const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8')); return Boolean(m?.[1] && realAbs(path.resolve(fullPath, m[1].trim())) === modDir); } catch { return false; } })() : embedded;
   return { modDir, inMods, okPtr };
 }
@@ -234,11 +235,11 @@ async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: re
     else if (rec.startsWith('u ')) { const p = afterSpace(rec, 10); if (p !== null) out.push({ path: p, untracked: false, status: rec.slice(2, 4) }); }
   }
   if (gitlinks.size > 0) {
-    const seen = new Set(out.map((e) => normalizePosixPath(e.path))), { modRoots, byPath } = await loadSubmoduleMeta(realRoot);
+    const seen = new Set(out.map((e) => normalizePosixPath(e.path))), { modRoot, byPath } = await loadSubmoduleMeta(realRoot);
     for (const [sp, oid] of gitlinks) {
       if (seen.has(sp)) continue;
       if (!resolveSafePath(realRoot, sp).insideRepo) { out.push({ path: sp, untracked: false, status: '.M' }); continue; }
-      const fullPath = path.join(realRoot, sp), { modDir, inMods, okPtr } = inspectSubmodulePtr(realRoot, sp, modRoots, byPath);
+      const fullPath = path.join(realRoot, sp), { modDir, inMods, okPtr } = inspectSubmodulePtr(realRoot, sp, modRoot, byPath);
       let dirty = inMods && !okPtr;
       if (!dirty && !inMods && !okPtr) try { const st = fs.lstatSync(fullPath); dirty = !st.isDirectory() || fs.existsSync(path.join(fullPath, '.git')) || fs.readdirSync(fullPath).length > 0; } catch { dirty = true; }
       if (!dirty && fallback && modDir) {
@@ -286,14 +287,13 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
   }
 
   async capturePreDispatchSnapshot(repoRoot: string, protectedPaths: readonly string[]): Promise<PreDispatchSnapshot> {
-    const realRoot = realAbs(repoRoot), dirtyP = listDirtyInternal(realRoot).catch((e: unknown) => e);
-    const cp = await verifyGitControlPlane(realRoot);
+    const realRoot = realAbs(repoRoot), cp = await verifyGitControlPlane(realRoot);
     if (!cp.ok) throw new Error(`Git control plane invalid: ${cp.detail}`);
     const protectedStates = new Map<string, FileSnap>();
     for (const raw of protectedPaths) { const rel = toRel(realRoot, raw); protectedStates.set(rel, this.snapFile(realRoot, rel, false)); }
-    const dirtyRes = await dirtyP; if (dirtyRes instanceof Error) throw dirtyRes;
+    const { dirty: dirtyList } = await listDirtyInternal(realRoot);
     const dirty = new Map<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>();
-    for (const e of (dirtyRes as { readonly dirty: readonly DirtyPathEntry[] }).dirty) { const rel = toRel(realRoot, e.path); dirty.set(rel, { entry: { ...e, path: rel }, snap: this.snapFile(realRoot, rel, true) }); }
+    for (const e of dirtyList) { const rel = toRel(realRoot, e.path); dirty.set(rel, { entry: { ...e, path: rel }, snap: this.snapFile(realRoot, rel, true) }); }
     const mirrorId = randomUUID();
     this.mirrors.set(mirrorId, { dirty, protectedStates });
     if (this.mirrors.size > MAX_STORED_MIRRORS) { const first = this.mirrors.keys().next().value; if (first) this.mirrors.delete(first); }
@@ -301,15 +301,14 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
   }
 
   async reconcilePostDispatch(input: PostDispatchReconcileInput): Promise<PostDispatchReconcileResult> {
-    const realRoot = realAbs(input.repoRoot), mirror = this.mirrors.get(input.snapshot.mirrorId);
-    const dirtyP = mirror ? listDirtyInternal(realRoot).catch((e: unknown) => e) : null;
-    const postCp = await verifyGitControlPlane(realRoot);
+    const realRoot = realAbs(input.repoRoot), postCp = await verifyGitControlPlane(realRoot);
     if (!postCp.ok || postCp.digest !== input.snapshot.controlPlaneDigest) {
       return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED', detail: postCp.ok ? 'Git control-plane digest changed during dispatch' : postCp.detail };
     }
-    if (!mirror || !dirtyP) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: 'Pre-dispatch mirror missing/evicted' };
-    const dirtyRes = await dirtyP; if (dirtyRes instanceof Error) throw dirtyRes;
-    const postDirty = new Map<string, DirtyPathEntry>(), { dirty: postList, gitlinks: headGitlinks } = dirtyRes as { readonly dirty: readonly DirtyPathEntry[]; readonly gitlinks: ReadonlySet<string> };
+    const mirror = this.mirrors.get(input.snapshot.mirrorId);
+    if (!mirror) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: 'Pre-dispatch mirror missing/evicted' };
+    const { dirty: postList, gitlinks: headGitlinks } = await listDirtyInternal(realRoot);
+    const postDirty = new Map<string, DirtyPathEntry>();
     for (const e of postList) { const rel = toRel(realRoot, e.path); postDirty.set(rel, { ...e, path: rel }); }
     const changed = new Set<string>();
     for (const [rel, e] of postDirty) {
@@ -385,7 +384,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         const gl = /^160000 commit ([0-9a-f]{40,64})\t/i.exec(ls)?.[1];
         if (gl) {
           clearSymAnc(rel, true);
-          const { modRoots, byPath } = await loadSubmoduleMeta(realRoot), { modDir, inMods, okPtr } = inspectSubmodulePtr(realRoot, rel, modRoots, byPath);
+          const { modRoot, byPath } = await loadSubmoduleMeta(realRoot), { modDir, inMods, okPtr } = inspectSubmodulePtr(realRoot, rel, modRoot, byPath);
           if (inMods && !okPtr) { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(fullPath, { recursive: true }); fs.writeFileSync(path.join(fullPath, '.git'), `gitdir: ${normalizePosixPath(path.relative(fullPath, modDir))}\n`); }
           if (modDir) {
             const r = await execHardenedGit(fullPath, ['--git-dir', modDir, '--work-tree', fullPath, 'reset', '--hard', gl]);

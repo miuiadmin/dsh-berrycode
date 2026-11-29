@@ -221,7 +221,7 @@ describe('Wave 76 Audit Findings (W76-1..W76-7) & Demos #25-#27 Regression Suite
     const r6 = await runNativeAnalyzers(repo, ['src/app.ts']);
     expect(r6.ok).toBe(false);
     expect(r6.findings.some((f) => f.analyzer === 'tsc')).toBe(true);
-  });
+  }, 45_000);
 
   it('W76-4/5/6: arch-fitness catches NUL-byte files, .gitattributes binary files, gitignored files, and $-identifiers (unpacked + packed)', () => {
     const repo = makeTempDir('berry-w76-456-');

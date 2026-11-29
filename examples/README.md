@@ -1,22 +1,22 @@
 # `dsh-berrycode` 可运行示例目录
 
-本目录收录 `dsh-berrycode` 全部 27 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
+本目录收录 `dsh-berrycode` 全部 30 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
 
 ## 快速开始
 
-在仓库根目录执行构建并一键串联运行全部 27 个示例（需 `Node >= 22.19.0`，零仓库污染）：
+在仓库根目录执行构建并一键串联运行全部 30 个示例（需 `Node >= 22.19.0`，零仓库污染）：
 
 ```bash
 pnpm run build && pnpm run demo:all
 ```
 
-如需单独运行某个示例、十五大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
+如需单独运行某个示例、十八大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
 
 ```bash
 # 运行单个端到端示例（若尚未构建，脚本会自动补构所需 Bundle）
 node examples/run-demo.mjs
 
-# 单独运行十五大规模化大型项目示例
+# 单独运行十八大规模化大型项目示例
 pnpm run demo:saas
 pnpm run demo:microservices
 pnpm run demo:legacy
@@ -32,12 +32,15 @@ pnpm run demo:mega
 pnpm run demo:iot
 pnpm run demo:media
 pnpm run demo:erp10k
+pnpm run demo:hipaa
+pnpm run demo:fintech
+pnpm run demo:robotics12k
 
 # 运行单个示例对应的 Vitest 回归套件
 pnpm vitest run evals/demo-script.test.ts
 ```
 
-## 27 个示例索引
+## 30 个示例索引
 
 下表按 [package.json](../package.json) 的 `demo:all` 执行顺序排列，每一项均附脚本相对路径、覆盖档位与架构层、核心验证能力及对应的回归测试文件：
 
@@ -70,10 +73,13 @@ pnpm vitest run evals/demo-script.test.ts
 | 25 | [run-iot-embedded-edge-fleet-demo.mjs](./run-iot-embedded-edge-fleet-demo.mjs) | `T3` / 700+ 文件五语种 IoT 车队 | 700+ 文件五语种物联网与嵌入式边缘设备 Monorepo（C/C++ 固件、Rust 边缘 Crate、Go MQTT、Python 标定、TS 看板）：前导 `-` 与括号/中文/二进制特殊路径字节级无损回滚（`--literal-pathspecs`）、常驻 PTY（`allowPersistentPtyAsWriter`）与后台任务 `BACKGROUND_JOB_ACTIVE` / `job/settled` 闭环，以及四路内置测试执行器实跑。 | [iot-embedded-edge-fleet-demo.test.ts](../evals/iot-embedded-edge-fleet-demo.test.ts) |
 | 26 | [run-media-streaming-cdn-demo.mjs](./run-media-streaming-cdn-demo.mjs) | `T3` / 900+ 文件媒体 CDN + 全 5 熔断 | 900+ 文件全球流媒体 CDN 平台（全 4 插件同宿挂载 + 编译态浏览器 Dock）：旧版无 `oracles.cwd` 的 v1 `state.db` 活体在线原子升级与写前 `.v1.bak` 留存、同仓触发并恢复全部 5 类熔断器（`BUDGET`、`HOURS`、`C5_DEADLOCK`、`maxFileLoc`、`REMEDIATION_LIMIT`）、`parallel` 槽位与链式 Rung 5 `mutator` 实测。 | [media-streaming-cdn-demo.test.ts](../evals/media-streaming-cdn-demo.test.ts) |
 | 27 | [run-global-erp-10k-scale-demo.mjs](./run-global-erp-10k-scale-demo.mjs) | `T3` / 10,000 文件 25 包 ERP | 10,000 文件 25 包全球企业级 ERP Monorepo 极限压测（25 份独立 `tsconfig.json`、25 层架构清单 250,000 层对、无根 `tsconfig`）：10k 文件零 `ENOBUFS` 控制面校验与 O(dirty) 基准、全仓多行/动态导入 `arch-fitness` 拦截、`tscRepoDigest` 缓存加速、3 Slice 9 任务 T3 闭环、崩溃无损恢复与深层子目录 CLI 导出。 | [global-erp-10k-scale-demo.test.ts](../evals/global-erp-10k-scale-demo.test.ts) |
+| 28 | [run-healthcare-hipaa-zero-trust-demo.mjs](./run-healthcare-hipaa-zero-trust-demo.mjs) | `T3` / 750 文件 HIPAA 零信任 | 750+ 文件医疗合规 HIPAA 零信任平台（Git Index v4 + Go FHIR + Python 临床 NLP + TS EHR）：15 路红队内鬼攻击全拦截（含相对路径 `<symlink>/..`、Vitest 跳过门禁、Diff-Guard TSX/模板字面量绕过与 SQLite 哨兵）、三语种延迟集成证明、6 密钥零 PII 脱敏与编译态 CLI 导出。 | [healthcare-hipaa-zero-trust-demo.test.ts](../evals/healthcare-hipaa-zero-trust-demo.test.ts) |
+| 29 | [run-fintech-payments-chaos-failover-demo.mjs](./run-fintech-payments-chaos-failover-demo.mjs) | `T3` / 1,500 文件混沌容灾 + `.tgz` | 1,500+ 文件跨境支付与账本平台全链路混沌工程（0 提交空仓演进至三分支 `main` / `feature/sepa` / `hotfix/fx`）：死进程 PID 原子接管、隐藏 `refs/berrycode/crash/*` 隔离、全 4 插件同宿挂载与链式 Rung 5 变异击杀、2 探针 Flaky 隔离及独立解包 `.tgz` 仓外 Host 与 CLI 互操作。 | [fintech-payments-chaos-failover-demo.test.ts](../evals/fintech-payments-chaos-failover-demo.test.ts) |
+| 30 | [run-autonomous-robotics-polyglot-12k-demo.mjs](./run-autonomous-robotics-polyglot-12k-demo.mjs) | `T3` / 12,000 文件 30 模块五语种 | 12,000 文件 30 模块五语种自动驾驶机器人 Monorepo（C++ 感知、Rust 控制、Go 调度、Python 运动学、TS 仿真、30 份 `tsconfig.json`、30 层 360,000 层对）：12k 文件 `< 20 ms` `scanIndexClean` 控制面、30 包 `tscRepoDigest` 缓存加速、4 路内置测试实跑、3 Slice 8 任务闭环与深层子目录 CLI 导出。 | [autonomous-robotics-polyglot-12k-demo.test.ts](../evals/autonomous-robotics-polyglot-12k-demo.test.ts) |
 
 ## 隔离与零污染保证
 
-所有 27 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
+所有 30 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
 
 多语言示例 [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) 会自动探测本机 `python3`、`go` 与 `cargo` 工具链：存在时执行真实命令并将 `CARGO_TARGET_DIR` 指向临时沙箱内目录，缺失时自动降级到确定性 `parseMachineReport` 校验或沙箱内隔离 `cargo` 垫片，因此无额外外部环境依赖即可在任意 `Node >= 22.19.0` 机器上稳定通过。
 
