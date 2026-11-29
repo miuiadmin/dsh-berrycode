@@ -13,8 +13,8 @@ type MutableLayer = { name: string; globs: string[]; forbidImports: string[] };
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'lib', '.git']);
 const SRC_RE = /\.[cm]?[jt]sx?$/i;
 const IMPORT_RE = /\b(?:import|export)(?:(?:\s+type)?\s*(?:\*(?:\s*as\s+[\w$]+)?\s+|\*|\{[^}]*\})\s*|\s+(?:type\s+)?[\w$]+(?:\s*,\s*(?:\{[^}]*\}\s*|\*\s*as\s+[\w$]+\s+)|\s+))from\s*['"]([^'"]+)['"]|\bimport\s*['"]([^'"]+)['"]|\b(?:import|require)\s*\(\s*(?:['"]([^'"]+)['"]|`([^`]+)`)\s*(?:,\s*[^)]*)?\)/g;
-const EXPORT_SYM_RE = /\bexport\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)|\bexport(?:\s+type)?\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['"][^'"]+['"]/g;
-const DECL_EXPORT_RE = /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+class|function\s*\*?|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)\b/gm;
+const EXPORT_SYM_RE = /\bexport\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+class|const\s+enum|function\s*\*?|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)|\bexport(?:\s+type)?\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['"][^'"]+['"]/g;
+const DECL_EXPORT_RE = /(?:^|[;{}])[^\S\r\n]*export(?:\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+class|const\s+enum|function\s*\*?|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)\b|(?:\s+type)?\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['"][^'"]+['"])/gm;
 const NAMED_EXPORT_RE = /\bexport(?:\s+type)?\s*\{([^}]*)\}/g;
 const LOCAL_NAMED_EXPORT_RE = /\bexport(?:\s+type)?\s*\{([^}]*)\}(?!\s*from\s*['"])/g;
 const STAR_EXPORT_RE = /\bexport(?:\s+type)?\s*\*\s*from\s*['"]([^'"]+)['"]/g;
@@ -169,7 +169,7 @@ export function runArchFitnessCheck(repoRoot: string, changedPaths?: readonly st
       const line = lineOf(clean, m.index ?? 0);
       for (const l of matched) if (l.forbidImports.some((p) => matchesForbid(spec, p))) add(relPath, `Layer ${l.name} forbids import "${spec}"`, line);
     }
-    for (const m of clean.matchAll(DECL_EXPORT_RE)) checkOwner(relPath, m[1]!, lineOf(clean, m.index ?? 0));
+    for (const m of clean.matchAll(DECL_EXPORT_RE)) checkOwner(relPath, (m[1] ?? m[2])!, lineOf(clean, m.index ?? 0));
     for (const m of clean.matchAll(LOCAL_NAMED_EXPORT_RE)) {
       const line = lineOf(clean, m.index ?? 0);
       for (const sym of parseNamedExports(m[1] ?? '')) checkOwner(relPath, sym, line);

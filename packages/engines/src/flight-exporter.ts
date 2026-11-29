@@ -103,7 +103,8 @@ export function exportFlightReport(options: FlightExportOptions): FlightExportRe
     budget: { maxBudgetUsd: data.run.maxBudgetUsd, spentUsd: data.run.spentUsd, spentTokens: data.run.spentTokens, maxHours: data.run.maxHours, elapsedHours: Math.round(Math.max(0, (data.run.updatedAt - data.run.startedAt) / 3_600_000) * 1000) / 1000 },
     requirementMatrix: matrix, units: data.units, oracles: data.oracles, events: data.events, ledgerNotes: data.ledgerNotes,
   };
-  writePrivate(jsonPath, `${JSON.stringify(payload, null, 2)}\n`); writePrivate(mdPath, externalMd);
+  const safeJson = JSON.stringify(payload, (_k, v) => (typeof v === 'string' ? redactSensitiveText(v) : v), 2);
+  writePrivate(jsonPath, `${safeJson}\n`); writePrivate(mdPath, redactSensitiveText(externalMd));
   let curiaReportPath: string | null = null, curiaNotePath: string | null = null;
   if (options.writeCuriaDir) {
     curiaReportPath = join(options.writeCuriaDir, 'research', curiaFile); curiaNotePath = join(options.writeCuriaDir, 'notes', 'implemented', curiaFile);

@@ -300,6 +300,19 @@ describe('resolveCuriaActivePointers', () => {
     expect(pointers).toContain('docs/ULTRACODE_SPEC.md (standard v1.2.0)');
     expect(pointers.some((p) => p.includes('plans/ultracode/design.md'))).toBe(false);
   });
+
+  it('CP-01: keeps Type: spec + Status: done active while filtering Status: done for non-spec docs (direct and via Superseded-by)', () => {
+    const repo = makeTempDir('berry-prewarm-cp01-');
+    writeFile(repo, '.agents/plans/spec-done/design.md', '# Spec Done\n\nType: spec\nStatus: done\nVersion: 1.0.0\n');
+    writeFile(repo, '.agents/plans/plan-done/design.md', '# Plan Done\n\nType: plan\nStatus: done\n');
+    writeFile(repo, '.agents/plans/prop-done/design.md', '# Proposal Done\n\nType: proposal\nStatus: done\n');
+    writeFile(repo, 'docs/DONE_PLAN.md', '# Done Plan\n\nType: plan\nStatus: done\n');
+    writeFile(repo, 'docs/SUP_TO_PLAN_DONE.md', '# Sup to Plan Done\n\nType: plan\nStatus: superseded\nSuperseded-by: ./DONE_PLAN.md\n');
+    writeFile(repo, 'docs/SUP_TO_SPEC_DONE.md', '# Sup to Spec Done\n\nType: spec\nStatus: superseded\nSuperseded-by: ../.agents/plans/spec-done/design.md\n');
+
+    const pointers = resolveCuriaActivePointers(repo);
+    expect(pointers).toEqual(['.agents/plans/spec-done/design.md (spec v1.0.0)']);
+  });
 });
 
 describe('buildSubagentPack', () => {

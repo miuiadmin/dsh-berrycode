@@ -91,7 +91,7 @@ function resolveCuriaEndpoint(root: string, startAbs: string): { readonly abs: s
     for (let m: RegExpExecArray | null; i < lines.length && (m = /^([A-Za-z][A-Za-z-]*):\s*(.*)$/.exec(lines[i]!)); i += 1) f.set(m[1]!.toLowerCase(), m[2]!.trim());
     const type = f.get('type') || null, status = f.get('status')?.toLowerCase() || null;
     if (!type || f.has('archived')) return null;
-    if (status !== 'superseded') return status && INACTIVE_STATUSES.has(status) ? null : { abs, type, version: f.get('version') || null };
+    if (status !== 'superseded') return status && (INACTIVE_STATUSES.has(status) || (status === 'done' && type.toLowerCase() !== 'spec')) ? null : { abs, type, version: f.get('version') || null };
     const sup = f.get('superseded-by'), target = sup ? (/\[[^\]]*\]\(([^)]+)\)/.exec(sup)?.[1] ?? sup).split('#')[0]?.trim() ?? '' : '';
     if (!target) return null;
     cur = fs.existsSync(path.resolve(path.dirname(abs), target)) ? path.resolve(path.dirname(abs), target) : path.resolve(realRoot, target);

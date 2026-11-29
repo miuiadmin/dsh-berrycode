@@ -333,4 +333,67 @@ describe('flight-exporter', () => {
       store.close();
     }
   });
+
+  it('FE-01: redacts secrets across exported external .json (keeping valid JSON) and .md artifacts', () => {
+    const root = mkTemp('berry-exporter-fe01-');
+    const exportDir = join(root, 'exports');
+    const store = SqliteStateStore.open({ dbPath: ':memory:' });
+    const pemBody = 'MIIEvQIBADANBgkqhkiG9w0';
+    const pem = `${'-----BEGIN '}PRIVATE KEY-----\n${pemBody}\n${'-----END '}PRIVATE KEY-----`;
+    const skTok = `${'sk'}-secretkey1234567890`;
+    const ghTok = `${'ghp'}_abcdef1234567890abcd`;
+    const awsKey = `${'AKIA'}IOSFODNN7EXAMPLE`;
+    const jwtTok = 'eyJhbGciOiJIUzI1NiJ9.payload';
+    const bearer = `${'Bearer'} ${jwtTok}`;
+    const secrets = [pemBody, skTok, ghTok, awsKey, jwtTok, 'superSecretPass123', 'topSecretApiVal999', 'evtTokenVal888'];
+    try {
+      store.createRun({
+        runId: 'run-fe01',
+        workspaceRoot: root,
+        ownerSessionId: 'sess-fe01',
+        ownerPid: process.pid,
+        leaseMs: 60_000,
+        tier: 2,
+        state: 'IDLE',
+        originalObjective: `Use ${pem} and ${skTok}`,
+        currentObjective: `Auth ${bearer} with ${ghTok}`,
+        baseCommitSha: 'a'.repeat(40),
+      });
+      store.upsertRequirements('run-fe01', [
+        { reqId: 'REQ-SEC', kind: 'REQ', status: 'active', statement: `AWS key ${awsKey}`, revisionIntroduced: 1 },
+      ]);
+      store.upsertUnits('run-fe01', [
+        {
+          unitId: 'u-sec', parentId: null, kind: 'task', seq: 1, wave: 0, isSketch: false,
+          title: 'Rotate PASSWORD=superSecretPass123', reqIds: ['REQ-SEC'], dependsOn: [],
+          allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'done', commitSha: null, lastFailureSig: 'API_KEY="topSecretApiVal999"',
+        },
+      ]);
+      store.upsertOracles('run-fe01', [
+        { oracleId: 'ora-sec', reqIds: ['REQ-SEC'], kind: 'unit', argv: ['curl', '-H', `Authorization: ${bearer}`], proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0 },
+      ]);
+      store.runInShortTx((tx) => {
+        tx.appendEvent('run-fe01', 'verification', JSON.stringify({ API_TOKEN: 'evtTokenVal888', key: skTok }), 'u-sec');
+      });
+      store.upsertLedgerNote(root, {
+        noteId: 'note-fe01', kind: 'debt', scopePath: 'src/auth.ts',
+        title: `Drop ${skTok}`, summary: 'API_KEY=topSecretApiVal999', upgradePlan: `Replace ${awsKey}`, status: 'active',
+      });
+
+      const res = exportFlightReport({ store, runId: 'run-fe01', exportDir, date: '2026-11-28' });
+      const rawJson = readFileSync(res.jsonPath, 'utf8');
+      const rawMd = readFileSync(res.mdPath, 'utf8');
+      // Exported JSON must remain valid JSON (replacer redacts string values without stripping JSON quotes)
+      const parsed = JSON.parse(rawJson) as { run: { currentObjective: string }; events: { payloadJson: string }[] };
+      expect(parsed.run.currentObjective).toContain('[REDACTED]');
+      expect(parsed.events[0]?.payloadJson).toContain('[REDACTED]');
+      for (const s of secrets) {
+        expect(rawJson).not.toContain(s);
+        expect(rawMd).not.toContain(s);
+      }
+      expect(rawMd).toContain('[REDACTED]');
+    } finally {
+      store.close();
+    }
+  });
 });

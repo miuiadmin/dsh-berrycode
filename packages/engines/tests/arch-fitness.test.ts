@@ -341,4 +341,36 @@ describe('runArchFitnessCheck & runNativeAnalyzers opt-in behavior', () => {
       { name: "it''s # ok", globs: ['lib/**'], forbidImports: ['a\\"#b'] },
     ]);
   });
+
+  it('AF-01: catches same-line decl exports, const enum (owner + public_api), and namespace star-as re-exports', () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, '.berrycode/arch-manifest.yaml', [
+      'canonical_owners:',
+      '  ownedSym: packages/core/src/owner.ts',
+      '  ownedSym2: packages/core/src/owner.ts',
+      '  OwnedEnum: packages/core/src/owner.ts',
+      '  ownedNs: packages/core/src/owner.ts',
+      '  ownedTypeNs: packages/core/src/owner.ts',
+      'public_api:',
+      '  packages/core/src/index.ts: [OwnedEnum]',
+    ].join('\n'));
+    writeRepoFile(repo, 'packages/core/src/owner.ts', 'export const enum OwnedEnum { A = 1 }\n');
+    writeRepoFile(repo, 'packages/core/src/index.ts', "export * from './owner.js';\n");
+    writeRepoFile(repo, 'packages/core/src/bypass.ts', [
+      'const x = 1; export function ownedSym() {}',
+      'export const a = 1; export const ownedSym2 = 2;',
+      'export const enum OwnedEnum { B = 2 }',
+      "export * as ownedNs from './owner.js';",
+      "const y = 1; export type * as ownedTypeNs from './owner.js';",
+    ].join('\n'));
+
+    const findings = runArchFitnessCheck(repo);
+    expect(findings.map((f) => [f.path, f.line, f.message])).toEqual([
+      ['packages/core/src/bypass.ts', 1, 'Canonical owner violation: ownedSym belongs to packages/core/src/owner.ts'],
+      ['packages/core/src/bypass.ts', 2, 'Canonical owner violation: ownedSym2 belongs to packages/core/src/owner.ts'],
+      ['packages/core/src/bypass.ts', 3, 'Canonical owner violation: OwnedEnum belongs to packages/core/src/owner.ts'],
+      ['packages/core/src/bypass.ts', 4, 'Canonical owner violation: ownedNs belongs to packages/core/src/owner.ts'],
+      ['packages/core/src/bypass.ts', 5, 'Canonical owner violation: ownedTypeNs belongs to packages/core/src/owner.ts'],
+    ]);
+  });
 });
