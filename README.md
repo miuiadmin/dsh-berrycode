@@ -48,6 +48,8 @@
 - `evals/`：四层 AST 依赖方向门禁（`arch-boundaries.test.ts`）与 16 项跨仓 A/B 消融套件（`ablation-suite/`）。
 - `LICENSE`：MIT 开源许可证。
 - `.github/workflows/ci.yml`：CI 门禁流水线（`build`、`verify`、`selftest` 与 `check-docs --strict`）。
+- `.github/workflows/release.yml`：`v*.*.*` Tag 触发的自动化发版与 `SHA256SUMS.txt` 校验流水线。
+- `scripts/pack-release.mjs`：可复用发版打包与校验和脚本。
 
 ## 安装插件（DSH）
 
