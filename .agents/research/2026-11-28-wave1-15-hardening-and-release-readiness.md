@@ -4,11 +4,11 @@ Type: evidence
 Status: current
 Updated: 2026-11-29
 
-一句话说明：记录 `dsh-berrycode` 在基线提交 `6c9b59d`（完成 Wave 31–32 加固与 `packages/`、`extensions/` 双线零缺陷收敛认证 `certifiedClean: true, findings: []`，核心五包体量连续七轮稳守 `7,411 LOC` 不变，补齐四插件全栈集成与全 6 子命令编译态运维 CLI E2E，全仓收敛至 `64` 组测试套件、`1,105+` 单元/集成/E2E 用例 + `3` 条消融用例与含四语言多语种 Monorepo 演示在内的 `11/11` 一键 Demo）后的核心体量、测试矩阵、本机 DSH `0.2.2-rc.5` 独立 `.tgz` 真机与离线解包独立运行实测、四条发版红线、千文件规模基准、上下文经济学与 KV-Cache 硬上限合规、企业治理/4-Run 历史生命周期/Skills 对齐及安全/CLI/Worktree/200 例假阳性/生产边界/组合不变量/5 大混沌故障注入/扩展红队压测原始证据。
+一句话说明：记录 `dsh-berrycode` 在基线提交 `cc51279`（完成 Wave 31–33 加固与 `packages/`、`extensions/` 双线零缺陷收敛认证 `certifiedClean: true, findings: []`，核心五包体量连续八轮稳守 `7,411 LOC` 不变，补齐四插件全栈集成、全 6 子命令编译态运维 CLI E2E 与含四语言多语种 Monorepo 及债项上限/预算熔断/纠偏上限救援与编译态 CLI 生产门禁在内的 `12/12` 完整一键 Demo，全仓收敛至 `65` 组测试套件、`1,106+` 单元/集成/E2E 用例 + `3` 条消融用例）后的核心体量、测试矩阵、本机 DSH `0.2.2-rc.5` 独立 `.tgz` 真机与离线解包独立运行实测、四条发版红线、千文件规模基准、上下文经济学与 KV-Cache 硬上限合规、企业治理/4-Run 历史生命周期/Skills 对齐及安全/CLI/Worktree/200 例假阳性/生产边界/组合不变量/5 大混沌故障注入/扩展红队压测原始证据。
 
 ## 采集方式与复现命令
 
-- 采集基线提交：`6c9b59d`（采集日期 `2026-11-29`，承接 Wave 15、Wave 27 与 Wave 30–32 `packages/` 及 `extensions/` 双线零缺陷收敛认证，核心五包体量在 Wave 26–32 连续七轮零增长冻结于 `7,411 LOC`，覆盖 `packages/core`、`packages/engines`、`packages/dsh-host`、`packages/client`、`packages/cli`、`extensions/` 与 `evals/`）。
+- 采集基线提交：`cc51279`（采集日期 `2026-11-29`，承接 Wave 15、Wave 27 与 Wave 30–33 `packages/` 及 `extensions/` 双线零缺陷收敛认证与 `12/12` 完整示例矩阵补齐，核心五包体量在 Wave 26–33 连续八轮零增长冻结于 `7,411 LOC`，覆盖 `packages/core`、`packages/engines`、`packages/dsh-host`、`packages/client`、`packages/cli`、`extensions/` 与 `evals/`）。
 - 全量构建、类型检查、文档严格门禁、全套测试与消融验证复现命令：
 
 ```bash
@@ -32,7 +32,7 @@ node .agents/tools/check-docs.mjs --strict && node .agents/tools/check-docs.mjs 
 
 ### 1. 核心五包体量与测试覆盖基线
 
-核心五包全部 TypeScript 源码实测 `7,411 LOC` 且跨越 Wave 26–32 连续七轮零增长冻结（纯运行态 `7,312 LOC`，严守 `≤ 7,500 LOC` 硬红线，留有 `89 LOC` 余量），全仓覆盖 `64` 组测试套件（含 `63` 组单元/集成/E2E/Fuzz/Worktree/Rust/Vitest/Go/Python/DSH 真机/6 门禁预算/200 例假阳性/Unicode/生产边界/组合不变量/5 大混沌故障注入/跨工具钩子链/上下文经济学与 KV-Cache 硬上限/企业治理与 4-Run 历史生命周期及 Skills 对齐/离线解包 `.tgz` 发布冒烟/三大扩展安全压测与四插件全栈集成/全 6 子命令运维 CLI E2E/压测/规模/示例套件共 `1,105+` 实证用例 + `1` 组 `3` 条 16 项 `n = 3` 消融套件共 `96` 次隔离运行）、12 腿 CLI `selftest`（`12/12`）与 `11/11` 一键可运行示例（`pnpm run demo:all`，含 TypeScript/JS + Python + Go + Rust/Cargo 四语言多语种 Monorepo 演示）。
+核心五包全部 TypeScript 源码实测 `7,411 LOC` 且跨越 Wave 26–33 连续八轮零增长冻结（纯运行态 `7,312 LOC`，严守 `≤ 7,500 LOC` 硬红线，留有 `89 LOC` 余量），全仓覆盖 `65` 组测试套件（含 `64` 组单元/集成/E2E/Fuzz/Worktree/Rust/Vitest/Go/Python/DSH 真机/6 门禁预算/200 例假阳性/Unicode/生产边界/组合不变量/5 大混沌故障注入/跨工具钩子链/上下文经济学与 KV-Cache 硬上限/企业治理与 4-Run 历史生命周期及 Skills 对齐/离线解包 `.tgz` 发布冒烟/三大扩展安全压测与四插件全栈集成/全 6 子命令运维 CLI E2E/压测/规模/示例套件共 `1,106+` 实证用例 + `1` 组 `3` 条 16 项 `n = 3` 消融套件共 `96` 次隔离运行）、12 腿 CLI `selftest`（`12/12`）与 `12/12` 完整一键可运行示例（`pnpm run demo:all`，含 TypeScript/JS + Python + Go + Rust/Cargo 四语言多语种 Monorepo 与债项上限/预算熔断/`REMEDIATION_LIMIT_REACHED` → `/berry amend` 救援及编译态 CLI 生产门禁演示）。
 
 | 模块包 | 源码体量（LOC） | 包内单测数 | 模块权威设计 |
 | --- | ---: | ---: | --- |
@@ -41,11 +41,11 @@ node .agents/tools/check-docs.mjs --strict && node .agents/tools/check-docs.mjs 
 | `packages/dsh-host`（含 `dsh-types.ts` `99 LOC`） | `2,818` | `142` | [dsh-host/design.md](../plans/dsh-host/design.md) |
 | `packages/client` | `147` | `6` | [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) |
 | `packages/cli` | `186` | `10` | [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) |
-| **核心五包合计** | **`7,411`（Wave 26–32 连续七轮冻结，红线 `≤ 7,500`，余量 `89`）** | **`886`（全仓 `64` 组套件含 `evals/` 共 `1,105+` 单元/E2E 用例 + `3` 条消融用例）** | [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) |
+| **核心五包合计** | **`7,411`（Wave 26–33 连续八轮冻结，红线 `≤ 7,500`，余量 `89`）** | **`886`（全仓 `65` 组套件含 `evals/` 共 `1,106+` 单元/E2E 用例 + `3` 条消融用例）** | [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) |
 
-### 2. Wave 1–32 多轮对抗加固与零缺陷收敛台账
+### 2. Wave 1–33 多轮对抗加固与零缺陷收敛台账
 
-历经 32 轮多智能体工作流对抗审计与修复，全仓先后在 Wave 15 与 Wave 27 达成核心 `packages/` 零缺陷收敛认证，并于 Wave 30–32 达成 `extensions/` 零缺陷收敛认证，实现 `packages/` 与 `extensions/` 双线 `certifiedClean: true, findings: []` 收敛；同时补齐四插件全栈集成、全 6 子命令编译态运维 CLI E2E（独立临时目录隔离）及含四语言多语种 Monorepo 演示在内的 `11/11` 一键可运行示例，核心五包体量跨越 Wave 26–32 连续七轮严格冻结于 `7,411 LOC` 不变，最终收敛至 `6c9b59d`（`64` 组套件、`1,105+` 单元/E2E 用例 + `3` 条消融用例、`11/11` Demo）。
+历经 33 轮多智能体工作流对抗审计与修复，全仓先后在 Wave 15 与 Wave 27 达成核心 `packages/` 零缺陷收敛认证，并于 Wave 30–32 达成 `extensions/` 零缺陷收敛认证，实现 `packages/` 与 `extensions/` 双线 `certifiedClean: true, findings: []` 收敛；同时补齐四插件全栈集成、全 6 子命令编译态运维 CLI E2E（独立临时目录隔离）及含四语言多语种 Monorepo 与债项上限/预算熔断/纠偏上限救援及编译态 CLI 生产门禁在内的 `12/12` 完整一键可运行示例，核心五包体量跨越 Wave 26–33 连续八轮严格冻结于 `7,411 LOC` 不变，最终收敛至 `cc51279`（`65` 组套件、`1,106+` 单元/E2E 用例 + `3` 条消融用例、`12/12` Demo）。
 
 | 阶段波次 | 关键提交范围 | 闭合问题与加固实证摘要 |
 | --- | --- | --- |
@@ -61,6 +61,7 @@ node .agents/tools/check-docs.mjs --strict && node .agents/tools/check-docs.mjs 
 | Wave 25–28（上下文经济学与 KV-Cache 硬上限、企业治理 4-Run/Skills 对齐、Wave 27 二次零缺陷认证与离线 `.tgz` 独立运行） | `dbc80ed` → `a6a7d23` | 新增跨工具与钩子链 E2E、上下文经济学与 KV-Cache 硬上限合规套件、企业治理/4-Run 历史生命周期/Skills 契约对齐套件与离线解包独立 `.tgz` 冒烟、分支隔离与 Curia 自检套件（并将 Vitest 并发约束至 `maxForks = 4`）；闭合 POSIX `sh` 双括号/反引号双语方言与 `HTTPOAUTH` 守卫；通过 Wave 27 二次零缺陷收敛认证（`certifiedClean: true, findings: []`）；核心五包自 Wave 26 起冻结于 `7,411 LOC`（纯运行态 `7,312 LOC`） |
 | Wave 29–30（三大官方可选扩展 21 项红队安全与可靠性闭环） | `cde7165` | 在核心五包体量跨越 Wave 26–30 零增长冻结于 `7,411 LOC`（`0 LOC` 核心增量）的前提下，于 `dsh-berrycode-mutator`、`dsh-berrycode-cockpit` 与 `dsh-berrycode-parallel` 闭合 21 项 P0/P1 红队安全与可靠性缺陷并新增 11 项高强度安全压测；全仓定格于 `62` 组测试套件、`1,100+` 实证用例与 `10/10` Demo |
 | Wave 31–32（双线零缺陷收敛、全 6 子命令运维 CLI E2E 与四语言多语种 Monorepo Demo） | `320a403` → `6c9b59d` | 闭合 Wave 29 扩展审计剩余 4 项发现并新增四插件全栈集成 E2E，完成 `extensions/` 零缺陷认证从而达成 `packages/` 与 `extensions/` 双线 `certifiedClean: true, findings: []` 收敛；新增全 6 子命令编译态运维 CLI E2E（独立临时目录隔离）及含四语言多语种 Monorepo（TypeScript/JS + Python + Go + Rust/Cargo）在内的 `11/11` 可运行示例；核心五包体量连续七轮稳守 `7,411 LOC` 不变，全仓收敛至 `64` 组套件（`1,105+` 单元/E2E 用例 + `3` 条消融用例） |
+| Wave 33（`12/12` 完整示例矩阵：债项上限/预算熔断与救援门禁闭环） | `cc51279` | 新增第 12 个一键可运行示例（`node examples/run-ci-pipeline-and-budget-demo.mjs`），演示债项上限 `upgrade_due` 门禁、美元/工时预算熔断器、`REMEDIATION_LIMIT_REACHED` → `/berry amend` 人工救援恢复与编译态 CLI 生产门禁闭环，补齐 `12/12` 完整示例矩阵（`pnpm run demo:all`）；核心五包体量跨越 Wave 26–33 连续八轮稳守 `7,411 LOC` 不变（`0 LOC` 核心增量），全仓收敛至 `65` 组套件（`1,106+` 单元/E2E 用例 + `3` 条消融用例） |
 
 ### 3. 本机 DSH `0.2.2-rc.5` 独立安装包真机实测
 
@@ -84,7 +85,7 @@ node .agents/tools/check-docs.mjs --strict && node .agents/tools/check-docs.mjs 
   - 上下文预热与复用目录：50 次 `ContextPrewarmerEngine.buildSubagentPack` 均严格满足 `≤ 2,200 B` 且单次 `< 250 ms`；L1 Living Reuse Catalog 稳定收敛在 `≤ 1,200 B`；全 50 单元期间 RAM 完整性哨兵持续绿灯。
   - 跨包波纹失效与战报导出：修改 `packages/shared/src/money.ts` 触发 `O(k)` `invalidateOraclesByPaths` 耗时 `< 50 ms`，精准标脏 5 个依赖 Oracle（`stale_by_ripple`）并保持无关 `orc-web-app` 为 `proven`；`≥ 100` 条事件的 SHA-256 哈希链 `verifyEventHashChain` 全量通过；战报导出（Markdown + JSON，覆盖 50 需求与 55 单元）耗时 `< 150 ms`。
 
-### 5. Wave 16–32 深化加固与扩展实证（基线 `6c9b59d`）
+### 5. Wave 16–33 深化加固与扩展实证（基线 `cc51279`）
 
 - ReDoS 与解析器崩溃清零（`fc4f03a`）：实证消除 5 项 ReDoS 与 3 项解析器崩溃——`packages/core` 将 `globMatches` 替换为线性时间动态规划、将管道到 Shell 检测改为单遍线性扫描 `hasPipeToShell`，`packages/engines` 将 `stripYaml` 重写为线性扫描并补齐空值与畸形输入保护；由 [fuzz-redos-and-client-bundle.test.ts](../../evals/fuzz-redos-and-client-bundle.test.ts) 完成 200 组确定性 Fuzz 与编译态 `packages/dsh-host/lib/client.js` 全 7 态 Dock E2E 校验。
 - POSIX 管道与差分审计边缘闭环（`03fdbfa`、`38c6074`）：关闭 Wave 17 差分审计 6 项边缘与 7 项 POSIX 管道/`O(N^2)` 边缘用例，并修复 Node 22 下 CLI stderr 实验性告警。
@@ -94,8 +95,9 @@ node .agents/tools/check-docs.mjs --strict && node .agents/tools/check-docs.mjs 
 - Wave 23–24 组合不变量、统一 `O(N)` `scan(pre)`、`OAuth2` Diff-Guard 与 5 大混沌/故障注入（`77f3900`、`76c7438`）：新增详尽组合不变量套件（[combinatorial-invariants.test.ts](../../evals/combinatorial-invariants.test.ts)）与 5 大场景混沌/故障注入套件（[chaos-and-fault-injection.test.ts](../../evals/chaos-and-fault-injection.test.ts)），将 `packages/core` Shell 防火墙重构为统一单遍线性 `O(N)` `scan(pre)` 预处理扫描（净回收 `13 LOC`），修复 `packages/engines` `diff-guard` ReDoS/复数匹配并补齐 `OAuth2` 守卫；阶段性收官于 `7,410 LOC` 与 `57` 组套件 `1,050+` 用例。
 - Wave 25–28 上下文经济学与 KV-Cache 硬上限、企业治理 4-Run/Skills 对齐、Wave 27 二次零缺陷收敛认证与离线解包 `.tgz` 独立运行冒烟（`dbc80ed`、`70f5d30`、`5bd7abd`、`a6a7d23`）：新增跨工具与钩子链 E2E（[cross-tool-and-hook-chains.test.ts](../../evals/cross-tool-and-hook-chains.test.ts)）、上下文经济学与 KV-Cache 硬上限合规套件（[context-economics-and-caps.test.ts](../../evals/context-economics-and-caps.test.ts)）、企业治理与 4-Run 历史生命周期加 Skills 契约对齐套件（[enterprise-governance-scenarios.test.ts](../../evals/enterprise-governance-scenarios.test.ts)）以及离线解包独立 `.tgz` 冒烟、多分支隔离与 Curia 2.6 自检套件（[full-release-smoke.test.ts](../../evals/full-release-smoke.test.ts)），闭合 POSIX `sh` 双括号与反引号双语方言闸门及 `HTTPOAUTH` 守卫，完成 Wave 27 二次零缺陷收敛认证（`certifiedClean: true, findings: []`），核心五包自 Wave 26 起冻结于 `7,411 LOC`（纯运行态 `7,312 LOC ≤ 7,500 LOC`，余量 `89 LOC`）。
 - Wave 29–30 三大官方可选扩展 21 项红队安全与可靠性闭环（`cde7165`）：在核心五包体量跨越 Wave 26–30 严格冻结于 `7,411 LOC`（`0 LOC` 核心增量）的前提下，于 `extensions/` 闭合 21 项 P0/P1 红队安全与可靠性缺陷并新增 11 项高强度安全与并发压测（[extensions-security-and-stress.test.ts](../../evals/extensions-security-and-stress.test.ts)）——`dsh-berrycode-mutator` 实现进程组超时强杀（零孤儿进程与零临时目录泄漏）、`CancelSignal` 失败关闭与 `NaN` 参数守卫、剥离敏感与加载器注入环境变量、拒绝空 `argv`/NUL/Shell 二进制与 `ENOENT` 失败关闭、阻断沙箱到宿主符号链接逃逸、忽略 Unix 域套接字防崩溃及跳过注释/字符串/模板/正则/位移赋值仅变异真实守卫；`dsh-berrycode-cockpit` 强制仅允许 `GET`（返回 `Allow: GET` 与安全响应头）、畸形请求与抛错服务容错、`sessionId` 校验及卸载时清理路由与副作用；`dsh-berrycode-parallel` 拦截路径遍历/控制字符槽位 ID 与 `verify()` 非 `true`/异常、在 Git 与纯目录模式封堵源/目标符号链接、POSIX 硬链接（`nlink > 1`）、`.env*` 与 `.git` 控制文件、并发严守 `maxSlots` 并隔离预暂存文件且禁用 `gpgsign` 与零残留 worktree。
-- Wave 31–32 双线零缺陷收敛、全 6 子命令编译态运维 CLI E2E 与四语言多语种 Monorepo Demo（`320a403`、`6c9b59d`）：闭合 Wave 29 扩展审计剩余 4 项发现并新增四插件全栈集成套件（[full-stack-extensions-integration.test.ts](../../evals/full-stack-extensions-integration.test.ts)），通过 `extensions/` 零缺陷收敛认证从而与核心 `packages/` 共同实现双线 `certifiedClean: true, findings: []`；新增全 6 子命令编译态运维 CLI E2E 套件（[operator-cli-e2e.test.ts](../../evals/operator-cli-e2e.test.ts)），在逐用例独立临时目录中实证覆盖 `check`、`status`、`debt`、`rollback`、`selftest` 与 `export` 全链条；同步补齐含四语言多语种 Monorepo 演示（`node examples/run-polyglot-monorepo-demo.mjs`，覆盖 TypeScript/JS + Python + Go + Rust/Cargo）在内的 `11/11` 一键可运行示例（`pnpm run demo:all`）；核心五包体量跨越 Wave 26–32 连续七轮稳守 `7,411 LOC` 不变（`0 LOC` 核心增量），全仓最终定格于 `64` 组测试套件（`1,105+` 单元/集成/E2E 用例 + `3` 条 16 项 `n = 3` 消融用例）、12 腿 CLI `selftest`（`12/12`）与 `11/11` Demo。
+- Wave 31–32 双线零缺陷收敛、全 6 子命令编译态运维 CLI E2E 与四语言多语种 Monorepo Demo（`320a403`、`6c9b59d`）：闭合 Wave 29 扩展审计剩余 4 项发现并新增四插件全栈集成套件（[full-stack-extensions-integration.test.ts](../../evals/full-stack-extensions-integration.test.ts)），通过 `extensions/` 零缺陷收敛认证从而与核心 `packages/` 共同实现双线 `certifiedClean: true, findings: []`；新增全 6 子命令编译态运维 CLI E2E 套件（[operator-cli-e2e.test.ts](../../evals/operator-cli-e2e.test.ts)），在逐用例独立临时目录中实证覆盖 `check`、`status`、`debt`、`rollback`、`selftest` 与 `export` 全链条；同步补齐含四语言多语种 Monorepo 演示（`node examples/run-polyglot-monorepo-demo.mjs`，覆盖 TypeScript/JS + Python + Go + Rust/Cargo）在内的 `11/11` 一键可运行示例（`pnpm run demo:all`）；核心五包体量跨越 Wave 26–32 连续七轮稳守 `7,411 LOC` 不变（`0 LOC` 核心增量），阶段性定格于 `64` 组测试套件（`1,105+` 单元/集成/E2E 用例 + `3` 条 16 项 `n = 3` 消融用例）、12 腿 CLI `selftest`（`12/12`）与 `11/11` Demo。
+- Wave 33 `12/12` 完整示例矩阵与预算/债项/纠偏熔断救援实证（`cc51279`）：在核心五包体量跨越 Wave 26–33 连续八轮严格冻结于 `7,411 LOC`（`0 LOC` 核心增量，纯运行态 `7,312 LOC ≤ 7,500 LOC`，余量 `89 LOC`）的前提下，新增第 12 个一键可运行示例 `node examples/run-ci-pipeline-and-budget-demo.mjs` 并纳入 `pnpm run demo:all`，完整实证债项上限 `upgrade_due` 门禁、美元与工时预算熔断器、`REMEDIATION_LIMIT_REACHED` → `/berry amend` 人工救援恢复与编译态 CLI 生产门禁闭环，使全仓正式收敛至 `65` 组测试套件（`1,106+` 单元/集成/E2E 用例 + `3` 条 16 项 `n = 3` 消融用例）、12 腿 CLI `selftest`（`12/12`）与 `12/12` 完整示例矩阵。
 
 ## 适用边界
 
-本证据快照锚定提交 `6c9b59d`（完成 Wave 31–32 `packages/` 与 `extensions/` 双线零缺陷认证收敛、全 6 子命令编译态运维 CLI E2E 与含四语言多语种 Monorepo 演示在内的 `11/11` 可运行示例，核心五包体量连续七轮稳守 `7,411 LOC` 不变）、Node `>= 22.19.0` 与本机 DSH `0.2.2-rc.5` 实测环境；所有安装、Worktree、运维 CLI 与规模测试均在临时目录与隔离 `DSH_HOME` 中运行。当核心五包源码或官方扩展变更、DSH 升级小版本或新增语言生态工具链时，须重跑上述复现命令并更新本证据或补充新证据快照；架构与协议契约以 [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) 与 [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) 为准，隔离安装操作步骤见 [RUNBOOK.md](../skills/dsh-local-dev/RUNBOOK.md)。
+本证据快照锚定提交 `cc51279`（完成 Wave 31–33 `packages/` 与 `extensions/` 双线零缺陷认证收敛、全 6 子命令编译态运维 CLI E2E 与含四语言多语种 Monorepo 及预算/债项/纠偏熔断救援在内的 `12/12` 完整可运行示例，核心五包体量连续八轮稳守 `7,411 LOC` 不变）、Node `>= 22.19.0` 与本机 DSH `0.2.2-rc.5` 实测环境；所有安装、Worktree、运维 CLI 与规模测试均在临时目录与隔离 `DSH_HOME` 中运行。当核心五包源码或官方扩展变更、DSH 升级小版本或新增语言生态工具链时，须重跑上述复现命令并更新本证据或补充新证据快照；架构与协议契约以 [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) 与 [ULTRACODE_SPEC.md](../../docs/ULTRACODE_SPEC.md) 为准，隔离安装操作步骤见 [RUNBOOK.md](../skills/dsh-local-dev/RUNBOOK.md)。

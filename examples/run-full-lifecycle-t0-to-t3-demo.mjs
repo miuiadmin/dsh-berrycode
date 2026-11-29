@@ -858,7 +858,7 @@ try {
   mkdirSync(dirname(checkDocsDst), { recursive: true });
   copyFileSync(CHECK_DOCS_SRC, checkDocsDst);
 
-  const cliExport = spawnSync(process.execPath, [CLI_BUNDLE, 'export', '--curia'], {
+  const cliExport = spawnSync(process.execPath, ['--no-warnings', CLI_BUNDLE, 'export', '--curia'], {
     cwd: repoRoot,
     env: { ...process.env, DSH_HOME: dshHome },
     encoding: 'utf8',

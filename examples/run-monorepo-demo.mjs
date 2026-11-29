@@ -709,7 +709,7 @@ try {
   stage(5, 'Built CLI check, export --curia & Real check-docs.mjs --strict Validation');
   const cliEnv = { ...process.env, DSH_HOME: dshHome };
 
-  const cliCheck = spawnSync(process.execPath, [CLI_BUNDLE, 'check'], {
+  const cliCheck = spawnSync(process.execPath, ['--no-warnings', CLI_BUNDLE, 'check'], {
     cwd: repoRoot,
     env: cliEnv,
     encoding: 'utf8',
@@ -725,7 +725,7 @@ try {
   mkdirSync(dirname(checkDocsDst), { recursive: true });
   copyFileSync(CHECK_DOCS_SRC, checkDocsDst);
 
-  const cliExport = spawnSync(process.execPath, [CLI_BUNDLE, 'export', '--curia'], {
+  const cliExport = spawnSync(process.execPath, ['--no-warnings', CLI_BUNDLE, 'export', '--curia'], {
     cwd: repoRoot,
     env: cliEnv,
     encoding: 'utf8',
