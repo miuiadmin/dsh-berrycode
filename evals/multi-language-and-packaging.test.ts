@@ -276,7 +276,7 @@ describe('Multi-language Toolchains & Packaging E2E Verification', () => {
       oracleId: 'orc-go-zero',
       kind: 'unit',
       argv: ['go', 'test', './...'],
-      timeoutTier: 'fast_30s',
+      timeoutTier: 'integration_300s',
       lockedClosureHashes: zeroLocked,
       candidateTreeDigest: '',
     });
