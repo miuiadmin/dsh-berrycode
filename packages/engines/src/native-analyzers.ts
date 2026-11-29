@@ -94,7 +94,7 @@ export function detectNativeAnalyzers(repoRoot: string, changedPaths: readonly s
   const hasMatch = (re: RegExp): boolean => allMode || normalized.some((p) => re.test(p));
   const hasBin = options?.hasBinary ?? ((name: string) => isBinaryOnPath(name));
   const specs: AnalyzerCommandSpec[] = [];
-  if (existsSync(join(repoRoot, '.agents', 'tools', 'check-docs.mjs')) && (allMode || normalized.some(isCuriaPath))) specs.push({ name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] });
+  if (isSafeTsconfig(repoRoot, '.agents/tools/check-docs.mjs') && (allMode || normalized.some(isCuriaPath))) specs.push({ name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] });
   const tscBin = localBin(repoRoot, 'tsc');
   if (existsSync(tscBin) && hasMatch(TS_RE)) for (const cfg of isSafeTsconfig(repoRoot, 'tsconfig.json') ? [''] : findNearestTsconfigs(repoRoot, normalized.filter((p) => TS_RE.test(p)))) {
     specs.push({ name: 'tsc', command: tscBin, args: cfg ? ['-p', cfg, '--noEmit'] : ['--noEmit'] });

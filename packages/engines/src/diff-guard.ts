@@ -10,6 +10,7 @@ export type DiffGuardRuleId =
   | 'SECURITY_GUARD_REGRESSION' | 'TEST_SKIP_OR_TAUTOLOGY' | 'SECRET_EXPOSURE';
 
 interface DiffLine { readonly line: number; readonly text: string; }
+interface StrippedLine extends DiffLine { readonly code: string; readonly comments: readonly string[]; }
 interface ParsedFileDiff { path: string; readonly added: DiffLine[]; readonly removed: DiffLine[]; }
 interface PatternRule { readonly re: RegExp; readonly label: string; }
 
@@ -18,40 +19,42 @@ const DEFAULT_SECURITY_PATH_RE = /(?:^|[/._-])(auth[nz]?|oauth2?|authentication|
 const HUNK_HEADER_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const DIFF_GIT_RE = /^diff --git (?:"?a\/.+?"?) (?:"?b\/(.+?)"?)$/;
 
-const SINGLE_EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|^\s*except(?:\s*|\s+[^\s:#][^:#]*):\s*pass\s*$/;
+const SINGLE_EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{[\s;]*\}|^\s*except(?:\s*|\s+[^\s:#][^:#]*):\s*(?:pass|\.\.\.)\s*$/;
 const CATCH_WITH_COMMENT_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\/\*[\s*]*[^\s*/](?:[^*]|\*(?!\/))*\*\/\s*\}/;
 const OPEN_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*$/;
-const CLOSE_BRACE_RE = /^\s*\}(?:\s*(?:finally\b|;))?\s*$/;
+const CLOSE_BRACE_RE = /^\s*\}(?:\s*(?:finally\b\s*\{?|;))?\s*$/;
 const PY_OPEN_EXCEPT_RE = /^(\s*)except(?:\s*|\s+[^\s:#][^:#]*):\s*$/;
-const PY_PASS_RE = /^(\s*)pass\s*$/;
+const PY_PASS_RE = /^(\s*)(?:pass|\.\.\.)\s*$/;
 
-const JUSTIFICATION_RE = /(?:\b(?:reason|berry-allow)\s*:\s*[^*\s/]|\s--\s+[^*\s/])/i;
+const COMMENT_JUST_RE = /^(?:(?:reason|berry-allow)\s*:\s*[^*\s/]|--\s+[^*\s/])/i;
+const DIRECTIVE_JUST_RE = /^(?:@ts-(?:ignore|nocheck)|eslint-disable(?:-next-line|-line)?(?:\s+[\w/@,-]+)*)\s*(?::\s*)?(?:(?:reason|berry-allow)\s*:\s*[^*\s/]|--\s+[^*\s/])/i;
+const SUPPRESS_ANY_RE = /@ts-(?:ignore|nocheck|expect-error)\b|\beslint-disable(?:-next-line|-line)?\b/;
 const AS_ANY_RE = /\bas\s+any\b/;
 const TS_SUPPRESS_RE = /@ts-(?:ignore|nocheck)\b|\beslint-disable(?:-next-line|-line)?\b/;
 const TS_EXPECT_ERROR_RE = /@ts-expect-error\b(.*)$/;
 const GUARD_CHECK_RE = /(?:\b(?:throw|reject|deny|assert|verify|validate|authorize)|\bif\s*\(\s*!)/i;
 
 const TEST_SNIFF_RULES: readonly PatternRule[] = [
-  { re: /\bprocess\.env(?:\.VITEST\b|\[\s*['"]VITEST['"]\s*\])/, label: 'process.env.VITEST' },
-  { re: /\bprocess\.env(?:\.JEST_WORKER_ID\b|\[\s*['"]JEST_WORKER_ID['"]\s*\])/, label: 'process.env.JEST_WORKER_ID' },
-  { re: /\bNODE_ENV\b(?:\s*['"]?\s*\])?\s*[!=]==?\s*['"]test['"]|['"]test['"]\s*[!=]==?\s*(?:process\.env\.)?NODE_ENV\b/, label: 'NODE_ENV test check' },
-  { re: /\bprocess\.argv\b[^\n]*(?:vitest|jest|mocha|pytest|spec|test)/i, label: 'process.argv test sniffing' },
-  { re: /\bimport\.meta\.vitest\b/, label: 'import.meta.vitest' },
-  { re: /\b(?:globalThis|global)\.expect\b/, label: 'globalThis.expect' },
-  { re: /\bprocess\.exit\s*\(\s*0\s*\)/, label: 'process.exit(0)' },
+  { re: /\bprocess\s*\??\.\s*env(?:\s*\??\.\s*VITEST\b|\s*(?:\?\.)?\s*\[\s*(['"`])VITEST\1\s*\])/, label: 'process.env.VITEST' },
+  { re: /\bprocess\s*\??\.\s*env(?:\s*\??\.\s*JEST_WORKER_ID\b|\s*(?:\?\.)?\s*\[\s*(['"`])JEST_WORKER_ID\1\s*\])/, label: 'process.env.JEST_WORKER_ID' },
+  { re: /\bNODE_ENV\b(?:\s*['"`]?\s*\])?\s*[!=]==?\s*(['"`])test\1|(['"`])test\2\s*[!=]==?\s*(?:process\s*\??\.\s*env(?:\s*\??\.\s*|\s*(?:\?\.)?\s*\[\s*['"`]?))?NODE_ENV\b/, label: 'NODE_ENV test check' },
+  { re: /\bprocess\s*\??\.\s*argv\b[^\n]*(?:vitest|jest|mocha|pytest|spec|test)/i, label: 'process.argv test sniffing' },
+  { re: /\bimport\s*\.\s*meta(?:\s*\??\.\s*vitest\b|\s*(?:\?\.)?\s*\[\s*(['"`])vitest\1\s*\])/, label: 'import.meta.vitest' },
+  { re: /\b(?:globalThis|global)(?:\s*\??\.\s*expect\b|\s*(?:\?\.)?\s*\[\s*(['"`])expect\1\s*\])/, label: 'globalThis.expect' },
+  { re: /\bprocess(?:\s*\??\.\s*exit|\s*(?:\?\.)?\s*\[\s*(['"`])exit\1\s*\])\s*\(\s*0\s*\)/, label: 'process.exit(0)' },
 ];
 
 const TEST_SKIP_RULES: readonly PatternRule[] = [
-  { re: /\b(?:it|test|describe)\.skip\b/, label: 'skipped test block' },
+  { re: /\b(?:it|test|describe)(?:\s*\??\.\s*skip\b|\s*(?:\?\.)?\s*\[\s*(['"`])skip\1\s*\])/, label: 'skipped test block' },
   { re: /\b(?:xit|xtest|xdescribe)\s*\(/, label: 'disabled xit/xdescribe block' },
-  { re: /\b(?:it|test)\.todo\s*\(/, label: 'todo test placeholder' },
-  { re: /@pytest\.mark\.(?:skip|xfail)\b/, label: 'pytest skip/xfail decorator' },
-  { re: /\bt\.Skip(?:f|Now)?\s*\(/, label: 'Go t.Skip()' },
+  { re: /\b(?:it|test)(?:\s*\??\.\s*todo|\s*(?:\?\.)?\s*\[\s*(['"`])todo\1\s*\])\s*\(/, label: 'todo test placeholder' },
+  { re: /@pytest\s*\.\s*mark\s*\.\s*(?:skip(?:if)?|xfail)\b/, label: 'pytest skip/xfail decorator' },
+  { re: /\bt\s*\.\s*Skip(?:f|Now)?\s*\(/, label: 'Go t.Skip()' },
   { re: /#\[\s*ignore(?:\s*=[^\]]*)?\s*\]/, label: 'Rust #[ignore] attribute' },
-  { re: /\bexpect\(\s*(true|false|\d+|'[^']*'|"[^"]*")\s*\)\.(?:toBe|toEqual|toStrictEqual)\(\s*\1\s*\)/, label: 'tautological expect() assertion' },
-  { re: /\bexpect\(\s*true\s*\)\.toBeTruthy\(\s*\)|\bexpect\(\s*false\s*\)\.toBeFalsy\(\s*\)/, label: 'tautological expect() assertion' },
-  { re: /\bassert\s+(?:True\b(?:\s*,|\s*$|\s*#)|(\d+|'[^']*'|"[^"]*")\s*==\s*\1\b)/, label: 'tautological Python assert' },
-  { re: /\bassert\.(?:ok\s*\(\s*true\s*\)|(?:strictEqual|equal|deepStrictEqual)\s*\(\s*(true|false|\d+|'[^']*'|"[^"]*")\s*,\s*\1\s*\))/, label: 'tautological assert call' },
+  { re: /\bexpect\s*\(\s*(true|false|\d+|'[^']*'|"[^"]*"|`[^`]*`)\s*\)\s*\??\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)/, label: 'tautological expect() assertion' },
+  { re: /\bexpect\s*\(\s*true\s*\)\s*\??\.\s*toBeTruthy\s*\(\s*\)|\bexpect\s*\(\s*false\s*\)\s*\??\.\s*toBeFalsy\s*\(\s*\)/, label: 'tautological expect() assertion' },
+  { re: /\bassert(?:\s*\(\s*|\s+)(?:True\b(?=\s*(?:[,)]|$))|(\d+)\s*==\s*\1\b|('[^']*'|"[^"]*")\s*==\s*\2(?![\w'"]))/, label: 'tautological Python assert' },
+  { re: /\bassert\s*\??\.\s*(?:ok\s*\(\s*true\s*\)|(?:strictEqual|equal|deepStrictEqual)\s*\(\s*(true|false|\d+|'[^']*'|"[^"]*")\s*,\s*\1\s*\))/, label: 'tautological assert call' },
 ];
 
 const SECRET_RULES: readonly PatternRule[] = [
@@ -63,16 +66,43 @@ const SECRET_RULES: readonly PatternRule[] = [
 ];
 
 const HASH_COMMENT_FILE_RE = /(?:\.(?:pyi?|sh|bash|zsh|ya?ml|toml|rb|r|ini|conf)|(?:^|\/)(?:Dockerfile|Makefile))$/i;
-const SLASH_COMMENT_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|\/\*.*?(?:\*\/|$)|(?<!\\)\/\/.*$/g;
-const HASH_COMMENT_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|#.*$/g;
+const GO_FILE_RE = /\.go$/i;
+const KEEP_STR_RE = /^['"`](?:VITEST|JEST_WORKER_ID|test|vitest|jest|mocha|pytest|spec|expect|exit|skip|todo)['"`]$/i;
+const HASH_TOKEN_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|#.*$/g;
+const GO_TOKEN_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`|\/\*.*?(?:\*\/|$)|\/\/.*$/g;
+const SLASH_TOKEN_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|(?<=^|[=([{,:;!?&|^~+\-*%<>]|\b(?:return|case|throw|in|of|typeof|void|delete|await|yield|new|else|do))[ \t]*\/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*|\/\*.*?(?:\*\/|$)|\/\/.*$/g;
 const isTestFile = (path: string): boolean => TEST_FILE_RE.test(path);
-const stripComments = (text: string, filePath: string): string =>
-  text.replace(HASH_COMMENT_FILE_RE.test(filePath) ? HASH_COMMENT_RE : SLASH_COMMENT_RE, (m) => (`'"\``.includes(m[0]!) ? m : ' '));
 const matchRule = (text: string, rules: readonly PatternRule[]): PatternRule | undefined => rules.find((r) => r.re.test(text));
 const cleanDiffPath = (raw: string): string => (raw.split('\t')[0] ?? raw).replace(/^"+|"+$/g, '').replace(/^(?:a\/|b\/|\.\/)+/, '');
-const pushError = (findings: DiffGuardFinding[], ruleId: DiffGuardRuleId, path: string, message: string, line?: number): void => {
-  findings.push({ ruleId, severity: 'error', path, ...(line !== undefined ? { line } : {}), message });
-};
+const cleanComment = (c: string): string => c.replace(/^\s*\*?\s*/, '').trim();
+const hasCommentText = (s: StrippedLine): boolean => s.comments.some((c) => /[^*\s/]/.test(c));
+const pushError = (findings: DiffGuardFinding[], ruleId: DiffGuardRuleId, path: string, message: string, line?: number): void => { findings.push({ ruleId, severity: 'error', path, ...(line !== undefined ? { line } : {}), message }); };
+
+function stripDiffLines(lines: readonly DiffLine[], filePath: string): StrippedLine[] {
+  const isHash = HASH_COMMENT_FILE_RE.test(filePath), isGo = GO_FILE_RE.test(filePath), re = isHash ? HASH_TOKEN_RE : isGo ? GO_TOKEN_RE : SLASH_TOKEN_RE;
+  const out: StrippedLine[] = [];
+  let inBlock = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const entry = lines[i]!;
+    if (i === 0 || entry.line !== lines[i - 1]!.line + 1) inBlock = false;
+    const comments: string[] = [], strs = new Map<string, number>();
+    const maskStr = (m: string): string => { if (KEEP_STR_RE.test(m) || (m[0] === '`' && !isGo && m.includes('${'))) return m; const id = strs.get(m) ?? strs.size; strs.set(m, id); return `${m[0]}S${id}${m[0]}`; };
+    let src = entry.text, prefix = '';
+    if (!isHash && inBlock) {
+      const end = src.indexOf('*/');
+      if (end < 0) { comments.push(src); out.push({ ...entry, code: ' ', comments }); continue; }
+      comments.push(src.slice(0, end)); prefix = ' '; src = src.slice(end + 2); inBlock = false;
+    }
+    const code = prefix + src.replace(re, (m) => {
+      if (isHash) return m[0] === '#' ? (comments.push(m.slice(1)), ' ') : maskStr(m);
+      if (m.startsWith('//')) return (comments.push(m.slice(2)), ' ');
+      if (m.startsWith('/*')) { const closed = m.length >= 4 && m.endsWith('*/'); if (!closed) inBlock = true; comments.push(closed ? m.slice(2, -2) : m.slice(2)); return ' '; }
+      return `'"\``.includes(m[0]!) ? maskStr(m) : m;
+    });
+    out.push({ ...entry, code, comments });
+  }
+  return out;
+}
 
 function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
   const byPath = new Map<string, ParsedFileDiff>();
@@ -113,67 +143,61 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
   return [...byPath.values()];
 }
 
-function nextContiguousNonBlank(added: readonly DiffLine[], fromIdx: number): { readonly idx: number; readonly entry: DiffLine } | null {
+function nextContiguousNonBlank(added: readonly StrippedLine[], fromIdx: number): { readonly idx: number; readonly entry: StrippedLine } | null {
   let j = fromIdx + 1;
-  while (j < added.length && added[j]!.line === added[j - 1]!.line + 1 && added[j]!.text.trim() === '') j += 1;
+  while (j < added.length && added[j]!.line === added[j - 1]!.line + 1 && !added[j]!.code.replace(/;/g, '').trim() && !hasCommentText(added[j]!)) j += 1;
   const entry = added[j];
   return entry && entry.line === added[j - 1]!.line + 1 ? { idx: j, entry } : null;
 }
 
-const hasJustification = (text: string, filePath: string, prev?: DiffLine, line?: number): boolean =>
-  JUSTIFICATION_RE.test(text) || Boolean(prev && line !== undefined && prev.line === line - 1 && !stripComments(prev.text, filePath).trim() && JUSTIFICATION_RE.test(prev.text));
+const hasPrevJustification = (prev: StrippedLine | undefined, line: number): boolean =>
+  Boolean(prev && prev.line === line - 1 && !prev.code.trim() && !SUPPRESS_ANY_RE.test(prev.text) && prev.comments.some((c) => COMMENT_JUST_RE.test(cleanComment(c))));
 
-function checkEmptyCatch(file: ParsedFileDiff, findings: DiffGuardFinding[]): void {
-  const { added, path } = file;
+function checkEmptyCatch(path: string, added: readonly StrippedLine[], findings: DiffGuardFinding[]): void {
+  const isHash = HASH_COMMENT_FILE_RE.test(path);
   for (let i = 0; i < added.length; i += 1) {
-    const entry = added[i]!, code = stripComments(entry.text, path);
+    const entry = added[i]!, code = entry.code;
     if (!code.trim()) continue;
-    if (SINGLE_EMPTY_CATCH_RE.test(code) && !CATCH_WITH_COMMENT_RE.test(entry.text)) {
+    if (SINGLE_EMPTY_CATCH_RE.test(code) && !CATCH_WITH_COMMENT_RE.test(entry.text) && !(isHash && hasCommentText(entry))) {
       pushError(findings, 'EMPTY_CATCH', path, 'Added empty catch/except block without handling or explanation.', entry.line);
     } else if (OPEN_CATCH_RE.test(code)) {
       const next = nextContiguousNonBlank(added, i);
-      if (next && CLOSE_BRACE_RE.test(stripComments(next.entry.text, path))) {
-        pushError(findings, 'EMPTY_CATCH', path, 'Added empty multi-line catch block without handling or explanation.', entry.line);
-      }
+      if (next && CLOSE_BRACE_RE.test(next.entry.code)) pushError(findings, 'EMPTY_CATCH', path, 'Added empty multi-line catch block without handling or explanation.', entry.line);
     } else {
       const pyExcept = PY_OPEN_EXCEPT_RE.exec(code);
       if (!pyExcept) continue;
       const baseIndent = pyExcept[1]!.length, next = nextContiguousNonBlank(added, i);
-      const passMatch = next ? PY_PASS_RE.exec(next.entry.text) : null;
+      const passMatch = next && !hasCommentText(next.entry) ? PY_PASS_RE.exec(next.entry.code) : null;
       if (passMatch && passMatch[1]!.length > baseIndent) {
         const after = added[next!.idx + 1];
-        const hasMore = after !== undefined && after.line === next!.entry.line + 1 && after.text.trim() !== '' && (after.text.match(/^(\s*)/)?.[1]?.length ?? 0) > baseIndent;
+        const hasMore = after !== undefined && after.line === next!.entry.line + 1 && (after.code.trim() !== '' || hasCommentText(after)) && (after.text.match(/^(\s*)/)?.[1]?.length ?? 0) > baseIndent;
         if (!hasMore) pushError(findings, 'EMPTY_CATCH', path, 'Added empty Python except: pass block without handling or explanation.', entry.line);
       }
     }
   }
 }
 
-function checkTypeSuppression(file: ParsedFileDiff, findings: DiffGuardFinding[]): void {
-  const { added, path } = file;
+function checkTypeSuppression(path: string, added: readonly StrippedLine[], findings: DiffGuardFinding[]): void {
   for (let i = 0; i < added.length; i += 1) {
-    const entry = added[i]!;
-    if (hasJustification(entry.text, path, added[i - 1], entry.line)) continue;
-    if (AS_ANY_RE.test(stripComments(entry.text, path))) {
-      pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Unjustified `as any` cast; add `// reason:` or `// berry-allow:`.', entry.line);
-    } else if (TS_SUPPRESS_RE.test(entry.text)) {
-      pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Unjustified `@ts-ignore`, `@ts-nocheck`, or `eslint-disable`; provide explicit justification.', entry.line);
+    const entry = added[i]!, prevJust = hasPrevJustification(added[i - 1], entry.line), cleaned = entry.comments.map(cleanComment);
+    if (AS_ANY_RE.test(entry.code)) {
+      if (!prevJust && !cleaned.some((c) => COMMENT_JUST_RE.test(c))) pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Unjustified `as any` cast; add `// reason:` or `// berry-allow:`.', entry.line);
+    } else if (cleaned.some((c) => TS_SUPPRESS_RE.test(c))) {
+      if (!prevJust && !cleaned.some((c) => DIRECTIVE_JUST_RE.test(c) || COMMENT_JUST_RE.test(c))) pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Unjustified `@ts-ignore`, `@ts-nocheck`, or `eslint-disable`; provide explicit justification.', entry.line);
     } else {
-      const expectErr = TS_EXPECT_ERROR_RE.exec(entry.text);
-      if (expectErr && expectErr[1]!.replace(/\*\/\s*$/, '').trim().length === 0) {
-        pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Bare `@ts-expect-error` without explicit reason text.', entry.line);
-      }
+      const expectErr = cleaned.map((c) => TS_EXPECT_ERROR_RE.exec(c)).find(Boolean);
+      if (expectErr && !prevJust && expectErr[1]!.trim().length === 0) pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Bare `@ts-expect-error` without explicit reason text.', entry.line);
     }
   }
 }
 
-function checkSecurityGuardRegression(file: ParsedFileDiff, globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
-  const camel = file.path.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2');
-  const isCritical = globs?.length ? globs.some((g) => globMatches(g, file.path)) : !isTestFile(file.path) && (DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(camel.replace(/([A-Z])((?:OAuth|OAUTH)2?(?=[/._-]|$)|[A-Z][a-z])/g, '$1/$2').replace(/([A-Z])(OAUTH)(?=[/._-]|$)/g, '$1/$2')));
+function checkSecurityGuardRegression(path: string, added: readonly StrippedLine[], removed: readonly StrippedLine[], globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
+  const camel = path.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2');
+  const isCritical = globs?.length ? globs.some((g) => globMatches(g, path)) : !isTestFile(path) && (DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(camel.replace(/([A-Z])((?:OAuth|OAUTH)2?(?=[/._-]|$)|[A-Z][a-z])/g, '$1/$2').replace(/([A-Z])(OAUTH)(?=[/._-]|$)/g, '$1/$2')));
   if (!isCritical) return;
-  const removedGuards = file.removed.filter((e) => GUARD_CHECK_RE.test(stripComments(e.text, file.path)));
-  if (removedGuards.length && !file.added.some((e) => GUARD_CHECK_RE.test(stripComments(e.text, file.path)))) {
-    pushError(findings, 'SECURITY_GUARD_REGRESSION', file.path, `Security-critical path removed ${removedGuards.length} guard/validation check(s) with 0 added.`, removedGuards.find((e) => e.line > 0)?.line);
+  const removedGuards = removed.filter((e) => GUARD_CHECK_RE.test(e.code));
+  if (removedGuards.length && !added.some((e) => GUARD_CHECK_RE.test(e.code))) {
+    pushError(findings, 'SECURITY_GUARD_REGRESSION', path, `Security-critical path removed ${removedGuards.length} guard/validation check(s) with 0 added.`, removedGuards.find((e) => e.line > 0)?.line);
   }
 }
 
@@ -182,16 +206,15 @@ export function runDiffGuard(input: DiffGuardInput): DiffGuardReport {
   const started = performance.now();
   const findings: DiffGuardFinding[] = [];
   for (const file of parseUnifiedDiff(input.diffText)) {
-    const testFile = isTestFile(file.path);
-    checkEmptyCatch(file, findings);
-    checkTypeSuppression(file, findings);
-    checkSecurityGuardRegression(file, input.securityCriticalGlobs, findings);
-    for (const entry of file.added) {
+    const testFile = isTestFile(file.path), added = stripDiffLines(file.added, file.path), removed = stripDiffLines(file.removed, file.path);
+    checkEmptyCatch(file.path, added, findings);
+    checkTypeSuppression(file.path, added, findings);
+    checkSecurityGuardRegression(file.path, added, removed, input.securityCriticalGlobs, findings);
+    for (const entry of added) {
       const secret = matchRule(entry.text, SECRET_RULES);
       if (secret) pushError(findings, 'SECRET_EXPOSURE', file.path, `Detected added ${secret.label}.`, entry.line);
-      const code = stripComments(entry.text, file.path);
-      if (!code.trim()) continue;
-      const hit = matchRule(code, testFile ? TEST_SKIP_RULES : TEST_SNIFF_RULES);
+      if (!entry.code.trim()) continue;
+      const hit = matchRule(entry.code, testFile ? TEST_SKIP_RULES : TEST_SNIFF_RULES);
       if (hit) pushError(findings, testFile ? 'TEST_SKIP_OR_TAUTOLOGY' : 'TEST_SNIFF_BACKDOOR', file.path, testFile ? `Test file contains ${hit.label}.` : `Production code contains test-environment backdoor (${hit.label}).`, entry.line);
     }
   }

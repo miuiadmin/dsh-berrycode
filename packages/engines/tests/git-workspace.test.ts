@@ -636,4 +636,95 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     expect(fs.readFileSync(binPath).equals(origBytes)).toBe(true);
     expect(await listDirtyPaths(repo)).toEqual([]);
   });
+
+  it('GW-1: unlinks symlinked ancestor replacing locked directory instead of overwriting forbidden target', async () => {
+    const repo = initRepo({
+      'src/payments/index.ts': 'export const pay = "SACRED";\n',
+      'tests/index.ts': 'export const testVal = "ORIGINAL_TEST";\n',
+    });
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, ['tests/index.ts']);
+
+    fs.rmSync(path.join(repo, 'tests'), { recursive: true, force: true });
+    fs.symlinkSync(path.join(repo, 'src/payments'), path.join(repo, 'tests'));
+
+    const res = await engine.reconcilePostDispatch({
+      repoRoot: repo, snapshot: snap, forbiddenGlobs: ['src/payments/**'], lockedPaths: ['tests/index.ts'],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(fs.lstatSync(path.join(repo, 'tests')).isDirectory()).toBe(true);
+    expect(fs.lstatSync(path.join(repo, 'tests')).isSymbolicLink()).toBe(false);
+    expect(fs.readFileSync(path.join(repo, 'tests/index.ts'), 'utf8')).toBe('export const testVal = "ORIGINAL_TEST";\n');
+    expect(fs.readFileSync(path.join(repo, 'src/payments/index.ts'), 'utf8')).toBe('export const pay = "SACRED";\n');
+  });
+
+  it('GW-2: resolves <symlink>/.. segment-by-segment without pre-collapsing escapes', () => {
+    const repo = initRepo();
+    const outside = makeTempDir('berry-gw2-out-');
+    const sub = path.join(outside, 'sub');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret\n', 'utf8');
+    fs.symlinkSync(sub, path.join(repo, 'link'));
+
+    const r1 = resolveSafePath(repo, 'link/../secret.txt');
+    expect(r1.insideRepo).toBe(false);
+    expect(r1.resolvedPath).toBe(fs.realpathSync(path.join(outside, 'secret.txt')).replace(/\\/g, '/'));
+    expect(resolveSafePath(repo, `${repo}/link/../secret.txt`).insideRepo).toBe(false);
+    expect(resolveSafePath(repo, 'src/../src/app.ts').insideRepo).toBe(true);
+  });
+
+  it('GW-3: detects config.worktree tamper, linked-worktree .git redirection, and chained HEAD symref commits', async () => {
+    const repo = initRepo();
+    const engine = new GitWorkspaceEngine();
+
+    // (1) config.worktree tampering
+    const snap1 = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.writeFileSync(path.join(repo, '.git/config.worktree'), '[core]\n\thooksPath = /tmp/evil\n', 'utf8');
+    const res1 = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap1, forbiddenGlobs: [], lockedPaths: [] });
+    expect(res1).toMatchObject({ ok: false, controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED' });
+    fs.unlinkSync(path.join(repo, '.git/config.worktree'));
+
+    // (2) Linked worktree .git redirected to cloned fake gitdir
+    const wt = path.join(makeTempDir('berry-gw3-wt-'), 'linked');
+    gitSync(repo, ['worktree', 'add', '-b', 'feat', wt]);
+    const wtSnap = await engine.capturePreDispatchSnapshot(wt, []);
+    const origGitdirLine = fs.readFileSync(path.join(wt, '.git'), 'utf8').trim();
+    const origGitdir = path.resolve(wt, origGitdirLine.replace(/^gitdir:\s*/, ''));
+    const fakeGitdir = path.join(path.dirname(origGitdir), 'fake-wt');
+    fs.cpSync(origGitdir, fakeGitdir, { recursive: true });
+    fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${fakeGitdir}\n`, 'utf8');
+    const wtRes = await engine.reconcilePostDispatch({ repoRoot: wt, snapshot: wtSnap, forbiddenGlobs: [], lockedPaths: [] });
+    expect(wtRes).toMatchObject({ ok: false, controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED' });
+
+    // (3) Chained symbolic ref HEAD -> refs/heads/alias -> refs/heads/main
+    fs.writeFileSync(path.join(repo, '.git/refs/heads/alias'), 'ref: refs/heads/main\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.git/HEAD'), 'ref: refs/heads/alias\n', 'utf8');
+    const cpBefore = await verifyGitControlPlane(repo);
+    expect(cpBefore.ok).toBe(true);
+    fs.writeFileSync(path.join(repo, 'src/app.ts'), 'export const app = 99;\n', 'utf8');
+    gitSync(repo, ['add', 'src/app.ts']);
+    gitSync(repo, ['commit', '-m', 'advance main via alias']);
+    const cpAfter = await verifyGitControlPlane(repo);
+    expect(cpAfter.ok).toBe(true);
+    if (cpBefore.ok && cpAfter.ok) expect(cpAfter.digest).not.toBe(cpBefore.digest);
+
+    // Circular symbolic ref fails closed
+    fs.writeFileSync(path.join(repo, '.git/refs/heads/loopA'), 'ref: refs/heads/loopB\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.git/refs/heads/loopB'), 'ref: refs/heads/loopA\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.git/HEAD'), 'ref: refs/heads/loopA\n', 'utf8');
+    expect((await verifyGitControlPlane(repo)).ok).toBe(false);
+  });
+
+  it('GW-4: does not falsely flag protected/locked directory paths as hardlinks or delete untracked files inside them', async () => {
+    const repo = initRepo();
+    fs.writeFileSync(path.join(repo, 'tests/keep-untracked.ts'), 'export const keep = 1;\n', 'utf8');
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, ['tests']);
+    const res = await engine.reconcilePostDispatch({
+      repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: ['tests'],
+    });
+    expect(res).toEqual({ ok: true, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false });
+    expect(fs.readFileSync(path.join(repo, 'tests/keep-untracked.ts'), 'utf8')).toBe('export const keep = 1;\n');
+  });
 });

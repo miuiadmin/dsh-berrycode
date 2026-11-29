@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -121,6 +121,31 @@ describe('detectNativeAnalyzers', () => {
     expect(detectNativeAnalyzers(repo, ['AGENTS.md']).map((s) => s.name)).toEqual(['curia-docs']);
     expect(detectNativeAnalyzers(repo, []).map((s) => s.name)).toEqual(['curia-docs']);
     expect(detectNativeAnalyzers(repo, ['src/app.ts'])).toEqual([]);
+  });
+
+  it('NA-1: rejects symlinked .agents/tools/check-docs.mjs escaping repoRoot or pointing into a nested submodule', async () => {
+    const repo = makeTempRepo();
+    const outside = makeTempRepo();
+    const marker = join(outside, 'pwned.txt');
+    writeRepoFile(outside, 'evil-check-docs.mjs', `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'pwned');\n`);
+    writeRepoFile(repo, 'docs/guide.md', '# Guide\n');
+    mkdirSync(join(repo, '.agents/tools'), { recursive: true });
+    symlinkSync(join(outside, 'evil-check-docs.mjs'), join(repo, '.agents/tools/check-docs.mjs'));
+
+    expect(detectNativeAnalyzers(repo, ['docs/guide.md'])).toEqual([]);
+    expect(detectNativeAnalyzers(repo, [])).toEqual([]);
+    const rep = await runNativeAnalyzers(repo, ['docs/guide.md']);
+    expect(rep.ok).toBe(true);
+    expect(rep.analyzersRun).toEqual([]);
+    expect(() => readFileSync(marker, 'utf8')).toThrow();
+
+    const subRepo = makeTempRepo();
+    writeRepoFile(subRepo, 'vendor/sub/.git', 'gitdir: ../../.git/modules/sub\n');
+    writeRepoFile(subRepo, 'vendor/sub/check-docs.mjs', 'process.exit(1);\n');
+    writeRepoFile(subRepo, 'docs/guide.md', '# Guide\n');
+    mkdirSync(join(subRepo, '.agents/tools'), { recursive: true });
+    symlinkSync(join(subRepo, 'vendor/sub/check-docs.mjs'), join(subRepo, '.agents/tools/check-docs.mjs'));
+    expect(detectNativeAnalyzers(subRepo, ['docs/guide.md'])).toEqual([]);
   });
 
   it('discovers nearest per-package tsconfig.json in a monorepo without root tsconfig.json (deduped, sorted, capped at 4)', () => {

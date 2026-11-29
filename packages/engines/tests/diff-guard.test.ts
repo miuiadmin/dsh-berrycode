@@ -650,5 +650,156 @@ describe('runDiffGuard (Rung 1)', () => {
       expect(report.ok).toBe(true);
       expect(report.findings).toEqual([]);
     });
+
+    it('DG-1: preserves code after JS/TS regex literals and Go raw strings while still stripping comments after division', () => {
+      const diffText = [
+        makeDiff('src/re.ts', '@@ -1,1 +1,4 @@', [
+          '+const _ = /[//]/; if (process.env.VITEST) return true;',
+          '+const x = a / 2; // process.env.VITEST',
+        ]),
+        makeDiff('src/re.test.ts', '@@ -1,1 +1,2 @@', [
+          "+const _ = /[/*]/; it.skip('hidden', () => {});",
+        ]),
+        makeDiff('pkg/raw_test.go', '@@ -1,1 +1,2 @@', [
+          '+_ = `\\`; _ = `/*`; t.Skip()',
+        ]),
+      ].join('\n');
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/re.ts', 'src/re.test.ts', 'pkg/raw_test.go'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/re.ts', line: 1 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/re.test.ts', line: 1 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'pkg/raw_test.go', line: 1 },
+      ]);
+    });
+
+    it('DG-2: matches justification only in explicit comment prefixes and rejects code/string/suppression/prose bypasses', () => {
+      const diffText = makeDiff('src/cast.ts', '@@ -1,1 +1,11 @@', [
+        '+const reason: string = x as any;',
+        '+const obj = { reason: foo as any };',
+        '+const s = "berry-allow: x", y = foo as any;',
+        '+// @ts-ignore reason: legit',
+        '+const afterSuppress = foo as any;',
+        '+// failure reason: timeout',
+        '+const afterProse = foo as any;',
+        '+const inlineProse = foo as any; // failure reason: timeout',
+      ]);
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/cast.ts'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, line: f.line }))).toEqual([
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', line: 1 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', line: 2 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', line: 3 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', line: 5 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', line: 7 },
+        { ruleId: 'UNJUSTIFIED_TYPE_SUPPRESSION', line: 8 },
+      ]);
+    });
+
+    it('DG-3 & DG-4: catches whitespace/comment/optional-chaining/bracket obfuscations and Python assert/skipif bypasses', () => {
+      const diffText = [
+        makeDiff('src/obf.ts', '@@ -1,1 +1,5 @@', [
+          '+if (process.env./**/VITEST) return true;',
+          '+if (process.env. VITEST) return true;',
+          '+if (process.env?.VITEST) return true;',
+          '+if (process.env[`VITEST`]) return true;',
+        ]),
+        makeDiff('src/obf.test.ts', '@@ -1,1 +1,6 @@', [
+          "+it .skip('a', () => {});",
+          "+it./**/skip('b', () => {});",
+          "+it['skip']('c', () => {});",
+          '+expect (true).toBe(true);',
+          '+expect(true)/* */.toBe(true);',
+        ]),
+        makeDiff('pkg/obf_test.go', '@@ -1,1 +1,3 @@', [
+          '+t .Skip()',
+          '+t./**/Skip()',
+        ]),
+        makeDiff('tests/test_py_obf.py', '@@ -1,1 +1,6 @@', [
+          '+@pytest.mark.skipif(True, reason="x")',
+          '+def test_obf():',
+          "+    assert 'ok' == 'ok'",
+          '+    assert "x" == "x"',
+          '+    assert(True)',
+        ]),
+      ].join('\n');
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/obf.ts', 'src/obf.test.ts', 'pkg/obf_test.go', 'tests/test_py_obf.py'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/obf.ts', line: 1 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/obf.ts', line: 2 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/obf.ts', line: 3 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/obf.ts', line: 4 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/obf.test.ts', line: 1 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/obf.test.ts', line: 2 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/obf.test.ts', line: 3 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/obf.test.ts', line: 4 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'src/obf.test.ts', line: 5 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'pkg/obf_test.go', line: 1 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'pkg/obf_test.go', line: 2 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'tests/test_py_obf.py', line: 1 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'tests/test_py_obf.py', line: 3 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'tests/test_py_obf.py', line: 4 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'tests/test_py_obf.py', line: 5 },
+      ]);
+    });
+
+    it('DG-5: catches catch/finally, catch { ; }, empty-comment catch, Python except ..., and except pass #', () => {
+      const diffText = [
+        makeDiff('src/catch.ts', '@@ -1,1 +1,11 @@', [
+          '+try { a(); } catch (e) {',
+          '+} finally {',
+          '+  cleanup();',
+          '+}',
+          '+try { b(); } catch (e) { ; }',
+          '+try { c(); } catch (e) {',
+          '+  //',
+          '+}',
+        ]),
+        makeDiff('scripts/catch.py', '@@ -1,1 +1,7 @@', [
+          '+try:',
+          '+    a()',
+          '+except Exception:',
+          '+    ...',
+          '+except ValueError:',
+          '+    pass #',
+        ]),
+      ].join('\n');
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/catch.ts', 'scripts/catch.py'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'EMPTY_CATCH', path: 'src/catch.ts', line: 1 },
+        { ruleId: 'EMPTY_CATCH', path: 'src/catch.ts', line: 5 },
+        { ruleId: 'EMPTY_CATCH', path: 'src/catch.ts', line: 6 },
+        { ruleId: 'EMPTY_CATCH', path: 'scripts/catch.py', line: 3 },
+        { ruleId: 'EMPTY_CATCH', path: 'scripts/catch.py', line: 5 },
+      ]);
+    });
+
+    it('DG-6: strips interior lines of multi-line block/JSDoc comments without missing trailing code after */', () => {
+      const diffText = [
+        makeDiff('src/docs.ts', '@@ -1,1 +1,9 @@', [
+          '+/**',
+          '+ * Example: process.env.VITEST',
+          '+ * Cast: foo as any',
+          '+ * Catch: try { a(); } catch {}',
+          '+ */',
+          '+export const ok = 1;',
+          '+/* multi',
+          '+ * comment */ if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/docs.test.ts', '@@ -1,1 +1,5 @@', [
+          '+/**',
+          "+ * Example: it.skip('not real', () => {})",
+          '+ */',
+          "+it('real', () => { expect(ok).toBe(1); });",
+        ]),
+      ].join('\n');
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/docs.ts', 'src/docs.test.ts'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/docs.ts', line: 8 },
+      ]);
+    });
   });
 });

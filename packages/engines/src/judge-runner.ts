@@ -26,7 +26,7 @@ export interface FlakyProbeInput { readonly oracleInput: InPlaceOracleInput; rea
 export interface FlakyProbeResult { readonly category: FailureCategory; readonly probesRun: number; readonly passedOnProbe: number | null; readonly receipts: readonly OracleExecutionReceipt[]; }
 export const TIMEOUT_TIER_MS: Readonly<Record<TimeoutTier, number>> = { fast_30s: 30_000, integration_300s: 300_000, heavy_600s: 600_000 };
 
-const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK|LD|DYLD)_|CARGO_TARGET_.+_(?:RUNNER|LINKER|RUSTFLAGS)$|CARGO_BUILD_RUST(?:C(?:_WRAPPER|_WORKSPACE_WRAPPER)?|DOC(?:FLAGS)?|FLAGS)$|CARGO_ENCODED_RUST(?:DOC)?FLAGS$|RUST(?:FLAGS|C(?:_WRAPPER|_WORKSPACE_WRAPPER)?|DOC(?:FLAGS)?)$|GO(?:FLAGS|ENV)$|PYTEST_(?:ADDOPTS|PLUGINS)$|PYTHON(?:STARTUP|INSPECT|PATH|USERBASE)$|NODE_(?:OPTIONS|PATH)$|BASH_ENV$|ENV$|PERL5OPT$|RUBYOPT$)/i;
+const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK|LD|DYLD)_|CARGO_TARGET_.+_(?:RUNNER|LINKER|RUST(?:DOC)?FLAGS)$|CARGO_BUILD_RUST(?:C(?:_WRAPPER|_WORKSPACE_WRAPPER)?|DOC(?:FLAGS)?|FLAGS)$|CARGO_ENCODED_RUST(?:DOC)?FLAGS$|RUST(?:FLAGS|C(?:_WRAPPER|_WORKSPACE_WRAPPER)?|DOC(?:FLAGS)?)$|GO(?:FLAGS|ENV)$|PYTEST_(?:ADDOPTS|PLUGINS)$|PYTHON(?:STARTUP|INSPECT|PATH|USERBASE)$|NODE_(?:OPTIONS|PATH)$|BASH_ENV$|ENV$|PERL5OPT$|RUBYOPT$)/i;
 const SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh', 'cmd', 'powershell', 'pwsh', 'eval', 'source', '.']);
 const WRAPPER_BINS = new Set(['pnpm', 'npx', 'yarn', 'npm', 'bun', 'uv', 'poetry']);
 const PKG_WRAPPERS = new Set(['pnpm', 'yarn', 'npm', 'bun']);
