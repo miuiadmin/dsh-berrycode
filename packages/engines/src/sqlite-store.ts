@@ -5,11 +5,11 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { computeEventHash, GENESIS_HASH, type AmendmentReconcileInput, type AmendmentReconcileResult, type AssessVerdict, type BerryErrorCode, type IntegritySentinelResult, type LedgerNote, type LedgerNoteKind, type OracleKind, type OracleProofStatus, type OracleRecord, type ReqKind, type ReqStatus, type RequirementRecord, type RunOutcome, type RunRecord, type RunState, type RunTier, type StateStorePort, type StateTx, type TimeoutTier, type UnitKind, type UnitStatus, type WorkUnitRecord } from '@berrycode/core';
-import { runSqliteMigrations } from './sqlite-migrations.js';
+import { CODE_SCHEMA_VERSION, runSqliteMigrations, SchemaVersionTooNewError } from './sqlite-migrations.js';
 
 export interface ExternalDbPath { readonly dir: string; readonly dbPath: string; readonly repoHash: string; }
 export interface DepIndexEntry { readonly repoPath: string; readonly fileSha256: string; }
-export interface SqliteStateStoreOptions { readonly dbPath?: string; readonly gitCommonDir?: string; readonly dshHome?: string; readonly isPidAlive?: (pid: number) => boolean; readonly now?: () => number; }
+export interface SqliteStateStoreOptions { readonly dbPath?: string; readonly gitCommonDir?: string; readonly dshHome?: string; readonly readOnly?: boolean; readonly isPidAlive?: (pid: number) => boolean; readonly now?: () => number; }
 export interface CreateRunInput { readonly runId: string; readonly workspaceRoot: string; readonly ownerSessionId: string; readonly ownerPid: number; readonly leaseMs: number; readonly tier: 2 | 3; readonly state?: Exclude<RunState, 'IDLE'>; readonly originalObjective: string; readonly currentObjective?: string; readonly baseCommitSha: string; readonly maxBudgetUsd?: number | null; readonly maxHours?: number | null; readonly isPidAlive?: (pid: number) => boolean; }
 export interface UpsertRequirementInput extends RequirementRecord { readonly supersededBy?: string | null; }
 export interface UpsertUnitInput extends WorkUnitRecord { readonly scopeSummary?: string; readonly revisionBound?: number; readonly lastFailureSig?: string | null; readonly lastBlockingCount?: number | null; }
@@ -61,11 +61,12 @@ export class SqliteStateStore implements StateStorePort {
   readonly #db: DatabaseSync;
   readonly #isPidAlive: (pid: number) => boolean;
   readonly #now: () => number;
+  readonly #readOnly: boolean;
   #sentinel: SentinelTriple;
   #inTx = false;
 
-  private constructor(db: DatabaseSync, dbPath: string, isPidAlive: (pid: number) => boolean, now: () => number) {
-    this.#db = db; this.dbPath = dbPath; this.#isPidAlive = isPidAlive; this.#now = now;
+  private constructor(db: DatabaseSync, dbPath: string, isPidAlive: (pid: number) => boolean, now: () => number, readOnly = false) {
+    this.#db = db; this.dbPath = dbPath; this.#isPidAlive = isPidAlive; this.#now = now; this.#readOnly = readOnly;
     this.#sentinel = this.#captureSentinel();
   }
 
@@ -76,6 +77,16 @@ export class SqliteStateStore implements StateStorePort {
       if (!options.gitCommonDir) throw new Error('SqliteStateStore.open requires dbPath or gitCommonDir');
       ({ dbPath, dir } = resolveExternalDbPath(options.gitCommonDir, options.dshHome));
     } else if (dbPath !== ':memory:') dir = dirname(dbPath);
+    if (options.readOnly) {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        db.exec('PRAGMA busy_timeout = 5000;');
+        const uv = Number((db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined)?.user_version ?? 0);
+        if (uv > CODE_SCHEMA_VERSION) throw new SchemaVersionTooNewError(uv, CODE_SCHEMA_VERSION);
+        db.exec('BEGIN;');
+        return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()), true);
+      } catch (err) { db.close(); throw err; }
+    }
     if (dir !== null) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
     const db = new DatabaseSync(dbPath);
     try {
@@ -84,7 +95,7 @@ export class SqliteStateStore implements StateStorePort {
       return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()));
     } catch (err) { db.close(); throw err; }
   }
-  close(): void { this.#db.close(); }
+  close(): void { if (this.#readOnly) { try { this.#db.exec('ROLLBACK;'); } catch { /* already rolled back */ } } this.#db.close(); }
 
   #captureSentinel(): SentinelTriple {
     const critical = {
@@ -133,6 +144,11 @@ export class SqliteStateStore implements StateStorePort {
   }
   runInShortTx<T>(fn: (tx: StateTx) => T): T {
     if (this.#inTx) throw new Error('Nested runInShortTx is not permitted');
+    if (this.#readOnly) {
+      this.#inTx = true;
+      try { const res = fn(this.#createTx()); if (isThenable(res)) { Promise.resolve(res).then(undefined, () => undefined); throw new Error('runInShortTx callback must be synchronous; Promises/thenables are forbidden'); } return res; }
+      finally { this.#inTx = false; }
+    }
     this.#db.exec('BEGIN IMMEDIATE;');
     this.#inTx = true;
     try {

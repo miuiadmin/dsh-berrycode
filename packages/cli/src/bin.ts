@@ -53,11 +53,12 @@ async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn
     if (statSync(dbPath).size === 0) return { status: 'tampered', detail: 'state.db is empty (truncated)' };
     const probe = new sqlite.DatabaseSync(dbPath, { readOnly: true });
     try {
+      probe.exec('PRAGMA busy_timeout = 5000;');
       const qc = (probe.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined)?.quick_check;
       const uv = Number((probe.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0);
       if (qc !== 'ok' || uv < 1) return { status: 'tampered', detail: qc !== 'ok' ? `quick_check=${qc ?? 'failed'}` : 'uninitialized schema (user_version=0)' };
     } finally { probe.close(); }
-    store = engines.SqliteStateStore.open({ dbPath });
+    store = engines.SqliteStateStore.open({ dbPath, readOnly: true });
     return { status: 'ok', value: fn({ sqlite, engines, dbPath, repoRoot, store }) };
   } catch (err) { return { status: 'tampered', detail: err instanceof Error ? err.message : String(err) }; }
   finally { store?.close(); }
