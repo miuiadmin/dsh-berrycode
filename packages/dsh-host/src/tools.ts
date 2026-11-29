@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
-  computeDownstreamBlocked, computeInvariants, lockPlanGaps, reduceFailureRung, sha256Hex,
+  computeDownstreamBlocked, computeInvariants, globMatches, lockPlanGaps, normalizePosixPath, reduceFailureRung, sha256Hex,
   shouldRecordRedReceipt, transitionRun,
   type AssessVerdict, type BerryErrorCode, type FailureCategory, type InPlaceOracleInput, type InvariantEvidence,
   type LedgerNote, type OracleExecutionReceipt, type OracleKind, type OracleRecord,
@@ -18,13 +18,14 @@ import {
   runArchFitnessCheck, runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane,
   type SqliteStateStore, type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
+import { listBaseCommitFiles } from './bridges/firewall-post-exec.js';
 import { clearRunGapSignature, isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshToolDefinition, type DshToolExecution, type DshToolResult } from './dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from './service.js';
 
 export interface ToolHostHooks {
   readonly runPreflightWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<{ readonly ok?: boolean; readonly workflowId: string; readonly blockingQuestions?: readonly unknown[]; readonly codebaseSummary?: string; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
-  readonly runAssessmentWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: string; readonly agent?: DshAgent }) => Promise<{ readonly ok: boolean; readonly verdict: AssessVerdict; readonly workflowId: string; readonly paused?: boolean; readonly pauseReason?: PauseReason; readonly remediationTasks?: readonly unknown[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
+  readonly runAssessmentWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: string; readonly agent?: DshAgent }) => Promise<{ readonly ok: boolean; readonly verdict: AssessVerdict; readonly workflowId: string; readonly paused?: boolean; readonly pauseReason?: PauseReason; readonly remediationTasks?: readonly unknown[]; readonly remediationUnitIds?: readonly string[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
   readonly dispatchR2Subagent?: (args: { readonly runId: string; readonly unitId: string; readonly touchedPaths: readonly string[]; readonly failureSummary: string; readonly agent?: DshAgent }) => Promise<{ readonly dispatched: boolean; readonly selection?: string }>;
   readonly onSliceRefined?: (runId: string, sliceId: string) => void;
   readonly onAmended?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly impactedUnitIds: readonly string[]; readonly affectedSlices: number; readonly agent?: DshAgent }) => Promise<{ readonly ok?: boolean; readonly cancelledSubagents: number; readonly a3Verdict?: AssessVerdict; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
@@ -166,7 +167,12 @@ function parseUnits(raw: unknown, rev: number, parent: string | null = null, for
   }).filter((u) => u.unitId.length > 0);
 }
 
-function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: number): { oracles: UpsertOracleInput[]; metas: [string, OracleMeta][] } {
+const filterClosureForProd = (hashes: Readonly<Record<string, string>>, lockedTestPaths: readonly string[], prodGlobs: readonly string[]): Record<string, string> => {
+  if (prodGlobs.length === 0) return { ...hashes };
+  const locked = new Set(lockedTestPaths.map((p) => normalizePosixPath(p)));
+  return Object.fromEntries(Object.entries(hashes).filter(([p]) => { const n = normalizePosixPath(p); return locked.has(n) || !prodGlobs.some((g) => globMatches(g, n)); }));
+};
+function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: number, prodGlobs: readonly string[] = []): { oracles: UpsertOracleInput[]; metas: [string, OracleMeta][] } {
   if (!Array.isArray(raw)) return { oracles: [], metas: [] };
   const absRoot = existsSync(root) ? realpathSync(root) : resolve(root);
   const inRepoFile = (p: string): string | null => { try { const r = realpathSync(resolve(absRoot, p)); return lstatSync(r).isFile() && (r.startsWith(`${absRoot}/`) || r.startsWith(`${absRoot}\\`)) ? r : null; } catch { return null; } };
@@ -179,7 +185,7 @@ function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: numb
       const lockedReals = new Set(lockedTestPaths.map((lp) => { const r = inRepoFile(lp); if (!r) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must resolve to an existing in-repo file`); return r; }));
       for (const tok of argv.slice(1)) { if (!tok || tok.startsWith('-')) continue; const cand = tok.split('::')[0] ?? ''; const r = inRepoFile(cand); if ((r || TEST_FILE_ARG_RE.test(cand)) && (!r || !lockedReals.has(r))) throw new Error(`Oracle ${oracleId} argv test path "${cand}" is not covered by lockedTestPaths`); }
     }
-    const lockedClosureHashes = lockedTestPaths.length > 0 ? computeTestClosureHashes(root, lockedTestPaths) : {};
+    const lockedClosureHashes = lockedTestPaths.length > 0 ? filterClosureForProd(computeTestClosureHashes(root, lockedTestPaths), lockedTestPaths, prodGlobs) : {};
     if (behavioral && Object.keys(lockedClosureHashes).length === 0) throw new Error(`Behavioral oracle ${oracleId} produced empty lockedClosureHashes`);
     const timeoutTier = (asStr(o.timeoutTier) || 'fast_30s') as TimeoutTier;
     metas.push([`${runId}:${oracleId}`, { lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, runCount: 0 }]);
@@ -234,8 +240,10 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
   }
   if (action === 'lock_plan') {
     const reqs = parseReqs(args.reqs, run.objectiveRevision); const units = parseUnits(args.units, run.objectiveRevision);
-    const { oracles, metas } = parseOracles(args.oracles, binding.workspaceRoot, run.runId, run.workspaceTreeEpoch);
-    const cand = buildSnapshot(rc, state, mem, { requirements: mergeBy(rc.requirements, reqs, (r) => r.reqId), units: mergeBy(rc.units, units, (u) => u.unitId), oracles: mergeBy(rc.oracles, oracles, (o) => o.oracleId) });
+    const allUnits = mergeBy(rc.units, units, (u) => u.unitId);
+    const prodGlobs = allUnits.filter((u) => u.status !== 'retired').flatMap((u) => u.allowedWriteGlobs);
+    const { oracles, metas } = parseOracles(args.oracles, binding.workspaceRoot, run.runId, run.workspaceTreeEpoch, prodGlobs);
+    const cand = buildSnapshot(rc, state, mem, { requirements: mergeBy(rc.requirements, reqs, (r) => r.reqId), units: allUnits, oracles: mergeBy(rc.oracles, oracles, (o) => o.oracleId) });
     const tr = transitionRun(cand, { type: 'plan_locked' });
     if (!tr.ok) return errRes(tr.code, tr.reason, { gaps: lockPlanGaps(cand) });
     for (const [k, v] of metas) mem.oracleMeta.set(k, v);
@@ -256,7 +264,8 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     if (tasks.length === 0) return errRes('GUARD_BLOCKED', `refine_sketch requires non-empty tasks for slice ${sliceId}`);
     const existingU = new Set(rc.units.map((u) => u.unitId)); const dupU = tasks.find((t) => existingU.has(t.unitId));
     if (dupU) return errRes('GUARD_BLOCKED', `refine_sketch cannot overwrite existing unit ${dupU.unitId}`);
-    const { oracles, metas } = parseOracles(args.oracles, binding.workspaceRoot, run.runId, run.workspaceTreeEpoch);
+    const prodGlobs = mergeBy(rc.units, tasks, (u) => u.unitId).filter((u) => u.status !== 'retired').flatMap((u) => u.allowedWriteGlobs);
+    const { oracles, metas } = parseOracles(args.oracles, binding.workspaceRoot, run.runId, run.workspaceTreeEpoch, prodGlobs);
     const existingO = new Set(rc.oracles.map((o) => o.oracleId)); const dupO = oracles.find((o) => existingO.has(o.oracleId));
     if (dupO) return errRes('GUARD_BLOCKED', `refine_sketch cannot overwrite existing oracle ${dupO.oracleId}`);
     const sketchReqs = mem.sketchReqIds.get(`${run.runId}:${sliceId}`) ?? slice.reqIds;
@@ -316,18 +325,23 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
   const pendingReqs = new Set(rc.units.filter((u) => u.unitId !== unit.unitId && u.status !== 'done' && u.status !== 'retired' && (u.kind === 'task' || u.isSketch)).flatMap((u) => u.reqIds).filter((id) => !inactiveReqs.has(id)));
   const matchingOracles = rc.oracles.filter((x) => x.proofStatus !== 'retired' && x.reqIds.some((id) => unit.reqIds.includes(id)));
   const readyOracles = matchingOracles.filter((x) => x.reqIds.length <= 1 || !x.reqIds.some((id) => pendingReqs.has(id)));
+  const baseFiles = isGitRepo ? listBaseCommitFiles(binding.workspaceRoot, run.baseCommitSha) : null;
+  const prodGlobs = rc.units.filter((u) => u.status !== 'retired').flatMap((u) => u.allowedWriteGlobs);
   for (const o of readyOracles.length > 0 ? readyOracles : matchingOracles) {
     const key = `${run.runId}:${o.oracleId}`;
     const dbm = dbMeta.get(o.oracleId); const memm = mem.oracleMeta.get(key);
     const meta: OracleMeta = dbm ? { ...dbm, runCount: memm?.runCount ?? 0 } : (memm ?? { lockedTestPaths: [], lockedClosureHashes: {}, timeoutTier: 'fast_30s' as TimeoutTier, redReceiptSha: null, runCount: 0 });
+    const isUnprovenDraft = o.provenEpoch === null && baseFiles !== null && meta.lockedTestPaths.length > 0 && meta.lockedTestPaths.every((p) => !baseFiles.has(normalizePosixPath(p)));
+    const activeClosureHashes = filterClosureForProd(isUnprovenDraft ? computeTestClosureHashes(binding.workspaceRoot, meta.lockedTestPaths) : meta.lockedClosureHashes, meta.lockedTestPaths, prodGlobs);
     mem.oracleMeta.set(key, meta);
-    const input: InPlaceOracleInput = { repoRoot: binding.workspaceRoot, oracleId: o.oracleId, kind: o.kind, argv: o.argv, timeoutTier: meta.timeoutTier, lockedClosureHashes: meta.lockedClosureHashes, candidateTreeDigest };
+    const input: InPlaceOracleInput = { repoRoot: binding.workspaceRoot, oracleId: o.oracleId, kind: o.kind, argv: o.argv, timeoutTier: meta.timeoutTier, lockedClosureHashes: activeClosureHashes, candidateTreeDigest };
     let receipt = verifiers.length > 0 ? await verifiers[0]!.verify(input) : await runOracleInPlace(input);
     for (let i = 1; i < verifiers.length && receipt.ok; i += 1) receipt = await verifiers[i]!.verify(input);
     receipts.push(receipt); const firstRun = meta.runCount === 0; meta.runCount += 1;
     const covLow = receipt.ok && minCov !== null && receipt.v8DiffCoverage !== null && receipt.v8DiffCoverage < minCov;
     if (receipt.ok && !covLow) {
-      store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: meta.lockedClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, proofStatus: 'proven', provenEpoch: run.workspaceTreeEpoch, lastExitCode: receipt.exitCode ?? 0, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: receipt.summary }]);
+      meta.lockedClosureHashes = activeClosureHashes;
+      store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: activeClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, proofStatus: 'proven', provenEpoch: run.workspaceTreeEpoch, lastExitCode: receipt.exitCode ?? 0, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: receipt.summary }]);
       if (receipt.coveredPaths.length > 0) store.replaceOracleDepIndex(run.runId, o.oracleId, receipt.coveredPaths.map((p) => ({ repoPath: p, fileSha256: shaFile(binding.workspaceRoot, p) })));
       logEv(store, run.runId, 'verification', { oracleId: o.oracleId, ok: true, passedCount: receipt.passedCount }, unit.unitId);
       continue;
@@ -431,7 +445,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
   }
   if (action === 'assess') {
     const checkpoint = asStr(args.checkpoint) || 'manual';
-    let verdict: AssessVerdict; let workflowId: string; let paused: boolean | undefined; let pauseReason: PauseReason | undefined; let remediationTasks: readonly unknown[] | undefined;
+    let verdict: AssessVerdict; let workflowId: string; let paused: boolean | undefined; let pauseReason: PauseReason | undefined; let remediationTasks: readonly unknown[] | undefined; let remediationUnitIds: readonly string[] | undefined;
     if (hooks?.runAssessmentWorkflow) {
       const res = await hooks.runAssessmentWorkflow({ runId: run.runId, workspaceRoot: binding.workspaceRoot, checkpoint, ...(exec.agent ? { agent: exec.agent } : {}) });
       if (!res.ok) {
@@ -439,7 +453,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
         logEv(store, run.runId, 'assessment', { checkpoint, ok: false, workflowId: res.workflowId, verdict: res.verdict, errorCode: res.errorCode });
         return errRes(res.errorCode ?? 'SHELL_WORKFLOW_REJECTED', res.detail ?? `Assessment rejected (${res.verdict})`, { workflowId: res.workflowId, verdict: res.verdict });
       }
-      verdict = res.verdict; workflowId = res.workflowId; paused = res.paused; pauseReason = res.pauseReason; remediationTasks = res.remediationTasks;
+      verdict = res.verdict; workflowId = res.workflowId; paused = res.paused; pauseReason = res.pauseReason; remediationTasks = res.remediationTasks; remediationUnitIds = res.remediationUnitIds;
     } else {
       if (run.tier >= 3) return errRes('ULTRACODE_ASSESSMENT_REQUIRED', 'T3 assessment requires host-direct runAssessmentWorkflow hook; local self-certification is forbidden');
       const inv = computeInvariants(buildSnapshot(rc, state, mem));
@@ -464,7 +478,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
       if (refTr.ok) { applyTr(store, run.runId, refTr, { checkpoint, workflowId }); nextState = refTr.to; }
     }
     logEv(store, run.runId, 'assessment', { checkpoint, ok: true, workflowId, verdict, epoch: run.workspaceTreeEpoch, state: nextState });
-    return okRes({ action, runId: run.runId, checkpoint, verdict, workflowId, assessEpoch: run.workspaceTreeEpoch, state: nextState, ...(paused !== undefined ? { paused } : {}), ...(pauseReason ? { pauseReason } : {}), ...(remediationTasks ? { remediationTasks } : {}) });
+    return okRes({ action, runId: run.runId, checkpoint, verdict, workflowId, assessEpoch: run.workspaceTreeEpoch, state: nextState, ...(paused !== undefined ? { paused } : {}), ...(pauseReason ? { pauseReason } : {}), ...(remediationTasks ? { remediationTasks } : {}), ...(remediationUnitIds?.length ? { remediationUnitIds } : {}) });
   }
   if (action === 'record_ruling') {
     const scopePath = asStr(args.scopePath); const title = asStr(args.title); const summary = asStr(args.summary).slice(0, 400);

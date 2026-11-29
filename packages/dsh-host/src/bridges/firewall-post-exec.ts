@@ -2,13 +2,14 @@
  * 写前 R1–R4 / PTY / RCE MCP 守卫、无条件 tools/execute O(dirty) 对账与子代理守卫继承（Layer 2）。
  * 契约依据：.agents/plans/dsh-host/design.md §4 与 docs/ARCHITECTURE.md §4.2 / §6.1。
  */
+import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   evaluateShell, evaluateWrite, normalizePosixPath, type BerryErrorCode, type FirewallDecision, type FirewallViolationCode,
-  type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort,
+  type PauseReason, type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort,
 } from '@berrycode/core';
 import { ControlPlaneTamperedError, resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
 import { isWeakSandbox } from '../capabilities.js';
@@ -37,6 +38,22 @@ function scopeGuidance(policy: ActiveRunPolicy | null, includeForbidden = true):
   return p.length > 0 ? ` (Stay within active scope: ${p.join('; ')})` : '';
 }
 const ROOT_REALPATH_CACHE = new Map<string, string>();
+const BASE_TREE_CACHE = new Map<string, ReadonlySet<string> | null>();
+const HEX_40_RE = /^[0-9a-f]{40}$/i;
+export const MAX_CONSECUTIVE_FIREWALL_BLOCKS = 6;
+export function listBaseCommitFiles(repoRoot: string, baseCommitSha: string | null | undefined): ReadonlySet<string> | null {
+  if (!baseCommitSha || !HEX_40_RE.test(baseCommitSha)) return null;
+  const key = `${resolveRootRealpath(repoRoot)}\0${baseCommitSha}`;
+  if (BASE_TREE_CACHE.has(key)) return BASE_TREE_CACHE.get(key) ?? null;
+  let files: ReadonlySet<string> | null = null;
+  try {
+    const out = execFileSync('git', ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', baseCommitSha], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 });
+    files = new Set(out.split(/\r?\n/).map((l) => normalizePosixPath(l.trim())).filter(Boolean));
+  } catch { files = null; }
+  if (BASE_TREE_CACHE.size >= 64) BASE_TREE_CACHE.delete(BASE_TREE_CACHE.keys().next().value!);
+  BASE_TREE_CACHE.set(key, files);
+  return files;
+}
 function resolveRootRealpath(raw: string): string {
   const abs = path.resolve(raw), cached = ROOT_REALPATH_CACHE.get(abs);
   if (cached !== undefined) return cached;
@@ -118,33 +135,45 @@ function resolveBinding(state: BerrycodeRuntimeState, exec: DshToolExecution): S
   }
   return undefined;
 }
-function readOracleLocks(store: SqliteStateStore | undefined, runId: string, deps: FirewallBridgeDeps) {
+function readOracleLocks(store: SqliteStateStore | undefined, runId: string, deps: FirewallBridgeDeps, repoRoot?: string, baseCommitSha?: string | null, activeReqIds?: readonly string[]) {
   const ov = deps.getLockedPaths?.(runId);
   const tests = new Set<string>(ov?.lockedTestPaths ?? []);
   const closure = new Set<string>(ov?.lockedClosurePaths ?? []);
+  const draftTestPaths = new Set<string>();
+  const baseFiles = repoRoot ? listBaseCommitFiles(repoRoot, baseCommitSha) : null;
   if (store?.dbPath && store.dbPath !== ':memory:') {
     let roDb: DatabaseSync | undefined;
     try {
       roDb = new DatabaseSync(store.dbPath, { readOnly: true });
-      for (const row of roDb.prepare("SELECT locked_test_paths_json, locked_closure_hashes_json FROM oracles WHERE run_id=? AND proof_status!='retired'").all(runId) as Array<Record<string, unknown>>) {
+      for (const row of roDb.prepare("SELECT proven_epoch, req_ids_json, locked_test_paths_json, locked_closure_hashes_json FROM oracles WHERE run_id=? AND proof_status!='retired'").all(runId) as Array<Record<string, unknown>>) {
         const tp: unknown = JSON.parse(String(row.locked_test_paths_json ?? '[]'));
-        if (Array.isArray(tp)) for (const p of tp) if (typeof p === 'string' && p) tests.add(p);
         const ch: unknown = JSON.parse(String(row.locked_closure_hashes_json ?? '{}'));
+        const rids: unknown = JSON.parse(String(row.req_ids_json ?? '[]'));
+        const unproven = row.proven_epoch === null || row.proven_epoch === undefined;
+        const paths = Array.isArray(tp) ? tp.filter((p): p is string => typeof p === 'string' && p.length > 0) : [];
+        const allNewDraft = Boolean(unproven && baseFiles && paths.length > 0 && paths.every((p) => !baseFiles.has(normalizePosixPath(p))));
+        if (allNewDraft) {
+          if (activeReqIds && Array.isArray(rids) && rids.some((id) => typeof id === 'string' && activeReqIds.includes(id))) {
+            for (const p of paths) draftTestPaths.add(p);
+          }
+          continue;
+        }
+        for (const p of paths) tests.add(p);
         if (ch && typeof ch === 'object') for (const k of Object.keys(ch as Record<string, unknown>)) if (k) closure.add(k);
       }
     } catch { /* ignore */ } finally { roDb?.close(); }
   }
-  return { lockedTestPaths: [...tests], lockedClosurePaths: [...closure] };
+  return { lockedTestPaths: [...tests], lockedClosurePaths: [...closure], draftTestPaths: [...draftTestPaths] };
 }
-function pauseRunTampered(state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, detail: string): void {
-  state.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
+function pauseRunWithReason(state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, reason: PauseReason, detail: string): void {
+  state.pauseReasons.set(runId, reason);
   if (!store) return;
   try {
     store.runInShortTx((tx) => {
       const prev = tx.getRun(runId);
       if (!prev) return;
       tx.updateRunState(runId, 'PAUSED', null);
-      tx.appendEvent(runId, 'transition', JSON.stringify({ from: prev.state, to: 'PAUSED', reason: 'CONTROL_PLANE_TAMPERED', pauseReason: 'CONTROL_PLANE_TAMPERED', detail }));
+      tx.appendEvent(runId, 'transition', JSON.stringify({ from: prev.state, to: 'PAUSED', reason, pauseReason: reason, detail }));
     });
   } catch (err) {
     if (err instanceof ControlPlaneTamperedError && store.dbPath && store.dbPath !== ':memory:') {
@@ -154,6 +183,7 @@ function pauseRunTampered(state: BerrycodeRuntimeState, store: SqliteStateStore 
     }
   }
 }
+const pauseRunTampered = (state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, detail: string): void => pauseRunWithReason(state, store, runId, 'CONTROL_PLANE_TAMPERED', detail);
 
 function loadActiveRunPolicy(deps: FirewallBridgeDeps, exec: DshToolExecution): ActiveRunPolicy | null {
   const binding = resolveBinding(deps.state, exec);
@@ -165,7 +195,10 @@ function loadActiveRunPolicy(deps: FirewallBridgeDeps, exec: DshToolExecution): 
     if (!snap.run || snap.run.state === 'IDLE') return null;
     const forbiddenGlobs = snap.requirements.filter((r) => r.status === 'active').flatMap((r) => r.forbiddenGlobs ?? []);
     const activeUnit = snap.run.activeUnitId ? snap.units.find((u) => u.unitId === snap.run?.activeUnitId) : undefined;
-    return { runId: binding.runId, workspaceRoot: binding.workspaceRoot, store, forbiddenGlobs, allowedWriteGlobs: activeUnit?.allowedWriteGlobs ?? [], ...readOracleLocks(store, binding.runId, deps) };
+    const locks = readOracleLocks(store, binding.runId, deps, binding.workspaceRoot, snap.run.baseCommitSha, activeUnit?.reqIds);
+    const baseAllowed = activeUnit?.allowedWriteGlobs ?? [];
+    const allowedWriteGlobs = baseAllowed.length > 0 && locks.draftTestPaths.length > 0 ? [...new Set([...baseAllowed, ...locks.draftTestPaths])] : baseAllowed;
+    return { runId: binding.runId, workspaceRoot: binding.workspaceRoot, store, forbiddenGlobs, allowedWriteGlobs, lockedTestPaths: locks.lockedTestPaths, lockedClosurePaths: locks.lockedClosurePaths };
   } catch (err) {
     if (err instanceof ControlPlaneTamperedError) {
       pauseRunTampered(deps.state, store, binding.runId, err.message);
@@ -304,11 +337,27 @@ function resolveChildRootSession(ctx: DshContext, state: BerrycodeRuntimeState, 
 }
 export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBridgeDeps): FirewallPostExecHandle {
   const dispatchedSnapshots = deps.dispatchedSnapshots ?? new Map<string | symbol, PreDispatchSnapshot>();
+  const consecutiveBlocks = new Map<string, number>();
   const wiredDeps: FirewallBridgeDeps = { ...deps, ctx, dispatchedSnapshots };
-  const disposers: DshDisposable[] = [];
+  const disposers: DshDisposable[] = [deps.state.onRunCleared((rid) => { consecutiveBlocks.delete(rid); })];
   const toolsSvc = ctx.tools ?? ctx.get?.('tools');
   if (toolsSvc?.guard) disposers.push(toolsSvc.guard((exec) => evaluateToolGuard(exec, wiredDeps)));
-  disposers.push(ctx.on('tools/pre-execute', async (exec, next) => (await evaluateToolPreExecute(exec, wiredDeps)) ?? next?.(), { prepend: true }));
+  disposers.push(ctx.on('tools/pre-execute', async (exec, next) => {
+    const pre = await evaluateToolPreExecute(exec, wiredDeps);
+    const binding = resolveBinding(wiredDeps.state, exec);
+    if (pre && binding && binding.tier >= 2 && pre.info?.code === 'FIREWALL_BLOCKED') {
+      const n = (consecutiveBlocks.get(binding.runId) ?? 0) + 1;
+      consecutiveBlocks.set(binding.runId, n);
+      if (n >= MAX_CONSECUTIVE_FIREWALL_BLOCKS) {
+        consecutiveBlocks.delete(binding.runId);
+        pauseRunWithReason(wiredDeps.state, wiredDeps.state.stores.get(binding.workspaceRoot), binding.runId, 'C5_DEADLOCK', `Paused after ${n} consecutive firewall blocks (last: ${pre.reason})`);
+        return { kind: 'deny', reason: `[C5_DEADLOCK] Run ${binding.runId} paused after ${n} consecutive firewall blocks. Stop retrying blocked actions and wait for human /berry status, /berry amend, or /berry resume.`, info: pre.info };
+      }
+      return pre;
+    }
+    if (!pre && binding) consecutiveBlocks.delete(binding.runId);
+    return pre ?? next?.();
+  }, { prepend: true }));
   disposers.push(ctx.on('tools/execute', (exec, next) => wrapToolExecution(exec, next, wiredDeps)));
   disposers.push(ctx.on('agent/created', (raw) => {
     const child = unwrapDshAgent(raw);
@@ -325,5 +374,5 @@ export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBrid
     const childTools = child.ctx?.tools ?? child.ctx?.get?.('tools');
     if (childTools?.guard) disposers.push(childTools.guard((exec) => evaluateToolGuard(exec.agent ? exec : { ...exec, agent: child }, wiredDeps)));
   }));
-  return { dispatchedSnapshots, dispose: () => { for (const d of disposers.splice(0)) if (typeof d === 'function') d(); dispatchedSnapshots.clear(); } };
+  return { dispatchedSnapshots, dispose: () => { for (const d of disposers.splice(0)) if (typeof d === 'function') d(); dispatchedSnapshots.clear(); consecutiveBlocks.clear(); } };
 }

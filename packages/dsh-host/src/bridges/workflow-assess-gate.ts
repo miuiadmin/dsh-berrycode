@@ -21,7 +21,7 @@ export interface PreflightWorkflowInput { readonly runId: string; readonly works
 export interface AssessmentWorkflowInput { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: AssessCheckpoint; readonly agent?: DshAgent; readonly affectedSlices?: number; readonly recoveryDrift?: boolean; readonly reuseCatalog?: string; }
 export type PreflightGateOutcome = { readonly ok: true; readonly workflowId: string; readonly mode: 'workflow' | 'subagent_fallback'; readonly report: PreflightReport; readonly codebaseSummary: string; readonly blockingQuestions: readonly BlockingQuestion[]; readonly agentsStarted: number } | { readonly ok: false; readonly errorCode: 'SHELL_WORKFLOW_REJECTED'; readonly detail: string; readonly workflowId: string; readonly agentsStarted: number };
 export interface RemediationTaskItem { readonly title: string; readonly reason?: string; readonly reqIds: readonly string[]; readonly priority?: 'P0' | 'P1'; }
-export type AssessGateOutcome = { readonly ok: true; readonly checkpoint: AssessCheckpoint; readonly mode: WorkflowExecMode; readonly escalated: boolean; readonly workflowId: string; readonly verdict: AssessVerdict; readonly paused: boolean; readonly pauseReason?: PauseReason; readonly remediationRounds: number; readonly gapSignature?: string; readonly remediationTasks?: readonly RemediationTaskItem[]; readonly report?: AssessmentAuditReport; readonly truth?: TruthVerification; readonly envelope: AttestationEnvelope } | { readonly ok: false; readonly checkpoint: AssessCheckpoint; readonly mode: WorkflowExecMode; readonly escalated: boolean; readonly workflowId: string; readonly verdict: 'REMEDIATION_REQUIRED'; readonly errorCode: BerryErrorCode; readonly detail: string; readonly envelope?: AttestationEnvelope };
+export type AssessGateOutcome = { readonly ok: true; readonly checkpoint: AssessCheckpoint; readonly mode: WorkflowExecMode; readonly escalated: boolean; readonly workflowId: string; readonly verdict: AssessVerdict; readonly paused: boolean; readonly pauseReason?: PauseReason; readonly remediationRounds: number; readonly gapSignature?: string; readonly remediationTasks?: readonly RemediationTaskItem[]; readonly remediationUnitIds?: readonly string[]; readonly report?: AssessmentAuditReport; readonly truth?: TruthVerification; readonly envelope: AttestationEnvelope } | { readonly ok: false; readonly checkpoint: AssessCheckpoint; readonly mode: WorkflowExecMode; readonly escalated: boolean; readonly workflowId: string; readonly verdict: 'REMEDIATION_REQUIRED'; readonly errorCode: BerryErrorCode; readonly detail: string; readonly envelope?: AttestationEnvelope };
 
 interface HostGateMem { readonly attestedIds: Map<string, Set<string>>; readonly lastGapSigs: Map<string, string>; }
 const HOST_MEM = new WeakMap<BerrycodeRuntimeState, HostGateMem>();
@@ -119,7 +119,7 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: {
     const cid = asStr(msg.toolCallId) || asStr(data?.callId) || asStr(data?.toolCallId) || asStr(data?.token);
     const tool = (asStr(rawEv.toolName) || asStr(data?.toolName) || asStr(data?.name) || (cid ? callNames.get(cid) ?? '' : '')).toLowerCase();
     if (rawEv.type === 'tool/result' && cid) callNames.delete(cid);
-    if (asStr(errObj.code) === 'FIREWALL_BLOCKED' || (rawEv.status === 'denied' && data?.policy === 'readonly')) { readOnlyViolations += 1; return; }
+    if ((asStr(errObj.code) === 'FIREWALL_BLOCKED' && (!tool || !READ_ONLY_AUDIT_TOOLS.has(tool))) || (rawEv.status === 'denied' && data?.policy === 'readonly')) { readOnlyViolations += 1; return; }
     if (!tool) return;
     if (tool === 'structured_output') return;
     if (!READ_ONLY_AUDIT_TOOLS.has(tool)) { if (!aid || spawned.size === 0 || spawned.has(aid) || spawnedSids.has(aid)) readOnlyViolations += 1; return; }
@@ -243,7 +243,12 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
   }
   const reuseCatalog = input.reuseCatalog ?? deps.state.reuseCatalogs.get(run.runId);
   const priorRulings = store.listLedgerNotes(input.workspaceRoot, 'ruling_precedent');
-  const wfArgs = { runId: run.runId, checkpoint: input.checkpoint, workspaceRoot: input.workspaceRoot, workspaceTreeEpoch: run.workspaceTreeEpoch, remediationRound: run.remediationRounds, requirements: activeReqs, oracles: liveOracles, units, priorRulings, ...(reuseCatalog ? { reuseCatalog } : {}) };
+  const pendingSketchSlices = units.filter((u) => u.kind === 'slice' && u.isSketch && u.status !== 'retired' && u.status !== 'done');
+  const concreteReqIds = new Set(units.filter((u) => u.status !== 'retired' && !(u.kind === 'slice' && u.isSketch)).flatMap((u) => u.reqIds));
+  const deferredSketchReqs = input.checkpoint === 'slice_closeout' && pendingSketchSlices.length > 0 ? new Set(pendingSketchSlices.flatMap((s) => s.reqIds).filter((id) => !concreteReqIds.has(id))) : new Set<string>();
+  const scopedReqs = deferredSketchReqs.size > 0 ? activeReqs.filter((r) => !deferredSketchReqs.has(r.reqId)) : activeReqs;
+  const scopedOracles = deferredSketchReqs.size > 0 ? liveOracles.filter((o) => !o.reqIds.every((id) => deferredSketchReqs.has(id))) : liveOracles;
+  const wfArgs = { runId: run.runId, checkpoint: input.checkpoint, workspaceRoot: input.workspaceRoot, workspaceTreeEpoch: run.workspaceTreeEpoch, remediationRound: run.remediationRounds, requirements: scopedReqs, oracles: scopedOracles, units, priorRulings, ...(pendingSketchSlices.length > 0 ? { pendingSketchSlices: pendingSketchSlices.map((s) => s.unitId) } : {}), ...(reuseCatalog ? { reuseCatalog } : {}) };
   const exec = await executeHostAudit(ctx, deps, {
     prefix: 'assess', script: ASSESSMENT_WORKFLOW_SCRIPT, meta: ASSESSMENT_WORKFLOW_META, cwd: input.workspaceRoot, args: wfArgs, ...(input.agent ? { agent: input.agent } : {}),
     fallbackRoles: [{ name: 'requirement-100pct-auditor', description: 'Audit requirements 100%', prompt: `READ-ONLY requirement-100pct-auditor ${JSON.stringify(wfArgs)}` }, { name: 'evidence-architecture-examiner', description: 'Audit evidence & architecture', prompt: `READ-ONLY evidence-architecture-examiner ${JSON.stringify(wfArgs)}` }],
@@ -251,7 +256,7 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
   });
   if (exec.error) return fail(exec.mode, escalated, exec.workflowId, 'SHELL_WORKFLOW_REJECTED', exec.error);
   const report = normalizeAuditReport(exec.raw);
-  const att = verifyAttestationEnvelope({ workflowId: exec.workflowId, mode: exec.mode, repoRoot: input.workspaceRoot, minAgents: 2, agentsStarted: exec.agentsStarted, readOnlyViolations: exec.readOnlyViolations, readOnlyToolCalls: exec.readOnlyToolCalls, activeReqs, oracles, report });
+  const att = verifyAttestationEnvelope({ workflowId: exec.workflowId, mode: exec.mode, repoRoot: input.workspaceRoot, minAgents: 2, agentsStarted: exec.agentsStarted, readOnlyViolations: exec.readOnlyViolations, readOnlyToolCalls: exec.readOnlyToolCalls, activeReqs: scopedReqs, oracles: deferredSketchReqs.size > 0 ? scopedOracles : oracles, report });
   if (!att.ok) { logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: false, errorCode: att.errorCode, detail: att.detail, epoch: run.workspaceTreeEpoch }); return fail(exec.mode, escalated, exec.workflowId, att.errorCode, att.detail, att.envelope); }
   const mem = getHostMem(deps.state); const remTasks = report.remediationTasks ?? []; const maxRounds = deps.maxRemediationRounds ?? 3;
   if (att.verdict === 'REMEDIATION_REQUIRED') {
@@ -265,7 +270,7 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
     const duplicateGap = prevSig !== null && gapSig === prevSig; const tripped = nextRounds >= maxRounds || duplicateGap;
     mem.lastGapSigs.set(run.runId, gapSig); const finalVerdict: AssessVerdict = tripped ? 'PAUSE_FOR_HUMAN' : 'REMEDIATION_REQUIRED';
     store.updateRunFields(run.runId, { remediationRounds: nextRounds, lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: finalVerdict, lastAssessWorkflowId: exec.workflowId });
-    let outTasks: readonly RemediationTaskItem[] = remTasks;
+    let outTasks: readonly RemediationTaskItem[] = remTasks; let remUnitIds: readonly string[] = [];
     if (tripped) {
       pauseRun(store, deps.state, run, reqs, units, oracles, 'REMEDIATION_LIMIT_REACHED', nextRounds, maxRounds, duplicateGap, { gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, maxRemediationRounds: maxRounds });
     } else {
@@ -285,14 +290,15 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
           return { unitId: `rem-${run.runId}-${run.workspaceTreeEpoch}-${nextRounds}-${idx}-${randomUUID().slice(0, 6)}`, parentId: null, kind: 'task' as const, seq: baseSeq + idx + 1, wave: 1, isSketch: false, title: t.title || `Remediation task ${idx + 1}`, scopeSummary: t.reason ?? '', reqIds, dependsOn: [] as readonly string[], allowedWriteGlobs: [] as readonly string[], revisionBound: run.objectiveRevision, retryRung: 0, status: 'pending' as const, commitSha: null };
         });
         store.upsertUnits(run.runId, remUnits);
+        remUnitIds = remUnits.map((u) => u.unitId);
         if (run.state === 'VERIFYING') {
           const tr = transitionRun(makeSnap(run, reqs, [...units, ...remUnits], oracles, nextRounds, maxRounds, false), { type: 'retry_or_advance', mode: 'advance' });
-          if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'REMEDIATION_REQUIRED', remediationRounds: nextRounds, remediationUnits: remUnits.map((u) => u.unitId) })); });
+          if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'REMEDIATION_REQUIRED', remediationRounds: nextRounds, remediationUnits: remUnitIds })); });
         }
       }
     }
     logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: finalVerdict, gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, paused: tripped, epoch: run.workspaceTreeEpoch });
-    return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: finalVerdict, paused: tripped, ...(tripped ? { pauseReason: 'REMEDIATION_LIMIT_REACHED' as const } : {}), remediationRounds: nextRounds, gapSignature: gapSig, ...(outTasks.length > 0 ? { remediationTasks: outTasks } : {}), report, truth: att.truth, envelope: att.envelope };
+    return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: finalVerdict, paused: tripped, ...(tripped ? { pauseReason: 'REMEDIATION_LIMIT_REACHED' as const } : {}), remediationRounds: nextRounds, gapSignature: gapSig, ...(outTasks.length > 0 ? { remediationTasks: outTasks } : {}), ...(remUnitIds.length > 0 ? { remediationUnitIds: remUnitIds } : {}), report, truth: att.truth, envelope: att.envelope };
   }
   if (att.verdict === 'PAUSE_FOR_HUMAN') {
     store.updateRunFields(run.runId, { lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: 'PAUSE_FOR_HUMAN', lastAssessWorkflowId: exec.workflowId });

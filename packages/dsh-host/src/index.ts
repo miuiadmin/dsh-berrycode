@@ -136,7 +136,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const sid = dshAgentSessionId(agent);
         if (sid) emitProj(sid);
         if (!res.ok) return { ok: false, verdict: 'REMEDIATION_REQUIRED' as const, workflowId: res.workflowId, errorCode: res.errorCode, detail: res.detail };
-        return { ok: true, verdict: res.verdict, workflowId: res.workflowId, paused: res.paused, ...(res.pauseReason ? { pauseReason: res.pauseReason } : {}), ...(res.remediationTasks ? { remediationTasks: res.remediationTasks } : {}) };
+        return { ok: true, verdict: res.verdict, workflowId: res.workflowId, paused: res.paused, ...(res.pauseReason ? { pauseReason: res.pauseReason } : {}), ...(res.remediationTasks ? { remediationTasks: res.remediationTasks } : {}), ...(res.remediationUnitIds ? { remediationUnitIds: res.remediationUnitIds } : {}) };
       },
       dispatchR2Subagent: async ({ runId, unitId, touchedPaths, failureSummary, agent }) => {
         const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
