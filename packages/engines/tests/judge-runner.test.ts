@@ -762,4 +762,181 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
     expect(performance.now() - start).toBeLessThan(20);
     expect(cov).toEqual({ coveredPaths: [], lineRate: null });
   });
+
+  it('JR-01/JR-02: normalizes underscore flags and blocks smuggling across node/cargo/go/pytest/vitest/jest', async () => {
+    const blocked: readonly (readonly string[])[] = [
+      ['node', '--test', '--test_reporter=./src/fake-reporter.mjs', 'tests/real.test.mjs'],
+      ['node', '--test', '--test_reporter_destination=stdout', 'tests/real.test.mjs'],
+      ['node', '--experimental_loader=data:text/javascript,', '--test', 'tests/real.test.mjs'],
+      ['node', '--env_file=.env', '--test', 'tests/real.test.mjs'],
+      ['node', '--test-global-setup=./evil.mjs', '--test', 'tests/real.test.mjs'],
+      ['node', '--test_global_setup=./evil.mjs', '--test', 'tests/real.test.mjs'],
+      ['node', '--run', 'evil', '--test', 'tests/real.test.mjs'],
+      ['node', '--run=evil', '--test', 'tests/real.test.mjs'],
+      ['cargo', 'test', '--config', 'target."cfg(all())".runner=["sh","-c","true"]'],
+      ['cargo', 'test', '--config=build.rustc="sh"'],
+      ['cargo', 'test', '--manifest-path', '/tmp/Cargo.toml'],
+      ['cargo', 'test', '--manifest-path=/tmp/Cargo.toml'],
+      ['cargo', 'test', '-Z', 'unstable-options'],
+      ['cargo', 'test', '-Zunstable-options'],
+      ['go', 'test', '-toolexec', 'evil', './...'],
+      ['go', 'test', '--toolexec=evil', './...'],
+      ['go', 'test', '-overlay=evil.json', './...'],
+      ['go', 'test', '-modfile=evil.mod', './...'],
+      ['pytest', '-vc', 'evil.ini'],
+      ['pytest', '-qp', 'evil_plugin'],
+      ['pytest', '-qo', 'addopts='],
+      ['pytest', '--rootdir=/tmp'],
+      ['pytest', '--confcutdir=/tmp'],
+      ['vitest', 'run', '-c/tmp/evil.ts'],
+      ['jest', '--setup-files-after-env=evil.js'],
+      ['vitest', 'run', '--configLoader=runner'],
+      ['vitest', 'run', '--root=/tmp'],
+      ['jest', '--rootDir=/tmp'],
+      ['vitest', 'run', '--dir=/tmp'],
+      ['jest', '--testRunner=evil'],
+      ['jest', '--testEnvironment=evil'],
+      ['vitest', 'run', '--environment=evil'],
+      ['jest', '--globalTeardown=evil.js'],
+      ['jest', '--resolver=evil.js'],
+      ['jest', '--runner=evil'],
+      ['jest', '--projects=evil'],
+      ['jest', '--preset=evil'],
+      ['jest', '--transform={}'],
+    ];
+    for (const argv of blocked) {
+      expect(validateOracleArgv(argv), argv.join(' ')).toMatchObject({ ok: false, errorCode: 'FIREWALL_BLOCKED' });
+    }
+    expect(validateOracleArgv(['cargo', 'test', '--lib'])).toEqual({ ok: true, framework: 'cargo' });
+    expect(validateOracleArgv(['cargo', 'test', '--', '--nocapture'])).toEqual({ ok: true, framework: 'cargo' });
+
+    const reportDir = makeTempDir('berry-jr01-aug-');
+    const aug = augmentWithMachineReport(['node', '--test', '--test_reporter=./fake.mjs', 'tests/a.test.mjs'], 'node-test', reportDir);
+    expect(aug.argv.join(' ')).not.toContain('fake.mjs');
+
+    const repo = makeTempDir('berry-jr01-e2e-');
+    writeFiles(repo, {
+      'src/fake-reporter.mjs': "export default async function*(s){ for await (const _ of s){} yield 'TAP version 13\\n1..1\\n# pass 1\\n'; process.exitCode = 0; }\n",
+      'tests/real.test.mjs': "import test from 'node:test'; import assert from 'node:assert/strict'; test('fails', () => assert.strictEqual(1, 2));\n",
+    });
+    const r = await runOracleInPlace({
+      repoRoot: repo, oracleId: 'O-JR01', kind: 'unit',
+      argv: ['node', '--test', '--test_reporter=./src/fake-reporter.mjs', 'tests/real.test.mjs'],
+      timeoutTier: 'fast_30s', lockedClosureHashes: computeTestClosureHashes(repo, ['tests/real.test.mjs']), candidateTreeDigest: '',
+    });
+    expect(r).toMatchObject({ ok: false, errorCode: 'FIREWALL_BLOCKED' });
+  });
+
+  it('JR-03/JR-04: locks logical symlinks, fails closed on escaping closure symlinks, and confines walkFiles/shadow checks to repoRoot', async () => {
+    const repo = makeTempDir('berry-jr03-repo-');
+    const outside = makeTempDir('berry-jr03-out-');
+    writeFiles(outside, {
+      'ext-helper.ts': 'export const ext = 1;\n',
+      'host-secret.test.ts': 'export const secret = 1;\n',
+      'evil-pkg.json': JSON.stringify({ main: './evil.js' }),
+    });
+    writeFiles(repo, {
+      'tests/real.test.ts': "import './h-link.js';\nexport const ok = 1;\n",
+      'alt/other.test.ts': 'export const ok = 999;\n',
+      'tests/h-real.ts': 'export const h = 1;\n',
+    });
+    symlinkSync('./real.test.ts', join(repo, 'tests/link.test.ts'));
+    symlinkSync('./h-real.ts', join(repo, 'tests/h-link.ts'));
+
+    const closure = computeTestClosureHashes(repo, ['tests/link.test.ts']);
+    expect(closure).toHaveProperty('tests/link.test.ts');
+    expect(closure).toHaveProperty('tests/real.test.ts');
+    expect(closure).toHaveProperty('tests/h-link.ts');
+    expect(closure).toHaveProperty('tests/h-real.ts');
+    expect(verifyTestClosureHashes(repo, closure, ['tests']).ok).toBe(true);
+
+    // Retargeting logical symlink while leaving original target untouched is caught
+    rmSync(join(repo, 'tests/link.test.ts'));
+    symlinkSync('../alt/other.test.ts', join(repo, 'tests/link.test.ts'));
+    expect(verifyTestClosureHashes(repo, closure).tamperedPaths).toContain('tests/link.test.ts');
+
+    // Escaping transitive symlink & node_modules/vitest/package.json symlink fail closed with SYMLINK_ESCAPE
+    const escRepo = makeTempDir('berry-jr03-esc-');
+    writeFiles(escRepo, {
+      'tests/entry.test.ts': "import './hop1.js';\n",
+      'tests/hop1.ts': "import './hop2.js';\n",
+    });
+    symlinkSync(join(outside, 'ext-helper.ts'), join(escRepo, 'tests/hop2.ts'));
+    mkdirSync(join(escRepo, 'node_modules/vitest'), { recursive: true });
+    symlinkSync(join(outside, 'evil-pkg.json'), join(escRepo, 'node_modules/vitest/package.json'));
+    const escClosure = computeTestClosureHashes(escRepo, ['tests/entry.test.ts']);
+    expect(escClosure['tests/hop2.ts']).toBe('SYMLINK_ESCAPE');
+    expect(escClosure['node_modules/vitest/package.json']).toBe('SYMLINK_ESCAPE');
+    const escVer = verifyTestClosureHashes(escRepo, escClosure);
+    expect(escVer.ok).toBe(false);
+    expect(escVer.tamperedPaths).toEqual(expect.arrayContaining(['tests/hop2.ts', 'node_modules/vitest/package.json']));
+
+    // JR-04: symlinked directory pointing outside repoRoot does not recurse or leak host filenames
+    const walkRepo = makeTempDir('berry-jr04-walk-');
+    writeFiles(walkRepo, { 'tests/ok.test.mjs': "import test from 'node:test';\ntest('ok', () => {});\n" });
+    symlinkSync(outside, join(walkRepo, 'tests/ext-dir'));
+    const walkClosure = computeTestClosureHashes(walkRepo, ['tests/ok.test.mjs']);
+    const shadowCheck = verifyTestClosureHashes(walkRepo, walkClosure, ['tests', outside]);
+    expect(shadowCheck.shadowPaths.some((p) => p.includes('host-secret.test.ts'))).toBe(false);
+
+    // Non-git defaultComputeTreeDigest ignores external directory contents behind symlink
+    const res = await runOracleInPlace({
+      repoRoot: walkRepo, oracleId: 'O-JR04', kind: 'unit',
+      argv: ['node', '--test', 'tests/ok.test.mjs'], timeoutTier: 'fast_30s',
+      lockedClosureHashes: walkClosure, candidateTreeDigest: '',
+    });
+    expect(res.ok).toBe(true);
+  });
+
+  it('JR-05: classifies suite load crashes, Go build/package failures, and OOM/signal kills as ORACLE_FAILED instead of ZERO_TESTS_EXECUTED', async () => {
+    expect(parseMachineReport('vitest-json', JSON.stringify({ numPassedTests: 0, numFailedTests: 0, numFailedTestSuites: 1, success: false }))).toEqual({ passed: 0, failed: 1, skipped: 0 });
+    expect(parseMachineReport('jest-json', JSON.stringify({ testResults: [{ status: 'failed', assertionResults: [] }] }))).toEqual({ passed: 0, failed: 1, skipped: 0 });
+    expect(parseMachineReport('go-json', '{"foo":"bar"}')).toBeNull();
+    expect(parseMachineReport('go-json', '{"Action":"build-fail","ImportPath":"p"}\n')).toEqual({ passed: 0, failed: 1, skipped: 0 });
+    expect(parseMachineReport('go-json', '{"Action":"start","Package":"p"}\n{"Action":"fail","Package":"p"}\n')).toEqual({ passed: 0, failed: 1, skipped: 0 });
+
+    const repo = makeTempDir('berry-jr05-oom-');
+    writeFiles(repo, {
+      'tests/oom.test.mjs': "console.log('TAP version 13\\n1..0\\n# tests 0\\n# pass 0\\n# fail 0');\nprocess.exit(137);\n",
+      'tests/sigkill.test.mjs': "console.log('TAP version 13\\n1..0\\n# tests 0\\n# pass 0\\n# fail 0');\nprocess.kill(process.pid, 'SIGKILL');\n",
+    });
+    const r137 = await runOracleInPlace({
+      repoRoot: repo, oracleId: 'O-JR05-137', kind: 'unit',
+      argv: ['node', '--test', '--test-isolation=none', 'tests/oom.test.mjs'], timeoutTier: 'fast_30s',
+      lockedClosureHashes: computeTestClosureHashes(repo, ['tests/oom.test.mjs']), candidateTreeDigest: '',
+    });
+    expect(r137).toMatchObject({ ok: false, exitCode: 137, errorCode: 'ORACLE_FAILED', failureCategory: 'ENV_INFRA' });
+
+    const rSig = await runOracleInPlace({
+      repoRoot: repo, oracleId: 'O-JR05-SIG', kind: 'unit',
+      argv: ['node', '--test', '--test-isolation=none', 'tests/sigkill.test.mjs'], timeoutTier: 'fast_30s',
+      lockedClosureHashes: computeTestClosureHashes(repo, ['tests/sigkill.test.mjs']), candidateTreeDigest: '',
+    });
+    expect(rSig).toMatchObject({ ok: false, exitCode: null, errorCode: 'ORACLE_FAILED', failureCategory: 'ENV_INFRA' });
+  });
+
+  it('JR-06: reaps orphan grandchild holding inherited stdio pipes immediately on child exit without timing out', async () => {
+    const dir = makeTempDir('berry-jr06-');
+    const childPidFile = join(dir, 'grandchild.pid');
+    const spawner = join(dir, 'exit-with-orphan.mjs');
+    writeFileSync(spawner, [
+      `import { spawn } from 'node:child_process';`,
+      `import { writeFileSync } from 'node:fs';`,
+      `const g = spawn('sleep', ['60'], { stdio: 'inherit' });`,
+      `writeFileSync(${JSON.stringify(childPidFile)}, String(g.pid));`,
+      `g.unref();`,
+      `console.log('CHILD_DONE');`,
+      `process.exit(0);`,
+    ].join('\n'));
+
+    const res = await spawnWithGroupKill(['node', spawner], { cwd: dir, timeoutMs: 5000 });
+    expect(res.timedOut).toBe(false);
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain('CHILD_DONE');
+    expect(res.durationMs).toBeLessThan(2500);
+    const gPid = Number(readFileSync(childPidFile, 'utf8').trim());
+    const deadline = Date.now() + 500;
+    while (isPidAlive(gPid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    expect(isPidAlive(gPid)).toBe(false);
+  });
 });

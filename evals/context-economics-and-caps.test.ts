@@ -456,7 +456,7 @@ afterEach(() => {
   resetRetainedPluginBucket();
   while (tempRoots.length > 0) {
     const dir = tempRoots.pop();
-    if (dir && existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    if (dir && existsSync(dir)) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

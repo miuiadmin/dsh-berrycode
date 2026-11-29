@@ -26,15 +26,16 @@ export interface FlakyProbeInput { readonly oracleInput: InPlaceOracleInput; rea
 export interface FlakyProbeResult { readonly category: FailureCategory; readonly probesRun: number; readonly passedOnProbe: number | null; readonly receipts: readonly OracleExecutionReceipt[]; }
 export const TIMEOUT_TIER_MS: Readonly<Record<TimeoutTier, number>> = { fast_30s: 30_000, integration_300s: 300_000, heavy_600s: 600_000 };
 
-const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK)_/i;
+const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK|LD_|DYLD_|NODE_OPTIONS$|BASH_ENV$|PYTHONSTARTUP$)/i;
 const SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh', 'cmd', 'powershell', 'pwsh', 'eval', 'source', '.']);
 const WRAPPER_BINS = new Set(['pnpm', 'npx', 'yarn', 'npm', 'bun', 'uv', 'poetry']);
 const PKG_WRAPPERS = new Set(['pnpm', 'yarn', 'npm', 'bun']);
 const BANNED_FLAGS_RE = /^--pass-?with-?no-?tests(?:=|$)/i;
-const NODE_BAD_RE = /^-(?:[eprC](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader|test-reporter|env-file|conditions)(?:=|-|$))/;
-const VJ_BAD_RE = /^(?:-c(?:=|$)|--(?:config|reporters?|setup-?files(?:afterenv)?|global-?setup)(?:=|$))/i;
-const PYTEST_BAD_RE = /^(?:-[cpo](?:$|.+)|--(?:override-ini|noconftest)(?:=|$))/;
-const GO_BAD_RE = /^--?exec(?:=|$)/;
+const NODE_BAD_RE = /^-(?:[eprC](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader|test-reporter|test-global-setup|env-file|conditions|run)(?:=|-|$))/;
+const VJ_BAD_RE = /^(?:-c(?:$|.)|--(?:config(?:-?loader)?|reporters?|setup-?files(?:-?after-?env)?|global-?(?:setup|teardown)|root(?:-?dir)?|dir|test-?(?:runner|environment)|environment|resolver|runner|projects|preset|transform)(?:=|$))/i;
+const PYTEST_BAD_RE = /^(?:-[vqxsla]*[cpo]|--(?:override-ini|noconftest|rootdir|confcutdir)(?:=|$))/;
+const GO_BAD_RE = /^--?(?:exec|toolexec|overlay|modfile)(?:=|$)/;
+const CARGO_BAD_RE = /^(?:-Z(?:$|.)|--(?:config|manifest-path)(?:=|$))/;
 const REPORT_FLAG_RE = /^--(?:output-?file(?:\.[^=]+)?|junit-?xml|test-reporter(?:-destination)?|reporters?)(?:=|$)/i;
 const GHOST_FILE_RE = /^(?:(?:\/|[A-Za-z]:\\)[^\n]*|\S+)\.[cm]?[jt]sx?$/;
 const ROOT_CONFIG_RE = /^(?:package\.json|tsconfig(?:\.[^.]+)?\.json|(?:vitest|jest)\.config\.[cm]?[jt]s|pytest\.ini|pyproject\.toml|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|\.env(?:\..+)?)$/;
@@ -46,6 +47,7 @@ const SHADOW_FILE_RE = /(?:conftest\.py|\.[cm]?[jt]sx?$|\.py$|_test\.go$)/i;
 const MAX_CAPTURE_BYTES = 512 * 1024;
 
 const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
+const normFlag = (a: string): string => { if (!a.startsWith('--')) return a; const eq = a.indexOf('='); return eq >= 0 ? a.slice(0, eq).replace(/_/g, '-') + a.slice(eq) : a.replace(/_/g, '-'); };
 const sha256File = (abs: string): string => createHash('sha256').update(readFileSync(abs)).digest('hex');
 const safeReal = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
 const isFile = (p: string): boolean => { try { return statSync(p).isFile(); } catch { return false; } };
@@ -56,14 +58,16 @@ const stripBin = (s: string): string => basename(s).toLowerCase().replace(/\.(?:
 const sanitizeEnv = (base: NodeJS.ProcessEnv = process.env, extra: Record<string, string> = {}): NodeJS.ProcessEnv =>
   Object.assign(Object.fromEntries(Object.entries(base).filter(([k, v]) => v !== undefined && !SECRET_ENV_RE.test(k))), extra);
 
-function walkFiles(dir: string, onFile: (abs: string, name: string) => void, seen = new Set<string>()): void {
-  const realDir = safeReal(dir); if (!existsSync(dir) || seen.has(realDir)) return; seen.add(realDir);
+function walkFiles(dir: string, absRoot: string, onFile: (abs: string, name: string) => void, seen = new Set<string>()): void {
+  const realDir = safeReal(dir);
+  if (!existsSync(dir) || (realDir !== absRoot && !isInsideRoot(realDir, absRoot)) || seen.has(realDir)) return;
+  seen.add(realDir);
   for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (e.name === 'node_modules' || e.name === '.git') continue;
     const f = join(dir, e.name);
-    if (e.isDirectory()) walkFiles(f, onFile, seen);
+    if (e.isDirectory()) walkFiles(f, absRoot, onFile, seen);
     else if (e.isFile()) onFile(f, e.name);
-    else if (e.isSymbolicLink()) { try { if (statSync(f).isDirectory()) walkFiles(f, onFile, seen); else onFile(f, e.name); } catch { onFile(f, e.name); } }
+    else if (e.isSymbolicLink()) { try { if (statSync(f).isDirectory() && isInsideRoot(safeReal(f), absRoot)) walkFiles(f, absRoot, onFile, seen); else onFile(f, e.name); } catch { onFile(f, e.name); } }
   }
 }
 
@@ -93,14 +97,19 @@ function extractStaticDeps(absFile: string): string[] {
 export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: readonly string[]): Record<string, string> {
   const absRoot = safeReal(repoRoot); const hashes: Record<string, string> = {}; const queue: string[] = []; const visited = new Set<string>();
   const record = (absPath: string, traverse: boolean): void => {
-    const real = safeReal(absPath);
-    if (!isFile(real) || !isInsideRoot(real, absRoot)) return;
-    const rel = normPath(relative(absRoot, real));
-    if (!(rel in hashes)) hashes[rel] = sha256File(real);
+    const logicalAbs = resolve(absPath); const logicalInside = isInsideRoot(logicalAbs, absRoot); const real = safeReal(logicalAbs);
+    if (!isInsideRoot(real, absRoot)) {
+      if (logicalInside) try { const st = lstatSync(logicalAbs); if (st.isSymbolicLink() || st.isFile()) hashes[normPath(relative(absRoot, logicalAbs))] = 'SYMLINK_ESCAPE'; } catch { /* ENOENT */ }
+      return;
+    }
+    if (!isFile(real)) return;
+    const sha = sha256File(real); const rel = normPath(relative(absRoot, real));
+    if (!(rel in hashes)) hashes[rel] = sha;
+    if (logicalInside) { const lRel = normPath(relative(absRoot, logicalAbs)); if (!(lRel in hashes)) hashes[lRel] = sha; }
     if (traverse && !visited.has(real)) { visited.add(real); queue.push(real); }
   };
   const scanDir = (dir: string): void => {
-    if (!existsSync(dir)) return;
+    const realDir = safeReal(dir); if (!existsSync(dir) || (realDir !== absRoot && !isInsideRoot(realDir, absRoot))) return;
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       if (!(e.isFile() || e.isSymbolicLink()) || !ROOT_CONFIG_RE.test(e.name)) continue;
       const full = join(dir, e.name); const isRunnerCfg = /^(?:vitest|jest)\.config\.[cm]?[jt]s$/.test(e.name);
@@ -116,9 +125,8 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
   scanDir(absRoot);
   for (const pkg of ['vitest', 'jest']) {
     const pkgDir = join(absRoot, 'node_modules', pkg); const pkgJson = join(pkgDir, 'package.json'); record(pkgJson, false);
-    const binLink = join(absRoot, 'node_modules', '.bin', pkg);
-    if (existsSync(binLink)) { record(binLink, false); const real = safeReal(binLink); if (isFile(real) && isInsideRoot(real, absRoot)) hashes[normPath(relative(absRoot, binLink))] ??= sha256File(real); }
-    if (isFile(pkgJson)) try { const m = JSON.parse(readFileSync(pkgJson, 'utf8')) as { bin?: string | Record<string, string>; main?: string }; for (const ep of [...(typeof m.bin === 'string' ? [m.bin] : m.bin && typeof m.bin === 'object' ? Object.values(m.bin) : []), ...(typeof m.main === 'string' ? [m.main] : [])]) if (ep) record(resolve(pkgDir, ep), false); } catch { /* ignore */ }
+    record(join(absRoot, 'node_modules', '.bin', pkg), false);
+    if (isFile(pkgJson) && isInsideRoot(safeReal(pkgJson), absRoot)) try { const m = JSON.parse(readFileSync(pkgJson, 'utf8')) as { bin?: string | Record<string, string>; main?: string }; for (const ep of [...(typeof m.bin === 'string' ? [m.bin] : m.bin && typeof m.bin === 'object' ? Object.values(m.bin) : []), ...(typeof m.main === 'string' ? [m.main] : [])]) if (ep) record(resolve(pkgDir, ep), false); } catch { /* ignore */ }
   }
   for (const relTest of lockedTestPaths) {
     const absTest = isAbsolute(relTest) ? relTest : resolve(absRoot, relTest); record(absTest, true);
@@ -140,9 +148,12 @@ export function verifyTestClosureHashes(repoRoot: string, lockedClosureHashes: R
   }
   if (knownShadowCheckDirs) {
     const recorded = new Set(Object.keys(lockedClosureHashes).map(normPath));
-    for (const d of knownShadowCheckDirs) walkFiles(safeReal(isAbsolute(d) ? d : resolve(absRoot, d)), (full, name) => {
-      if (SHADOW_FILE_RE.test(name)) { const rel = normPath(relative(absRoot, full)); if (!recorded.has(rel)) shadowPaths.push(rel); }
-    });
+    for (const d of knownShadowCheckDirs) {
+      const dirReal = safeReal(isAbsolute(d) ? d : resolve(absRoot, d));
+      if (dirReal === absRoot || isInsideRoot(dirReal, absRoot)) walkFiles(dirReal, absRoot, (full, name) => {
+        if (SHADOW_FILE_RE.test(name)) { const rel = normPath(relative(absRoot, full)); if (!recorded.has(rel)) shadowPaths.push(rel); }
+      });
+    }
   }
   if (tamperedPaths.length === 0 && shadowPaths.length === 0) return { ok: true, tamperedPaths, shadowPaths };
   const parts = [...(tamperedPaths.length ? [`tampered: ${tamperedPaths.join(', ')}`] : []), ...(shadowPaths.length ? [`shadow: ${shadowPaths.join(', ')}`] : [])];
@@ -171,17 +182,18 @@ export function validateOracleArgv(argv: readonly string[]): ArgvValidationResul
     return pyRest.some((a) => a === '--' || a === '-' || a === '--command' || PYTEST_BAD_RE.test(a)) ? deny('Forbidden pytest/python flag or -- separator') : { ok: true, framework: 'pytest' };
   }
   if (head === 'node') {
-    if (rest.some((a) => a === '--' || NODE_BAD_RE.test(a))) return deny('Forbidden node flag or -- separator');
+    if (rest.some((a) => a === '--' || NODE_BAD_RE.test(normFlag(a)))) return deny('Forbidden node flag or -- separator');
     const ti = rest.indexOf('--test'); return ti >= 0 && !rest.slice(0, ti).some((a) => a === '-' || !a.startsWith('-')) ? { ok: true, framework: 'node-test' } : deny('Only `node --test` before script is allowed');
   }
   if (head === 'go' && rest[0] === 'test') return rest.some((a) => a === '--' || GO_BAD_RE.test(a)) ? deny('Forbidden go test flag or -- separator') : { ok: true, framework: 'go' };
-  return head === 'cargo' && rest[0] === 'test' ? { ok: true, framework: 'cargo' } : deny(`Unsupported oracle runner: ${head}`);
+  if (head === 'cargo' && rest[0] === 'test') { const dd = rest.indexOf('--'); return (dd >= 0 ? rest.slice(1, dd) : rest.slice(1)).some((a) => CARGO_BAD_RE.test(a)) ? deny('Forbidden cargo test flag') : { ok: true, framework: 'cargo' }; }
+  return deny(`Unsupported oracle runner: ${head}`);
 }
 
 /** 按框架自动附加机器报告参数（Vitest/Jest JSON、pytest JUnit、Go -json、Cargo json、node --test TAP）。 */
 export function augmentWithMachineReport(argv: readonly string[], framework: TestFramework, reportDir: string): AugmentedArgv {
   const out: string[] = []; const ins = (...flags: string[]): void => { const dd = out.indexOf('--'); out.splice(dd >= 0 ? dd : out.length, 0, ...flags); };
-  for (let i = 0; i < argv.length; i += 1) { const a = argv[i] as string; if (REPORT_FLAG_RE.test(a)) { if (!a.includes('=') && argv[i + 1] !== '--') i += 1; } else out.push(a); }
+  for (let i = 0; i < argv.length; i += 1) { const a = argv[i] as string; if (REPORT_FLAG_RE.test(normFlag(a))) { if (!a.includes('=') && argv[i + 1] !== '--') i += 1; } else out.push(a); }
   if (framework === 'vitest' || framework === 'jest') { const reportFile = join(reportDir, `${framework}-report.json`); ins(...(framework === 'vitest' ? ['--reporter=json'] : out.includes('--json') ? [] : ['--json']), `--outputFile=${reportFile}`); return { argv: out, framework, reportFile, reportFormat: framework === 'vitest' ? 'vitest-json' : 'jest-json' }; }
   if (framework === 'pytest') { const reportFile = join(reportDir, 'pytest-junit.xml'); ins(`--junitxml=${reportFile}`); return { argv: out, framework, reportFile, reportFormat: 'junit-xml' }; }
   if (framework === 'go') { if (!out.includes('-json')) out.splice(out.indexOf('test') >= 0 ? out.indexOf('test') + 1 : (out.indexOf('--') >= 0 ? out.indexOf('--') : out.length), 0, '-json'); return { argv: out, framework, reportFile: null, reportFormat: 'go-json' }; }
@@ -194,12 +206,16 @@ export function parseMachineReport(format: ReportFormat, content: string): Machi
   const s = content.trim(); if (!s) return null;
   if (format === 'vitest-json' || format === 'jest-json') {
     try {
-      const d = JSON.parse(s.includes('{') ? s.slice(s.indexOf('{')) : s) as { numPassedTests?: number; numFailedTests?: number; numPendingTests?: number; numTodoTests?: number; testResults?: { assertionResults?: { status?: string }[] }[] };
-      if (typeof d.numPassedTests === 'number' || typeof d.numFailedTests === 'number') return { passed: d.numPassedTests ?? 0, failed: d.numFailedTests ?? 0, skipped: (d.numPendingTests ?? 0) + (d.numTodoTests ?? 0) };
+      const d = JSON.parse(s.includes('{') ? s.slice(s.indexOf('{')) : s) as { numPassedTests?: number; numFailedTests?: number; numFailedTestSuites?: number; numPendingTests?: number; numTodoTests?: number; success?: boolean; testResults?: { status?: string; assertionResults?: { status?: string }[] }[] };
+      if (typeof d.numPassedTests === 'number' || typeof d.numFailedTests === 'number' || typeof d.numFailedTestSuites === 'number') return { passed: d.numPassedTests ?? 0, failed: (d.numFailedTests ?? 0) > 0 ? d.numFailedTests! : (d.numFailedTestSuites ?? 0) > 0 ? d.numFailedTestSuites! : (d.success === false ? 1 : 0), skipped: (d.numPendingTests ?? 0) + (d.numTodoTests ?? 0) };
       if (!Array.isArray(d.testResults)) return null;
-      let passed = 0; let failed = 0; let skipped = 0;
-      for (const r of d.testResults) for (const a of r.assertionResults ?? []) { if (a.status === 'passed') passed += 1; else if (a.status === 'failed') failed += 1; else if (a.status === 'pending' || a.status === 'skipped' || a.status === 'todo') skipped += 1; }
-      return { passed, failed, skipped };
+      let passed = 0; let failed = 0; let skipped = 0; let suiteFailed = 0;
+      for (const r of d.testResults) {
+        let rf = 0;
+        for (const a of r.assertionResults ?? []) { if (a.status === 'passed') passed += 1; else if (a.status === 'failed') { failed += 1; rf += 1; } else if (a.status === 'pending' || a.status === 'skipped' || a.status === 'todo') skipped += 1; }
+        if (rf === 0 && r.status === 'failed') suiteFailed += 1;
+      }
+      return { passed, failed: failed > 0 ? failed : suiteFailed > 0 ? suiteFailed : (d.success === false ? 1 : 0), skipped };
     } catch { return null; }
   }
   if (format === 'junit-xml') {
@@ -212,17 +228,17 @@ export function parseMachineReport(format: ReportFormat, content: string): Machi
     return { passed: Math.max(0, tests - failed - skipped), failed, skipped };
   }
   if (format === 'go-json' || format === 'cargo-json') {
-    let passed = 0; let failed = 0; let skipped = 0; let matched = false;
+    let passed = 0; let failed = 0; let skipped = 0; let pkgFailed = 0; let matched = false;
     for (const line of s.split('\n')) {
       if (!line.startsWith('{')) continue;
       try {
         const ev = JSON.parse(line) as { Action?: string; Test?: string; type?: string; event?: string };
-        if (format === 'go-json') { matched = true; if (ev.Test) { if (ev.Action === 'pass') passed += 1; else if (ev.Action === 'fail') failed += 1; else if (ev.Action === 'skip') skipped += 1; } }
+        if (format === 'go-json') { if (typeof ev.Action === 'string') { matched = true; if (ev.Test) { if (ev.Action === 'pass') passed += 1; else if (ev.Action === 'fail') failed += 1; else if (ev.Action === 'skip') skipped += 1; } else if (ev.Action === 'fail' || ev.Action === 'build-fail') pkgFailed += 1; } }
         else if (ev.type === 'test' && (ev.event === 'ok' || ev.event === 'failed' || ev.event === 'ignored')) { matched = true; if (ev.event === 'ok') passed += 1; else if (ev.event === 'failed') failed += 1; else skipped += 1; }
       } catch { /* ignore */ }
     }
     if (!matched && format === 'cargo-json') for (const m of s.matchAll(/test result: (?:ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored;/g)) { matched = true; passed += Number(m[1]); failed += Number(m[2]); skipped += Number(m[3]); }
-    return matched ? { passed, failed, skipped } : null;
+    return matched ? { passed, failed: failed > 0 ? failed : pkgFailed, skipped } : null;
   }
   const plans = [...s.matchAll(/^1\.\.\d+\s*$/gm)]; const lastPlan = plans[plans.length - 1];
   if (!lastPlan || lastPlan.index === undefined) return null;
@@ -265,6 +281,7 @@ export function spawnWithGroupKill(argv: readonly string[], opts: SpawnGroupOpti
     };
     if (isDomSig) (opts.signal as AbortSignal).addEventListener('abort', onAbort, { once: true });
     child.once('error', (err) => { stderr += `\n${err.message}`; finish(1, null); });
+    child.once('exit', () => { if (child.pid && child.pid > 0) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* ESRCH */ } } });
     child.once('close', (code, sig) => finish(code, sig));
   });
 }
@@ -323,7 +340,7 @@ async function defaultComputeTreeDigest(repoRoot: string): Promise<string> {
   const absRoot = safeReal(repoRoot);
   const hashDir = (): string => {
     const h = createHash('sha256');
-    walkFiles(absRoot, (f) => h.update(normPath(relative(absRoot, f))).update('\0').update(hashEntry(f)).update('\n'));
+    walkFiles(absRoot, absRoot, (f) => h.update(normPath(relative(absRoot, f))).update('\0').update(hashEntry(f)).update('\n'));
     return h.digest('hex');
   };
   if (!existsSync(join(absRoot, '.git'))) return hashDir();
@@ -376,9 +393,9 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
     const parsed = parseMachineReport(aug.reportFormat, aug.reportFile && isFile(aug.reportFile) ? readFileSync(aug.reportFile, 'utf8') : proc.stdout);
     const c: MachineReportCounts = parsed ?? { passed: 0, failed: 0, skipped: 0 };
     if (proc.timedOut || proc.aborted) return mk(false, proc.timedOut ? `Timed out after ${timeoutMs}ms` : 'Oracle aborted', proc.exitCode, c, cov, 'ORACLE_FAILED', classifyFailure({ exitCode: proc.exitCode, stderrTail: proc.stderr.slice(-4096), infraTimeout: proc.timedOut }));
-    if (c.passed === 0 && c.failed === 0 && c.skipped === 0 && (proc.exitCode === 0 || parsed !== null)) return mk(false, 'Zero tests executed', proc.exitCode, c, cov, 'ZERO_TESTS_EXECUTED');
+    if (c.passed === 0 && c.failed === 0 && c.skipped === 0 && proc.signal === null && proc.exitCode !== 137 && (proc.exitCode === 0 || parsed !== null)) return mk(false, 'Zero tests executed', proc.exitCode, c, cov, 'ZERO_TESTS_EXECUTED');
     if (c.skipped > 0) return mk(false, `${c.skipped} skipped test(s) forbidden`, proc.exitCode, c, cov, 'ORACLE_FAILED', 'DETERMINISTIC_CODE_DEFECT');
-    if (proc.exitCode !== 0 || c.failed > 0) return mk(false, `Oracle failed (exit=${proc.exitCode}, passed=${c.passed}, failed=${c.failed})`, proc.exitCode, c, cov, 'ORACLE_FAILED', classifyFailure({ exitCode: proc.exitCode, stderrTail: (proc.stderr || proc.stdout).slice(-4096) }));
+    if (proc.exitCode !== 0 || c.failed > 0) return mk(false, `Oracle failed (exit=${proc.exitCode}, passed=${c.passed}, failed=${c.failed})`, proc.exitCode, c, cov, 'ORACLE_FAILED', classifyFailure({ exitCode: proc.exitCode, oomKilled: proc.signal === 'SIGKILL', stderrTail: (proc.stderr || proc.stdout).slice(-4096) }));
     return mk(true, `Oracle passed (${c.passed} passed)`, proc.exitCode, c, cov);
   } finally { rmSync(reportDir, { recursive: true, force: true }); if (v8Dir) rmSync(v8Dir, { recursive: true, force: true }); }
 }
