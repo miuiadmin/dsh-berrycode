@@ -727,4 +727,22 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     expect(res).toEqual({ ok: true, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false });
     expect(fs.readFileSync(path.join(repo, 'tests/keep-untracked.ts'), 'utf8')).toBe('export const keep = 1;\n');
   });
+
+  it('W68-GW-01: unlinks regular-file ancestor replacing locked directory instead of throwing EEXIST', async () => {
+    const repo = initRepo({ 'tests/index.ts': 'export const locked = "ORIG";\n', 'src/app.ts': 'export const a = 1;\n' });
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, ['tests/index.ts']);
+
+    fs.rmSync(path.join(repo, 'tests'), { recursive: true, force: true });
+    fs.writeFileSync(path.join(repo, 'tests'), 'not-a-directory', 'utf8');
+
+    const res = await engine.reconcilePostDispatch({
+      repoRoot: repo, snapshot: snap, forbiddenGlobs: [], allowedWriteGlobs: ['**'], lockedPaths: ['tests/index.ts'],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(res.detail).toContain('R2_NONDIR_ANCESTOR(tests)');
+    expect(fs.lstatSync(path.join(repo, 'tests')).isDirectory()).toBe(true);
+    expect(fs.readFileSync(path.join(repo, 'tests/index.ts'), 'utf8')).toBe('export const locked = "ORIG";\n');
+  });
 });

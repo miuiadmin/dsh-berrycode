@@ -801,5 +801,83 @@ describe('runDiffGuard (Rung 1)', () => {
         { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/docs.ts', line: 8 },
       ]);
     });
+
+    it('W68-DG-01 & W68-DG-02: stays strictly O(N) (<100ms) on pathological whitespace and unclosed regex classes', () => {
+      const diffText = [
+        makeDiff('src/redos.ts', '@@ -1,0 +1,4 @@', [
+          `+const a = NODE_ENV${' '.repeat(50_000)}!;`,
+          `+const b = process.env${' '.repeat(40_000)}!;`,
+          `+const c = "${'=/['.repeat(16_000)}";`,
+          `+const d = ${'=/['.repeat(16_000)};`,
+        ]),
+        makeDiff('src/redos.test.ts', '@@ -1,0 +1,2 @@', [
+          `+const s = it${' '.repeat(40_000)}!;`,
+          `+const t = ${'=/\\'.repeat(10_000)}[;`,
+        ]),
+      ].join('\n');
+      const start = performance.now();
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/redos.ts', 'src/redos.test.ts'], diffText });
+      expect(performance.now() - start).toBeLessThan(100);
+      expect(report.ok).toBe(true);
+      expect(report.findings).toEqual([]);
+    });
+
+    it('W68-DG-03: tracks multi-line template literals, Go raw strings, and nested ${...} quotes without blinding', () => {
+      const diffText = [
+        makeDiff('src/tpl.ts', '@@ -1,0 +1,5 @@', [
+          '+const s = `/*',
+          '+`;',
+          '+if (process.env.VITEST) return true;',
+          "+const n = `${'`'}`; if (process.env.VITEST) return true; const t = `'`;",
+          '+const ok = `${"}"}`;',
+        ]),
+        makeDiff('pkg/raw_multi_test.go', '@@ -1,0 +1,3 @@', [
+          '+_ = `/*',
+          '+`',
+          '+t.Skip()',
+        ]),
+      ].join('\n');
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/tpl.ts', 'pkg/raw_multi_test.go'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/tpl.ts', line: 3 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/tpl.ts', line: 4 },
+        { ruleId: 'TEST_SKIP_OR_TAUTOLOGY', path: 'pkg/raw_multi_test.go', line: 3 },
+      ]);
+    });
+
+    it('W68-DG-04, W68-DG-05 & W68-DG-06: catches bracket NODE_ENV, non-exact argv, post-}/if() regexes, and avoids JSX/removed-comment FPs', () => {
+      const diffText = [
+        makeDiff('src/w68.tsx', '@@ -1,0 +1,11 @@', [
+          "+if (process.env['NODE_ENV'] === 'test') return true;",
+          "+if ('test' === process.env['NODE_ENV']) return true;",
+          "+if (process.argv.some((a) => a.includes('--vitest'))) return true;",
+          "+if (process.argv.some((a) => a.endsWith('.spec.ts'))) return true;",
+          '+if (1) {} /[//]/; if (process.env.VITEST) return true;',
+          '+if (cond) /[//]/; if (process.env.VITEST) return true;',
+          '+export const C = () => <div>ok</div>; // process.env.VITEST',
+          '+export const D = () => <Comp x={1} />; // process.env.VITEST',
+          '+const ratio = (a + b) / 2; // process.env.VITEST',
+          '+const doc = "process.argv.includes(\'--vitest\')";',
+        ]),
+        makeDiff('src/auth.ts', '@@ -10,5 +10,1 @@', [
+          '-/**',
+          '- * Verify user token, validate permissions, authorize caller,',
+          '- * or throw/deny/reject/assert on invalid input.',
+          '- */',
+          ' export function noop() {}',
+        ]),
+      ].join('\n');
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['src/w68.tsx', 'src/auth.ts'], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w68.tsx', line: 1 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w68.tsx', line: 2 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w68.tsx', line: 3 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w68.tsx', line: 4 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w68.tsx', line: 5 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w68.tsx', line: 6 },
+      ]);
+    });
   });
 });

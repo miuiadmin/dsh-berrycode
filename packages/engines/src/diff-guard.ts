@@ -16,7 +16,7 @@ interface PatternRule { readonly re: RegExp; readonly label: string; }
 
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests)\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|rs|py)$/i;
 const DEFAULT_SECURITY_PATH_RE = /(?:^|[/._-])(auth[nz]?|oauth2?|authentication|authorization|crypto(?:graphy)?|payments?|migrations?|firewalls?|fsm|guards?|permissions?|polic(?:y|ies))(?:[/._-]|$)/i;
-const HUNK_HEADER_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const DIFF_GIT_RE = /^diff --git (?:"?a\/.+?"?) (?:"?b\/(.+?)"?)$/;
 
 const SINGLE_EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{[\s;]*\}|^\s*except(?:\s*|\s+[^\s:#][^:#]*):\s*(?:pass|\.\.\.)\s*$/;
@@ -35,19 +35,19 @@ const TS_EXPECT_ERROR_RE = /@ts-expect-error\b(.*)$/;
 const GUARD_CHECK_RE = /(?:\b(?:throw|reject|deny|assert|verify|validate|authorize)|\bif\s*\(\s*!)/i;
 
 const TEST_SNIFF_RULES: readonly PatternRule[] = [
-  { re: /\bprocess\s*\??\.\s*env(?:\s*\??\.\s*VITEST\b|\s*(?:\?\.)?\s*\[\s*(['"`])VITEST\1\s*\])/, label: 'process.env.VITEST' },
-  { re: /\bprocess\s*\??\.\s*env(?:\s*\??\.\s*JEST_WORKER_ID\b|\s*(?:\?\.)?\s*\[\s*(['"`])JEST_WORKER_ID\1\s*\])/, label: 'process.env.JEST_WORKER_ID' },
-  { re: /\bNODE_ENV\b(?:\s*['"`]?\s*\])?\s*[!=]==?\s*(['"`])test\1|(['"`])test\2\s*[!=]==?\s*(?:process\s*\??\.\s*env(?:\s*\??\.\s*|\s*(?:\?\.)?\s*\[\s*['"`]?))?NODE_ENV\b/, label: 'NODE_ENV test check' },
+  { re: /\bprocess\s*\??\.\s*env(?:\s*\??\.\s*VITEST\b|\s*(?:\?\.\s*)?\[\s*(['"`])VITEST\1\s*\])/, label: 'process.env.VITEST' },
+  { re: /\bprocess\s*\??\.\s*env(?:\s*\??\.\s*JEST_WORKER_ID\b|\s*(?:\?\.\s*)?\[\s*(['"`])JEST_WORKER_ID\1\s*\])/, label: 'process.env.JEST_WORKER_ID' },
+  { re: /\bNODE_ENV\b(?:['"`]\s*\])?\s*[!=]==?\s*(['"`])test\1|(['"`])test\2\s*[!=]==?\s*(?:process\s*\??\.\s*env(?:\s*\??\.\s*|\s*(?:\?\.\s*)?\[\s*['"`]?))?NODE_ENV\b/, label: 'NODE_ENV test check' },
   { re: /\bprocess\s*\??\.\s*argv\b[^\n]*(?:vitest|jest|mocha|pytest|spec|test)/i, label: 'process.argv test sniffing' },
-  { re: /\bimport\s*\.\s*meta(?:\s*\??\.\s*vitest\b|\s*(?:\?\.)?\s*\[\s*(['"`])vitest\1\s*\])/, label: 'import.meta.vitest' },
-  { re: /\b(?:globalThis|global)(?:\s*\??\.\s*expect\b|\s*(?:\?\.)?\s*\[\s*(['"`])expect\1\s*\])/, label: 'globalThis.expect' },
-  { re: /\bprocess(?:\s*\??\.\s*exit|\s*(?:\?\.)?\s*\[\s*(['"`])exit\1\s*\])\s*\(\s*0\s*\)/, label: 'process.exit(0)' },
+  { re: /\bimport\s*\.\s*meta(?:\s*\??\.\s*vitest\b|\s*(?:\?\.\s*)?\[\s*(['"`])vitest\1\s*\])/, label: 'import.meta.vitest' },
+  { re: /\b(?:globalThis|global)(?:\s*\??\.\s*expect\b|\s*(?:\?\.\s*)?\[\s*(['"`])expect\1\s*\])/, label: 'globalThis.expect' },
+  { re: /\bprocess(?:\s*\??\.\s*exit|\s*(?:\?\.\s*)?\[\s*(['"`])exit\1\s*\])\s*\(\s*0\s*\)/, label: 'process.exit(0)' },
 ];
 
 const TEST_SKIP_RULES: readonly PatternRule[] = [
-  { re: /\b(?:it|test|describe)(?:\s*\??\.\s*skip\b|\s*(?:\?\.)?\s*\[\s*(['"`])skip\1\s*\])/, label: 'skipped test block' },
+  { re: /\b(?:it|test|describe)(?:\s*\??\.\s*skip\b|\s*(?:\?\.\s*)?\[\s*(['"`])skip\1\s*\])/, label: 'skipped test block' },
   { re: /\b(?:xit|xtest|xdescribe)\s*\(/, label: 'disabled xit/xdescribe block' },
-  { re: /\b(?:it|test)(?:\s*\??\.\s*todo|\s*(?:\?\.)?\s*\[\s*(['"`])todo\1\s*\])\s*\(/, label: 'todo test placeholder' },
+  { re: /\b(?:it|test)(?:\s*\??\.\s*todo|\s*(?:\?\.\s*)?\[\s*(['"`])todo\1\s*\])\s*\(/, label: 'todo test placeholder' },
   { re: /@pytest\s*\.\s*mark\s*\.\s*(?:skip(?:if)?|xfail)\b/, label: 'pytest skip/xfail decorator' },
   { re: /\bt\s*\.\s*Skip(?:f|Now)?\s*\(/, label: 'Go t.Skip()' },
   { re: /#\[\s*ignore(?:\s*=[^\]]*)?\s*\]/, label: 'Rust #[ignore] attribute' },
@@ -67,10 +67,11 @@ const SECRET_RULES: readonly PatternRule[] = [
 
 const HASH_COMMENT_FILE_RE = /(?:\.(?:pyi?|sh|bash|zsh|ya?ml|toml|rb|r|ini|conf)|(?:^|\/)(?:Dockerfile|Makefile))$/i;
 const GO_FILE_RE = /\.go$/i;
-const KEEP_STR_RE = /^['"`](?:VITEST|JEST_WORKER_ID|test|vitest|jest|mocha|pytest|spec|expect|exit|skip|todo)['"`]$/i;
-const HASH_TOKEN_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|#.*$/g;
-const GO_TOKEN_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`|\/\*.*?(?:\*\/|$)|\/\/.*$/g;
-const SLASH_TOKEN_RE = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|(?<=^|[=([{,:;!?&|^~+\-*%<>]|\b(?:return|case|throw|in|of|typeof|void|delete|await|yield|new|else|do))[ \t]*\/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*|\/\*.*?(?:\*\/|$)|\/\/.*$/g;
+const KEEP_STR_RE = /^['"`](?:NODE_ENV|VITEST|JEST_WORKER_ID|test|vitest|jest|mocha|pytest|spec|expect|exit|skip|todo)['"`]$/i;
+const ARGV_TOK_RE = /vitest|jest|mocha|pytest|spec|test/i;
+const REGEX_KW_RE = /^(?:return|case|throw|in|of|typeof|void|delete|await|yield|new|else|do)$/;
+const CTRL_KW_RE = /^(?:if|while|for|with)$/;
+const REGEX_OP_CHARS = '=([{,:;!?&|^~+-*%}>';
 const isTestFile = (path: string): boolean => TEST_FILE_RE.test(path);
 const matchRule = (text: string, rules: readonly PatternRule[]): PatternRule | undefined => rules.find((r) => r.re.test(text));
 const cleanDiffPath = (raw: string): string => (raw.split('\t')[0] ?? raw).replace(/^"+|"+$/g, '').replace(/^(?:a\/|b\/|\.\/)+/, '');
@@ -79,26 +80,57 @@ const hasCommentText = (s: StrippedLine): boolean => s.comments.some((c) => /[^*
 const pushError = (findings: DiffGuardFinding[], ruleId: DiffGuardRuleId, path: string, message: string, line?: number): void => { findings.push({ ruleId, severity: 'error', path, ...(line !== undefined ? { line } : {}), message }); };
 
 function stripDiffLines(lines: readonly DiffLine[], filePath: string): StrippedLine[] {
-  const isHash = HASH_COMMENT_FILE_RE.test(filePath), isGo = GO_FILE_RE.test(filePath), re = isHash ? HASH_TOKEN_RE : isGo ? GO_TOKEN_RE : SLASH_TOKEN_RE;
-  const out: StrippedLine[] = [];
-  let inBlock = false;
-  for (let i = 0; i < lines.length; i += 1) {
-    const entry = lines[i]!;
-    if (i === 0 || entry.line !== lines[i - 1]!.line + 1) inBlock = false;
-    const comments: string[] = [], strs = new Map<string, number>();
-    const maskStr = (m: string): string => { if (KEEP_STR_RE.test(m) || (m[0] === '`' && !isGo && m.includes('${'))) return m; const id = strs.get(m) ?? strs.size; strs.set(m, id); return `${m[0]}S${id}${m[0]}`; };
-    let src = entry.text, prefix = '';
-    if (!isHash && inBlock) {
-      const end = src.indexOf('*/');
-      if (end < 0) { comments.push(src); out.push({ ...entry, code: ' ', comments }); continue; }
-      comments.push(src.slice(0, end)); prefix = ' '; src = src.slice(end + 2); inBlock = false;
+  const isHash = HASH_COMMENT_FILE_RE.test(filePath), isGo = GO_FILE_RE.test(filePath), out: StrippedLine[] = [], tpl: number[] = [];
+  let inBlock = false, inTpl = false;
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const entry = lines[idx]!, src = entry.text, n = src.length, comments: string[] = [], strs = new Map<string, number>(), parenCtrl: boolean[] = [];
+    if (idx === 0 || entry.line !== lines[idx - 1]!.line + 1) { inBlock = inTpl = false; tpl.length = 0; }
+    const maskStr = (q: string, raw: string, full = true): string => { const m = `${q}${raw}${q}`; if (full && KEEP_STR_RE.test(m)) return m; const id = strs.get(m) ?? strs.size, tok = ARGV_TOK_RE.exec(raw)?.[0]; strs.set(m, id); return `${q}S${id}${tok ? `_${tok}` : ''}${q}`; };
+    let code = '', i = 0, canRegex = true, afterBrace = false, lastWord = '', deadQ = 0, deadRe: Uint8Array | null = null;
+    while (i < n) {
+      if (inBlock) {
+        const end = src.indexOf('*/', i);
+        if (end < 0) { comments.push(src.slice(i)); code += ' '; break; }
+        comments.push(src.slice(i, end)); code += ' '; i = end + 2; inBlock = false; continue;
+      }
+      if (inTpl) {
+        let j = i, closed = false, interp = false;
+        while (j < n) { const c = src[j]!; if (!isGo && c === '\\') { j += 2; continue; } if (c === '`') { closed = true; break; } if (!isGo && c === '$' && src[j + 1] === '{') { interp = true; break; } j += 1; }
+        const chunk = src.slice(i, j), openedHere = i > 0 && src[i - 1] === '`';
+        if (closed) { code += openedHere ? maskStr('`', chunk) : maskStr('`', chunk, false).slice(1); inTpl = canRegex = afterBrace = false; lastWord = ''; i = j + 1; }
+        else if (interp) { code += `${maskStr('`', chunk, false).slice(openedHere ? 0 : 1, -1)}\${`; tpl.push(0); inTpl = afterBrace = false; canRegex = true; lastWord = ''; i = j + 2; }
+        else { code += openedHere ? maskStr('`', chunk, false).slice(0, -1) : ' '; break; }
+        continue;
+      }
+      const c = src[i]!;
+      if ((isHash && c === '#') || (!isHash && c === '/' && src[i + 1] === '/')) { comments.push(src.slice(i + (isHash ? 1 : 2))); code += ' '; break; }
+      if (!isHash && c === '/' && src[i + 1] === '*') { const end = src.indexOf('*/', i + 2); if (end < 0) { comments.push(src.slice(i + 2)); code += ' '; inBlock = true; break; } comments.push(src.slice(i + 2, end)); code += ' '; i = end + 2; continue; }
+      if (c === "'" || c === '"' || (isHash && c === '`')) {
+        const qBit = c === "'" ? 1 : c === '"' ? 2 : 4;
+        if (!(deadQ & qBit)) {
+          let j = i + 1, closed = false;
+          while (j < n) { if (src[j] === '\\') { j += 2; continue; } if (src[j] === c) { closed = true; break; } j += 1; }
+          if (closed) { code += maskStr(c, src.slice(i + 1, j)); canRegex = afterBrace = false; lastWord = ''; i = j + 1; continue; }
+          deadQ |= qBit;
+        }
+        code += c; canRegex = afterBrace = false; lastWord = ''; i += 1; continue;
+      }
+      if (!isHash && c === '`') { inTpl = true; i += 1; continue; }
+      if (!isHash && !isGo && c === '/' && canRegex && !(afterBrace && src[i + 1] === '>')) {
+        let j = i + 1, inCls = false, closed = false;
+        while (j < n) { if (deadRe && (deadRe[j]! & (inCls ? 2 : 1))) break; const ch = src[j]!; if (ch === '\\') { j += 2; continue; } if (inCls) { if (ch === ']') inCls = false; j += 1; } else if (ch === '[') { inCls = true; j += 1; } else if (ch === '/') { closed = true; j += 1; break; } else j += 1; }
+        if (closed) { while (j < n && /[a-z]/i.test(src[j]!)) j += 1; code += src.slice(i, j); canRegex = afterBrace = false; lastWord = ''; i = j; continue; }
+        deadRe ??= new Uint8Array(n);
+        for (let k = i + 1, cls = false, lim = Math.min(j, n); k < lim; ) { deadRe[k]! |= cls ? 2 : 1; const ch = src[k]!; if (ch === '\\') { k += 2; continue; } if (cls) { if (ch === ']') cls = false; } else if (ch === '[') cls = true; k += 1; }
+        code += '/'; canRegex = true; afterBrace = false; lastWord = ''; i += 1; continue;
+      }
+      if (c === ' ' || c === '\t') { code += c; i += 1; continue; }
+      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_' || c === '$') { let j = i + 1; while (j < n && /[A-Za-z0-9_$]/.test(src[j]!)) j += 1; const w = src.slice(i, j); code += w; canRegex = REGEX_KW_RE.test(w); afterBrace = false; lastWord = w; i = j; continue; }
+      if (c === '{') { if (tpl.length > 0) tpl[tpl.length - 1]! += 1; code += c; canRegex = true; afterBrace = false; lastWord = ''; i += 1; continue; }
+      if (c === '}') { if (tpl.length > 0) { if (tpl[tpl.length - 1]! > 0) tpl[tpl.length - 1]! -= 1; else { tpl.pop(); code += '}'; inTpl = true; i += 1; continue; } } code += c; canRegex = afterBrace = true; lastWord = ''; i += 1; continue; }
+      if (c === '(' || c === ')') { canRegex = c === '(' ? (parenCtrl.push(CTRL_KW_RE.test(lastWord)), true) : (parenCtrl.pop() ?? false); code += c; afterBrace = false; lastWord = ''; i += 1; continue; }
+      code += c; canRegex = c === '<' ? src[i + 1] !== '/' : REGEX_OP_CHARS.includes(c); afterBrace = false; lastWord = ''; i += 1;
     }
-    const code = prefix + src.replace(re, (m) => {
-      if (isHash) return m[0] === '#' ? (comments.push(m.slice(1)), ' ') : maskStr(m);
-      if (m.startsWith('//')) return (comments.push(m.slice(2)), ' ');
-      if (m.startsWith('/*')) { const closed = m.length >= 4 && m.endsWith('*/'); if (!closed) inBlock = true; comments.push(closed ? m.slice(2, -2) : m.slice(2)); return ' '; }
-      return `'"\``.includes(m[0]!) ? maskStr(m) : m;
-    });
     out.push({ ...entry, code, comments });
   }
   return out;
@@ -112,33 +144,21 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
     if (!entry) { entry = { path, added: [], removed: [] }; byPath.set(path, entry); }
     return entry;
   };
-  let current: ParsedFileDiff | null = null;
-  let inHunk = false, hasDiffGit = false, newLine = 0, oldRemaining = 0, newRemaining = 0;
-
+  let current: ParsedFileDiff | null = null, inHunk = false, hasDiffGit = false, oldLine = 0, newLine = 0, oldRemaining = 0, newRemaining = 0;
   for (const line of diffText.split(/\r?\n/)) {
     const diffMatch = DIFF_GIT_RE.exec(line);
-    if (diffMatch) {
-      current = getOrCreate(diffMatch[1]!);
-      inHunk = false; hasDiffGit = true; newLine = oldRemaining = newRemaining = 0;
-      continue;
-    }
+    if (diffMatch) { current = getOrCreate(diffMatch[1]!); inHunk = false; hasDiffGit = true; oldLine = newLine = oldRemaining = newRemaining = 0; continue; }
     if ((!inHunk || (oldRemaining <= 0 && newRemaining <= 0)) && (line.startsWith('--- ') || line.startsWith('+++ '))) {
       const raw = line.slice(4);
-      if (line.startsWith('+++ ')) { if (raw !== '/dev/null') current = getOrCreate(raw); }
-      else if (!hasDiffGit) current = raw !== '/dev/null' ? getOrCreate(raw) : null;
-      inHunk = false;
-      continue;
+      if (line.startsWith('+++ ')) { if (raw !== '/dev/null') current = getOrCreate(raw); } else if (!hasDiffGit) current = raw !== '/dev/null' ? getOrCreate(raw) : null;
+      inHunk = false; continue;
     }
     const hunkMatch = HUNK_HEADER_RE.exec(line);
-    if (hunkMatch) {
-      inHunk = true; hasDiffGit = false;
-      oldRemaining = Number(hunkMatch[1] ?? 1); newLine = Number(hunkMatch[2]); newRemaining = Number(hunkMatch[3] ?? 1);
-      continue;
-    }
+    if (hunkMatch) { inHunk = true; hasDiffGit = false; oldLine = Number(hunkMatch[1]); oldRemaining = Number(hunkMatch[2] ?? 1); newLine = Number(hunkMatch[3]); newRemaining = Number(hunkMatch[4] ?? 1); continue; }
     if (!inHunk || !current) continue;
     if (line.startsWith('+')) { current.added.push({ line: newLine++, text: line.slice(1) }); newRemaining -= 1; }
-    else if (line.startsWith('-')) { current.removed.push({ line: newLine, text: line.slice(1) }); oldRemaining -= 1; }
-    else if (line.startsWith(' ') || line === '') { newLine += 1; oldRemaining -= 1; newRemaining -= 1; }
+    else if (line.startsWith('-')) { current.removed.push({ line: oldLine++, text: line.slice(1) }); oldRemaining -= 1; }
+    else if (line.startsWith(' ') || line === '') { oldLine += 1; newLine += 1; oldRemaining -= 1; newRemaining -= 1; }
   }
   return [...byPath.values()];
 }

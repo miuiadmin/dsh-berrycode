@@ -7,7 +7,7 @@ import { verifyEventHashChain, type LedgerNote, type RunRecord } from '@berrycod
 export interface CliOptions { readonly cwd?: string; readonly dshHome?: string; }
 export interface CliResult { readonly exitCode: number; readonly stdout: string; readonly stderr: string; }
 
-interface SqliteCtx { readonly sqlite: typeof import('node:sqlite'); readonly engines: typeof import('@berrycode/engines'); readonly dbPath: string; readonly repoRoot: string; readonly store: import('@berrycode/engines').SqliteStateStore; }
+interface SqliteCtx { readonly engines: typeof import('@berrycode/engines'); readonly repoRoot: string; readonly store: import('@berrycode/engines').SqliteStateStore; }
 
 const USAGE = [
   'Usage: berrycode <command> [options]',
@@ -25,11 +25,9 @@ const fail = (text: string): CliResult => ({ exitCode: 1, stdout: '', stderr: te
 const resolveDshHome = (dshHome?: string): string => dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
 const safeReal = (p: string): string => { const abs = resolve(p); try { return existsSync(abs) ? realpathSync(abs) : abs; } catch { return abs; } };
 
-function findActiveRun(store: SqliteCtx['store'], repoRoot: string, sqlite: SqliteCtx['sqlite'], dbPath: string): RunRecord | null {
-  const abs = resolve(repoRoot), real = safeReal(abs), hit = store.getActiveRun(abs) ?? (real !== abs ? store.getActiveRun(real) : null);
-  if (hit) return hit;
-  const ro = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-  try { for (const r of ro.prepare("SELECT workspace_root FROM runs WHERE state!='IDLE' ORDER BY updated_at DESC").all() as { workspace_root: string }[]) if (safeReal(r.workspace_root) === real) return store.getActiveRun(r.workspace_root); return null; } finally { ro.close(); }
+function findActiveRun(store: SqliteCtx['store'], repoRoot: string): RunRecord | null {
+  const abs = resolve(repoRoot), real = safeReal(abs);
+  return store.getActiveRun(abs) ?? (real !== abs ? store.getActiveRun(real) : null) ?? store.listRuns(true).find((r) => safeReal(r.workspaceRoot) === real) ?? null;
 }
 
 async function resolveGitInfo(cwd: string): Promise<{ isGit: boolean; gitCommonDir: string; repoRoot: string }> {
@@ -59,7 +57,7 @@ async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn
       if (qc !== 'ok' || uv < 1) return { status: 'tampered', detail: qc !== 'ok' ? `quick_check=${qc ?? 'failed'}` : 'uninitialized schema (user_version=0)' };
     } finally { probe.close(); }
     store = engines.SqliteStateStore.open({ dbPath, readOnly: true });
-    return { status: 'ok', value: fn({ sqlite, engines, dbPath, repoRoot, store }) };
+    return { status: 'ok', value: fn({ engines, repoRoot, store }) };
   } catch (err) { return { status: 'tampered', detail: err instanceof Error ? err.message : String(err) }; }
   finally { store?.close(); }
 }
@@ -98,10 +96,10 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
 }
 
 async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
-  const res = await withExistingStore(cwd, dshHome, ({ sqlite, dbPath, repoRoot, store }) => {
+  const res = await withExistingStore(cwd, dshHome, ({ repoRoot, store }) => {
     const sentinel = store.assertIntegritySentinel();
     if (!sentinel.ok) return fail(`CONTROL_PLANE_TAMPERED: ${sentinel.detail}`);
-    const run = findActiveRun(store, repoRoot, sqlite, dbPath);
+    const run = findActiveRun(store, repoRoot);
     if (!run) return ok('BerryCode status: IDLE (no active run) | sentinel=OK');
     const chain = verifyEventHashChain(store.listEvents(run.runId));
     if (!chain.ok) return fail(`CONTROL_PLANE_TAMPERED: broken event chain at index ${chain.brokenAtIndex}`);
@@ -115,20 +113,10 @@ async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
 
 async function cmdDebt(cwd: string, args: readonly string[], dshHome?: string): Promise<CliResult> {
   const query = args.join(' ').trim();
-  const res = await withExistingStore(cwd, dshHome, ({ sqlite, dbPath, store }) => {
+  const res = await withExistingStore(cwd, dshHome, ({ store }) => {
     const seen = new Map<string, LedgerNote>();
-    for (const n of store.searchLedgerNotes(query || 'debt', undefined, 16_384)) {
-      if (n.kind === 'debt' && n.status !== 'retired') seen.set(n.noteId, n);
-    }
-    if (!query) {
-      const ro = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-      try {
-        for (const r of ro.prepare("SELECT note_id,scope_path,title,summary,status FROM ledger_notes WHERE kind='debt' AND status!='retired' ORDER BY updated_at DESC,note_id ASC").all() as Record<string, unknown>[]) {
-          const id = String(r.note_id);
-          if (!seen.has(id)) seen.set(id, { noteId: id, kind: 'debt', scopePath: String(r.scope_path), title: String(r.title), summary: String(r.summary), ceiling: null, dueAt: null, maxFileLoc: null, upgradePlan: null, status: String(r.status) as LedgerNote['status'] });
-        }
-      } finally { ro.close(); }
-    }
+    for (const n of store.searchLedgerNotes(query || 'debt', undefined, 16_384)) if (n.kind === 'debt' && n.status !== 'retired') seen.set(n.noteId, n);
+    if (!query) for (const n of store.listLedgerNotes(undefined, 'debt')) if (n.status !== 'retired' && !seen.has(n.noteId)) seen.set(n.noteId, n);
     return [...seen.values()];
   });
   if (res.status === 'tampered') return fail(`CONTROL_PLANE_TAMPERED: ${res.detail}`);
@@ -162,12 +150,9 @@ async function cmdExport(cwd: string, args: readonly string[], dshHome?: string)
     else if (arg === '--run' || arg.startsWith('--run=')) { explicitRunId = arg === '--run' ? args[++i] : arg.slice(6); if (!explicitRunId || explicitRunId.startsWith('-')) return fail('Missing value for --run'); }
     else return fail(`Unknown export option: ${arg}`);
   }
-  const res = await withExistingStore(cwd, dshHome, ({ sqlite, engines, dbPath, repoRoot, store }) => {
-    let runId = explicitRunId ?? findActiveRun(store, repoRoot, sqlite, dbPath)?.runId;
-    if (!runId) {
-      const abs = resolve(repoRoot), real = safeReal(abs), ro = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-      try { runId = (ro.prepare('SELECT run_id,workspace_root FROM runs ORDER BY updated_at DESC').all() as { run_id: string; workspace_root: string }[]).find((r) => r.workspace_root === abs || r.workspace_root === real || safeReal(r.workspace_root) === real)?.run_id; } finally { ro.close(); }
-    }
+  const res = await withExistingStore(cwd, dshHome, ({ engines, repoRoot, store }) => {
+    const abs = resolve(repoRoot), real = safeReal(abs);
+    const runId = explicitRunId ?? findActiveRun(store, repoRoot)?.runId ?? store.listRuns().find((r) => r.workspaceRoot === abs || r.workspaceRoot === real || safeReal(r.workspaceRoot) === real)?.runId;
     if (!runId) return fail('No run found to export');
     try {
       const r = engines.exportFlightReport({ store, runId, exportDir: join(resolveDshHome(dshHome), 'berrycode', 'exports'), ...(writeCuria ? { writeCuriaDir: join(repoRoot, '.agents') } : {}) });

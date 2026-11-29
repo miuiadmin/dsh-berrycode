@@ -655,4 +655,32 @@ describe('@berrycode/cli runCli', () => {
     expect((await runCli(['export'], { cwd: nonGit, dshHome })).exitCode).toBe(1);
     expect(existsSync(resolveExternalDbPath(nonGit, dshHome).dbPath)).toBe(false);
   });
+
+  it('W68-CLI-01: routes status/debt/export fallback queries through pinned readOnly store without auxiliary connections', async () => {
+    const dshHome = makeTempDir('berry-cli-w68-dsh-');
+    const repoDir = makeTempDir('berry-cli-w68-repo-');
+    const symRepo = join(makeTempDir('berry-cli-w68-sym-'), 'repo-link');
+    const headSha = initGitRepo(repoDir, { 'src/index.ts': 'export const ok = 1;\n' });
+    symlinkSync(repoDir, symRepo);
+    seedActiveRun(symRepo, dshHome, headSha, 'run-w68-1');
+    const writer = SqliteStateStore.open({ gitCommonDir: join(repoDir, '.git'), dshHome });
+    try {
+      writer.upsertLedgerNote(symRepo, {
+        noteId: 'debt-nokw', kind: 'debt', scopePath: 'src/x.ts', title: 'Legacy shim',
+        summary: 'Remove workaround after migration', ceiling: null, dueAt: null, maxFileLoc: null, upgradePlan: null, status: 'active',
+      });
+      // Exercise symlink-fallback status + keywordless debt fallback + export under open WAL writer
+      const st = await runCli(['status'], { cwd: repoDir, dshHome });
+      expect(st.exitCode, st.stderr).toBe(0);
+      expect(st.stdout).toContain('run=run-w68-1');
+      const dt = await runCli(['debt'], { cwd: repoDir, dshHome });
+      expect(dt.exitCode, dt.stderr).toBe(0);
+      expect(dt.stdout).toContain('debt-nokw');
+      const ex = await runCli(['export', '--json'], { cwd: repoDir, dshHome });
+      expect(ex.exitCode, ex.stderr).toBe(0);
+      expect((JSON.parse(readFileSync((JSON.parse(ex.stdout) as { jsonPath: string }).jsonPath, 'utf8')) as { run: { runId: string } }).run.runId).toBe('run-w68-1');
+    } finally { writer.close(); }
+    const binSrc = readFileSync(resolve(REPO_ROOT, 'packages/cli/src/bin.ts'), 'utf8');
+    expect(binSrc.match(/new\s+sqlite\.DatabaseSync/g)?.length).toBe(1);
+  });
 });

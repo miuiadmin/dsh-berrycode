@@ -95,7 +95,7 @@ export class SqliteStateStore implements StateStorePort {
       return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()));
     } catch (err) { db.close(); throw err; }
   }
-  close(): void { if (this.#readOnly) { try { this.#db.exec('ROLLBACK;'); } catch { /* already rolled back */ } } this.#db.close(); }
+  close(): void { if (this.#readOnly) { try { this.#db.exec('ROLLBACK;'); } catch { /* ignore */ } } try { this.#db.close(); } catch { /* already closed */ } }
 
   #captureSentinel(): SentinelTriple {
     const critical = {
@@ -145,7 +145,7 @@ export class SqliteStateStore implements StateStorePort {
   runInShortTx<T>(fn: (tx: StateTx) => T): T {
     if (this.#inTx) throw new Error('Nested runInShortTx is not permitted');
     if (this.#readOnly) {
-      this.#inTx = true;
+      this.verifyBeforeWrite(); this.#inTx = true;
       try { const res = fn(this.#createTx()); if (isThenable(res)) { Promise.resolve(res).then(undefined, () => undefined); throw new Error('runInShortTx callback must be synchronous; Promises/thenables are forbidden'); } return res; }
       finally { this.#inTx = false; }
     }
@@ -171,6 +171,7 @@ export class SqliteStateStore implements StateStorePort {
     const row = this.#db.prepare("SELECT * FROM runs WHERE workspace_root=? AND state!='IDLE' ORDER BY updated_at DESC LIMIT 1").get(workspaceRoot) as Row | undefined;
     return row ? mapRunRow(row) : null;
   }
+  listRuns(activeOnly = false): readonly RunRecord[] { if (!this.#inTx) this.verifyBeforeWrite(); return (this.#db.prepare(`SELECT * FROM runs${activeOnly ? " WHERE state!='IDLE'" : ''} ORDER BY updated_at DESC`).all() as Row[]).map(mapRunRow); }
   #assertLeaseFree(run: RunRecord, sessionId: string, isPidAlive?: (pid: number) => boolean): void {
     if (run.state !== 'IDLE' && run.ownerSessionId !== sessionId && run.leaseExpiresAt > this.#now() && (isPidAlive ?? this.#isPidAlive)(run.ownerPid)) throw new RunLockedError(run);
   }
@@ -287,10 +288,11 @@ export class SqliteStateStore implements StateStorePort {
     }
     return out;
   }
-  listLedgerNotes(workspaceRoot: string, kind?: LedgerNoteKind): readonly LedgerNote[] {
+  listLedgerNotes(workspaceRoot?: string, kind?: LedgerNoteKind): readonly LedgerNote[] {
     if (!this.#inTx) this.verifyBeforeWrite();
-    const sql = kind ? 'SELECT * FROM ledger_notes WHERE workspace_root=? AND kind=? ORDER BY updated_at DESC,note_id ASC' : 'SELECT * FROM ledger_notes WHERE workspace_root=? ORDER BY updated_at DESC,note_id ASC';
-    return ((kind ? this.#db.prepare(sql).all(workspaceRoot, kind) : this.#db.prepare(sql).all(workspaceRoot)) as Row[]).map(mapNoteRow);
+    const conds = [...(workspaceRoot !== undefined ? ['workspace_root=?'] : []), ...(kind ? ['kind=?'] : [])];
+    const params: SQLInputValue[] = [...(workspaceRoot !== undefined ? [workspaceRoot] : []), ...(kind ? [kind] : [])];
+    return (this.#db.prepare(`SELECT * FROM ledger_notes${conds.length ? ` WHERE ${conds.join(' AND ')}` : ''} ORDER BY updated_at DESC,note_id ASC`).all(...params) as Row[]).map(mapNoteRow);
   }
   replaceOracleDepIndex(runId: string, oracleId: string, entries: readonly DepIndexEntry[]): void {
     this.runInShortTx(() => {

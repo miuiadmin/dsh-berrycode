@@ -282,7 +282,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       const literalPath = path.join(realRoot, rel);
       try {
         const st = fs.lstatSync(literalPath);
-        if (st.isSymbolicLink() && [...protectedSet].some((p) => p.startsWith(`${rel}/`))) { unauthorized.add(rel); details.push(`R2_SYMLINK_ANCESTOR(${rel})`); continue; }
+        if (!st.isDirectory() && [...protectedSet].some((p) => p.startsWith(`${rel}/`))) { unauthorized.add(rel); details.push(`${st.isSymbolicLink() ? 'R2_SYMLINK_ANCESTOR' : 'R2_NONDIR_ANCESTOR'}(${rel})`); continue; }
         const aliasTarget = st.isFile() && st.nlink > 1 ? protectedInodes.get(`${st.dev}:${st.ino}`) : undefined;
         if (aliasTarget && aliasTarget !== rel) { hardlinks.push({ path: safe.resolvedPath, nlink: st.nlink }); unauthorized.add(rel); details.push(`R4_HARDLINK_ALIAS(${rel} -> ${aliasTarget})`); continue; }
       } catch { /* 已删除文件交由 evaluateWrite 判定 */ }
@@ -306,7 +306,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const rolledBack: string[] = [];
     const clearSymAnc = (rel: string, unlink: boolean): boolean => {
       let cur = realRoot;
-      for (const seg of rel.split('/').slice(0, -1)) { cur = path.join(cur, seg); try { if (fs.lstatSync(cur).isSymbolicLink()) { if (!unlink) return true; fs.unlinkSync(cur); } } catch { break; } }
+      for (const seg of rel.split('/').slice(0, -1)) { cur = path.join(cur, seg); try { if (!fs.lstatSync(cur).isDirectory()) { if (!unlink) return true; fs.unlinkSync(cur); } } catch { break; } }
       return false;
     };
     const ordered = [...unauthorized].sort((a, b) => ((postDirty.get(a)?.untracked === true && !mirror.dirty.has(a) ? 0 : 1) - (postDirty.get(b)?.untracked === true && !mirror.dirty.has(b) ? 0 : 1)) || (a < b ? -1 : a > b ? 1 : 0));

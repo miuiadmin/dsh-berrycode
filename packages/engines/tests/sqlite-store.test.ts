@@ -659,4 +659,26 @@ describe('sqlite-store', () => {
     expect(performance.now() - t0).toBeLessThan(50);
     expect(store.searchLedgerNotes('alpha ' + 'beta '.repeat(40))).toHaveLength(1);
   });
+
+  it('W68-SQLITE-01: readOnly runInShortTx catches on-disk inode replacement while staying stable across concurrent writer commits', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'ro-sentinel.db');
+    const writer = trackStore(SqliteStateStore.open({ dbPath }));
+    writer.createRun(sampleRunInput({ runId: 'run-ro-1', workspaceRoot: '/ws-ro' }));
+    writer.upsertLedgerNote('/ws-ro', { noteId: 'd-1', kind: 'debt', scopePath: 'src', title: 'Item', summary: 'No keyword', status: 'active' });
+
+    const reader = trackStore(SqliteStateStore.open({ dbPath, readOnly: true }));
+    writer.createRun(sampleRunInput({ runId: 'run-ro-2', workspaceRoot: '/ws-ro-2' }));
+    // Pinned WAL snapshot stays valid across concurrent writer commits
+    expect(reader.runInShortTx((tx) => tx.getRun('run-ro-1')?.runId)).toBe('run-ro-1');
+    expect(reader.listRuns(true).map((r) => r.runId)).toEqual(['run-ro-1']);
+    expect(reader.listLedgerNotes(undefined, 'debt').map((n) => n.noteId)).toEqual(['d-1']);
+
+    // Replacing state.db inode on disk must cause readOnly runInShortTx to fail closed
+    const clonePath = join(dir, 'ro-sentinel.clone.db');
+    copyFileSync(dbPath, clonePath);
+    renameSync(clonePath, dbPath);
+    expect(() => reader.runInShortTx((tx) => tx.getRun('run-ro-1'))).toThrow(ControlPlaneTamperedError);
+    expect(() => reader.listRuns()).toThrow(ControlPlaneTamperedError);
+  });
 });
