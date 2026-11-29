@@ -14,7 +14,7 @@ import {
   ControlPlaneTamperedError, execHardenedGit, GitWorkspaceEngine, listDirtyPaths,
   resolveExternalDbPath, runBerrySelftest, RunLockedError, SqliteStateStore,
 } from '@berrycode/engines';
-import type { DshAgent, DshCommandsService, DshContext, DshPluginConfig } from './dsh-types.js';
+import { disposeDsh, type DshAgent, type DshCommandsService, type DshContext, type DshPluginConfig } from './dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from './service.js';
 
 export interface CommandHostHooks {
@@ -283,17 +283,23 @@ export function registerBerryCommands(ctx: DshContext, service: BerrycodeService
         const session = inv.session as { id?: string; cwd?: string; header?: { cwd?: string } } | undefined;
         const agent = (typeof inv.agent === 'object' && inv.agent !== null ? inv.agent : undefined) as DshAgent | undefined;
         const sessionId = (typeof inv.sessionId === 'string' ? inv.sessionId : session?.id ?? agent?.sessionId ?? agent?.session?.id) ?? 'default';
-        const workspaceRoot = (typeof inv.cwd === 'string' ? inv.cwd : session?.cwd ?? session?.header?.cwd ?? agent?.workspaceRoot ?? agent?.cwd ?? agent?.session?.cwd ?? agent?.session?.header?.cwd) ?? process.cwd();
+        const liveSess = agent?.session ?? session;
+        const wdCwd = liveSess ? cmdCtx.get?.('workingDirectory')?.get?.(liveSess) : undefined;
+        const workspaceRoot = (typeof inv.cwd === 'string' ? inv.cwd : wdCwd ?? session?.cwd ?? session?.header?.cwd ?? agent?.workspaceRoot ?? agent?.cwd ?? agent?.session?.cwd ?? agent?.session?.header?.cwd) ?? process.cwd();
         const raw = (typeof inv.rawInput === 'string' ? inv.rawInput : typeof inv.input === 'string' ? inv.input : typeof inv.args === 'string' ? inv.args : '').trim();
-        const res = await executeBerryCommand(raw.startsWith('/') ? raw : raw ? `${prefix} ${raw}` : prefix, { sessionId, workspaceRoot, ...(agent ? { agent } : {}) }, { state, service, ...(config ? { config } : {}), ...(hooks ? { hooks } : {}) });
+        const fullCmd = raw.startsWith('/') ? raw : raw ? `${prefix} ${raw}` : prefix;
+        const res = await executeBerryCommand(fullCmd, { sessionId, workspaceRoot, ...(agent ? { agent } : {}) }, { state, service, ...(config ? { config } : {}), ...(hooks ? { hooks } : {}) });
+        if (res.ok && agent?.session && typeof agent.followup === 'function' && parseBerryCommand(fullCmd).kind === 'start') {
+          await agent.followup({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: `${res.text}\nBegin immediately: use berry_plan(lock_plan) then berry_step(claim_unit / submit_unit / close).` }], source: { kind: 'user' } });
+        }
         return { kind: res.ok ? 'success' : 'error', text: res.text || (res.ok ? 'OK' : 'BerryCode command failed'), ok: res.ok };
       };
       for (const def of [
         { definitionId: 'dsh-berrycode:berry', name: 'berry', description: 'BerryCode Deep-Track & UltraCode commands', usage: USAGE_HELP, input: { hint: '[<objective>|ultracode|status|amend|assess|pause|resume|export|selftest]', attachments: false }, handler: handlerFor('/berry'), execute: runWith('/berry') },
         { definitionId: 'dsh-berrycode:ultracode', name: 'ultracode', description: 'Start BerryCode T3 UltraCode autonomous run', usage: '/ultracode <objective> [--budget <usd>] [--hours <n>]', input: { hint: '<objective> [--budget <usd>] [--hours <n>]', attachments: false }, handler: handlerFor('/ultracode'), execute: runWith('/ultracode') },
-      ]) { const d = commands.register(def); if (typeof d === 'function') disposers.push(d); }
+      ]) { const d = commands.register(def); if (d) disposers.push(() => disposeDsh(d)); }
     });
-    if (typeof uninject === 'function') disposers.push(uninject);
+    if (uninject) disposers.push(() => disposeDsh(uninject));
   }
   let disposed = false;
   return () => { if (!disposed) { disposed = true; while (disposers.length > 0) disposers.pop()?.(); } };

@@ -19,7 +19,7 @@ import {
   type SqliteStateStore, type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
 import { clearRunGapSignature, isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
-import type { DshAgent, DshContext, DshToolDefinition, DshToolExecution, DshToolResult } from './dsh-types.js';
+import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshToolDefinition, type DshToolExecution, type DshToolResult } from './dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from './service.js';
 
 export interface ToolHostHooks {
@@ -30,6 +30,7 @@ export interface ToolHostHooks {
   readonly onAmended?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly impactedUnitIds: readonly string[]; readonly affectedSlices: number; readonly agent?: DshAgent }) => Promise<{ readonly ok?: boolean; readonly cancelledSubagents: number; readonly a3Verdict?: AssessVerdict; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
   readonly onUnitVerified?: (runId: string, unitId: string, workspaceRoot: string, changedPaths?: readonly string[]) => Promise<void> | void;
   readonly onRunClosed?: (runId: string) => void;
+  readonly awaitPendingBoot?: (sessionId: string) => Promise<unknown> | undefined;
   readonly runAnalyzers?: boolean;
 }
 
@@ -130,7 +131,7 @@ function buildSnapshot(d: RunData, state: BerrycodeRuntimeState, mem: HostMem, o
 }
 
 function resolveRun(exec: DshToolExecution, state: BerrycodeRuntimeState): { readonly ok: true; readonly rc: RunContext } | { readonly ok: false; readonly res: DshToolResult } {
-  const raw = exec.sessionId ?? exec.agent?.sessionId ?? '';
+  const raw = exec.sessionId ?? dshAgentSessionId(exec.agent) ?? exec.agent?.id ?? '';
   const rootSessionId = raw ? state.resolveRootSession(raw) : '';
   const binding = rootSessionId ? state.sessionToRun.get(rootSessionId) : undefined;
   const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
@@ -522,7 +523,7 @@ const RECALL_PARAMS = { type: 'object', required: ['action'], properties: { acti
 
 const BERRY_TOOL_OUTPUT = {
   schema: { type: 'object', properties: { isError: { type: 'boolean' }, content: { type: 'string' } }, required: ['content'], additionalProperties: true },
-  render: (_args: Record<string, unknown>, value: unknown): string => value && typeof value === 'object' && typeof (value as { content?: unknown }).content === 'string' ? (value as { content: string }).content : JSON.stringify(value),
+  render: (_args: Record<string, unknown>, value: unknown) => [{ type: 'text' as const, text: value && typeof value === 'object' && typeof (value as { content?: unknown }).content === 'string' ? (value as { content: string }).content : JSON.stringify(value) }],
 };
 
 function buildBerryTools(service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, hooks?: ToolHostHooks): { readonly defs: readonly DshToolDefinition[]; readonly dispose: () => void } {
@@ -533,10 +534,16 @@ function buildBerryTools(service: BerrycodeServiceImpl, state: BerrycodeRuntimeS
       try { const r = resolveRun(exec, state); return r.ok ? await fn(args, exec, r.rc) : r.res; }
       catch (err) { return err instanceof ControlPlaneTamperedError ? errRes('CONTROL_PLANE_TAMPERED', err.message) : errRes('GUARD_BLOCKED', err instanceof Error ? err.message : String(err)); }
     };
+  const visibleFor = (toolName: string) => (raw?: unknown): boolean | Promise<boolean> => {
+    const a = unwrapDshAgent(raw), sid = dshAgentSessionId(a) ?? a?.id ?? '';
+    const check = (): boolean => !state.ablated && state.getLatchedTools(sid).includes(toolName);
+    const pending = sid ? hooks?.awaitPendingBoot?.(sid) : undefined;
+    return pending ? pending.then(check, check) : check();
+  };
   const defs: readonly DshToolDefinition[] = [
-    { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend).', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
-    { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close).', parameters: STEP_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
-    { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt tool (search, record_debt, retire_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc, state)) },
+    { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend).', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
+    { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close).', parameters: STEP_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
+    { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt tool (search, record_debt, retire_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc, state)) },
   ];
   return { defs, dispose: () => { offClear(); for (const m of [mem.oracleMeta, mem.sketchReqIds, mem.attestations, mem.ladder, mem.failSigs]) m.clear(); } };
 }

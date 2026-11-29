@@ -286,8 +286,8 @@ describe('DSH 0.2.2-rc.5 built bundle & dsh-tools contract (portable)', () => {
         expect((output.schema as { readonly required?: unknown }).required).toContain('content');
         expect(typeof output.render, `${toolName}.output.render must be a function`).toBe('function');
         const render = output.render as (args: Record<string, unknown>, value: unknown) => unknown;
-        expect(render({}, { content: 'ok' })).toBe('ok');
-        expect(render({}, { status: 'ok' })).toBe('{"status":"ok"}');
+        expect(render({}, { content: 'ok' })).toEqual([{ type: 'text', text: 'ok' }]);
+        expect(render({}, { status: 'ok' })).toEqual([{ type: 'text', text: '{"status":"ok"}' }]);
 
         // 2. Live DSH 0.2.2-rc.5 2-arg tools.register(def, { when })
         expect(isPlainObject(options), `${toolName} must pass 2nd-arg options object`).toBe(true);
@@ -352,11 +352,7 @@ describe('DSH 0.2.2-rc.5 built bundle & dsh-tools contract (portable)', () => {
     const client = loadClassicClientBundle<BundledClientModule>(LIB_CLIENT_PATH);
 
     expect(client.name).toBe('dsh-berrycode-client');
-    expect(client.inject).toEqual([
-      '@deepseek-ai/dsh-client-connection',
-      '@deepseek-ai/dsh-client-ui-conversation',
-      '@deepseek-ai/dsh-client-ui-layout',
-    ]);
+    expect(client.inject).toEqual(['slots']);
     expect(client.DOCK_SLOT_NAME).toBe('conversation.input.dock');
     expect(client.PROJECTION_KEY).toBe('dsh-berrycode');
     expect(typeof client.apply).toBe('function');

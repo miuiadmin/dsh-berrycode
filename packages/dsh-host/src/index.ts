@@ -19,8 +19,8 @@ import { attachStopGateBridge } from './bridges/stop-gate.js';
 import { runHostAssessmentWorkflow, runHostPreflightWorkflow } from './bridges/workflow-assess-gate.js';
 import type { AssessCheckpoint } from './bridges/workflow-templates.js';
 import { attachSessionEventMeter, mountBundledSkills, probeSubagentsService } from './capabilities.js';
-import { registerBerryCommands } from './commands.js';
-import type { DshAgent, DshContext, DshDisposable, DshPluginConfig } from './dsh-types.js';
+import { executeBerryCommand, parseBerryCommand, registerBerryCommands } from './commands.js';
+import { disposeDsh, dshAgentSessionId, type DshAgent, type DshContext, type DshDisposable, type DshPluginConfig } from './dsh-types.js';
 import { attachSessionProjection, emitProjectionUpdate } from './projection.js';
 import { BerrycodeServiceImpl } from './service.js';
 import { buildHostGitDiff, registerBerryTools } from './tools.js';
@@ -39,8 +39,12 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   else (ctx as unknown as Record<string, unknown>).berrycode = service;
 
   attachHmrRetainer(ctx, apply, bucket, name);
-  const resolveAgent = (cmdAgent: DshAgent | undefined, sessionId: string): DshAgent | undefined =>
-    cmdAgent ?? (ctx.agents ?? ctx.get?.('agents'))?.bySession?.(sessionId);
+  const resolveAgent = (cmdAgent: DshAgent | undefined, sessionId: string): DshAgent | undefined => {
+    const a = ctx.get?.('agents') ?? ctx.agents;
+    return cmdAgent ?? a?.get?.(sessionId) ?? a?.bySession?.(sessionId);
+  };
+  const emitProj = (sid: string): void => { void emitProjectionUpdate(ctx, sid, service.getActiveRunSummary(sid), undefined, state, config); };
+  const pendingBoots = new Map<string, Promise<unknown>>();
 
   const disposers: DshDisposable[] = [];
   disposers.push(mountBundledSkills(ctx, { bundledSkillDir: fileURLToPath(new URL('../skills/', import.meta.url)) }));
@@ -49,6 +53,18 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   const meter = attachSessionEventMeter(ctx, {
     resolveRunId: (sid) => state.sessionToRun.get(state.resolveRootSession(sid))?.runId ?? null,
     resolveCostUsd: (_b, ev) => (typeof ev.payload?.costUsd === 'number' && Number.isFinite(ev.payload.costUsd) && ev.payload.costUsd >= 0 ? ev.payload.costUsd : null),
+    onUserMessage: (first, ev) => {
+      if (state.ablated) return;
+      const sess = first as { readonly id?: string; readonly header?: { readonly cwd?: string } } | undefined;
+      const content = ev.payload?.content as readonly { readonly type?: string; readonly text?: string }[] | undefined;
+      const text = (content ?? []).filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n').trim();
+      if (!sess?.id || !/^\/(?:berry|ultracode)(?:\s|$)/i.test(text) || state.sessionToRun.has(state.resolveRootSession(sess.id))) return;
+      if (parseBerryCommand(text).kind !== 'start') return;
+      const agent = resolveAgent(undefined, sess.id);
+      const workspaceRoot = ctx.get?.('workingDirectory')?.get?.(sess) ?? sess.header?.cwd ?? agent?.workspaceRoot ?? agent?.cwd ?? process.cwd();
+      const boot = executeBerryCommand(text, { sessionId: sess.id, workspaceRoot, ...(agent ? { agent } : {}) }, { state, service, config }).finally(() => { pendingBoots.delete(sess.id!); });
+      pendingBoots.set(sess.id, boot);
+    },
     onJobSettled: (event) => {
       const jid = event.jobId ?? (typeof event.payload?.jobId === 'string' ? event.payload.jobId : '');
       const tok = typeof event.payload?.token === 'string' ? event.payload.token : '';
@@ -89,7 +105,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
           tx.appendEvent(runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'BUDGET_EXCEEDED', pauseReason: 'BUDGET_EXCEEDED', spentUsd, elapsedHours }));
           return true;
         });
-        if (paused) emitProjectionUpdate(ctx, entry[0], service.getActiveRunSummary(entry[0]));
+        if (paused) emitProj(entry[0]);
       } catch (err) {
         if (err instanceof ControlPlaneTamperedError) state.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
       }
@@ -107,6 +123,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   const gateDeps = { state, meter, ...(config.maxRemediationRounds !== undefined ? { maxRemediationRounds: config.maxRemediationRounds } : {}) };
   disposers.push(
     registerBerryTools(ctx, service, state, {
+      awaitPendingBoot: (sid) => pendingBoots.get(sid),
       runPreflightWorkflow: async ({ runId, workspaceRoot, agent }) => {
         const res = await runHostPreflightWorkflow(ctx, gateDeps, { runId, workspaceRoot, ...(agent ? { agent } : {}) });
         if (!res.ok) return { ok: false, workflowId: res.workflowId, errorCode: res.errorCode, detail: res.detail };
@@ -115,7 +132,8 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
       runAssessmentWorkflow: async ({ runId, workspaceRoot, checkpoint, agent }) => {
         const catalog = state.reuseCatalogs.get(runId);
         const res = await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: checkpoint as AssessCheckpoint, ...(agent ? { agent } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) });
-        if (agent?.sessionId) emitProjectionUpdate(ctx, agent.sessionId, service.getActiveRunSummary(agent.sessionId));
+        const sid = dshAgentSessionId(agent);
+        if (sid) emitProj(sid);
         if (!res.ok) return { ok: false, verdict: 'REMEDIATION_REQUIRED' as const, workflowId: res.workflowId, errorCode: res.errorCode, detail: res.detail };
         return { ok: true, verdict: res.verdict, workflowId: res.workflowId, paused: res.paused, ...(res.pauseReason ? { pauseReason: res.pauseReason } : {}), ...(res.remediationTasks ? { remediationTasks: res.remediationTasks } : {}) };
       },
@@ -135,25 +153,26 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
       },
       onAmended: async ({ runId, workspaceRoot, affectedSlices, agent }) => {
         const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
-        const rootSession = entry?.[0] ?? (agent?.sessionId ? state.resolveRootSession(agent.sessionId) : undefined);
+        const agentSid = dshAgentSessionId(agent);
+        const rootSession = entry?.[0] ?? (agentSid ? state.resolveRootSession(agentSid) : undefined);
         const resolved = agent ?? (rootSession ? resolveAgent(undefined, rootSession) : undefined);
         const sub = probeSubagentsService(ctx, resolved);
         let cancelledSubagents = 0;
         if (rootSession && sub?.cancel) {
           const descKeys = [...state.childToRootSession.keys()].filter((k) => k !== rootSession && state.resolveRootSession(k) === rootSession);
-          const agentsSvc = ctx.agents ?? ctx.get?.('agents');
+          const agentsSvc = ctx.get?.('agents') ?? ctx.agents;
           const agentToSess = new Map<string, string>(state.childAgentToSession), sessToAgent = new Map<string, string>();
           for (const [aid, sid] of agentToSess) sessToAgent.set(sid, aid);
-          for (const a of [...(agentsSvc?.list?.() ?? []), ...(sub.list?.(resolved?.id) ?? []), ...(resolved?.id ? (sub.list?.() ?? []) : [])]) if (a?.id && a.sessionId) { agentToSess.set(a.id, a.sessionId); sessToAgent.set(a.sessionId, a.id); }
+          for (const a of [...(agentsSvc?.list?.() ?? []), ...(sub.list?.(resolved?.id) ?? []), ...(resolved?.id ? (sub.list?.() ?? []) : [])]) { const sid = dshAgentSessionId(a); if (a?.id && sid) { agentToSess.set(a.id, sid); sessToAgent.set(sid, a.id); } }
           const targets = new Map<string, Set<string>>();
           for (const k of descKeys) {
-            const bySess = !agentToSess.has(k) && !sessToAgent.has(k) ? agentsSvc?.bySession?.(k) : undefined;
-            const byId = !agentToSess.has(k) && !sessToAgent.has(k) && !bySess ? agentsSvc?.get?.(k) : undefined;
-            const aid = agentToSess.has(k) ? k : (sessToAgent.get(k) ?? bySess?.id ?? k);
+            const byId = !agentToSess.has(k) && !sessToAgent.has(k) ? agentsSvc?.get?.(k) : undefined;
+            const bySess = !agentToSess.has(k) && !sessToAgent.has(k) && !byId ? agentsSvc?.bySession?.(k) : undefined;
+            const aid = agentToSess.has(k) ? k : (sessToAgent.get(k) ?? byId?.id ?? bySess?.id ?? k);
             if (!aid || aid === resolved?.id) continue;
             const keys = targets.get(aid) ?? new Set<string>();
             keys.add(aid); keys.add(k);
-            const paired = agentToSess.get(aid) ?? byId?.sessionId;
+            const paired = agentToSess.get(aid) ?? dshAgentSessionId(byId) ?? dshAgentSessionId(bySess);
             if (paired) keys.add(paired);
             targets.set(aid, keys);
           }
@@ -166,7 +185,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const a3 = (entry?.[1].tier ?? 0) >= 3
           ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'amendment', affectedSlices, ...(resolved ? { agent: resolved } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
           : undefined;
-        if (rootSession) emitProjectionUpdate(ctx, rootSession, service.getActiveRunSummary(rootSession));
+        if (rootSession) emitProj(rootSession);
         if (a3 && !a3.ok) return { ok: false, cancelledSubagents, a3Verdict: a3.verdict, errorCode: a3.errorCode, detail: a3.detail };
         return { cancelledSubagents, ...(a3 ? { a3Verdict: a3.verdict } : {}) };
       },
@@ -183,12 +202,12 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
     registerBerryCommands(ctx, service, state, config, {
       onStartUltracode: async ({ runId, objective, sessionId, agent }) => {
         await ensureRunGoalDriver(ctx, resolveAgent(agent, sessionId), { runId, objective, sessionId });
-        emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
+        emitProj(sessionId);
       },
       onAssess: async ({ runId, workspaceRoot, sessionId, agent }) => {
         const resolved = resolveAgent(agent, sessionId), catalog = state.reuseCatalogs.get(runId);
         const res = await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'manual', ...(resolved ? { agent: resolved } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) });
-        emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
+        emitProj(sessionId);
         return res.ok ? `评估完成 (${res.verdict})` : `评估未通过 (${res.errorCode ?? 'FAILED'}): ${res.detail ?? ''}`;
       },
       onReview: async ({ runId, workspaceRoot }) => {
@@ -222,14 +241,14 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const a4 = snap?.run && snap.run.tier >= 3
           ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'recovery', ...(resolved ? { agent: resolved } : {}), ...(plan ? { recoveryDrift: plan.restoredPaths.length > 0 } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
           : null;
-        emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
+        emitProj(sessionId);
         return JSON.stringify({ briefing: plan?.briefing ?? null, ...(a4 ? { assessment: { ok: a4.ok, verdict: a4.verdict, mode: a4.mode, ...(a4.ok ? {} : { errorCode: a4.errorCode }) } } : {}) });
       },
-      onCancel: ({ runId }) => { meter.resetRun(runId); usageBaselines.delete(runId); clearRunGoalRef(runId); },
+      onCancel: ({ runId, sessionId }) => { meter.resetRun(runId); usageBaselines.delete(runId); clearRunGoalRef(runId); emitProj(sessionId); },
       onAbort: async ({ runId, sessionId, agent }) => {
         meter.resetRun(runId); usageBaselines.delete(runId);
         await releaseRunGoal(ctx, resolveAgent(agent, sessionId), runId, 'aborted'); clearRunGoalRef(runId);
-        emitProjectionUpdate(ctx, sessionId, service.getActiveRunSummary(sessionId));
+        emitProj(sessionId);
       },
       onExport: async ({ runId, workspaceRoot, format }) => {
         const store = state.stores.get(workspaceRoot);
@@ -241,7 +260,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
     }),
   );
 
-  ctx.effect?.(() => () => { for (const d of disposers.splice(0)) if (typeof d === 'function') d(); });
+  ctx.effect?.(() => () => { for (const d of disposers.splice(0)) disposeDsh(d); });
   return service;
 }
 

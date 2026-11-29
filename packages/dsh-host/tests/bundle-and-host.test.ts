@@ -403,7 +403,7 @@ describe('Built self-contained bundle (lib/index.js & lib/client.js)', () => {
       expect(tool.output).toBeDefined();
       expect(typeof tool.output?.render).toBe('function');
       expect(tool.output?.schema).toMatchObject({ type: 'object' });
-      expect(tool.output?.render({}, { content: 'ok' })).toBe('ok');
+      expect(tool.output?.render({}, { content: 'ok' })).toEqual([{ type: 'text', text: 'ok' }]);
       expect(typeof mockHost.registeredToolOptions[idx]?.when).toBe('function');
     }
     expect(mockHost.registeredCommandDefs.length).toBe(2);

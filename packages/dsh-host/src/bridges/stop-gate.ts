@@ -10,7 +10,7 @@ import {
   type RunEvent, type RunRecord, type RunSnapshot, type RunState, type WorkUnitRecord,
 } from '@berrycode/core';
 import { ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/engines';
-import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshAgentEventArg, type DshContext, type DshPreExecuteDecision, type DshToolExecution, type DshUserMessage } from '../dsh-types.js';
+import { dshAgentParentId, dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshAgentEventArg, type DshContext, type DshPreExecuteDecision, type DshToolExecution, type DshUserMessage } from '../dsh-types.js';
 import type { BerrycodeRuntimeState } from '../service.js';
 
 export const MAX_STOP_INTERVENTIONS = 2;
@@ -85,13 +85,14 @@ export function checkGoalCompletePreExecute(exec: DshToolExecution, state: Berry
     const store = binding && binding.tier > 1 ? state.stores.get(binding.workspaceRoot) : undefined;
     if (!binding || binding.tier <= 1 || !store) return undefined;
     const checked = loadCheckedRun(store, state, binding.runId);
-    if (!checked.ok) return { kind: 'deny', reason: `CONTROL_PLANE_TAMPERED: ${checked.detail}`, info: { code: 'CONTROL_PLANE_TAMPERED', runId: binding.runId, detail: checked.detail } };
+    if (!checked.ok) return { kind: 'deny', reason: `CONTROL_PLANE_TAMPERED: ${checked.detail}`, info: { name: 'BerrycodeStopGateError', code: 'CONTROL_PLANE_TAMPERED', runId: binding.runId, detail: checked.detail } };
     const { run } = checked.data;
     if (!run || (run.state === 'IDLE' && run.outcome === 'completed')) return undefined;
     const code: BerryErrorCode = run.tier >= 3 ? 'ULTRACODE_ASSESSMENT_REQUIRED' : 'GUARD_BLOCKED';
     const inv = computeInvariants(buildSnapshot({ ...checked.data, run }));
     const gapSuffix = inv.uncoveredReqIds.length > 0 ? `（未覆盖需求：${inv.uncoveredReqIds.join(', ')}）` : '';
-    return { kind: 'deny', reason: `${code}: Run ${run.runId} (state=${run.state}) 尚未通过 berry_step(close) 闭合五大不变量${gapSuffix}`, info: { code, runId: run.runId, state: run.state } };
+    const reason = `${code}: Run ${run.runId} (state=${run.state}) 尚未通过 berry_step(close) 闭合五大不变量${gapSuffix}`;
+    return { kind: 'deny', reason, info: { name: 'BerrycodeStopGateError', code, reason, runId: run.runId, state: run.state } };
   } catch { return undefined; }
 }
 
@@ -102,7 +103,7 @@ export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeSta
   const offStop = ctx.on('agent/turn-stopping', async (raw: DshAgentEventArg) => {
     try {
       const agent = unwrapDshAgent(raw);
-      if (state.ablated || !agent || agent.parentId) return;
+      if (state.ablated || !agent || Boolean(dshAgentParentId(agent) || agent.session?.header?.origin === 'subagent' || (agent.session?.header?.delegationDepth ?? 0) > 0)) return;
       const sid = dshAgentSessionId(agent);
       const binding = sid ? state.sessionToRun.get(sid) : undefined;
       const store = binding && binding.tier > 1 ? state.stores.get(binding.workspaceRoot) : undefined;

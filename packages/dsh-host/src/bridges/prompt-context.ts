@@ -3,7 +3,7 @@
  * 契约依据：.agents/plans/dsh-host/design.md §4 与 docs/ARCHITECTURE.md §5.3、§6.1。
  */
 import { compileCapsule, type RunProjectionSummary } from '@berrycode/core';
-import { dshAgentSessionId, unwrapDshAgent, type DshAgentEventArg, type DshContext, type DshDisposable, type DshPluginConfig } from '../dsh-types.js';
+import { disposeDsh, dshAgentParentId, dshAgentSessionId, unwrapDshAgent, type DshAgentEventArg, type DshContext, type DshDisposable, type DshPluginConfig } from '../dsh-types.js';
 import { resolveAssessDue } from '../projection.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../service.js';
 
@@ -20,15 +20,14 @@ export function attachPromptContextBridge(
   if (typeof ctx.inject !== 'function') return undefined;
   let disposed = false;
   let innerDispose: DshDisposable;
-  const safeDispose = (fn: DshDisposable): void => { if (typeof fn === 'function') { try { fn(); } catch { /* ignore */ } } };
   const outerDispose = ctx.inject(['systemPrompt'], (spCtx) => {
-    const systemPrompt = spCtx.systemPrompt ?? spCtx.get?.('systemPrompt');
+    const systemPrompt = spCtx.get?.('systemPrompt') ?? spCtx.systemPrompt;
     if (!systemPrompt?.context) return;
     const d = systemPrompt.context({
       name: 'berrycode-capsule', order: 20, interpolate: false,
       text: (raw?: DshAgentEventArg): string => {
         const agent = unwrapDshAgent(raw);
-        if (state.ablated || !agent || agent.parentId) return '';
+        if (state.ablated || !agent || Boolean(dshAgentParentId(agent) || agent.session?.header?.origin === 'subagent' || (agent.session?.header?.delegationDepth ?? 0) > 0)) return '';
         const sessionId = dshAgentSessionId(agent);
         if (!sessionId) return '';
         const binding = state.sessionToRun.get(sessionId);
@@ -49,7 +48,7 @@ export function attachPromptContextBridge(
         );
       },
     });
-    if (disposed) { safeDispose(d); } else { const prev = innerDispose; innerDispose = d; safeDispose(prev); }
+    if (disposed) { disposeDsh(d); } else { const prev = innerDispose; innerDispose = d; disposeDsh(prev); }
   });
-  return () => { disposed = true; const prev = innerDispose; innerDispose = undefined; safeDispose(prev); safeDispose(outerDispose); };
+  return () => { disposed = true; const prev = innerDispose; innerDispose = undefined; disposeDsh(prev); disposeDsh(outerDispose); };
 }

@@ -160,11 +160,7 @@ describe('BerryDock view model and single-line formatting (T2/T3)', () => {
 describe('Cordis browser client plugin apply()', () => {
   it('exports Cordis client plugin metadata and registers conversation.input.dock via conversation.registerInputDock', () => {
     expect(name).toBe('dsh-berrycode-client');
-    expect(inject).toEqual([
-      '@deepseek-ai/dsh-client-connection',
-      '@deepseek-ai/dsh-client-ui-conversation',
-      '@deepseek-ai/dsh-client-ui-layout',
-    ]);
+    expect(inject).toEqual(['slots']);
 
     let captured: BerryDockSlotRegistration | undefined;
     const dispatched: string[] = [];

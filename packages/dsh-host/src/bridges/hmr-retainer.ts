@@ -59,11 +59,12 @@ export function attachHmrRetainer(
   bucket: HmrRetainedBucket,
   pluginKey = DEFAULT_PLUGIN_KEY,
 ): DshDisposable {
-  let lastFiber: DshHmrPluginFiber | undefined;
+  const ownFiber = (ctx as { readonly fiber?: DshHmrPluginFiber }).fiber;
+  let lastFiber: DshHmrPluginFiber | undefined = ownFiber;
   let released = false;
   const releaseOnce = (): void => { if (!released) { released = true; disposeRetainedBucket(bucket, pluginKey); } };
   const unsubPlugin = ctx.on('internal/plugin', (fiber: DshHmrPluginFiber) => {
-    if (!matchesPluginFiber(fiber, pluginCallback)) return;
+    if (ownFiber ? fiber !== ownFiber : !matchesPluginFiber(fiber, pluginCallback)) return;
     lastFiber = fiber;
     if (!isHmrReplacement(ctx, fiber, pluginCallback)) releaseOnce();
   });

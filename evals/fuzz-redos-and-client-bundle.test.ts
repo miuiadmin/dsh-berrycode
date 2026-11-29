@@ -625,11 +625,7 @@ describe('Suite 2: Compiled packages/dsh-host/lib/client.js Full Browser Dock Li
     expect(client.name).toBe('dsh-berrycode-client');
     expect(client.DOCK_SLOT_NAME).toBe('conversation.input.dock');
     expect(client.PROJECTION_KEY).toBe('dsh-berrycode');
-    expect(client.inject).toEqual([
-      '@deepseek-ai/dsh-client-connection',
-      '@deepseek-ai/dsh-client-ui-conversation',
-      '@deepseek-ai/dsh-client-ui-layout',
-    ]);
+    expect(client.inject).toEqual(['slots']);
 
     const harness = createWebDshClientHarness({ enableConversationDock: true, useConversationSubmit: true });
     client.apply(harness.ctx);

@@ -305,11 +305,7 @@ describe('Suite 1: Classic Browser Client Bundle (packages/dsh-host/lib/client.j
     expect(clientMod.name).toBe('dsh-berrycode-client');
     expect(clientMod.DOCK_SLOT_NAME).toBe('conversation.input.dock');
     expect(clientMod.PROJECTION_KEY).toBe('dsh-berrycode');
-    expect(clientMod.inject).toEqual([
-      '@deepseek-ai/dsh-client-connection',
-      '@deepseek-ai/dsh-client-ui-conversation',
-      '@deepseek-ai/dsh-client-ui-layout',
-    ]);
+    expect(clientMod.inject).toEqual(['slots']);
 
     // 1) Mount onto mock DSH Web client APIs (primary conversation.registerInputDock + disposer tracking)
     const activeDocks = new Map<string, DockSlotRegistration>();
@@ -1054,5 +1050,464 @@ describe('Suite 4: Release v0.1.1 Version & Semver Prerelease Range Consistency'
         `engines.dsh ("${dshRange}") must reject ${rejected}`,
       ).toBe(false);
     }
+  });
+});
+
+// ============================================================================
+// Suite 5: Full Real DSH 0.2.2-rc.5 P0/P1 Contract Regressions (All 28 Findings)
+// ============================================================================
+
+describe('Suite 5: Real DSH 0.2.2-rc.5 Strict Contract Regressions (Tools/Host/HMR/Prompt/Cmd/Cap/Goal/Subagent/Workflow/Firewall/Client/Projection)', () => {
+  it('covers DSH-TOOLS-01..03, DSH-HOST-01..03, DSH-HMR-01, DSH-PROMPT-01..02, DSH-CMD-01..02, and PROJ-WIRE-01..04', async () => {
+    const hostMod = (await import(`${pathToFileURL(HOST_BUNDLE_PATH).href}?s5a=${Date.now()}`)) as Record<string, unknown>;
+    const applyFn = hostMod.apply as (ctx: Record<string, unknown>, cfg?: Record<string, unknown>) => { getActiveRunSummary: (sid: string) => Record<string, unknown> | null };
+    const acquireRetainedState = hostMod.acquireRetainedState as (k: string) => { state: Record<string, unknown> };
+    const attachHmrRetainer = hostMod.attachHmrRetainer as (ctx: Record<string, unknown>, cb: unknown, bucket: unknown, key: string) => (() => void) | void;
+    const attachPromptContextBridge = hostMod.attachPromptContextBridge as (ctx: Record<string, unknown>, svc: unknown, st: unknown, cfg: Record<string, unknown>) => (() => void) | void;
+    const registerBerryCommands = hostMod.registerBerryCommands as (ctx: Record<string, unknown>, svc: unknown, st: unknown, cfg?: Record<string, unknown>) => () => void;
+    const attachSessionProjection = hostMod.attachSessionProjection as (ctx: Record<string, unknown>, svc: unknown, st: unknown, cfg?: Record<string, unknown>) => (() => void) | void;
+    const emitProjectionUpdate = hostMod.emitProjectionUpdate as (ctx: Record<string, unknown>, sid: string, summary: unknown, append?: (s: unknown, t: string, d: unknown) => void, st?: unknown, cfg?: Record<string, unknown>) => Promise<boolean>;
+
+    const workDir = makeTempDir('berry-rc5-s5a-');
+    const repoDir = initTempGitRepo(workDir, 'repo');
+    const wdOverrideDir = initTempGitRepo(workDir, 'repo-wd');
+    const dshHome = join(workDir, '.dsh');
+    mkdirSync(dshHome, { recursive: true });
+
+    // Strict Cordis proxy: accessing uninjected properties throws!
+    const injectedSet = new Set(['agents', 'tools', 'commands', 'systemPrompt', 'sessionProjections']);
+    const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
+    const registeredTools: Array<{ def: Record<string, unknown>; opts?: { when?: (raw?: unknown) => unknown } }> = [];
+    const registeredCmds = new Map<string, BuiltCommandDef>();
+    const promptContexts: Array<{ name: string; text: (arg?: unknown) => string }> = [];
+    const projSpecs: Array<Record<string, unknown>> = [];
+    const agentsById = new Map<string, Record<string, unknown>>();
+    const cancelledSubagents: string[] = [];
+    const goalCreateCalls: unknown[][] = [];
+    const goalPauseCalls: unknown[][] = [];
+    const effectDisposers: Array<() => void> = [];
+    const fiberDisposes: string[] = [];
+
+    const services: Record<string, unknown> = {
+      // Real AgentRegistry: ONLY get(id) + list(), NO bySession!
+      agents: { get: (id: string) => agentsById.get(id), list: () => [...agentsById.values()] },
+      tools: {
+        register: (def: Record<string, unknown>, opts?: { when?: (raw?: unknown) => unknown }) => { registeredTools.push({ def, opts }); return () => {}; },
+        guard: () => () => {},
+        get: () => undefined,
+      },
+      commands: { register: (def: BuiltCommandDef) => { registeredCmds.set(def.name, def); return () => { registeredCmds.delete(def.name); }; } },
+      systemPrompt: { context: (c: { name: string; text: (arg?: unknown) => string }) => { promptContexts.push(c); return () => {}; } },
+      sessionProjections: { register: (spec: Record<string, unknown>) => { projSpecs.push(spec); return { dispose: () => { fiberDisposes.push('proj-reg'); } }; } },
+      workingDirectory: { get: (sess: { id?: string }) => (sess?.id === 'sess-wd' ? wdOverrideDir : undefined) },
+      goals: {
+        get: (ag: Record<string, unknown>) => (ag?.id ? { id: 'g-real-1', revision: 3, status: 'active' } : null),
+        create: (ag: Record<string, unknown>, req: Record<string, unknown>) => { goalCreateCalls.push([ag, req]); return { id: 'g-real-1', revision: 3, status: 'active' }; },
+        pause: (ag: Record<string, unknown>, ref: Record<string, unknown>) => { goalPauseCalls.push([ag, ref]); },
+        disarm: () => {},
+      },
+      subagents: {
+        cancel: async (id: string) => { cancelledSubagents.push(id); },
+        list: () => [...agentsById.values()],
+      },
+    };
+    const rawCtx: Record<string, unknown> = {
+      fiber: { uid: 42 },
+      registry: { has: () => true },
+      get: (k: string) => services[k],
+      provide: (k: string, v: unknown) => { services[k] = v; },
+      inject: (deps: readonly string[], cb: (c: Record<string, unknown>) => void) => {
+        void cb(strictCtx);
+        return { dispose: () => { fiberDisposes.push(`inject:${deps.join(',')}`); } };
+      },
+      on: (ev: string, fn: (...args: unknown[]) => unknown) => {
+        const list = listeners.get(ev) ?? []; list.push(fn); listeners.set(ev, list);
+        return () => { const cur = listeners.get(ev); if (cur) { const i = cur.indexOf(fn); if (i >= 0) cur.splice(i, 1); } };
+      },
+      plugin: () => ({}),
+      effect: (fn: () => (() => void) | void) => { const d = fn(); if (typeof d === 'function') effectDisposers.push(d); return () => {}; },
+    };
+    const strictCtx = new Proxy(rawCtx, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && !(prop in target)) {
+          if (injectedSet.has(prop)) return services[prop];
+          throw new Error(`cannot get property "${prop}" without inject`);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const sid = `sess-strict-${Date.now()}`;
+    const realAgent = { id: sid, session: { id: sid, header: { cwd: repoDir } } };
+    agentsById.set(sid, realAgent);
+    const wdAgent = { id: 'sess-wd', session: { id: 'sess-wd', header: { cwd: repoDir } } };
+    agentsById.set('sess-wd', wdAgent);
+
+    const retained = acquireRetainedState('dsh-berrycode').state as {
+      sessionToRun: Map<string, { runId: string; tier: number; workspaceRoot: string }>;
+      childToRootSession: Map<string, string>; childPolicies: Map<string, string>; childAgentToSession: Map<string, string>;
+      clearSessionRun: (s: string) => void; disposeAllStores: () => void; issueHumanAmendToken: (r: string, n: string) => void;
+    };
+    cleanups.push(() => {
+      for (const d of effectDisposers.splice(0)) d();
+      retained.clearSessionRun(sid);
+      retained.clearSessionRun('sess-wd');
+      retained.disposeAllStores();
+    });
+
+    const svc = applyFn(strictCtx, { dshHome, runAnalyzers: false });
+
+    // DSH-CMD-02: workingDirectory.get(agent.session) overrides session.header.cwd
+    const berryCmd = registeredCmds.get('berry')!;
+    const wdStart = await berryCmd.handler!({ rawInput: 'Test WD override', agent: wdAgent });
+    expect(wdStart.ok).toBe(true);
+    expect(retained.sessionToRun.get('sess-wd')?.workspaceRoot).toBe(wdOverrideDir);
+
+    // DSH-HOST-01 + F-GS-01: /ultracode resolves agent via agents.get(sid) (no bySession) & calls goals.create(agent, req)
+    const ultraCmd = registeredCmds.get('ultracode')!;
+    const startRes = await ultraCmd.handler!({ rawInput: 'Real rc.5 run', session: { id: sid, header: { cwd: repoDir } } });
+    expect(startRes.ok).toBe(true);
+    expect(goalCreateCalls).toHaveLength(1);
+    expect(goalCreateCalls[0]?.[0]).toBe(realAgent);
+    expect((goalCreateCalls[0]?.[1] as { objective: string }).objective).toBe('Real rc.5 run');
+
+    // DSH-TOOLS-01: when receives ToolActivationContext { agent, modelSelection, signal } where agent has ONLY id + session.id
+    for (const { def, opts } of registeredTools) {
+      expect(await opts!.when!({ agent: realAgent, modelSelection: {}, signal: new AbortController().signal })).toBe(true);
+      expect(await opts!.when!({ agent: { id: 'unbound', session: { id: 'unbound' } } })).toBe(false);
+      // DSH-TOOLS-03: render returns ContentBlock[] (has .some)
+      const rendered = (def.output as { render: (a: Record<string, unknown>, v: unknown) => unknown }).render({}, { content: 'tool-ok' });
+      expect(Array.isArray(rendered)).toBe(true);
+      expect((rendered as Array<{ type: string; text: string }>).some((b) => b.type === 'text' && b.text === 'tool-ok')).toBe(true);
+    }
+
+    // DSH-TOOLS-02: tool execute with Symbol token & agent lacking sessionId resolves active run cleanly
+    const recallTool = registeredTools.find((t) => t.def.name === 'berry_recall')!.def as { execute: (a: Record<string, unknown>, e: Record<string, unknown>) => Promise<{ isError?: boolean; content?: string }> };
+    const recallRes = await recallTool.execute({ action: 'search', query: 'anything' }, { token: Symbol('dsh.tool.execution'), callId: 'call-1', name: 'berry_recall', arguments: { action: 'search', query: 'anything' }, agent: realAgent });
+    expect(recallRes.isError).toBe(false);
+
+    // DSH-PROMPT-01: subagent guarded by session.header.origin / delegationDepth / parentSession (no parentId)
+    const cap = promptContexts.find((c) => c.name === 'berrycode-capsule')!;
+    expect(cap.text({ agent: realAgent })).toContain('[BERRY T3|SCOPING|');
+    expect(cap.text({ agent: { id: 'sub-origin', session: { id: sid, header: { origin: 'subagent' } } } })).toBe('');
+    expect(cap.text({ agent: { id: 'sub-depth', session: { id: sid, header: { delegationDepth: 1 } } } })).toBe('');
+    expect(cap.text({ agent: { id: 'sub-parent', session: { id: sid, header: { parentSession: sid } } } })).toBe('');
+
+    // DSH-HOST-03: onAmended cancels child subagent with ONLY agents.list()/get() and agent.session.id (no sessionId, no bySession)
+    const runId = retained.sessionToRun.get(sid)!.runId;
+    const childAgent = { id: 'child-rc5-amend', session: { id: 'child-rc5-amend-sess', header: { parentSession: sid } } };
+    agentsById.set(childAgent.id, childAgent);
+    retained.childToRootSession.set(childAgent.session.id, sid);
+    retained.issueHumanAmendToken(runId, 'Add rc5 amend test');
+    const planTool = registeredTools.find((t) => t.def.name === 'berry_plan')!.def as { execute: (a: Record<string, unknown>, e: Record<string, unknown>) => Promise<{ isError?: boolean; content?: string }> };
+    await planTool.execute({ action: 'amend', newObjective: 'Updated rc5 objective', impactedUnitIds: [] }, { token: Symbol('dsh.tool.execution'), callId: 'call-amend', name: 'berry_plan', arguments: {}, agent: realAgent });
+    expect(cancelledSubagents).toContain('child-rc5-amend');
+
+    // PROJ-WIRE-01..04: wire.view suppresses T0/T1/IDLE, emitProjectionUpdate strips undefined & works on strict uninjected proxy
+    const projSpec = projSpecs[0]!;
+    const wireView = (projSpec.wire as { view: (s: unknown) => unknown }).view;
+    expect(wireView({ runId, tier: 1, state: 'EXECUTING', objectiveRevision: 1, workspaceTreeEpoch: 0, provenReqs: 0, totalReqs: 0, staleOracles: 0 })).toBeNull();
+    expect(wireView({ runId, tier: 3, state: 'IDLE', objectiveRevision: 1, workspaceTreeEpoch: 0, provenReqs: 0, totalReqs: 0, staleOracles: 0 })).toBeNull();
+    const strictUninjectedAgentsCtx = new Proxy({ get: (k: string) => (k === 'agents' ? services.agents : undefined) }, {
+      get(t, p, r) { if (p === 'agents') throw new Error('cannot get property "agents" without inject'); return Reflect.get(t, p, r); },
+    });
+    const writtenPayloads: unknown[] = [];
+    const strictSnapshotWriter = (_s: unknown, _t: string, data: unknown) => {
+      if (data && typeof data === 'object') {
+        for (const [k, v] of Object.entries(data as Record<string, unknown>)) {
+          if (v === undefined) throw new Error(`carries non-JSON-serializable data: key ${k} is undefined`);
+        }
+      }
+      writtenPayloads.push(data);
+    };
+    const summaryWithUndefined = { ...svc.getActiveRunSummary(sid)!, outcome: undefined, pauseReason: undefined, assessDue: undefined };
+    expect(await emitProjectionUpdate(strictUninjectedAgentsCtx as Record<string, unknown>, sid, summaryWithUndefined, strictSnapshotWriter, retained, {})).toBe(true);
+    expect(writtenPayloads).toHaveLength(1);
+    expect(Object.values(writtenPayloads[0] as Record<string, unknown>)).not.toContain(undefined);
+
+    // DSH-PROMPT-02, DSH-CMD-01, PROJ-WIRE-04: Fiber { dispose() } teardown works on all 3 bridges
+    const dPrompt = attachPromptContextBridge(strictCtx, svc, retained, {});
+    const dCmd = registerBerryCommands(strictCtx, svc, retained, {});
+    const dProj = attachSessionProjection(strictCtx, svc, retained, {});
+    if (typeof dPrompt === 'function') dPrompt();
+    dCmd();
+    if (typeof dProj === 'function') dProj();
+    expect(fiberDisposes).toContain('inject:systemPrompt');
+    expect(fiberDisposes).toContain('inject:commands');
+    expect(fiberDisposes).toContain('inject:sessionProjections');
+
+    // DSH-HMR-01: seeded ctx.fiber preserves state across config/dependency reload (effect cleanup without internal/plugin)
+    const hmrKey = `hmr-rc5-${Date.now()}`;
+    const hmrBucket = acquireRetainedState(hmrKey);
+    const ac = new AbortController();
+    (hmrBucket as unknown as { abortControllers: Map<string, AbortController> }).abortControllers.set('job1', ac);
+    const hmrEffects: Array<() => void> = [];
+    const hmrPluginListeners: Array<(f: Record<string, unknown>) => void> = [];
+    const ownFiber = { uid: 99 };
+    const hmrCtx = {
+      fiber: ownFiber,
+      registry: { has: () => true },
+      on: (ev: string, fn: (f: Record<string, unknown>) => void) => { if (ev === 'internal/plugin') hmrPluginListeners.push(fn); return () => {}; },
+      effect: (fn: () => (() => void) | void) => { const d = fn(); if (typeof d === 'function') hmrEffects.push(d); return () => {}; },
+    };
+    const dummyPlugin = () => {};
+    attachHmrRetainer(hmrCtx, dummyPlugin, hmrBucket, hmrKey);
+    // Config/dependency reload runs effect cleanup while ownFiber.uid !== null -> MUST preserve!
+    for (const d of hmrEffects) d();
+    expect(ac.signal.aborted).toBe(false);
+    // True removal: uid becomes null while registry still has plugin -> MUST dispose!
+    (ownFiber as { uid: number | null }).uid = null;
+    for (const fn of hmrPluginListeners) fn(ownFiber);
+    expect(ac.signal.aborted).toBe(true);
+  });
+
+  it('covers F-CAP-01..06, F-GS-01..04, F-WAG-01..03, F-FW-01..04, and WEB-CLIENT-01..04', async () => {
+    const hostMod = (await import(`${pathToFileURL(HOST_BUNDLE_PATH).href}?s5b=${Date.now()}`)) as Record<string, unknown>;
+    const probeServiceForAgent = hostMod.probeServiceForAgent as (ctx: Record<string, unknown>, name: string, agent?: Record<string, unknown>) => unknown;
+    const attachSessionEventMeter = hostMod.attachSessionEventMeter as (ctx: Record<string, unknown>, opts: Record<string, unknown>) => { getUsage: (r: string) => { totalTokens: number }; getReadOnlyToolCount: (a: string) => number; dispose: () => void };
+    const extractAskUserClarificationAnswers = hostMod.extractAskUserClarificationAnswers as (r: unknown) => Array<{ questionId: string; answer: string }> | null;
+    const detectAvailableModelFamilies = hostMod.detectAvailableModelFamilies as (ctx: Record<string, unknown>, provider?: string) => Promise<number>;
+    const isWeakSandbox = hostMod.isWeakSandbox as (agent?: Record<string, unknown>, ctx?: Record<string, unknown>) => boolean;
+    const ensureRunGoalDriver = hostMod.ensureRunGoalDriver as (ctx: Record<string, unknown>, agent: Record<string, unknown> | undefined, input: Record<string, unknown>) => Promise<{ driver: string }>;
+    const releaseRunGoal = hostMod.releaseRunGoal as (ctx: Record<string, unknown>, agent: Record<string, unknown> | undefined, runId: string) => Promise<boolean>;
+    const dispatchFreshSubagent = hostMod.dispatchFreshSubagent as (ctx: Record<string, unknown>, deps: Record<string, unknown>, input: Record<string, unknown>) => Promise<{ activation: unknown }>;
+    const runHostAssessmentWorkflow = hostMod.runHostAssessmentWorkflow as (ctx: Record<string, unknown>, deps: Record<string, unknown>, input: Record<string, unknown>) => Promise<{ ok: boolean; errorCode?: string; envelope?: { agentsStarted: number; readOnlyToolCalls: number; readOnlyViolations: number } }>;
+    const evaluateToolGuard = hostMod.evaluateToolGuard as (exec: Record<string, unknown>, deps: Record<string, unknown>) => { reason?: string; info?: Record<string, unknown> } | undefined;
+    const wrapToolExecution = hostMod.wrapToolExecution as (exec: Record<string, unknown>, next: () => Promise<Record<string, unknown>>, deps: Record<string, unknown>) => Promise<{ isError?: boolean; content?: unknown; error?: { message: string; info: { name: string; code: string } } }>;
+    const BerrycodeRuntimeStateCtor = hostMod.BerrycodeRuntimeState as new () => {
+      sessionToRun: Map<string, { runId: string; tier: number; workspaceRoot: string }>;
+      stores: Map<string, unknown>; childPolicies: Map<string, string>; childToRootSession: Map<string, string>;
+      activeBackgroundWriters: Map<string, Set<string>>;
+      latchSessionRun: (s: string, r: string, w: string, t: number) => void;
+      disposeAllStores: () => void;
+    };
+
+    // F-CAP-01: agentPresets.serviceFor unconditionally reading agent.ctx never throws when agent is undefined
+    const strictPresetsCtx = {
+      get: (k: string) => (k === 'agentPresets' ? { serviceFor: (a: { ctx: Record<string, unknown> }) => a.ctx.gen } : k === 'llm' ? { id: 'root-llm' } : undefined),
+    };
+    expect(() => probeServiceForAgent(strictPresetsCtx, 'llm', undefined)).not.toThrow();
+    expect(probeServiceForAgent(strictPresetsCtx, 'llm', undefined)).toEqual({ id: 'root-llm' });
+
+    // F-CAP-04: ToolExecutionSuccess.value + ContentBlock[] extraction
+    expect(extractAskUserClarificationAnswers({
+      value: { answers: [{ id: 'Q1', selected: ['Postgres'] }] },
+      content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'Q1', selected: ['Postgres'] }] }) }],
+    })).toEqual([{ questionId: 'Q1', answer: 'Postgres' }]);
+    expect(extractAskUserClarificationAnswers({
+      content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'Q2', custom: 'Yes' }] }) }],
+    })).toEqual([{ questionId: 'Q2', answer: 'Yes' }]);
+
+    // F-CAP-05: detectAvailableModelFamilies uses listProviders() when provider omitted (throws NO_ADAPTER on undefined)
+    const multiProvCtx = {
+      get: (k: string) => (k === 'llm' ? {
+        listProviders: async () => [{ id: 'anthropic' }, { id: 'openai' }],
+        listModels: async (p?: string) => {
+          if (!p) throw new Error('NO_ADAPTER');
+          return p === 'anthropic' ? [{ id: 'claude-sonnet-4' }] : [{ id: 'gpt-5' }];
+        },
+      } : undefined),
+    };
+    expect(await detectAvailableModelFamilies(multiProvCtx)).toBe(2);
+
+    // F-CAP-06: isWeakSandbox resolves sandboxPolicy.resolve({ session }).mode
+    const wsSandboxCtx = { get: (k: string) => (k === 'sandboxPolicy' ? { resolve: () => ({ mode: 'workspace-write' }) } : undefined) };
+    expect(isWeakSandbox({ id: 'a1', session: { id: 's1' } }, wsSandboxCtx)).toBe(false);
+
+    // F-CAP-02 & F-CAP-03: 2-arg (session, event) TokenUsage (data.usage + data.stream), tool/call->tool/result, user-question-reply, waterfall next()
+    const capListeners = new Map<string, Array<(...a: unknown[]) => unknown>>();
+    const capCtx = {
+      get: () => undefined,
+      on: (ev: string, fn: (...a: unknown[]) => unknown) => { const l = capListeners.get(ev) ?? []; l.push(fn); capListeners.set(ev, l); return () => {}; },
+    };
+    const clars: unknown[] = [];
+    const meter = attachSessionEventMeter(capCtx, {
+      resolveRunId: (sid: string) => (sid === 's-cap' ? 'r-cap' : null),
+      onClarificationResolved: (r: string, ans: unknown) => clars.push({ r, ans }),
+    });
+    const emitCap = (ev: string, ...args: unknown[]) => (capListeners.get(ev) ?? []).map((fn) => fn(...args));
+    emitCap('session/event', { id: 's-cap' }, { type: 'assistant/attempt', data: { attemptId: 'a1', stream: [{ type: 'text', text: 'hi' }, { type: 'usage', usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 10, cacheWriteTokens: 5 } }] } });
+    expect(meter.getUsage('r-cap').totalTokens).toBe(135);
+    emitCap('session/event', { id: 'aud-rc5' }, { type: 'tool/call', data: { callId: 'tc-1', name: 'read' } });
+    expect(meter.getReadOnlyToolCount('aud-rc5')).toBe(0);
+    emitCap('session/event', { id: 'aud-rc5' }, { type: 'tool/result', data: { message: { toolCallId: 'tc-1', isError: false, content: [] } } });
+    expect(meter.getReadOnlyToolCount('aud-rc5')).toBe(1);
+    emitCap('session/event', { id: 's-cap' }, { type: 'user/message', data: { source: { kind: 'user-question-reply' }, content: [{ type: 'text', text: 'Use strict mode' }] } });
+    expect(clars).toHaveLength(1);
+    // tools/post-execute waterfall returns next() decision without throwing
+    const postDecision = emitCap('tools/post-execute', { name: 'read', agent: { id: 's-cap', session: { id: 's-cap' } } }, { content: [] }, () => ({ additionalContexts: ['ok'] }));
+    expect(postDecision).toEqual([{ additionalContexts: ['ok'] }]);
+    // tools/result observe-only captures ask_user_question with real agent.session.id
+    emitCap('tools/result', { name: 'ask_user_question', agent: { id: 's-cap', session: { id: 's-cap' } } }, { value: { answers: [{ id: 'Q9', selected: ['A'] }] }, content: [{ type: 'text', text: '{}' }] });
+    expect(clars).toHaveLength(2);
+    meter.dispose();
+
+    // F-GS-01..04: GoalService disarm fallback, followup UserMessage, startActivation real SubagentActivationSpec + childId
+    const disarmed: unknown[] = [];
+    const disarmedCtx = { get: (k: string) => (k === 'goals' ? { get: () => ({ id: 'g2', revision: 1, status: 'paused' }), pause: () => { throw new Error('already paused'); }, disarm: (a: unknown) => { disarmed.push(a); } } : undefined) };
+    const realAg = { id: 's-gs', session: { id: 's-gs', header: { cwd: '/tmp/gs-ws' } }, followup: (m: unknown) => { followups.push(m); } };
+    const followups: unknown[] = [];
+    expect(await releaseRunGoal(disarmedCtx, realAg, 'r-gs')).toBe(true);
+    expect(disarmed).toEqual([realAg]);
+    expect(await ensureRunGoalDriver({ get: () => undefined }, realAg, { runId: 'r-gs', objective: 'Obj' })).toEqual({ driver: 'followup' });
+    expect((followups[0] as { role: string; content: Array<{ type: string; text: string }> }).role).toBe('user');
+    expect(Array.isArray((followups[0] as { content: unknown }).content)).toBe(true);
+    const subCalls: Record<string, unknown>[] = [];
+    const gsState = new BerrycodeRuntimeStateCtor();
+    gsState.latchSessionRun('s-gs', 'r-gs', '/tmp/gs-ws', 3);
+    await dispatchFreshSubagent(
+      { get: (k: string) => (k === 'subagents' ? { startActivation: async (spec: Record<string, unknown>) => { subCalls.push(spec); return { childId: 'real-child-1' }; } } : undefined) },
+      { state: gsState },
+      { runId: 'r-gs', unitId: 'U1', phase: 'firefighting', touchedPaths: ['a.ts'], mechanical: false, prompt: 'Fix bug', parentAgent: realAg, readOnly: true },
+    );
+    expect(subCalls[0]?.provider).toBe('spawn');
+    expect(subCalls[0]?.delivery).toBe('caller');
+    expect(Array.isArray(subCalls[0]?.prompt)).toBe(true);
+    expect(gsState.childPolicies.get('real-child-1')).toBe('readonly');
+    expect(gsState.childToRootSession.get('real-child-1')).toBe('s-gs');
+
+    // F-WAG-01..03: WorkflowResult { value, agentsStarted, stopReason } + run.dispose() + 2-arg tool/call->tool/result + subagent_fallback real contract
+    const wfWorkDir = makeTempDir('berry-rc5-wag-');
+    const wfRepo = initTempGitRepo(wfWorkDir, 'repo');
+    const wfState = new BerrycodeRuntimeStateCtor();
+    const { SqliteStateStore } = await import('../packages/engines/src/index.js');
+    const wfStore = SqliteStateStore.open({ dbPath: ':memory:' });
+    wfState.stores.set(wfRepo, wfStore);
+    wfState.latchSessionRun('s-wf', 'r-wf', wfRepo, 3);
+    wfStore.createRun({ runId: 'r-wf', workspaceRoot: wfRepo, ownerSessionId: 's-wf', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'EXECUTING', originalObjective: 'Test WAG', baseCommitSha: '0'.repeat(40) });
+    cleanups.push(() => wfState.disposeAllStores());
+
+    let wfDisposed = false;
+    const wfListeners = new Map<string, Array<(...a: unknown[]) => unknown>>();
+    const wfCtx = {
+      get: (k: string) => (k === 'workflowEngine' ? {
+        start: async () => {
+          for (const fn of wfListeners.get('session/event') ?? []) {
+            fn({ id: 'aud-1' }, { type: 'tool/call', data: { callId: 'w1', name: 'read' } });
+            fn({ id: 'aud-1' }, { type: 'tool/result', data: { message: { toolCallId: 'w1', isError: false, content: [] } } });
+            fn({ id: 'aud-2' }, { type: 'tool/call', data: { callId: 'w2', name: 'grep' } });
+            fn({ id: 'aud-2' }, { type: 'tool/result', data: { message: { toolCallId: 'w2', isError: false, content: [] } } });
+          }
+          return {
+            id: 'wf-real-1',
+            result: Promise.resolve({ stopReason: 'completed', agentsStarted: 2, value: { verdict: 'CONTINUE', requirementAudit: [] } }),
+            dispose: () => { wfDisposed = true; },
+          };
+        },
+      } : undefined),
+      on: (ev: string, fn: (...a: unknown[]) => unknown) => { const l = wfListeners.get(ev) ?? []; l.push(fn); wfListeners.set(ev, l); return () => {}; },
+    };
+    const wagOk = await runHostAssessmentWorkflow(wfCtx, { state: wfState }, { runId: 'r-wf', workspaceRoot: wfRepo, checkpoint: 'manual', agent: { id: 's-wf', session: { id: 's-wf', header: { cwd: wfRepo } } } });
+    expect(wagOk.ok).toBe(true);
+    expect(wagOk.envelope?.agentsStarted).toBe(2);
+    expect(wagOk.envelope?.readOnlyToolCalls).toBe(2);
+    expect(wfDisposed).toBe(true);
+
+    // F-WAG-03: subagent_fallback real contract (maxDepth = parentDepth + 1, ContentBlock[] prompt, awaits activation.result + dispose)
+    const fbSpecs: Record<string, unknown>[] = [];
+    let fbDisposed = 0;
+    const fbListeners = new Map<string, Array<(...a: unknown[]) => unknown>>();
+    const fbCtx = {
+      get: (k: string) => (k === 'subagents' ? {
+        startActivation: async (spec: Record<string, unknown>) => {
+          fbSpecs.push(spec);
+          const cid = `fb-child-${fbSpecs.length}`;
+          for (const fn of fbListeners.get('session/event') ?? []) {
+            fn({ id: cid }, { type: 'tool/call', data: { callId: `c-${cid}`, name: 'read' } });
+            fn({ id: cid }, { type: 'tool/result', data: { message: { toolCallId: `c-${cid}`, isError: false, content: [] } } });
+          }
+          return {
+            childId: cid,
+            result: Promise.resolve({ output: [{ type: 'text', text: JSON.stringify({ verdict: 'CONTINUE', requirementAudit: [] }) }] }),
+            dispose: () => { fbDisposed += 1; },
+          };
+        },
+      } : undefined),
+      on: (ev: string, fn: (...a: unknown[]) => unknown) => { const l = fbListeners.get(ev) ?? []; l.push(fn); fbListeners.set(ev, l); return () => {}; },
+    };
+    const fbRes = await runHostAssessmentWorkflow(fbCtx, { state: wfState }, { runId: 'r-wf', workspaceRoot: wfRepo, checkpoint: 'manual', agent: { id: 's-wf', session: { id: 's-wf', header: { cwd: wfRepo, delegationDepth: 0 } } } });
+    expect(fbRes.ok).toBe(true);
+    expect(fbSpecs).toHaveLength(2);
+    expect(fbSpecs[0]?.maxDepth).toBe(1);
+    expect(Array.isArray(fbSpecs[0]?.prompt)).toBe(true);
+    expect(fbDisposed).toBe(2);
+
+    // F-FW-01..04: Symbol exec.token, ToolErrorInfo strict enumerable keys, ContentBlock[] ToolExecutionFailure, workingDirectory baseDir
+    const fwState = new BerrycodeRuntimeStateCtor();
+    fwState.latchSessionRun('s-fw', 'r-fw', wfRepo, 2);
+    const fwWdCtx = { get: (k: string) => (k === 'workingDirectory' ? { get: () => join(wfRepo, 'src') } : undefined) };
+    const symTok = Symbol('dsh.tool.execution');
+    const ptyAllow = evaluateToolGuard(
+      { token: symTok, callId: 'call-pty-1', name: 'terminal_send', arguments: { sessionId: 'term-42' }, agent: { id: 's-fw', session: { id: 's-fw', header: { cwd: wfRepo } } } },
+      { state: fwState, ctx: fwWdCtx, allowPersistentPtyAsWriter: true, gitEngine: {} },
+    );
+    expect(ptyAllow).toBeUndefined();
+    expect(fwState.activeBackgroundWriters.get('r-fw')?.has('pty:term-42')).toBe(true);
+    const r1Deny = evaluateToolGuard(
+      { token: symTok, callId: 'call-r1', name: 'write', arguments: { file_path: '../../.env' }, agent: { id: 's-fw', session: { id: 's-fw', header: { cwd: wfRepo } } } },
+      { state: fwState, ctx: fwWdCtx, gitEngine: {} },
+    );
+    expect(r1Deny?.info?.name).toBe('BerrycodeFirewallError');
+    expect(r1Deny?.info?.code).toBe('FIREWALL_BLOCKED');
+    expect(Object.keys(r1Deny!.info!).sort()).toEqual(['code', 'name', 'reason']);
+    const failRes = await wrapToolExecution(
+      { token: symTok, callId: 'call-bg-1', name: 'bash', arguments: { command: 'echo hi', run_in_background: true }, agent: { id: 's-fw', session: { id: 's-fw', header: { cwd: wfRepo } } } },
+      async () => ({ isError: true, content: [{ type: 'text', text: 'inner tool error' }] }),
+      {
+        state: fwState,
+        gitEngine: {
+          capturePreDispatchSnapshot: async () => ({ tracked: new Map(), untracked: new Set(), locked: new Map() }),
+          reconcilePostDispatch: async () => ({ ok: false, controlPlaneTampered: false, violationCode: 'R4_LOCKED_TEST', detail: 'locked test modified', rolledBackPaths: ['tests/a.test.ts'], changedPaths: [] }),
+        },
+      },
+    );
+    expect(failRes.isError).toBe(true);
+    expect(Array.isArray(failRes.content)).toBe(true);
+    expect((failRes.content as Array<{ type: string; text: string }>)[0]?.text).toContain('inner tool error');
+    expect(failRes.error?.info).toEqual({ name: 'BerrycodeFirewallError', code: 'FIREWALL_BLOCKED' });
+    expect(fwState.activeBackgroundWriters.get('r-fw')?.has('bg:call-bg-1')).toBe(true);
+
+    // WEB-CLIENT-01..04: strict Cordis Web client context with slots.inject/register, lazy require('react'), useProjection, inputActions
+    const clientSource = readFileSync(CLIENT_BUNDLE_PATH, 'utf8');
+    const clientEntries: Array<{ id: string; factory: (req: (id: string) => unknown) => LoadedClientModule }> = [];
+    const winObj: Record<string, unknown> = { __ModuleLoader__: { load: (e: { id: string; factory: (req: (id: string) => unknown) => LoadedClientModule }) => clientEntries.push(e) } };
+    winObj.window = winObj; winObj.self = winObj; winObj.globalThis = winObj;
+    new Script(clientSource, { filename: 'client-rc5.js' }).runInContext(createContext(winObj));
+    const fakeReact = {
+      createElement: (type: string, props: Record<string, unknown> | null, ...children: unknown[]) => ({ $$typeof: Symbol.for('react.element'), type, props, children }),
+    };
+    const webClient = clientEntries[0]!.factory((id: string) => {
+      if (id === 'react') return fakeReact;
+      throw new Error(`unexpected require: ${id}`);
+    });
+    expect(webClient.inject).toEqual(['slots']);
+    let registeredComp: ((props?: Record<string, unknown>) => unknown) | undefined;
+    let injectedSlotName: string | undefined;
+    const strictWebCtx = new Proxy(
+      {
+        get: (k: string) => (k === 'slots' ? {
+          inject: (slot: string, fn: () => void) => { injectedSlotName = slot; fn(); },
+          register: (_opts: Record<string, unknown>, comp: (props?: Record<string, unknown>) => unknown) => { registeredComp = comp; },
+        } : undefined),
+      },
+      { get(t, p, r) { if (p === 'conversation' || p === 'ui' || p === 'layout' || p === 'connection') throw new Error(`cannot get property "${String(p)}" without inject`); return Reflect.get(t, p, r); } },
+    );
+    expect(() => webClient.apply(strictWebCtx as Record<string, unknown>)).not.toThrow();
+    expect(injectedSlotName).toBe('conversation.input.dock');
+    expect(typeof registeredComp).toBe('function');
+    const drafts: string[] = [];
+    let submits = 0;
+    const reactEl = registeredComp!({
+      sessionId: 'web-s1',
+      useProjection: (k: string) => (k === 'dsh-berrycode' ? { runId: 'run-web', tier: 3, state: 'EXECUTING', objectiveRevision: 1, workspaceTreeEpoch: 2, activeUnitId: 'U1', provenReqs: 1, totalReqs: 2, staleOracles: 0, assessDue: true } : null),
+      inputActions: { setDraft: (t: string) => drafts.push(t), submit: () => { submits += 1; } },
+    }) as { $$typeof: symbol; type: string; children: Array<{ type: string; props?: { onClick?: () => void }; children?: unknown[] }> };
+    expect(reactEl.$$typeof).toBe(Symbol.for('react.element'));
+    expect(reactEl.type).toBe('div');
+    const assessBtn = reactEl.children.find((c) => c.type === 'button' && c.children?.[0] === 'Assess');
+    expect(assessBtn).toBeDefined();
+    assessBtn!.props!.onClick!();
+    expect(drafts).toEqual(['/berry assess']);
+    expect(submits).toBe(1);
   });
 });

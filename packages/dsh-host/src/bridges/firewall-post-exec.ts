@@ -52,13 +52,13 @@ export interface FirewallReconcileNotice {
   readonly result: PostDispatchReconcileResult; readonly invalidatedOracles: readonly string[]; readonly controlPlaneTampered: boolean;
 }
 export interface FirewallBridgeDeps {
-  readonly state: BerrycodeRuntimeState; readonly service?: BerrycodeServiceImpl; readonly gitEngine: WorkspaceGitPort;
+  readonly state: BerrycodeRuntimeState; readonly service?: BerrycodeServiceImpl; readonly gitEngine: WorkspaceGitPort; readonly ctx?: DshContext;
   readonly dshHome?: string; readonly homeDir?: string; readonly allowPersistentPtyAsWriter?: boolean;
-  readonly dispatchedSnapshots?: Map<string, PreDispatchSnapshot>;
+  readonly dispatchedSnapshots?: Map<string | symbol, PreDispatchSnapshot>;
   readonly getLockedPaths?: (runId: string) => LockedPathsOverride;
   readonly onReconciled?: (notice: FirewallReconcileNotice) => void;
 }
-export interface FirewallPostExecHandle { readonly dispatchedSnapshots: Map<string, PreDispatchSnapshot>; readonly dispose: () => void; }
+export interface FirewallPostExecHandle { readonly dispatchedSnapshots: Map<string | symbol, PreDispatchSnapshot>; readonly dispose: () => void; }
 interface ActiveRunPolicy {
   readonly runId: string; readonly workspaceRoot: string; readonly store: SqliteStateStore | undefined;
   readonly forbiddenGlobs: readonly string[]; readonly allowedWriteGlobs: readonly string[];
@@ -67,13 +67,28 @@ interface ActiveRunPolicy {
 
 const isThenable = (v: unknown): v is PromiseLike<unknown> => (typeof v === 'object' || typeof v === 'function') && v !== null && typeof (v as { then?: unknown }).then === 'function';
 const nonEmpty = (v: unknown): string | null => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : null);
-const block = (reason: string, code: BerryErrorCode, extra?: Record<string, unknown>): NonNullable<DshToolGuardDecision> => ({ reason, info: { code, ...extra } });
+const isRealDshExec = (exec: DshToolExecution): boolean => typeof exec.token === 'symbol' || Boolean(exec.agent?.session);
+const block = (reason: string, code: BerryErrorCode, extra?: Record<string, unknown>, strict = false): NonNullable<DshToolGuardDecision> => {
+  const info: Record<string, unknown> = { name: 'BerrycodeFirewallError', code, ...(reason ? { reason } : {}) };
+  if (extra) {
+    if (!strict) Object.assign(info, extra);
+    else for (const [k, v] of Object.entries(extra)) if (k !== 'name' && k !== 'code' && k !== 'reason' && v !== undefined) Object.defineProperty(info, k, { value: v, enumerable: false, configurable: true });
+  }
+  return { reason, info };
+};
+const makeToolFailure = (text: string, code: BerryErrorCode): DshToolResult => ({
+  isError: true,
+  content: Object.defineProperty([{ type: 'text' as const, text }], 'toString', { value: () => text, configurable: true }),
+  error: { message: text, info: { name: 'BerrycodeFirewallError', code } },
+});
+const extractResultText = (c: unknown): string => typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b): b is { type?: unknown; text?: unknown } => typeof b === 'object' && b !== null && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string').map((b) => b.text as string).join('\n') : '';
+const execIdStr = (exec: DshToolExecution): string => nonEmpty(exec.callId) ?? (typeof exec.token === 'string' ? exec.token : 'exec');
 const expandEnvPath = (raw: string, homeDir: string, dshHome: string): string => {
   const s = raw.replace(/\$\{DSH_HOME\}|\$DSH_HOME\b/g, dshHome).replace(/\$\{HOME\}|\$HOME\b/g, homeDir);
   return s === '~' ? homeDir : s.startsWith('~/') ? path.join(homeDir, s.slice(2)) : s;
 };
-const decisionFromExt = (extId: string, tool: string, res: FirewallDecision): DshToolGuardDecision =>
-  res.ok ? undefined : block(res.violations.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; ') || `Blocked by guard "${extId}"`, 'FIREWALL_BLOCKED', { tool, guardId: extId, violations: res.violations });
+const decisionFromExt = (extId: string, tool: string, res: FirewallDecision, strict = false): DshToolGuardDecision =>
+  res.ok ? undefined : block(res.violations.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; ') || `Blocked by guard "${extId}"`, 'FIREWALL_BLOCKED', { tool, guardId: extId, violations: res.violations }, strict);
 
 export function extractTargetPaths(exec: DshToolExecution): readonly string[] {
   const args = exec.arguments ?? {}, found = new Set<string>();
@@ -164,42 +179,41 @@ function loadActiveRunPolicy(deps: FirewallBridgeDeps, exec: DshToolExecution): 
 }
 
 function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
+  const strict = isRealDshExec(exec), mkBlock = (r: string, c: BerryErrorCode, e?: Record<string, unknown>) => block(r, c, e, strict);
   const out = (decision: DshToolGuardDecision, activePolicy: ActiveRunPolicy | null = null, resolvedPaths: readonly string[] = []) => ({ decision, activePolicy, resolvedPaths });
   if (deps.state.ablated) return out(undefined);
   const execSid = exec.sessionId ?? dshAgentSessionId(exec.agent), childPolicy = (exec.agent?.id ? deps.state.childPolicies.get(exec.agent.id) : undefined) ?? (execSid ? deps.state.childPolicies.get(execSid) : undefined);
-  if (childPolicy === 'readonly' && !READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return out(block(`Read-only subagent cannot invoke tool "${exec.name}"`, 'FIREWALL_BLOCKED', { tool: exec.name, policy: 'readonly' }));
+  if (childPolicy === 'readonly' && !READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return out(mkBlock(`Read-only subagent cannot invoke tool "${exec.name}"`, 'FIREWALL_BLOCKED', { tool: exec.name, policy: 'readonly' }));
   const activePolicy = loadActiveRunPolicy(deps, exec);
-  if (activePolicy?.tampered && !READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return out(block(activePolicy.tampered, 'CONTROL_PLANE_TAMPERED', { tool: exec.name }), activePolicy);
+  if (activePolicy?.tampered && !READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return out(mkBlock(activePolicy.tampered, 'CONTROL_PLANE_TAMPERED', { tool: exec.name }), activePolicy);
   if (activePolicy) {
-    if (HIGH_RISK_RCE_MCP_TOOLS.has(exec.name)) return out(block(`High-risk RCE MCP tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
+    if (HIGH_RISK_RCE_MCP_TOOLS.has(exec.name)) return out(mkBlock(`High-risk RCE MCP tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
     if (PERSISTENT_PTY_TOOLS.has(exec.name)) {
-      if (!deps.allowPersistentPtyAsWriter) return out(block(`Persistent PTY tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
+      if (!deps.allowPersistentPtyAsWriter) return out(mkBlock(`Persistent PTY tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
       const args = exec.arguments ?? {};
-      const writerKey = nonEmpty(args.terminal_id) ?? nonEmpty(args.session_id) ?? nonEmpty(args.pty_id) ?? nonEmpty(args.id) ?? exec.token;
+      const writerKey = nonEmpty(args.terminal_id) ?? nonEmpty(args.sessionId) ?? nonEmpty(args.session_id) ?? nonEmpty(args.pty_id) ?? nonEmpty(args.id) ?? execIdStr(exec);
       trackBgWriter(deps.state, activePolicy.runId, `pty:${writerKey}`);
     }
-    if (exec.name === 'update_goal' && exec.arguments?.action === 'complete') return out(block('Cannot mark goal complete while a Berrycode Run is active; use berry_step(close)', 'GUARD_BLOCKED', { tool: exec.name }), activePolicy);
+    if (exec.name === 'update_goal' && exec.arguments?.action === 'complete') return out(mkBlock('Cannot mark goal complete while a Berrycode Run is active; use berry_step(close)', 'GUARD_BLOCKED', { tool: exec.name }), activePolicy);
   }
   const homeDir = deps.homeDir ?? process.env.HOME ?? homedir();
   const dshHome = deps.dshHome ?? process.env.DSH_HOME ?? path.join(homeDir, '.dsh');
-  const rawRepoRoot = activePolicy?.workspaceRoot ?? exec.agent?.workspaceRoot ?? exec.cwd ?? exec.agent?.cwd ?? process.cwd();
+  const wdCwd = exec.agent?.session ? (deps.ctx ?? exec.agent.ctx)?.get?.('workingDirectory')?.get?.(exec.agent.session) : undefined;
+  const rawRepoRoot = activePolicy?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? exec.agent?.workspaceRoot ?? exec.cwd ?? exec.agent?.cwd ?? process.cwd();
   const realRepoRoot = resolveRootRealpath(rawRepoRoot);
   if (SHELL_TOOLS.has(exec.name)) {
     const argv = extractShellArgv(exec);
     if (argv.length > 0) {
       const r1 = detectShellR1(argv.join(' '), dshHome, homeDir);
-      if (r1) return out(block(`${r1}: Shell command references restricted R1 path`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: r1 }), activePolicy);
-      const sh = evaluateShell({ argv, weakSandbox: isWeakSandbox(exec.agent), ...(exec.arguments?.createsLocalScript === true ? { createsLocalScript: true } : {}) }, { repoRoot: realRepoRoot });
-      if (!sh.ok) return out(block(`${sh.code}: ${sh.detail}`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: sh.code, requiresConfirmation: sh.requiresConfirmation }), activePolicy);
+      if (r1) return out(mkBlock(`${r1}: Shell command references restricted R1 path`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: r1 }), activePolicy);
+      const sh = evaluateShell({ argv, weakSandbox: isWeakSandbox(exec.agent, deps.ctx), ...(exec.arguments?.createsLocalScript === true ? { createsLocalScript: true } : {}) }, { repoRoot: realRepoRoot });
+      if (!sh.ok) return out(mkBlock(`${sh.code}: ${sh.detail}`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: sh.code, requiresConfirmation: sh.requiresConfirmation }), activePolicy);
     }
   }
-  const rawPaths = extractTargetPaths(exec);
-  const isReadOnly = READ_ONLY_TOOL_ALLOWLIST.has(exec.name);
-  const resolvedPaths: string[] = [];
+  const rawPaths = extractTargetPaths(exec), isReadOnly = READ_ONLY_TOOL_ALLOWLIST.has(exec.name), resolvedPaths: string[] = [];
   if (rawPaths.length > 0 && (WRITE_TOOLS.has(exec.name) || activePolicy !== null || isReadOnly)) {
-    const realHomeDir = resolveRootRealpath(homeDir);
-    const realDshHome = resolveRootRealpath(dshHome);
-    const baseDir = exec.cwd ?? exec.agent?.cwd ?? realRepoRoot;
+    const realHomeDir = resolveRootRealpath(homeDir), realDshHome = resolveRootRealpath(dshHome);
+    const baseDir = wdCwd ?? exec.cwd ?? exec.agent?.session?.header?.cwd ?? exec.agent?.cwd ?? realRepoRoot;
     const needsBoundaryCheck = Boolean(activePolicy && !isReadOnly);
     for (const raw of rawPaths) {
       const expanded = expandEnvPath(raw, homeDir, dshHome), absTarget = path.isAbsolute(expanded) ? expanded : path.resolve(baseDir, expanded);
@@ -213,8 +227,8 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
         forbiddenGlobs: activePolicy?.forbiddenGlobs ?? [], ...(activePolicy && activePolicy.allowedWriteGlobs.length > 0 ? { allowedWriteGlobs: activePolicy.allowedWriteGlobs } : {}),
       });
       const relevant = !needsBoundaryCheck ? fw.violations.filter((v) => R1_CODES.has(v.code)) : fw.violations;
-      if (relevant.length > 0) return out(block(`${relevant.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; ')}${relevant.some((v) => DRIFT_CODES.has(v.code)) ? scopeGuidance(activePolicy) : ''}`, 'FIREWALL_BLOCKED', { tool: exec.name, violations: relevant }), activePolicy, resolvedPaths);
-      if (safe && (!safe.insideRepo || safe.nestedSubmodule)) return out(block(safe.nestedSubmodule ? `R2_ESCAPE(${raw}): nested git submodule boundary` : `R2_ESCAPE(${raw} -> ${resolvedTarget})`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: 'R2_ESCAPE' }), activePolicy, resolvedPaths);
+      if (relevant.length > 0) return out(mkBlock(`${relevant.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; ')}${relevant.some((v) => DRIFT_CODES.has(v.code)) ? scopeGuidance(activePolicy) : ''}`, 'FIREWALL_BLOCKED', { tool: exec.name, violations: relevant }), activePolicy, resolvedPaths);
+      if (safe && (!safe.insideRepo || safe.nestedSubmodule)) return out(mkBlock(safe.nestedSubmodule ? `R2_ESCAPE(${raw}): nested git submodule boundary` : `R2_ESCAPE(${raw} -> ${resolvedTarget})`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: 'R2_ESCAPE' }), activePolicy, resolvedPaths);
     }
   }
   return out(undefined, activePolicy, resolvedPaths);
@@ -223,10 +237,11 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
 export function evaluateToolGuard(exec: DshToolExecution, deps: FirewallBridgeDeps): DshToolGuardDecision {
   const { decision, activePolicy, resolvedPaths } = evaluateCoreSync(exec, deps);
   if (decision || !activePolicy || READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return decision;
+  const strict = isRealDshExec(exec);
   for (const guard of deps.service?.getGuards() ?? []) {
     const res = guard.evaluate({ paths: resolvedPaths, tool: exec.name });
     if (isThenable(res)) { Promise.resolve(res).then(undefined, () => undefined); continue; }
-    const ext = decisionFromExt(guard.id, exec.name, res);
+    const ext = decisionFromExt(guard.id, exec.name, res, strict);
     if (ext) return ext;
   }
   return undefined;
@@ -235,8 +250,9 @@ export async function evaluateToolPreExecute(exec: DshToolExecution, deps: Firew
   const { decision, activePolicy, resolvedPaths } = evaluateCoreSync(exec, deps);
   if (decision) return { kind: 'deny', ...decision };
   if (!activePolicy || READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return undefined;
+  const strict = isRealDshExec(exec);
   for (const guard of deps.service?.getGuards() ?? []) {
-    const ext = decisionFromExt(guard.id, exec.name, await guard.evaluate({ paths: resolvedPaths, tool: exec.name }));
+    const ext = decisionFromExt(guard.id, exec.name, await guard.evaluate({ paths: resolvedPaths, tool: exec.name }), strict);
     if (ext) return { kind: 'deny', ...ext };
   }
   return undefined;
@@ -245,12 +261,12 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
   if (deps.state.ablated || READ_ONLY_TOOL_ALLOWLIST.has(exec.name) || HOST_INTERNAL_TOOLS.has(exec.name)) return next();
   const policy = loadActiveRunPolicy(deps, exec);
   if (!policy) return next();
-  if (policy.tampered) return { isError: true, content: `[CONTROL_PLANE_TAMPERED] ${policy.tampered}` };
-  if (exec.arguments?.run_in_background === true) trackBgWriter(deps.state, policy.runId, `bg:${exec.token}`);
-  const snapshots = deps.dispatchedSnapshots ?? new Map<string, PreDispatchSnapshot>();
+  if (policy.tampered) return makeToolFailure(`[CONTROL_PLANE_TAMPERED] ${policy.tampered}`, 'CONTROL_PLANE_TAMPERED');
+  if (exec.arguments?.run_in_background === true) trackBgWriter(deps.state, policy.runId, `bg:${execIdStr(exec)}`);
+  const snapshots = deps.dispatchedSnapshots ?? new Map<string | symbol, PreDispatchSnapshot>();
   const allLockedPaths = [...new Set([...policy.lockedTestPaths, ...policy.lockedClosurePaths])];
   snapshots.set(exec.token, await deps.gitEngine.capturePreDispatchSnapshot(policy.workspaceRoot, allLockedPaths));
-  let result: DshToolResult | undefined; let thrown: unknown; let didThrow = false; let postErr: string | null = null;
+  let result: DshToolResult | undefined; let thrown: unknown; let didThrow = false; let postErr: string | null = null; let postCode: BerryErrorCode = 'FIREWALL_BLOCKED';
   try { result = await next(); } catch (err) { thrown = err; didThrow = true; } finally {
     const snap = snapshots.get(exec.token);
     if (snap) {
@@ -265,7 +281,7 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
       if (tampered) {
         const detail = !sentinel.ok ? sentinel.detail : (reconcile.detail ?? 'Git control plane tampered');
         pauseRunTampered(deps.state, policy.store, policy.runId, detail);
-        postErr = `[CONTROL_PLANE_TAMPERED] ${detail}`;
+        postErr = `[CONTROL_PLANE_TAMPERED] ${detail}`; postCode = 'CONTROL_PLANE_TAMPERED';
       } else if (!reconcile.ok) {
         try { policy.store?.runInShortTx((tx) => tx.appendEvent(policy.runId, 'firewall_block', JSON.stringify({ tool: exec.name, rolledBackPaths: reconcile.rolledBackPaths, detail: reconcile.detail ?? '' }))); } catch { /* ignore */ }
         const rb = reconcile.rolledBackPaths.length > 0 ? ` | rolledBack: ${reconcile.rolledBackPaths.join(', ')}` : '';
@@ -273,23 +289,25 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
       } else if (reconcile.changedPaths.length > 0 && policy.store) {
         invalidatedOracles = policy.store.invalidateOraclesByPaths(policy.runId, reconcile.changedPaths);
       }
-      deps.onReconciled?.({ runId: policy.runId, tool: exec.name, token: exec.token, result: reconcile, invalidatedOracles, controlPlaneTampered: tampered });
+      deps.onReconciled?.({ runId: policy.runId, tool: exec.name, token: execIdStr(exec), result: reconcile, invalidatedOracles, controlPlaneTampered: tampered });
     }
   }
   if (didThrow) throw thrown;
-  return postErr ? { isError: true, content: result?.isError && typeof result.content === 'string' ? `${postErr}\n${result.content}` : postErr } : (result as DshToolResult);
+  if (!postErr) return result as DshToolResult;
+  const prevErr = result?.isError ? extractResultText(result.content) : '';
+  return makeToolFailure(prevErr ? `${postErr}\n${prevErr}` : postErr, postCode);
 }
 function resolveChildRootSession(ctx: DshContext, state: BerrycodeRuntimeState, child: DshAgent): string | null {
   const parentId = dshAgentParentId(child);
   if (!parentId) return null;
   const direct = state.resolveRootSession(parentId);
   if (state.sessionToRun.has(direct)) return direct;
-  const parentSession = dshAgentSessionId((ctx.agents ?? ctx.get?.('agents'))?.get?.(parentId));
+  const parentSession = dshAgentSessionId((ctx.get?.('agents') ?? ctx.agents)?.get?.(parentId));
   return parentSession && state.sessionToRun.has(state.resolveRootSession(parentSession)) ? state.resolveRootSession(parentSession) : null;
 }
 export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBridgeDeps): FirewallPostExecHandle {
-  const dispatchedSnapshots = deps.dispatchedSnapshots ?? new Map<string, PreDispatchSnapshot>();
-  const wiredDeps: FirewallBridgeDeps = { ...deps, dispatchedSnapshots };
+  const dispatchedSnapshots = deps.dispatchedSnapshots ?? new Map<string | symbol, PreDispatchSnapshot>();
+  const wiredDeps: FirewallBridgeDeps = { ...deps, ctx, dispatchedSnapshots };
   const disposers: DshDisposable[] = [];
   const toolsSvc = ctx.tools ?? ctx.get?.('tools');
   if (toolsSvc?.guard) disposers.push(toolsSvc.guard((exec) => evaluateToolGuard(exec, wiredDeps)));

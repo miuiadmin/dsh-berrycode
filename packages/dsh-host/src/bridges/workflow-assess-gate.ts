@@ -36,7 +36,15 @@ const getHostMem = (s: BerrycodeRuntimeState): HostGateMem => { let m = HOST_MEM
 const asRec = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {});
 const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const logAssess = (store: SqliteStateStore, runId: string, payload: Record<string, unknown>): void => { store.runInShortTx((tx) => { tx.appendEvent(runId, 'assessment', JSON.stringify(payload)); }); };
-const parseStructured = (raw: unknown): Record<string, unknown> => { if (typeof raw === 'string') { try { return asRec(JSON.parse(raw)); } catch { return { summary: raw }; } } const r = asRec(raw); return r.result !== undefined ? parseStructured(r.result) : r.output !== undefined ? parseStructured(r.output) : r; };
+const parseStructured = (raw: unknown): Record<string, unknown> => {
+  if (typeof raw === 'string') { try { return asRec(JSON.parse(raw)); } catch { return { summary: raw }; } }
+  if (Array.isArray(raw)) {
+    const txt = raw.filter((b): b is { type?: unknown; text?: unknown } => typeof b === 'object' && b !== null && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string').map((b) => b.text as string).join('\n').trim();
+    return txt ? parseStructured(txt) : {};
+  }
+  const r = asRec(raw);
+  return r.structured !== undefined ? parseStructured(r.structured) : r.value !== undefined ? parseStructured(r.value) : r.result !== undefined ? parseStructured(r.result) : r.output !== undefined ? parseStructured(r.output) : r;
+};
 
 const recordAttestedWorkflowId = (state: BerrycodeRuntimeState, runId: string, workflowId: string): void => { if (!workflowId || workflowId.startsWith('deterministic-')) return; const mem = getHostMem(state); const ids = mem.attestedIds.get(runId) ?? new Set<string>(); ids.add(workflowId); mem.attestedIds.set(runId, ids); };
 /** 通用 workflow 工具隔离：仅由宿主直调 runHostAssessmentWorkflow 且通过证明的 workflowId 返回 true。 */
@@ -83,42 +91,71 @@ export function verifyAttestationEnvelope(input: VerifyAttestationInput): Attest
 }
 
 async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: { readonly prefix: string; readonly script: string; readonly meta: { readonly name: string; readonly description: string }; readonly args: Record<string, unknown>; readonly cwd: string; readonly agent?: DshAgent; readonly fallbackRoles: readonly { readonly name: string; readonly description: string; readonly prompt: string }[]; readonly mergeFallback: (parts: readonly Record<string, unknown>[]) => Record<string, unknown> }) {
-  const spawned = new Set<string>(); const baseCounts = new Map<string, number>(); const seenCalls = new Set<string>(); const extraIds: string[] = [];
-  let eventReadOnlyCalls = 0; let readOnlyViolations = 0; let explicitStarted: number | undefined; let raw: Record<string, unknown> = {}; let error: string | null = null;
+  const spawned = new Set<string>(), baseCounts = new Map<string, number>(), seenCalls = new Set<string>(), callNames = new Map<string, string>(), extraIds: string[] = [];
+  let eventReadOnlyCalls = 0, readOnlyViolations = 0, explicitStarted: number | undefined, raw: Record<string, unknown> = {}, error: string | null = null;
   const offAgent = ctx.on?.('agent/created', (raw: DshAgentEventArg) => {
     const child = unwrapDshAgent(raw);
     if (!child?.id || child.id === spec.agent?.id) return;
-    const childSid = dshAgentSessionId(child); const specSid = dshAgentSessionId(spec.agent);
+    const childSid = dshAgentSessionId(child), specSid = dshAgentSessionId(spec.agent);
     spawned.add(child.id); baseCounts.set(child.id, deps.meter?.getReadOnlyToolCount(child.id) ?? 0); deps.state.childPolicies.set(child.id, 'readonly');
     if (childSid) { deps.state.childPolicies.set(childSid, 'readonly'); deps.state.childAgentToSession.set(child.id, childSid); }
     if (specSid) { deps.state.childToRootSession.set(child.id, specSid); if (childSid) deps.state.childToRootSession.set(childSid, specSid); }
   });
-  const offEv = ctx.on?.('session/event', (ev: DshSessionEvent) => {
-    if (ev.type === 'firewall/violation') { readOnlyViolations += 1; return; }
-    if (!TOOL_EVENTS.has(ev.type)) return;
-    const aid = asStr(ev.agentId) || asStr(ev.payload?.agentId);
-    const tool = (asStr(ev.toolName) || asStr(ev.payload?.toolName) || asStr(ev.payload?.name)).toLowerCase();
-    if (!tool || (aid && spec.agent?.id && aid === spec.agent.id)) return;
-    if (ev.status === 'denied' && ev.payload?.policy === 'readonly') { readOnlyViolations += 1; return; }
+  const offEv = ctx.on?.('session/event', (first: DshSessionEvent, second?: DshSessionEvent) => {
+    const isPair = second !== undefined;
+    const rawEv = (second ?? first) as DshSessionEvent & { readonly data?: Record<string, unknown> };
+    const data = rawEv.data ?? rawEv.payload;
+    if (rawEv.type === 'firewall/violation') { readOnlyViolations += 1; return; }
+    if (!TOOL_EVENTS.has(rawEv.type)) return;
+    const aid = (isPair ? asStr((first as unknown as { readonly id?: unknown })?.id) : '') || asStr(rawEv.agentId) || asStr(data?.agentId);
+    if (aid && spec.agent?.id && aid === spec.agent.id) return;
+    if (rawEv.type === 'tool/call') {
+      const cid = asStr(data?.callId) || asStr(data?.toolCallId), nm = (asStr(rawEv.toolName) || asStr(data?.toolName) || asStr(data?.name)).toLowerCase();
+      if (cid && nm) callNames.set(cid, nm);
+      if (isPair) return;
+    }
+    const msg = asRec(data?.message), errObj = asRec(data?.error);
+    const cid = asStr(msg.toolCallId) || asStr(data?.callId) || asStr(data?.toolCallId) || asStr(data?.token);
+    const tool = (asStr(rawEv.toolName) || asStr(data?.toolName) || asStr(data?.name) || (cid ? callNames.get(cid) ?? '' : '')).toLowerCase();
+    if (rawEv.type === 'tool/result' && cid) callNames.delete(cid);
+    if (asStr(errObj.code) === 'FIREWALL_BLOCKED' || (rawEv.status === 'denied' && data?.policy === 'readonly')) { readOnlyViolations += 1; return; }
+    if (!tool) return;
     if (!READ_ONLY_AUDIT_TOOLS.has(tool)) { if (!aid || spawned.size === 0 || spawned.has(aid)) readOnlyViolations += 1; return; }
-    if (ev.status === 'denied' || ev.status === 'error' || ev.payload?.isError === true) return;
-    const cid = asStr(ev.payload?.callId) || asStr(ev.payload?.toolCallId) || asStr(ev.payload?.token);
+    if (rawEv.status === 'denied' || rawEv.status === 'error' || data?.isError === true || msg.isError === true || Boolean(data?.error)) return;
     if (cid) { const k = `${aid}:${cid}`; if (seenCalls.has(k)) return; seenCalls.add(k); }
     eventReadOnlyCalls += 1;
   });
   const wfEngine = probeWorkflowEngine(ctx, spec.agent);
-  let workflowId = `${spec.prefix}-${randomUUID().slice(0, 8)}`; let mode: 'workflow' | 'subagent_fallback' = 'workflow';
+  let workflowId = `${spec.prefix}-${randomUUID().slice(0, 8)}`, mode: 'workflow' | 'subagent_fallback' = 'workflow';
   try {
     if (wfEngine) {
       const run = await wfEngine.start({ script: spec.script, meta: spec.meta, args: spec.args, ...(spec.agent ? { parent: spec.agent } : {}) });
-      workflowId = run.id; explicitStarted = run.agentsStarted; raw = parseStructured(await run.result);
+      workflowId = run.id;
+      try {
+        const wfRes = await run.result, wfRec = asRec(wfRes);
+        explicitStarted = typeof wfRec.agentsStarted === 'number' ? wfRec.agentsStarted : run.agentsStarted;
+        if (typeof wfRec.stopReason === 'string' && wfRec.stopReason !== 'completed') error = asStr(wfRec.error) || wfRec.stopReason;
+        else raw = parseStructured(wfRes);
+      } finally { await run.dispose?.(); }
     } else {
       const sub = probeSubagentsService(ctx, spec.agent); mode = 'subagent_fallback'; workflowId = `subagent-${spec.prefix}-${randomUUID().slice(0, 8)}`;
       if (!sub?.startActivation) { explicitStarted = 0; error = 'workflowEngine and subagents unavailable; self-assessment forbidden'; }
       else {
-        const settled = await Promise.allSettled(spec.fallbackRoles.map((r) => Promise.resolve(sub.startActivation!({ ...(spec.agent ? { parent: spec.agent } : {}), name: r.name, description: r.description, prompt: r.prompt, cwd: spec.cwd, maxDepth: 0, readOnly: true }))));
+        const isReal = Boolean(spec.agent?.session), parentDepth = spec.agent?.session?.header?.delegationDepth ?? 0, ac = new AbortController();
+        const settled = await Promise.allSettled(spec.fallbackRoles.map(async (r) => {
+          const act = await sub.startActivation!(isReal
+            ? { provider: 'spawn', label: r.description, name: r.name, prompt: [{ type: 'text', text: r.prompt }], cwd: spec.cwd, parent: spec.agent!, signal: ac.signal, delivery: 'caller', maxDepth: parentDepth + 1 }
+            : { ...(spec.agent ? { parent: spec.agent } : {}), name: r.name, description: r.description, prompt: r.prompt, cwd: spec.cwd, maxDepth: 0, readOnly: true });
+          if (act == null) return null;
+          const rec = asRec(act), id = asStr(rec.childId) || asStr(rec.agentId) || asStr(rec.id);
+          if (id) { extraIds.push(id); deps.state.childPolicies.set(id, 'readonly'); const sid = dshAgentSessionId(spec.agent); if (sid) deps.state.childToRootSession.set(id, sid); }
+          if (rec.result && typeof (rec.result as { then?: unknown }).then === 'function') {
+            try { return await (rec.result as Promise<unknown>); } finally { await (rec as { dispose?: () => Promise<void> | void }).dispose?.(); }
+          }
+          return act;
+        }));
         explicitStarted = settled.filter((s) => s.status === 'fulfilled' && s.value != null).length;
-        raw = spec.mergeFallback(settled.map((s) => { if (s.status !== 'fulfilled' || s.value == null) return {}; const rec = asRec(s.value); const id = asStr(rec.agentId || rec.id); if (id) extraIds.push(id); return parseStructured(s.value); }));
+        raw = spec.mergeFallback(settled.map((s) => (s.status !== 'fulfilled' || s.value == null ? {} : parseStructured(s.value))));
       }
     }
   } catch (err) { error = err instanceof Error ? err.message : String(err); } finally { if (typeof offAgent === 'function') offAgent(); if (typeof offEv === 'function') offEv(); }
