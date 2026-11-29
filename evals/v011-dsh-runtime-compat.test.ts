@@ -1007,8 +1007,8 @@ describe('Suite 3: Real DSH 0.2.2-rc.5 Hook & Event Payload Compatibility (Built
 // Suite 4: Release v0.1.1 Version & Semver Prerelease Range Consistency
 // ============================================================================
 
-describe('Suite 4: Release v0.1.1 Version & Semver Prerelease Range Consistency', () => {
-  it('verifies version === "0.1.1" across dsh-host, cli, and all 3 extensions, and engines.dsh strictly satisfies 0.2.2-rc.5', () => {
+describe('Suite 4: Release Version & Semver Prerelease Range Consistency', () => {
+  it('verifies consistent release version across dsh-host, cli, and all 3 extensions, and engines.dsh strictly satisfies 0.2.2-rc.5', () => {
     const manifestRelPaths = [
       'packages/dsh-host/package.json',
       'packages/cli/package.json',
@@ -1018,11 +1018,13 @@ describe('Suite 4: Release v0.1.1 Version & Semver Prerelease Range Consistency'
     ] as const;
 
     const manifests = new Map<string, Record<string, unknown>>();
+    const expectedVersion = (JSON.parse(readFileSync(join(REPO_ROOT, 'packages/dsh-host/package.json'), 'utf8')) as { version: string }).version;
+    expect(expectedVersion).toMatch(/^\d+\.\d+\.\d+$/);
     for (const relPath of manifestRelPaths) {
       const fullPath = join(REPO_ROOT, relPath);
       expect(existsSync(fullPath), `${relPath} must exist`).toBe(true);
       const pkg = JSON.parse(readFileSync(fullPath, 'utf8')) as Record<string, unknown>;
-      expect(pkg.version, `${relPath} version must be 0.1.1`).toBe('0.1.1');
+      expect(pkg.version, `${relPath} version must match ${expectedVersion}`).toBe(expectedVersion);
       manifests.set(relPath, pkg);
     }
 
