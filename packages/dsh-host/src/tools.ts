@@ -306,9 +306,10 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
   const dbMeta = store.getOracleMetaMap(run.runId);
   const candidateTreeDigest = asStr(args.candidateTreeDigest) || (isGitRepo ? await computeGitTreeDigest(binding.workspaceRoot) : '');
   const minCov = typeof args.minCoverage === 'number' && Number.isFinite(args.minCoverage) ? args.minCoverage : args.enforceCoverage === true ? 0.8 : null;
-  const readyReqs = new Set([...unit.reqIds, ...rc.units.filter((u) => u.status === 'done').flatMap((u) => u.reqIds)]);
+  const inactiveReqs = new Set(rc.requirements.filter((r) => r.status !== 'active').map((r) => r.reqId));
+  const pendingReqs = new Set(rc.units.filter((u) => u.unitId !== unit.unitId && u.status !== 'done' && u.status !== 'retired' && (u.kind === 'task' || u.isSketch)).flatMap((u) => u.reqIds).filter((id) => !inactiveReqs.has(id)));
   const matchingOracles = rc.oracles.filter((x) => x.proofStatus !== 'retired' && x.reqIds.some((id) => unit.reqIds.includes(id)));
-  const readyOracles = matchingOracles.filter((x) => x.reqIds.length <= 1 || x.reqIds.every((id) => readyReqs.has(id)));
+  const readyOracles = matchingOracles.filter((x) => x.reqIds.length <= 1 || !x.reqIds.some((id) => pendingReqs.has(id)));
   for (const o of readyOracles.length > 0 ? readyOracles : matchingOracles) {
     const key = `${run.runId}:${o.oracleId}`;
     const dbm = dbMeta.get(o.oracleId); const memm = mem.oracleMeta.get(key);

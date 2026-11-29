@@ -1737,4 +1737,166 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     mode = 'code_fail';
     expect(parseBody(await call('berry_step', { action: 'submit_unit', unitId: 'U-1' }))).toMatchObject({ decision: 'RETRY_SAME_CONTEXT', retryRung: 1 });
   });
+
+  it('W57-AUD-01/02: multi-req oracle gating handles superseded reqs, active NG, split-req tasks, and refined non-sketch slices', async () => {
+    const setupCase = (runId: string) => {
+      const h = setupHarness({ tier: 3, runId, state: 'EXECUTING', hooks: { runAnalyzers: false } });
+      const ran: string[] = [];
+      h.service.registerVerifier({
+        id: `v-${runId}`,
+        verify: async (input) => {
+          ran.push(input.oracleId);
+          return passReceipt(input.oracleId);
+        },
+      });
+      return { ...h, ran };
+    };
+
+    // 1. Superseded REQ-OLD on a live multi-req oracle must NOT deadlock O-INT (even if an unretired unit still references REQ-OLD)
+    {
+      const h = setupCase('run-superseded');
+      h.store.upsertRequirements(h.runId, [
+        { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Active R1', revisionIntroduced: 1 },
+        { reqId: 'REQ-OLD', kind: 'REQ', status: 'superseded', statement: 'Old req', revisionIntroduced: 1 },
+      ]);
+      h.store.upsertUnits(h.runId, [
+        { unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Impl R1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+        { unitId: 'U-OLD', parentId: null, kind: 'task', seq: 2, wave: 1, isSketch: false, title: 'Legacy holder', reqIds: ['REQ-OLD'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+      ]);
+      h.store.upsertOracles(h.runId, [
+        { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+        { oracleId: 'O-INT', reqIds: ['REQ-1', 'REQ-OLD'], kind: 'integration', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+      ]);
+      await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+      const res = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+      expect(res.isError).toBe(false);
+      expect(h.ran).toEqual(['O-1', 'O-INT']);
+    }
+
+    // 2. Active NG-1 on a multi-req oracle (no unit owns NG-1) must NOT deadlock O-INT
+    {
+      const h = setupCase('run-ng');
+      h.store.upsertRequirements(h.runId, [
+        { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Active R1', revisionIntroduced: 1 },
+        { reqId: 'NG-1', kind: 'NG', status: 'active', statement: 'Never touch billing', revisionIntroduced: 1 },
+      ]);
+      h.store.upsertUnits(h.runId, [
+        { unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Impl R1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+      ]);
+      h.store.upsertOracles(h.runId, [
+        { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+        { oracleId: 'O-INT', reqIds: ['REQ-1', 'NG-1'], kind: 'integration', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+      ]);
+      await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+      const res = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+      expect(res.isError).toBe(false);
+      expect(h.ran).toEqual(['O-1', 'O-INT']);
+    }
+
+    // 3. Split-req u-1a / u-1b: u-1a must defer multi-req O-INT while u-1b is pending, then u-1b runs O-INT
+    {
+      const h = setupCase('run-split');
+      h.store.upsertRequirements(h.runId, [
+        { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Split req', revisionIntroduced: 1 },
+        { reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'Done req', revisionIntroduced: 1 },
+      ]);
+      h.store.upsertUnits(h.runId, [
+        { unitId: 'u-1a', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'R1 part A', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+        { unitId: 'u-1b', parentId: null, kind: 'task', seq: 2, wave: 1, isSketch: false, title: 'R1 part B', reqIds: ['REQ-1'], dependsOn: ['u-1a'], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+        { unitId: 'U-2', parentId: null, kind: 'task', seq: 3, wave: 1, isSketch: false, title: 'R2 done', reqIds: ['REQ-2'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'done', commitSha: 'abc' },
+      ]);
+      h.store.upsertOracles(h.runId, [
+        { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+        { oracleId: 'O-INT', reqIds: ['REQ-1', 'REQ-2'], kind: 'integration', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+      ]);
+      await h.call('berry_step', { action: 'claim_unit', unitId: 'u-1a' });
+      expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'u-1a' })).isError).toBe(false);
+      expect(h.ran).toEqual(['O-1']);
+
+      h.ran.length = 0;
+      await h.call('berry_step', { action: 'claim_unit', unitId: 'u-1b' });
+      expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'u-1b' })).isError).toBe(false);
+      expect(h.ran).toEqual(['O-1', 'O-INT']);
+    }
+
+    // 4. Refined non-sketch slice parent must NOT block O-INT, while an unrefined sketch slice still defers O-SKETCH
+    {
+      const h = setupCase('run-slice');
+      h.store.upsertRequirements(h.runId, [
+        { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'R1', revisionIntroduced: 1 },
+        { reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'R2', revisionIntroduced: 1 },
+        { reqId: 'REQ-3', kind: 'REQ', status: 'active', statement: 'R3 sketch', revisionIntroduced: 1 },
+      ]);
+      h.store.upsertUnits(h.runId, [
+        { unitId: 'S-1', parentId: null, kind: 'slice', seq: 1, wave: 1, isSketch: false, title: 'Refined slice', reqIds: ['REQ-1', 'REQ-2'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 2, wave: 1, isSketch: false, title: 'Task 1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'done', commitSha: 'abc' },
+        { unitId: 'U-2', parentId: 'S-1', kind: 'task', seq: 3, wave: 1, isSketch: false, title: 'Task 2', reqIds: ['REQ-2'], dependsOn: ['U-1'], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+        { unitId: 'S-2', parentId: null, kind: 'slice', seq: 4, wave: 2, isSketch: true, title: 'Unrefined sketch', reqIds: ['REQ-3'], dependsOn: ['S-1'], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'sketch', commitSha: null },
+      ]);
+      h.store.upsertOracles(h.runId, [
+        { oracleId: 'O-2', reqIds: ['REQ-2'], kind: 'unit', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+        { oracleId: 'O-INT', reqIds: ['REQ-1', 'REQ-2'], kind: 'integration', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+        { oracleId: 'O-SKETCH', reqIds: ['REQ-2', 'REQ-3'], kind: 'integration', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+      ]);
+      await h.call('berry_step', { action: 'claim_unit', unitId: 'U-2' });
+      expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-2' })).isError).toBe(false);
+      expect(h.ran).toEqual(['O-2', 'O-INT']);
+    }
+
+    // 5. readyOracles.length === 0 fallback: when u-1 ONLY has a deferred multi-req oracle (pending task or unrefined sketch), fallback MUST run it so u-1 never passes with 0 oracles
+    {
+      const h = setupCase('run-only-deferred-fallback');
+      h.store.upsertRequirements(h.runId, [
+        { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'R1', revisionIntroduced: 1 },
+        { reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'R2', revisionIntroduced: 1 },
+      ]);
+      h.store.upsertUnits(h.runId, [
+        { unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'T1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+        { unitId: 'S-2', parentId: null, kind: 'slice', seq: 2, wave: 2, isSketch: true, title: 'Sketch S2', reqIds: ['REQ-2'], dependsOn: ['U-1'], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'sketch', commitSha: null },
+      ]);
+      h.store.upsertOracles(h.runId, [
+        { oracleId: 'O-INT', reqIds: ['REQ-1', 'REQ-2'], kind: 'integration', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+      ]);
+      await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+      expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(false);
+      expect(h.ran).toEqual(['O-INT']);
+    }
+
+    // 6. Single unit U-1 owns REQ-1 with O-1 ([REQ-1]) + O-INT ([REQ-1, REQ-2]): defers O-INT when REQ-2 is in unrefined sketch S-2, runs O-INT when REQ-2 is already done
+    {
+      const hSketch = setupCase('run-sketch-vs-done-sketch');
+      hSketch.store.upsertRequirements(hSketch.runId, [
+        { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'R1', revisionIntroduced: 1 },
+        { reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'R2 sketch', revisionIntroduced: 1 },
+      ]);
+      hSketch.store.upsertUnits(hSketch.runId, [
+        { unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'T1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+        { unitId: 'S-2', parentId: null, kind: 'slice', seq: 2, wave: 2, isSketch: true, title: 'Sketch S2', reqIds: ['REQ-2'], dependsOn: ['U-1'], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'sketch', commitSha: null },
+      ]);
+      hSketch.store.upsertOracles(hSketch.runId, [
+        { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+        { oracleId: 'O-INT', reqIds: ['REQ-1', 'REQ-2'], kind: 'integration', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+      ]);
+      await hSketch.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+      expect((await hSketch.call('berry_step', { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(false);
+      expect(hSketch.ran).toEqual(['O-1']);
+
+      const hDone = setupCase('run-sketch-vs-done-done');
+      hDone.store.upsertRequirements(hDone.runId, [
+        { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'R1', revisionIntroduced: 1 },
+        { reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'R2 done', revisionIntroduced: 1 },
+      ]);
+      hDone.store.upsertUnits(hDone.runId, [
+        { unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'T1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null },
+        { unitId: 'U-2', parentId: null, kind: 'task', seq: 2, wave: 1, isSketch: false, title: 'T2 done', reqIds: ['REQ-2'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'done', commitSha: 'abc' },
+      ]);
+      hDone.store.upsertOracles(hDone.runId, [
+        { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+        { oracleId: 'O-INT', reqIds: ['REQ-1', 'REQ-2'], kind: 'integration', argv: ['vitest', 'run'], proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+      ]);
+      await hDone.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+      expect((await hDone.call('berry_step', { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(false);
+      expect(hDone.ran).toEqual(['O-1', 'O-INT']);
+    }
+  });
 });

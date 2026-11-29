@@ -211,6 +211,23 @@ describe('workflow templates', () => {
       expect(ASSESSMENT_WORKFLOW_SCRIPT).toContain(token);
     }
   });
+
+  it('W57-AUD-03: ASSESSMENT_WORKFLOW_SCRIPT passes literal ^[^:]+:\\d+$ in requirement-100pct-auditor prompt at runtime', async () => {
+    const prompts = new Map<string, string>();
+    const run = new Function('args', 'phase', 'parallel', 'agent', `return (async () => {\n${ASSESSMENT_WORKFLOW_SCRIPT}\n})();`);
+    await run(
+      { checkpoint: 'final_100pct', workspaceTreeEpoch: 1, requirements: [], oracles: [], units: [] },
+      () => {},
+      async (fns: Array<() => Promise<unknown>>) => Promise.all(fns.map((fn) => fn())),
+      async (prompt: string, opts: { label?: string }) => {
+        prompts.set(opts.label ?? '', prompt);
+        return null;
+      },
+    );
+    const reqPrompt = prompts.get('requirement-100pct-auditor') ?? '';
+    expect(reqPrompt).toContain('^[^:]+:\\d+$');
+    expect(reqPrompt).not.toContain('^[^:]+:d+$');
+  });
 });
 
 describe('host-direct workflowEngine invocation & generic workflow isolation', () => {
