@@ -12,8 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { classifyFailure, type BerryErrorCode, type CancelSignal, type FailureCategory, type InPlaceOracleInput, type OracleExecutionReceipt, type TimeoutTier } from '@berrycode/core';
 import { execHardenedGit, listDirtyPaths } from './git-workspace.js';
 
-export type TestFramework = 'vitest' | 'jest' | 'pytest' | 'go' | 'cargo' | 'node-test';
-export type ReportFormat = 'vitest-json' | 'jest-json' | 'junit-xml' | 'go-json' | 'cargo-json' | 'node-tap';
+export type TestFramework = 'vitest' | 'jest' | 'pytest' | 'unittest' | 'go' | 'cargo' | 'node-test';
+export type ReportFormat = 'vitest-json' | 'jest-json' | 'junit-xml' | 'unittest-text' | 'go-json' | 'cargo-json' | 'node-tap';
 export interface ClosureVerifyResult { readonly ok: boolean; readonly tamperedPaths: readonly string[]; readonly shadowPaths: readonly string[]; readonly detail?: string; }
 export type ArgvValidationResult = { readonly ok: true; readonly framework: TestFramework } | { readonly ok: false; readonly reason: string; readonly errorCode: 'FIREWALL_BLOCKED' };
 export interface AugmentedArgv { readonly argv: readonly string[]; readonly framework: TestFramework; readonly reportFile: string | null; readonly reportFormat: ReportFormat; }
@@ -181,9 +181,10 @@ export function validateOracleArgv(argv: readonly string[]): ArgvValidationResul
   const rest = argv.slice(idx + 1);
   if (head === 'vitest' || head === 'jest') return rest.some((a) => a === '--' || VJ_BAD_RE.test(a)) ? deny(`Forbidden ${head} flag or -- separator`) : { ok: true, framework: head };
   if (head === 'pytest' || head === 'python' || head === 'python3') {
-    const pyRest = head === 'pytest' ? rest : (rest[0] === '-m' && rest[1] === 'pytest' ? rest.slice(2) : null);
-    if (!pyRest) return deny('Only `python -m pytest` is allowed');
-    return pyRest.some((a) => a === '--' || a === '-' || a === '--command' || PYTEST_BAD_RE.test(a)) ? deny('Forbidden pytest/python flag or -- separator') : { ok: true, framework: 'pytest' };
+    const mod = head === 'pytest' ? 'pytest' : (rest[0] === '-m' && (rest[1] === 'pytest' || rest[1] === 'unittest') ? rest[1] : null);
+    const pyRest = head === 'pytest' ? rest : mod ? rest.slice(2) : null;
+    if (!pyRest) return deny('Only `python -m pytest` or `python -m unittest` is allowed');
+    return pyRest.some((a) => a === '--' || a === '-' || a === '--command' || (mod === 'pytest' && PYTEST_BAD_RE.test(a))) ? deny(`Forbidden ${mod}/python flag or -- separator`) : { ok: true, framework: mod! };
   }
   if (head === 'node') {
     if (rest.some((a) => a === '--' || NODE_BAD_RE.test(normFlag(a)))) return deny('Forbidden node flag or -- separator');
@@ -200,6 +201,7 @@ export function augmentWithMachineReport(argv: readonly string[], framework: Tes
   for (let i = 0; i < argv.length; i += 1) { const a = argv[i] as string; if (REPORT_FLAG_RE.test(normFlag(a))) { if (!a.includes('=') && argv[i + 1] !== '--') i += 1; } else out.push(a); }
   if (framework === 'vitest' || framework === 'jest') { const reportFile = join(reportDir, `${framework}-report.json`); ins(...(framework === 'vitest' ? ['--reporter=json'] : out.includes('--json') ? [] : ['--json']), `--outputFile=${reportFile}`); return { argv: out, framework, reportFile, reportFormat: framework === 'vitest' ? 'vitest-json' : 'jest-json' }; }
   if (framework === 'pytest') { const reportFile = join(reportDir, 'pytest-junit.xml'); ins(`--junitxml=${reportFile}`); return { argv: out, framework, reportFile, reportFormat: 'junit-xml' }; }
+  if (framework === 'unittest') return { argv: out, framework, reportFile: null, reportFormat: 'unittest-text' };
   if (framework === 'go') { if (!out.includes('-json')) out.splice(out.indexOf('test') >= 0 ? out.indexOf('test') + 1 : (out.indexOf('--') >= 0 ? out.indexOf('--') : out.length), 0, '-json'); return { argv: out, framework, reportFile: null, reportFormat: 'go-json' }; }
   if (framework === 'cargo') { if (!out.some((a) => a.startsWith('--message-format'))) ins('--message-format=json'); return { argv: out, framework, reportFile: null, reportFormat: 'cargo-json' }; }
   const ti = out.indexOf('--test'); const dd = out.indexOf('--'); out.splice(ti >= 0 && (dd < 0 || ti < dd) ? ti + 1 : (dd >= 0 ? dd : 1), 0, '--test-reporter=tap');
@@ -230,6 +232,11 @@ export function parseMachineReport(format: ReportFormat, content: string): Machi
     let tests = 0; let failed = 0; let skipped = 0;
     for (const t of tags) { tests += attr(t, 'tests'); failed += attr(t, 'failures') + attr(t, 'errors'); skipped += attr(t, 'skipped') + attr(t, 'disabled'); }
     return { passed: Math.max(0, tests - failed - skipped), failed, skipped };
+  }
+  if (format === 'unittest-text') {
+    const ran = s.match(/^Ran\s+(\d+)\s+tests?\s+in\s+/m); if (!ran) return null;
+    const total = Number(ran[1]), tail = s.slice((ran.index ?? 0) + ran[0].length), cnt = (k: string): number => Number(tail.match(new RegExp(`\\b${k}=(\\d+)\\b`))?.[1] ?? 0), failed = cnt('failures') + cnt('errors'), skipped = cnt('skipped');
+    return { passed: Math.max(0, total - failed - skipped), failed, skipped };
   }
   if (format === 'go-json' || format === 'cargo-json') {
     let passed = 0; let failed = 0; let skipped = 0; let pkgFailed = 0; let matched = false;
@@ -373,15 +380,17 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
   });
   const val = validateOracleArgv(input.argv);
   if (!val.ok) return mk(false, val.reason, null, undefined, undefined, 'FIREWALL_BLOCKED');
+  const absRoot = safeReal(input.repoRoot), runCwd = input.cwd ? safeReal(isAbsolute(input.cwd) ? resolve(input.cwd) : resolve(absRoot, input.cwd)) : input.repoRoot;
+  if (input.cwd && ((runCwd !== absRoot && !isInsideRoot(runCwd, absRoot)) || !existsSync(runCwd))) return mk(false, `Oracle cwd outside repoRoot or missing: ${input.cwd}`, null, undefined, undefined, 'FIREWALL_BLOCKED');
   const closure = verifyTestClosureHashes(input.repoRoot, input.lockedClosureHashes, opts.knownShadowCheckDirs);
   if (!closure.ok) return mk(false, closure.detail ?? 'Closure tampered', null, undefined, undefined, 'FIREWALL_BLOCKED');
   const digestFn = opts.computeTreeDigest ?? defaultComputeTreeDigest;
   const beforeDigest = await digestFn(input.repoRoot);
   if (input.candidateTreeDigest && beforeDigest !== input.candidateTreeDigest) return mk(false, 'Candidate tree digest mismatch before verification', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_TIER_MS[input.timeoutTier];
-  const buildArgv = opts.runBuildBeforeTest ? resolveBuildArgv(input.repoRoot) : null;
+  const buildArgv = opts.runBuildBeforeTest ? resolveBuildArgv(runCwd) : null;
   if (buildArgv) {
-    const b = await spawnWithGroupKill(buildArgv, { cwd: input.repoRoot, env: sanitizeEnv(opts.env ?? process.env), timeoutMs, signal: opts.signal });
+    const b = await spawnWithGroupKill(buildArgv, { cwd: runCwd, env: sanitizeEnv(opts.env ?? process.env), timeoutMs, signal: opts.signal });
     if (b.exitCode !== 0 || b.timedOut || b.aborted) return mk(false, `Build-before-test failed: ${(b.stderr || b.stdout).trim().slice(-300)}`, b.exitCode, undefined, undefined, 'ORACLE_FAILED', classifyFailure({ exitCode: b.exitCode, stderrTail: b.stderr.slice(-4096), infraTimeout: b.timedOut }));
   }
   const port = await allocateEphemeralPort();
@@ -389,12 +398,12 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
   const v8Dir = val.framework === 'vitest' || val.framework === 'jest' || val.framework === 'node-test' ? mkdtempSync(join(tmpdir(), 'berry-v8cov-')) : null;
   try {
     const aug = augmentWithMachineReport(input.argv, val.framework, reportDir);
-    const env = sanitizeEnv(opts.env ?? process.env, { PORT: String(port), BERRY_TEST_PORT: String(port), ...(v8Dir ? { NODE_V8_COVERAGE: v8Dir } : {}) });
-    const proc = await spawnWithGroupKill(aug.argv, { cwd: input.repoRoot, env, timeoutMs, signal: opts.signal });
+    const env = sanitizeEnv(opts.env ?? process.env, { PORT: String(port), BERRY_TEST_PORT: String(port), ...(v8Dir ? { NODE_V8_COVERAGE: v8Dir } : {}), ...(val.framework === 'pytest' || val.framework === 'unittest' ? { PYTHONDONTWRITEBYTECODE: '1' } : {}) });
+    const proc = await spawnWithGroupKill(aug.argv, { cwd: runCwd, env, timeoutMs, signal: opts.signal });
     const afterDigest = await digestFn(input.repoRoot);
     if ((input.candidateTreeDigest && afterDigest !== input.candidateTreeDigest) || afterDigest !== beforeDigest) return mk(false, 'Workspace mutated during oracle verification (TOCTOU)', proc.exitCode, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
     const cov = v8Dir ? collectV8Coverage(v8Dir, input.repoRoot) : (opts.lcovPath && isFile(opts.lcovPath) ? parseLcovCoverage(readFileSync(opts.lcovPath, 'utf8'), input.repoRoot) : { coveredPaths: [], lineRate: null });
-    const parsed = parseMachineReport(aug.reportFormat, aug.reportFile && isFile(aug.reportFile) ? readFileSync(aug.reportFile, 'utf8') : proc.stdout);
+    const parsed = parseMachineReport(aug.reportFormat, aug.reportFile && isFile(aug.reportFile) ? readFileSync(aug.reportFile, 'utf8') : aug.reportFormat === 'unittest-text' ? `${proc.stdout}\n${proc.stderr}` : proc.stdout);
     const c: MachineReportCounts = parsed ?? { passed: 0, failed: 0, skipped: 0 };
     if (proc.timedOut || proc.aborted) return mk(false, proc.timedOut ? `Timed out after ${timeoutMs}ms` : 'Oracle aborted', proc.exitCode, c, cov, 'ORACLE_FAILED', classifyFailure({ exitCode: proc.exitCode, stderrTail: proc.stderr.slice(-4096), infraTimeout: proc.timedOut }));
     if (c.passed === 0 && c.failed === 0 && c.skipped === 0 && proc.signal === null && proc.exitCode !== 137 && (proc.exitCode === 0 || parsed !== null)) return mk(false, 'Zero tests executed', proc.exitCode, c, cov, 'ZERO_TESTS_EXECUTED');

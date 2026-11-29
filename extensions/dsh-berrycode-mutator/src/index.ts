@@ -21,7 +21,13 @@ export interface MutatorContext {
   readonly get?: <T = unknown>(service: string) => T | undefined;
   readonly effect?: (fn: () => (() => void) | void) => (() => void) | void;
 }
-export interface MutatorConfig { readonly targetPaths?: readonly string[]; readonly maxMutants?: number; readonly timeoutMs?: number; }
+export interface MutatorConfig {
+  readonly targetPaths?: readonly string[];
+  readonly maxMutants?: number;
+  readonly timeoutMs?: number;
+  readonly oracleIds?: readonly string[];
+  readonly includePathPrefixes?: readonly string[];
+}
 export interface GuardMutant {
   readonly filePath: string; readonly line: number; readonly operator: string; readonly replacement: string; readonly mutatedSource: string;
 }
@@ -615,9 +621,60 @@ function runCommand(argv: readonly string[], cwd: string, timeoutMs: number, sig
   });
 }
 
+const NON_JS_RUNNERS = new Set(['go', 'cargo', 'rustc', 'python', 'python3', 'pytest', 'ruby', 'java', 'mvn', 'gradle', 'dotnet']);
+const WRAPPER_RUNNERS = new Set(['pnpm', 'npx', 'yarn', 'npm', 'bun', 'uv', 'poetry']);
+const MONOREPO_ROOT_DIRS = new Set(['services', 'packages', 'apps', 'libs', 'modules']);
+
+function isJsTsOracleArgv(argv: readonly string[]): boolean {
+  let idx = 0;
+  const baseOf = (s: string): string => (s.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/, '');
+  let head = baseOf(argv[0] ?? '');
+  if (WRAPPER_RUNNERS.has(head)) {
+    idx = argv[1] === 'exec' || argv[1] === 'run' ? 2 : 1;
+    head = baseOf(argv[idx] ?? '');
+  }
+  return !NON_JS_RUNNERS.has(head);
+}
+
+const normPrefix = (p: string): string => p.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+const matchesPrefix = (rel: string, prefix: string): boolean => {
+  const n = normPrefix(prefix);
+  return n === '' || rel === n || rel.startsWith(`${n}/`);
+};
+
+function inferOracleScopePrefixes(repoRootReal: string, input: InPlaceOracleInput): readonly string[] | null {
+  if (input.cwd) {
+    const abs = isAbsolute(input.cwd) ? resolve(input.cwd) : resolve(repoRootReal, input.cwd);
+    const rel = normPrefix(relative(repoRootReal, abs));
+    if (rel && !rel.startsWith('..')) return [rel];
+  }
+  const closurePaths = Object.keys(input.lockedClosureHashes ?? {})
+    .map((p) => normPrefix(p))
+    .filter((p) => p && !p.startsWith('node_modules/') && !/^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|(?:vitest|jest)\.config\.[^/]+|pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$/.test(p));
+  if (closurePaths.length === 0) return null;
+  const prefixes = new Set<string>();
+  for (const rel of closurePaths) {
+    const parts = rel.split('/');
+    let pkgPrefix: string | null = null;
+    for (let i = parts.length - 1; i >= 1; i -= 1) {
+      const dir = parts.slice(0, i).join('/');
+      let hasPkg = false;
+      try {
+        hasPkg = lstatSync(join(repoRootReal, dir, 'package.json')).isFile() || lstatSync(join(repoRootReal, dir, 'tsconfig.json')).isFile();
+      } catch { /* ignore */ }
+      if (hasPkg) { pkgPrefix = dir; break; }
+    }
+    if (!pkgPrefix && parts.length >= 3 && MONOREPO_ROOT_DIRS.has(parts[0]!)) pkgPrefix = `${parts[0]}/${parts[1]}`;
+    if (!pkgPrefix) return null;
+    prefixes.add(pkgPrefix);
+  }
+  return [...prefixes];
+}
+
 export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVerifierExt {
   return {
     id: name,
+    mode: 'chain',
     async verify(input: InPlaceOracleInput, signal?: CancelSignal): Promise<OracleExecutionReceipt> {
       const started = Date.now();
       const argvError = validateArgv(input.argv);
@@ -630,11 +687,23 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
           summary: `Rung 5 fast_30s mutator: rejected argv (${argvError})`,
         };
       }
+      const skipReceipt = (reason: string): OracleExecutionReceipt => ({
+        oracleId: input.oracleId, ok: true, exitCode: 0, durationMs: Date.now() - started,
+        passedCount: 0, failedCount: 0, skippedCount: 0,
+        coveredPaths: [], v8DiffCoverage: null,
+        summary: `Rung 5 fast_30s mutator: skipped (${reason})`,
+      });
+      if (config.oracleIds && config.oracleIds.length > 0 && !config.oracleIds.includes(input.oracleId)) {
+        return skipReceipt(`oracle ${input.oracleId} out of scope`);
+      }
+      if (!isJsTsOracleArgv(input.argv)) {
+        return skipReceipt('non-JS/TS oracle');
+      }
 
       const rawTimeout = config.timeoutMs !== undefined && Number.isFinite(config.timeoutMs) ? config.timeoutMs : FAST_30S_CAP_MS;
       const budgetMs = Math.max(100, Math.min(rawTimeout, FAST_30S_CAP_MS));
       const repoRootReal = realpathSync(resolve(input.repoRoot));
-      const { targets, rejected } = discoverTargets(repoRootReal, config.targetPaths);
+      const { targets: discoveredTargets, rejected } = discoverTargets(repoRootReal, config.targetPaths);
       if (rejected.length > 0) {
         return {
           oracleId: input.oracleId, ok: false, exitCode: 1, durationMs: Date.now() - started,
@@ -643,6 +712,15 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
           coveredPaths: [], v8DiffCoverage: null,
           summary: `Rung 5 fast_30s mutator: rejected out-of-repo target(s): ${rejected.join(', ')}`,
         };
+      }
+      const configPrefixes = config.includePathPrefixes?.filter(Boolean) ?? [];
+      const oraclePrefixes = inferOracleScopePrefixes(repoRootReal, input);
+      const targets = discoveredTargets.filter((rel) =>
+        (configPrefixes.length === 0 || configPrefixes.some((p) => matchesPrefix(rel, p)))
+        && (oraclePrefixes === null || oraclePrefixes.some((p) => matchesPrefix(rel, p))),
+      );
+      if (targets.length === 0) {
+        return skipReceipt('0 in-scope targets');
       }
       const originals = new Map<string, string>();
       const mutants: GuardMutant[] = [];
@@ -677,6 +755,8 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
           },
         });
         const sandboxReal = realpathSync(sandboxDir);
+        const relCwd = input.cwd ? normPrefix(relative(repoRootReal, isAbsolute(input.cwd) ? resolve(input.cwd) : resolve(repoRootReal, input.cwd))) : '';
+        const execCwd = relCwd && !relCwd.startsWith('..') ? join(sandboxReal, relCwd) : sandboxReal;
         for (const m of mutants) {
           if (signal?.aborted || aborted) { aborted = true; skipped += 1; continue; }
           const remaining = budgetMs - (Date.now() - started);
@@ -684,7 +764,7 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
           writeContainedFileNoFollow(sandboxReal, m.filePath, m.mutatedSource);
           let cmdRes: CommandResult = { kind: 'exit', exitCode: 1 };
           try {
-            cmdRes = await runCommand(input.argv, sandboxReal, remaining, signal);
+            cmdRes = await runCommand(input.argv, execCwd, remaining, signal);
           } finally {
             writeContainedFileNoFollow(sandboxReal, m.filePath, originals.get(m.filePath) ?? '');
           }

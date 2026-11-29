@@ -14,7 +14,7 @@ export const PREWARM_PACK_MAX_BYTES = 2200;
 export interface ContextPrewarmerOptions { readonly store: SqliteStateStore; readonly workspaceRoot: string; }
 interface ExportEntry { readonly name: string; readonly sig: string; }
 const CODE_EXT_RE = /\.(?:ts|tsx|mts|js|jsx|mjs|py|go)$/i;
-const TEST_PATH_RE = /(?:^|\/)(?:tests?|__tests__|fixtures?|mocks?)\/|\.(?:test|spec)\.[^./]+$|_test\.go$|(?:^|\/)test_[^/]+\.py$/i;
+const TEST_PATH_RE = /(?:^|\/)(?:tests?|__tests__|fixtures?|mocks?|dist|node_modules|\.git)\/|\.(?:test|spec)\.[^./]+$|_test\.go$|(?:^|\/)test_[^/]+\.py$/i;
 const INACTIVE_STATUSES = new Set(['superseded', 'historical', 'archived', 'retired', 'rejected']);
 const STOP_WORDS = new Set(['src', 'lib', 'dist', 'index', 'main', 'packages', 'pkg', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'md']);
 const cleanWs = (s: string): string => s.replace(/\s+/g, ' ').trim();
@@ -145,7 +145,7 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
 
   async buildSubagentPack(input: PrewarmInput): Promise<PrewarmContextPack> {
     const root = realRootOf(input.repoRoot), budget = Math.max(0, Math.min(input.maxBytes ?? PREWARM_PACK_MAX_BYTES, PREWARM_PACK_MAX_BYTES));
-    const relTargets = [...new Set(input.targetPaths.map((p) => toRepoRel(root, p)).filter((p): p is string => Boolean(p)))];
+    const relTargets = [...new Set(input.targetPaths.map((p) => toRepoRel(root, p)).filter((p): p is string => p !== null && !/(?:^|\/)(?:dist|node_modules|\.git)\//i.test(p)))];
     let reuseCatalog = this.compileSliceReuseCatalog(input.runId);
     const neighborFiles = new Set<string>(relTargets);
     for (const rel of relTargets) for (const e of listDir(path.dirname(path.join(root, rel)))) {
@@ -165,7 +165,7 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
     }
     const tokens = [...new Set([...relTargets, input.unitId].flatMap((s) => s.split(/[^A-Za-z0-9]+/)).map((t) => t.toLowerCase()).filter((t) => t.length >= 3 && !STOP_WORDS.has(t)))].slice(0, 6);
     const seen = new Set<string>(), relevantNotes: string[] = [];
-    for (const tok of tokens) for (const n of this.#store.searchLedgerNotes(tok, undefined, 1024)) {
+    for (const tok of tokens) for (const n of this.#store.searchLedgerNotes(tok, undefined, 1024, this.#workspaceRoot)) {
       if (relevantNotes.length >= 5 || n.kind === 'shared_primitive' || n.status === 'retired' || seen.has(n.noteId)) continue;
       seen.add(n.noteId); relevantNotes.push(truncateUtf8(`[${n.kind}] ${n.scopePath}: ${cleanWs(n.title)} — ${cleanWs(n.summary)}`, 180));
     }

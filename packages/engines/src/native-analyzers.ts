@@ -3,7 +3,8 @@
  * 契约见 docs/ARCHITECTURE.md §3.3 & §4.3 与 .agents/plans/engines/design.md §4。
  */
 import { execFile, type ExecFileOptions } from 'node:child_process';
-import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { accessSync, constants, existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { AnalyzerFinding, AnalyzerReport, CancelSignal } from '@berrycode/core';
@@ -79,13 +80,20 @@ function toRelPath(repoRoot: string, raw: string): string {
   return normPath(relative(root, abs ? resolveSafePath(repoRoot, t).resolvedPath : resolve(root, normPath(t))) || '.');
 }
 
+const TSC_CLEAN_CACHE = new Map<string, string>();
+function tscCleanDigest(realRoot: string, cfg: string): string | null {
+  const h = createHash('sha256').update(cfg).update('\0');
+  const walk = (d: string): void => { for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) { if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist' || e.isSymbolicLink()) continue; const abs = join(d, e.name); if (e.isDirectory()) walk(abs); else if (e.isFile() && (TS_RE.test(e.name) || /^(?:tsconfig(?:\.[^.]+)?|package)\.json$/.test(e.name))) h.update(relative(realRoot, abs)).update('\0').update(readFileSync(abs)).update('\0'); } };
+  try { walk(cfg ? resolve(realRoot, posix.dirname(cfg)) : realRoot); return h.digest('hex'); } catch { return null; }
+}
+
 function findNearestTsconfigs(repoRoot: string, tsPaths: readonly string[]): string[] {
   const found = new Set<string>(), realRoot = realNative(repoRoot);
   for (const rel of tsPaths) for (let dir = posix.dirname(normPath(rel)), prev = ''; dir && dir !== '.' && dir !== '..' && !dir.startsWith('../') && dir !== prev; prev = dir, dir = posix.dirname(dir)) {
     const cfg = `${dir}/tsconfig.json`;
     if (existsSync(join(repoRoot, cfg))) { if (isSafeTsconfig(repoRoot, cfg)) { const d = normPath(relative(realRoot, realNative(join(repoRoot, dir)))); if (d && !d.startsWith('..')) found.add(`${d}/tsconfig.json`); } break; }
   }
-  return [...found].sort().slice(0, 4);
+  return [...found].sort();
 }
 
 export function detectNativeAnalyzers(repoRoot: string, changedPaths: readonly string[], options?: DetectAnalyzersOptions): AnalyzerCommandSpec[] {
@@ -190,18 +198,26 @@ export async function runNativeAnalyzers(
   const findings: AnalyzerFinding[] = [];
   let aborted = false;
 
-  for (const spec of specs) {
-    if (signal?.aborted) { aborted = true; break; }
+  const useCache = opts.execCommand === undefined, realRoot = realNative(repoRoot);
+  const runSpec = async (spec: AnalyzerCommandSpec): Promise<readonly [string, readonly AnalyzerFinding[], boolean]> => {
+    const cfg = spec.name === 'tsc' && spec.args[0] === '-p' ? (spec.args[1] ?? '') : '', cacheKey = useCache && spec.name === 'tsc' ? `${realRoot}\0${cfg}` : null, digest = cacheKey ? tscCleanDigest(realRoot, cfg) : null;
+    if (cacheKey && digest && TSC_CLEAN_CACHE.get(cacheKey) === digest) return [spec.name, [], false];
     const res = await execCommand({ command: spec.command, args: spec.args, cwd: repoRoot, env, timeoutMs, signal });
-    if (res.aborted || signal?.aborted) { aborted = true; break; }
-    if (!analyzersRun.includes(spec.name)) analyzersRun.push(spec.name);
-    const combined = [res.stdout, res.stderr].filter(Boolean).join('\n');
-    const parsed = parseAnalyzerOutput(spec.name, combined, repoRoot);
-    findings.push(...parsed);
-    if (res.exitCode !== 0 && !parsed.some((f) => f.severity === 'error')) {
-      const summary = combined.replace(ANSI_RE, '').split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-      findings.push({ analyzer: spec.name, severity: 'error', path: '.', message: summary || `${spec.name} exited with code ${res.exitCode}` });
+    if (res.aborted || signal?.aborted) { aborted = true; return [spec.name, [], true]; }
+    const combined = [res.stdout, res.stderr].filter(Boolean).join('\n'), parsed = parseAnalyzerOutput(spec.name, combined, repoRoot);
+    if (res.exitCode !== 0 && !parsed.some((f) => f.severity === 'error')) parsed.push({ analyzer: spec.name, severity: 'error', path: '.', message: combined.replace(ANSI_RE, '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || `${spec.name} exited with code ${res.exitCode}` });
+    if (cacheKey && digest && res.exitCode === 0 && parsed.length === 0) { if (TSC_CLEAN_CACHE.size >= 64) TSC_CLEAN_CACHE.delete(TSC_CLEAN_CACHE.keys().next().value!); TSC_CLEAN_CACHE.set(cacheKey, digest); } else if (cacheKey) TSC_CLEAN_CACHE.delete(cacheKey);
+    return [spec.name, parsed, false];
+  };
+  for (let i = 0; i < specs.length && !aborted && !signal?.aborted; ) {
+    if (specs[i]!.name === 'tsc') {
+      let j = i; while (j < specs.length && specs[j]!.name === 'tsc') j += 1;
+      const batch = specs.slice(i, j), out: (readonly [string, readonly AnalyzerFinding[], boolean] | undefined)[] = new Array(batch.length); let k = 0;
+      await Promise.all(Array.from({ length: Math.min(4, batch.length) }, async () => { while (k < batch.length && !aborted && !signal?.aborted) { const idx = k++; out[idx] = await runSpec(batch[idx]!); } }));
+      for (const r of out) { if (!r || r[2]) continue; if (!analyzersRun.includes(r[0])) analyzersRun.push(r[0]); findings.push(...r[1]); }
+      i = j; continue;
     }
+    const r = await runSpec(specs[i++]!); if (!r[2]) { if (!analyzersRun.includes(r[0])) analyzersRun.push(r[0]); findings.push(...r[1]); }
   }
 
   const activeRetired = retiredSymbols?.map((s) => s.trim()).filter(Boolean) ?? [];

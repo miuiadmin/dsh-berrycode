@@ -36,7 +36,7 @@ export interface ToolHostHooks {
   readonly runAnalyzers?: boolean;
 }
 
-interface OracleMeta { lockedTestPaths: readonly string[]; lockedClosureHashes: Readonly<Record<string, string>>; timeoutTier: TimeoutTier; redReceiptSha: string | null; runCount: number; }
+interface OracleMeta { lockedTestPaths: readonly string[]; lockedClosureHashes: Readonly<Record<string, string>>; timeoutTier: TimeoutTier; redReceiptSha: string | null; cwd?: string; runCount: number; }
 interface RunData { readonly run: RunRecord; readonly requirements: readonly RequirementRecord[]; readonly units: readonly WorkUnitRecord[]; readonly oracles: readonly OracleRecord[]; }
 interface RunContext extends RunData { readonly rootSessionId: string; readonly binding: SessionRunBinding; readonly store: SqliteStateStore; }
 interface HostMem { readonly oracleMeta: Map<string, OracleMeta>; readonly sketchReqIds: Map<string, readonly string[]>; readonly attestations: Map<string, { readonly epoch: number; readonly ok: boolean; readonly workflowId: string; readonly verdict: AssessVerdict }>; readonly ladder: Map<string, { infraRetries: number; flakeIsolations: number }>; readonly failSigs: Map<string, string>; }
@@ -97,7 +97,7 @@ async function checkHostGuards(root: string, changedPaths?: readonly string[], f
   const isGitRepo = existsSync(join(root, '.git'));
   const cp = isGitRepo ? await verifyGitControlPlane(root) : { ok: true as const };
   const dirty = isGitRepo && cp.ok ? await listDirtyPaths(root) : undefined;
-  const resolvedPaths = [...new Set(isGitRepo ? [...(dirty ? dirty.map((d) => d.path) : []), ...(changedPaths ?? [])] : (changedPaths ?? []))];
+  const resolvedPaths = [...new Set(isGitRepo ? [...(dirty ? dirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG').map((d) => d.path) : []), ...(changedPaths ?? [])] : (changedPaths ?? []))];
   const diffText = isGitRepo ? (cp.ok ? await buildHostGitDiff(root, dirty) : '') : fallbackDiff;
   return { isGitRepo, cp, changedPaths: resolvedPaths, dg: diffText.trim() ? runDiffGuard({ repoRoot: root, changedPaths: resolvedPaths, diffText }) : null, arch: runArchFitnessCheck(root, resolvedPaths), ledgerOk: store ? evaluateDebtLedger(store, root) : true };
 }
@@ -172,6 +172,13 @@ const filterClosureForProd = (hashes: Readonly<Record<string, string>>, lockedTe
   const globs = prodGlobs.map((g) => g.replace(/^(?:\.\/)+/, '')).filter(Boolean), locked = new Set(lockedTestPaths.map((p) => normalizePosixPath(p)));
   return globs.length === 0 ? { ...hashes } : Object.fromEntries(Object.entries(hashes).filter(([p]) => { const n = normalizePosixPath(p); return locked.has(n) || TEST_INFRA_RE.test(n) || !globs.some((g) => globMatches(g, n)); }));
 };
+const inferOracleCwd = (root: string, argv: readonly string[], locked: readonly string[]): string | undefined => {
+  const bin = (argv[0] ?? '').split(/[\\/]/).pop()?.toLowerCase() ?? '', marker = bin === 'go' ? 'go.mod' : bin === 'cargo' ? 'Cargo.toml' : (bin === 'python' || bin === 'python3') && argv[1] === '-m' && argv[2] === 'unittest' ? 'pyproject.toml' : null;
+  if (!marker || existsSync(join(root, marker)) || locked.length === 0) return undefined;
+  for (let d = normalizePosixPath(locked[0]!).split('/').slice(0, -1); d.length > 0; d.pop()) { const rel = d.join('/'); if (existsSync(join(root, rel, marker)) || (marker === 'pyproject.toml' && existsSync(join(root, rel, 'tests')))) return rel; }
+  return undefined;
+};
+const mergeReceipts = (a: OracleExecutionReceipt, b: OracleExecutionReceipt): OracleExecutionReceipt => ({ ...b, ok: a.ok && b.ok, exitCode: b.ok ? (a.exitCode ?? b.exitCode) : b.exitCode, durationMs: a.durationMs + b.durationMs, passedCount: a.passedCount || b.passedCount, failedCount: a.failedCount + b.failedCount, skippedCount: a.skippedCount + b.skippedCount, coveredPaths: [...new Set([...a.coveredPaths, ...b.coveredPaths])].sort(), v8DiffCoverage: b.v8DiffCoverage ?? a.v8DiffCoverage, summary: a.summary && b.summary ? `${a.summary} | ${b.summary}` : (b.summary || a.summary) });
 function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: number, prodGlobs: readonly string[] = []): { oracles: UpsertOracleInput[]; metas: [string, OracleMeta][] } {
   if (!Array.isArray(raw)) return { oracles: [], metas: [] };
   const inRepoFile = (p: string): string | null => toCanonicalBaseRelPath(root, p);
@@ -179,6 +186,7 @@ function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: numb
   for (const x of raw) {
     const o = asRec(x); const oracleId = asStr(o.oracleId); if (!oracleId) continue;
     const kind = (asStr(o.kind) || 'unit') as OracleKind; const argv = asArr(o.argv); const rawLocked = asArr(o.lockedTestPaths); const behavioral = kind === 'unit' || kind === 'integration';
+    const rawCwd = asStr(o.cwd), cwd = rawCwd ? (() => { const sc = resolveSafePath(root, rawCwd); if (!sc.insideRepo || sc.nestedSubmodule) throw new Error(`Oracle ${oracleId} cwd "${rawCwd}" escapes repository`); return normalizePosixPath(rawCwd); })() : undefined;
     const lockedTestPaths = [...new Set(rawLocked.map((lp) => {
       if (/[*?]/.test(lp)) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must not contain glob wildcards`);
       const c = inRepoFile(lp); if (c && /[*?]/.test(c)) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must not contain glob wildcards`);
@@ -189,16 +197,16 @@ function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: numb
     if (lockedTestPaths.length > 0) {
       const lockedSet = new Set(lockedTestPaths);
       for (let idx = 1; idx < argv.length; idx += 1) {
-        const tok = argv[idx]!; if (!tok || tok.startsWith('-')) continue;
-        const dcol = tok.indexOf('::'), sep = dcol >= 0 ? dcol : tok.search(/:\d+(?::\d+)?$/), cand = sep >= 0 ? tok.slice(0, sep) : tok, c = inRepoFile(cand);
+        const tok = argv[idx]!; if (!tok || tok.startsWith('-') || ((argv[idx - 1] === '-p' || argv[idx - 1] === '--pattern') && tok.includes('*'))) continue;
+        const dcol = tok.indexOf('::'), sep = dcol >= 0 ? dcol : tok.search(/:\d+(?::\d+)?$/), cand = sep >= 0 ? tok.slice(0, sep) : tok, rootC = inRepoFile(cand), c = rootC ?? (cwd ? inRepoFile(`${cwd}/${cand}`) : null);
         if (behavioral && (c || TEST_FILE_ARG_RE.test(cand)) && (!c || !lockedSet.has(c))) throw new Error(`Oracle ${oracleId} argv test path "${cand}" is not covered by lockedTestPaths`);
-        if (c && lockedSet.has(c)) canonArgv[idx] = sep >= 0 ? `${c}${tok.slice(sep)}` : c;
+        if (rootC && lockedSet.has(rootC)) canonArgv[idx] = sep >= 0 ? `${rootC}${tok.slice(sep)}` : rootC;
       }
     }
     const lockedClosureHashes = lockedTestPaths.length > 0 ? filterClosureForProd(computeTestClosureHashes(root, lockedTestPaths), lockedTestPaths, prodGlobs) : {};
     if (behavioral && Object.keys(lockedClosureHashes).length === 0) throw new Error(`Behavioral oracle ${oracleId} produced empty lockedClosureHashes`);
     const timeoutTier = (asStr(o.timeoutTier) || 'fast_30s') as TimeoutTier;
-    metas.push([`${runId}:${oracleId}`, { lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, runCount: 0 }]);
+    metas.push([`${runId}:${oracleId}`, { lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, ...(cwd ? { cwd } : {}), runCount: 0 }]);
     oracles.push({ oracleId, reqIds: asArr(o.reqIds), kind, argv: canonArgv, lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, proofStatus: 'unverified', dirtyEpoch: treeEpoch, provenEpoch: null, lastExitCode: null });
   }
   return { oracles, metas };
@@ -316,18 +324,20 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
 async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem, hooks?: ToolHostHooks): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; failedOracleId?: string; receipts: OracleExecutionReceipt[]; changedPaths: readonly string[]; isGitRepo: boolean }> {
   const { run, store, binding } = rc; const explicitPaths = Array.isArray(args.changedPaths) ? asArr(args.changedPaths) : undefined; const receipts: OracleExecutionReceipt[] = [];
   const { isGitRepo, cp, changedPaths, dg, arch } = await checkHostGuards(binding.workspaceRoot, explicitPaths, typeof args.diffText === 'string' ? args.diffText : '');
-  if (!cp.ok) return { failCode: 'CONTROL_PLANE_TAMPERED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: cp.detail ?? 'Git control plane tampered', receipts, changedPaths, isGitRepo };
-  if (dg && !dg.ok) return { failCode: 'FIREWALL_BLOCKED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: dg.findings.map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
-  if (arch.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: arch.map((f) => `${f.analyzer}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
+  const scopeDirty = unit.allowedWriteGlobs.length > 0 ? changedPaths.filter((p) => unit.allowedWriteGlobs.some((g) => globMatches(g.replace(/^(?:\.\/)+/, ''), p))) : changedPaths;
+  const unitPaths = [...new Set([...(scopeDirty.length > 0 ? scopeDirty : changedPaths), ...(explicitPaths ?? [])])];
+  if (!cp.ok) return { failCode: 'CONTROL_PLANE_TAMPERED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: cp.detail ?? 'Git control plane tampered', receipts, changedPaths: unitPaths, isGitRepo };
+  if (dg && !dg.ok) return { failCode: 'FIREWALL_BLOCKED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: dg.findings.map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts, changedPaths: unitPaths, isGitRepo };
+  if (arch.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: arch.map((f) => `${f.analyzer}@${f.path}:${f.line ?? 0} ${f.message}`).join('; '), receipts, changedPaths: unitPaths, isGitRepo };
   if (hooks?.runAnalyzers !== false) {
-    const rep = await runNativeAnalyzers(binding.workspaceRoot, changedPaths);
-    if (!rep.ok) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: rep.findings.map((f) => `${f.analyzer}: ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
+    const rep = await runNativeAnalyzers(binding.workspaceRoot, unitPaths);
+    if (!rep.ok) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: rep.findings.map((f) => `${f.analyzer}: ${f.message}`).join('; '), receipts, changedPaths: unitPaths, isGitRepo };
   }
   for (const ext of service.getAnalyzers()) {
-    const errs = (await ext.analyze(binding.workspaceRoot, changedPaths)).filter((f) => f.severity === 'error');
-    if (errs.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: errs.map((f) => `${ext.id}: ${f.message}`).join('; '), receipts, changedPaths, isGitRepo };
+    const errs = (await ext.analyze(binding.workspaceRoot, unitPaths)).filter((f) => f.severity === 'error');
+    if (errs.length > 0) return { failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: errs.map((f) => `${ext.id}: ${f.message}`).join('; '), receipts, changedPaths: unitPaths, isGitRepo };
   }
-  const verifiers = service.getVerifiers();
+  const verifiers = service.getVerifiers(), baseVerifiers = verifiers.filter((v) => v.mode !== 'chain'), chainVerifiers = verifiers.filter((v) => v.mode === 'chain');
   const dbMeta = store.getOracleMetaMap(run.runId);
   const candidateTreeDigest = asStr(args.candidateTreeDigest) || (isGitRepo ? await computeGitTreeDigest(binding.workspaceRoot) : '');
   const minCov = typeof args.minCoverage === 'number' && Number.isFinite(args.minCoverage) ? args.minCoverage : args.enforceCoverage === true ? 0.8 : null;
@@ -340,14 +350,16 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
   for (const o of readyOracles.length > 0 ? readyOracles : matchingOracles) {
     const key = `${run.runId}:${o.oracleId}`;
     const dbm = dbMeta.get(o.oracleId); const memm = mem.oracleMeta.get(key);
-    const meta: OracleMeta = dbm ? { ...dbm, runCount: memm?.runCount ?? 0 } : (memm ?? { lockedTestPaths: [], lockedClosureHashes: {}, timeoutTier: 'fast_30s' as TimeoutTier, redReceiptSha: null, runCount: 0 });
+    const meta: OracleMeta = dbm ? { ...dbm, ...(memm?.cwd ? { cwd: memm.cwd } : {}), runCount: memm?.runCount ?? 0 } : (memm ?? { lockedTestPaths: [], lockedClosureHashes: {}, timeoutTier: 'fast_30s' as TimeoutTier, redReceiptSha: null, runCount: 0 });
     const canonDrafts = o.provenEpoch === null && baseFiles !== null && meta.lockedTestPaths.length > 0 ? meta.lockedTestPaths.map((p) => toCanonicalBaseRelPath(binding.workspaceRoot, p)) : [];
     const draftSet = canonDrafts.length > 0 && canonDrafts.every((c): c is string => c !== null && !/[*?]/.test(c) && !baseFiles!.has(c)) ? new Set(canonDrafts as string[]) : null;
     const activeClosureHashes = draftSet ? { ...filterClosureForProd(computeTestClosureHashes(binding.workspaceRoot, [...draftSet]), [...draftSet], prodGlobs), ...Object.fromEntries(Object.entries(meta.lockedClosureHashes).filter(([k]) => !draftSet.has(normalizePosixPath(k)))) } : meta.lockedClosureHashes;
     mem.oracleMeta.set(key, meta);
-    const input: InPlaceOracleInput = { repoRoot: binding.workspaceRoot, oracleId: o.oracleId, kind: o.kind, argv: o.argv, timeoutTier: meta.timeoutTier, lockedClosureHashes: activeClosureHashes, candidateTreeDigest };
-    let receipt = verifiers.length > 0 ? await verifiers[0]!.verify(input) : await runOracleInPlace(input);
-    for (let i = 1; i < verifiers.length && receipt.ok; i += 1) receipt = await verifiers[i]!.verify(input);
+    const oracleCwd = meta.cwd ?? (baseVerifiers.length === 0 ? inferOracleCwd(binding.workspaceRoot, o.argv, meta.lockedTestPaths) : undefined);
+    const input: InPlaceOracleInput = { repoRoot: binding.workspaceRoot, ...(oracleCwd ? { cwd: oracleCwd } : {}), oracleId: o.oracleId, kind: o.kind, argv: o.argv, timeoutTier: meta.timeoutTier, lockedClosureHashes: activeClosureHashes, candidateTreeDigest };
+    let receipt = baseVerifiers.length > 0 ? await baseVerifiers[0]!.verify(input) : await runOracleInPlace(input);
+    for (let i = 1; i < baseVerifiers.length && receipt.ok; i += 1) receipt = mergeReceipts(receipt, await baseVerifiers[i]!.verify(input));
+    for (let i = 0; i < chainVerifiers.length && receipt.ok; i += 1) receipt = mergeReceipts(receipt, await chainVerifiers[i]!.verify(input));
     receipts.push(receipt); const firstRun = meta.runCount === 0; meta.runCount += 1;
     const covLow = receipt.ok && minCov !== null && receipt.v8DiffCoverage !== null && receipt.v8DiffCoverage < minCov;
     if (receipt.ok && !covLow) {
@@ -360,8 +372,8 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
     const failSummary = covLow ? `Rung 4 coverage ${(receipt.v8DiffCoverage! * 100).toFixed(1)}% < ${(minCov! * 100).toFixed(1)}% threshold (${o.oracleId})` : receipt.summary;
     let failCat: FailureCategory = covLow ? 'DETERMINISTIC_CODE_DEFECT' : (receipt.failureCategory ?? 'DETERMINISTIC_CODE_DEFECT');
     const failCode: BerryErrorCode = covLow ? 'ORACLE_FAILED' : (receipt.errorCode ?? 'ORACLE_FAILED');
-    if (!covLow && verifiers.length === 0 && failCode === 'ORACLE_FAILED' && failCat !== 'ENV_INFRA' && args.enableFlakyProbes !== false && o.argv.length > 0 && existsSync(binding.workspaceRoot) && (args.checkFlaky === true || failCat === 'SUSPECTED_FLAKE')) {
-      const touches = args.touchesChangedSurface === true || (changedPaths.length > 0 && changedPaths.some((p) => receipt.coveredPaths.includes(p) || meta.lockedTestPaths.includes(p)));
+    if (!covLow && baseVerifiers.length === 0 && failCode === 'ORACLE_FAILED' && failCat !== 'ENV_INFRA' && args.enableFlakyProbes !== false && o.argv.length > 0 && existsSync(binding.workspaceRoot) && (args.checkFlaky === true || failCat === 'SUSPECTED_FLAKE')) {
+      const touches = args.touchesChangedSurface === true || (unitPaths.length > 0 && unitPaths.some((p) => receipt.coveredPaths.includes(p) || meta.lockedTestPaths.includes(p)));
       const probe = await runFlakyProbes({ oracleInput: input, touchesChangedSurface: touches, initialReceipt: receipt });
       failCat = probe.category; receipts.push(...probe.receipts);
     }
@@ -370,9 +382,9 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
     }
     store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: meta.lockedClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, proofStatus: 'failed', lastExitCode: receipt.exitCode, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: failSummary }]);
     logEv(store, run.runId, 'verification', { oracleId: o.oracleId, ok: false, errorCode: failCode, failureCategory: failCat, redReceiptSha: meta.redReceiptSha, ...(covLow ? { v8DiffCoverage: receipt.v8DiffCoverage, minCoverage: minCov } : {}) }, unit.unitId);
-    return { failCode, failCat, failDetail: failSummary, failedOracleId: o.oracleId, receipts, changedPaths, isGitRepo };
+    return { failCode, failCat, failDetail: failSummary, failedOracleId: o.oracleId, receipts, changedPaths: unitPaths, isGitRepo };
   }
-  return { failCode: null, failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: '', receipts, changedPaths, isGitRepo };
+  return { failCode: null, failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: '', receipts, changedPaths: unitPaths, isGitRepo };
 }
 
 async function handleStep(args: Record<string, unknown>, exec: DshToolExecution, rc: RunContext, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, mem: HostMem, hooks?: ToolHostHooks): Promise<DshToolResult> {
@@ -516,7 +528,7 @@ function handleRecall(args: Record<string, unknown>, rc: RunContext, state: Berr
   if (action === 'search') {
     const query = asStr(args.query); const scopePath = asStr(args.scopePath) || undefined;
     const limitBytes = Math.min(typeof args.maxBytes === 'number' && args.maxBytes > 0 ? Math.floor(args.maxBytes) : RECALL_CAP, RECALL_CAP);
-    return okRes({ action, query, limitBytes, notes: store.searchLedgerNotes(query, scopePath, limitBytes) });
+    return okRes({ action, query, limitBytes, notes: store.searchLedgerNotes(query, scopePath, limitBytes, binding.workspaceRoot) });
   }
   if (action === 'record_debt') {
     const scopePath = asStr(args.scopePath); const title = asStr(args.title); const summary = asStr(args.summary).slice(0, 400);
@@ -551,7 +563,7 @@ const BOOL = { type: 'boolean' } as const;
 const STR_ARR = { type: 'array', items: STR } as const;
 const REQ_ARR = { type: 'array', items: { type: 'object', properties: { reqId: STR, kind: { type: 'string', enum: ['REQ', 'EDGE', 'NG', 'AMD', 'CLAR'] }, statement: STR, revisionIntroduced: NUM, forbiddenGlobs: STR_ARR }, required: ['reqId', 'statement'], additionalProperties: true } } as const;
 const UNIT_ARR = { type: 'array', items: { type: 'object', properties: { unitId: STR, parentId: STR, kind: { type: 'string', enum: ['slice', 'task'] }, seq: NUM, wave: NUM, isSketch: BOOL, title: STR, scopeSummary: STR, reqIds: STR_ARR, dependsOn: STR_ARR, allowedWriteGlobs: STR_ARR }, required: ['unitId'], additionalProperties: true } } as const;
-const ORACLE_ARR = { type: 'array', items: { type: 'object', properties: { oracleId: STR, reqIds: STR_ARR, kind: { type: 'string', enum: ['unit', 'integration', 'static', 'nongoal_guard', 'cross_exam'] }, argv: STR_ARR, lockedTestPaths: STR_ARR, timeoutTier: { type: 'string', enum: ['fast_30s', 'integration_300s', 'heavy_600s'] } }, required: ['oracleId'], additionalProperties: true } } as const;
+const ORACLE_ARR = { type: 'array', items: { type: 'object', properties: { oracleId: STR, reqIds: STR_ARR, kind: { type: 'string', enum: ['unit', 'integration', 'static', 'nongoal_guard', 'cross_exam'] }, argv: STR_ARR, cwd: STR, lockedTestPaths: STR_ARR, timeoutTier: { type: 'string', enum: ['fast_30s', 'integration_300s', 'heavy_600s'] } }, required: ['oracleId'], additionalProperties: true } } as const;
 const PLAN_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] }, sliceId: STR, reqs: REQ_ARR, units: UNIT_ARR, oracles: ORACLE_ARR, items: { type: 'array', items: { type: 'object', properties: { reqId: STR, statement: STR }, additionalProperties: true } }, tasks: UNIT_ARR, reqIds: STR_ARR, newObjective: STR, supersededReqIds: STR_ARR, addedReqs: REQ_ARR, impactedUnitIds: STR_ARR }, additionalProperties: true };
 const STEP_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] }, unitId: STR, summary: STR, checkpoint: STR, scopePath: STR, title: STR, finalSummary: STR, changedPaths: STR_ARR, commitSha: STR, hasDiff: BOOL, checkFlaky: BOOL, enableFlakyProbes: BOOL, diffText: STR, candidateTreeDigest: STR, minCoverage: NUM, enforceCoverage: BOOL }, additionalProperties: true };
 const RECALL_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['search', 'record_debt', 'retire_debt'] }, query: STR, scopePath: STR, maxBytes: NUM, noteId: STR, title: STR, summary: STR, ceiling: STR, dueAt: NUM, maxFileLoc: NUM, upgradePlan: STR }, additionalProperties: true };

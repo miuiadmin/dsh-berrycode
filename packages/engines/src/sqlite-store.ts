@@ -9,7 +9,7 @@ import { CODE_SCHEMA_VERSION, runSqliteMigrations, SchemaVersionTooNewError } fr
 
 export interface ExternalDbPath { readonly dir: string; readonly dbPath: string; readonly repoHash: string; }
 export interface DepIndexEntry { readonly repoPath: string; readonly fileSha256: string; }
-export interface SqliteStateStoreOptions { readonly dbPath?: string; readonly gitCommonDir?: string; readonly dshHome?: string; readonly readOnly?: boolean; readonly isPidAlive?: (pid: number) => boolean; readonly now?: () => number; }
+export interface SqliteStateStoreOptions { readonly dbPath?: string; readonly gitCommonDir?: string; readonly dshHome?: string; readonly workspaceRoot?: string; readonly readOnly?: boolean; readonly isPidAlive?: (pid: number) => boolean; readonly now?: () => number; }
 export interface CreateRunInput { readonly runId: string; readonly workspaceRoot: string; readonly ownerSessionId: string; readonly ownerPid: number; readonly leaseMs: number; readonly tier: 2 | 3; readonly state?: Exclude<RunState, 'IDLE'>; readonly originalObjective: string; readonly currentObjective?: string; readonly baseCommitSha: string; readonly maxBudgetUsd?: number | null; readonly maxHours?: number | null; readonly isPidAlive?: (pid: number) => boolean; }
 export interface UpsertRequirementInput extends RequirementRecord { readonly supersededBy?: string | null; }
 export interface UpsertUnitInput extends WorkUnitRecord { readonly scopeSummary?: string; readonly revisionBound?: number; readonly lastFailureSig?: string | null; readonly lastBlockingCount?: number | null; }
@@ -62,11 +62,13 @@ export class SqliteStateStore implements StateStorePort {
   readonly #isPidAlive: (pid: number) => boolean;
   readonly #now: () => number;
   readonly #readOnly: boolean;
+  readonly #workspaces: Set<string>;
   #sentinel: SentinelTriple;
   #inTx = false;
 
-  private constructor(db: DatabaseSync, dbPath: string, isPidAlive: (pid: number) => boolean, now: () => number, readOnly = false) {
+  private constructor(db: DatabaseSync, dbPath: string, isPidAlive: (pid: number) => boolean, now: () => number, readOnly = false, workspaceRoot?: string) {
     this.#db = db; this.dbPath = dbPath; this.#isPidAlive = isPidAlive; this.#now = now; this.#readOnly = readOnly;
+    this.#workspaces = new Set(workspaceRoot ? [workspaceRoot] : []);
     this.#sentinel = this.#captureSentinel();
   }
 
@@ -84,7 +86,7 @@ export class SqliteStateStore implements StateStorePort {
         const uv = Number((db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined)?.user_version ?? 0);
         if (uv > CODE_SCHEMA_VERSION) throw new SchemaVersionTooNewError(uv, CODE_SCHEMA_VERSION);
         db.exec('BEGIN;');
-        return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()), true);
+        return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()), true, options.workspaceRoot);
       } catch (err) { db.close(); throw err; }
     }
     if (dir !== null) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
@@ -92,35 +94,30 @@ export class SqliteStateStore implements StateStorePort {
     try {
       runSqliteMigrations(db, { dbPath });
       if (dir !== null) { chmodSync(dir, 0o700); chmodSync(dbPath, 0o600); }
-      return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()));
+      return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()), false, options.workspaceRoot);
     } catch (err) { db.close(); throw err; }
   }
   close(): void { if (this.#readOnly) { try { this.#db.exec('ROLLBACK;'); } catch { /* ignore */ } } try { this.#db.close(); } catch { /* already closed */ } }
+  addWorkspaceScope(workspaceRoot: string): void { if (workspaceRoot && this.#workspaces.size > 0 && !this.#workspaces.has(workspaceRoot)) { this.verifyBeforeWrite(); this.#workspaces.add(workspaceRoot); this.#sentinel = this.#captureSentinel(); } }
 
   #captureSentinel(): SentinelTriple {
-    const critical = {
-      runs: this.#db.prepare('SELECT * FROM runs ORDER BY run_id').all(),
-      requirements: this.#db.prepare('SELECT * FROM requirements ORDER BY req_id').all(),
-      work_units: this.#db.prepare('SELECT * FROM work_units ORDER BY unit_id').all(),
-      oracles: this.#db.prepare('SELECT * FROM oracles ORDER BY oracle_id').all(),
-      dep_index: this.#db.prepare('SELECT * FROM dep_index ORDER BY source_kind,source_id,repo_path').all(),
-      ledger_notes: this.#db.prepare('SELECT * FROM ledger_notes ORDER BY note_id').all(),
-      eventHeads: this.#db.prepare('SELECT e.run_id,e.seq,e.event_hash FROM events e INNER JOIN (SELECT run_id,MAX(seq) AS max_seq FROM events GROUP BY run_id) m ON e.run_id=m.run_id AND e.seq=m.max_seq ORDER BY e.run_id').all(),
-    };
-    const ino = this.dbPath === ':memory:' ? 0 : statSync(this.dbPath).ino;
-    const dv = this.#db.prepare('PRAGMA data_version').get() as { data_version?: unknown } | undefined;
+    const ws = [...this.#workspaces].sort(), sc = ws.length > 0, ph = ws.map(() => '?').join(','), rs = `WHERE run_id IN (SELECT run_id FROM runs WHERE workspace_root IN (${ph}))`;
+    const q = (sql: string): unknown[] => (sc ? this.#db.prepare(sql).all(...ws) : this.#db.prepare(sql).all());
+    const critical = { runs: q(`SELECT * FROM runs${sc ? ` WHERE workspace_root IN (${ph})` : ''} ORDER BY run_id`), requirements: q(`SELECT * FROM requirements${sc ? ` ${rs}` : ''} ORDER BY req_id`), work_units: q(`SELECT * FROM work_units${sc ? ` ${rs}` : ''} ORDER BY unit_id`), oracles: q(`SELECT * FROM oracles${sc ? ` ${rs}` : ''} ORDER BY oracle_id`), dep_index: q(`SELECT * FROM dep_index${sc ? ` ${rs}` : ''} ORDER BY source_kind,source_id,repo_path`), ledger_notes: q(`SELECT * FROM ledger_notes${sc ? ` WHERE workspace_root IN (${ph})` : ''} ORDER BY note_id`), events: q(sc ? `SELECT seq,run_id,unit_id,kind,event_hash,payload_json FROM events ${rs} ORDER BY seq` : 'SELECT e.run_id,e.seq,e.event_hash FROM events e INNER JOIN (SELECT run_id,MAX(seq) AS max_seq FROM events GROUP BY run_id) m ON e.run_id=m.run_id AND e.seq=m.max_seq ORDER BY e.run_id') };
+    const ino = this.dbPath === ':memory:' ? 0 : statSync(this.dbPath).ino, dv = this.#db.prepare('PRAGMA data_version').get() as { data_version?: unknown } | undefined;
     return { ino, dataVersion: Number(dv?.data_version ?? 0), criticalTableSha256: createHash('sha256').update(JSON.stringify(critical)).digest('hex') };
   }
-  assertIntegritySentinel(): IntegritySentinelResult {
+  #evalSentinel(): { readonly ok: true; readonly cur: SentinelTriple } | { readonly ok: false; readonly code: 'CONTROL_PLANE_TAMPERED'; readonly detail: string } {
     let cur: SentinelTriple;
     try { cur = this.#captureSentinel(); } catch (err) { return { ok: false, code: 'CONTROL_PLANE_TAMPERED', detail: `Unable to inspect state DB: ${err instanceof Error ? err.message : String(err)}` }; }
-    const diffs: string[] = [];
+    const diffs: string[] = [], shaChanged = cur.criticalTableSha256 !== this.#sentinel.criticalTableSha256;
     if (cur.ino !== this.#sentinel.ino) diffs.push(`ino ${this.#sentinel.ino}->${cur.ino}`);
-    if (cur.dataVersion !== this.#sentinel.dataVersion) diffs.push(`data_version ${this.#sentinel.dataVersion}->${cur.dataVersion}`);
-    if (cur.criticalTableSha256 !== this.#sentinel.criticalTableSha256) diffs.push('criticalTableSha256 mismatch');
-    return diffs.length === 0 ? { ok: true } : { ok: false, code: 'CONTROL_PLANE_TAMPERED', detail: `Control-plane tamper detected: ${diffs.join(', ')}` };
+    if (cur.dataVersion !== this.#sentinel.dataVersion && (this.#workspaces.size === 0 || shaChanged)) diffs.push(`data_version ${this.#sentinel.dataVersion}->${cur.dataVersion}`);
+    if (shaChanged) diffs.push('criticalTableSha256 mismatch');
+    return diffs.length === 0 ? { ok: true, cur } : { ok: false, code: 'CONTROL_PLANE_TAMPERED', detail: `Control-plane tamper detected: ${diffs.join(', ')}` };
   }
-  verifyBeforeWrite(): void { const check = this.assertIntegritySentinel(); if (!check.ok) throw new ControlPlaneTamperedError(check.detail); }
+  assertIntegritySentinel(): IntegritySentinelResult { const r = this.#evalSentinel(); return r.ok ? { ok: true } : r; }
+  verifyBeforeWrite(): void { const r = this.#evalSentinel(); if (!r.ok) throw new ControlPlaneTamperedError(r.detail); }
 
   #createTx(): StateTx {
     const db = this.#db; const now = this.#now;
@@ -152,11 +149,12 @@ export class SqliteStateStore implements StateStorePort {
     this.#db.exec('BEGIN IMMEDIATE;');
     this.#inTx = true;
     try {
-      this.verifyBeforeWrite();
+      const pre = this.#evalSentinel();
+      if (!pre.ok) throw new ControlPlaneTamperedError(pre.detail);
       const result = fn(this.#createTx());
       if (isThenable(result)) { Promise.resolve(result).then(undefined, () => undefined); throw new Error('runInShortTx callback must be synchronous; Promises/thenables are forbidden'); }
       const nextSentinel = this.#captureSentinel();
-      if (nextSentinel.ino !== this.#sentinel.ino || nextSentinel.dataVersion !== this.#sentinel.dataVersion) throw new ControlPlaneTamperedError('Control-plane changed during transaction');
+      if (nextSentinel.ino !== pre.cur.ino || nextSentinel.dataVersion !== pre.cur.dataVersion) throw new ControlPlaneTamperedError('Control-plane changed during transaction');
       this.#db.exec('COMMIT;');
       this.#sentinel = nextSentinel;
       return result;
@@ -250,11 +248,12 @@ export class SqliteStateStore implements StateStorePort {
     });
   }
 
-  searchLedgerNotes(query: string, scopePath?: string, limitBytes = 2048): readonly LedgerNote[] {
+  searchLedgerNotes(query: string, scopePath?: string, limitBytes = 2048, workspaceRoot?: string): readonly LedgerNote[] {
     if (!this.#inTx) this.verifyBeforeWrite();
     const safeQuery = limitBytes > 0 ? sanitizeFtsQuery(query) : null;
     if (!safeQuery) return [];
-    const rows = this.#db.prepare('SELECT n.* FROM ledger_notes_fts f INNER JOIN ledger_notes n ON n.rowid=f.rowid WHERE ledger_notes_fts MATCH ? ORDER BY bm25(ledger_notes_fts),n.updated_at DESC,n.note_id ASC').all(safeQuery) as Row[];
+    const sql = `SELECT n.* FROM ledger_notes_fts f INNER JOIN ledger_notes n ON n.rowid=f.rowid WHERE ledger_notes_fts MATCH ?${workspaceRoot !== undefined ? ' AND n.workspace_root=?' : ''} ORDER BY bm25(ledger_notes_fts),n.updated_at DESC,n.note_id ASC`;
+    const rows = (workspaceRoot !== undefined ? this.#db.prepare(sql).all(safeQuery, workspaceRoot) : this.#db.prepare(sql).all(safeQuery)) as Row[];
     const out: LedgerNote[] = [];
     let used = 0;
     for (const row of rows) {

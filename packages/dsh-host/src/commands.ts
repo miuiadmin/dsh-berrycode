@@ -85,8 +85,10 @@ async function getStore(ws: string, state: BerrycodeRuntimeState, config: DshPlu
   if (existing) return existing;
   const gitRes = await execHardenedGit(ws, ['rev-parse', '--git-common-dir']);
   const gitCommonDir = gitRes.exitCode === 0 && gitRes.stdout.trim() ? resolve(ws, gitRes.stdout.trim()) : resolve(ws);
-  if (!createIfMissing && !existsSync(resolveExternalDbPath(gitCommonDir, config?.dshHome).dbPath)) return null;
-  const store = SqliteStateStore.open({ gitCommonDir, ...(config?.dshHome ? { dshHome: config.dshHome } : {}) });
+  const { dbPath } = resolveExternalDbPath(gitCommonDir, config?.dshHome);
+  for (const s of state.stores.values()) if (s.dbPath === dbPath) { s.addWorkspaceScope(ws); state.stores.set(ws, s); return s; }
+  if (!createIfMissing && !existsSync(dbPath)) return null;
+  const store = SqliteStateStore.open({ gitCommonDir, workspaceRoot: ws, ...(config?.dshHome ? { dshHome: config.dshHome } : {}) });
   state.stores.set(ws, store);
   return store;
 }
@@ -240,7 +242,7 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
   }
   if (parsed.kind === 'pause' || parsed.kind === 'cancel' || parsed.kind === 'abort') {
     let clean = true;
-    if (parsed.kind === 'cancel') { try { clean = (await listDirtyPaths(ws)).length === 0; } catch { clean = true; } }
+    if (parsed.kind === 'cancel') { try { clean = (await listDirtyPaths(ws)).every((d) => d.status === '!'); } catch { clean = true; } }
     const ev: RunEvent = parsed.kind === 'pause' ? pauseEventFor(run.state, 'HUMAN_PAUSE') : { type: parsed.kind };
     const tr = applyFsmTransition(store, run.runId, ev, clean, parsed.kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {});
     if (!tr.ok) return fail(tr.code, tr.reason);

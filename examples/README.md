@@ -1,26 +1,31 @@
 # `dsh-berrycode` 可运行示例目录
 
-本目录收录 `dsh-berrycode` 全部 12 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo 到生产级熔断门禁的完整闭环。
+本目录收录 `dsh-berrycode` 全部 15 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
 
 ## 快速开始
 
-在仓库根目录执行构建并一键串联运行全部 12 个示例（需 `Node >= 22.19.0`，全量耗时约 15 秒，零仓库污染）：
+在仓库根目录执行构建并一键串联运行全部 15 个示例（需 `Node >= 22.19.0`，零仓库污染）：
 
 ```bash
 pnpm run build && pnpm run demo:all
 ```
 
-如需单独运行某个示例或执行其对应的 Vitest 回归测试，可使用以下命令：
+如需单独运行某个示例、三大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
 
 ```bash
 # 运行单个端到端示例（若尚未构建，脚本会自动补构所需 Bundle）
 node examples/run-demo.mjs
 
+# 单独运行三大规模化大型项目示例
+pnpm run demo:saas
+pnpm run demo:microservices
+pnpm run demo:legacy
+
 # 运行单个示例对应的 Vitest 回归套件
 pnpm vitest run evals/demo-script.test.ts
 ```
 
-## 12 个示例索引
+## 15 个示例索引
 
 下表按 [package.json](../package.json) 的 `demo:all` 执行顺序排列，每一项均附脚本相对路径、覆盖档位与架构层、核心验证能力及对应的回归测试文件：
 
@@ -38,10 +43,13 @@ pnpm vitest run evals/demo-script.test.ts
 | 10 | [run-full-lifecycle-t0-to-t3-demo.mjs](./run-full-lifecycle-t0-to-t3-demo.mjs) | `T0 → T3` / `L0–L3` 全栈 | 同仓按序走完四档渐进生命周期：`T0` Ghost Chat（0 B、0 工具、0 数据库落盘且钩子延迟 < 1 ms）、`T1` Silent Fast-Path（静默小改并拦截 R1 `.env` 与 R3 `curl \| sh`）、`T2` Deep-Track（2 工具与 ≤ 260 B 胶囊）及 `T3` UltraCode（3 工具、预研澄清、V8 覆盖率、A1 与 P1–P4 结案及 CLI `export --curia` 严格校验）。 | [t0-to-t3-demo.test.ts](../evals/t0-to-t3-demo.test.ts) |
 | 11 | [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) | `T2` / `L0–L2` + `L3b` 多语言 | 四语言多语种 Monorepo（JS/TS、Python 3、Go 与 Rust）统一 `T2` 闭环，验证原生测试执行与机器报告解析（`node --test`、`unittest` / `junit-xml`、`go test -json`、`cargo test --message-format=json` 与 0 用例拒收）、统一结案，以及编译态 CLI `check` 与 `export --json`。 | [polyglot-demo.test.ts](../evals/polyglot-demo.test.ts) |
 | 12 | [run-ci-pipeline-and-budget-demo.mjs](./run-ci-pipeline-and-budget-demo.mjs) | `T3` / `L0–L2` + `L3b` 门禁 | 债项上限与逾期 `upgrade_due` 门禁、美元与墙钟预算熔断器（`BUDGET_EXCEEDED` / `HOURS_EXCEEDED`）、重复缺口自愈上限熔断（`REMEDIATION_LIMIT_REACHED`）经人工 `/berry amend` 救援恢复，以及编译态 CLI 五命令生产门禁（`check`、`status`、`debt`、`export --curia`、`selftest`）。 | [breakers-demo.test.ts](../evals/breakers-demo.test.ts) |
+| 13 | [run-enterprise-saas-monorepo-demo.mjs](./run-enterprise-saas-monorepo-demo.mjs) | `T3` / `L0–L3` 6 包 SaaS | 6 包 400+ 文件企业级 TS/TSX Monorepo（`kernel`、`auth`、`billing`、`analytics`、`api-server`、`web-dashboard`）：无根 `tsconfig` 逐包 `tsc`、`TSX` 反注水零误报、6 层架构清单门禁、真实 Workspace Vitest、延迟跨包集成、3 Slice 渐进细化与嵌套子目录 CLI 锚定。 | [enterprise-saas-monorepo-demo.test.ts](../evals/enterprise-saas-monorepo-demo.test.ts) |
+| 14 | [run-distributed-microservices-demo.mjs](./run-distributed-microservices-demo.mjs) | `T3` / 全 4 插件 + 5 服务 | 5 服务多语言分布式微服务平台（Go、TS 网关、TS 通知、Python、Rust）同宿主挂载全部 4 插件（`dsh-berrycode` + `parallel` + `mutator` + `cockpit`）：双并行 worktree 槽位、Rung 5 变异击杀、Non-Goal `infra/k8s/` 物理回滚与 `SIGKILL` 冷恢复闭环。 | [distributed-microservices-demo.test.ts](../evals/distributed-microservices-demo.test.ts) |
+| 15 | [run-legacy-migration-and-scale-demo.mjs](./run-legacy-migration-and-scale-demo.mjs) | `T3` / 1,200 文件 + Worktree | 1,200 文件 8 层深树遗留单体绞杀迁移与关联 `git worktree` 并行热修：O(dirty) 规模压测、绿地草稿测试首绿锁定与存量测试零秒锁死、2 探针 Flaky 隔离、`maxFileLoc` 债项门禁、`C5_DEADLOCK` 熔断与双工作树共享控制面零串染。 | [legacy-migration-and-scale-demo.test.ts](../evals/legacy-migration-and-scale-demo.test.ts) |
 
 ## 隔离与零污染保证
 
-所有 12 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
+所有 15 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
 
 多语言示例 [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) 会自动探测本机 `python3`、`go` 与 `cargo` 工具链：存在时执行真实命令并将 `CARGO_TARGET_DIR` 指向临时沙箱内目录，缺失时自动降级到确定性 `parseMachineReport` 校验或沙箱内隔离 `cargo` 垫片，因此无额外外部环境依赖即可在任意 `Node >= 22.19.0` 机器上稳定通过。
 

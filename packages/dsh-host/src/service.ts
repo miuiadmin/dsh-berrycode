@@ -101,7 +101,7 @@ export class BerrycodeRuntimeState {
   resolveRootSession(sessionId: string): string { return this.#walkRoot(sessionId, false); }
 
   /** 关闭并清空所有已打开的仓外 SQLite 句柄。 */
-  disposeAllStores(): void { for (const s of this.stores.values()) { try { s.close(); } catch { /* closed */ } } this.stores.clear(); }
+  disposeAllStores(): void { for (const s of new Set(this.stores.values())) { try { s.close(); } catch { /* closed */ } } this.stores.clear(); }
 }
 
 function registerById<T extends { readonly id: string }>(map: Map<string, T>, ext: T): () => void { map.set(ext.id, ext); return () => { if (map.get(ext.id) === ext) map.delete(ext.id); }; }

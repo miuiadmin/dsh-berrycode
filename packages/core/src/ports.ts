@@ -43,7 +43,7 @@ export interface StateStorePort {
   getActiveRun(workspaceRoot: string): RunRecord | null;
   reconcileAmendment(input: AmendmentReconcileInput): AmendmentReconcileResult;
   invalidateOraclesByPaths(runId: string, changedPaths: readonly string[]): readonly string[];
-  searchLedgerNotes(query: string, scopePath?: string, limitBytes?: number): readonly LedgerNote[];
+  searchLedgerNotes(query: string, scopePath?: string, limitBytes?: number, workspaceRoot?: string): readonly LedgerNote[];
 }
 
 export type GitControlPlaneCheck = { readonly ok: true; readonly digest: string } | { readonly ok: false; readonly detail: string };
@@ -84,7 +84,7 @@ export interface DiffGuardReport { readonly ok: boolean; readonly durationMs: nu
 export interface AnalyzerFinding { readonly analyzer: string; readonly severity: 'error' | 'warn'; readonly path: string; readonly line?: number; readonly message: string; }
 export interface AnalyzerReport { readonly ok: boolean; readonly analyzersRun: readonly string[]; readonly durationMs: number; readonly findings: readonly AnalyzerFinding[]; }
 export interface InPlaceOracleInput {
-  readonly repoRoot: string; readonly oracleId: string; readonly kind: OracleKind; readonly argv: readonly string[];
+  readonly repoRoot: string; readonly cwd?: string; readonly oracleId: string; readonly kind: OracleKind; readonly argv: readonly string[];
   readonly timeoutTier: TimeoutTier; readonly lockedClosureHashes: Readonly<Record<string, string>>; readonly candidateTreeDigest: string;
 }
 export interface OracleExecutionReceipt {
@@ -106,7 +106,7 @@ export interface ContextPrewarmerPort {
 }
 
 export interface BerrycodeGuardExt { readonly id: string; evaluate(intent: WriteIntent): Promise<FirewallDecision> | FirewallDecision; }
-export interface BerrycodeVerifierExt { readonly id: string; verify(input: InPlaceOracleInput, signal?: CancelSignal): Promise<OracleExecutionReceipt>; }
+export interface BerrycodeVerifierExt { readonly id: string; readonly mode?: 'chain' | 'replace'; verify(input: InPlaceOracleInput, signal?: CancelSignal): Promise<OracleExecutionReceipt>; }
 export interface BerrycodeAnalyzerExt { readonly id: string; analyze(repoRoot: string, changedPaths: readonly string[], signal?: CancelSignal): Promise<readonly AnalyzerFinding[]>; }
 export interface RunProjectionSummary {
   readonly runId: string; readonly tier: RunTier; readonly state: RunState; readonly outcome: RunOutcome;

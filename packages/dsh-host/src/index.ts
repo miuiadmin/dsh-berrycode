@@ -215,7 +215,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const isGit = existsSync(join(workspaceRoot, '.git'));
         const dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
         const diffText = isGit ? await buildHostGitDiff(workspaceRoot, dirty) : '';
-        const changedPaths = dirty.map((d) => d.path);
+        const changedPaths = dirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG').map((d) => d.path);
         const dg = runDiffGuard({ repoRoot: workspaceRoot, changedPaths, diffText });
         const na = await runNativeAnalyzers(workspaceRoot, changedPaths);
         const findings = [

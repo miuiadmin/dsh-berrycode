@@ -113,10 +113,12 @@ async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
 
 async function cmdDebt(cwd: string, args: readonly string[], dshHome?: string): Promise<CliResult> {
   const query = args.join(' ').trim();
-  const res = await withExistingStore(cwd, dshHome, ({ store }) => {
-    const seen = new Map<string, LedgerNote>();
-    for (const n of store.searchLedgerNotes(query || 'debt', undefined, 16_384)) if (n.kind === 'debt' && n.status !== 'retired') seen.set(n.noteId, n);
-    if (!query) for (const n of store.listLedgerNotes(undefined, 'debt')) if (n.status !== 'retired' && !seen.has(n.noteId)) seen.set(n.noteId, n);
+  const res = await withExistingStore(cwd, dshHome, ({ repoRoot, store }) => {
+    const real = safeReal(repoRoot), seen = new Map<string, LedgerNote>();
+    for (const ws of [...new Set([repoRoot, resolve(cwd), real, ...store.listRuns().map((r) => r.workspaceRoot)].filter((w) => safeReal(w) === real))]) {
+      for (const n of store.searchLedgerNotes(query || 'debt', undefined, 16_384, ws)) if (n.kind === 'debt' && n.status !== 'retired') seen.set(n.noteId, n);
+      if (!query) for (const n of store.listLedgerNotes(ws, 'debt')) if (n.status !== 'retired' && !seen.has(n.noteId)) seen.set(n.noteId, n);
+    }
     return [...seen.values()];
   });
   if (res.status === 'tampered') return fail(`CONTROL_PLANE_TAMPERED: ${res.detail}`);

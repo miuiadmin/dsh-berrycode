@@ -260,7 +260,7 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
   if (!att.ok) { logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: false, errorCode: att.errorCode, detail: att.detail, epoch: run.workspaceTreeEpoch }); return fail(exec.mode, escalated, exec.workflowId, att.errorCode, att.detail, att.envelope); }
   const mem = getHostMem(deps.state); const remTasks = report.remediationTasks ?? []; const maxRounds = deps.maxRemediationRounds ?? 3;
   if (att.verdict === 'REMEDIATION_REQUIRED') {
-    if (input.checkpoint === 'amendment' && run.state === 'SCOPING') {
+    if ((input.checkpoint === 'amendment' && run.state === 'SCOPING') || (input.checkpoint === 'recovery' && report.verdict === 'CONTINUE' && remTasks.length === 0 && units.some((u) => u.status === 'pending' || u.status === 'in_progress' || u.status === 'verifying'))) {
       store.updateRunFields(run.runId, { lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: 'REMEDIATION_REQUIRED', lastAssessWorkflowId: exec.workflowId });
       logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: 'REMEDIATION_REQUIRED', advisory: true, remediationRounds: run.remediationRounds, paused: false, epoch: run.workspaceTreeEpoch });
       return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: 'REMEDIATION_REQUIRED', paused: false, remediationRounds: run.remediationRounds, ...(remTasks.length > 0 ? { remediationTasks: remTasks } : {}), report, truth: att.truth, envelope: att.envelope };

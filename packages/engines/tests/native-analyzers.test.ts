@@ -148,7 +148,7 @@ describe('detectNativeAnalyzers', () => {
     expect(detectNativeAnalyzers(subRepo, ['docs/guide.md'])).toEqual([]);
   });
 
-  it('discovers nearest per-package tsconfig.json in a monorepo without root tsconfig.json (deduped, sorted, capped at 4)', () => {
+  it('discovers nearest per-package tsconfig.json in a monorepo without root tsconfig.json (deduped, sorted, uncapped)', () => {
     const repo = makeTempRepo();
     writeRepoFile(repo, 'tsconfig.base.json', '{}');
     writeRepoFile(repo, 'node_modules/.bin/tsc', '');
@@ -168,18 +168,19 @@ describe('detectNativeAnalyzers', () => {
       { name: 'tsc', command: join(repo, 'node_modules', '.bin', 'tsc'), args: ['-p', 'packages/b/tsconfig.json', '--noEmit'] },
     ]);
 
-    const capped = detectNativeAnalyzers(repo, [
+    const allPkgs = detectNativeAnalyzers(repo, [
       'packages/e/src/index.ts',
       'packages/d/src/index.ts',
       'packages/c/src/index.ts',
       'packages/b/src/index.ts',
       'packages/a/src/index.ts',
     ]);
-    expect(capped.map((s) => s.args)).toEqual([
+    expect(allPkgs.map((s) => s.args)).toEqual([
       ['-p', 'packages/a/tsconfig.json', '--noEmit'],
       ['-p', 'packages/b/tsconfig.json', '--noEmit'],
       ['-p', 'packages/c/tsconfig.json', '--noEmit'],
       ['-p', 'packages/d/tsconfig.json', '--noEmit'],
+      ['-p', 'packages/e/tsconfig.json', '--noEmit'],
     ]);
   });
 
