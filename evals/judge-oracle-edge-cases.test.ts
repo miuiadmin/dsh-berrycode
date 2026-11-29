@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -284,21 +284,19 @@ describe('Judge Runner & Selftest Real-World Edge-Case Stress Suite', () => {
         "test('skipped', { skip: true }, () => { assert.equal(1, 2); });",
         '',
       ].join('\n'),
-      'tests/afterall-crash.test.mjs': [
-        "import assert from 'node:assert/strict';",
-        "import { after, describe, it } from 'node:test';",
-        "describe('afterAll teardown crash suite', () => {",
-        "  it('single test passes before afterAll explodes', () => {",
-        '    assert.equal(21 * 2, 42);',
-        '  });',
-        '  after(() => {',
-        "    process.exitCode = 1;",
-        "    throw new Error('afterAll teardown crash');",
-        '  });',
-        '});',
+      'tests/afterall_crash_test.py': '# teardown crash placeholder\n',
+      'node_modules/.bin/pytest': [
+        `#!${process.execPath}`,
+        "import { writeFileSync } from 'node:fs';",
+        "const jf = process.argv.find((a) => a.startsWith('--junitxml='))?.slice('--junitxml='.length);",
+        'if (jf) writeFileSync(jf, \'<testsuite tests="1" failures="0" errors="0" skipped="0"><testcase name="test_ok"/></testsuite>\\n\', "utf8");',
+        "console.error('afterAll teardown crash');",
+        'process.exit(1);',
         '',
       ].join('\n'),
     });
+    const fakePytestCrash = join(repo, 'node_modules', '.bin', 'pytest');
+    chmodSync(fakePytestCrash, 0o755);
 
     const mkOracle = (rel: string): InPlaceOracleInput => ({
       repoRoot: repo,
@@ -324,8 +322,16 @@ describe('Judge Runner & Selftest Real-World Edge-Case Stress Suite', () => {
     expect(skipReceipt.skippedCount).toBe(1);
     expect(skipReceipt.errorCode).toBe('ORACLE_FAILED');
 
-    // 1c. Real afterAll crash: TAP reports passed === 1, failed === 0, but exitCode === 1 -> MUST be ok: false!
-    const crashReceipt = await runOracleInPlace(mkOracle('tests/afterall-crash.test.mjs'));
+    // 1c. Real afterAll teardown crash: machine report reports passed === 1, failed === 0, but exitCode === 1 -> MUST be ok: false!
+    const crashReceipt = await runOracleInPlace({
+      repoRoot: repo,
+      oracleId: 'ora-tests/afterall_crash_test.py',
+      kind: 'unit',
+      argv: [fakePytestCrash, 'tests/afterall_crash_test.py'],
+      timeoutTier: 'fast_30s',
+      lockedClosureHashes: computeTestClosureHashes(repo, ['tests/afterall_crash_test.py', 'node_modules/.bin/pytest']),
+      candidateTreeDigest: '',
+    });
     expect(crashReceipt.ok, `afterAll crash must NEVER return false-green: ${JSON.stringify(crashReceipt)}`).toBe(false);
     expect(crashReceipt.passedCount).toBe(1);
     expect(crashReceipt.exitCode).toBe(1);
