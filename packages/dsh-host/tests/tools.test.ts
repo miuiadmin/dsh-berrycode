@@ -2027,4 +2027,41 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect(String(parseBody(sub).detail)).toContain('failed=1');
     expect(h.store.runInShortTx((tx) => tx.listOracles(h.runId)).find((o) => o.oracleId === 'O-UNIT')?.proofStatus).toBe('failed');
   });
+
+  it('W71-ARGV-VITEST-LINE-FILTER-01: canonicalizes :line and :line:col symlink argv tokens and rejects unlocked location-filtered test paths', async () => {
+    const ws = makeTempDir('berry-w71-argv-');
+    mkdirSync(join(ws, 'tests'), { recursive: true });
+    writeFileSync(join(ws, 'tests', 'base.test.ts'), 'export const ok = 1;\n');
+    writeFileSync(join(ws, 'tests', 'evil.test.ts'), 'export const evil = 1;\n');
+    symlinkSync(join(ws, 'tests', 'base.test.ts'), join(ws, 'tests', 'link.test.ts'));
+
+    const h = setupHarness({ tier: 2, runId: 'run-w71-argv', workspaceRoot: ws, state: 'SCOPING', hooks: { runAnalyzers: false } });
+    for (const badArg of ['tests/evil.test.ts:2', 'tests/evil.test.ts:2:4', 'tests/missing.test.ts:1']) {
+      const bad = await h.call('berry_plan', {
+        action: 'lock_plan',
+        reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Reject unlocked :line' }],
+        units: [{ unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] }],
+        oracles: [{ oracleId: 'O-BAD', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run', '--includeTaskLocation', badArg], lockedTestPaths: ['tests/base.test.ts'] }],
+      });
+      expect(bad.isError).toBe(true);
+      expect(String(parseBody(bad).detail)).toMatch(/not covered by lockedTestPaths/);
+    }
+
+    const lock = await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Canonical :line' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'Canonical :line:col' }],
+      units: [
+        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-2'] },
+      ],
+      oracles: [
+        { oracleId: 'O-LINE', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run', '--includeTaskLocation', 'tests/link.test.ts:2'], lockedTestPaths: ['tests/link.test.ts'] },
+        { oracleId: 'O-COL', reqIds: ['REQ-2'], kind: 'unit', argv: ['vitest', 'run', '--includeTaskLocation', 'tests/link.test.ts:2:10'], lockedTestPaths: ['tests/link.test.ts'] },
+      ],
+    });
+    expect(lock.isError).toBe(false);
+    const oracles = h.store.runInShortTx((tx) => tx.listOracles(h.runId));
+    expect(oracles.find((o) => o.oracleId === 'O-LINE')?.argv).toEqual(['vitest', 'run', '--includeTaskLocation', 'tests/base.test.ts:2']);
+    expect(oracles.find((o) => o.oracleId === 'O-COL')?.argv).toEqual(['vitest', 'run', '--includeTaskLocation', 'tests/base.test.ts:2:10']);
+  });
 });

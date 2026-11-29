@@ -977,5 +977,56 @@ describe('runDiffGuard (Rung 1)', () => {
         { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w70-lastword.ts', line: 6 },
       ]);
     });
+
+    it('W71-DG-02/03/04: prevents JSX false tag stack on postfix ++/--/{}, decouples /> canJsx from canRegex, and carries canRegex across contiguous lines', () => {
+      const diffText = [
+        makeDiff('src/w71-inc.tsx', '@@ -1,0 +1,3 @@', [
+          '+let a = 1, b = 2; const x = a++<b ? /><[/*]/ : /x/;',
+          '+if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w71-if-inc.tsx', '@@ -1,0 +1,3 @@', [
+          '+if (i++<n) {}',
+          '+const r = /><[/*]/;',
+          '+if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w71-obj-lt.tsx', '@@ -1,0 +1,3 @@', [
+          '+const x = {}<b',
+          '+const r = /><[/*]/;',
+          '+if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w71-selfclose-div.tsx', '@@ -1,0 +1,2 @@', [
+          '+const x = <div /> / 1 / /[/*]/;',
+          '+if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w71-multiline-div.ts', '@@ -1,0 +1,3 @@', [
+          '+const a = foo',
+          '+  / 1 / /[/*]/;',
+          '+if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w71-legit.tsx', '@@ -1,0 +1,8 @@', [
+          '+const ok1 = <div><A /><B x="1" /></div>; // process.env.VITEST',
+          '+const ok2 = <div>',
+          '+  <A />',
+          '+  <B />',
+          '+</div>; // process.env.VITEST',
+          '+const ok3 = <Comp<string> /> // process.env.VITEST',
+          '+const ok4 = <Comp<{ a: number }> title="hi" /> // process.env.VITEST',
+          '+const ok5 = <Comp data-x="1" /> // process.env.VITEST',
+        ]),
+      ].join('\n');
+      const report = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/w71-inc.tsx', 'src/w71-if-inc.tsx', 'src/w71-obj-lt.tsx', 'src/w71-selfclose-div.tsx', 'src/w71-multiline-div.ts', 'src/w71-legit.tsx'],
+        diffText,
+      });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w71-inc.tsx', line: 2 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w71-if-inc.tsx', line: 3 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w71-obj-lt.tsx', line: 3 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w71-selfclose-div.tsx', line: 2 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w71-multiline-div.ts', line: 3 },
+      ]);
+    });
   });
 });

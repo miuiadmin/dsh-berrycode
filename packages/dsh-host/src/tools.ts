@@ -190,7 +190,7 @@ function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: numb
       const lockedSet = new Set(lockedTestPaths);
       for (let idx = 1; idx < argv.length; idx += 1) {
         const tok = argv[idx]!; if (!tok || tok.startsWith('-')) continue;
-        const sep = tok.indexOf('::'), cand = sep >= 0 ? tok.slice(0, sep) : tok, c = inRepoFile(cand);
+        const dcol = tok.indexOf('::'), sep = dcol >= 0 ? dcol : tok.search(/:\d+(?::\d+)?$/), cand = sep >= 0 ? tok.slice(0, sep) : tok, c = inRepoFile(cand);
         if (behavioral && (c || TEST_FILE_ARG_RE.test(cand)) && (!c || !lockedSet.has(c))) throw new Error(`Oracle ${oracleId} argv test path "${cand}" is not covered by lockedTestPaths`);
         if (c && lockedSet.has(c)) canonArgv[idx] = sep >= 0 ? `${c}${tok.slice(sep)}` : c;
       }

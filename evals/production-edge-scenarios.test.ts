@@ -463,7 +463,10 @@ describe('Production edge-case scenarios', () => {
     initGitRepo(repoRoot, { 'assets/icon.bin': originalBytes }, { commit: false });
 
     const iconPath = join(repoRoot, 'assets', 'icon.bin');
-    // Backdate mtime by 10s BEFORE committing so Git's stat cache is genuinely fooled by a same-size, same-mtime edit.
+    // Disable core.trustctime so an OS-updated ctime across a 1-second wall-clock boundary cannot
+    // break the same-size same-mtime stat-cache match; backdate mtime before commit/refresh so
+    // the index entry is strictly older than .git/index and never triggers Git's racy-git smudge check.
+    runGit(repoRoot, ['config', 'core.trustctime', 'false']);
     const pastSec = Math.floor(Date.now() / 1000) - 10;
     const pastDate = new Date(pastSec * 1000);
     utimesSync(iconPath, pastDate, pastDate);
@@ -492,8 +495,9 @@ describe('Production edge-case scenarios', () => {
     expect(reconcile.rolledBackPaths).toContain('assets/icon.bin');
     expect(readFileSync(iconPath).equals(originalBytes)).toBe(true);
 
-    // Re-align stat cache to a past mtime (5s earlier than .git/index) so git status is deterministically fooled by same-size same-mtime
-    const past = new Date(Date.now() - 5_000);
+    // Re-align stat cache to a backdated integer-second mtime (5s earlier than .git/index)
+    // so git status is 100% deterministically fooled by same-size same-mtime across 1s boundaries.
+    const past = new Date((Math.floor(Date.now() / 1000) - 5) * 1000);
     utimesSync(iconPath, past, past);
     runGit(repoRoot, ['update-index', '--refresh']);
     writeFileSync(iconPath, tamperedBytes);
