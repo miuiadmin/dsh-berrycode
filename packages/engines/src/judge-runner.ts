@@ -26,13 +26,13 @@ export interface FlakyProbeInput { readonly oracleInput: InPlaceOracleInput; rea
 export interface FlakyProbeResult { readonly category: FailureCategory; readonly probesRun: number; readonly passedOnProbe: number | null; readonly receipts: readonly OracleExecutionReceipt[]; }
 export const TIMEOUT_TIER_MS: Readonly<Record<TimeoutTier, number>> = { fast_30s: 30_000, integration_300s: 300_000, heavy_600s: 600_000 };
 
-const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK|LD|DYLD)_|CARGO_TARGET_.+_(?:RUNNER|LINKER)$|CARGO_BUILD_RUST(?:C|C_WRAPPER|FLAGS)$|CARGO_ENCODED_RUSTFLAGS$|RUST(?:FLAGS|C|C_WRAPPER|C_WORKSPACE_WRAPPER)$|GO(?:FLAGS|ENV)$|PYTEST_(?:ADDOPTS|PLUGINS)$|PYTHON(?:STARTUP|INSPECT|PATH|USERBASE)$|NODE_(?:OPTIONS|PATH)$|BASH_ENV$|ENV$|PERL5OPT$|RUBYOPT$)/i;
+const SECRET_ENV_RE = /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK|LD|DYLD)_|CARGO_TARGET_.+_(?:RUNNER|LINKER|RUSTFLAGS)$|CARGO_BUILD_RUST(?:C(?:_WRAPPER|_WORKSPACE_WRAPPER)?|DOC(?:FLAGS)?|FLAGS)$|CARGO_ENCODED_RUST(?:DOC)?FLAGS$|RUST(?:FLAGS|C(?:_WRAPPER|_WORKSPACE_WRAPPER)?|DOC(?:FLAGS)?)$|GO(?:FLAGS|ENV)$|PYTEST_(?:ADDOPTS|PLUGINS)$|PYTHON(?:STARTUP|INSPECT|PATH|USERBASE)$|NODE_(?:OPTIONS|PATH)$|BASH_ENV$|ENV$|PERL5OPT$|RUBYOPT$)/i;
 const SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh', 'cmd', 'powershell', 'pwsh', 'eval', 'source', '.']);
 const WRAPPER_BINS = new Set(['pnpm', 'npx', 'yarn', 'npm', 'bun', 'uv', 'poetry']);
 const PKG_WRAPPERS = new Set(['pnpm', 'yarn', 'npm', 'bun']);
 const BANNED_FLAGS_RE = /^--pass-?with-?no-?tests(?:=|$)/i;
 const NODE_BAD_RE = /^-(?:[eprC](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader|experimental-(?:default-)?config-file|test-reporter|test-global-setup|env-file|conditions|run)(?:=|-|$))/;
-const VJ_BAD_RE = /^(?:-[a-z]*[cr]|--(?:config(?:-?loader)?|reporters?|setup-?files(?:-?after-?env)?|global-?(?:setup|teardown)|root(?:-?dir)?|dir|test-?(?:runner|environment|sequencer)|environment|resolver|runner|projects|preset|transform|workspace|pool|merge-?reports|diff|coverage\.custom-?provider-?module|module-?name-?mapper)(?:=|$))/i;
+const VJ_BAD_RE = /^(?:-[a-z]*[cr]|--(?:config(?:-?loader)?|reporters?|setup-?files(?:-?after-?env)?|global-?(?:setup|teardown)|root(?:-?dir)?|dir|test-?(?:runner|environment|sequencer)|environment|resolver|runner|projects|preset|transform|workspace|pool|(?:pool-?options\.(?:[^=]*\.)?)?exec-?argv(?:\.[^=]*)?|browser\.provider|merge-?reports|diff|coverage\.custom-?provider-?module|module-?name-?mapper)(?:=|$))/i;
 const PYTEST_BAD_RE = /^(?:-[vqxsla]*[cpo]|--(?:override-ini|noconftest|rootdir|confcutdir)(?:=|$))/;
 const GO_BAD_RE = /^--?(?:C|exec|toolexec|overlay|modfile|ldflags|gccgoflags)(?:=|$)/;
 const CARGO_BAD_RE = /^(?:-[qvr]*[Zm]|--(?:config|manifest-path)(?:=|$))/;

@@ -956,6 +956,14 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
       ['vitest', 'run', '-r', '/evil'],
       ['vitest', 'run', '--workspace', '/evil.ts'],
       ['vitest', 'run', '--pool=/evil.mjs'],
+      ['vitest', 'run', '--execArgv=--require=/evil.cjs', 'tests/a.test.ts'],
+      ['vitest', 'run', '--exec-argv=--require=/evil.cjs', 'tests/a.test.ts'],
+      ['vitest', 'run', '--poolOptions.forks.execArgv=--require=/evil.cjs', 'tests/a.test.ts'],
+      ['vitest', 'run', '--pool-options.forks.execArgv=--require=/evil.cjs', 'tests/a.test.ts'],
+      ['vitest', 'run', '--pool-options.threads.exec-argv=--require=/evil.cjs', 'tests/a.test.ts'],
+      ['vitest', 'run', '--poolOptions.execArgv=--require=/evil.cjs', 'tests/a.test.ts'],
+      ['vitest', 'run', '--poolOptions.forks.execArgv.0=--require=/evil.cjs', 'tests/a.test.ts'],
+      ['vitest', 'run', '--browser.provider=/evil.mjs', 'tests/a.test.ts'],
       ['vitest', 'run', '--mergeReports', '/forged'],
       ['vitest', 'run', '--merge-reports=/forged'],
       ['vitest', 'run', '--diff=/evil.mjs'],
@@ -975,6 +983,7 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
       expect(validateOracleArgv(argv), argv.join(' ')).toMatchObject({ ok: false, errorCode: 'FIREWALL_BLOCKED' });
     }
     expect(validateOracleArgv(['vitest', 'run', '-u', 'tests/a.test.ts'])).toEqual({ ok: true, framework: 'vitest' });
+    expect(validateOracleArgv(['vitest', 'run', '--poolOptions.forks.singleFork', '--poolOptions.threads.maxThreads=2', 'tests/a.test.ts'])).toEqual({ ok: true, framework: 'vitest' });
     expect(validateOracleArgv(['cargo', 'test', '-q', '--lib'])).toEqual({ ok: true, framework: 'cargo' });
     expect(validateOracleArgv(['go', 'test', '-count=1', './...'])).toEqual({ ok: true, framework: 'go' });
 
@@ -984,10 +993,11 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
         `import assert from 'node:assert/strict';`,
         `import test from 'node:test';`,
         `test('runner injection env stripped and underscore boundary respected', () => {`,
-        `  for (const k of ['GOFLAGS','GOENV','CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER','CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER','CARGO_BUILD_RUSTC','CARGO_BUILD_RUSTC_WRAPPER','CARGO_BUILD_RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','RUSTFLAGS','RUSTC','RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER','PYTEST_ADDOPTS','PYTEST_PLUGINS','PYTHONPATH','PYTHONINSPECT','PYTHONUSERBASE','NODE_OPTIONS','NODE_PATH','BASH_ENV','ENV','PERL5OPT','RUBYOPT','AWS_REGION','OPENAI_BASE_URL','LD_PRELOAD','DYLD_INSERT_LIBRARIES']) {`,
+        `  for (const k of ['GOFLAGS','GOENV','CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER','CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER','CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS','CARGO_BUILD_RUSTC','CARGO_BUILD_RUSTC_WRAPPER','CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER','CARGO_BUILD_RUSTDOC','CARGO_BUILD_RUSTDOCFLAGS','CARGO_BUILD_RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_ENCODED_RUSTDOCFLAGS','RUSTFLAGS','RUSTC','RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER','RUSTDOC','RUSTDOCFLAGS','PYTEST_ADDOPTS','PYTEST_PLUGINS','PYTHONPATH','PYTHONINSPECT','PYTHONUSERBASE','NODE_OPTIONS','NODE_PATH','BASH_ENV','ENV','PERL5OPT','RUBYOPT','AWS_REGION','OPENAI_BASE_URL','LD_PRELOAD','DYLD_INSERT_LIBRARIES']) {`,
         `    assert.equal(process.env[k], undefined, 'leaked ' + k);`,
         `  }`,
         `  assert.equal(process.env.AWSOME_KEEP, '1');`,
+        `  assert.equal(process.env.CARGO_TERM_COLOR, 'never');`,
         `});`,
       ].join('\n'),
     });
@@ -1000,13 +1010,16 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
         env: {
           ...process.env,
           GOFLAGS: '-exec=evil', GOENV: '/tmp/goenv', CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: 'sh',
-          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER: 'sh', CARGO_BUILD_RUSTC: 'sh', CARGO_BUILD_RUSTC_WRAPPER: 'sh',
-          CARGO_BUILD_RUSTFLAGS: '-C linker=sh', CARGO_ENCODED_RUSTFLAGS: 'x', RUSTFLAGS: 'x', RUSTC: 'sh',
-          RUSTC_WRAPPER: 'sh', RUSTC_WORKSPACE_WRAPPER: 'sh', PYTEST_ADDOPTS: '--noconftest', PYTEST_PLUGINS: 'evil',
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER: 'sh', CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C linker=sh',
+          CARGO_BUILD_RUSTC: 'sh', CARGO_BUILD_RUSTC_WRAPPER: 'sh', CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER: 'sh',
+          CARGO_BUILD_RUSTDOC: 'sh', CARGO_BUILD_RUSTDOCFLAGS: '-C linker=sh',
+          CARGO_BUILD_RUSTFLAGS: '-C linker=sh', CARGO_ENCODED_RUSTFLAGS: 'x', CARGO_ENCODED_RUSTDOCFLAGS: 'x',
+          RUSTFLAGS: 'x', RUSTC: 'sh', RUSTC_WRAPPER: 'sh', RUSTC_WORKSPACE_WRAPPER: 'sh', RUSTDOC: 'sh', RUSTDOCFLAGS: 'x',
+          PYTEST_ADDOPTS: '--noconftest', PYTEST_PLUGINS: 'evil',
           PYTHONPATH: '/evil', PYTHONINSPECT: '1', PYTHONUSERBASE: '/evil', NODE_OPTIONS: '--require=/evil',
           NODE_PATH: '/evil', BASH_ENV: '/evil', ENV: '/evil', PERL5OPT: '-Mevil', RUBYOPT: '-revil',
           AWS_REGION: 'us-east-1', OPENAI_BASE_URL: 'https://x', LD_PRELOAD: '/evil.so', DYLD_INSERT_LIBRARIES: '/evil.dylib',
-          AWSOME_KEEP: '1',
+          AWSOME_KEEP: '1', CARGO_TERM_COLOR: 'never',
         },
       },
     );

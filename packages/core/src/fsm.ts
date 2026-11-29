@@ -3,14 +3,7 @@
  */
 import { computeInvariants, currentSlice, lockPlanGaps } from './coverage-graph.js';
 import type {
-  BerryErrorCode,
-  PauseReason,
-  RunEvent,
-  RunEventType,
-  RunOutcome,
-  RunSnapshot,
-  RunState,
-  TransitionResult,
+  BerryErrorCode, PauseReason, RunEvent, RunEventType, RunOutcome, RunSnapshot, RunState, TransitionResult,
 } from './types.js';
 
 export const RUN_STATES: readonly RunState[] = ['IDLE', 'SCOPING', 'EXECUTING', 'VERIFYING', 'PAUSED'];
@@ -37,18 +30,9 @@ export function allowedEventsFrom(state: RunState): readonly RunEventType[] {
   return FSM_EDGES.filter((edge) => edge.from === state).map((edge) => edge.event);
 }
 
-function reject(code: BerryErrorCode, reason: string): TransitionResult {
-  return { ok: false, code, reason };
-}
-
-function accept(
-  event: RunEvent,
-  from: RunState,
-  to: RunState,
-  outcome: RunOutcome,
-): TransitionResult {
-  return { ok: true, event: event.type, from, to, outcome };
-}
+const reject = (code: BerryErrorCode, reason: string): TransitionResult => ({ ok: false, code, reason });
+const accept = (event: RunEvent, from: RunState, to: RunState, outcome: RunOutcome): TransitionResult =>
+  ({ ok: true, event: event.type, from, to, outcome });
 
 function budgetExceeded(snapshot: RunSnapshot): boolean {
   const { budget } = snapshot;

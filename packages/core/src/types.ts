@@ -86,20 +86,11 @@ export interface OracleRecord {
 
 /** 5 态 14 边 FSM 的全部触发事件（docs/ARCHITECTURE.md §5.2）。 */
 export type RunEvent =
-  | { readonly type: 'start_run' }
-  | { readonly type: 'cancel' }
-  | { readonly type: 'pause_scoping'; readonly reason: PauseReason }
-  | { readonly type: 'plan_locked' }
-  | { readonly type: 'amend_or_refine'; readonly mode: 'amend' | 'refine' }
-  | { readonly type: 'unit_ready' }
-  | { readonly type: 'pause_or_stop'; readonly reason: PauseReason }
-  | { readonly type: 'retry_or_advance'; readonly mode: 'retry' | 'advance' }
-  | { readonly type: 'refine_next_slice' }
-  | { readonly type: 'breaker_or_redline'; readonly reason: PauseReason }
-  | { readonly type: 'all_invariants_closed' }
-  | { readonly type: 'resume_exec' }
-  | { readonly type: 'resume_replan' }
-  | { readonly type: 'abort' };
+  | { readonly type: 'start_run' } | { readonly type: 'cancel' } | { readonly type: 'pause_scoping'; readonly reason: PauseReason }
+  | { readonly type: 'plan_locked' } | { readonly type: 'amend_or_refine'; readonly mode: 'amend' | 'refine' } | { readonly type: 'unit_ready' }
+  | { readonly type: 'pause_or_stop'; readonly reason: PauseReason } | { readonly type: 'retry_or_advance'; readonly mode: 'retry' | 'advance' } | { readonly type: 'refine_next_slice' }
+  | { readonly type: 'breaker_or_redline'; readonly reason: PauseReason } | { readonly type: 'all_invariants_closed' } | { readonly type: 'resume_exec' }
+  | { readonly type: 'resume_replan' } | { readonly type: 'abort' };
 
 export type RunEventType = RunEvent['type'];
 
@@ -140,9 +131,7 @@ export type TransitionResult =
 /** 进度评估回执中与真相校验相关的字段子集（完整 Schema 见 docs/ULTRACODE_SPEC.md §3.2）。 */
 export type RequirementAuditStatus = 'VERIFIED_100' | 'PARTIAL' | 'MISSING' | 'DRIFTED';
 
-export interface RequirementAuditItem {
-  readonly reqId: string; readonly status: RequirementAuditStatus; readonly evidenceRef: string; readonly gap: string;
-}
+export interface RequirementAuditItem { readonly reqId: string; readonly status: RequirementAuditStatus; readonly evidenceRef: string; readonly gap: string; }
 
 export interface AssessmentAuditReport {
   readonly verdict: AssessVerdict;

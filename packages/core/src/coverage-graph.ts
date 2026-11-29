@@ -3,14 +3,7 @@
  * 契约见 .agents/plans/core/design.md §2 与 docs/ARCHITECTURE.md §4.1、§5.1。
  */
 import type {
-  AssessmentAuditReport,
-  AssessVerdict,
-  InvariantEvidence,
-  OracleRecord,
-  RequirementAuditItem,
-  RequirementRecord,
-  RunSnapshot,
-  WorkUnitRecord,
+  AssessmentAuditReport, AssessVerdict, InvariantEvidence, OracleRecord, RequirementAuditItem, RequirementRecord, RunSnapshot, WorkUnitRecord,
 } from './types.js';
 
 /** 需要「单元 + 行为型 Oracle」双重绑定的需求类别（ARCHITECTURE §4.1）。 */
@@ -36,13 +29,9 @@ export const isPureDocOrConfigUnit = (unit: WorkUnitRecord): boolean =>
   unit.allowedWriteGlobs.length > 0 && unit.allowedWriteGlobs.every(isDocOrConfigGlob);
 
 export interface RequirementCoverage {
-  readonly reqId: string;
-  readonly kind: string;
-  readonly boundUnitIds: readonly string[];
-  readonly boundOracleIds: readonly string[];
-  readonly behavioralOracleIds: readonly string[];
-  readonly pureDocOrConfig: boolean;
-  readonly satisfied: boolean;
+  readonly reqId: string; readonly kind: string; readonly boundUnitIds: readonly string[];
+  readonly boundOracleIds: readonly string[]; readonly behavioralOracleIds: readonly string[];
+  readonly pureDocOrConfig: boolean; readonly satisfied: boolean;
 }
 
 const isLiveUnit = (unit: WorkUnitRecord): boolean => unit.status !== 'retired';
@@ -81,19 +70,10 @@ export function computeRequirementCoverage(
 }
 
 export type LockPlanGapCode =
-  | 'NO_ACTIVE_REQUIREMENTS'
-  | 'REQ_WITHOUT_UNIT'
-  | 'REQ_WITHOUT_BEHAVIORAL_ORACLE'
-  | 'T3_NOT_CLARIFIED'
-  | 'CURRENT_SLICE_IS_SKETCH'
-  | 'SKETCH_REQ_SUPERSET_VIOLATION'
-  | 'DETACHED_CODE_UNIT'
-  | 'DEPENDENCY_CYCLE';
+  | 'NO_ACTIVE_REQUIREMENTS' | 'REQ_WITHOUT_UNIT' | 'REQ_WITHOUT_BEHAVIORAL_ORACLE' | 'T3_NOT_CLARIFIED'
+  | 'CURRENT_SLICE_IS_SKETCH' | 'SKETCH_REQ_SUPERSET_VIOLATION' | 'DETACHED_CODE_UNIT' | 'DEPENDENCY_CYCLE';
 
-export interface LockPlanGap {
-  readonly code: LockPlanGapCode;
-  readonly detail: string;
-}
+export interface LockPlanGap { readonly code: LockPlanGapCode; readonly detail: string; }
 
 /** 依赖环检测（Kahn）：返回处于环上或依赖成环的单元 id。 */
 export function findDependencyCycles(units: readonly WorkUnitRecord[]): readonly string[] {
@@ -166,13 +146,9 @@ export function lockPlanGaps(snapshot: RunSnapshot): readonly LockPlanGap[] {
 }
 
 export interface InvariantReport {
-  readonly i1RequirementToProof: boolean;
-  readonly i2NoDrift: boolean;
-  readonly i3NoSlop: boolean;
-  readonly i4Architecture: boolean;
-  readonly i5Sustainability: boolean;
-  readonly allClosed: boolean;
-  readonly uncoveredReqIds: readonly string[];
+  readonly i1RequirementToProof: boolean; readonly i2NoDrift: boolean; readonly i3NoSlop: boolean;
+  readonly i4Architecture: boolean; readonly i5Sustainability: boolean;
+  readonly allClosed: boolean; readonly uncoveredReqIds: readonly string[];
 }
 
 const isOracleProvenAndFresh = (o: OracleRecord): boolean =>
@@ -211,11 +187,8 @@ export function computeInvariants(snapshot: RunSnapshot): InvariantReport {
 }
 
 export interface TruthVerification {
-  readonly verdict: AssessVerdict;
-  readonly declaredVerdict: AssessVerdict;
-  readonly overridden: boolean;
-  readonly blockingGaps: readonly string[];
-  readonly uncoveredReqIds: readonly string[];
+  readonly verdict: AssessVerdict; readonly declaredVerdict: AssessVerdict; readonly overridden: boolean;
+  readonly blockingGaps: readonly string[]; readonly uncoveredReqIds: readonly string[];
 }
 
 /**
@@ -377,15 +350,9 @@ export function sha256Hex(input: string): string {
 }
 
 /** events 表不可变链：sha256(prev_event_hash || kind || payload_json)。 */
-export function computeEventHash(prevHash: string, kind: string, payloadJson: string): string {
-  return sha256Hex(prevHash + kind + payloadJson);
-}
+export function computeEventHash(prevHash: string, kind: string, payloadJson: string): string { return sha256Hex(prevHash + kind + payloadJson); }
 
-export interface EventHashEntry {
-  readonly kind: string;
-  readonly payloadJson: string;
-  readonly eventHash: string;
-}
+export interface EventHashEntry { readonly kind: string; readonly payloadJson: string; readonly eventHash: string; }
 
 export type EventChainCheck =
   | { readonly ok: true; readonly headHash: string }

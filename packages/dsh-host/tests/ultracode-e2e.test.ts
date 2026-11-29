@@ -989,4 +989,54 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(okClar.isError).toBe(false);
     expect(parseToolBody(okClar)).toMatchObject({ ok: true, clarifiedCount: 1, ultracodeClarified: true });
   });
+
+  it('AUD-HOST-HAPI-ASKUSER-04: recognizes mcp__hapi__ask_user_question in interactive sessions (no false headless fallback)', async () => {
+    const { repoRoot, dshHome } = createTempGitWorkspace({ 'src/app.ts': 'export const ok = true;\n' });
+    const host = createMockE2EHost();
+    host.ctx.tools!.register({ name: 'mcp__hapi__ask_user_question', execute: async () => ({ isError: false, content: '{}' }) });
+    apply(host.ctx, { dshHome });
+
+    const sessionId = 'sess-hapi-interactive';
+    const agent: DshAgent = { id: 'lead-hapi', session: { id: sessionId }, sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
+    await host.runCommand('berry', 'ultracode "Interactive HAPI clarification"', { sessionId, workspaceRoot: repoRoot, agent });
+    host.setWorkflowHandler(async () => ({
+      id: 'wf-preflight-hapi',
+      agentsStarted: 3,
+      result: Promise.resolve({
+        codebaseSummary: 'Minimal repo',
+        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Do work', source: 'objective' }],
+        autoResolvedDecisions: [],
+        blockingQuestions: [{ id: 'Q1', header: 'Choice', question: 'Pick one', multi_select: false, options: [{ label: 'A (Recommended)', description: 'Default' }] }],
+      }),
+    }));
+
+    const preflightRes = await host.callBerryTool('berry_plan', { action: 'preflight' }, { sessionId, workspaceRoot: repoRoot, agent });
+    expect(preflightRes.isError).toBe(false);
+    const preflightBody = parseToolBody(preflightRes);
+    expect(preflightBody.headlessNoAskUserTool).toBeUndefined();
+
+    // Without host-recorded human clarification answer, model cannot self-clarify via headless fallback
+    const bypassRes = await host.callBerryTool(
+      'berry_plan',
+      { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Self-chosen default A' }] },
+      { sessionId, workspaceRoot: repoRoot, agent },
+    );
+    expect(bypassRes.isError).toBe(true);
+    expect(parseToolBody(bypassRes)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+
+    // Once mcp__hapi__ask_user_question delivers real human answers, record_clarification succeeds
+    await host.dispatchAskUserTool(
+      { isError: false, content: JSON.stringify({ answers: [{ id: 'Q1', selected: ['A (Recommended)'] }] }) },
+      { sessionId, workspaceRoot: repoRoot, agent },
+      'mcp__hapi__ask_user_question',
+    );
+    const okClar = await host.callBerryTool(
+      'berry_plan',
+      { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Human selected option A' }] },
+      { sessionId, workspaceRoot: repoRoot, agent },
+    );
+    expect(okClar.isError).toBe(false);
+    expect(parseToolBody(okClar)).toMatchObject({ ok: true, clarifiedCount: 1, ultracodeClarified: true });
+    host.dispose();
+  });
 });

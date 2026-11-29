@@ -116,11 +116,13 @@ describe('Preset-scoped dynamic probing (no top-level parameterless cache)', () 
     const askToolA = { name: 'ask_user_question', scope: 'preset-a' };
     const askToolB = { name: 'ask_user_question', scope: 'preset-b' };
     const localToolC = { name: 'ask_user_question', scope: 'agent-c-local' };
+    const hapiToolD = { name: 'mcp__hapi__ask_user_question', scope: 'preset-hapi' };
 
     const { ctx } = createMockContext({
       toolsByAgent: new Map([
         ['agent-a', { ask_user_question: askToolA }],
         ['agent-b', { ask_user_question: askToolB }],
+        ['agent-d', { mcp__hapi__ask_user_question: hapiToolD }],
       ]),
     });
 
@@ -132,10 +134,12 @@ describe('Preset-scoped dynamic probing (no top-level parameterless cache)', () 
         toolsByAgent: new Map([['agent-c', { ask_user_question: localToolC }]]),
       }).ctx,
     };
+    const agentD: DshAgent = { id: 'agent-d' };
 
     expect(probeAskUserTool(ctx)).toBeUndefined();
     expect(probeAskUserTool(ctx, agentA)).toBe(askToolA);
     expect(probeAskUserTool(ctx, agentB)).toBe(askToolB);
+    expect(probeAskUserTool(ctx, agentD)).toBe(hapiToolD);
     expect(probeToolForAgent(ctx, 'ask_user_question', agentC)).toBe(localToolC);
   });
 

@@ -6,12 +6,8 @@ import type { RunState, RunTier } from './types.js';
 export type TaskIntent = 'question' | 'local_edit' | 'feature' | 'ultracode';
 
 export interface TierSignal {
-  readonly intent: TaskIntent;
-  readonly hasActiveRun: boolean;
-  readonly activeRunTier?: 2 | 3;
-  readonly touchedFiles: number;
-  readonly crossModule: boolean;
-  readonly explicitTier?: RunTier;
+  readonly intent: TaskIntent; readonly hasActiveRun: boolean; readonly activeRunTier?: 2 | 3;
+  readonly touchedFiles: number; readonly crossModule: boolean; readonly explicitTier?: RunTier;
 }
 
 /**
@@ -33,21 +29,12 @@ export const CAPSULE_BYTE_LIMIT = 260;
 export const CAPSULE_VERBOSE_BYTE_LIMIT = 420;
 
 export interface CapsuleInput {
-  readonly tier: RunTier;
-  readonly state: RunState;
-  readonly objectiveRevision: number;
-  readonly workspaceTreeEpoch: number;
-  readonly activeUnitId: string | null;
-  readonly provenReqs: number;
-  readonly totalReqs: number;
-  readonly staleOracles: number;
-  readonly assessDue: boolean;
-  readonly actionHint?: string;
+  readonly tier: RunTier; readonly state: RunState; readonly objectiveRevision: number; readonly workspaceTreeEpoch: number;
+  readonly activeUnitId: string | null; readonly provenReqs: number; readonly totalReqs: number;
+  readonly staleOracles: number; readonly assessDue: boolean; readonly actionHint?: string;
 }
 
-export interface CapsuleOptions {
-  readonly verbose?: boolean;
-}
+export interface CapsuleOptions { readonly verbose?: boolean; }
 
 function utf8Length(text: string): number {
   let bytes = 0;
@@ -63,9 +50,7 @@ function utf8Length(text: string): number {
   return bytes;
 }
 
-export function capsuleBytes(text: string): number {
-  return utf8Length(text);
-}
+export function capsuleBytes(text: string): number { return utf8Length(text); }
 
 /** 按 UTF-8 字节上限截断，不切开代理对。 */
 export function truncateUtf8(text: string, maxBytes: number): string {

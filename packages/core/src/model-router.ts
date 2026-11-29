@@ -6,12 +6,9 @@ import type { ModelRouteDecision } from './types.js';
 export type TaskPhase = 'planning' | 'assessment' | 'wave0_contract' | 'execution' | 'firefighting';
 
 export interface RouteInput {
-  readonly phase: TaskPhase;
-  readonly touchedPaths: readonly string[];
-  readonly mechanical: boolean;
+  readonly phase: TaskPhase; readonly touchedPaths: readonly string[]; readonly mechanical: boolean;
   /** 可用模型家族数；1 表示单模型环境，降级为 inherit。 */
-  readonly availableFamilies: number;
-  readonly economyMechanical?: boolean;
+  readonly availableFamilies: number; readonly economyMechanical?: boolean;
 }
 
 /** 高危路径：触及即锁死旗舰档。 */
@@ -42,11 +39,7 @@ export function routeModelForTask(input: RouteInput): ModelRouteDecision {
   const role = roleFor(input.phase, input.mechanical);
   const highRisk = input.touchedPaths.some(isHighRiskPath);
   const frontierLocked =
-    input.phase === 'planning' ||
-    input.phase === 'assessment' ||
-    input.phase === 'wave0_contract' ||
-    input.phase === 'firefighting' ||
-    highRisk;
+    input.phase === 'planning' || input.phase === 'assessment' || input.phase === 'wave0_contract' || input.phase === 'firefighting' || highRisk;
   const reasonParts: string[] = [`phase=${input.phase}`];
   if (highRisk) reasonParts.push('触及高危路径');
   if (input.phase === 'firefighting') reasonParts.push('R2 救火');

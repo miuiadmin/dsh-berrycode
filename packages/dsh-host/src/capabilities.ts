@@ -39,7 +39,7 @@ export function probeServiceForAgent<T = unknown>(ctx: DshContext, serviceName: 
 export const probeWorkflowEngine = (ctx: DshContext, agent?: DshAgent): DshWorkflowEngine | undefined => probeServiceForAgent<DshWorkflowEngine>(ctx, 'workflowEngine', agent);
 export const probeGoalsService = (ctx: DshContext, agent?: DshAgent): DshGoalsService | undefined => probeServiceForAgent<DshGoalsService>(ctx, 'goals', agent);
 export const probeSubagentsService = (ctx: DshContext, agent?: DshAgent): DshSubagentsService | undefined => probeServiceForAgent<DshSubagentsService>(ctx, 'subagents', agent);
-export const probeAskUserTool = (ctx: DshContext, agent?: DshAgent): unknown => probeToolForAgent(ctx, 'ask_user_question', agent);
+export const probeAskUserTool = (ctx: DshContext, agent?: DshAgent): unknown => probeToolForAgent(ctx, 'ask_user_question', agent) ?? probeToolForAgent(ctx, 'mcp__hapi__ask_user_question', agent);
 export const probeTokenMeter = (ctx: DshContext, agent?: DshAgent): DshTokenMeterService | undefined => probeServiceForAgent<DshTokenMeterService>(ctx, 'tokenMeter', agent);
 export const probeLlmService = (ctx: DshContext, agent?: DshAgent): DshLlmService | undefined => probeServiceForAgent<DshLlmService>(ctx, 'llm', agent);
 export const probeSpillStore = (ctx: DshContext, agent?: DshAgent): unknown => probeServiceForAgent(ctx, 'spillStore', agent);
