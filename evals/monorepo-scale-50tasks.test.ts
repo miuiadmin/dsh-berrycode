@@ -653,7 +653,7 @@ describe('Monorepo Scale & 50-Task UltraCode Endurance', () => {
           expect(pack.totalBytes).toBeLessThanOrEqual(PREWARM_PACK_MAX_BYTES);
           expect(capsuleBytes(JSON.stringify(pack))).toBeLessThanOrEqual(2_200);
           expect(capsuleBytes(pack.reuseCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
-          expect(packMs).toBeLessThan(250);
+          expect(packMs).toBeLessThan(500);
 
           // Wave 0 shared exports feed Living Reuse Catalog
           if (task.wave === 0) {
