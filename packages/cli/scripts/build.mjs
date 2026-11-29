@@ -77,7 +77,11 @@ async function acquirePublishLock(timeoutMs = 10_000, staleMs = 30_000) {
         lockCandidateDir = null;
         return;
       } catch (err) {
-        if (err?.code !== 'ENOTEMPTY' && err?.code !== 'EEXIST') throw err;
+        const isContention =
+          err?.code === 'ENOTEMPTY'
+          || err?.code === 'EEXIST'
+          || (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EACCES'));
+        if (!isContention) throw err;
         try {
           const entries = readdirSync(lockDir);
           let removedStale = false;
@@ -98,15 +102,27 @@ async function acquirePublishLock(timeoutMs = 10_000, staleMs = 30_000) {
               throw entryErr;
             }
           }
-          if (removedStale || (entries.length === 0 && Date.now() - statSync(lockDir).mtimeMs > staleMs)) {
+          if (removedStale || entries.length === 0) {
+            let lockCleared = false;
             try {
               rmdirSync(lockDir);
+              lockCleared = true;
             } catch (rmdirErr) {
-              if (rmdirErr?.code !== 'ENOENT' && rmdirErr?.code !== 'ENOTEMPTY' && rmdirErr?.code !== 'EEXIST') {
-                throw rmdirErr;
+              if (rmdirErr?.code === 'ENOENT') {
+                lockCleared = true;
+              } else {
+                const isRmdirBusy =
+                  rmdirErr?.code === 'ENOTEMPTY'
+                  || rmdirErr?.code === 'EEXIST'
+                  || (process.platform === 'win32' && (rmdirErr?.code === 'EBUSY' || rmdirErr?.code === 'EPERM' || rmdirErr?.code === 'EACCES'));
+                if (!isRmdirBusy) {
+                  throw rmdirErr;
+                }
               }
             }
-            continue;
+            if (lockCleared) {
+              continue;
+            }
           }
         } catch (inspectErr) {
           if (inspectErr?.code === 'ENOENT') continue;
