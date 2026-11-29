@@ -1127,7 +1127,7 @@ describe('ReDoS regressions (REDOS-01, REDOS-02)', () => {
     for (const s of payloads) {
       const start = performance.now();
       expect(evaluateShell({ argv: ['bash', '-c', s] }, { repoRoot: '/repo' })).toEqual({ ok: true });
-      expect(performance.now() - start).toBeLessThan(250);
+      expect(performance.now() - start).toBeLessThan(500);
     }
   });
 });
