@@ -167,10 +167,11 @@ function parseUnits(raw: unknown, rev: number, parent: string | null = null, for
   }).filter((u) => u.unitId.length > 0);
 }
 
+const TEST_INFRA_RE = /(?:^|\/)(?:conftest\.py|pyproject\.toml|pytest\.ini|setup\.cfg|package\.json|tsconfig(?:\.[^/]+)?\.json|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|(?:vitest|jest)\.config\.[^/]+|__tests__|tests?|fixtures?|helpers?)(?:\/|$)|\.(?:test|spec)\.[^/]+$|_test\.go$/i;
 const filterClosureForProd = (hashes: Readonly<Record<string, string>>, lockedTestPaths: readonly string[], prodGlobs: readonly string[]): Record<string, string> => {
   if (prodGlobs.length === 0) return { ...hashes };
   const locked = new Set(lockedTestPaths.map((p) => normalizePosixPath(p)));
-  return Object.fromEntries(Object.entries(hashes).filter(([p]) => { const n = normalizePosixPath(p); return locked.has(n) || !prodGlobs.some((g) => globMatches(g, n)); }));
+  return Object.fromEntries(Object.entries(hashes).filter(([p]) => { const n = normalizePosixPath(p); return locked.has(n) || TEST_INFRA_RE.test(n) || !prodGlobs.some((g) => globMatches(g, n)); }));
 };
 function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: number, prodGlobs: readonly string[] = []): { oracles: UpsertOracleInput[]; metas: [string, OracleMeta][] } {
   if (!Array.isArray(raw)) return { oracles: [], metas: [] };
