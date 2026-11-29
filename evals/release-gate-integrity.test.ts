@@ -212,6 +212,10 @@ describe('Curia Mechanism Freeze Release Gate Integrity (ARCHITECTURE.md §1.1 &
 
     expect(hostPkg.exports?.['./client']).toBe('./lib/client.js');
 
+    const cliPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'packages/cli/package.json'), 'utf8')) as { readonly dependencies?: Record<string, string>; readonly files?: readonly string[] };
+    expect(Object.entries(cliPkg.dependencies ?? {}).filter(([, v]) => v.startsWith('workspace:'))).toEqual([]);
+    expect(cliPkg.files).toEqual(['lib']);
+
     const cliBinPath = join(REPO_ROOT, 'packages/cli/lib/bin.js');
     if (existsSync(cliBinPath)) {
       const cliBinSource = readFileSync(cliBinPath, 'utf8');
