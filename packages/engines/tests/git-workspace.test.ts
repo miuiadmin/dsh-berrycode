@@ -745,4 +745,89 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     expect(fs.lstatSync(path.join(repo, 'tests')).isDirectory()).toBe(true);
     expect(fs.readFileSync(path.join(repo, 'tests/index.ts'), 'utf8')).toBe('export const locked = "ORIG";\n');
   });
+
+  it('W74-3/W74-4: hardens 160000 submodule rollback against .git/core.worktree redirection, deletion, file/symlink replacement, and fake dir', async () => {
+    const victimDir = makeTempDir('berry-w74-victim-');
+    const victimSecret = path.join(victimDir, 'secret.txt');
+    fs.writeFileSync(victimSecret, 'DO_NOT_DELETE', 'utf8');
+
+    const subSrc = makeTempDir('berry-w74-subsrc-');
+    gitSync(subSrc, ['init']);
+    gitSync(subSrc, ['config', 'user.email', 'test@berry.local']);
+    gitSync(subSrc, ['config', 'user.name', 'Berry']);
+    fs.writeFileSync(path.join(subSrc, 'lib.ts'), 'export const SUB = "v1";\n', 'utf8');
+    gitSync(subSrc, ['add', '.']);
+    gitSync(subSrc, ['commit', '-m', 'sub init']);
+
+    const evilGit = makeTempDir('berry-w74-evilgit-');
+    gitSync(evilGit, ['init', '--bare']);
+    gitSync(evilGit, ['config', 'core.bare', 'false']);
+    gitSync(evilGit, ['config', 'core.worktree', victimDir]);
+
+    const repo = initRepo({ 'src/app.ts': 'export const app = 1;\n' });
+    gitSync(repo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '--name', 'custom-sub', subSrc, 'vendor/sub']);
+    gitSync(repo, ['commit', '-m', 'add submodule']);
+
+    const engine = new GitWorkspaceEngine();
+    const subPath = path.join(repo, 'vendor/sub');
+    const subLib = path.join(subPath, 'lib.ts');
+
+    // Case 1 (W74-3): overwrite vendor/sub/.git with gitdir pointing to evil repo whose core.worktree = victimDir
+    const snap1 = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.writeFileSync(path.join(subPath, '.git'), `gitdir: ${evilGit}\n`, 'utf8');
+    fs.writeFileSync(path.join(subPath, 'pwned.txt'), 'evil', 'utf8');
+    const res1 = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap1, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: [] });
+    expect(res1.ok).toBe(false);
+    expect(fs.readFileSync(victimSecret, 'utf8')).toBe('DO_NOT_DELETE');
+    expect(fs.readFileSync(subLib, 'utf8')).toBe('export const SUB = "v1";\n');
+    expect(fs.existsSync(path.join(subPath, 'pwned.txt'))).toBe(false);
+
+    // Case 2 (W74-3): poison .git/modules/custom-sub/config core.worktree -> victimDir & overwrite vendor/sub/.git -> ../../.git during dispatch
+    const modDir = fs.realpathSync(path.join(repo, '.git/modules/custom-sub'));
+    const origWorktree = gitSync(repo, ['config', '-f', path.join(modDir, 'config'), '--get', 'core.worktree']);
+    const snap2 = await engine.capturePreDispatchSnapshot(repo, []);
+    gitSync(repo, ['config', '-f', path.join(modDir, 'config'), 'core.worktree', victimDir]);
+    fs.writeFileSync(path.join(subPath, '.git'), 'gitdir: ../../.git\n', 'utf8');
+    fs.writeFileSync(subLib, 'TAMPERED\n', 'utf8');
+    const res2 = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap2, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: [] });
+    expect(res2.ok).toBe(false);
+    expect(fs.readFileSync(victimSecret, 'utf8')).toBe('DO_NOT_DELETE');
+    expect(fs.readFileSync(subLib, 'utf8')).toBe('export const SUB = "v1";\n');
+    gitSync(repo, ['config', '-f', path.join(modDir, 'config'), 'core.worktree', origWorktree]);
+
+    // Case 3 (W74-4): delete submodule dir completely (rm -rf vendor/sub) -> full restore
+    const snap3 = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.rmSync(subPath, { recursive: true, force: true });
+    const res3 = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap3, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: [] });
+    expect(res3.ok).toBe(false);
+    expect(fs.readFileSync(subLib, 'utf8')).toBe('export const SUB = "v1";\n');
+    expect(fs.lstatSync(path.join(subPath, '.git')).isFile()).toBe(true);
+
+    // Case 4 (W74-4): replace submodule with regular file -> full restore
+    const snap4 = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.rmSync(subPath, { recursive: true, force: true });
+    fs.writeFileSync(subPath, 'evil-file', 'utf8');
+    const res4 = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap4, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: [] });
+    expect(res4.ok).toBe(false);
+    expect(fs.readFileSync(subLib, 'utf8')).toBe('export const SUB = "v1";\n');
+
+    // Case 5 (W74-4): replace submodule with symlink to victimDir -> full restore, victim untouched
+    const snap5 = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.rmSync(subPath, { recursive: true, force: true });
+    fs.symlinkSync(victimDir, subPath);
+    const res5 = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap5, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: [] });
+    expect(res5.ok).toBe(false);
+    expect(fs.readFileSync(victimSecret, 'utf8')).toBe('DO_NOT_DELETE');
+    expect(fs.readFileSync(subLib, 'utf8')).toBe('export const SUB = "v1";\n');
+
+    // Case 6 (W74-4): strip .git and leave fake directory with evil files -> full restore
+    const snap6 = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.rmSync(subPath, { recursive: true, force: true });
+    fs.mkdirSync(subPath, { recursive: true });
+    fs.writeFileSync(path.join(subPath, 'fake.ts'), 'evil', 'utf8');
+    const res6 = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap6, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: [] });
+    expect(res6.ok).toBe(false);
+    expect(fs.existsSync(path.join(subPath, 'fake.ts'))).toBe(false);
+    expect(fs.readFileSync(subLib, 'utf8')).toBe('export const SUB = "v1";\n');
+  });
 });

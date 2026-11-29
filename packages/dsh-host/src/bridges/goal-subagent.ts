@@ -9,8 +9,7 @@ export interface EnsureRunGoalDriverInput { readonly runId: string; readonly obj
 export interface EnsureRunGoalDriverResult { readonly driver: 'goals' | 'followup' | 'none'; readonly goal?: unknown; }
 export interface DispatchFreshSubagentDeps { readonly state: BerrycodeRuntimeState; readonly config?: DshPluginConfig; readonly prewarmer?: ContextPrewarmerPort; }
 export interface DispatchFreshSubagentInput {
-  readonly runId: string; readonly unitId: string; readonly phase: TaskPhase;
-  readonly touchedPaths: readonly string[]; readonly mechanical: boolean; readonly prompt: string;
+  readonly runId: string; readonly unitId: string; readonly phase: TaskPhase; readonly touchedPaths: readonly string[]; readonly mechanical: boolean; readonly prompt: string;
   readonly parentAgent?: DshAgent; readonly readOnly?: boolean; readonly provider?: string; readonly repoRoot?: string;
 }
 export interface DispatchFreshSubagentResult { readonly route: ModelRouteDecision; readonly prewarmBytes: number; readonly activation: unknown; }
@@ -51,8 +50,7 @@ export async function ensureRunGoalDriver(ctx: DshContext, agent: DshAgent | und
       const req = { objective: input.objective, ...(input.maxGoalRounds !== undefined ? { maxGoalRounds: input.maxGoalRounds } : {}) };
       const isReal = Boolean(agent && (typeof goals.pause === 'function' || typeof goals.disarm === 'function' || goals.create.length >= 2 || (agent.session && typeof goals.update !== 'function')));
       const goal = isReal ? await goals.create(agent!, req) : await goals.create({ ...req, ...(sid ? { sessionId: sid } : {}) });
-      const ref = extractGoalRef(goal);
-      if (ref) runGoals.set(input.runId, ref);
+      const ref = extractGoalRef(goal); if (ref) runGoals.set(input.runId, ref);
       return { driver: 'goals', goal };
     } catch { /* fallback to agent.followup */ }
   }
@@ -65,10 +63,8 @@ export async function ensureRunGoalDriver(ctx: DshContext, agent: DshAgent | und
 }
 /** 安全释放（暂停）活跃 Run 的原生 Goal 驱动；缺失服务或调用失败时零异常返回 false。 */
 export async function releaseRunGoal(ctx: DshContext, agent: DshAgent | undefined, runId: string, _reason?: string): Promise<boolean> {
-  const goals = probeGoalsService(ctx, agent);
-  if (!goals) return false;
-  const isReal = typeof goals.pause === 'function' || typeof goals.disarm === 'function';
-  if (!isReal && !goals.update) return false;
+  const goals = probeGoalsService(ctx, agent); if (!goals) return false;
+  const isReal = typeof goals.pause === 'function' || typeof goals.disarm === 'function'; if (!isReal && !goals.update) return false;
   try {
     if (isReal) {
       if (!agent) return false;

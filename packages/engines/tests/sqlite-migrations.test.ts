@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   CODE_SCHEMA_VERSION,
   runSqliteMigrations,
+  SCHEMA_V1_SQL,
   SchemaVersionTooNewError,
   type SchemaMigration,
 } from '../src/sqlite-migrations.js';
@@ -424,6 +425,73 @@ describe('sqlite-migrations', () => {
       expect((db2.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number }).foreign_keys).toBe(1);
     } finally {
       db2.close();
+    }
+  });
+
+  it('W74-5: atomically backfills legacy v1 oracles.cwd under BEGIN IMMEDIATE, handles v1->v2 upgrade, and skips when oracles table is absent', () => {
+    const legacyV1Sql = SCHEMA_V1_SQL.replace('red_receipt_sha TEXT, cwd TEXT,', 'red_receipt_sha TEXT,');
+
+    // Case 1: Concurrent opens of legacy v1 DB serialize via BEGIN IMMEDIATE without duplicate column error
+    const { dbPath: racePath } = createTempDbPath('w74-5-race.db');
+    const seed1 = new DatabaseSync(racePath);
+    seed1.exec(`${legacyV1Sql} PRAGMA user_version = 1;`);
+    seed1.close();
+
+    const db1 = new DatabaseSync(racePath);
+    try {
+      let raced = false;
+      const origExec = db1.exec.bind(db1);
+      db1.exec = ((sql: string) => {
+        if (!raced && sql.trim() === 'BEGIN IMMEDIATE;') {
+          raced = true;
+          const other = new DatabaseSync(racePath);
+          try { runSqliteMigrations(other, { dbPath: racePath }); } finally { other.close(); }
+        }
+        return origExec(sql);
+      }) as typeof db1.exec;
+
+      const rep = runSqliteMigrations(db1, { dbPath: racePath });
+      expect(raced).toBe(true);
+      expect(rep.toVersion).toBe(1);
+      const cols = db1.prepare('PRAGMA table_info(oracles)').all() as { name: string }[];
+      expect(cols.some((c) => c.name === 'cwd')).toBe(true);
+    } finally {
+      db1.close();
+    }
+
+    // Case 2: Direct upgrade of legacy v1 DB (missing oracles.cwd) to targetVersion=2 backfills cwd before v2
+    const { dbPath: upgPath } = createTempDbPath('w74-5-upgrade.db');
+    const seed2 = new DatabaseSync(upgPath);
+    seed2.exec(`${legacyV1Sql} PRAGMA user_version = 1;`);
+    seed2.close();
+
+    const db2 = new DatabaseSync(upgPath);
+    try {
+      let sawCwdInV2 = false;
+      const v2: SchemaMigration = {
+        toVersion: 2,
+        description: 'Verify oracles.cwd exists before v2 runs',
+        up: (c) => {
+          const cols = c.prepare('PRAGMA table_info(oracles)').all() as { name: string }[];
+          sawCwdInV2 = cols.some((col) => col.name === 'cwd');
+          c.exec('SELECT cwd FROM oracles LIMIT 1;');
+        },
+      };
+      const rep = runSqliteMigrations(db2, { dbPath: upgPath, targetVersion: 2, migrations: [v2] });
+      expect(sawCwdInV2).toBe(true);
+      expect(rep.toVersion).toBe(2);
+    } finally {
+      db2.close();
+    }
+
+    // Case 3: Synthetic v1 DB without oracles table does not throw no such table: oracles
+    const db3 = new DatabaseSync(':memory:');
+    try {
+      db3.exec('CREATE TABLE dummy (id INTEGER PRIMARY KEY); PRAGMA user_version = 1;');
+      const rep = runSqliteMigrations(db3);
+      expect(rep.toVersion).toBe(1);
+    } finally {
+      db3.close();
     }
   });
 });

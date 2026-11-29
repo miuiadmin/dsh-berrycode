@@ -18,8 +18,7 @@ const PROJECTION_SCHEMA: ProjectionSchema = {
 let cachedAppendPluginRecord: AppendPluginRecordFn | null | undefined;
 async function loadAppendPluginRecord(): Promise<AppendPluginRecordFn | null> {
   if (cachedAppendPluginRecord !== undefined) return cachedAppendPluginRecord;
-  try { const mod = (await import(String(DSH_SESSION_MODULE))) as { readonly appendPluginRecord?: unknown }; cachedAppendPluginRecord = typeof mod?.appendPluginRecord === 'function' ? (mod.appendPluginRecord as AppendPluginRecordFn) : null; }
-  catch { cachedAppendPluginRecord = null; }
+  try { const mod = (await import(String(DSH_SESSION_MODULE))) as { readonly appendPluginRecord?: unknown }; cachedAppendPluginRecord = typeof mod?.appendPluginRecord === 'function' ? (mod.appendPluginRecord as AppendPluginRecordFn) : null; } catch { cachedAppendPluginRecord = null; }
   return cachedAppendPluginRecord;
 }
 interface SessionProjectionsRuntime {
@@ -36,29 +35,22 @@ const getProjectionsService = (ctx: DshContext): SessionProjectionsRuntime | und
 const visibleProjection = (s: Readonly<RunProjectionSummary> | null | undefined): Readonly<RunProjectionSummary> | null => (!s || s.tier <= 1 || s.state === 'IDLE' ? null : s);
 function resolveSessionId(session: unknown): string | null {
   if (typeof session === 'string' && session.length > 0) return session;
-  if (typeof session === 'object' && session !== null) {
-    const rec = session as { readonly id?: unknown; readonly sessionId?: unknown };
-    if (typeof rec.id === 'string' && rec.id.length > 0) return rec.id;
-    if (typeof rec.sessionId === 'string' && rec.sessionId.length > 0) return rec.sessionId;
-  }
-  return null;
+  if (typeof session !== 'object' || session === null) return null;
+  const rec = session as { readonly id?: unknown; readonly sessionId?: unknown };
+  return typeof rec.id === 'string' && rec.id.length > 0 ? rec.id : typeof rec.sessionId === 'string' && rec.sessionId.length > 0 ? rec.sessionId : null;
 }
 /** 统一计算 assessDue（供 prompt-context 与 sessionProjections 共享，保证同口径）。 */
 export function resolveAssessDue(state: BerrycodeRuntimeState, workspaceRoot: string, summary: Readonly<RunProjectionSummary>, interval?: number): boolean {
   if (summary.staleOracles > 0) return true;
   if (interval === undefined) return Boolean(summary.assessDue);
   if (summary.tier < 3 || summary.pauseReason === 'CONTROL_PLANE_TAMPERED') return false;
-  const store = state.stores.get(workspaceRoot);
-  if (!store) return Boolean(summary.assessDue);
-  try { const run = store.getActiveRun(workspaceRoot); return run !== null && run.runId === summary.runId && run.unitsDoneSinceAssess >= interval; }
-  catch { return Boolean(summary.assessDue); }
+  const store = state.stores.get(workspaceRoot); if (!store) return Boolean(summary.assessDue);
+  try { const run = store.getActiveRun(workspaceRoot); return run !== null && run.runId === summary.runId && run.unitsDoneSinceAssess >= interval; } catch { return Boolean(summary.assessDue); }
 }
 function projectActiveRun(session: unknown, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, config?: DshPluginConfig): Readonly<RunProjectionSummary> | null {
   if (state.ablated) return null;
-  const sessionId = resolveSessionId(session);
-  if (!sessionId) return null;
-  const binding = state.sessionToRun.get(state.resolveRootSession(sessionId));
-  if (!binding || binding.tier <= 1) return null;
+  const sessionId = resolveSessionId(session); if (!sessionId) return null;
+  const binding = state.sessionToRun.get(state.resolveRootSession(sessionId)); if (!binding || binding.tier <= 1) return null;
   let summary: Readonly<RunProjectionSummary> | null;
   try { summary = service.getActiveRunSummary(sessionId); } catch { return null; }
   if (!summary || summary.tier <= 1 || summary.state === 'IDLE') return null;

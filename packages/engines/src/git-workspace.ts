@@ -169,7 +169,8 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
 
 /** 零写 .git/objects 枚举当前脏路径（status --porcelain=v2 -z --ignored=matching）。 */
 export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPathEntry[]> {
-  const res = await execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching']);
+  let res = await execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching']);
+  if (res.exitCode !== 0) res = await execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=dirty']);
   if (res.exitCode !== 0) throw new Error(`git status failed (${res.exitCode}): ${res.stderr.trim()}`);
   const afterSpace = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p === -1) return null; } return s.slice(p + 1); };
   const tokens = res.stdout.split('\0'); const out: DirtyPathEntry[] = [];
@@ -189,6 +190,7 @@ export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPa
       }
     } else if (rec.startsWith('u ')) { const p = afterSpace(rec, 10); if (p !== null) out.push({ path: p, untracked: false, status: rec.slice(2, 4) }); }
   }
+  try { const gm = fs.readFileSync(path.join(repoRoot, '.gitmodules'), 'utf8'), seen = new Set(out.map((e) => e.path)); for (const m of gm.matchAll(/^\s*path\s*=\s*(.+)$/gm)) { const sp = normalizePosixPath(m[1]!.trim()); if (sp && !seen.has(sp)) try { const fp = path.join(repoRoot, sp); if (fs.lstatSync(fp).isDirectory() && !fs.existsSync(path.join(fp, '.git')) && fs.readdirSync(fp).length > 0) out.push({ path: sp, untracked: false, status: '.M' }); } catch { /* ignore */ } } } catch { /* no .gitmodules */ }
   return out;
 }
 
@@ -324,13 +326,31 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         if (staged) await execHardenedGit(realRoot, ['reset', 'HEAD', '--', rel]);
         const ls = (await execHardenedGit(realRoot, ['ls-tree', '-z', 'HEAD', '--', rel])).stdout;
         const gl = /^160000 commit ([0-9a-f]{40,64})\t/i.exec(ls)?.[1];
-        if (gl && !clearSymAnc(rel, false) && fs.existsSync(fullPath) && fs.lstatSync(fullPath).isDirectory() && fs.existsSync(path.join(fullPath, '.git'))) {
-          await execHardenedGit(fullPath, ['reset', '--hard', gl]); await execHardenedGit(fullPath, ['clean', '-fdx']);
+        if (gl) {
+          clearSymAnc(rel, true);
+          const cg = await execHardenedGit(realRoot, ['rev-parse', '--git-common-dir']);
+          const commonDir = cg.exitCode === 0 && cg.stdout.trim() ? realAbs(path.resolve(realRoot, cg.stdout.trim())) : '';
+          const modRoot = commonDir ? path.join(commonDir, 'modules') : '';
+          let modName = rel;
+          const gm = await execHardenedGit(realRoot, ['config', '--blob', 'HEAD:.gitmodules', '--null', '--get-regexp', '^submodule\\..*\\.path$']);
+          if (gm.exitCode === 0) for (const rec of gm.stdout.split('\0')) { const nl = rec.indexOf('\n'); if (nl > 15 && normalizePosixPath(rec.slice(nl + 1)) === rel) { modName = rec.slice(10, nl - 5); break; } }
+          const modCand = modRoot ? realAbs(path.join(modRoot, modName)) : '', dotGit = path.join(fullPath, '.git');
+          const inMods = Boolean(modRoot && modCand.startsWith(`${modRoot}/`) && fs.existsSync(path.join(modCand, 'HEAD')));
+          const embedded = !inMods && (() => { try { return fs.lstatSync(fullPath).isDirectory() && fs.lstatSync(dotGit).isDirectory(); } catch { return false; } })();
+          const modDir = inMods ? modCand : embedded ? dotGit : '';
+          if (inMods) {
+            const okPtr = (() => { try { if (!fs.lstatSync(fullPath).isDirectory() || !fs.lstatSync(dotGit).isFile()) return false; const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8')); return Boolean(m?.[1] && realAbs(path.resolve(fullPath, m[1].trim())) === modDir); } catch { return false; } })();
+            if (!okPtr) { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(fullPath, { recursive: true }); fs.writeFileSync(dotGit, `gitdir: ${normalizePosixPath(path.relative(fullPath, modDir))}\n`); }
+          }
+          if (modDir) {
+            const r = await execHardenedGit(fullPath, ['--git-dir', modDir, '--work-tree', fullPath, 'reset', '--hard', gl]);
+            if (r.exitCode === 0) await execHardenedGit(fullPath, ['--git-dir', modDir, '--work-tree', fullPath, 'clean', '-fdx']);
+          } else { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(fullPath, { recursive: true }); }
         } else if (!mirror.dirty.has(rel) && /^\d+\s+blob\s+/i.test(ls)) { clearSymAnc(rel, true); fs.rmSync(fullPath, { recursive: true, force: true }); await execHardenedGit(realRoot, ['checkout', 'HEAD', '--', rel]); }
         else {
           if (preDirty?.existed || preProt?.existed) clearSymAnc(rel, true);
-          if (!clearSymAnc(rel, false)) try { const st = fs.lstatSync(fullPath); if (st.isSymbolicLink() || (st.isDirectory() && !gl) || (st.isFile() && st.nlink > 1)) fs.rmSync(fullPath, { recursive: true, force: true }); } catch { /* ignore */ }
-          if ((await execHardenedGit(realRoot, ['checkout', '--', rel])).exitCode !== 0 && !preDirty?.existed && !preProt?.existed && !clearSymAnc(rel, false) && !gl) fs.rmSync(fullPath, { recursive: true, force: true });
+          if (!clearSymAnc(rel, false)) try { const st = fs.lstatSync(fullPath); if (st.isSymbolicLink() || st.isDirectory() || (st.isFile() && st.nlink > 1)) fs.rmSync(fullPath, { recursive: true, force: true }); } catch { /* ignore */ }
+          if ((await execHardenedGit(realRoot, ['checkout', '--', rel])).exitCode !== 0 && !preDirty?.existed && !preProt?.existed && !clearSymAnc(rel, false)) fs.rmSync(fullPath, { recursive: true, force: true });
         }
       }
       rolledBack.push(rel);

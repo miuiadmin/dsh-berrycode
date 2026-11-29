@@ -238,6 +238,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         const plan = isGit
           ? await recoverCrashNonDestructively({ repoRoot: workspaceRoot, runId, state: snap?.run?.state ?? 'EXECUTING', activeUnitId: snap?.run?.activeUnitId ?? null, managedPaths, pendingIntegrationTreeSha: snap?.run?.pendingIntegrationTreeSha ?? null, lastEventsSummary })
           : null;
+        if (!state.reuseCatalogs.has(runId) && store) { const c = new ContextPrewarmerEngine({ store, workspaceRoot }).compileSliceReuseCatalog(runId); if (c) state.reuseCatalogs.set(runId, c); }
         const resolved = resolveAgent(agent, sessionId), catalog = state.reuseCatalogs.get(runId);
         const a4 = snap?.run && snap.run.tier >= 3
           ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'recovery', ...(resolved ? { agent: resolved } : {}), ...(plan ? { recoveryDrift: plan.restoredPaths.length > 0 } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })

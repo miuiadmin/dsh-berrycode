@@ -52,6 +52,7 @@ const normFlag = (a: string): string => { if (!a.startsWith('--')) return a; con
 const sha256File = (abs: string): string => createHash('sha256').update(readFileSync(abs)).digest('hex');
 const safeReal = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
 const isFile = (p: string): boolean => { try { return statSync(p).isFile(); } catch { return false; } };
+const isDir = (p: string): boolean => { try { return statSync(p).isDirectory(); } catch { return false; } };
 const isSym = (p: string): boolean => { try { return lstatSync(p).isSymbolicLink(); } catch { return false; } };
 const hashEntry = (p: string): string => { try { const st = lstatSync(p); return st.isSymbolicLink() ? `L:${readlinkSync(p)}` : st.isFile() ? sha256File(p) : ''; } catch { return ''; } };
 const isInsideRoot = (abs: string, root: string): boolean => { const r = relative(root, abs); return r !== '' && !r.startsWith('..') && !isAbsolute(r); };
@@ -185,7 +186,11 @@ export function validateOracleArgv(argv: readonly string[]): ArgvValidationResul
     const mod = head === 'pytest' ? 'pytest' : (rest[0] === '-m' && (rest[1] === 'pytest' || rest[1] === 'unittest') ? rest[1] : null);
     const pyRest = head === 'pytest' ? rest : mod ? rest.slice(2) : null;
     if (!pyRest) return deny('Only `python -m pytest` or `python -m unittest` is allowed');
-    return pyRest.some((a, i) => a === '--' || a === '-' || a === '--command' || (mod === 'pytest' && PYTEST_BAD_RE.test(a)) || (mod === 'unittest' && (UNITTEST_BAD_RE.test(a) || ((a === '-s' || a === '--start-directory') && !pyRest[i + 1])))) ? deny(`Forbidden ${mod}/python flag or -- separator`) : { ok: true, framework: mod! };
+    if (pyRest.some((a, i) => a === '--' || a === '-' || a === '--command' || (mod === 'pytest' && PYTEST_BAD_RE.test(a)) || (mod === 'unittest' && (UNITTEST_BAD_RE.test(a) || ((a === '-s' || a === '--start-directory') && !pyRest[i + 1]))))) return deny(`Forbidden ${mod}/python flag or -- separator`);
+    if (mod === 'unittest' && pyRest[0]?.toLowerCase() === 'discover') {
+      for (let i = 1; i < pyRest.length; i += 1) { const a = pyRest[i]!; if (/^-[hvqfcb]*[spk]$/.test(a) || a === '--start-directory' || (a.length >= 3 && ('--pattern'.startsWith(a) || '--durations'.startsWith(a)))) i += 1; else if (!a.startsWith('-')) return deny(`Positional unittest discover argument forbidden: ${a}`); }
+    }
+    return { ok: true, framework: mod! };
   }
   if (head === 'node') {
     if (rest.some((a) => a === '--' || NODE_BAD_RE.test(normFlag(a)))) return deny('Forbidden node flag or -- separator');
@@ -209,17 +214,18 @@ export function augmentWithMachineReport(argv: readonly string[], framework: Tes
   return { argv: out, framework, reportFile: null, reportFormat: 'node-tap' };
 }
 /** 解析各测试框架机器报告，提取精确的 passed / failed / skipped 计数。 */
-export function parseMachineReport(format: ReportFormat, content: string): MachineReportCounts | null {
+export function parseMachineReport(format: ReportFormat, content: string, lineFiltered?: ReadonlyMap<string, ReadonlySet<number>>): MachineReportCounts | null {
   const s = content.trim(); if (!s) return null;
   if (format === 'vitest-json' || format === 'jest-json') {
     try {
-      const d = JSON.parse(s.includes('{') ? s.slice(s.indexOf('{')) : s) as { numPassedTests?: number; numFailedTests?: number; numFailedTestSuites?: number; numPendingTests?: number; numTodoTests?: number; success?: boolean; testResults?: { status?: string; assertionResults?: { status?: string }[] }[] };
-      if (typeof d.numPassedTests === 'number' || typeof d.numFailedTests === 'number' || typeof d.numFailedTestSuites === 'number') return { passed: d.numPassedTests ?? 0, failed: (d.numFailedTests ?? 0) > 0 ? d.numFailedTests! : (d.numFailedTestSuites ?? 0) > 0 ? d.numFailedTestSuites! : (d.success === false ? 1 : 0), skipped: (d.numPendingTests ?? 0) + (d.numTodoTests ?? 0) };
+      const d = JSON.parse(s.includes('{') ? s.slice(s.indexOf('{')) : s) as { numPassedTests?: number; numFailedTests?: number; numFailedTestSuites?: number; numPendingTests?: number; numTodoTests?: number; success?: boolean; testResults?: { name?: string; status?: string; assertionResults?: { status?: string; duration?: number; location?: { line?: number } }[] }[] };
+      if ((!lineFiltered?.size || !Array.isArray(d.testResults)) && (typeof d.numPassedTests === 'number' || typeof d.numFailedTests === 'number' || typeof d.numFailedTestSuites === 'number')) return { passed: d.numPassedTests ?? 0, failed: (d.numFailedTests ?? 0) > 0 ? d.numFailedTests! : (d.numFailedTestSuites ?? 0) > 0 ? d.numFailedTestSuites! : (d.success === false ? 1 : 0), skipped: (d.numPendingTests ?? 0) + (d.numTodoTests ?? 0) };
       if (!Array.isArray(d.testResults)) return null;
       let passed = 0; let failed = 0; let skipped = 0; let suiteFailed = 0;
       for (const r of d.testResults) {
+        const lines = format === 'vitest-json' && lineFiltered?.size && typeof r.name === 'string' ? lineFiltered.get(safeReal(r.name)) : undefined;
         let rf = 0;
-        for (const a of r.assertionResults ?? []) { if (a.status === 'passed') passed += 1; else if (a.status === 'failed') { failed += 1; rf += 1; } else if (a.status === 'pending' || a.status === 'skipped' || a.status === 'todo') skipped += 1; }
+        for (const a of r.assertionResults ?? []) { if (a.status === 'passed') passed += 1; else if (a.status === 'failed') { failed += 1; rf += 1; } else if (a.status === 'pending' || a.status === 'skipped' || a.status === 'todo') { if (!(lines && a.status === 'skipped' && typeof a.duration !== 'number' && !lines.has(a.location?.line ?? -1))) skipped += 1; } }
         if (rf === 0 && r.status === 'failed') suiteFailed += 1;
       }
       return { passed, failed: failed > 0 ? failed : suiteFailed > 0 ? suiteFailed : (d.success === false ? 1 : 0), skipped };
@@ -349,7 +355,7 @@ export function collectV8Coverage(v8Dir: string, repoRoot: string): CoverageSumm
   return { coveredPaths: [...covered].sort(), lineRate: totalBytes > 0 ? coveredBytes / totalBytes : null };
 }
 
-async function defaultComputeTreeDigest(repoRoot: string): Promise<string> {
+async function defaultComputeTreeDigest(repoRoot: string, skipIgnored = false): Promise<string> {
   const absRoot = safeReal(repoRoot);
   const hashDir = (): string => {
     const h = createHash('sha256');
@@ -360,7 +366,7 @@ async function defaultComputeTreeDigest(repoRoot: string): Promise<string> {
   try {
     const [head, dirty] = await Promise.all([execHardenedGit(absRoot, ['rev-parse', '--verify', 'HEAD']), listDirtyPaths(absRoot)]);
     const h = createHash('sha256').update(head.exitCode === 0 ? head.stdout.trim() : '<unborn>').update('\0');
-    for (const d of [...dirty].sort((a, b) => a.path.localeCompare(b.path) || a.status.localeCompare(b.status))) h.update(d.status).update('\0').update(d.path).update('\0').update(hashEntry(resolve(absRoot, d.path))).update('\n');
+    for (const d of [...dirty].sort((a, b) => a.path.localeCompare(b.path) || a.status.localeCompare(b.status))) if (!skipIgnored || d.status !== '!') h.update(d.status).update('\0').update(d.path).update('\0').update(hashEntry(resolve(absRoot, d.path))).update('\n');
     return h.digest('hex');
   } catch { return hashDir(); }
 }
@@ -383,21 +389,26 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
   const val = validateOracleArgv(input.argv);
   if (!val.ok) return mk(false, val.reason, null, undefined, undefined, 'FIREWALL_BLOCKED');
   const absRoot = safeReal(input.repoRoot), runCwd = input.cwd ? safeReal(isAbsolute(input.cwd) ? resolve(input.cwd) : resolve(absRoot, input.cwd)) : input.repoRoot;
-  if (input.cwd && ((runCwd !== absRoot && !isInsideRoot(runCwd, absRoot)) || !existsSync(runCwd))) return mk(false, `Oracle cwd outside repoRoot or missing: ${input.cwd}`, null, undefined, undefined, 'FIREWALL_BLOCKED');
+  if (input.cwd && ((runCwd !== absRoot && !isInsideRoot(runCwd, absRoot)) || !isDir(runCwd))) return mk(false, `Oracle cwd outside repoRoot or missing: ${input.cwd}`, null, undefined, undefined, 'FIREWALL_BLOCKED');
   if (val.framework === 'unittest') for (let i = Math.max(0, input.argv.indexOf('unittest') + 1); i < input.argv.length; i += 1) {
     const a = input.argv[i]!, rawDir = a === '-s' || a === '--start-directory' ? (input.argv[++i] ?? '') : a.startsWith('--start-directory=') ? a.slice(18) : null;
-    if (rawDir !== null) { const d = safeReal(resolve(runCwd, rawDir)); if (!rawDir || (d !== absRoot && !isInsideRoot(d, absRoot)) || !existsSync(d)) return mk(false, `Oracle unittest start-directory outside repoRoot or missing: ${rawDir}`, null, undefined, undefined, 'FIREWALL_BLOCKED'); }
+    if (rawDir !== null) { const d = safeReal(resolve(runCwd, rawDir)); if (!rawDir || (d !== absRoot && !isInsideRoot(d, absRoot)) || !isDir(d)) return mk(false, `Oracle unittest start-directory outside repoRoot or missing: ${rawDir}`, null, undefined, undefined, 'FIREWALL_BLOCKED'); }
   }
   const closure = verifyTestClosureHashes(input.repoRoot, input.lockedClosureHashes, opts.knownShadowCheckDirs);
   if (!closure.ok) return mk(false, closure.detail ?? 'Closure tampered', null, undefined, undefined, 'FIREWALL_BLOCKED');
   const digestFn = opts.computeTreeDigest ?? defaultComputeTreeDigest;
-  const beforeDigest = await digestFn(input.repoRoot);
+  let beforeDigest = await digestFn(input.repoRoot);
   if (input.candidateTreeDigest && beforeDigest !== input.candidateTreeDigest) return mk(false, 'Candidate tree digest mismatch before verification', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_TIER_MS[input.timeoutTier];
   const buildArgv = opts.runBuildBeforeTest ? resolveBuildArgv(runCwd) : null;
   if (buildArgv) {
+    const preSrc = !opts.computeTreeDigest && existsSync(join(absRoot, '.git')) ? await defaultComputeTreeDigest(input.repoRoot, true) : null;
     const b = await spawnWithGroupKill(buildArgv, { cwd: runCwd, env: sanitizeEnv(opts.env ?? process.env), timeoutMs, signal: opts.signal });
     if (b.exitCode !== 0 || b.timedOut || b.aborted) return mk(false, `Build-before-test failed: ${(b.stderr || b.stdout).trim().slice(-300)}`, b.exitCode, undefined, undefined, 'ORACLE_FAILED', classifyFailure({ exitCode: b.exitCode, stderrTail: b.stderr.slice(-4096), infraTimeout: b.timedOut }));
+    const c2 = verifyTestClosureHashes(input.repoRoot, input.lockedClosureHashes, opts.knownShadowCheckDirs);
+    if (!c2.ok) return mk(false, c2.detail ?? 'Closure tampered', null, undefined, undefined, 'FIREWALL_BLOCKED');
+    if (preSrc !== null && (await defaultComputeTreeDigest(input.repoRoot, true)) !== preSrc) return mk(false, 'Workspace mutated during build-before-test', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
+    beforeDigest = await digestFn(input.repoRoot);
   }
   const port = await allocateEphemeralPort();
   const reportDir = mkdtempSync(join(tmpdir(), 'berry-oracle-'));
@@ -407,9 +418,11 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
     const env = sanitizeEnv(opts.env ?? process.env, { PORT: String(port), BERRY_TEST_PORT: String(port), ...(v8Dir ? { NODE_V8_COVERAGE: v8Dir } : {}), ...(val.framework === 'pytest' || val.framework === 'unittest' ? { PYTHONDONTWRITEBYTECODE: '1' } : {}) });
     const proc = await spawnWithGroupKill(aug.argv, { cwd: runCwd, env, timeoutMs, signal: opts.signal });
     const afterDigest = await digestFn(input.repoRoot);
-    if ((input.candidateTreeDigest && afterDigest !== input.candidateTreeDigest) || afterDigest !== beforeDigest) return mk(false, 'Workspace mutated during oracle verification (TOCTOU)', proc.exitCode, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
+    if ((!buildArgv && input.candidateTreeDigest && afterDigest !== input.candidateTreeDigest) || afterDigest !== beforeDigest) return mk(false, 'Workspace mutated during oracle verification (TOCTOU)', proc.exitCode, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
     const cov = v8Dir ? collectV8Coverage(v8Dir, input.repoRoot) : (opts.lcovPath && isFile(opts.lcovPath) ? parseLcovCoverage(readFileSync(opts.lcovPath, 'utf8'), input.repoRoot) : { coveredPaths: [], lineRate: null });
-    const parsed = parseMachineReport(aug.reportFormat, aug.reportFile && isFile(aug.reportFile) ? readFileSync(aug.reportFile, 'utf8') : aug.reportFormat === 'unittest-text' ? proc.stderr : proc.stdout);
+    const vitestLines = val.framework === 'vitest' ? new Map<string, Set<number>>() : undefined;
+    if (vitestLines) for (const a of input.argv.slice(1)) { const m = /^([^-].*):(\d+)(?::\d+)?$/.exec(a); if (m) { const k = safeReal(resolve(runCwd, m[1]!)); (vitestLines.get(k) ?? vitestLines.set(k, new Set()).get(k)!).add(Number(m[2])); } }
+    const parsed = parseMachineReport(aug.reportFormat, aug.reportFile && isFile(aug.reportFile) ? readFileSync(aug.reportFile, 'utf8') : aug.reportFormat === 'unittest-text' ? proc.stderr : proc.stdout, vitestLines);
     const c: MachineReportCounts = parsed ?? { passed: 0, failed: 0, skipped: 0 };
     if (proc.timedOut || proc.aborted) return mk(false, proc.timedOut ? `Timed out after ${timeoutMs}ms` : 'Oracle aborted', proc.exitCode, c, cov, 'ORACLE_FAILED', classifyFailure({ exitCode: proc.exitCode, stderrTail: proc.stderr.slice(-4096), infraTimeout: proc.timedOut }));
     if (c.passed === 0 && c.failed === 0 && c.skipped === 0 && proc.signal === null && proc.exitCode !== 137 && (proc.exitCode === 0 || parsed !== null)) return mk(false, 'Zero tests executed', proc.exitCode, c, cov, 'ZERO_TESTS_EXECUTED');

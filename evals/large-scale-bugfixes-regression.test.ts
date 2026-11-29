@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  computeTestClosureHashes,
   ContextPrewarmerEngine,
   detectNativeAnalyzers,
   parseMachineReport,
@@ -15,6 +16,7 @@ import {
   validateOracleArgv,
 } from '../packages/engines/src/index.js';
 import {
+  apply as applyHost,
   BerrycodeRuntimeState,
   BerrycodeServiceImpl,
   createBerryToolDefinitions,
@@ -22,6 +24,7 @@ import {
   HMR_RETAINER_SYMBOL,
   name as hostPluginName,
   runHostAssessmentWorkflow,
+  type DshCommandDefinition,
   type DshContext,
   type DshSessionEvent,
 } from '../packages/dsh-host/src/index.js';
@@ -483,6 +486,108 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
       state.disposeAllStores();
     } finally {
       try { git(repo, ['worktree', 'remove', '--force', wt]); } catch { /* ignore */ }
+    }
+  });
+
+  it('Demo #19 Bug 2: mutator inferOracleScopePrefixes ignores root .env.* and polyglot config files so package-scoped oracles do not mutate sibling packages', async () => {
+    const repo = initGitRepo('berry-mutator-env-', {
+      '.env.local': 'LOCAL_FLAG=1\n',
+      'pyproject.toml': '[project]\nname = "demo"\n',
+      'go.mod': 'module demo\n',
+      'Cargo.toml': '[workspace]\n',
+      'package.json': JSON.stringify({ name: 'mono', private: true }),
+      'packages/parser/package.json': JSON.stringify({ name: '@mono/parser' }),
+      'packages/parser/src/parse.mjs': 'export function isPositive(n) { return n >= 1; }\n',
+      'packages/parser/tests/parse.test.mjs': `import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { isPositive } from '../src/parse.mjs';\ntest('boundary', () => { assert.equal(isPositive(1), true); assert.equal(isPositive(0), false); });\n`,
+      'packages/plugin-sdk/package.json': JSON.stringify({ name: '@mono/plugin-sdk' }),
+      'packages/plugin-sdk/src/guard.mjs': 'export function allow(n) { return n >= 10; }\n',
+    });
+
+    const closure = computeTestClosureHashes(repo, ['packages/parser/tests/parse.test.mjs']);
+    expect(Object.keys(closure)).toEqual(expect.arrayContaining(['.env.local', 'pyproject.toml', 'go.mod', 'Cargo.toml']));
+
+    const mutator = createMutatorVerifier({ targetPaths: ['packages/plugin-sdk/src/guard.mjs'], maxMutants: 4 });
+    const res = await mutator.verify({
+      repoRoot: repo,
+      oracleId: 'orc-parser',
+      kind: 'unit',
+      argv: [process.execPath, '--test', 'packages/parser/tests/parse.test.mjs'],
+      timeoutTier: 'fast_30s',
+      lockedClosureHashes: closure,
+      candidateTreeDigest: '',
+    });
+    expect(res.ok, res.summary).toBe(true);
+    expect(res.summary).toContain('skipped');
+  });
+
+  it('Demo #21 Bug 4: cold /berry resume rehydrates state.reuseCatalogs from SQLite shared_primitive notes for A4 recovery and subsequent slice_closeout workflows', async () => {
+    const repo = initGitRepo('berry-resume-catalog-', { 'src/shared.ts': 'export function calcTax(v: number): number { return v * 0.1; }\n' });
+    const dshHome = makeTempDir('berry-resume-cat-dsh-');
+    const store = SqliteStateStore.open({ gitCommonDir: join(repo, '.git'), dshHome, workspaceRoot: repo });
+    openStores.push(store);
+    const runId = 'run-resume-cat';
+    store.createRun({ runId, workspaceRoot: repo, ownerSessionId: 's-old', ownerPid: 999999, leaseMs: 60_000, tier: 3, state: 'EXECUTING', originalObjective: 'E-commerce marathon', currentObjective: 'E-commerce marathon', baseCommitSha: git(repo, ['rev-parse', 'HEAD']) });
+    store.updateRunFields(runId, { ultracodeClarified: true });
+    store.upsertRequirements(runId, [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Keep catalog', revisionIntroduced: 1 }]);
+    store.upsertUnits(runId, [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Unit 1', scopeSummary: 'src', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], revisionBound: 1, retryRung: 0, status: 'in_progress', commitSha: null }]);
+    store.updateRunFields(runId, { activeUnitId: 'U-1' });
+    store.upsertLedgerNote(repo, { noteId: 'prim-1', kind: 'shared_primitive', scopePath: 'src/shared.ts', title: 'calcTax', summary: 'export function calcTax(v: number): number', status: 'active' });
+    store.close();
+    writeFileSync(join(repo, 'src/shared.ts'), 'export function calcTax(v: number): number { return v * 0.2; }\n', 'utf8');
+
+    // Clear HMR retainer to simulate cold SIGKILL restart with empty in-memory reuseCatalogs
+    const g = globalThis as Record<PropertyKey, unknown>;
+    const prevRetainer = g[HMR_RETAINER_SYMBOL];
+    delete g[HMR_RETAINER_SYMBOL];
+    try {
+      const commands = new Map<string, DshCommandDefinition>();
+      const listeners = new Map<string, ((...a: unknown[]) => void)[]>();
+      const seenCatalogs: (string | undefined)[] = [];
+      const wfEngine = {
+        start: async (opts: { readonly args?: Record<string, unknown> }) => {
+          seenCatalogs.push(typeof opts.args?.reuseCatalog === 'string' ? opts.args.reuseCatalog : undefined);
+          for (const fn of listeners.get('session/event') ?? []) {
+            fn({ id: 's-new' }, { type: 'tool/executed', sessionId: 's-new', agentId: 'aud-1', toolName: 'read', payload: { callId: 'c1' } } as DshSessionEvent);
+            fn({ id: 's-new' }, { type: 'tool/executed', sessionId: 's-new', agentId: 'aud-2', toolName: 'grep', payload: { callId: 'c2' } } as DshSessionEvent);
+          }
+          return {
+            id: 'wf-rec-cat',
+            agentsStarted: 2,
+            result: Promise.resolve({
+              verdict: 'CONTINUE',
+              requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/shared.ts:1', gap: 'U-1 in progress' }],
+              evidenceAudit: { allOraclesProvenAndFresh: false, antiSlopClean: true, blockingFindings: [] },
+              architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
+              planMandatedDefects: [],
+              remediationTasks: [],
+            }),
+          };
+        },
+      };
+      const ctx: DshContext = {
+        get: (k: string) => (k === 'workflowEngine' ? wfEngine : undefined),
+        on: (ev, fn) => { const arr = listeners.get(ev) ?? []; arr.push(fn); listeners.set(ev, arr); return () => {}; },
+        inject: (_deps, fn) => { fn(ctx); return () => {}; },
+        commands: { register: (def) => { commands.set(def.name, def); return () => {}; } },
+      };
+
+      const service = applyHost(ctx, { dshHome });
+      const berryCmd = commands.get('berry');
+      expect(berryCmd).toBeDefined();
+      const out = String(await berryCmd!.execute!({ sessionId: 's-new', workspaceRoot: repo }, 'resume'));
+      const jsonIdx = out.indexOf('{');
+      expect(jsonIdx).toBeGreaterThanOrEqual(0);
+      const parsed = JSON.parse(out.slice(jsonIdx)) as { assessment?: { ok?: boolean } };
+      expect(parsed.assessment?.ok, out).toBe(true);
+      expect(seenCatalogs).toHaveLength(1);
+      expect(seenCatalogs[0]).toContain('src/shared.ts: calcTax');
+      const bucket = (g[HMR_RETAINER_SYMBOL] as Map<string, { state: BerrycodeRuntimeState }> | undefined)?.get(hostPluginName);
+      expect(bucket?.state.reuseCatalogs.get(runId)).toContain('src/shared.ts: calcTax');
+      expect(service.getActiveRunSummary('s-new')?.runId).toBe(runId);
+      bucket?.state.disposeAllStores();
+    } finally {
+      if (prevRetainer !== undefined) g[HMR_RETAINER_SYMBOL] = prevRetainer;
+      else delete g[HMR_RETAINER_SYMBOL];
     }
   });
 });

@@ -260,7 +260,10 @@ describe('Concurrent Build Atomic Publish & Stale-Lock Resilience', () => {
         const cliBuildRes = await spawnNodeAsync([CLI_BUILD_SCRIPT]);
         expect(cliBuildRes.signal).toBeNull();
         expect(cliBuildRes.code, cliBuildRes.stderr).toBe(0);
-        expect(existsSync(cliLockDir)).toBe(false);
+        if (existsSync(cliLockDir)) {
+          // A sibling Vitest fork running prepack may hold a fresh live lock; confirm our 60s-old stale lock was reclaimed.
+          expect(Date.now() - statSync(cliLockDir).mtimeMs).toBeLessThan(15_000);
+        }
         expect(listLeftoverBuildArtifacts(CLI_DIR, [cliBuildRes.pid])).toEqual([]);
         expect(existsSync(CLI_BIN_JS)).toBe(true);
 

@@ -1,14 +1,9 @@
-/**
- * Opt-in 架构适应度校验器（.berrycode/arch-manifest.yaml，Layer 1，零外部依赖）。
- * 契约见 docs/ARCHITECTURE.md §4.4 (I4)：缺省静默，存在即校验 Layer 矩阵、Canonical Owner 与 Public API。
- */
+/** Opt-in 架构适应度校验器（.berrycode/arch-manifest.yaml，Layer 1，零外部依赖）。契约见 docs/ARCHITECTURE.md §4.4 (I4)：缺省静默，存在即校验 Layer 矩阵、Canonical Owner 与 Public API。 */
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { globMatches, type AnalyzerFinding } from '@berrycode/core';
-
 export interface ArchLayerRule { readonly name: string; readonly globs: readonly string[]; readonly forbidImports: readonly string[]; }
 export interface ArchManifest { readonly layers: readonly ArchLayerRule[]; readonly canonicalOwners: Readonly<Record<string, string>>; readonly publicApi: Readonly<Record<string, readonly string[]>>; }
-
 type MutableLayer = { name: string; globs: string[]; forbidImports: string[] };
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'lib', '.git']);
 const SRC_RE = /\.[cm]?[jt]sx?$/i;
@@ -19,7 +14,6 @@ const NAMED_EXPORT_RE = /\bexport(?:\s+type)?\s*\{([^}]*)\}/g;
 const LOCAL_NAMED_EXPORT_RE = /\bexport(?:\s+type)?\s*\{([^}]*)\}(?!\s*from\s*['"])/g;
 const STAR_EXPORT_RE = /\bexport(?:\s+type)?\s*\*\s*from\s*['"]([^'"]+)['"]/g;
 const RESOLVE_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
-
 const norm = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
 const lineOf = (s: string, idx: number): number => s.slice(0, idx).split('\n').length;
 const unquote = (s: string): string => { const t = s.trim(); return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1) : t; };
@@ -30,10 +24,8 @@ const splitKV = (s: string): [string, string] | null => { const i = s.indexOf(':
 const matchesForbid = (spec: string, pat: string): boolean => !pat ? false : pat.includes('*') || pat.includes('?') ? globMatches(pat, spec) || globMatches(pat.replace(/\*+/g, '**'), spec) : spec.includes(pat);
 const parseNamedExports = (body: string): string[] => body.split(',').map((p) => { const c = p.replace(/^\s*type\s+/, '').trim(); return /\bas\s+([A-Za-z_$][\w$]*)$/.exec(c)?.[1] ?? /^([A-Za-z_$][\w$]*)$/.exec(c)?.[1] ?? ''; }).filter(Boolean);
 const insideRoot = (realRoot: string, p: string): string | null => { try { const r = realpathSync(p); return r === realRoot || r.startsWith(`${realRoot}${sep}`) ? r : null; } catch { return null; } };
-
 function stripComments(src: string): string {
-  let out = '', i = 0, tpl = false;
-  const depths: number[] = [];
+  let out = '', i = 0, tpl = false; const depths: number[] = [];
   while (i < src.length) {
     const ch = src[i]!, nx = src[i + 1];
     if (tpl) {
@@ -56,9 +48,7 @@ function stripComments(src: string): string {
   }
   return out;
 }
-
-export const findArchManifestPath = (repoRoot: string): string | null =>
-  ['arch-manifest.yaml', 'arch-manifest.yml'].map((f) => join(repoRoot, '.berrycode', f)).find(existsSync) ?? null;
+export const findArchManifestPath = (repoRoot: string): string | null => ['arch-manifest.yaml', 'arch-manifest.yml'].map((f) => join(repoRoot, '.berrycode', f)).find(existsSync) ?? null;
 
 export function parseArchManifest(raw: string): ArchManifest {
   const trimmed = raw.trim(), empty: ArchManifest = { layers: [], canonicalOwners: {}, publicApi: {} };
@@ -111,44 +101,35 @@ export function parseArchManifest(raw: string): ArchManifest {
   }
   return { layers, canonicalOwners, publicApi };
 }
-
 function collectFiles(root: string, dir: string, out: string[]): void {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     if (SKIP_DIRS.has(e.name)) continue;
     const full = join(dir, e.name);
-    if (e.isDirectory()) collectFiles(root, full, out);
-    else if (e.isFile() && SRC_RE.test(e.name)) out.push(norm(relative(root, full)));
+    if (e.isDirectory()) collectFiles(root, full, out); else if (e.isFile() && SRC_RE.test(e.name)) out.push(norm(relative(root, full)));
   }
 }
-
 function collectExports(realRoot: string, absFile: string, visited: Set<string>): Set<string> {
   const syms = new Set<string>();
   if (visited.has(absFile) || !existsSync(absFile)) return syms;
   visited.add(absFile);
-  let text: string;
-  try { text = stripComments(readFileSync(absFile, 'utf8')); } catch { return syms; }
+  let text: string; try { text = stripComments(readFileSync(absFile, 'utf8')); } catch { return syms; }
   for (const m of text.matchAll(EXPORT_SYM_RE)) { const s = m[1] ?? m[2]; if (s) syms.add(s); }
   for (const m of text.matchAll(NAMED_EXPORT_RE)) for (const name of parseNamedExports(m[1] ?? '')) syms.add(name);
   for (const m of text.matchAll(STAR_EXPORT_RE)) {
-    const spec = m[1];
-    if (!spec || (!spec.startsWith('./') && !spec.startsWith('../'))) continue;
+    const spec = m[1]; if (!spec || (!spec.startsWith('./') && !spec.startsWith('../'))) continue;
     const raw = resolve(dirname(absFile), spec), stem = raw.replace(SRC_RE, '');
     const hit = [raw, ...RESOLVE_EXTS.flatMap((e) => [`${stem}${e}`, `${stem}/index${e}`])].map((c) => insideRoot(realRoot, c)).find((c): c is string => c !== null && statSync(c).isFile());
     if (hit) for (const s of collectExports(realRoot, hit, visited)) syms.add(s);
   }
   return syms;
 }
-
 export function runArchFitnessCheck(repoRoot: string, changedPaths?: readonly string[]): readonly AnalyzerFinding[] {
-  const manifestPath = findArchManifestPath(repoRoot);
-  if (!manifestPath) return [];
-  const realRoot = realpathSync(resolve(repoRoot));
-  if (!insideRoot(realRoot, manifestPath)) return [];
+  const manifestPath = findArchManifestPath(repoRoot); if (!manifestPath) return [];
+  const realRoot = realpathSync(resolve(repoRoot)); if (!insideRoot(realRoot, manifestPath)) return [];
   const manifest = parseArchManifest(readFileSync(manifestPath, 'utf8')), targets = new Set<string>();
   const all = !changedPaths?.length ? (() => { const o: string[] = []; collectFiles(realRoot, realRoot, o); return o.sort(); })() : [...changedPaths, ...Object.keys(manifest.publicApi)];
   for (const raw of all) {
-    const real = insideRoot(realRoot, isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw));
-    if (!real) continue;
+    const real = insideRoot(realRoot, isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw)); if (!real) continue;
     const rel = norm(relative(realRoot, real));
     if (SRC_RE.test(rel) && !rel.split('/').some((seg) => SKIP_DIRS.has(seg))) targets.add(rel);
   }

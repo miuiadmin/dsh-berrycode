@@ -646,7 +646,7 @@ function inferOracleScopePrefixes(repoRootReal: string, input: InPlaceOracleInpu
   if (relCwd) return [relCwd];
   const closurePaths = Object.keys(input.lockedClosureHashes ?? {})
     .map((p) => normPrefix(p))
-    .filter((p) => p && !p.startsWith('node_modules/') && !/^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|(?:vitest|jest)\.config\.[^/]+|pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$/.test(p));
+    .filter((p) => p && !p.startsWith('node_modules/') && !/^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|(?:vitest|jest)\.config\.[^/]+|pytest\.ini|pyproject\.toml|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|\.env(?:\.[^/]+)?)$/.test(p));
   if (closurePaths.length === 0) return null;
   const prefixes = new Set<string>();
   for (const rel of closurePaths) {

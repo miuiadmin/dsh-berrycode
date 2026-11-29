@@ -110,8 +110,17 @@ export function runSqliteMigrations(db: DatabaseSync, options?: RunSqliteMigrati
   if (diskVersion > targetVersion) throw new SchemaVersionTooNewError(diskVersion, targetVersion);
 
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  if (diskVersion >= 1) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      const cur = readUserVersion(db);
+      if (cur > targetVersion) throw new SchemaVersionTooNewError(cur, targetVersion);
+      const cols = db.prepare('PRAGMA table_info(oracles)').all() as { name?: string }[];
+      if (cols.length > 0 && !cols.some((c) => c.name === 'cwd')) db.exec('ALTER TABLE oracles ADD COLUMN cwd TEXT;');
+      db.exec('COMMIT;');
+    } catch (err) { safeRollback(db); throw err; }
+  }
   if (diskVersion === targetVersion) {
-    if (diskVersion >= 1 && !(db.prepare('PRAGMA table_info(oracles)').all() as { name?: string }[]).some((c) => c.name === 'cwd')) db.exec('ALTER TABLE oracles ADD COLUMN cwd TEXT;');
     return { fromVersion: diskVersion, toVersion: diskVersion, appliedVersions: [], backupPath: null };
   }
 

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { InPlaceOracleInput, VerificationPort } from '@berrycode/core';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -1068,5 +1068,134 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
     expect(dirEsc.ok).toBe(false);
     expect(dirEsc.shadowPaths).toEqual(['extra-tests']);
     expect(dirEsc.shadowPaths.some((p) => p.includes('secret.test.ts'))).toBe(false);
+  });
+
+  it('W74-1/W74-2: denies unittest discover positional args and rejects regular-file -s start-directory', async () => {
+    for (const bad of [
+      ['python3', '-m', 'unittest', 'discover', '/tmp/evil'],
+      ['python3', '-m', 'unittest', 'discover', '-s', 'tests', '/tmp/evil'],
+      ['python3', '-m', 'unittest', 'discover', '.', 'test*.py', '/tmp/evil'],
+      ['python3', '-m', 'unittest', 'DISCOVER', '--start-directory=tests', '/tmp/evil'],
+      ['python3', '-m', 'unittest', 'discover', '-p', 'test_*.py', '/tmp/evil'],
+      ['python3', '-m', 'unittest', 'discover', '--pat', 'test_*.py', '/tmp/evil'],
+      ['python3', '-m', 'unittest', 'discover', '--dur', '5', '/tmp/evil'],
+      ['python3', '-m', 'unittest', 'discover', '-kfoo_p', '/tmp/evil'],
+    ]) {
+      expect(validateOracleArgv(bad), JSON.stringify(bad)).toMatchObject({ ok: false, errorCode: 'FIREWALL_BLOCKED' });
+    }
+    for (const ok of [
+      ['python3', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_*.py', '-k', 'foo', '--dur', '5', '-v'],
+      ['python3', '-m', 'unittest', 'discover', '-vp', 'test_*.py', '--start-directory=tests', '--pattern=test_*.py'],
+      ['python3', '-m', 'unittest', 'tests.test_math'],
+    ]) {
+      expect(validateOracleArgv(ok), JSON.stringify(ok)).toEqual({ ok: true, framework: 'unittest' });
+    }
+
+    // W74-2: regular file named "unittest" inside repoRoot must be rejected by -s directory check
+    const repo = makeTempDir('berry-w74-2-');
+    writeFiles(repo, { unittest: '# dummy regular file\n', 'tests/test_ok.py': 'import unittest\n' });
+    const res = await runOracleInPlace({
+      repoRoot: repo, oracleId: 'O-W74-2', kind: 'unit',
+      argv: ['python3', '-m', 'unittest', 'discover', '-s', 'unittest'],
+      timeoutTier: 'fast_30s', lockedClosureHashes: {}, candidateTreeDigest: '',
+    });
+    expect(res.ok).toBe(false);
+    expect(res.errorCode).toBe('FIREWALL_BLOCKED');
+  });
+
+  it('Demo #19 Bug 1: runBuildBeforeTest allows cold gitignored dist/ emission while still catching tracked source mutation', async () => {
+    const repo = makeTempDir('berry-w74-build-');
+    writeFiles(repo, {
+      '.gitignore': 'dist/\n',
+      'package.json': JSON.stringify({
+        name: 'cold-build-test',
+        scripts: { build: `node -e "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/mod.mjs','export const v=42;\\n');fs.writeFileSync('dist/mod.d.ts','export declare const v: number;\\n');"` },
+      }),
+      'src/source.txt': 'clean\n',
+      'tests/dist.test.mjs': `import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { v } from '../dist/mod.mjs';\ntest('built dist works', () => assert.equal(v, 42));\n`,
+    });
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@berry.local'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Berry'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    // Cold build creates gitignored dist/mod.mjs + dist/mod.d.ts on first run -> PASSES (no false TOCTOU!)
+    const cold = await runOracleInPlace(
+      {
+        repoRoot: repo, oracleId: 'O-COLD', kind: 'unit', argv: ['node', '--test', 'tests/dist.test.mjs'],
+        timeoutTier: 'fast_30s', lockedClosureHashes: computeTestClosureHashes(repo, ['tests/dist.test.mjs']), candidateTreeDigest: '',
+      },
+      { runBuildBeforeTest: true },
+    );
+    expect(cold.ok, cold.summary).toBe(true);
+    expect(cold.passedCount).toBe(1);
+
+    // Malicious build script mutating tracked src/source.txt MUST still fail closed with WORKSPACE_MUTATED_DURING_VERIFY
+    writeFiles(repo, {
+      'package.json': JSON.stringify({
+        name: 'bad-build-test',
+        scripts: { build: `node -e "require('fs').writeFileSync('src/source.txt','tampered\\n')"` },
+      }),
+    });
+    const bad = await runOracleInPlace(
+      {
+        repoRoot: repo, oracleId: 'O-BAD-BUILD', kind: 'unit', argv: ['node', '--test', 'tests/dist.test.mjs'],
+        timeoutTier: 'fast_30s', lockedClosureHashes: computeTestClosureHashes(repo, ['tests/dist.test.mjs']), candidateTreeDigest: '',
+      },
+      { runBuildBeforeTest: true },
+    );
+    expect(bad.ok).toBe(false);
+    expect(bad.errorCode).toBe('WORKSPACE_MUTATED_DURING_VERIFY');
+  });
+
+  it('Demo #19 Bug 3: Vitest :line single-it() filter ignores unselected siblings while still rejecting ctx.skip and unfiltered it.skip', async () => {
+    const repo = makeTempDir('berry-w74-vitest-line-');
+    writeFiles(repo, {
+      'multi.test.ts': [
+        `import { describe, expect, it } from 'vitest';`,
+        `describe('multi', () => {`,
+        `  it('first passes', () => { expect(1 + 1).toBe(2); });`,
+        `  it('second passes', () => { expect(2 + 2).toBe(4); });`,
+        `  it('third skips', (ctx) => { ctx.skip(); expect(1).toBe(2); });`,
+        `});`,
+      ].join('\n'),
+      'other.test.ts': [
+        `import { expect, it } from 'vitest';`,
+        `it('other ok', () => { expect(true).toBe(true); });`,
+        `it.skip('other skip', () => { expect(1).toBe(2); });`,
+      ].join('\n'),
+    });
+    const vitestBin = resolve('node_modules/.bin/vitest');
+
+    // 1. Targeting single passing it() at :3 passes with passed=1, skipped=0
+    const singleOk = await runOracleInPlace({
+      repoRoot: repo, oracleId: 'O-VLINE-OK', kind: 'unit',
+      argv: [vitestBin, 'run', '--includeTaskLocation', 'multi.test.ts:3'],
+      timeoutTier: 'fast_30s', lockedClosureHashes: computeTestClosureHashes(repo, ['multi.test.ts']), candidateTreeDigest: '',
+    });
+    expect(singleOk.ok, singleOk.summary).toBe(true);
+    expect(singleOk.passedCount).toBe(1);
+    expect(singleOk.skippedCount).toBe(0);
+
+    // 2. Targeting ctx.skip() at :5 still fails as forbidden skip
+    const singleSkip = await runOracleInPlace({
+      repoRoot: repo, oracleId: 'O-VLINE-SKIP', kind: 'unit',
+      argv: [vitestBin, 'run', '--includeTaskLocation', 'multi.test.ts:5'],
+      timeoutTier: 'fast_30s', lockedClosureHashes: computeTestClosureHashes(repo, ['multi.test.ts']), candidateTreeDigest: '',
+    });
+    expect(singleSkip.ok).toBe(false);
+    expect(singleSkip.skippedCount).toBe(1);
+    expect(singleSkip.summary).toContain('skipped test(s) forbidden');
+
+    // 3. Mixed filtered multi.test.ts:3 + unfiltered other.test.ts (with it.skip) still rejects other.test.ts skip!
+    const mixed = await runOracleInPlace({
+      repoRoot: repo, oracleId: 'O-VLINE-MIXED', kind: 'unit',
+      argv: [vitestBin, 'run', '--includeTaskLocation', 'multi.test.ts:3', 'other.test.ts'],
+      timeoutTier: 'fast_30s', lockedClosureHashes: computeTestClosureHashes(repo, ['multi.test.ts', 'other.test.ts']), candidateTreeDigest: '',
+    });
+    expect(mixed.ok).toBe(false);
+    expect(mixed.skippedCount).toBe(1);
+    expect(mixed.summary).toContain('skipped test(s) forbidden');
   });
 });
