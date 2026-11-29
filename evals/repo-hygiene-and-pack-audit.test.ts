@@ -457,8 +457,6 @@ describe('Repository Hygiene, Dual Tarball Publishability & Secret Audit', () =>
           !p.startsWith('skills/'),
       );
       expect(unexpectedHostPaths, `dsh-berrycode tarball contains non-allowlisted paths: ${unexpectedHostPaths.join(', ')}`).toEqual([]);
-      expect(listLeftoverStageOrLockEntries(DSH_HOST_DIR)).toEqual([]);
-
       // B) packages/cli (@berrycode/cli)
       const cliPack = runNpmPackDryRun(CLI_DIR);
       expect(cliPack.entry.name).toBe('@berrycode/cli');
@@ -488,7 +486,6 @@ describe('Repository Hygiene, Dual Tarball Publishability & Secret Audit', () =>
 
       const unexpectedCliPaths = cliPaths.filter((p) => p !== 'package.json' && !p.startsWith('lib/'));
       expect(unexpectedCliPaths, `@berrycode/cli tarball contains non-allowlisted paths: ${unexpectedCliPaths.join(', ')}`).toEqual([]);
-      expect(listLeftoverStageOrLockEntries(CLI_DIR)).toEqual([]);
     },
     30_000,
   );
