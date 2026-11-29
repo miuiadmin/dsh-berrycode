@@ -1527,4 +1527,214 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     h.store.upsertUnits(h.runId, [{ ...u1, retryRung: 0, lastFailureSig: null, status: 'in_progress' }]);
     expect(parseBody(await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }))).toMatchObject({ decision: 'RETRY_SAME_CONTEXT', retryRung: 1 });
   });
+
+  it('prunes per-run HostMem entries on berry_step(close) without affecting prefix-similar concurrent runs', async () => {
+    const ws1 = makeTempDir('berry-mem-1-');
+    const ws10 = makeTempDir('berry-mem-10-');
+    writeFileSync(join(ws1, 't.test.mjs'), 'export {};\n');
+    writeFileSync(join(ws10, 't.test.mjs'), 'export {};\n');
+
+    const state = new BerrycodeRuntimeState({ now: () => 1_700_000_000_000 });
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+    const store1 = SqliteStateStore.open({ dbPath: ':memory:' });
+    const store10 = SqliteStateStore.open({ dbPath: ':memory:' });
+    state.stores.set(ws1, store1);
+    state.stores.set(ws10, store10);
+
+    let mode: 'pass' | 'code_fail' | 'infra_fail' = 'code_fail';
+    service.registerVerifier({
+      id: 'mem-v',
+      verify: async (i) => mode === 'pass'
+        ? passReceipt(i.oracleId)
+        : {
+            oracleId: i.oracleId, ok: false, exitCode: 1, durationMs: 2,
+            passedCount: 0, failedCount: 1, skippedCount: 0,
+            failureCategory: mode === 'infra_fail' ? 'ENV_INFRA' : 'DETERMINISTIC_CODE_DEFECT',
+            errorCode: 'ORACLE_FAILED', coveredPaths: [], v8DiffCoverage: null, summary: `err-${mode}`,
+          },
+    });
+
+    const defs = createBerryToolDefinitions(service, state, {
+      runAssessmentWorkflow: async () => ({ ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT', workflowId: 'wf-close' }),
+      runAnalyzers: false,
+    });
+    const byName = new Map(defs.map((d) => [d.name, d]));
+    const call = (tool: 'berry_plan' | 'berry_step', args: Record<string, unknown>, sess: string) =>
+      byName.get(tool)!.execute(args, makeExec(tool, sess, args));
+
+    // Start run-1 (T3) and prefix-similar concurrent run-10 (T2)
+    state.latchSessionRun('s-1', 'run-1', ws1, 3);
+    store1.createRun({ runId: 'run-1', workspaceRoot: ws1, ownerSessionId: 's-1', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'Run 1', baseCommitSha: '0'.repeat(16) });
+    store1.updateRunFields('run-1', { ultracodeClarified: true });
+
+    state.latchSessionRun('s-10', 'run-10', ws10, 2);
+    store10.createRun({ runId: 'run-10', workspaceRoot: ws10, ownerSessionId: 's-10', ownerPid: process.pid, leaseMs: 60_000, tier: 2, state: 'SCOPING', originalObjective: 'Run 10', baseCommitSha: '0'.repeat(16) });
+
+    // Populate oracleMeta, sketchReqIds, failSigs, ladder, and attestations for run-1
+    expect((await call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'R2' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-2'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
+    }, 's-1')).isError).toBe(false);
+    await call('berry_step', { action: 'claim_unit', unitId: 'U-1' }, 's-1');
+    mode = 'code_fail';
+    expect((await call('berry_step', { action: 'submit_unit', unitId: 'U-1' }, 's-1')).isError).toBe(true);
+    mode = 'infra_fail';
+    expect((await call('berry_step', { action: 'submit_unit', unitId: 'U-1' }, 's-1')).isError).toBe(true);
+
+    // Populate run-10 with 2 ENV_INFRA retries (one away from INFRA_UNHEALTHY breaker)
+    expect((await call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-10', kind: 'REQ', statement: 'R10' }],
+      units: [{ unitId: 'U-10', kind: 'task', seq: 1, reqIds: ['REQ-10'] }],
+      oracles: [{ oracleId: 'O-10', reqIds: ['REQ-10'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
+    }, 's-10')).isError).toBe(false);
+    await call('berry_step', { action: 'claim_unit', unitId: 'U-10' }, 's-10');
+    expect(parseBody(await call('berry_step', { action: 'submit_unit', unitId: 'U-10' }, 's-10'))).toMatchObject({ decision: 'AUTO_RECOVER_INFRA' });
+    expect(parseBody(await call('berry_step', { action: 'submit_unit', unitId: 'U-10' }, 's-10'))).toMatchObject({ decision: 'AUTO_RECOVER_INFRA' });
+
+    // Finish and close run-1 (retire S-2 so sketchReqIds entry for run-1:S-2 was still in mem before close)
+    const s2 = store1.runInShortTx((tx) => tx.listUnits('run-1')).find((u) => u.unitId === 'S-2')!;
+    store1.upsertUnits('run-1', [{ ...s2, status: 'retired' }]);
+    store1.upsertRequirements('run-1', [{ reqId: 'REQ-2', kind: 'REQ', status: 'superseded', statement: 'R2', revisionIntroduced: 1 }]);
+    mode = 'pass';
+    expect((await call('berry_step', { action: 'submit_unit', unitId: 'U-1' }, 's-1')).isError).toBe(false);
+    expect((await call('berry_step', { action: 'assess', checkpoint: 'slice_closeout' }, 's-1')).isError).toBe(false);
+    expect((await call('berry_step', { action: 'assess', checkpoint: 'final_100pct' }, 's-1')).isError).toBe(false);
+    const closed = await call('berry_step', { action: 'close', finalSummary: 'Done' }, 's-1');
+    expect(closed.isError).toBe(false);
+
+    // 1) Prefix-similar run-10 was NOT affected: 3rd ENV_INFRA trips INFRA_UNHEALTHY breaker
+    mode = 'infra_fail';
+    expect(parseBody(await call('berry_step', { action: 'submit_unit', unitId: 'U-10' }, 's-10'))).toMatchObject({ code: 'INFRA_UNHEALTHY', decision: 'BREAKER', state: 'PAUSED' });
+
+    // 2) Reusing runId 'run-1' on a fresh store proves oracleMeta, sketchReqIds, failSigs, ladder & attestations were pruned
+    store1.close();
+    const store1b = SqliteStateStore.open({ dbPath: ':memory:' });
+    state.stores.set(ws1, store1b);
+    state.latchSessionRun('s-1', 'run-1', ws1, 3);
+    store1b.createRun({ runId: 'run-1', workspaceRoot: ws1, ownerSessionId: 's-1', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'Run 1b', baseCommitSha: '0'.repeat(16) });
+    store1b.updateRunFields('run-1', { ultracodeClarified: true });
+    expect((await call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-NEW', kind: 'REQ', statement: 'New' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-NEW'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-NEW'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
+    }, 's-1')).isError).toBe(false);
+    // Refining S-2 with REQ-NEW (without old REQ-2) succeeds because mem.sketchReqIds['run-1:S-2'] was pruned
+    const s1b = store1b.runInShortTx((tx) => tx.listUnits('run-1')).find((u) => u.unitId === 'S-1')!;
+    store1b.upsertUnits('run-1', [{ ...s1b, status: 'done' }]);
+    store1b.updateRunFields('run-1', { state: 'SCOPING' });
+    expect((await call('berry_plan', {
+      action: 'refine_sketch', sliceId: 'S-2',
+      tasks: [{ unitId: 'U-2', reqIds: ['REQ-NEW'] }], oracles: [],
+    }, 's-1')).isError).toBe(false);
+    store1b.updateRunFields('run-1', { state: 'EXECUTING' });
+    await call('berry_step', { action: 'claim_unit', unitId: 'U-1' }, 's-1');
+    // First deterministic failure on fresh O-1 records a fresh Red Receipt (oracleMeta runCount pruned) & R1 (failSigs pruned)
+    mode = 'code_fail';
+    const firstFail = await call('berry_step', { action: 'submit_unit', unitId: 'U-1' }, 's-1');
+    expect(parseBody(firstFail)).toMatchObject({ decision: 'RETRY_SAME_CONTEXT', retryRung: 1 });
+    const verEv = store1b.listEvents('run-1').find((e) => e.kind === 'verification');
+    expect(JSON.parse(verEv!.payloadJson).redReceiptSha).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('prunes per-run HostMem entries on cancel/abort (clearSessionRun) with zero stale leak', async () => {
+    const ws = makeTempDir('berry-mem-abort-');
+    writeFileSync(join(ws, 't.test.mjs'), 'export {};\n');
+
+    const state = new BerrycodeRuntimeState({ now: () => 1_700_000_000_000 });
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+    const store1 = SqliteStateStore.open({ dbPath: ':memory:' });
+    state.stores.set(ws, store1);
+
+    let mode: 'code_fail' | 'infra_fail' = 'code_fail';
+    service.registerVerifier({
+      id: 'abort-v',
+      verify: async (i) => ({
+        oracleId: i.oracleId, ok: false, exitCode: 1, durationMs: 2,
+        passedCount: 0, failedCount: 1, skippedCount: 0,
+        failureCategory: mode === 'infra_fail' ? 'ENV_INFRA' : 'DETERMINISTIC_CODE_DEFECT',
+        errorCode: 'ORACLE_FAILED', coveredPaths: [], v8DiffCoverage: null, summary: `err-${mode}`,
+      }),
+    });
+
+    const defs = createBerryToolDefinitions(service, state, {
+      runAssessmentWorkflow: async () => ({ ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT', workflowId: 'wf-abort' }),
+      runAnalyzers: false,
+    });
+    const byName = new Map(defs.map((d) => [d.name, d]));
+    const call = (tool: 'berry_plan' | 'berry_step', args: Record<string, unknown>, sess = 's-ab') =>
+      byName.get(tool)!.execute(args, makeExec(tool, sess, args));
+
+    // Populate oracleMeta, sketchReqIds, failSigs, ladder, and attestations for run-ab
+    state.latchSessionRun('s-ab', 'run-ab', ws, 3);
+    store1.createRun({ runId: 'run-ab', workspaceRoot: ws, ownerSessionId: 's-ab', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'Abort run', baseCommitSha: '0'.repeat(16) });
+    store1.updateRunFields('run-ab', { ultracodeClarified: true });
+    expect((await call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-OLD', kind: 'REQ', statement: 'Old' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-OLD'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-OLD'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
+    })).isError).toBe(false);
+    await call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    mode = 'code_fail';
+    expect((await call('berry_step', { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(true);
+    mode = 'infra_fail';
+    expect((await call('berry_step', { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(true);
+    expect((await call('berry_step', { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(true);
+    expect((await call('berry_step', { action: 'assess', checkpoint: 'periodic' })).isError).toBe(false);
+
+    // Cancel / abort path clears the session run without calling berry_step(close)
+    expect(state.clearSessionRun('s-ab')).toBe(true);
+
+    // Reusing runId 'run-ab' on a fresh store proves all 5 HostMem maps were pruned on cancel/abort
+    store1.close();
+    const store2 = SqliteStateStore.open({ dbPath: ':memory:' });
+    state.stores.set(ws, store2);
+    state.latchSessionRun('s-ab', 'run-ab', ws, 3);
+    store2.createRun({ runId: 'run-ab', workspaceRoot: ws, ownerSessionId: 's-ab', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'Fresh run', baseCommitSha: '0'.repeat(16) });
+    store2.updateRunFields('run-ab', { ultracodeClarified: true });
+    expect((await call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-NEW', kind: 'REQ', statement: 'New' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-NEW'] },
+      ],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-NEW'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
+    })).isError).toBe(false);
+    const s1 = store2.runInShortTx((tx) => tx.listUnits('run-ab')).find((u) => u.unitId === 'S-1')!;
+    store2.upsertUnits('run-ab', [{ ...s1, status: 'done' }]);
+    store2.updateRunFields('run-ab', { state: 'SCOPING' });
+    // sketchReqIds pruned -> REQ-OLD is gone
+    expect((await call('berry_plan', {
+      action: 'refine_sketch', sliceId: 'S-2',
+      tasks: [{ unitId: 'U-2', reqIds: ['REQ-NEW'] }], oracles: [],
+    })).isError).toBe(false);
+    store2.updateRunFields('run-ab', { state: 'EXECUTING' });
+    await call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    // ladder pruned -> first ENV_INFRA is AUTO_RECOVER_INFRA (not 3rd -> BREAKER)
+    mode = 'infra_fail';
+    expect(parseBody(await call('berry_step', { action: 'submit_unit', unitId: 'U-1' }))).toMatchObject({ decision: 'AUTO_RECOVER_INFRA' });
+    // oracleMeta & failSigs pruned -> first deterministic failure records Red Receipt & R1
+    mode = 'code_fail';
+    expect(parseBody(await call('berry_step', { action: 'submit_unit', unitId: 'U-1' }))).toMatchObject({ decision: 'RETRY_SAME_CONTEXT', retryRung: 1 });
+  });
 });

@@ -32,7 +32,7 @@ const VALID_VERDICTS = new Set<string>(['CONTINUE', 'REFINE_NEXT_SLICE', 'REMEDI
 const VALID_STATUSES = new Set<string>(['VERIFIED_100', 'PARTIAL', 'MISSING', 'DRIFTED']);
 const EVIDENCE_REF_RE = /^(.+):(\d+)$/;
 
-const getHostMem = (s: BerrycodeRuntimeState): HostGateMem => { let m = HOST_MEM.get(s); if (!m) { m = { attestedIds: new Map(), lastGapSigs: new Map() }; HOST_MEM.set(s, m); } return m; };
+const getHostMem = (s: BerrycodeRuntimeState): HostGateMem => { let m = HOST_MEM.get(s); if (!m) { m = { attestedIds: new Map(), lastGapSigs: new Map() }; HOST_MEM.set(s, m); s.onRunCleared((id) => { m!.attestedIds.delete(id); m!.lastGapSigs.delete(id); }); } return m; };
 const asRec = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {});
 const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const logAssess = (store: SqliteStateStore, runId: string, payload: Record<string, unknown>): void => { store.runInShortTx((tx) => { tx.appendEvent(runId, 'assessment', JSON.stringify(payload)); }); };

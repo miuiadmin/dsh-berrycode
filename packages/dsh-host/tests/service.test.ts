@@ -137,6 +137,131 @@ describe('BerrycodeRuntimeState', () => {
     expect(state.stores.size).toBe(0);
     expect(() => store.getActiveRun('/ws/a')).toThrow();
   });
+
+  it('clearSessionRun prunes multi-hop descendants from all 3 child maps without touching unrelated sessions', () => {
+    const state = createState();
+    state.latchSessionRun('root-a', 'run-a', '/ws/a', 3);
+    state.latchSessionRun('root-b', 'run-b', '/ws/b', 3);
+
+    // Multi-hop hierarchy under root-a: grandchild -> child -> root-a, plus asymmetric childAgentToSession links
+    state.childToRootSession.set('child-a', 'root-a');
+    state.childToRootSession.set('ag-child-a', 'root-a');
+    state.childToRootSession.set('grandchild-a', 'child-a');
+    state.childToRootSession.set('ag-grandchild-a', 'child-a');
+    state.childToRootSession.set('ag-only-a', 'grandchild-a');
+    state.childAgentToSession.set('ag-child-a', 'child-a');
+    state.childAgentToSession.set('ag-grandchild-a', 'grandchild-a');
+    state.childAgentToSession.set('ag-via-sid-a', 'grandchild-a'); // only sid resolves to root-a
+    state.childAgentToSession.set('ag-only-a', 'sess-unmapped-a'); // only agentId resolves to root-a
+    for (const k of ['child-a', 'ag-child-a', 'grandchild-a', 'ag-grandchild-a', 'ag-via-sid-a', 'ag-only-a', 'sess-unmapped-a']) {
+      state.childPolicies.set(k, 'readonly');
+    }
+
+    // Multi-hop hierarchy under unrelated session root-b
+    state.childToRootSession.set('child-b', 'root-b');
+    state.childToRootSession.set('grandchild-b', 'child-b');
+    state.childAgentToSession.set('ag-child-b', 'child-b');
+    state.childAgentToSession.set('ag-grandchild-b', 'grandchild-b');
+    state.childPolicies.set('child-b', 'r1_r4');
+    state.childPolicies.set('grandchild-b', 'readonly');
+    state.childPolicies.set('ag-child-b', 'r1_r4');
+    state.childPolicies.set('ag-grandchild-b', 'readonly');
+
+    expect(state.clearSessionRun('root-a')).toBe(true);
+
+    // All root-a descendants pruned from all 3 maps
+    for (const k of ['child-a', 'ag-child-a', 'grandchild-a', 'ag-grandchild-a', 'ag-via-sid-a', 'ag-only-a', 'sess-unmapped-a']) {
+      expect(state.childToRootSession.has(k)).toBe(false);
+      expect(state.childAgentToSession.has(k)).toBe(false);
+      expect(state.childPolicies.has(k)).toBe(false);
+    }
+
+    // Unrelated root-b multi-hop children stay completely intact
+    expect(state.childToRootSession.get('child-b')).toBe('root-b');
+    expect(state.childToRootSession.get('grandchild-b')).toBe('child-b');
+    expect(state.resolveRootSession('grandchild-b')).toBe('root-b');
+    expect(state.childAgentToSession.get('ag-child-b')).toBe('child-b');
+    expect(state.childAgentToSession.get('ag-grandchild-b')).toBe('grandchild-b');
+    expect(state.childPolicies.get('child-b')).toBe('r1_r4');
+    expect(state.childPolicies.get('grandchild-b')).toBe('readonly');
+    expect(state.childPolicies.get('ag-child-b')).toBe('r1_r4');
+    expect(state.childPolicies.get('ag-grandchild-b')).toBe('readonly');
+
+    // Clearing root-b leaves all 3 child maps completely empty
+    expect(state.clearSessionRun('root-b')).toBe(true);
+    expect(state.childToRootSession.size).toBe(0);
+    expect(state.childAgentToSession.size).toBe(0);
+    expect(state.childPolicies.size).toBe(0);
+  });
+
+  it('clearSessionRun NEVER deletes children belonging to another active session (nested active session or cross-session links)', () => {
+    const state = createState();
+    state.latchSessionRun('root-a', 'run-a', '/ws/a', 3);
+    state.latchSessionRun('root-b', 'run-b', '/ws/b', 3);
+    state.latchSessionRun('nested-active', 'run-nested', '/ws/n', 2);
+
+    // 1. Nested active session whose childToRootSession happens to point to root-a, with its own descendants
+    state.childToRootSession.set('nested-active', 'root-a');
+    state.childToRootSession.set('child-nested', 'nested-active');
+    state.childToRootSession.set('grandchild-nested', 'child-nested');
+    state.childAgentToSession.set('ag-nested', 'grandchild-nested');
+    for (const k of ['nested-active', 'child-nested', 'grandchild-nested', 'ag-nested']) {
+      state.childPolicies.set(k, 'readonly');
+    }
+
+    // 2. Cross-session childAgentToSession entries:
+    //    (i) agent under root-a pointing to child-b belonging to active root-b
+    //    (ii) agent under root-b pointing to child-a belonging to root-a
+    //    (iii) agent under root-a pointing to unmapped sid also referenced by active root-b's agent
+    state.childToRootSession.set('child-a', 'root-a');
+    state.childToRootSession.set('ag-a-cross', 'root-a');
+    state.childToRootSession.set('ag-a-shared', 'root-a');
+    state.childToRootSession.set('child-b', 'root-b');
+    state.childToRootSession.set('ag-b-cross', 'root-b');
+    state.childToRootSession.set('ag-b-shared', 'root-b');
+
+    state.childAgentToSession.set('ag-a-cross', 'child-b');
+    state.childAgentToSession.set('ag-b-cross', 'child-a');
+    state.childAgentToSession.set('ag-a-shared', 'shared-sid-b');
+    state.childAgentToSession.set('ag-b-shared', 'shared-sid-b');
+    for (const k of ['child-a', 'ag-a-cross', 'ag-a-shared', 'child-b', 'ag-b-cross', 'ag-b-shared', 'shared-sid-b']) {
+      state.childPolicies.set(k, 'r1_r4');
+    }
+
+    const clearedRuns: string[] = [];
+    const off = state.onRunCleared((id) => clearedRuns.push(id));
+
+    expect(state.clearSessionRun('root-a')).toBe(true);
+    expect(clearedRuns).toEqual(['run-a']);
+
+    // root-a's own descendants are pruned
+    for (const k of ['child-a', 'ag-a-cross', 'ag-a-shared']) {
+      expect(state.childToRootSession.has(k)).toBe(false);
+      expect(state.childAgentToSession.has(k)).toBe(false);
+      expect(state.childPolicies.has(k)).toBe(false);
+    }
+
+    // Nested active session & its descendants are 100% untouched
+    expect(state.childToRootSession.get('nested-active')).toBe('root-a');
+    expect(state.childToRootSession.get('child-nested')).toBe('nested-active');
+    expect(state.childToRootSession.get('grandchild-nested')).toBe('child-nested');
+    expect(state.childAgentToSession.get('ag-nested')).toBe('grandchild-nested');
+    for (const k of ['nested-active', 'child-nested', 'grandchild-nested', 'ag-nested']) {
+      expect(state.childPolicies.get(k)).toBe('readonly');
+    }
+
+    // Active root-b's children, cross-linked agent, and shared unmapped sid are 100% untouched
+    expect(state.childToRootSession.get('child-b')).toBe('root-b');
+    expect(state.childToRootSession.get('ag-b-cross')).toBe('root-b');
+    expect(state.childToRootSession.get('ag-b-shared')).toBe('root-b');
+    expect(state.childAgentToSession.get('ag-b-cross')).toBe('child-a');
+    expect(state.childAgentToSession.get('ag-b-shared')).toBe('shared-sid-b');
+    for (const k of ['child-b', 'ag-b-cross', 'ag-b-shared', 'shared-sid-b']) {
+      expect(state.childPolicies.get(k)).toBe('r1_r4');
+    }
+
+    off();
+  });
 });
 
 describe('BerrycodeServiceImpl', () => {

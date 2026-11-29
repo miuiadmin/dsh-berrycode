@@ -253,7 +253,7 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     const ev: RunEvent = parsed.kind === 'pause' ? pauseEventFor(run.state, 'HUMAN_PAUSE') : { type: parsed.kind };
     const tr = applyFsmTransition(store, run.runId, ev, clean, parsed.kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {});
     if (!tr.ok) return fail(tr.code, tr.reason);
-    if (parsed.kind === 'pause') deps.state.pauseReasons.set(run.runId, 'HUMAN_PAUSE'); else deps.state.clearSessionRun(rootSessionId);
+    if (parsed.kind === 'pause') deps.state.pauseReasons.set(run.runId, 'HUMAN_PAUSE'); else { deps.state.clearSessionRun(rootSessionId); for (const [sid, b] of [...deps.state.sessionToRun]) if (b.runId === run.runId) deps.state.clearSessionRun(sid); }
     if (parsed.kind === 'cancel') await deps.hooks?.onCancel?.({ runId: run.runId, sessionId: rootSessionId, ...agentOpt });
     if (parsed.kind === 'abort') await deps.hooks?.onAbort?.({ runId: run.runId, sessionId: rootSessionId, ...agentOpt });
     return { ok: true, text: `Transitioned run ${run.runId}: ${tr.from} -> ${tr.to}${tr.outcome ? ` (${tr.outcome})` : ''}.` };

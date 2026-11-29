@@ -99,6 +99,11 @@ async function checkHostGuards(root: string, changedPaths?: readonly string[], f
   return { isGitRepo, cp, changedPaths: resolvedPaths, dg: diffText.trim() ? runDiffGuard({ repoRoot: root, changedPaths: resolvedPaths, diffText }) : null, arch: runArchFitnessCheck(root, resolvedPaths), ledgerOk: store ? evaluateDebtLedger(store, root) : true };
 }
 const logEv = (s: SqliteStateStore, id: string, k: string, p: Record<string, unknown>, u: string | null = null): void => { s.runInShortTx((tx) => { tx.appendEvent(id, k, JSON.stringify(p), u); }); };
+function clearRunMem(mem: HostMem, runId: string): void {
+  const p = `${runId}:`;
+  for (const m of [mem.oracleMeta, mem.sketchReqIds, mem.failSigs]) for (const k of m.keys()) if (k.startsWith(p)) m.delete(k);
+  mem.attestations.delete(runId); mem.ladder.delete(runId);
+}
 const applyTr = (s: SqliteStateStore, id: string, tr: Extract<TransitionResult, { ok: true }>, meta: Record<string, unknown> = {}, u: string | null = null): void => {
   s.runInShortTx((tx) => { tx.updateRunState(id, tr.to, tr.outcome); tx.appendEvent(id, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, ...(tr.outcome ? { outcome: tr.outcome } : {}), ...meta }), u); });
 };
@@ -462,7 +467,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     const tr = transitionRun(buildSnapshot(rc, state, mem, { invariantEvidence: { controlPlaneOk: cp.ok, antiSlopOk: dg?.ok ?? true, architectureOk: arch.length === 0, ledgerOk } }), { type: 'all_invariants_closed' });
     if (!tr.ok) return errRes(tr.code, tr.reason);
     const finalSummary = asStr(args.finalSummary);
-    applyTr(store, run.runId, tr, { finalSummary }); state.clearSessionRun(rc.rootSessionId); mem.attestations.delete(run.runId); mem.ladder.delete(run.runId); hooks?.onRunClosed?.(run.runId);
+    applyTr(store, run.runId, tr, { finalSummary }); state.clearSessionRun(rc.rootSessionId); clearRunMem(mem, run.runId); hooks?.onRunClosed?.(run.runId);
     return okRes({ action, runId: run.runId, state: tr.to, outcome: tr.outcome, finalSummary });
   }
   return errRes('GUARD_BLOCKED', `Unknown berry_step action: ${action}`);
@@ -520,23 +525,25 @@ const BERRY_TOOL_OUTPUT = {
   render: (_args: Record<string, unknown>, value: unknown): string => value && typeof value === 'object' && typeof (value as { content?: unknown }).content === 'string' ? (value as { content: string }).content : JSON.stringify(value),
 };
 
-export function createBerryToolDefinitions(service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, hooks?: ToolHostHooks): readonly DshToolDefinition[] {
+function buildBerryTools(service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, hooks?: ToolHostHooks): { readonly defs: readonly DshToolDefinition[]; readonly dispose: () => void } {
   const mem: HostMem = { oracleMeta: new Map(), sketchReqIds: new Map(), attestations: new Map(), ladder: new Map(), failSigs: new Map() };
+  const offClear = state.onRunCleared((runId) => clearRunMem(mem, runId));
   const wrap = (fn: (a: Record<string, unknown>, e: DshToolExecution, rc: RunContext) => Promise<DshToolResult> | DshToolResult) =>
     async (args: Record<string, unknown>, exec: DshToolExecution): Promise<DshToolResult> => {
       try { const r = resolveRun(exec, state); return r.ok ? await fn(args, exec, r.rc) : r.res; }
       catch (err) { return err instanceof ControlPlaneTamperedError ? errRes('CONTROL_PLANE_TAMPERED', err.message) : errRes('GUARD_BLOCKED', err instanceof Error ? err.message : String(err)); }
     };
-  return [
+  const defs: readonly DshToolDefinition[] = [
     { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend).', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
     { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close).', parameters: STEP_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
     { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt tool (search, record_debt, retire_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: (agent) => !state.ablated && state.getLatchedTools(agent?.sessionId ?? '').includes('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc, state)) },
   ];
+  return { defs, dispose: () => { offClear(); for (const m of [mem.oracleMeta, mem.sketchReqIds, mem.attestations, mem.ladder, mem.failSigs]) m.clear(); } };
 }
-
+export function createBerryToolDefinitions(service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, hooks?: ToolHostHooks): readonly DshToolDefinition[] { return buildBerryTools(service, state, hooks).defs; }
 export function registerBerryTools(ctx: DshContext, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, hooks?: ToolHostHooks): () => void {
-  const toolsSvc = ctx.tools ?? ctx.get?.('tools'); const disposers: (() => void)[] = [];
-  if (toolsSvc?.register) for (const def of createBerryToolDefinitions(service, state, hooks)) { const off = toolsSvc.register(def, def.when ? { when: def.when } : undefined); if (typeof off === 'function') disposers.push(off); }
+  const toolsSvc = ctx.tools ?? ctx.get?.('tools'), built = buildBerryTools(service, state, hooks), disposers: (() => void)[] = [built.dispose];
+  if (toolsSvc?.register) for (const def of built.defs) { const off = toolsSvc.register(def, def.when ? { when: def.when } : undefined); if (typeof off === 'function') disposers.push(off); }
   let disposed = false;
   return () => { if (disposed) return; disposed = true; while (disposers.length > 0) disposers.pop()?.(); };
 }

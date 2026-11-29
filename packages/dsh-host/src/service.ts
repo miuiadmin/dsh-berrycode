@@ -52,6 +52,7 @@ export class BerrycodeRuntimeState {
   readonly stores = new Map<string, SqliteStateStore>();
   readonly pauseReasons = new Map<string, PauseReason>();
   readonly reuseCatalogs = new Map<string, string>();
+  readonly #runClearedListeners = new Set<(runId: string) => void>();
   ablated: boolean;
   readonly #now: () => number;
 
@@ -82,38 +83,38 @@ export class BerrycodeRuntimeState {
     return binding;
   }
 
+  onRunCleared(cb: (runId: string) => void): () => void { this.#runClearedListeners.add(cb); return () => { this.#runClearedListeners.delete(cb); }; }
+
+  #walkRoot(id: string, stopAtActive: boolean): string {
+    let cur = id; const seen = new Set<string>();
+    while (!seen.has(cur)) { seen.add(cur); if (stopAtActive && this.sessionToRun.has(cur)) return cur; const p = this.childToRootSession.get(cur); if (!p || p === cur) break; cur = p; }
+    return cur;
+  }
+
   /** Run 完结/取消/中止后清除会话锁存并回收该 Run 的无引用瞬态表项。 */
   clearSessionRun(sessionId: string): boolean {
     const existing = this.sessionToRun.get(sessionId);
     if (!existing) return false;
     this.sessionToRun.delete(sessionId);
+    const activeSids = new Set<string>(), desc = new Set<string>();
+    for (const [aid, sid] of this.childAgentToSession) if (this.sessionToRun.has(this.#walkRoot(aid, true))) activeSids.add(sid);
+    for (const k of this.childToRootSession.keys()) if (this.#walkRoot(k, true) === sessionId) desc.add(k);
+    for (const [aid, sid] of this.childAgentToSession) {
+      const ao = this.#walkRoot(aid, true), so = this.#walkRoot(sid, true);
+      if (ao === sessionId) { desc.add(aid); if (sid !== sessionId && !this.sessionToRun.has(so) && !this.childToRootSession.has(sid) && !activeSids.has(sid)) desc.add(sid); }
+      else if (so === sessionId && !this.sessionToRun.has(ao) && !this.childToRootSession.has(aid) && !activeSids.has(aid)) { desc.add(aid); if (sid !== sessionId) desc.add(sid); }
+    }
+    for (const k of desc) { this.childToRootSession.delete(k); this.childAgentToSession.delete(k); this.childPolicies.delete(k); }
     if (![...this.sessionToRun.values()].some((b) => b.runId === existing.runId)) {
-      this.pendingHumanAmendTokens.delete(existing.runId);
-      this.pendingHumanDebtTokens.delete(existing.runId);
-      this.preflightReceipts.delete(existing.runId);
-      this.clarificationAnswers.delete(existing.runId);
-      this.activeBackgroundWriters.delete(existing.runId);
-      this.turnStopInterventions.delete(existing.runId);
-      this.pauseReasons.delete(existing.runId);
-      this.reuseCatalogs.delete(existing.runId);
+      for (const m of [this.pendingHumanAmendTokens, this.pendingHumanDebtTokens, this.preflightReceipts, this.clarificationAnswers, this.activeBackgroundWriters, this.turnStopInterventions, this.pauseReasons, this.reuseCatalogs]) m.delete(existing.runId);
+      for (const cb of [...this.#runClearedListeners]) { try { cb(existing.runId); } catch { /* ignore */ } }
     }
     return true;
   }
 
   getLatchedTools(sessionId: string): readonly string[] { return this.sessionToRun.get(sessionId)?.latchedTools ?? EMPTY_TOOLS; }
-
   /** 沿子代理会话链向上溯源至根会话（cycle-safe）。 */
-  resolveRootSession(sessionId: string): string {
-    let current = sessionId;
-    const visited = new Set<string>();
-    while (!visited.has(current)) {
-      visited.add(current);
-      const parent = this.childToRootSession.get(current);
-      if (!parent || parent === current) break;
-      current = parent;
-    }
-    return current;
-  }
+  resolveRootSession(sessionId: string): string { return this.#walkRoot(sessionId, false); }
 
   /** 关闭并清空所有已打开的仓外 SQLite 句柄。 */
   disposeAllStores(): void { for (const s of this.stores.values()) { try { s.close(); } catch { /* closed */ } } this.stores.clear(); }
