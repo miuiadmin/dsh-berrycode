@@ -306,7 +306,10 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
   const dbMeta = store.getOracleMetaMap(run.runId);
   const candidateTreeDigest = asStr(args.candidateTreeDigest) || (isGitRepo ? await computeGitTreeDigest(binding.workspaceRoot) : '');
   const minCov = typeof args.minCoverage === 'number' && Number.isFinite(args.minCoverage) ? args.minCoverage : args.enforceCoverage === true ? 0.8 : null;
-  for (const o of rc.oracles.filter((x) => x.proofStatus !== 'retired' && x.reqIds.some((id) => unit.reqIds.includes(id)))) {
+  const readyReqs = new Set([...unit.reqIds, ...rc.units.filter((u) => u.status === 'done').flatMap((u) => u.reqIds)]);
+  const matchingOracles = rc.oracles.filter((x) => x.proofStatus !== 'retired' && x.reqIds.some((id) => unit.reqIds.includes(id)));
+  const readyOracles = matchingOracles.filter((x) => x.reqIds.length <= 1 || x.reqIds.every((id) => readyReqs.has(id)));
+  for (const o of readyOracles.length > 0 ? readyOracles : matchingOracles) {
     const key = `${run.runId}:${o.oracleId}`;
     const dbm = dbMeta.get(o.oracleId); const memm = mem.oracleMeta.get(key);
     const meta: OracleMeta = dbm ? { ...dbm, runCount: memm?.runCount ?? 0 } : (memm ?? { lockedTestPaths: [], lockedClosureHashes: {}, timeoutTier: 'fast_30s' as TimeoutTier, redReceiptSha: null, runCount: 0 });
@@ -417,7 +420,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     store.upsertUnits(run.runId, [{ ...unit, retryRung: ladder.next.retryRung, lastFailureSig: sig, status: 'in_progress' }]);
     const retryTr = transitionRun(buildSnapshot(post, state, mem), { type: 'retry_or_advance', mode: 'retry' });
     if (retryTr.ok) applyTr(store, run.runId, retryTr, { decision: ladder.decision, ...(r2Dispatch ? { r2Dispatch } : {}) }, unitId);
-    return errRes(failCode, `${ladder.reason}: ${failDetail}`, { decision: ladder.decision, retryRung: ladder.next.retryRung, state: 'EXECUTING', ...(r2Dispatch ? { r2Dispatch } : {}), receipts });
+    return errRes(failCode, `${ladder.reason}${failedOracleId ? ` [${failedOracleId}]` : ''}: ${failDetail}`, { decision: ladder.decision, retryRung: ladder.next.retryRung, state: 'EXECUTING', ...(failedOracleId ? { failedOracleId } : {}), ...(r2Dispatch ? { r2Dispatch } : {}), receipts });
   }
   if (action === 'assess') {
     const checkpoint = asStr(args.checkpoint) || 'manual';
@@ -541,8 +544,8 @@ function buildBerryTools(service: BerrycodeServiceImpl, state: BerrycodeRuntimeS
     return pending ? pending.then(check, check) : check();
   };
   const defs: readonly DshToolDefinition[] = [
-    { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend).', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
-    { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close).', parameters: STEP_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
+    { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend). Create lockedTestPaths files before lock_plan; do not run git commit during an active run.', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
+    { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close). Claim one unit, edit allowedWriteGlobs, verify via submit_unit, then finish via close.', parameters: STEP_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
     { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt tool (search, record_debt, retire_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc, state)) },
   ];
   return { defs, dispose: () => { offClear(); for (const m of [mem.oracleMeta, mem.sketchReqIds, mem.attestations, mem.ladder, mem.failSigs]) m.clear(); } };

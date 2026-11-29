@@ -9,7 +9,7 @@ const FAMILY_RULES: readonly (readonly [RegExp, string])[] = [
   [/^claude/, 'claude'], [/^deepseek/, 'deepseek'], [/^(?:gpt|o[1-9]|chatgpt|codex)(?:[-._]|$)/, 'openai'],
   [/^gemini/, 'gemini'], [/^qwen/, 'qwen'], [/^llama/, 'llama'], [/^(?:mistral|mixtral|codestral)/, 'mistral'], [/^grok/, 'grok'], [/^(?:kimi|moonshot)/, 'kimi'], [/^glm/, 'glm'],
 ];
-export const READ_ONLY_AUDIT_TOOLS: ReadonlySet<string> = new Set(['read', 'read_file', 'read_image', 'grep', 'glob', 'list_files', 'ls', 'find', 'search', 'stat', 'working_directory', 'list_agents', 'get_goal', 'job_list', 'job_output', 'git_status', 'git_diff', 'git_log']);
+export const READ_ONLY_AUDIT_TOOLS: ReadonlySet<string> = new Set(['read', 'read_file', 'read_image', 'grep', 'glob', 'list_files', 'ls', 'find', 'search', 'stat', 'working_directory', 'list_agents', 'get_goal', 'job_list', 'job_output', 'structured_output', 'git_status', 'git_diff', 'git_log']);
 export interface UsageBuckets { readonly uncachedInput: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number; }
 export interface RunUsageSnapshot extends UsageBuckets { readonly totalTokens: number; readonly costUsd: number | null; readonly pricingUnavailable: boolean; }
 export interface MountBundledSkillsOptions { readonly bundledSkillDir?: string; readonly providerName?: string; readonly loadSkillFilesystem?: () => Promise<unknown>; }

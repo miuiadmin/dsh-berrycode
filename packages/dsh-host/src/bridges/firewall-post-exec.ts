@@ -17,7 +17,7 @@ import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } f
 
 export const READ_ONLY_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
   'read', 'read_image', 'glob', 'grep', 'list_agents', 'get_goal', 'job_list', 'job_output',
-  'working_directory', 'berry_recall', 'web_search', 'web_fetch', 'ask_user_question',
+  'working_directory', 'structured_output', 'berry_recall', 'web_search', 'web_fetch', 'ask_user_question',
 ]);
 export const PERSISTENT_PTY_TOOLS: ReadonlySet<string> = new Set(['terminal_open', 'terminal_send', 'bash-persistent', 'pty_open', 'pty_write']);
 export const HIGH_RISK_RCE_MCP_TOOLS: ReadonlySet<string> = new Set(['mcp__node_repl__js', 'mcp__playwright__browser_run_code_unsafe']);
