@@ -4,7 +4,7 @@
  */
 import { spawn } from 'node:child_process';
 import {
-  closeSync, constants, cpSync, lstatSync, mkdtempSync, openSync, readdirSync,
+  closeSync, constants, cpSync, fstatSync, ftruncateSync, lstatSync, mkdtempSync, openSync, readdirSync,
   readFileSync, realpathSync, rmSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,8 +36,9 @@ const BLOCKED_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh
 const ALLOWED_ENV = new Set(['PATH', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'NODE_ENV', 'CI', 'TZ', 'SYSTEMROOT', 'PATHEXT']);
 const DENIED_ENV_RE = /(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTH)|^(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK|NODE_OPTIONS|LD_|DYLD_|BASH_ENV|ENV|GIT_)/i;
 const REGEX_PREFIX_KEYWORDS = new Set([
-  'return', 'case', 'throw', 'in', 'instanceof', 'typeof', 'void', 'delete', 'new', 'yield', 'await', 'of', 'else', 'do',
+  'return', 'case', 'throw', 'in', 'instanceof', 'typeof', 'void', 'delete', 'new', 'yield', 'await', 'of', 'else', 'do', 'default',
 ]);
+const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
 type CommandResult =
   | { readonly kind: 'exit'; readonly exitCode: number }
@@ -84,8 +85,12 @@ function maskNonCode(source: string): string {
   const out: string[] = new Array(len);
   let i = 0;
   let canStartRegex = true;
+  let afterDot = false;
+  let pendingControlParen = false;
+  let sawLineTerminator = false;
   let braceDepth = 0;
   const templateBraceStack: number[] = [];
+  const parenIsControlStack: boolean[] = [];
 
   const scanTemplateChunk = (): void => {
     while (i < len) {
@@ -103,6 +108,9 @@ function maskNonCode(source: string): string {
         out[i] = ' ';
         i += 1;
         canStartRegex = false;
+        afterDot = false;
+        pendingControlParen = false;
+        sawLineTerminator = false;
         return;
       }
       if (ch === '$' && source[i + 1] === '{') {
@@ -112,6 +120,9 @@ function maskNonCode(source: string): string {
         templateBraceStack.push(braceDepth);
         braceDepth += 1;
         canStartRegex = true;
+        afterDot = false;
+        pendingControlParen = false;
+        sawLineTerminator = false;
         return;
       }
       out[i] = ch === '\n' ? '\n' : ' ';
@@ -141,6 +152,7 @@ function maskNonCode(source: string): string {
           i += 2;
           break;
         }
+        if (source[i] === '\n' || source[i] === '\r') sawLineTerminator = true;
         out[i] = source[i] === '\n' ? '\n' : ' ';
         i += 1;
       }
@@ -152,22 +164,38 @@ function maskNonCode(source: string): string {
       const quote = ch;
       out[i] = ' ';
       i += 1;
+      let brokeAtNewline = false;
       while (i < len) {
         const c = source[i]!;
         if (c === '\\') {
           out[i] = ' ';
           i += 1;
           if (i < len) {
-            out[i] = source[i] === '\n' ? '\n' : ' ';
-            i += 1;
+            if (source[i] === '\r' && source[i + 1] === '\n') {
+              out[i] = ' ';
+              out[i + 1] = '\n';
+              i += 2;
+            } else {
+              out[i] = source[i] === '\n' ? '\n' : ' ';
+              i += 1;
+            }
           }
           continue;
         }
-        out[i] = c === '\n' ? '\n' : ' ';
+        if (c === '\n' || c === '\r') {
+          out[i] = c;
+          i += 1;
+          brokeAtNewline = true;
+          break;
+        }
+        out[i] = ' ';
         i += 1;
         if (c === quote) break;
       }
-      canStartRegex = false;
+      canStartRegex = brokeAtNewline;
+      afterDot = false;
+      pendingControlParen = false;
+      sawLineTerminator = brokeAtNewline;
       continue;
     }
 
@@ -187,7 +215,11 @@ function maskNonCode(source: string): string {
       while (j < len) {
         const c = source[j]!;
         if (c === '\n' || c === '\r') break;
-        if (c === '\\') { j += 2; continue; }
+        if (c === '\\') {
+          if (j + 1 >= len || source[j + 1] === '\n' || source[j + 1] === '\r') break;
+          j += 2;
+          continue;
+        }
         if (c === '[') { inClass = true; j += 1; continue; }
         if (c === ']') { inClass = false; j += 1; continue; }
         if (c === '/' && !inClass) { foundEnd = j; break; }
@@ -196,11 +228,17 @@ function maskNonCode(source: string): string {
       if (foundEnd !== -1) {
         while (i <= foundEnd) { out[i] = ' '; i += 1; }
         canStartRegex = false;
+        afterDot = false;
+        pendingControlParen = false;
+        sawLineTerminator = false;
         continue;
       }
       out[i] = ch;
       i += 1;
       canStartRegex = true;
+      afterDot = false;
+      pendingControlParen = false;
+      sawLineTerminator = false;
       continue;
     }
 
@@ -218,6 +256,9 @@ function maskNonCode(source: string): string {
       out[i] = ch;
       i += 1;
       canStartRegex = true;
+      afterDot = false;
+      pendingControlParen = false;
+      sawLineTerminator = false;
       continue;
     }
 
@@ -226,11 +267,15 @@ function maskNonCode(source: string): string {
       out[i] = ch;
       i += 1;
       canStartRegex = true;
+      afterDot = false;
+      pendingControlParen = false;
+      sawLineTerminator = false;
       continue;
     }
 
-    // Whitespace preserves canStartRegex
+    // Whitespace preserves canStartRegex, afterDot, and pendingControlParen
     if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
+      if (ch === '\n' || ch === '\r') sawLineTerminator = true;
       out[i] = ch;
       i += 1;
       continue;
@@ -247,7 +292,19 @@ function maskNonCode(source: string): string {
         } else break;
       }
       const word = source.slice(start, i);
-      canStartRegex = REGEX_PREFIX_KEYWORDS.has(word);
+      if (afterDot) {
+        canStartRegex = false;
+        pendingControlParen = false;
+      } else {
+        canStartRegex = REGEX_PREFIX_KEYWORDS.has(word);
+        if (CONTROL_PAREN_KEYWORDS.has(word)) {
+          pendingControlParen = true;
+        } else if (word !== 'await') {
+          pendingControlParen = false;
+        }
+      }
+      afterDot = false;
+      sawLineTerminator = false;
       continue;
     }
 
@@ -261,6 +318,9 @@ function maskNonCode(source: string): string {
         } else break;
       }
       canStartRegex = false;
+      afterDot = false;
+      pendingControlParen = false;
+      sawLineTerminator = false;
       continue;
     }
 
@@ -270,13 +330,54 @@ function maskNonCode(source: string): string {
       out[i + 1] = next;
       i += 2;
       canStartRegex = false;
+      afterDot = false;
+      pendingControlParen = false;
+      sawLineTerminator = false;
+      continue;
+    }
+
+    // Spread/rest ...
+    if (ch === '.' && next === '.' && source[i + 2] === '.') {
+      out[i] = '.';
+      out[i + 1] = '.';
+      out[i + 2] = '.';
+      i += 3;
+      canStartRegex = true;
+      afterDot = false;
+      pendingControlParen = false;
+      sawLineTerminator = false;
       continue;
     }
 
     out[i] = ch;
     i += 1;
-    if (ch === ')' || ch === ']' || ch === '.') canStartRegex = false;
-    else canStartRegex = true;
+    if (ch === '(') {
+      parenIsControlStack.push(pendingControlParen);
+      pendingControlParen = false;
+      afterDot = false;
+      canStartRegex = true;
+    } else if (ch === ')') {
+      canStartRegex = parenIsControlStack.pop() ?? false;
+      pendingControlParen = false;
+      afterDot = false;
+    } else if (ch === ']') {
+      canStartRegex = false;
+      pendingControlParen = false;
+      afterDot = false;
+    } else if (ch === '.') {
+      canStartRegex = false;
+      pendingControlParen = false;
+      afterDot = true;
+    } else if (ch === '!') {
+      canStartRegex = canStartRegex || sawLineTerminator;
+      pendingControlParen = false;
+      afterDot = false;
+    } else {
+      canStartRegex = true;
+      pendingControlParen = false;
+      afterDot = false;
+    }
+    sawLineTerminator = false;
   }
 
   return out.join('');
@@ -343,22 +444,39 @@ function writeContainedFileNoFollow(sandboxReal: string, relPath: string, conten
   const safeRes = resolveContainedFile(sandboxReal, relPath);
   if (!safeRes.ok) throw new SandboxEscapeError(`${name}: target escaped sandbox: ${relPath}`);
   const targetAbs = join(sandboxReal, safeRes.rel);
-  const st = lstatSync(targetAbs);
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(targetAbs);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES' || code === 'EPERM') {
+      throw new SandboxEscapeError(`${name}: inaccessible target in sandbox (${code}): ${relPath}`);
+    }
+    throw err;
+  }
   if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
     throw new SandboxEscapeError(`${name}: unsafe target file in sandbox: ${relPath}`);
   }
-  const flags = constants.O_WRONLY | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
+  const flags = constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0);
   let fd: number;
   try {
     fd = openSync(targetAbs, flags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ELOOP' || code === 'EMLINK' || code === 'ENOENT') {
-      throw new SandboxEscapeError(`${name}: refused symlink/disappeared target in sandbox: ${relPath}`);
+    if (
+      code === 'ELOOP' || code === 'EMLINK' || code === 'ENOENT' ||
+      code === 'EISDIR' || code === 'ENOTDIR' || code === 'EACCES' || code === 'EPERM'
+    ) {
+      throw new SandboxEscapeError(`${name}: refused unsafe target in sandbox (${code}): ${relPath}`);
     }
     throw err;
   }
   try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.nlink !== 1 || fst.dev !== st.dev || fst.ino !== st.ino) {
+      throw new SandboxEscapeError(`${name}: target file changed before write in sandbox: ${relPath}`);
+    }
+    ftruncateSync(fd, 0);
     const buf = Buffer.from(content, 'utf8');
     let offset = 0;
     while (offset < buf.length) {

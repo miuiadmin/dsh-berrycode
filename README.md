@@ -7,7 +7,7 @@
 - **5 态 14 边 FSM**：`IDLE` / `SCOPING` / `EXECUTING` / `VERIFYING` / `PAUSED`
 - **6 + 1 强类型仓外 SQLite 表**：`$DSH_HOME/berrycode/repos/<hash>/state.db`（WAL + 短同步事务 + RAM 哨兵防篡改 + `user_version` 在线迁移器）
 - **≤ 3 按需工具（Run 内单向锁存）**：`berry_plan`、`berry_step`、`berry_recall`（T0/T1 = 0 工具，避免击穿 KV-Cache）
-- **实测 7,411 LOC 核心生产源码（纯运行态 7,312 LOC ≤ 7,500 LOC 硬红线，余量 89 LOC，100% TypeScript）**：四层严格单向解耦微内核，Layer 0 零外部/零 Node I/O 依赖
+- **实测 7,411 LOC 核心生产源码（Wave 26–30 零增长冻结，纯运行态 7,312 LOC ≤ 7,500 LOC 硬红线，余量 89 LOC，100% TypeScript）**：四层严格单向解耦微内核，Layer 0 零外部/零 Node I/O 依赖
 - **T0 / T1 严格 0 B 隐身**：日常问答与局部小改零注入、零 Dock、热路径 P99 < 1.0ms
 - **五大终极工程不变量**：
   1. **100% 不遗漏（Zero Omission）** — Requirement-to-Proof 覆盖图 + 人类独占令牌 `reconcileAmendment` 原子修订
@@ -35,7 +35,7 @@
 - [`.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md`](./.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md) — **《七大标杆工具与 DSH 0.2.2-rc.5 源码级深度研究档案》**（`Type: survey`）
 - [`.agents/research/2026-11-28-v1-2-adversarial-audit.md`](./.agents/research/2026-11-28-v1-2-adversarial-audit.md) — **《`dsh-berrycode` v1.1.0 二轮深度对抗审计与架构升维调研》**（`Type: survey`）
 - [`.agents/research/2026-11-28-m3-ablation-results.md`](./.agents/research/2026-11-28-m3-ablation-results.md) — **《`dsh-berrycode` M3 消融评测与四条发版红线实测证据》**（`Type: evidence`）
-- [`.agents/research/2026-11-28-wave1-15-hardening-and-release-readiness.md`](./.agents/research/2026-11-28-wave1-15-hardening-and-release-readiness.md) — **《`dsh-berrycode` Wave 1–15 加固收敛与发版就绪证据》**（`Type: evidence`，Wave 15 与 Wave 27 两轮零缺陷收敛认证及 Wave 16–28 深化加固、`7,411 LOC` 盘点、上下文经济学与 KV-Cache 硬上限合规、企业治理/4-Run 历史生命周期/Skills 对齐、5 大混沌/故障注入与 200 例 `0.0%` 假阳性语料、离线解包独立 `.tgz` 冒烟与本机 DSH `0.2.2-rc.5` 真机实测、链接 `git worktree` 与千文件 50 任务规模基准）
+- [`.agents/research/2026-11-28-wave1-15-hardening-and-release-readiness.md`](./.agents/research/2026-11-28-wave1-15-hardening-and-release-readiness.md) — **《`dsh-berrycode` Wave 1–15 加固收敛与发版就绪证据》**（`Type: evidence`，Wave 15 与 Wave 27 两轮零缺陷收敛认证及 Wave 16–30 深化加固、基线 `cde7165`、Wave 26–30 核心体量冻结于 `7,411 LOC`、跨 `mutator` / `cockpit` / `parallel` 三大扩展闭合 21 项安全与可靠性缺陷、全仓 `62` 组套件 `1,100+` 实证用例与 `10/10` Demo、上下文经济学与 KV-Cache 硬上限合规、企业治理/4-Run 历史生命周期/Skills 对齐、5 大混沌/故障注入与 200 例 `0.0%` 假阳性语料、离线解包独立 `.tgz` 冒烟与本机 DSH `0.2.2-rc.5` 真机实测、链接 `git worktree` 与千文件 50 任务规模基准）
 
 ## 目录结构
 
@@ -100,4 +100,4 @@ pnpm run demo:all
 
 ## 当前阶段
 
-- **Status**：M0–M3 与 Wave 1–28 对抗加固全线收敛（`v1.2.0`，基线提交 `5bd7abd`，通过 Wave 15 与 Wave 27 两轮零缺陷收敛认证 `certifiedClean: true, findings: []`）——核心五包实测 `7,411 LOC`（纯运行态 `7,312 LOC ≤ 7,500 LOC` 硬红线，余量 `89 LOC`），全部通过 AST 依赖方向门禁、`60` 组测试（`1,084+` 用例，含 `59` 组 `1,081` 单元/E2E 用例与 `1` 组 `3` 消融用例）+ `pnpm run test:ablation`（16 项 `n = 3` 共 96 次隔离运行）+ 12 腿 CLI `selftest`（`12/12`）+ `10/10` 一键 Demo（`pnpm run demo:all`）+ Wave 27 零缺陷收敛认证与离线解包 `.tgz` 独立运行实证，覆盖上下文经济学与 KV-Cache 硬上限合规、企业治理与 4-Run 历史生命周期及 Skills 契约对齐、跨工具钩子链、5 大混沌/故障注入与 200 例 `0.0%` 假阳性语料、组合不变量、统一 `O(N)` `scan(pre)` 防火墙、`OAuth2`/`HTTPOAUTH` Diff-Guard、生产边界、Racy-Git、Unicode 与多仓隔离，完成真延迟 `node:sqlite` CLI 代码分割（`packages/cli/lib/bin.js` 零静态 `node:sqlite`）、真实链接 `git worktree` 端到端验证及本机 DSH `0.2.2-rc.5` 独立 `.tgz` 隔离 `DSH_HOME` 真机 headless/web 零告警激活与 T0 零落盘验证，四条发版红线全部绿灯。
+- **Status**：M0–M3 与 Wave 1–30 对抗加固全线收敛（`v1.2.0`，基线提交 `cde7165`，通过 Wave 15 与 Wave 27 两轮零缺陷收敛认证 `certifiedClean: true, findings: []`）——核心五包实测 `7,411 LOC` 且跨越 Wave 26–30 零增长冻结（纯运行态 `7,312 LOC ≤ 7,500 LOC` 硬红线，余量 `89 LOC`），于 `mutator`、`cockpit` 与 `parallel` 三大官方可选扩展闭合 21 项 P0/P1 红队安全与可靠性缺陷且核心体量零增量，全部通过 AST 依赖方向门禁、`62` 组测试套件（`1,100+` 实证用例，含单元/集成/E2E/扩展安全压测/离线解包冒烟与 `pnpm run test:ablation` 16 项 `n = 3` 共 96 次隔离运行）+ 12 腿 CLI `selftest`（`12/12`）+ `10/10` 一键 Demo（`pnpm run demo:all`）+ 离线解包 `.tgz` 独立运行、分支隔离与 Curia 自检实证，覆盖上下文经济学与 KV-Cache 硬上限合规、企业治理与 4-Run 历史生命周期及 Skills 契约对齐、跨工具钩子链、5 大混沌/故障注入与 200 例 `0.0%` 假阳性语料、组合不变量、统一 `O(N)` `scan(pre)` 防火墙、`OAuth2`/`HTTPOAUTH` Diff-Guard、生产边界、Racy-Git、Unicode 与多仓隔离，完成真延迟 `node:sqlite` CLI 代码分割（`packages/cli/lib/bin.js` 零静态 `node:sqlite`）、真实链接 `git worktree` 端到端验证及本机 DSH `0.2.2-rc.5` 独立 `.tgz` 隔离 `DSH_HOME` 真机 headless/web 零告警激活与 T0 零落盘验证，四条发版红线全部绿灯。

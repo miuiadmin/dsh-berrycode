@@ -402,6 +402,117 @@ describe('dsh-berrycode-mutator security & stress', () => {
       '16:>= -> >',
     ]);
   });
+
+  it('MUT-W29-01: accurately lexes control-flow/default regexes, TS non-null !, keyword properties, and escaped-newline regex lookahead', () => {
+    // 1. Control-flow paren regex containing quote must not invert string masking for rest of file
+    const ctrlSrc = [
+      'if (cond) /"/.test(s);',
+      'const msg = "a === b";',
+      'export const real = x >= 10;',
+    ].join('\n');
+    const ctrlMutants = mutatorPlugin.generateGuardMutants('ctrl.ts', ctrlSrc, 20);
+    expect(ctrlMutants.map((m) => `${m.line}:${m.operator} -> ${m.replacement}`)).toEqual([
+      '3:>= -> >',
+    ]);
+    expect(ctrlMutants[0]!.mutatedSource).toBe([
+      'if (cond) /"/.test(s);',
+      'const msg = "a === b";',
+      'export const real = x > 10;',
+    ].join('\n'));
+
+    // while/default regexes and regex containing '}' inside template interpolation
+    const kwRegexSrc = [
+      'while (x) /===/.test(s);',
+      'export default /===/.test(s);',
+      'const t = `${(ifFlag ? /}/.test(b) : false) && v === 1}`;',
+      'const t2 = `${(() => { if (a) /}/.test(b); return y <= 2; })()}`;',
+    ].join('\n');
+    const kwRegexMutants = mutatorPlugin.generateGuardMutants('kw.ts', kwRegexSrc, 20);
+    expect(kwRegexMutants.map((m) => `${m.line}:${m.operator} -> ${m.replacement}`)).toEqual([
+      '3:=== -> !==',
+      '4:<= -> <',
+    ]);
+
+    // Unterminated string literal stops at unescaped newline without inverting subsequent lines
+    const unterminatedSrc = [
+      'const bad = "unterminated',
+      'const msg = "a === b";',
+      'export const real = x >= 10;',
+    ].join('\n');
+    const unterminatedMutants = mutatorPlugin.generateGuardMutants('unterm.ts', unterminatedSrc, 20);
+    expect(unterminatedMutants.map((m) => `${m.line}:${m.operator} -> ${m.replacement}`)).toEqual([
+      '3:>= -> >',
+    ]);
+
+    // 2. Postfix TS non-null '!' and keyword-named properties (obj.in) must treat '/' as division
+    const nonNullMutants = mutatorPlugin.generateGuardMutants('nn.ts', 'export const ok = a! / b === c! / d;', 20);
+    expect(nonNullMutants.map((m) => `${m.line}:${m.operator} -> ${m.replacement}`)).toEqual([
+      '1:=== -> !==',
+    ]);
+    const propKwMutants = mutatorPlugin.generateGuardMutants('prop.ts', 'export const ok = obj.in / a === obj.in / b;', 20);
+    expect(propKwMutants.map((m) => `${m.line}:${m.operator} -> ${m.replacement}`)).toEqual([
+      '1:=== -> !==',
+    ]);
+
+    // 3. Backslash before newline in regex lookahead must preserve '\n' and keep line/column alignment exact
+    const nlEscapeSrc = 'const r = /a\\\n/;\nconst g = x >= 10;\n';
+    const nlEscapeMutants = mutatorPlugin.generateGuardMutants('nl.ts', nlEscapeSrc, 20);
+    expect(nlEscapeMutants.map((m) => `${m.line}:${m.operator} -> ${m.replacement}`)).toEqual([
+      '3:>= -> >',
+    ]);
+    expect(nlEscapeMutants[0]!.mutatedSource).toBe('const r = /a\\\n/;\nconst g = x > 10;\n');
+  });
+
+  it('MUT-W29-02: converts EACCES/EISDIR sandbox tampering into FIREWALL_BLOCKED receipt instead of uncaught rejection', async () => {
+    const repoRoot = makeTempDir('berry-sec-mut-ro-');
+    const livePath = join(repoRoot, 'guard.mjs');
+    const originalContent = 'export const g = (x) => x >= 10;\n';
+    writeFileSync(livePath, originalContent, 'utf8');
+    writeFileSync(
+      join(repoRoot, 'test-chmod.mjs'),
+      "import { chmodSync } from 'node:fs';\nchmodSync('guard.mjs', 0o444);\nprocess.exit(1);\n",
+      'utf8',
+    );
+    writeFileSync(
+      join(repoRoot, 'test-dirswap.mjs'),
+      "import { unlinkSync, mkdirSync } from 'node:fs';\nunlinkSync('guard.mjs');\nmkdirSync('guard.mjs');\nprocess.exit(1);\n",
+      'utf8',
+    );
+
+    const beforeTmp = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-')));
+    const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'] });
+
+    const roRes = await verifier.verify({
+      repoRoot,
+      oracleId: 'O-MUT-RO',
+      kind: 'unit',
+      argv: [process.execPath, 'test-chmod.mjs'],
+      timeoutTier: 'fast_30s',
+      lockedClosureHashes: {},
+      candidateTreeDigest: 'd-ro',
+    });
+    expect(roRes.ok).toBe(false);
+    expect(roRes.failureCategory).toBe('ENV_INFRA');
+    expect(roRes.errorCode).toBe('FIREWALL_BLOCKED');
+    expect(readFileSync(livePath, 'utf8')).toBe(originalContent);
+
+    const dirRes = await verifier.verify({
+      repoRoot,
+      oracleId: 'O-MUT-DIRSWAP',
+      kind: 'unit',
+      argv: [process.execPath, 'test-dirswap.mjs'],
+      timeoutTier: 'fast_30s',
+      lockedClosureHashes: {},
+      candidateTreeDigest: 'd-dirswap',
+    });
+    expect(dirRes.ok).toBe(false);
+    expect(dirRes.failureCategory).toBe('ENV_INFRA');
+    expect(dirRes.errorCode).toBe('FIREWALL_BLOCKED');
+    expect(readFileSync(livePath, 'utf8')).toBe(originalContent);
+
+    const leaked = readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-') && !beforeTmp.has(f));
+    expect(leaked).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -779,5 +890,84 @@ describe('dsh-berrycode-parallel security & stress', () => {
     await expect(racePromise).rejects.toThrow();
     expect(readdirSync(baseDir)).toEqual([]);
     expect(listWorktrees(repoRoot)).toHaveLength(1);
+  });
+
+  it('PAR-W29-01: enforces --literal-pathspecs so wildcard and magic filenames cannot stage .env or swallow pre-staged files', async () => {
+    const outer = makeTempDir('berry-sec-par-pathspec-');
+    const repoRoot = join(outer, 'repo');
+    const baseDir = join(outer, 'slots');
+    mkdirSync(repoRoot, { recursive: true });
+    mkdirSync(baseDir, { recursive: true });
+    initGitRepo(repoRoot);
+
+    writeFileSync(join(repoRoot, '.env'), 'SECRET_KEY=topsecret\n', 'utf8');
+    writeFileSync(join(repoRoot, 'src/staged.txt'), 'pre-staged-change\n', 'utf8');
+    execFileSync('git', ['add', 'src/staged.txt'], { cwd: repoRoot, stdio: 'pipe' });
+
+    const slotPort = parallelPlugin.createParallelWorkspaceSlot({ repoRoot, baseDir });
+    cleanups.push(() => slotPort.cleanupAll());
+
+    for (const trickyName of ['*', ':(glob)**']) {
+      const slot = await slotPort.acquireSlot('run-pathspec', trickyName === '*' ? 'U-star' : 'U-magic');
+      writeFileSync(join(slot.slotPath, trickyName), 'literal-file-content\n', 'utf8');
+      const res = await slotPort.integrateSlot(slot.slotPath, async () => true);
+      expect(res.ok).toBe(true);
+      expect(res.commitSha).toMatch(/^[0-9a-f]{40}$/);
+
+      const committedFiles = execFileSync(
+        'git',
+        ['show', '--name-only', '--pretty=format:', 'HEAD'],
+        { cwd: repoRoot, encoding: 'utf8' },
+      )
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+      expect(committedFiles).toEqual([trickyName]);
+      expect(committedFiles).not.toContain('.env');
+      expect(committedFiles).not.toContain('src/staged.txt');
+
+      const porcelain = execFileSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8' });
+      expect(porcelain).toContain('?? .env');
+      expect(porcelain).toContain('A  src/staged.txt');
+      await slot.release();
+    }
+    slotPort.cleanupAll();
+  });
+
+  it('PAR-W29-02: excludes existing forbidden .env*/.git* files during plain-dir acquireSlot while still rejecting forbidden files created in the slot', async () => {
+    const outer = makeTempDir('berry-sec-par-plain-env-');
+    const repoRoot = join(outer, 'plain-repo');
+    const baseDir = join(outer, 'plain-slots');
+    mkdirSync(join(repoRoot, 'src'), { recursive: true });
+    mkdirSync(baseDir, { recursive: true });
+    writeFileSync(join(repoRoot, 'src/app.ts'), 'export const v = 1;\n', 'utf8');
+    writeFileSync(join(repoRoot, '.env'), 'SECRET_KEY=live-only\n', 'utf8');
+    writeFileSync(join(repoRoot, '.env.example'), 'SECRET_KEY=\n', 'utf8');
+    writeFileSync(join(repoRoot, '.gitattributes'), '* text=auto\n', 'utf8');
+
+    const slotPort = parallelPlugin.createParallelWorkspaceSlot({ repoRoot, baseDir });
+    cleanups.push(() => slotPort.cleanupAll());
+    const slot = await slotPort.acquireSlot('run2', 'U-plain');
+
+    // Existing forbidden files from repoRoot must NOT be copied into the isolated slot
+    expect(existsSync(join(slot.slotPath, '.env'))).toBe(false);
+    expect(existsSync(join(slot.slotPath, '.env.example'))).toBe(false);
+    expect(existsSync(join(slot.slotPath, '.gitattributes'))).toBe(false);
+
+    // Editing normal files integrates cleanly in plain-dir mode
+    writeFileSync(join(slot.slotPath, 'src/app.ts'), 'export const v = 2;\n', 'utf8');
+    const okRes = await slotPort.integrateSlot(slot.slotPath, async () => true);
+    expect(okRes.ok).toBe(true);
+    expect(okRes.commitSha).toMatch(/^[0-9a-f]{64}$/);
+    expect(readFileSync(join(repoRoot, 'src/app.ts'), 'utf8')).toBe('export const v = 2;\n');
+    expect(readFileSync(join(repoRoot, '.env'), 'utf8')).toBe('SECRET_KEY=live-only\n');
+
+    // Creating a forbidden file inside the slot must still be rejected by syncPlainDir
+    writeFileSync(join(slot.slotPath, '.env.local'), 'INJECTED=1\n', 'utf8');
+    const badRes = await slotPort.integrateSlot(slot.slotPath, async () => true);
+    expect(badRes).toEqual({ ok: false });
+    expect(existsSync(join(repoRoot, '.env.local'))).toBe(false);
+
+    slotPort.cleanupAll();
   });
 });

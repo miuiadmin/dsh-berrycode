@@ -23,7 +23,7 @@ interface SlotRecord {
 }
 
 const GIT_PREFIX = [
-  '--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+  '--literal-pathspecs', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
   '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'diff.external=',
   '-c', 'commit.gpgsign=false',
 ] as const;
@@ -51,6 +51,7 @@ function sanitizeGitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv
   clean.GIT_CONFIG_GLOBAL = '/dev/null';
   clean.GIT_CONFIG_NOSYSTEM = '1';
   clean.GIT_TERMINAL_PROMPT = '0';
+  clean.GIT_LITERAL_PATHSPECS = '1';
   return clean;
 }
 
@@ -227,7 +228,7 @@ export function createParallelWorkspaceSlot(config: ParallelSlotConfig): Workspa
             filter: (s) => {
               if (s === repoRoot) return true;
               const b = basename(s).toLowerCase();
-              if (b === '.git' || b === 'node_modules') return false;
+              if (b === 'node_modules' || isForbiddenSegment(b)) return false;
               try {
                 const st = lstatSync(s);
                 return st.isFile() || st.isDirectory();
