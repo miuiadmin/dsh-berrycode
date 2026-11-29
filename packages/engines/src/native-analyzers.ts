@@ -80,11 +80,18 @@ function toRelPath(repoRoot: string, raw: string): string {
   return normPath(relative(root, abs ? resolveSafePath(repoRoot, t).resolvedPath : resolve(root, normPath(t))) || '.');
 }
 
-const TSC_CLEAN_CACHE = new Map<string, string>();
-function tscCleanDigest(realRoot: string, cfg: string): string | null {
-  const h = createHash('sha256').update(cfg).update('\0');
-  const walk = (d: string): void => { for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) { if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist' || e.isSymbolicLink()) continue; const abs = join(d, e.name); if (e.isDirectory()) walk(abs); else if (e.isFile() && (TS_RE.test(e.name) || /^(?:tsconfig(?:\.[^.]+)?|package)\.json$/.test(e.name))) h.update(relative(realRoot, abs)).update('\0').update(readFileSync(abs)).update('\0'); } };
-  try { walk(cfg ? resolve(realRoot, posix.dirname(cfg)) : realRoot); return h.digest('hex'); } catch { return null; }
+const TSC_CLEAN_CACHE = new Map<string, string>(), TSC_CFG_RE = /\.jsonc?$|^(?:pnpm-lock\.yaml|yarn\.lock|bun\.lock)$/i, DTS_RE = /\.d\.[cm]?ts$/i;
+function tscRepoDigest(realRoot: string): string | null {
+  const h = createHash('sha256'), walk = (d: string, inDist: boolean): boolean => {
+    for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      if (e.name === 'node_modules' || e.name === '.git') continue;
+      const abs = join(d, e.name), match = inDist ? DTS_RE.test(e.name) : (JS_TS_RE.test(e.name) || TSC_CFG_RE.test(e.name));
+      if (e.isSymbolicLink()) { if (match) return false; try { if (statSync(abs).isDirectory()) return false; } catch { return false; } continue; }
+      if (e.isDirectory()) { if (!walk(abs, inDist || e.name === 'dist')) return false; } else if (e.isFile() && match) h.update(relative(realRoot, abs)).update('\0').update(readFileSync(abs)).update('\0');
+    }
+    return true;
+  };
+  try { return walk(realRoot, false) ? h.digest('hex') : null; } catch { return null; }
 }
 
 function findNearestTsconfigs(repoRoot: string, tsPaths: readonly string[]): string[] {
@@ -199,8 +206,9 @@ export async function runNativeAnalyzers(
   let aborted = false;
 
   const useCache = opts.execCommand === undefined, realRoot = realNative(repoRoot);
+  const repoDigest = useCache && specs.some((s) => s.name === 'tsc') ? tscRepoDigest(realRoot) : null;
   const runSpec = async (spec: AnalyzerCommandSpec): Promise<readonly [string, readonly AnalyzerFinding[], boolean]> => {
-    const cfg = spec.name === 'tsc' && spec.args[0] === '-p' ? (spec.args[1] ?? '') : '', cacheKey = useCache && spec.name === 'tsc' ? `${realRoot}\0${cfg}` : null, digest = cacheKey ? tscCleanDigest(realRoot, cfg) : null;
+    const cfg = spec.name === 'tsc' && spec.args[0] === '-p' ? (spec.args[1] ?? '') : '', cacheKey = useCache && spec.name === 'tsc' ? `${realRoot}\0${cfg}` : null, digest = cacheKey && repoDigest ? `${repoDigest}\0${cfg}` : null;
     if (cacheKey && digest && TSC_CLEAN_CACHE.get(cacheKey) === digest) return [spec.name, [], false];
     const res = await execCommand({ command: spec.command, args: spec.args, cwd: repoRoot, env, timeoutMs, signal });
     if (res.aborted || signal?.aborted) { aborted = true; return [spec.name, [], true]; }

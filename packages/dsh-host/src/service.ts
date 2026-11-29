@@ -150,7 +150,7 @@ export class BerrycodeServiceImpl implements BerrycodeService {
     try {
       snap = store.runInShortTx((tx) => ({ run: tx.getRun(binding.runId), requirements: tx.listRequirements(binding.runId), units: tx.listUnits(binding.runId), oracles: tx.listOracles(binding.runId) }));
     } catch (err) {
-      if (err instanceof ControlPlaneTamperedError) {
+      if (err instanceof ControlPlaneTamperedError || (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED') {
         return Object.freeze({
           runId: binding.runId, tier: binding.tier, state: 'PAUSED' as const, outcome: null,
           objectiveRevision: 0, workspaceTreeEpoch: 0, activeUnitId: null,

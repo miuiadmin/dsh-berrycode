@@ -322,12 +322,15 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         if (restoreSnap.linkTarget !== null) fs.symlinkSync(restoreSnap.linkTarget, fullPath); else fs.writeFileSync(fullPath, restoreSnap.bytes as Buffer, { mode: restoreSnap.mode });
       } else {
         if (staged) await execHardenedGit(realRoot, ['reset', 'HEAD', '--', rel]);
-        const headType = !mirror.dirty.has(rel) ? (await execHardenedGit(realRoot, ['cat-file', '-t', `HEAD:${rel}`])).stdout.trim() : '';
-        if (headType === 'blob') { clearSymAnc(rel, true); fs.rmSync(fullPath, { recursive: true, force: true }); await execHardenedGit(realRoot, ['checkout', 'HEAD', '--', rel]); }
+        const ls = (await execHardenedGit(realRoot, ['ls-tree', '-z', 'HEAD', '--', rel])).stdout;
+        const gl = /^160000 commit ([0-9a-f]{40,64})\t/i.exec(ls)?.[1];
+        if (gl && !clearSymAnc(rel, false) && fs.existsSync(fullPath) && fs.lstatSync(fullPath).isDirectory() && fs.existsSync(path.join(fullPath, '.git'))) {
+          await execHardenedGit(fullPath, ['reset', '--hard', gl]); await execHardenedGit(fullPath, ['clean', '-fdx']);
+        } else if (!mirror.dirty.has(rel) && /^\d+\s+blob\s+/i.test(ls)) { clearSymAnc(rel, true); fs.rmSync(fullPath, { recursive: true, force: true }); await execHardenedGit(realRoot, ['checkout', 'HEAD', '--', rel]); }
         else {
           if (preDirty?.existed || preProt?.existed) clearSymAnc(rel, true);
-          if (!clearSymAnc(rel, false)) try { const st = fs.lstatSync(fullPath); if (st.isSymbolicLink() || st.isDirectory() || (st.isFile() && st.nlink > 1)) fs.rmSync(fullPath, { recursive: true, force: true }); } catch { /* ignore */ }
-          if ((await execHardenedGit(realRoot, ['checkout', '--', rel])).exitCode !== 0 && !preDirty?.existed && !preProt?.existed && !clearSymAnc(rel, false)) fs.rmSync(fullPath, { recursive: true, force: true });
+          if (!clearSymAnc(rel, false)) try { const st = fs.lstatSync(fullPath); if (st.isSymbolicLink() || (st.isDirectory() && !gl) || (st.isFile() && st.nlink > 1)) fs.rmSync(fullPath, { recursive: true, force: true }); } catch { /* ignore */ }
+          if ((await execHardenedGit(realRoot, ['checkout', '--', rel])).exitCode !== 0 && !preDirty?.existed && !preProt?.existed && !clearSymAnc(rel, false) && !gl) fs.rmSync(fullPath, { recursive: true, force: true });
         }
       }
       rolledBack.push(rel);

@@ -33,7 +33,10 @@
     "demo:saas": "node examples/run-enterprise-saas-monorepo-demo.mjs",
     "demo:microservices": "node examples/run-distributed-microservices-demo.mjs",
     "demo:legacy": "node examples/run-legacy-migration-and-scale-demo.mjs",
-    "demo:all": "node examples/run-demo.mjs && node examples/run-extensions-demo.mjs && node examples/run-crash-recovery-demo.mjs && node examples/run-monorepo-demo.mjs && node examples/run-security-gauntlet-demo.mjs && node examples/run-amend-flaky-demo.mjs && node examples/run-storage-resilience-demo.mjs && node examples/run-subagent-steering-demo.mjs && node examples/run-fuzz-and-dock-demo.mjs && node examples/run-full-lifecycle-t0-to-t3-demo.mjs && node examples/run-polyglot-monorepo-demo.mjs && node examples/run-ci-pipeline-and-budget-demo.mjs && node examples/run-enterprise-saas-monorepo-demo.mjs && node examples/run-distributed-microservices-demo.mjs && node examples/run-legacy-migration-and-scale-demo.mjs",
+    "demo:nextjs": "node examples/run-nextjs-fullstack-platform-demo.mjs",
+    "demo:aiml": "node examples/run-ai-ml-data-pipeline-demo.mjs",
+    "demo:fincore": "node examples/run-financial-core-scale-demo.mjs",
+    "demo:all": "node examples/run-demo.mjs && node examples/run-extensions-demo.mjs && node examples/run-crash-recovery-demo.mjs && node examples/run-monorepo-demo.mjs && node examples/run-security-gauntlet-demo.mjs && node examples/run-amend-flaky-demo.mjs && node examples/run-storage-resilience-demo.mjs && node examples/run-subagent-steering-demo.mjs && node examples/run-fuzz-and-dock-demo.mjs && node examples/run-full-lifecycle-t0-to-t3-demo.mjs && node examples/run-polyglot-monorepo-demo.mjs && node examples/run-ci-pipeline-and-budget-demo.mjs && node examples/run-enterprise-saas-monorepo-demo.mjs && node examples/run-distributed-microservices-demo.mjs && node examples/run-legacy-migration-and-scale-demo.mjs && node examples/run-nextjs-fullstack-platform-demo.mjs && node examples/run-ai-ml-data-pipeline-demo.mjs && node examples/run-financial-core-scale-demo.mjs",
     "release:pack": "node scripts/pack-release.mjs --out release-dist",
     "verify": "pnpm run check:docs && pnpm run typecheck && pnpm run build && pnpm run test && pnpm run test:ablation"
   },

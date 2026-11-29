@@ -71,7 +71,7 @@ function loadCheckedRun(store: SqliteStateStore, state: BerrycodeRuntimeState, r
     return { ok: true, data: store.runInShortTx((tx) => ({ run: tx.getRun(runId), requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId) })) };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    if (err instanceof ControlPlaneTamperedError) transitionRunToPaused(store, state, runId, 'CONTROL_PLANE_TAMPERED', { detail });
+    if (err instanceof ControlPlaneTamperedError || (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED') transitionRunToPaused(store, state, runId, 'CONTROL_PLANE_TAMPERED', { detail });
     return { ok: false, detail };
   }
 }

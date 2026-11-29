@@ -642,12 +642,8 @@ const matchesPrefix = (rel: string, prefix: string): boolean => {
   return n === '' || rel === n || rel.startsWith(`${n}/`);
 };
 
-function inferOracleScopePrefixes(repoRootReal: string, input: InPlaceOracleInput): readonly string[] | null {
-  if (input.cwd) {
-    const abs = isAbsolute(input.cwd) ? resolve(input.cwd) : resolve(repoRootReal, input.cwd);
-    const rel = normPrefix(relative(repoRootReal, abs));
-    if (rel && !rel.startsWith('..')) return [rel];
-  }
+function inferOracleScopePrefixes(repoRootReal: string, input: InPlaceOracleInput, relCwd = ''): readonly string[] | null {
+  if (relCwd) return [relCwd];
   const closurePaths = Object.keys(input.lockedClosureHashes ?? {})
     .map((p) => normPrefix(p))
     .filter((p) => p && !p.startsWith('node_modules/') && !/^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|(?:vitest|jest)\.config\.[^/]+|pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$/.test(p));
@@ -703,6 +699,31 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
       const rawTimeout = config.timeoutMs !== undefined && Number.isFinite(config.timeoutMs) ? config.timeoutMs : FAST_30S_CAP_MS;
       const budgetMs = Math.max(100, Math.min(rawTimeout, FAST_30S_CAP_MS));
       const repoRootReal = realpathSync(resolve(input.repoRoot));
+      let relCwd = '';
+      if (input.cwd) {
+        let realCwd: string;
+        try {
+          realCwd = realpathSync(isAbsolute(input.cwd) ? resolve(input.cwd) : resolve(repoRootReal, input.cwd));
+        } catch {
+          return {
+            oracleId: input.oracleId, ok: false, exitCode: 1, durationMs: Date.now() - started,
+            passedCount: 0, failedCount: 0, skippedCount: 0,
+            failureCategory: 'ENV_INFRA', errorCode: 'FIREWALL_BLOCKED',
+            coveredPaths: [], v8DiffCoverage: null,
+            summary: `Rung 5 fast_30s mutator: rejected missing/unresolvable cwd (${input.cwd})`,
+          };
+        }
+        if (!isWithin(repoRootReal, realCwd) || !lstatSync(realCwd).isDirectory()) {
+          return {
+            oracleId: input.oracleId, ok: false, exitCode: 1, durationMs: Date.now() - started,
+            passedCount: 0, failedCount: 0, skippedCount: 0,
+            failureCategory: 'ENV_INFRA', errorCode: 'FIREWALL_BLOCKED',
+            coveredPaths: [], v8DiffCoverage: null,
+            summary: `Rung 5 fast_30s mutator: rejected out-of-repo cwd (${input.cwd})`,
+          };
+        }
+        relCwd = normPrefix(relative(repoRootReal, realCwd));
+      }
       const { targets: discoveredTargets, rejected } = discoverTargets(repoRootReal, config.targetPaths);
       if (rejected.length > 0) {
         return {
@@ -714,7 +735,7 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
         };
       }
       const configPrefixes = config.includePathPrefixes?.filter(Boolean) ?? [];
-      const oraclePrefixes = inferOracleScopePrefixes(repoRootReal, input);
+      const oraclePrefixes = inferOracleScopePrefixes(repoRootReal, input, relCwd);
       const targets = discoveredTargets.filter((rel) =>
         (configPrefixes.length === 0 || configPrefixes.some((p) => matchesPrefix(rel, p)))
         && (oraclePrefixes === null || oraclePrefixes.some((p) => matchesPrefix(rel, p))),
@@ -755,8 +776,7 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
           },
         });
         const sandboxReal = realpathSync(sandboxDir);
-        const relCwd = input.cwd ? normPrefix(relative(repoRootReal, isAbsolute(input.cwd) ? resolve(input.cwd) : resolve(repoRootReal, input.cwd))) : '';
-        const execCwd = relCwd && !relCwd.startsWith('..') ? join(sandboxReal, relCwd) : sandboxReal;
+        const execCwd = relCwd ? join(sandboxReal, relCwd) : sandboxReal;
         for (const m of mutants) {
           if (signal?.aborted || aborted) { aborted = true; skipped += 1; continue; }
           const remaining = budgetMs - (Date.now() - started);

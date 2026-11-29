@@ -86,7 +86,7 @@ async function getStore(ws: string, state: BerrycodeRuntimeState, config: DshPlu
   const gitRes = await execHardenedGit(ws, ['rev-parse', '--git-common-dir']);
   const gitCommonDir = gitRes.exitCode === 0 && gitRes.stdout.trim() ? resolve(ws, gitRes.stdout.trim()) : resolve(ws);
   const { dbPath } = resolveExternalDbPath(gitCommonDir, config?.dshHome);
-  for (const s of state.stores.values()) if (s.dbPath === dbPath) { s.addWorkspaceScope(ws); state.stores.set(ws, s); return s; }
+  for (const s of state.stores.values()) if (s.dbPath === dbPath) { if (s.assertIntegritySentinel().ok) s.addWorkspaceScope(ws); state.stores.set(ws, s); return s; }
   if (!createIfMissing && !existsSync(dbPath)) return null;
   const store = SqliteStateStore.open({ gitCommonDir, workspaceRoot: ws, ...(config?.dshHome ? { dshHome: config.dshHome } : {}) });
   state.stores.set(ws, store);
@@ -130,9 +130,10 @@ function readLatestRun(store: SqliteStateStore, ws: string): RunRecord | null {
   try { ro = new DatabaseSync(store.dbPath, { readOnly: true }); const r = ro.prepare('SELECT run_id FROM runs ORDER BY CASE WHEN workspace_root=? THEN 0 ELSE 1 END, updated_at DESC LIMIT 1').get(ws) as { run_id?: string } | undefined; return r?.run_id ? store.runInShortTx((tx) => tx.getRun(r.run_id!)) : null; } catch { return null; } finally { ro?.close(); }
 }
 function mapStoreErr(err: unknown): CommandResult {
-  if (err instanceof RunLockedError) return fail('RUN_LOCKED_BY_OTHER_SESSION', err.message);
-  if (err instanceof ControlPlaneTamperedError) return fail('CONTROL_PLANE_TAMPERED', err.message);
-  return fail('INVALID_TRANSITION', err instanceof Error ? err.message : String(err));
+  const code = (err as { code?: unknown } | null)?.code, msg = err instanceof Error ? err.message : String(err);
+  if (err instanceof RunLockedError || code === 'RUN_LOCKED_BY_OTHER_SESSION') return fail('RUN_LOCKED_BY_OTHER_SESSION', msg);
+  if (err instanceof ControlPlaneTamperedError || code === 'CONTROL_PLANE_TAMPERED') return fail('CONTROL_PLANE_TAMPERED', msg);
+  return fail('INVALID_TRANSITION', msg);
 }
 
 export async function executeBerryCommand(rawInput: string, ctx: CommandExecContext, deps: CommandDeps): Promise<CommandResult> {

@@ -176,7 +176,7 @@ function pauseRunWithReason(state: BerrycodeRuntimeState, store: SqliteStateStor
       transitioned = true;
     });
   } catch (err) {
-    if (err instanceof ControlPlaneTamperedError) {
+    if (err instanceof ControlPlaneTamperedError || (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED') {
       state.pauseReasons.set(runId, reason);
       if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); db.prepare("UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=? AND state!='IDLE'").run(Date.now(), runId); } catch { /* latched */ } finally { db?.close(); } }
       return true;
@@ -208,9 +208,9 @@ function loadActiveRunPolicy(deps: FirewallBridgeDeps, exec: DshToolExecution): 
     const allowedWriteGlobs = baseAllowed.length > 0 && locks.draftTestPaths.length > 0 ? [...new Set([...baseAllowed, ...locks.draftTestPaths.filter((p) => !/[*?]/.test(p))])] : baseAllowed;
     return { runId: binding.runId, workspaceRoot: binding.workspaceRoot, store, forbiddenGlobs, allowedWriteGlobs, lockedTestPaths: locks.lockedTestPaths, lockedClosurePaths: locks.lockedClosurePaths };
   } catch (err) {
-    if (err instanceof ControlPlaneTamperedError) {
-      pauseRunTampered(deps.state, store, binding.runId, err.message);
-      return { runId: binding.runId, workspaceRoot: binding.workspaceRoot, store, forbiddenGlobs: [], allowedWriteGlobs: [], lockedTestPaths: [], lockedClosurePaths: [], tampered: err.message };
+    if (err instanceof ControlPlaneTamperedError || (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED') {
+      const msg = err instanceof Error ? err.message : String(err); pauseRunTampered(deps.state, store, binding.runId, msg);
+      return { runId: binding.runId, workspaceRoot: binding.workspaceRoot, store, forbiddenGlobs: [], allowedWriteGlobs: [], lockedTestPaths: [], lockedClosurePaths: [], tampered: msg };
     }
     throw err;
   }

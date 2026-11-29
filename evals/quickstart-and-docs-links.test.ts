@@ -210,14 +210,14 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
     expect(discoveredByDoc.get('examples/README.md')).toEqual(expect.arrayContaining(['build', 'demo:all']));
   });
 
-  it('3. Documented examples/run-*.mjs Catalog Parity: README.md and examples/README.md cover 100% of all 15 disk scripts with zero omissions or stale names', () => {
+  it('3. Documented examples/run-*.mjs Catalog Parity: README.md and examples/README.md cover 100% of all 18 disk scripts with zero omissions or stale names', () => {
     const examplesDir = join(REPO_ROOT, 'examples');
     const diskDemos = readdirSync(examplesDir)
       .filter((entry) => /^run-.*\.mjs$/.test(entry))
       .map((entry) => `examples/${entry}`)
       .sort();
 
-    expect(diskDemos, 'Expected exactly 15 examples/run-*.mjs scripts on disk').toHaveLength(15);
+    expect(diskDemos, 'Expected exactly 18 examples/run-*.mjs scripts on disk').toHaveLength(18);
 
     const readmeText = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8');
     const examplesReadmeText = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
@@ -226,14 +226,14 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
     const readmeAllDemos = extractDemoScriptRefs(readmeText, false);
     const examplesReadmeDemos = extractDemoScriptRefs(examplesReadmeText, false);
 
-    // Every mention in README.md must match the 15 files on disk with zero omissions or stale names
+    // Every mention in README.md must match the 18 files on disk with zero omissions or stale names
     expect(readmePrefixedDemos).toEqual(diskDemos);
     expect(readmeAllDemos).toEqual(diskDemos);
 
-    // Every mention in examples/README.md must match the 15 files on disk with zero omissions or stale names
+    // Every mention in examples/README.md must match the 18 files on disk with zero omissions or stale names
     expect(examplesReadmeDemos).toEqual(diskDemos);
 
-    // Cross-check root package.json scripts["demo:all"] parity with the same 15 files
+    // Cross-check root package.json scripts["demo:all"] parity with the same 18 files
     const pkgJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>;
     };

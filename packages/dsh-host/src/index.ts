@@ -107,7 +107,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         });
         if (paused) emitProj(entry[0]);
       } catch (err) {
-        if (err instanceof ControlPlaneTamperedError) state.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
+        if (err instanceof ControlPlaneTamperedError || (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED') state.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
       }
     },
   });

@@ -34,6 +34,7 @@ const BANNED_FLAGS_RE = /^--pass-?with-?no-?tests(?:=|$)/i;
 const NODE_BAD_RE = /^-(?:[eprC](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader|experimental-(?:default-)?config-file|test-reporter|test-global-setup|env-file|conditions|run)(?:=|-|$))/;
 const VJ_BAD_RE = /^(?:-[a-z]*[cr]|--(?:config(?:-?loader)?|reporters?|setup-?files(?:-?after-?env)?|global-?(?:setup|teardown)|root(?:-?dir)?|dir|test-?(?:runner|environment|sequencer)|environment|resolver|runner|projects|preset|transform|workspace|pool|(?:pool-?options\.(?:[^=]*\.)?)?exec-?argv(?:\.[^=]*)?|browser\.provider|merge-?reports|diff|coverage\.custom-?provider-?module|module-?name-?mapper)(?:=|$))/i;
 const PYTEST_BAD_RE = /^(?:-[vqxsla]*[cpo]|--(?:override-ini|noconftest|rootdir|confcutdir)(?:=|$))/;
+const UNITTEST_BAD_RE = /^(?:-[^-]*t|-[^-]+s|-s.+|--t|--s(?!tart-directory(?:=.+)?$))/;
 const GO_BAD_RE = /^--?(?:C|exec|toolexec|overlay|modfile|ldflags|gccgoflags)(?:=|$)/;
 const CARGO_BAD_RE = /^(?:-[qvr]*[Zm]|--(?:config|manifest-path)(?:=|$))/;
 const REPORT_FLAG_RE = /^--(?:output-?file(?:\.[^=]+)?|junit-?xml|test-reporter(?:-destination)?|reporters?)(?:=|$)/i;
@@ -184,7 +185,7 @@ export function validateOracleArgv(argv: readonly string[]): ArgvValidationResul
     const mod = head === 'pytest' ? 'pytest' : (rest[0] === '-m' && (rest[1] === 'pytest' || rest[1] === 'unittest') ? rest[1] : null);
     const pyRest = head === 'pytest' ? rest : mod ? rest.slice(2) : null;
     if (!pyRest) return deny('Only `python -m pytest` or `python -m unittest` is allowed');
-    return pyRest.some((a) => a === '--' || a === '-' || a === '--command' || (mod === 'pytest' && PYTEST_BAD_RE.test(a))) ? deny(`Forbidden ${mod}/python flag or -- separator`) : { ok: true, framework: mod! };
+    return pyRest.some((a, i) => a === '--' || a === '-' || a === '--command' || (mod === 'pytest' && PYTEST_BAD_RE.test(a)) || (mod === 'unittest' && (UNITTEST_BAD_RE.test(a) || ((a === '-s' || a === '--start-directory') && !pyRest[i + 1])))) ? deny(`Forbidden ${mod}/python flag or -- separator`) : { ok: true, framework: mod! };
   }
   if (head === 'node') {
     if (rest.some((a) => a === '--' || NODE_BAD_RE.test(normFlag(a)))) return deny('Forbidden node flag or -- separator');
@@ -234,8 +235,9 @@ export function parseMachineReport(format: ReportFormat, content: string): Machi
     return { passed: Math.max(0, tests - failed - skipped), failed, skipped };
   }
   if (format === 'unittest-text') {
-    const ran = s.match(/^Ran\s+(\d+)\s+tests?\s+in\s+/m); if (!ran) return null;
-    const total = Number(ran[1]), tail = s.slice((ran.index ?? 0) + ran[0].length), cnt = (k: string): number => Number(tail.match(new RegExp(`\\b${k}=(\\d+)\\b`))?.[1] ?? 0), failed = cnt('failures') + cnt('errors'), skipped = cnt('skipped');
+    const m = /(?:^|\r?\n)Ran\s+(\d+)\s+tests?\s+in\s+\d+(?:\.\d+)?s\s*(?:\r?\n)+\s*(OK|FAILED|NO TESTS RAN)(?:\s*\(([^)]*)\))?\s*$/.exec(s); if (!m) return null;
+    const total = Number(m[1]), det = m[3] ?? '', cnt = (k: string): number => Number(det.match(new RegExp(`(?:^|,)\\s*${k}=(\\d+)\\b`))?.[1] ?? 0);
+    const rawF = cnt('failures') + cnt('errors') + cnt('unexpected successes'), failed = m[2] === 'FAILED' ? Math.max(1, rawF) : rawF, skipped = cnt('skipped');
     return { passed: Math.max(0, total - failed - skipped), failed, skipped };
   }
   if (format === 'go-json' || format === 'cargo-json') {
@@ -382,6 +384,10 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
   if (!val.ok) return mk(false, val.reason, null, undefined, undefined, 'FIREWALL_BLOCKED');
   const absRoot = safeReal(input.repoRoot), runCwd = input.cwd ? safeReal(isAbsolute(input.cwd) ? resolve(input.cwd) : resolve(absRoot, input.cwd)) : input.repoRoot;
   if (input.cwd && ((runCwd !== absRoot && !isInsideRoot(runCwd, absRoot)) || !existsSync(runCwd))) return mk(false, `Oracle cwd outside repoRoot or missing: ${input.cwd}`, null, undefined, undefined, 'FIREWALL_BLOCKED');
+  if (val.framework === 'unittest') for (let i = Math.max(0, input.argv.indexOf('unittest') + 1); i < input.argv.length; i += 1) {
+    const a = input.argv[i]!, rawDir = a === '-s' || a === '--start-directory' ? (input.argv[++i] ?? '') : a.startsWith('--start-directory=') ? a.slice(18) : null;
+    if (rawDir !== null) { const d = safeReal(resolve(runCwd, rawDir)); if (!rawDir || (d !== absRoot && !isInsideRoot(d, absRoot)) || !existsSync(d)) return mk(false, `Oracle unittest start-directory outside repoRoot or missing: ${rawDir}`, null, undefined, undefined, 'FIREWALL_BLOCKED'); }
+  }
   const closure = verifyTestClosureHashes(input.repoRoot, input.lockedClosureHashes, opts.knownShadowCheckDirs);
   if (!closure.ok) return mk(false, closure.detail ?? 'Closure tampered', null, undefined, undefined, 'FIREWALL_BLOCKED');
   const digestFn = opts.computeTreeDigest ?? defaultComputeTreeDigest;
@@ -403,7 +409,7 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
     const afterDigest = await digestFn(input.repoRoot);
     if ((input.candidateTreeDigest && afterDigest !== input.candidateTreeDigest) || afterDigest !== beforeDigest) return mk(false, 'Workspace mutated during oracle verification (TOCTOU)', proc.exitCode, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
     const cov = v8Dir ? collectV8Coverage(v8Dir, input.repoRoot) : (opts.lcovPath && isFile(opts.lcovPath) ? parseLcovCoverage(readFileSync(opts.lcovPath, 'utf8'), input.repoRoot) : { coveredPaths: [], lineRate: null });
-    const parsed = parseMachineReport(aug.reportFormat, aug.reportFile && isFile(aug.reportFile) ? readFileSync(aug.reportFile, 'utf8') : aug.reportFormat === 'unittest-text' ? `${proc.stdout}\n${proc.stderr}` : proc.stdout);
+    const parsed = parseMachineReport(aug.reportFormat, aug.reportFile && isFile(aug.reportFile) ? readFileSync(aug.reportFile, 'utf8') : aug.reportFormat === 'unittest-text' ? proc.stderr : proc.stdout);
     const c: MachineReportCounts = parsed ?? { passed: 0, failed: 0, skipped: 0 };
     if (proc.timedOut || proc.aborted) return mk(false, proc.timedOut ? `Timed out after ${timeoutMs}ms` : 'Oracle aborted', proc.exitCode, c, cov, 'ORACLE_FAILED', classifyFailure({ exitCode: proc.exitCode, stderrTail: proc.stderr.slice(-4096), infraTimeout: proc.timedOut }));
     if (c.passed === 0 && c.failed === 0 && c.skipped === 0 && proc.signal === null && proc.exitCode !== 137 && (proc.exitCode === 0 || parsed !== null)) return mk(false, 'Zero tests executed', proc.exitCode, c, cov, 'ZERO_TESTS_EXECUTED');

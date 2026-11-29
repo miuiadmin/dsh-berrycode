@@ -207,7 +207,7 @@ function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: numb
     if (behavioral && Object.keys(lockedClosureHashes).length === 0) throw new Error(`Behavioral oracle ${oracleId} produced empty lockedClosureHashes`);
     const timeoutTier = (asStr(o.timeoutTier) || 'fast_30s') as TimeoutTier;
     metas.push([`${runId}:${oracleId}`, { lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, ...(cwd ? { cwd } : {}), runCount: 0 }]);
-    oracles.push({ oracleId, reqIds: asArr(o.reqIds), kind, argv: canonArgv, lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, proofStatus: 'unverified', dirtyEpoch: treeEpoch, provenEpoch: null, lastExitCode: null });
+    oracles.push({ oracleId, reqIds: asArr(o.reqIds), kind, argv: canonArgv, lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, ...(cwd ? { cwd } : {}), proofStatus: 'unverified', dirtyEpoch: treeEpoch, provenEpoch: null, lastExitCode: null });
   }
   return { oracles, metas };
 }
@@ -349,22 +349,22 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
   const prodGlobs = rc.units.filter((u) => u.status !== 'retired').flatMap((u) => u.allowedWriteGlobs);
   for (const o of readyOracles.length > 0 ? readyOracles : matchingOracles) {
     const key = `${run.runId}:${o.oracleId}`;
-    const dbm = dbMeta.get(o.oracleId); const memm = mem.oracleMeta.get(key);
-    const meta: OracleMeta = dbm ? { ...dbm, ...(memm?.cwd ? { cwd: memm.cwd } : {}), runCount: memm?.runCount ?? 0 } : (memm ?? { lockedTestPaths: [], lockedClosureHashes: {}, timeoutTier: 'fast_30s' as TimeoutTier, redReceiptSha: null, runCount: 0 });
+    const dbm = dbMeta.get(o.oracleId); const memm = mem.oracleMeta.get(key); const cwd = dbm?.cwd ?? memm?.cwd;
+    const meta: OracleMeta = dbm ? { ...dbm, ...(cwd ? { cwd } : {}), runCount: memm?.runCount ?? 0 } : (memm ?? { lockedTestPaths: [], lockedClosureHashes: {}, timeoutTier: 'fast_30s' as TimeoutTier, redReceiptSha: null, runCount: 0 });
     const canonDrafts = o.provenEpoch === null && baseFiles !== null && meta.lockedTestPaths.length > 0 ? meta.lockedTestPaths.map((p) => toCanonicalBaseRelPath(binding.workspaceRoot, p)) : [];
     const draftSet = canonDrafts.length > 0 && canonDrafts.every((c): c is string => c !== null && !/[*?]/.test(c) && !baseFiles!.has(c)) ? new Set(canonDrafts as string[]) : null;
     const activeClosureHashes = draftSet ? { ...filterClosureForProd(computeTestClosureHashes(binding.workspaceRoot, [...draftSet]), [...draftSet], prodGlobs), ...Object.fromEntries(Object.entries(meta.lockedClosureHashes).filter(([k]) => !draftSet.has(normalizePosixPath(k)))) } : meta.lockedClosureHashes;
     mem.oracleMeta.set(key, meta);
     const oracleCwd = meta.cwd ?? (baseVerifiers.length === 0 ? inferOracleCwd(binding.workspaceRoot, o.argv, meta.lockedTestPaths) : undefined);
     const input: InPlaceOracleInput = { repoRoot: binding.workspaceRoot, ...(oracleCwd ? { cwd: oracleCwd } : {}), oracleId: o.oracleId, kind: o.kind, argv: o.argv, timeoutTier: meta.timeoutTier, lockedClosureHashes: activeClosureHashes, candidateTreeDigest };
-    let receipt = baseVerifiers.length > 0 ? await baseVerifiers[0]!.verify(input) : await runOracleInPlace(input);
+    let receipt = baseVerifiers.length > 0 ? await baseVerifiers[0]!.verify(input) : await runOracleInPlace(input), chainFailed = false;
     for (let i = 1; i < baseVerifiers.length && receipt.ok; i += 1) receipt = mergeReceipts(receipt, await baseVerifiers[i]!.verify(input));
-    for (let i = 0; i < chainVerifiers.length && receipt.ok; i += 1) receipt = mergeReceipts(receipt, await chainVerifiers[i]!.verify(input));
+    for (let i = 0; i < chainVerifiers.length && receipt.ok; i += 1) { receipt = mergeReceipts(receipt, await chainVerifiers[i]!.verify(input)); if (!receipt.ok) chainFailed = true; }
     receipts.push(receipt); const firstRun = meta.runCount === 0; meta.runCount += 1;
     const covLow = receipt.ok && minCov !== null && receipt.v8DiffCoverage !== null && receipt.v8DiffCoverage < minCov;
     if (receipt.ok && !covLow) {
       meta.lockedClosureHashes = activeClosureHashes;
-      store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: activeClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, proofStatus: 'proven', provenEpoch: run.workspaceTreeEpoch, lastExitCode: receipt.exitCode ?? 0, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: receipt.summary }]);
+      store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: activeClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, ...(meta.cwd ? { cwd: meta.cwd } : {}), proofStatus: 'proven', provenEpoch: run.workspaceTreeEpoch, lastExitCode: receipt.exitCode ?? 0, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: receipt.summary }]);
       if (receipt.coveredPaths.length > 0) store.replaceOracleDepIndex(run.runId, o.oracleId, receipt.coveredPaths.map((p) => ({ repoPath: p, fileSha256: shaFile(binding.workspaceRoot, p) })));
       logEv(store, run.runId, 'verification', { oracleId: o.oracleId, ok: true, passedCount: receipt.passedCount }, unit.unitId);
       continue;
@@ -372,7 +372,7 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
     const failSummary = covLow ? `Rung 4 coverage ${(receipt.v8DiffCoverage! * 100).toFixed(1)}% < ${(minCov! * 100).toFixed(1)}% threshold (${o.oracleId})` : receipt.summary;
     let failCat: FailureCategory = covLow ? 'DETERMINISTIC_CODE_DEFECT' : (receipt.failureCategory ?? 'DETERMINISTIC_CODE_DEFECT');
     const failCode: BerryErrorCode = covLow ? 'ORACLE_FAILED' : (receipt.errorCode ?? 'ORACLE_FAILED');
-    if (!covLow && baseVerifiers.length === 0 && failCode === 'ORACLE_FAILED' && failCat !== 'ENV_INFRA' && args.enableFlakyProbes !== false && o.argv.length > 0 && existsSync(binding.workspaceRoot) && (args.checkFlaky === true || failCat === 'SUSPECTED_FLAKE')) {
+    if (!covLow && !chainFailed && baseVerifiers.length === 0 && failCode === 'ORACLE_FAILED' && failCat !== 'ENV_INFRA' && args.enableFlakyProbes !== false && o.argv.length > 0 && existsSync(binding.workspaceRoot) && (args.checkFlaky === true || failCat === 'SUSPECTED_FLAKE')) {
       const touches = args.touchesChangedSurface === true || (unitPaths.length > 0 && unitPaths.some((p) => receipt.coveredPaths.includes(p) || meta.lockedTestPaths.includes(p)));
       const probe = await runFlakyProbes({ oracleInput: input, touchesChangedSurface: touches, initialReceipt: receipt });
       failCat = probe.category; receipts.push(...probe.receipts);
@@ -380,7 +380,7 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
     if (!covLow && shouldRecordRedReceipt({ oracleKind: o.kind, wave: unit.wave, isNewOracle: o.proofStatus === 'unverified', firstRun, failureCategory: failCat, failureIsSyntaxError: SYNTAX_ERR_RE.test(receipt.summary), redReceiptSha: meta.redReceiptSha })) {
       meta.redReceiptSha = sha256Hex(`${run.runId}:${o.oracleId}:${receipt.exitCode ?? 'null'}:${receipt.summary}`);
     }
-    store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: meta.lockedClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, proofStatus: 'failed', lastExitCode: receipt.exitCode, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: failSummary }]);
+    store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: meta.lockedClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, ...(meta.cwd ? { cwd: meta.cwd } : {}), proofStatus: 'failed', lastExitCode: receipt.exitCode, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: failSummary }]);
     logEv(store, run.runId, 'verification', { oracleId: o.oracleId, ok: false, errorCode: failCode, failureCategory: failCat, redReceiptSha: meta.redReceiptSha, ...(covLow ? { v8DiffCoverage: receipt.v8DiffCoverage, minCoverage: minCov } : {}) }, unit.unitId);
     return { failCode, failCat, failDetail: failSummary, failedOracleId: o.oracleId, receipts, changedPaths: unitPaths, isGitRepo };
   }
@@ -579,7 +579,7 @@ function buildBerryTools(service: BerrycodeServiceImpl, state: BerrycodeRuntimeS
   const wrap = (fn: (a: Record<string, unknown>, e: DshToolExecution, rc: RunContext) => Promise<DshToolResult> | DshToolResult) =>
     async (args: Record<string, unknown>, exec: DshToolExecution): Promise<DshToolResult> => {
       try { const r = resolveRun(exec, state); return r.ok ? await fn(args, exec, r.rc) : r.res; }
-      catch (err) { return err instanceof ControlPlaneTamperedError ? errRes('CONTROL_PLANE_TAMPERED', err.message) : errRes('GUARD_BLOCKED', err instanceof Error ? err.message : String(err)); }
+      catch (err) { return err instanceof ControlPlaneTamperedError || (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED' ? errRes('CONTROL_PLANE_TAMPERED', err instanceof Error ? err.message : String(err)) : errRes('GUARD_BLOCKED', err instanceof Error ? err.message : String(err)); }
     };
   const visibleFor = (toolName: string) => (raw?: unknown): boolean | Promise<boolean> => {
     const a = unwrapDshAgent(raw), sid = dshAgentSessionId(a) ?? a?.id ?? '';

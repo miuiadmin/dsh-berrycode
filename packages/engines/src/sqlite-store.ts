@@ -13,8 +13,8 @@ export interface SqliteStateStoreOptions { readonly dbPath?: string; readonly gi
 export interface CreateRunInput { readonly runId: string; readonly workspaceRoot: string; readonly ownerSessionId: string; readonly ownerPid: number; readonly leaseMs: number; readonly tier: 2 | 3; readonly state?: Exclude<RunState, 'IDLE'>; readonly originalObjective: string; readonly currentObjective?: string; readonly baseCommitSha: string; readonly maxBudgetUsd?: number | null; readonly maxHours?: number | null; readonly isPidAlive?: (pid: number) => boolean; }
 export interface UpsertRequirementInput extends RequirementRecord { readonly supersededBy?: string | null; }
 export interface UpsertUnitInput extends WorkUnitRecord { readonly scopeSummary?: string; readonly revisionBound?: number; readonly lastFailureSig?: string | null; readonly lastBlockingCount?: number | null; }
-export interface UpsertOracleInput extends OracleRecord { readonly lockedTestPaths?: readonly string[]; readonly lockedClosureHashes?: Readonly<Record<string, string>>; readonly timeoutTier?: TimeoutTier; readonly redReceiptSha?: string | null; readonly v8DiffCoverage?: number | null; readonly lastSummary?: string | null; }
-export interface StoredOracleMeta { readonly lockedTestPaths: readonly string[]; readonly lockedClosureHashes: Readonly<Record<string, string>>; readonly timeoutTier: TimeoutTier; readonly redReceiptSha: string | null; }
+export interface UpsertOracleInput extends OracleRecord { readonly lockedTestPaths?: readonly string[]; readonly lockedClosureHashes?: Readonly<Record<string, string>>; readonly timeoutTier?: TimeoutTier; readonly redReceiptSha?: string | null; readonly cwd?: string | null; readonly v8DiffCoverage?: number | null; readonly lastSummary?: string | null; }
+export interface StoredOracleMeta { readonly lockedTestPaths: readonly string[]; readonly lockedClosureHashes: Readonly<Record<string, string>>; readonly timeoutTier: TimeoutTier; readonly redReceiptSha: string | null; readonly cwd?: string; }
 export interface StoredEventRecord { readonly seq: number; readonly runId: string; readonly unitId: string | null; readonly kind: string; readonly eventHash: string; readonly payloadJson: string; readonly createdAt: number; }
 export type RunFieldPatch = Partial<Pick<RunRecord, 'activeUnitId' | 'state' | 'outcome' | 'currentObjective' | 'objectiveRevision' | 'activeCheckpointRef' | 'pendingIntegrationTreeSha' | 'workspaceTreeEpoch' | 'ultracodeClarified' | 'unitsDoneSinceAssess' | 'remediationRounds' | 'lastAssessWorkflowId' | 'lastAssessEpoch' | 'lastAssessVerdict' | 'maxBudgetUsd' | 'spentUsd' | 'spentTokens' | 'maxHours' | 'leaseExpiresAt'>>;
 
@@ -36,7 +36,7 @@ type Row = Record<string, unknown>;
 const PATCH_KEYS = new Set<string>(['activeUnitId', 'state', 'outcome', 'currentObjective', 'objectiveRevision', 'activeCheckpointRef', 'pendingIntegrationTreeSha', 'workspaceTreeEpoch', 'ultracodeClarified', 'unitsDoneSinceAssess', 'remediationRounds', 'lastAssessWorkflowId', 'lastAssessEpoch', 'lastAssessVerdict', 'maxBudgetUsd', 'spentUsd', 'spentTokens', 'maxHours', 'leaseExpiresAt']);
 const REQ_COLS = ['req_id', 'run_id', 'kind', 'statement', 'revision_introduced', 'forbidden_globs_json', 'status', 'superseded_by', 'created_at'] as const;
 const UNIT_COLS = ['unit_id', 'run_id', 'parent_id', 'kind', 'seq', 'wave', 'is_sketch', 'title', 'scope_summary', 'req_ids_json', 'depends_on_json', 'allowed_write_globs_json', 'revision_bound', 'retry_rung', 'last_failure_sig', 'last_blocking_count', 'status', 'commit_sha', 'updated_at'] as const;
-const ORACLE_COLS = ['oracle_id', 'run_id', 'req_ids_json', 'kind', 'argv_json', 'locked_test_paths_json', 'locked_closure_hashes_json', 'timeout_tier', 'red_receipt_sha', 'proof_status', 'v8_diff_coverage', 'dirty_epoch', 'proven_epoch', 'last_exit_code', 'last_summary', 'updated_at'] as const;
+const ORACLE_COLS = ['oracle_id', 'run_id', 'req_ids_json', 'kind', 'argv_json', 'locked_test_paths_json', 'locked_closure_hashes_json', 'timeout_tier', 'red_receipt_sha', 'cwd', 'proof_status', 'v8_diff_coverage', 'dirty_epoch', 'proven_epoch', 'last_exit_code', 'last_summary', 'updated_at'] as const;
 const NOTE_COLS = ['note_id', 'workspace_root', 'kind', 'scope_path', 'title', 'summary', 'ceiling', 'due_at', 'max_file_loc', 'upgrade_plan', 'status', 'updated_at'] as const;
 
 const buildUpsertSql = (table: string, pk: string, cols: readonly string[], skip: readonly string[] = [], where = ''): string => { const skipSet = new Set([pk, ...skip]); return `INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')}) ON CONFLICT(${pk}) DO UPDATE SET ${cols.filter((c) => !skipSet.has(c)).map((c) => `${c}=excluded.${c}`).join(',')}${where ? ` WHERE ${where}` : ''}`; };
@@ -274,16 +274,17 @@ export class SqliteStateStore implements StateStorePort {
     this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('work_units', 'unit_id', UNIT_COLS, ['run_id'], 'work_units.run_id=excluded.run_id')); for (const u of units) if (Number(s.run(u.unitId, runId, u.parentId, u.kind, u.seq, u.wave, u.isSketch ? 1 : 0, u.title, u.scopeSummary ?? '', JSON.stringify(u.reqIds), JSON.stringify(u.dependsOn), JSON.stringify(u.allowedWriteGlobs), u.revisionBound ?? 1, u.retryRung, u.lastFailureSig ?? null, u.lastBlockingCount ?? null, u.status, u.commitSha, now).changes) === 0) throw new Error(`Work unit ${u.unitId} belongs to another run`); });
   }
   upsertOracles(runId: string, oracles: readonly UpsertOracleInput[]): void {
-    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('oracles', 'oracle_id', ORACLE_COLS, ['run_id'], 'oracles.run_id=excluded.run_id')); for (const o of oracles) if (Number(s.run(o.oracleId, runId, JSON.stringify(o.reqIds), o.kind, JSON.stringify(o.argv), JSON.stringify(o.lockedTestPaths ?? []), JSON.stringify(o.lockedClosureHashes ?? {}), o.timeoutTier ?? 'fast_30s', o.redReceiptSha ?? null, o.proofStatus, o.v8DiffCoverage ?? null, o.dirtyEpoch, o.provenEpoch, o.lastExitCode, o.lastSummary ?? null, now).changes) === 0) throw new Error(`Oracle ${o.oracleId} belongs to another run`); });
+    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('oracles', 'oracle_id', ORACLE_COLS, ['run_id'], 'oracles.run_id=excluded.run_id')); for (const o of oracles) if (Number(s.run(o.oracleId, runId, JSON.stringify(o.reqIds), o.kind, JSON.stringify(o.argv), JSON.stringify(o.lockedTestPaths ?? []), JSON.stringify(o.lockedClosureHashes ?? {}), o.timeoutTier ?? 'fast_30s', o.redReceiptSha ?? null, o.cwd ?? null, o.proofStatus, o.v8DiffCoverage ?? null, o.dirtyEpoch, o.provenEpoch, o.lastExitCode, o.lastSummary ?? null, now).changes) === 0) throw new Error(`Oracle ${o.oracleId} belongs to another run`); });
   }
   getOracleMetaMap(runId: string): ReadonlyMap<string, StoredOracleMeta> {
     if (!this.#inTx) this.verifyBeforeWrite();
     const out = new Map<string, StoredOracleMeta>();
-    for (const r of this.#db.prepare('SELECT oracle_id,locked_test_paths_json,locked_closure_hashes_json,timeout_tier,red_receipt_sha FROM oracles WHERE run_id=?').all(runId) as Row[]) {
+    for (const r of this.#db.prepare('SELECT * FROM oracles WHERE run_id=?').all(runId) as Row[]) {
       const raw: unknown = JSON.parse(String(r.locked_closure_hashes_json ?? '{}'));
       const lockedClosureHashes: Record<string, string> = {};
       if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const [k, v] of Object.entries(raw)) lockedClosureHashes[k] = String(v);
-      out.set(String(r.oracle_id), { lockedTestPaths: parseArr(r.locked_test_paths_json), lockedClosureHashes, timeoutTier: String(r.timeout_tier) as TimeoutTier, redReceiptSha: optStr(r.red_receipt_sha) });
+      const cwd = optStr(r.cwd);
+      out.set(String(r.oracle_id), { lockedTestPaths: parseArr(r.locked_test_paths_json), lockedClosureHashes, timeoutTier: String(r.timeout_tier) as TimeoutTier, redReceiptSha: optStr(r.red_receipt_sha), ...(cwd ? { cwd } : {}) });
     }
     return out;
   }
