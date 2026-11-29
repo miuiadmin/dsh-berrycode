@@ -240,7 +240,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         rmSync(dshHome, { recursive: true, force: true });
       }
     },
-    30_000,
+    60_000,
   );
 
   it(

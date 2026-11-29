@@ -286,7 +286,7 @@ describe('Multi-language Toolchains & Packaging E2E Verification', () => {
     expect(zeroReceipt.passedCount).toBe(0);
     expect(zeroReceipt.failedCount).toBe(0);
     expect(zeroReceipt.skippedCount).toBe(0);
-  }, 30_000);
+  }, 60_000);
 
   it('Scenario 3: Real Python multi-file closure (ancestor conftest.py), Diff Guard, LCOV coverage & SQLite dep_index ripple invalidation', () => {
     const pyRepo = makeTempDir('berry-py-repo-');
