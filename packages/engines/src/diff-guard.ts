@@ -72,6 +72,7 @@ const ARGV_TOK_RE = /vitest|jest|mocha|pytest|spec|test/i;
 const REGEX_KW_RE = /^(?:return|case|throw|in|of|typeof|void|delete|await|yield|new|else|do)$/;
 const CTRL_KW_RE = /^(?:if|while|for|with)$/;
 const REGEX_OP_CHARS = '=([{,:;!?&|^~+-*%}>';
+const JSX_SELF_CLOSE_RE = /[ \t]*(?:$|\/\/|\/\*|<|[;)\]},]+[ \t]*(?:$|\/\/|\/\*))/y;
 const isTestFile = (path: string): boolean => TEST_FILE_RE.test(path);
 const matchRule = (text: string, rules: readonly PatternRule[]): PatternRule | undefined => rules.find((r) => r.re.test(text));
 const cleanDiffPath = (raw: string): string => (raw.split('\t')[0] ?? raw).replace(/^"+|"+$/g, '').replace(/^(?:a\/|b\/|\.\/)+/, '');
@@ -80,13 +81,13 @@ const hasCommentText = (s: StrippedLine): boolean => s.comments.some((c) => /[^*
 const pushError = (findings: DiffGuardFinding[], ruleId: DiffGuardRuleId, path: string, message: string, line?: number): void => { findings.push({ ruleId, severity: 'error', path, ...(line !== undefined ? { line } : {}), message }); };
 
 function stripDiffLines(lines: readonly DiffLine[], filePath: string): StrippedLine[] {
-  const isHash = HASH_COMMENT_FILE_RE.test(filePath), isGo = GO_FILE_RE.test(filePath), out: StrippedLine[] = [], tpl: number[] = [];
+  const isHash = HASH_COMMENT_FILE_RE.test(filePath), isGo = GO_FILE_RE.test(filePath), isJsx = /\.[jt]sx$/i.test(filePath), out: StrippedLine[] = [], tpl: number[] = [], parenCtrl: boolean[] = [];
   let inBlock = false, inTpl = false;
   for (let idx = 0; idx < lines.length; idx += 1) {
-    const entry = lines[idx]!, src = entry.text, n = src.length, comments: string[] = [], strs = new Map<string, number>(), parenCtrl: boolean[] = [];
-    if (idx === 0 || entry.line !== lines[idx - 1]!.line + 1) { inBlock = inTpl = false; tpl.length = 0; }
+    const entry = lines[idx]!, src = entry.text, n = src.length, comments: string[] = [], strs = new Map<string, number>();
+    if (idx === 0 || entry.line !== lines[idx - 1]!.line + 1) { inBlock = inTpl = false; tpl.length = 0; parenCtrl.length = 0; }
     const maskStr = (q: string, raw: string, full = true): string => { const m = `${q}${raw}${q}`; if (full && KEEP_STR_RE.test(m)) return m; const id = strs.get(m) ?? strs.size, tok = ARGV_TOK_RE.exec(raw)?.[0]; strs.set(m, id); return `${q}S${id}${tok ? `_${tok}` : ''}${q}`; };
-    let code = '', i = 0, canRegex = true, afterBrace = false, lastWord = '', deadQ = 0, deadRe: Uint8Array | null = null;
+    let code = '', i = 0, canRegex = true, lastWord = '', deadQ = 0, deadRe: Uint8Array | null = null;
     while (i < n) {
       if (inBlock) {
         const end = src.indexOf('*/', i);
@@ -97,8 +98,8 @@ function stripDiffLines(lines: readonly DiffLine[], filePath: string): StrippedL
         let j = i, closed = false, interp = false;
         while (j < n) { const c = src[j]!; if (!isGo && c === '\\') { j += 2; continue; } if (c === '`') { closed = true; break; } if (!isGo && c === '$' && src[j + 1] === '{') { interp = true; break; } j += 1; }
         const chunk = src.slice(i, j), openedHere = i > 0 && src[i - 1] === '`';
-        if (closed) { code += openedHere ? maskStr('`', chunk) : maskStr('`', chunk, false).slice(1); inTpl = canRegex = afterBrace = false; lastWord = ''; i = j + 1; }
-        else if (interp) { code += `${maskStr('`', chunk, false).slice(openedHere ? 0 : 1, -1)}\${`; tpl.push(0); inTpl = afterBrace = false; canRegex = true; lastWord = ''; i = j + 2; }
+        if (closed) { code += openedHere ? maskStr('`', chunk) : maskStr('`', chunk, false).slice(1); inTpl = canRegex = false; lastWord = ''; i = j + 1; }
+        else if (interp) { code += `${maskStr('`', chunk, false).slice(openedHere ? 0 : 1, -1)}\${`; tpl.push(0); inTpl = false; canRegex = true; lastWord = ''; i = j + 2; }
         else { code += openedHere ? maskStr('`', chunk, false).slice(0, -1) : ' '; break; }
         continue;
       }
@@ -110,26 +111,26 @@ function stripDiffLines(lines: readonly DiffLine[], filePath: string): StrippedL
         if (!(deadQ & qBit)) {
           let j = i + 1, closed = false;
           while (j < n) { if (src[j] === '\\') { j += 2; continue; } if (src[j] === c) { closed = true; break; } j += 1; }
-          if (closed) { code += maskStr(c, src.slice(i + 1, j)); canRegex = afterBrace = false; lastWord = ''; i = j + 1; continue; }
+          if (closed) { code += maskStr(c, src.slice(i + 1, j)); canRegex = false; lastWord = ''; i = j + 1; continue; }
           deadQ |= qBit;
         }
-        code += c; canRegex = afterBrace = false; lastWord = ''; i += 1; continue;
+        code += c; canRegex = false; lastWord = ''; i += 1; continue;
       }
       if (!isHash && c === '`') { inTpl = true; i += 1; continue; }
-      if (!isHash && !isGo && c === '/' && canRegex && !(afterBrace && src[i + 1] === '>')) {
+      if (!isHash && !isGo && c === '/' && canRegex && !(isJsx && src[i + 1] === '>' && ((JSX_SELF_CLOSE_RE.lastIndex = i + 2), JSX_SELF_CLOSE_RE.test(src)))) {
         let j = i + 1, inCls = false, closed = false;
         while (j < n) { if (deadRe && (deadRe[j]! & (inCls ? 2 : 1))) break; const ch = src[j]!; if (ch === '\\') { j += 2; continue; } if (inCls) { if (ch === ']') inCls = false; j += 1; } else if (ch === '[') { inCls = true; j += 1; } else if (ch === '/') { closed = true; j += 1; break; } else j += 1; }
-        if (closed) { while (j < n && /[a-z]/i.test(src[j]!)) j += 1; code += src.slice(i, j); canRegex = afterBrace = false; lastWord = ''; i = j; continue; }
+        if (closed) { while (j < n && /[a-z]/i.test(src[j]!)) j += 1; code += src.slice(i, j); canRegex = false; lastWord = ''; i = j; continue; }
         deadRe ??= new Uint8Array(n);
         for (let k = i + 1, cls = false, lim = Math.min(j, n); k < lim; ) { deadRe[k]! |= cls ? 2 : 1; const ch = src[k]!; if (ch === '\\') { k += 2; continue; } if (cls) { if (ch === ']') cls = false; } else if (ch === '[') cls = true; k += 1; }
-        code += '/'; canRegex = true; afterBrace = false; lastWord = ''; i += 1; continue;
+        code += '/'; canRegex = true; lastWord = ''; i += 1; continue;
       }
       if (c === ' ' || c === '\t') { code += c; i += 1; continue; }
-      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_' || c === '$') { let j = i + 1; while (j < n && /[A-Za-z0-9_$]/.test(src[j]!)) j += 1; const w = src.slice(i, j); code += w; canRegex = REGEX_KW_RE.test(w); afterBrace = false; lastWord = w; i = j; continue; }
-      if (c === '{') { if (tpl.length > 0) tpl[tpl.length - 1]! += 1; code += c; canRegex = true; afterBrace = false; lastWord = ''; i += 1; continue; }
-      if (c === '}') { if (tpl.length > 0) { if (tpl[tpl.length - 1]! > 0) tpl[tpl.length - 1]! -= 1; else { tpl.pop(); code += '}'; inTpl = true; i += 1; continue; } } code += c; canRegex = afterBrace = true; lastWord = ''; i += 1; continue; }
-      if (c === '(' || c === ')') { canRegex = c === '(' ? (parenCtrl.push(CTRL_KW_RE.test(lastWord)), true) : (parenCtrl.pop() ?? false); code += c; afterBrace = false; lastWord = ''; i += 1; continue; }
-      code += c; canRegex = c === '<' ? src[i + 1] !== '/' : REGEX_OP_CHARS.includes(c); afterBrace = false; lastWord = ''; i += 1;
+      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_' || c === '$') { let j = i + 1; while (j < n && /[A-Za-z0-9_$]/.test(src[j]!)) j += 1; const w = src.slice(i, j); code += w; canRegex = REGEX_KW_RE.test(w); lastWord = w; i = j; continue; }
+      if (c === '{') { if (tpl.length > 0) tpl[tpl.length - 1]! += 1; code += c; canRegex = true; lastWord = ''; i += 1; continue; }
+      if (c === '}') { if (tpl.length > 0) { if (tpl[tpl.length - 1]! > 0) tpl[tpl.length - 1]! -= 1; else { tpl.pop(); code += '}'; inTpl = true; i += 1; continue; } } code += c; canRegex = true; lastWord = ''; i += 1; continue; }
+      if (c === '(' || c === ')') { canRegex = c === '(' ? (parenCtrl.push(CTRL_KW_RE.test(lastWord)), true) : (parenCtrl.pop() ?? false); code += c; lastWord = ''; i += 1; continue; }
+      code += c; canRegex = c === '<' ? !(isJsx && src[i + 1] === '/' && (src[i + 2] === '>' || /[A-Za-z_$]/.test(src[i + 2] ?? ''))) : REGEX_OP_CHARS.includes(c); lastWord = ''; i += 1;
     }
     out.push({ ...entry, code, comments });
   }

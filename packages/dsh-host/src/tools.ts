@@ -18,7 +18,7 @@ import {
   runArchFitnessCheck, runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane,
   type SqliteStateStore, type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
-import { listBaseCommitFiles } from './bridges/firewall-post-exec.js';
+import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-post-exec.js';
 import { clearRunGapSignature, isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshToolDefinition, type DshToolExecution, type DshToolResult } from './dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from './service.js';
@@ -167,24 +167,28 @@ function parseUnits(raw: unknown, rev: number, parent: string | null = null, for
   }).filter((u) => u.unitId.length > 0);
 }
 
-const TEST_INFRA_RE = /(?:^|\/)(?:conftest\.py|pyproject\.toml|pytest\.ini|setup\.cfg|package\.json|tsconfig(?:\.[^/]+)?\.json|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|(?:vitest|jest)\.config\.[^/]+|__tests__|tests?|fixtures?|helpers?)(?:\/|$)|\.(?:test|spec)\.[^/]+$|_test\.go$/i;
+const TEST_INFRA_RE = /(?:^|\/)(?:node_modules|conftest\.py|pyproject\.toml|pytest\.ini|setup\.cfg|package\.json|tsconfig(?:\.[^/]+)?\.json|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|(?:vitest|jest)\.(?:config|setup)\.[^/]+|setupTests\.[^/]+|__tests__|tests?|fixtures?|helpers?)(?:\/|$)|\.(?:test|spec)\.[^/]+$|_test\.go$/i;
 const filterClosureForProd = (hashes: Readonly<Record<string, string>>, lockedTestPaths: readonly string[], prodGlobs: readonly string[]): Record<string, string> => {
-  if (prodGlobs.length === 0) return { ...hashes };
-  const locked = new Set(lockedTestPaths.map((p) => normalizePosixPath(p)));
-  return Object.fromEntries(Object.entries(hashes).filter(([p]) => { const n = normalizePosixPath(p); return locked.has(n) || TEST_INFRA_RE.test(n) || !prodGlobs.some((g) => globMatches(g, n)); }));
+  const globs = prodGlobs.map((g) => g.replace(/^(?:\.\/)+/, '')).filter(Boolean), locked = new Set(lockedTestPaths.map((p) => normalizePosixPath(p)));
+  return globs.length === 0 ? { ...hashes } : Object.fromEntries(Object.entries(hashes).filter(([p]) => { const n = normalizePosixPath(p); return locked.has(n) || TEST_INFRA_RE.test(n) || !globs.some((g) => globMatches(g, n)); }));
 };
 function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: number, prodGlobs: readonly string[] = []): { oracles: UpsertOracleInput[]; metas: [string, OracleMeta][] } {
   if (!Array.isArray(raw)) return { oracles: [], metas: [] };
-  const absRoot = existsSync(root) ? realpathSync(root) : resolve(root);
-  const inRepoFile = (p: string): string | null => { try { const r = realpathSync(resolve(absRoot, p)); return lstatSync(r).isFile() && (r.startsWith(`${absRoot}/`) || r.startsWith(`${absRoot}\\`)) ? r : null; } catch { return null; } };
+  const absRoot = existsSync(root) ? realpathSync.native(root) : resolve(root);
+  const inRepoFile = (p: string): string | null => { const c = toCanonicalBaseRelPath(root, p); try { return c && lstatSync(resolve(absRoot, c)).isFile() ? c : null; } catch { return null; } };
   const oracles: UpsertOracleInput[] = []; const metas: [string, OracleMeta][] = [];
   for (const x of raw) {
     const o = asRec(x); const oracleId = asStr(o.oracleId); if (!oracleId) continue;
-    const kind = (asStr(o.kind) || 'unit') as OracleKind; const argv = asArr(o.argv); const lockedTestPaths = asArr(o.lockedTestPaths); const behavioral = kind === 'unit' || kind === 'integration';
+    const kind = (asStr(o.kind) || 'unit') as OracleKind; const argv = asArr(o.argv); const rawLocked = asArr(o.lockedTestPaths); const behavioral = kind === 'unit' || kind === 'integration';
+    const lockedTestPaths = [...new Set(rawLocked.map((lp) => {
+      if (/[*?]/.test(lp)) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must not contain glob wildcards`);
+      const c = inRepoFile(lp); if (c && /[*?]/.test(c)) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must not contain glob wildcards`);
+      if (c) return c; if (behavioral) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must resolve to an existing in-repo file`); return normalizePosixPath(lp);
+    }))];
     if (behavioral) {
       if (lockedTestPaths.length === 0) throw new Error(`Behavioral oracle ${oracleId} requires non-empty lockedTestPaths`);
-      const lockedReals = new Set(lockedTestPaths.map((lp) => { const r = inRepoFile(lp); if (!r) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must resolve to an existing in-repo file`); return r; }));
-      for (const tok of argv.slice(1)) { if (!tok || tok.startsWith('-')) continue; const cand = tok.split('::')[0] ?? ''; const r = inRepoFile(cand); if ((r || TEST_FILE_ARG_RE.test(cand)) && (!r || !lockedReals.has(r))) throw new Error(`Oracle ${oracleId} argv test path "${cand}" is not covered by lockedTestPaths`); }
+      const lockedSet = new Set(lockedTestPaths);
+      for (const tok of argv.slice(1)) { if (!tok || tok.startsWith('-')) continue; const cand = tok.split('::')[0] ?? ''; const c = inRepoFile(cand); if ((c || TEST_FILE_ARG_RE.test(cand)) && (!c || !lockedSet.has(c))) throw new Error(`Oracle ${oracleId} argv test path "${cand}" is not covered by lockedTestPaths`); }
     }
     const lockedClosureHashes = lockedTestPaths.length > 0 ? filterClosureForProd(computeTestClosureHashes(root, lockedTestPaths), lockedTestPaths, prodGlobs) : {};
     if (behavioral && Object.keys(lockedClosureHashes).length === 0) throw new Error(`Behavioral oracle ${oracleId} produced empty lockedClosureHashes`);
@@ -219,12 +223,12 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     const receipt = state.preflightReceipts.get(run.runId);
     if (!receipt) return errRes('GUARD_BLOCKED', 'preflight must complete before record_clarification');
     const rawItems = Array.isArray(args.items) ? args.items.map(asRec) : [];
+    const clars: UpsertRequirementInput[] = rawItems.map((i, idx) => { const id = asStr(i.reqId) || `CLAR-${idx + 1}`; return { reqId: id.startsWith('CLAR-') ? id : `CLAR-${id}`, kind: 'CLAR' as const, status: 'active' as const, statement: asStr(i.statement), revisionIntroduced: run.objectiveRevision }; }).filter((c) => c.statement.length > 0);
     const interactiveAsk = hooks?.canAskUser ? hooks.canAskUser(exec.agent) : true;
     const headlessDefaultClar = !interactiveAsk && receipt.blockingQuestionCount > 0 && (state.clarificationAnswers.get(run.runId)?.length ?? 0) === 0;
-    if (receipt.blockingQuestionCount > 0 && (state.clarificationAnswers.get(run.runId)?.length ?? 0) === 0 && (interactiveAsk || rawItems.length === 0)) {
+    if (receipt.blockingQuestionCount > 0 && (state.clarificationAnswers.get(run.runId)?.length ?? 0) === 0 && (interactiveAsk || clars.length === 0)) {
       return errRes('GUARD_BLOCKED', interactiveAsk ? 'Blocking preflight questions require host-recorded human clarification answers' : 'No ask_user_question tool in headless profile; pass explicit Recommended default CLAR-* items in record_clarification(items)');
     }
-    const clars: UpsertRequirementInput[] = rawItems.map((i, idx) => { const id = asStr(i.reqId) || `CLAR-${idx + 1}`; return { reqId: id.startsWith('CLAR-') ? id : `CLAR-${id}`, kind: 'CLAR', status: 'active', statement: asStr(i.statement), revisionIntroduced: run.objectiveRevision }; });
     if (clars.length > 0) store.upsertRequirements(run.runId, clars);
     let autoResolvedCount = 0;
     if (receipt.blockingQuestionCount === 0 && receipt.autoResolvedDecisions?.length) {
@@ -332,8 +336,9 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
     const key = `${run.runId}:${o.oracleId}`;
     const dbm = dbMeta.get(o.oracleId); const memm = mem.oracleMeta.get(key);
     const meta: OracleMeta = dbm ? { ...dbm, runCount: memm?.runCount ?? 0 } : (memm ?? { lockedTestPaths: [], lockedClosureHashes: {}, timeoutTier: 'fast_30s' as TimeoutTier, redReceiptSha: null, runCount: 0 });
-    const isUnprovenDraft = o.provenEpoch === null && baseFiles !== null && meta.lockedTestPaths.length > 0 && meta.lockedTestPaths.every((p) => !baseFiles.has(normalizePosixPath(p)));
-    const activeClosureHashes = filterClosureForProd(isUnprovenDraft ? computeTestClosureHashes(binding.workspaceRoot, meta.lockedTestPaths) : meta.lockedClosureHashes, meta.lockedTestPaths, prodGlobs);
+    const canonDrafts = o.provenEpoch === null && baseFiles !== null && meta.lockedTestPaths.length > 0 ? meta.lockedTestPaths.map((p) => toCanonicalBaseRelPath(binding.workspaceRoot, p)) : [];
+    const draftSet = canonDrafts.length > 0 && canonDrafts.every((c): c is string => c !== null && !/[*?]/.test(c) && !baseFiles!.has(c)) ? new Set(canonDrafts as string[]) : null;
+    const activeClosureHashes = draftSet ? { ...filterClosureForProd(computeTestClosureHashes(binding.workspaceRoot, [...draftSet]), [...draftSet], prodGlobs), ...Object.fromEntries(Object.entries(meta.lockedClosureHashes).filter(([k]) => !draftSet.has(normalizePosixPath(k)))) } : meta.lockedClosureHashes;
     mem.oracleMeta.set(key, meta);
     const input: InPlaceOracleInput = { repoRoot: binding.workspaceRoot, oracleId: o.oracleId, kind: o.kind, argv: o.argv, timeoutTier: meta.timeoutTier, lockedClosureHashes: activeClosureHashes, candidateTreeDigest };
     let receipt = verifiers.length > 0 ? await verifiers[0]!.verify(input) : await runOracleInPlace(input);

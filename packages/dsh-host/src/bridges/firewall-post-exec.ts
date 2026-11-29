@@ -25,22 +25,20 @@ export const HIGH_RISK_RCE_MCP_TOOLS: ReadonlySet<string> = new Set(['mcp__node_
 
 const WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor']);
 const SHELL_TOOLS = new Set(['bash', 'pwsh', 'sh', 'zsh', 'shell']);
-const SHELL_R1_CP_RE = /(?:^|[\s"'`/=<>:(,;])(?:\$\{?DSH_HOME\}?|(?:~|\$\{?HOME\}?)\/\.dsh|\.dsh)[/\\]berrycode(?:[/\\]|$|[\s"'`<>|;&),])/i;
+const SHELL_R1_CP_RE = /(?:^|[\s"'`/=<>:(,;])(?:(?:\$\{?DSH_HOME\}?|(?:~|\$\{?HOME\}?)\/\.dsh|\.dsh)[/\\]berrycode|berrycode\/repos)(?:[/\\]|$|[\s"'`<>|;&),])/i;
 const SHELL_R1_CRED_RE = /(?:^|[\s"'`/=<>:(,;]|~\\)\.(?:ssh|aws|oppo-agent)(?:[/\\]|$|[\s"'`<>|;&),])|(?:^|[\s"'`/=<>:(,;])\.env|USER-TOKEN\.txt/i;
 const HOST_INTERNAL_TOOLS = new Set(['berry_plan', 'berry_step']);
 const R1_CODES: ReadonlySet<FirewallViolationCode> = new Set(['R1_CONTROL_PLANE', 'R1_CREDENTIAL']);
 const DRIFT_CODES: ReadonlySet<FirewallViolationCode> = new Set(['R2_OUT_OF_LEASE', 'R2_NON_GOAL']);
-function scopeGuidance(policy: ActiveRunPolicy | null, includeForbidden = true): string {
-  const p = [
-    ...(policy?.allowedWriteGlobs.length ? [`allowedWriteGlobs=[${policy.allowedWriteGlobs.join(', ')}]`] : []),
-    ...(includeForbidden && policy?.forbiddenGlobs.length ? [`forbiddenGlobs=[${policy.forbiddenGlobs.join(', ')}]`] : []),
-  ];
+const scopeGuidance = (policy: ActiveRunPolicy | null, includeForbidden = true): string => {
+  const p = [...(policy?.allowedWriteGlobs.length ? [`allowedWriteGlobs=[${policy.allowedWriteGlobs.join(', ')}]`] : []), ...(includeForbidden && policy?.forbiddenGlobs.length ? [`forbiddenGlobs=[${policy.forbiddenGlobs.join(', ')}]`] : [])];
   return p.length > 0 ? ` (Stay within active scope: ${p.join('; ')})` : '';
-}
-const ROOT_REALPATH_CACHE = new Map<string, string>();
-const BASE_TREE_CACHE = new Map<string, ReadonlySet<string> | null>();
-const HEX_40_RE = /^[0-9a-f]{40}$/i;
+};
+const ROOT_REALPATH_CACHE = new Map<string, string>(), BASE_TREE_CACHE = new Map<string, ReadonlySet<string> | null>(), HEX_40_RE = /^[0-9a-f]{40}$/i;
 export const MAX_CONSECUTIVE_FIREWALL_BLOCKS = 6;
+export function toCanonicalBaseRelPath(repoRoot: string, rawPath: string): string | null {
+  try { const realRoot = realpathSync.native(repoRoot), rel = path.relative(realRoot, realpathSync.native(path.resolve(realRoot, rawPath))); return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? normalizePosixPath(rel) : null; } catch { return null; }
+}
 export function listBaseCommitFiles(repoRoot: string, baseCommitSha: string | null | undefined): ReadonlySet<string> | null {
   if (!baseCommitSha || !HEX_40_RE.test(baseCommitSha)) return null;
   const key = `${resolveRootRealpath(repoRoot)}\0${baseCommitSha}`;
@@ -71,7 +69,7 @@ export interface FirewallReconcileNotice {
 export interface FirewallBridgeDeps {
   readonly state: BerrycodeRuntimeState; readonly service?: BerrycodeServiceImpl; readonly gitEngine: WorkspaceGitPort; readonly ctx?: DshContext;
   readonly dshHome?: string; readonly homeDir?: string; readonly allowPersistentPtyAsWriter?: boolean;
-  readonly dispatchedSnapshots?: Map<string | symbol, PreDispatchSnapshot>;
+  readonly dispatchedSnapshots?: Map<string | symbol, PreDispatchSnapshot>; readonly consecutiveBlocks?: Map<string, number>;
   readonly getLockedPaths?: (runId: string) => LockedPathsOverride;
   readonly onReconciled?: (notice: FirewallReconcileNotice) => void;
 }
@@ -120,7 +118,7 @@ const trackBgWriter = (state: BerrycodeRuntimeState, runId: string, id: string):
 const normShell = (s: string): string => s.replace(/\\+/g, '/').replace(/\/{2,}/g, '/').replace(/\/(?:\.\/)+/g, '/');
 function detectShellR1(cmd: string, dshHome: string, homeDir: string): FirewallViolationCode | null {
   const normCmd = normShell(cmd), exp = normShell(cmd.replace(/\$\{DSH_HOME\}|\$DSH_HOME\b/g, dshHome).replace(/\$\{HOME\}|\$HOME\b/g, homeDir));
-  if (SHELL_R1_CP_RE.test(normCmd) || SHELL_R1_CP_RE.test(exp) || /(?:^|[\s"'=/:])berrycode\/repos(?:\/|$)|\/berrycode\/repos(?:\/|$)/i.test(normCmd) || [normalizePosixPath(dshHome.replace(/\\/g, '/')), resolveRootRealpath(dshHome)].some((b) => exp.includes(`${b}/berrycode`))) return 'R1_CONTROL_PLANE';
+  if (SHELL_R1_CP_RE.test(normCmd) || SHELL_R1_CP_RE.test(exp) || [normalizePosixPath(dshHome.replace(/\\/g, '/')), resolveRootRealpath(dshHome)].some((b) => exp.includes(`${b}/berrycode`))) return 'R1_CONTROL_PLANE';
   return SHELL_R1_CRED_RE.test(normCmd) || SHELL_R1_CRED_RE.test(exp) ? 'R1_CREDENTIAL' : null;
 }
 function extractShellArgv(exec: DshToolExecution): readonly string[] {
@@ -146,44 +144,49 @@ function readOracleLocks(store: SqliteStateStore | undefined, runId: string, dep
     try {
       roDb = new DatabaseSync(store.dbPath, { readOnly: true });
       for (const row of roDb.prepare("SELECT proven_epoch, req_ids_json, locked_test_paths_json, locked_closure_hashes_json FROM oracles WHERE run_id=? AND proof_status!='retired'").all(runId) as Array<Record<string, unknown>>) {
-        const tp: unknown = JSON.parse(String(row.locked_test_paths_json ?? '[]'));
-        const ch: unknown = JSON.parse(String(row.locked_closure_hashes_json ?? '{}'));
-        const rids: unknown = JSON.parse(String(row.req_ids_json ?? '[]'));
-        const unproven = row.proven_epoch === null || row.proven_epoch === undefined;
+        const tp: unknown = JSON.parse(String(row.locked_test_paths_json ?? '[]')), ch: unknown = JSON.parse(String(row.locked_closure_hashes_json ?? '{}')), rids: unknown = JSON.parse(String(row.req_ids_json ?? '[]'));
         const paths = Array.isArray(tp) ? tp.filter((p): p is string => typeof p === 'string' && p.length > 0) : [];
-        const allNewDraft = Boolean(unproven && baseFiles && paths.length > 0 && paths.every((p) => !baseFiles.has(normalizePosixPath(p))));
-        if (allNewDraft) {
-          if (activeReqIds && Array.isArray(rids) && rids.some((id) => typeof id === 'string' && activeReqIds.includes(id))) {
-            for (const p of paths) draftTestPaths.add(p);
-          }
-          continue;
-        }
-        for (const p of paths) tests.add(p);
-        if (ch && typeof ch === 'object') for (const k of Object.keys(ch as Record<string, unknown>)) if (k) closure.add(k);
+        const canon = repoRoot ? paths.map((p) => toCanonicalBaseRelPath(repoRoot, p)) : [];
+        const allNewDraft = Boolean((row.proven_epoch === null || row.proven_epoch === undefined) && baseFiles && paths.length > 0 && canon.every((c): c is string => c !== null && !/[*?]/.test(c) && !baseFiles.has(c)));
+        const draftSet = allNewDraft && activeReqIds && Array.isArray(rids) && rids.some((id) => typeof id === 'string' && activeReqIds.includes(id)) ? new Set(canon as string[]) : null;
+        if (draftSet) { for (const c of draftSet) draftTestPaths.add(c); } else { for (const p of paths) tests.add(p); for (const c of canon) if (c) tests.add(c); }
+        if (ch && typeof ch === 'object') for (const k of Object.keys(ch as Record<string, unknown>)) if (k && !draftSet?.has(normalizePosixPath(k))) closure.add(k);
       }
     } catch { /* ignore */ } finally { roDb?.close(); }
   }
   return { lockedTestPaths: [...tests], lockedClosurePaths: [...closure], draftTestPaths: [...draftTestPaths] };
 }
-function pauseRunWithReason(state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, reason: PauseReason, detail: string): void {
-  state.pauseReasons.set(runId, reason);
-  if (!store) return;
+function pauseRunWithReason(state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, reason: PauseReason, detail: string): boolean {
+  if (!store) return reason === 'CONTROL_PLANE_TAMPERED' || !state.pauseReasons.has(runId) ? (state.pauseReasons.set(runId, reason), true) : false;
+  let transitioned = false;
   try {
     store.runInShortTx((tx) => {
       const prev = tx.getRun(runId);
-      if (!prev) return;
+      if (!prev || prev.state === 'IDLE' || (reason !== 'CONTROL_PLANE_TAMPERED' && prev.state === 'PAUSED')) return;
+      state.pauseReasons.set(runId, reason);
+      if (prev.state === 'PAUSED') return;
+      const event = prev.state === 'SCOPING' ? 'pause_scoping' : prev.state === 'VERIFYING' ? 'breaker_or_redline' : 'pause_or_stop';
       tx.updateRunState(runId, 'PAUSED', null);
-      tx.appendEvent(runId, 'transition', JSON.stringify({ from: prev.state, to: 'PAUSED', reason, pauseReason: reason, detail }));
+      tx.appendEvent(runId, 'transition', JSON.stringify({ event, from: prev.state, to: 'PAUSED', reason, pauseReason: reason, detail }));
+      transitioned = true;
     });
   } catch (err) {
-    if (err instanceof ControlPlaneTamperedError && store.dbPath && store.dbPath !== ':memory:') {
-      let db: DatabaseSync | undefined;
-      try { db = new DatabaseSync(store.dbPath); db.prepare("UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=?").run(Date.now(), runId); }
-      catch { /* pauseReason already latched */ } finally { db?.close(); }
+    if (err instanceof ControlPlaneTamperedError) {
+      state.pauseReasons.set(runId, reason);
+      if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); db.prepare("UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=? AND state!='IDLE'").run(Date.now(), runId); } catch { /* latched */ } finally { db?.close(); } }
+      return true;
     }
   }
+  return transitioned;
 }
-const pauseRunTampered = (state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, detail: string): void => pauseRunWithReason(state, store, runId, 'CONTROL_PLANE_TAMPERED', detail);
+function recordFirewallBlock(blocks: Map<string, number> | undefined, state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, detail: string): string | null {
+  if (!blocks) return null;
+  const n = (blocks.get(runId) ?? 0) + 1; blocks.set(runId, n);
+  if (n < MAX_CONSECUTIVE_FIREWALL_BLOCKS) return null;
+  blocks.delete(runId);
+  return pauseRunWithReason(state, store, runId, 'C5_DEADLOCK', `Paused after ${n} consecutive firewall blocks (last: ${detail})`) ? `[C5_DEADLOCK] Run ${runId} paused after ${n} consecutive firewall blocks. Stop retrying blocked actions and wait for human /berry status, /berry amend, or /berry resume.` : null;
+}
+const pauseRunTampered = (state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, detail: string): void => { pauseRunWithReason(state, store, runId, 'CONTROL_PLANE_TAMPERED', detail); };
 
 function loadActiveRunPolicy(deps: FirewallBridgeDeps, exec: DshToolExecution): ActiveRunPolicy | null {
   const binding = resolveBinding(deps.state, exec);
@@ -197,7 +200,7 @@ function loadActiveRunPolicy(deps: FirewallBridgeDeps, exec: DshToolExecution): 
     const activeUnit = snap.run.activeUnitId ? snap.units.find((u) => u.unitId === snap.run?.activeUnitId) : undefined;
     const locks = readOracleLocks(store, binding.runId, deps, binding.workspaceRoot, snap.run.baseCommitSha, activeUnit?.reqIds);
     const baseAllowed = activeUnit?.allowedWriteGlobs ?? [];
-    const allowedWriteGlobs = baseAllowed.length > 0 && locks.draftTestPaths.length > 0 ? [...new Set([...baseAllowed, ...locks.draftTestPaths])] : baseAllowed;
+    const allowedWriteGlobs = baseAllowed.length > 0 && locks.draftTestPaths.length > 0 ? [...new Set([...baseAllowed, ...locks.draftTestPaths.filter((p) => !/[*?]/.test(p))])] : baseAllowed;
     return { runId: binding.runId, workspaceRoot: binding.workspaceRoot, store, forbiddenGlobs, allowedWriteGlobs, lockedTestPaths: locks.lockedTestPaths, lockedClosurePaths: locks.lockedClosurePaths };
   } catch (err) {
     if (err instanceof ControlPlaneTamperedError) {
@@ -315,9 +318,12 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
       } else if (!reconcile.ok) {
         try { policy.store?.runInShortTx((tx) => tx.appendEvent(policy.runId, 'firewall_block', JSON.stringify({ tool: exec.name, rolledBackPaths: reconcile.rolledBackPaths, detail: reconcile.detail ?? '' }))); } catch { /* ignore */ }
         const rb = reconcile.rolledBackPaths.length > 0 ? ` | rolledBack: ${reconcile.rolledBackPaths.join(', ')}` : '';
-        postErr = `[${reconcile.violationCode ?? 'FIREWALL_BLOCKED'}] ${reconcile.detail ?? 'Unauthorized workspace mutation rolled back'}${rb}${scopeGuidance(policy, false)}`;
-      } else if (reconcile.changedPaths.length > 0 && policy.store) {
-        invalidatedOracles = policy.store.invalidateOraclesByPaths(policy.runId, reconcile.changedPaths);
+        const baseErr = `[${reconcile.violationCode ?? 'FIREWALL_BLOCKED'}] ${reconcile.detail ?? 'Unauthorized workspace mutation rolled back'}${rb}${scopeGuidance(policy, false)}`;
+        const c5 = recordFirewallBlock(deps.consecutiveBlocks, deps.state, policy.store, policy.runId, baseErr);
+        postErr = c5 ? `${c5} (${baseErr})` : baseErr;
+      } else {
+        if (!didThrow) deps.consecutiveBlocks?.delete(policy.runId);
+        if (reconcile.changedPaths.length > 0 && policy.store) invalidatedOracles = policy.store.invalidateOraclesByPaths(policy.runId, reconcile.changedPaths);
       }
       deps.onReconciled?.({ runId: policy.runId, tool: exec.name, token: execIdStr(exec), result: reconcile, invalidatedOracles, controlPlaneTampered: tampered });
     }
@@ -338,7 +344,7 @@ function resolveChildRootSession(ctx: DshContext, state: BerrycodeRuntimeState, 
 export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBridgeDeps): FirewallPostExecHandle {
   const dispatchedSnapshots = deps.dispatchedSnapshots ?? new Map<string | symbol, PreDispatchSnapshot>();
   const consecutiveBlocks = new Map<string, number>();
-  const wiredDeps: FirewallBridgeDeps = { ...deps, ctx, dispatchedSnapshots };
+  const wiredDeps: FirewallBridgeDeps = { ...deps, ctx, dispatchedSnapshots, consecutiveBlocks };
   const disposers: DshDisposable[] = [deps.state.onRunCleared((rid) => { consecutiveBlocks.delete(rid); })];
   const toolsSvc = ctx.tools ?? ctx.get?.('tools');
   if (toolsSvc?.guard) disposers.push(toolsSvc.guard((exec) => evaluateToolGuard(exec, wiredDeps)));
@@ -346,17 +352,12 @@ export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBrid
     const pre = await evaluateToolPreExecute(exec, wiredDeps);
     const binding = resolveBinding(wiredDeps.state, exec);
     if (pre && binding && binding.tier >= 2 && pre.info?.code === 'FIREWALL_BLOCKED') {
-      const n = (consecutiveBlocks.get(binding.runId) ?? 0) + 1;
-      consecutiveBlocks.set(binding.runId, n);
-      if (n >= MAX_CONSECUTIVE_FIREWALL_BLOCKS) {
-        consecutiveBlocks.delete(binding.runId);
-        pauseRunWithReason(wiredDeps.state, wiredDeps.state.stores.get(binding.workspaceRoot), binding.runId, 'C5_DEADLOCK', `Paused after ${n} consecutive firewall blocks (last: ${pre.reason})`);
-        return { kind: 'deny', reason: `[C5_DEADLOCK] Run ${binding.runId} paused after ${n} consecutive firewall blocks. Stop retrying blocked actions and wait for human /berry status, /berry amend, or /berry resume.`, info: pre.info };
-      }
-      return pre;
+      const c5 = recordFirewallBlock(consecutiveBlocks, wiredDeps.state, wiredDeps.state.stores.get(binding.workspaceRoot), binding.runId, pre.reason);
+      return c5 ? { kind: 'deny', reason: c5, info: pre.info } : pre;
     }
-    if (!pre && binding) consecutiveBlocks.delete(binding.runId);
-    return pre ?? next?.();
+    const res = pre ?? (await next?.());
+    if (res?.kind !== 'deny' && binding && (READ_ONLY_TOOL_ALLOWLIST.has(exec.name) || HOST_INTERNAL_TOOLS.has(exec.name))) consecutiveBlocks.delete(binding.runId);
+    return res;
   }, { prepend: true }));
   disposers.push(ctx.on('tools/execute', (exec, next) => wrapToolExecution(exec, next, wiredDeps)));
   disposers.push(ctx.on('agent/created', (raw) => {

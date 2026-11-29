@@ -1383,4 +1383,62 @@ describe('cross-round remediation breaker', () => {
     const preOut = await runHostPreflightWorkflow(hostPre.ctx, { state, store }, { runId, workspaceRoot: repo });
     expect(preOut.ok).toBe(true);
   });
+
+  it('V013-SLICE-EMPTY-REQ-ORACLE-06/07/08: keeps empty-reqIds required oracles, scopes remediation units to active slice, and normalizes partial READY_FOR_100PCT_CLOSEOUT to REFINE_NEXT_SLICE without attesting', async () => {
+    const state = createState();
+    const repo = createTempRepo();
+    const { store, runId } = seedRun(state, repo, { runId: 'run-v013-slice', runState: 'VERIFYING' });
+    store.upsertRequirements(runId, [
+      { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Slice 1', revisionIntroduced: 1 },
+      { reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'Slice 2 future', revisionIntroduced: 1 },
+    ]);
+    store.upsertUnits(runId, [
+      { unitId: 'S-1', parentId: null, kind: 'slice', seq: 1, wave: 1, isSketch: false, title: 'S1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'verifying', commitSha: null },
+      { unitId: 'T-1', parentId: 'S-1', kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'T1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'done', commitSha: 'abc' },
+      { unitId: 'S-2', parentId: null, kind: 'slice', seq: 2, wave: 2, isSketch: true, title: 'S2', reqIds: ['REQ-2'], dependsOn: ['S-1'], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'sketch', commitSha: null },
+    ]);
+    store.upsertOracles(runId, [
+      { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest'], proofStatus: 'proven', dirtyEpoch: 1, provenEpoch: 1, lastExitCode: 0 },
+      { oracleId: 'O-2', reqIds: ['REQ-2'], kind: 'unit', argv: ['vitest'], proofStatus: 'unverified', dirtyEpoch: 1, provenEpoch: null, lastExitCode: null },
+      { oracleId: 'O-NG', reqIds: [], kind: 'nongoal_guard', argv: ['vitest'], proofStatus: 'unverified', dirtyEpoch: 1, provenEpoch: null, lastExitCode: null },
+    ]);
+
+    const seenOracleIds: string[][] = [];
+    let emit!: (ev: DshSessionEvent) => void;
+    const host = createMockHost({
+      workflowEngine: {
+        start: async (opts) => {
+          const orcs = ((opts.args?.oracles ?? []) as Array<{ oracleId: string }>).map((o) => o.oracleId);
+          seenOracleIds.push(orcs);
+          emit({ type: 'tool/executed', agentId: 'a1', toolName: 'read' });
+          emit({ type: 'tool/executed', agentId: 'a2', toolName: 'grep' });
+          return { id: `wf-slice-${seenOracleIds.length}`, agentsStarted: 2, result: Promise.resolve(makeCleanReport('src/real.ts:2')) };
+        },
+      },
+    });
+    emit = host.emitSessionEvent;
+
+    // 1) Unproven nongoal_guard with reqIds:[] MUST be kept in scopedOracles (O-2 excluded) and force REMEDIATION_REQUIRED; synthesized remediation unit MUST NOT bind REQ-2
+    const remOut = await runHostAssessmentWorkflow(host.ctx, { state, store }, { runId, workspaceRoot: repo, checkpoint: 'slice_closeout' });
+    expect(seenOracleIds[0]).toEqual(expect.arrayContaining(['O-1', 'O-NG']));
+    expect(seenOracleIds[0]).not.toContain('O-2');
+    expect(remOut.ok).toBe(true);
+    if (remOut.ok) {
+      expect(remOut.verdict).toBe('REMEDIATION_REQUIRED');
+      expect(remOut.remediationUnitIds).toHaveLength(1);
+      const remUnit = store.runInShortTx((tx) => tx.listUnits(runId)).find((u) => u.unitId === remOut.remediationUnitIds![0]);
+      expect(remUnit?.reqIds).toEqual(['REQ-1']);
+    }
+
+    // 2) Once O-NG is proven, auditor returning READY_FOR_100PCT_CLOSEOUT at partial slice_closeout normalizes to REFINE_NEXT_SLICE and does NOT attest closeout
+    store.upsertOracles(runId, [{ oracleId: 'O-NG', reqIds: [], kind: 'nongoal_guard', argv: ['vitest'], proofStatus: 'proven', dirtyEpoch: 1, provenEpoch: 1, lastExitCode: 0 }]);
+    store.updateRunFields(runId, { state: 'VERIFYING' });
+    const cleanOut = await runHostAssessmentWorkflow(host.ctx, { state, store }, { runId, workspaceRoot: repo, checkpoint: 'slice_closeout' });
+    expect(cleanOut.ok).toBe(true);
+    if (cleanOut.ok) {
+      expect(cleanOut.verdict).toBe('REFINE_NEXT_SLICE');
+      expect(isHostAttestedWorkflowId(state, runId, cleanOut.workflowId)).toBe(false);
+      expect(store.runInShortTx((tx) => tx.getRun(runId))?.lastAssessVerdict).toBe('REFINE_NEXT_SLICE');
+    }
+  });
 });

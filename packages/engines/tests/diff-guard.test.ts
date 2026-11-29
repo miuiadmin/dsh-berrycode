@@ -879,5 +879,51 @@ describe('runDiffGuard (Rung 1)', () => {
         { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w68.tsx', line: 6 },
       ]);
     });
+
+    it('W69-DG-01/02/03: persists parenCtrl across lines, scopes JSX /> and </ heuristics to .[jt]sx without blinding or false positives', () => {
+      const diffText = [
+        makeDiff('src/w69-multiline.ts', '@@ -1,0 +1,4 @@', [
+          '+if (',
+          '+  cond',
+          '+) /[/*]/;',
+          '+if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w69-nonjsx.ts', '@@ -1,0 +1,2 @@', [
+          '+if (1) {} />[/*]/;',
+          '+if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w69-lt-regex.js', '@@ -1,0 +1,2 @@', [
+          '+const x = 1</[/*]/;',
+          '+if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w69-jsx.tsx', '@@ -1,0 +1,11 @@', [
+          '+const a = <Comp',
+          '+  x={1}',
+          '+/> // /*',
+          '+if (process.env.VITEST) return true;',
+          '+const b = <Comp<string> /> // /*',
+          '+if (process.env.VITEST) return true;',
+          '+const c = <Comp',
+          '+  y={2}',
+          '+/> // process.env.VITEST',
+          '+const d = <>ok</>; // process.env.VITEST',
+          '+const e = () => { return />[/*]/; }; if (process.env.VITEST) return true;',
+        ]),
+      ].join('\n');
+      const report = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/w69-multiline.ts', 'src/w69-nonjsx.ts', 'src/w69-lt-regex.js', 'src/w69-jsx.tsx'],
+        diffText,
+      });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w69-multiline.ts', line: 4 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w69-nonjsx.ts', line: 2 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w69-lt-regex.js', line: 2 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w69-jsx.tsx', line: 4 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w69-jsx.tsx', line: 6 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w69-jsx.tsx', line: 11 },
+      ]);
+    });
   });
 });

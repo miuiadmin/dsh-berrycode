@@ -247,7 +247,7 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
   const concreteReqIds = new Set(units.filter((u) => u.status !== 'retired' && !(u.kind === 'slice' && u.isSketch)).flatMap((u) => u.reqIds));
   const deferredSketchReqs = input.checkpoint === 'slice_closeout' && pendingSketchSlices.length > 0 ? new Set(pendingSketchSlices.flatMap((s) => s.reqIds).filter((id) => !concreteReqIds.has(id))) : new Set<string>();
   const scopedReqs = deferredSketchReqs.size > 0 ? activeReqs.filter((r) => !deferredSketchReqs.has(r.reqId)) : activeReqs;
-  const scopedOracles = deferredSketchReqs.size > 0 ? liveOracles.filter((o) => !o.reqIds.every((id) => deferredSketchReqs.has(id))) : liveOracles;
+  const scopedOracles = deferredSketchReqs.size > 0 ? liveOracles.filter((o) => o.reqIds.length === 0 || !o.reqIds.every((id) => deferredSketchReqs.has(id))) : liveOracles;
   const wfArgs = { runId: run.runId, checkpoint: input.checkpoint, workspaceRoot: input.workspaceRoot, workspaceTreeEpoch: run.workspaceTreeEpoch, remediationRound: run.remediationRounds, requirements: scopedReqs, oracles: scopedOracles, units, priorRulings, ...(pendingSketchSlices.length > 0 ? { pendingSketchSlices: pendingSketchSlices.map((s) => s.unitId) } : {}), ...(reuseCatalog ? { reuseCatalog } : {}) };
   const exec = await executeHostAudit(ctx, deps, {
     prefix: 'assess', script: ASSESSMENT_WORKFLOW_SCRIPT, meta: ASSESSMENT_WORKFLOW_META, cwd: input.workspaceRoot, args: wfArgs, ...(input.agent ? { agent: input.agent } : {}),
@@ -274,9 +274,9 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
     if (tripped) {
       pauseRun(store, deps.state, run, reqs, units, oracles, 'REMEDIATION_LIMIT_REACHED', nextRounds, maxRounds, duplicateGap, { gapSignature: gapSig, duplicateGap, remediationRounds: nextRounds, maxRemediationRounds: maxRounds });
     } else {
-      const auditedIds = new Set(auditTargets({ requirements: reqs }).map((r) => r.reqId));
-      const activeNgIds = new Set(activeReqs.filter((r) => r.kind === 'NG').map((r) => r.reqId));
-      const ngOracleReqIds = new Set(liveOracles.filter((o) => o.proofStatus !== 'proven' || o.provenEpoch === null || o.provenEpoch < o.dirtyEpoch).flatMap((o) => o.reqIds).filter((id) => activeNgIds.has(id)));
+      const auditedIds = new Set(auditTargets({ requirements: scopedReqs }).map((r) => r.reqId));
+      const activeNgIds = new Set(scopedReqs.filter((r) => r.kind === 'NG').map((r) => r.reqId));
+      const ngOracleReqIds = new Set(scopedOracles.filter((o) => o.proofStatus !== 'proven' || o.provenEpoch === null || o.provenEpoch < o.dirtyEpoch).flatMap((o) => o.reqIds).filter((id) => activeNgIds.has(id)));
       const gapReqIds = [...new Set([...att.truth.uncoveredReqIds, ...report.requirementAudit.filter((i) => i.status !== 'VERIFIED_100').map((i) => i.reqId)].filter((id) => auditedIds.has(id)))];
       const fallbackReqIds = gapReqIds.length > 0 ? [...new Set([...gapReqIds, ...ngOracleReqIds])] : [...new Set([...auditedIds, ...ngOracleReqIds])];
       const persistTasks: readonly RemediationTaskItem[] = remTasks.length > 0 ? remTasks
@@ -306,15 +306,16 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
     logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: 'PAUSE_FOR_HUMAN', paused: true, pauseReason: 'HUMAN_PAUSE', epoch: run.workspaceTreeEpoch });
     return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: 'PAUSE_FOR_HUMAN', paused: true, pauseReason: 'HUMAN_PAUSE', remediationRounds: run.remediationRounds, ...(remTasks.length > 0 ? { remediationTasks: remTasks } : {}), report, truth: att.truth, envelope: att.envelope };
   }
-  const clean = CLEAN_VERDICTS.has(att.verdict);
+  const partialSlice = input.checkpoint === 'slice_closeout' && pendingSketchSlices.length > 0;
+  const finalVerdict: AssessVerdict = partialSlice && att.verdict === 'READY_FOR_100PCT_CLOSEOUT' ? 'REFINE_NEXT_SLICE' : att.verdict, clean = CLEAN_VERDICTS.has(finalVerdict);
   if (clean) {
-    mem.lastGapSigs.delete(run.runId); recordAttestedWorkflowId(deps.state, run.runId, exec.workflowId);
+    mem.lastGapSigs.delete(run.runId); if (!partialSlice) recordAttestedWorkflowId(deps.state, run.runId, exec.workflowId);
     if (input.checkpoint === 'slice_closeout') {
       const doneSlices = units.filter((u) => { const kids = u.kind === 'slice' && u.status === 'verifying' ? units.filter((c) => c.parentId === u.unitId && c.kind === 'task' && c.status !== 'retired') : []; return kids.length > 0 && kids.every((c) => c.status === 'done'); }).map((u) => ({ ...u, status: 'done' as const }));
       if (doneSlices.length > 0) store.upsertUnits(run.runId, doneSlices);
     }
   }
-  store.updateRunFields(run.runId, { ...(clean ? { remediationRounds: 0, unitsDoneSinceAssess: 0 } : {}), lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: att.verdict, lastAssessWorkflowId: exec.workflowId });
-  logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: att.verdict, epoch: run.workspaceTreeEpoch });
-  return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: att.verdict, paused: false, remediationRounds: clean ? 0 : run.remediationRounds, report, truth: att.truth, envelope: att.envelope };
+  store.updateRunFields(run.runId, { ...(clean ? { remediationRounds: 0, unitsDoneSinceAssess: 0 } : {}), lastAssessEpoch: run.workspaceTreeEpoch, lastAssessVerdict: finalVerdict, lastAssessWorkflowId: exec.workflowId });
+  logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: true, verdict: finalVerdict, epoch: run.workspaceTreeEpoch });
+  return { ok: true, checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, verdict: finalVerdict, paused: false, remediationRounds: clean ? 0 : run.remediationRounds, report, truth: att.truth, envelope: att.envelope };
 }

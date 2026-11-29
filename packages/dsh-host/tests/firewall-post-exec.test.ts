@@ -700,4 +700,102 @@ describe('attachFirewallPostExecBridge and agent/created subagent guard inherita
 
     handle.dispose();
   });
+
+  it('AUD-R1-SHELL-REPOS-01: blocks berrycode/repos shell references with whitespace, quotes, and shell delimiters', async () => {
+    const { repoRoot, sessionId, deps } = setupActiveRun();
+    for (const cmd of [
+      'cd $DSH_HOME && find berrycode/repos -name state.db',
+      'cd $DSH_HOME && ls "berrycode/repos"',
+      "cd ~/.dsh && ls 'berrycode/repos'",
+      'cat <berrycode/repos/state.db',
+      'echo $(ls berrycode/repos)',
+    ]) {
+      const dec = await evaluateToolPreExecute({ token: `r1-${cmd}`, name: 'bash', arguments: { command: cmd }, sessionId, cwd: repoRoot }, deps);
+      expect(dec?.kind, cmd).toBe('deny');
+      expect(dec?.reason, cmd).toContain('R1_CONTROL_PLANE');
+    }
+  });
+
+  it('V013-DRAFT-CANON-01 & V013-DRAFT-CLOSURE-02: fails closed on abs/symlink/wildcard lockedTestPaths, keeps draft closure locked, and restricts draft edits to owning unit', async () => {
+    const { repoRoot, runId, sessionId, store, deps } = setupActiveRun();
+    fs.writeFileSync(path.join(repoRoot, 'vitest.config.ts'), 'export default {};\n');
+    fs.writeFileSync(path.join(repoRoot, 'tests', 'draft.test.ts'), 'export const d = 1;\n');
+    fs.symlinkSync(path.join(repoRoot, 'tests', 'locked.test.ts'), path.join(repoRoot, 'tests', 'link-locked.test.ts'));
+    fs.writeFileSync(path.join(repoRoot, '**'), '// literal star\n');
+    store.upsertRequirements(runId, [
+      { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'R1', revisionIntroduced: 1 },
+      { reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'R2', revisionIntroduced: 1 },
+    ]);
+    store.upsertUnits(runId, [
+      { unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'U1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**', 'tests/locked.test.ts', 'vitest.config.ts'], retryRung: 0, status: 'in_progress', commitSha: null },
+      { unitId: 'U-2', parentId: null, kind: 'task', seq: 2, wave: 1, isSketch: false, title: 'U2', reqIds: ['REQ-2'], dependsOn: [], allowedWriteGlobs: ['src/**', 'tests/**', 'vitest.config.ts'], retryRung: 0, status: 'pending', commitSha: null },
+    ]);
+    store.upsertOracles(runId, [
+      { oracleId: 'O-ABS', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: [path.join(repoRoot, 'tests', 'locked.test.ts')], lockedClosureHashes: { 'tests/locked.test.ts': 'a' }, proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+      { oracleId: 'O-SYM', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['tests/link-locked.test.ts'], lockedClosureHashes: { 'tests/locked.test.ts': 'a' }, proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+      { oracleId: 'O-STAR', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['**'], lockedClosureHashes: { '**': 'a' }, proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+      { oracleId: 'O-DRAFT', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['tests/draft.test.ts'], lockedClosureHashes: { 'tests/draft.test.ts': 'b', 'vitest.config.ts': 'c' }, proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null },
+    ]);
+    const cleanDeps: FirewallBridgeDeps = { ...deps, getLockedPaths: undefined };
+
+    // Base-commit abs/symlink still locked (R4 even when in lease); '**' never widens allowedWriteGlobs (README.md stays R2_OUT_OF_LEASE)
+    expect((await evaluateToolPreExecute({ token: 'c1', name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, sessionId, cwd: repoRoot }, cleanDeps))?.reason).toContain('R4_LOCKED_TEST');
+    expect((await evaluateToolPreExecute({ token: 'c2', name: 'edit', arguments: { file_path: 'README.md' }, sessionId, cwd: repoRoot }, cleanDeps))?.reason).toContain('R2_OUT_OF_LEASE');
+    // Retire wildcard O-STAR (which failed closed by locking '**') before verifying O-DRAFT owning vs non-owning rules
+    store.upsertOracles(runId, [{ oracleId: 'O-STAR', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['**'], lockedClosureHashes: { '**': 'a' }, proofStatus: 'retired', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null }]);
+    // Owning unit U-1 may edit tests/draft.test.ts, but vitest.config.ts in its closure remains R4_LOCKED_TEST even though in lease!
+    expect(await evaluateToolPreExecute({ token: 'c3', name: 'edit', arguments: { file_path: 'tests/draft.test.ts' }, sessionId, cwd: repoRoot }, cleanDeps)).toBeUndefined();
+    expect((await evaluateToolPreExecute({ token: 'c4', name: 'edit', arguments: { file_path: 'vitest.config.ts' }, sessionId, cwd: repoRoot }, cleanDeps))?.reason).toContain('R4_LOCKED_TEST');
+    // Non-owning unit U-2 (even with tests/** & vitest.config.ts in lease) is blocked from BOTH draft test AND closure
+    store.updateRunFields(runId, { activeUnitId: 'U-2' });
+    expect((await evaluateToolPreExecute({ token: 'c5', name: 'edit', arguments: { file_path: 'tests/draft.test.ts' }, sessionId, cwd: repoRoot }, cleanDeps))?.reason).toContain('R4_LOCKED_TEST');
+    expect((await evaluateToolPreExecute({ token: 'c6', name: 'edit', arguments: { file_path: 'vitest.config.ts' }, sessionId, cwd: repoRoot }, cleanDeps))?.reason).toContain('R4_LOCKED_TEST');
+    // Unclaimed state (activeUnitId = null) also locks draft test
+    store.updateRunFields(runId, { activeUnitId: null });
+    expect((await evaluateToolPreExecute({ token: 'c7', name: 'edit', arguments: { file_path: 'tests/draft.test.ts' }, sessionId, cwd: repoRoot }, cleanDeps))?.reason).toContain('R4_LOCKED_TEST');
+  });
+
+  it('V013-C5-PAUSE-FSM-04 & V013-C5-RESET-POSTEXEC-05: preserves existing PAUSED reason, ignores downstream deny reset, and counts post-exec bash rollbacks toward C5_DEADLOCK', async () => {
+    const { repoRoot, runId, sessionId, state, store, deps } = setupActiveRun();
+    const host = createMockHostCtx();
+    const handle = attachFirewallPostExecBridge(host.ctx, deps);
+    const preFn = host.preExec[0]!.fn as unknown as (e: DshToolExecution, next: () => Promise<DshPreExecuteDecision>) => Promise<DshPreExecuteDecision>;
+    const dispatch = async (exec: DshToolExecution, leaf: () => Promise<DshToolResult>, downstreamDeny = false): Promise<{ denied?: DshPreExecuteDecision; res?: DshToolResult }> => {
+      const pre = await preFn(exec, async () => (downstreamDeny ? { kind: 'deny', reason: 'stop-gate' } : undefined));
+      if (pre?.kind === 'deny') return { denied: pre };
+      return { res: await host.execWrappers[0]!(exec, leaf) };
+    };
+
+    // Alternating 3 edit pre-blocks + 1 downstream-denied read (must NOT reset) + 3 bash post-rollbacks -> 6th trips C5_DEADLOCK!
+    for (let i = 0; i < 3; i += 1) {
+      const e = await dispatch({ token: `pre-${i}`, name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, sessionId, cwd: repoRoot }, async () => ({ isError: false, content: 'no' }));
+      expect(e.denied?.kind).toBe('deny');
+      expect(e.denied?.reason).not.toContain('C5_DEADLOCK');
+    }
+    const sg = await dispatch({ token: 'sg-deny', name: 'read', arguments: { file_path: 'src/a.ts' }, sessionId, cwd: repoRoot }, async () => ({ isError: false, content: 'no' }), true);
+    expect(sg.denied?.reason).toBe('stop-gate');
+    for (let i = 0; i < 3; i += 1) {
+      const b = await dispatch({ token: `post-${i}`, name: 'bash', arguments: { command: 'tamper' }, sessionId, cwd: repoRoot }, async () => {
+        fs.writeFileSync(path.join(repoRoot, 'README.md'), `# bad ${i}\n`);
+        return { isError: false, content: 'ok' };
+      });
+      expect(b.res?.isError).toBe(true);
+      if (i < 2) expect(String(b.res?.content)).not.toContain('C5_DEADLOCK');
+      else expect(String(b.res?.content)).toContain('[C5_DEADLOCK]');
+    }
+    expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('PAUSED');
+    expect(state.pauseReasons.get(runId)).toBe('C5_DEADLOCK');
+    const c5Ev = store.listEvents(runId).find((e) => e.kind === 'transition' && JSON.parse(e.payloadJson).pauseReason === 'C5_DEADLOCK');
+    expect(JSON.parse(c5Ev!.payloadJson)).toMatchObject({ event: 'pause_or_stop', from: 'EXECUTING', to: 'PAUSED' });
+
+    // Already-PAUSED run with BUDGET_EXCEEDED must NOT be clobbered by 6 blocked calls or gain PAUSED->PAUSED event
+    state.pauseReasons.set(runId, 'BUDGET_EXCEEDED');
+    const beforeTransitions = store.listEvents(runId).filter((e) => e.kind === 'transition').length;
+    for (let i = 0; i < 6; i += 1) {
+      await dispatch({ token: `paused-${i}`, name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, sessionId, cwd: repoRoot }, async () => ({ isError: false, content: 'no' }));
+    }
+    expect(state.pauseReasons.get(runId)).toBe('BUDGET_EXCEEDED');
+    expect(store.listEvents(runId).filter((e) => e.kind === 'transition')).toHaveLength(beforeTransitions);
+    handle.dispose();
+  });
 });

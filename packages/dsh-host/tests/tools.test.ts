@@ -1899,4 +1899,94 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       expect(hDone.ran).toEqual(['O-1', 'O-INT']);
     }
   });
+
+  it('AUD-TOOLS-HEADLESS-EMPTY-CLAR-05: rejects blank/missing statements in headless record_clarification without setting ultracodeClarified', async () => {
+    const h = setupHarness({ tier: 3, runId: 'run-clar-empty', state: 'SCOPING', hooks: { canAskUser: () => false } });
+    h.state.preflightReceipts.set(h.runId, { runId: h.runId, workflowId: 'wf-pf', blockingQuestionCount: 1, completedAt: Date.now() });
+    for (const items of [[{ reqId: 'CLAR-1', statement: '   ' }], [{}]]) {
+      const res = await h.call('berry_plan', { action: 'record_clarification', items });
+      expect(res.isError).toBe(true);
+      expect(parseBody(res).code).toBe('GUARD_BLOCKED');
+    }
+    expect(h.store.runInShortTx((tx) => tx.getRun(h.runId))?.ultracodeClarified).toBe(false);
+    expect(h.store.runInShortTx((tx) => tx.listRequirements(h.runId))).toHaveLength(0);
+  });
+
+  it('V013-DRAFT-CANON-01 / V013-DRAFT-CLOSURE-02 / V013-FILTER-CLOSURE-03: canonicalizes lockedTestPaths, rejects wildcards, preserves node_modules/setup & frozen proven closures, and detects draft closure tamper', async () => {
+    const ws = makeTempDir('berry-v013-tools-');
+    mkdirSync(join(ws, 'src'), { recursive: true });
+    mkdirSync(join(ws, 'tests'), { recursive: true });
+    mkdirSync(join(ws, 'node_modules', '.bin'), { recursive: true });
+    writeFileSync(join(ws, 'package.json'), '{"name":"t","type":"module"}\n');
+    writeFileSync(join(ws, 'vitest.config.ts'), 'export default { test: { setupFiles: ["./vitest.setup.ts"] } };\n');
+    writeFileSync(join(ws, 'vitest.setup.ts'), 'export const setup = true;\n');
+    writeFileSync(join(ws, 'node_modules', '.bin', 'vitest'), '#!/bin/sh\n');
+    writeFileSync(join(ws, 'src', 'app.mjs'), 'export const ok = () => 1;\n');
+    writeFileSync(join(ws, 'tests', 'base.test.mjs'), "import test from 'node:test';\nimport { ok } from '../src/app.mjs';\ntest('b', () => { if (ok() !== 1) throw 1; });\n");
+    writeFileSync(join(ws, '**'), '// star\n');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 't@t.dev'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 't'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: ws, stdio: 'ignore' });
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ws, encoding: 'utf8' }).trim();
+    symlinkSync(join(ws, 'tests', 'base.test.mjs'), join(ws, 'tests', 'link.test.mjs'));
+    writeFileSync(join(ws, 'tests', 'draft.test.mjs'), "import test from 'node:test';\nimport { ok } from '../src/app.mjs';\ntest('d', () => { if (ok() !== 1) throw 1; });\n");
+
+    const h = setupHarness({ tier: 2, runId: 'run-v013-t', workspaceRoot: ws, state: 'SCOPING', hooks: { runAnalyzers: false } });
+    h.store.runInShortTx((tx) => tx.updateRunState(h.runId, 'SCOPING', null));
+    // Re-create run with real baseSha
+    const db2 = SqliteStateStore.open({ dbPath: join(ws, 'state.db') });
+    h.state.stores.set(ws, db2);
+    db2.createRun({ runId: h.runId, workspaceRoot: ws, ownerSessionId: h.sessionId, ownerPid: process.pid, leaseMs: 60_000, tier: 2, state: 'SCOPING', originalObjective: 'Test', baseCommitSha: baseSha });
+
+    // Reject wildcard lockedTestPaths
+    expect((await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'], allowedWriteGlobs: ['./src/**'] }],
+      oracles: [{ oracleId: 'O-W', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', '**'], lockedTestPaths: ['**'] }],
+    })).isError).toBe(true);
+
+    // Canonicalizes abs/symlink paths, strips leading './' in prodGlobs (excludes src/app.mjs), preserves node_modules & vitest.setup.ts even under ['**']
+    const lock = await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [
+        { reqId: 'REQ-1', kind: 'REQ', statement: 'Base' },
+        { reqId: 'REQ-2', kind: 'REQ', statement: 'Draft' },
+      ],
+      units: [
+        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['./src/**'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-2'], allowedWriteGlobs: ['**'] },
+      ],
+      oracles: [
+        { oracleId: 'O-BASE', reqIds: ['REQ-1'], kind: 'unit', argv: [process.execPath, '--test', join(ws, 'tests', 'link.test.mjs')], lockedTestPaths: [join(ws, 'tests', 'link.test.mjs')] },
+        { oracleId: 'O-DRAFT', reqIds: ['REQ-2'], kind: 'unit', argv: [process.execPath, '--test', 'tests/draft.test.mjs'], lockedTestPaths: ['tests/draft.test.mjs'] },
+      ],
+    });
+    expect(lock.isError).toBe(false);
+    const metaMap = db2.getOracleMetaMap(h.runId);
+    expect(metaMap.get('O-BASE')?.lockedTestPaths).toEqual(['tests/base.test.mjs']);
+    expect(Object.keys(metaMap.get('O-BASE')!.lockedClosureHashes)).not.toContain('src/app.mjs');
+    expect(Object.keys(metaMap.get('O-BASE')!.lockedClosureHashes)).toEqual(expect.arrayContaining(['vitest.config.ts', 'vitest.setup.ts', 'node_modules/.bin/vitest']));
+
+    // Tampering with vitest.config.ts before first green of unproven draft oracle MUST fail closure verification!
+    writeFileSync(join(ws, 'vitest.config.ts'), 'export default { tampered: true };\n');
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-2' });
+    const badSubmit = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-2' });
+    expect(badSubmit.isError).toBe(true);
+    expect(parseBody(badSubmit).detail).toMatch(/vitest\.config\.ts|closure|tamper/i);
+
+    // Already-proven oracle closure is NEVER shrunk by broad ['**'] unit on re-verification
+    writeFileSync(join(ws, 'vitest.config.ts'), 'export default { test: { setupFiles: ["./vitest.setup.ts"] } };\n');
+    const origBaseMeta = db2.getOracleMetaMap(h.runId).get('O-BASE')!;
+    const pinnedClosure = { ...origBaseMeta.lockedClosureHashes, 'src/app.mjs': 'pinned-sha' };
+    db2.upsertOracles(h.runId, [{ oracleId: 'O-BASE', reqIds: ['REQ-1'], kind: 'unit', argv: [process.execPath, '--test', 'tests/base.test.mjs'], lockedTestPaths: ['tests/base.test.mjs'], lockedClosureHashes: pinnedClosure, proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0 }]);
+    let seenClosureKeys: string[] = [];
+    h.service.registerVerifier({ id: 'v-check-frozen', verify: async (inp) => { seenClosureKeys = Object.keys(inp.lockedClosureHashes); return passReceipt(inp.oracleId); } });
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(false);
+    expect(seenClosureKeys).toContain('src/app.mjs');
+    db2.close();
+  });
 });
