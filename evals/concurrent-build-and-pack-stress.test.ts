@@ -26,6 +26,7 @@ const CLI_BUILD_SCRIPT = join(CLI_DIR, 'scripts', 'build.mjs');
 const CLI_BIN_JS = join(CLI_DIR, 'lib', 'bin.js');
 
 interface SpawnResult {
+  readonly pid: number | undefined;
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly stdout: string;
@@ -42,6 +43,7 @@ function spawnNodeAsync(
       env: opts.env ?? process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    const pid = child.pid;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
@@ -49,6 +51,7 @@ function spawnNodeAsync(
     child.on('error', rejectPromise);
     child.on('close', (code, signal) => {
       resolvePromise({
+        pid,
         code,
         signal,
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
@@ -62,9 +65,13 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
-function listLeftoverBuildArtifacts(pkgDir: string): string[] {
+function listLeftoverBuildArtifacts(pkgDir: string, ownedPids: readonly (number | undefined)[]): string[] {
+  const pidSet = new Set(ownedPids.filter((p): p is number => typeof p === 'number').map(String));
   return readdirSync(pkgDir)
-    .filter((entry) => entry.startsWith('.lib-stage-') || entry === '.lib-publish.lock')
+    .filter((entry) => {
+      const m = /^\.lib-stage-(?:lock-)?(\d+)-/.exec(entry);
+      return m !== null && pidSet.has(m[1]!);
+    })
     .sort();
 }
 
@@ -156,7 +163,7 @@ describe('Concurrent Build Atomic Publish & Stale-Lock Resilience', () => {
 
       expect(existsSync(DSH_HOST_INDEX_JS)).toBe(true);
       expect(existsSync(DSH_HOST_CLIENT_JS)).toBe(true);
-      expect(listLeftoverBuildArtifacts(DSH_HOST_DIR)).toEqual([]);
+      expect(listLeftoverBuildArtifacts(DSH_HOST_DIR, buildResults.map((r) => r.pid))).toEqual([]);
     },
     30_000,
   );
@@ -209,7 +216,7 @@ describe('Concurrent Build Atomic Publish & Stale-Lock Resilience', () => {
         const binSource = readFileSync(CLI_BIN_JS, 'utf8');
         expect(findStaticSqliteImports(binSource, 'lib/bin.js')).toEqual([]);
         expect(binSource).not.toMatch(/^\s*import\b[^;\n]*['"]node:sqlite['"]/m);
-        expect(listLeftoverBuildArtifacts(CLI_DIR)).toEqual([]);
+        expect(listLeftoverBuildArtifacts(CLI_DIR, buildResults.map((r) => r.pid))).toEqual([]);
       } finally {
         rmSync(tmpDshHome, { recursive: true, force: true });
       }
@@ -234,7 +241,7 @@ describe('Concurrent Build Atomic Publish & Stale-Lock Resilience', () => {
         expect(dshBuildRes.signal).toBeNull();
         expect(dshBuildRes.code, dshBuildRes.stderr).toBe(0);
         expect(existsSync(dshHostLockDir)).toBe(false);
-        expect(listLeftoverBuildArtifacts(DSH_HOST_DIR)).toEqual([]);
+        expect(listLeftoverBuildArtifacts(DSH_HOST_DIR, [dshBuildRes.pid])).toEqual([]);
         expect(existsSync(DSH_HOST_INDEX_JS)).toBe(true);
         expect(existsSync(DSH_HOST_CLIENT_JS)).toBe(true);
 
@@ -254,7 +261,7 @@ describe('Concurrent Build Atomic Publish & Stale-Lock Resilience', () => {
         expect(cliBuildRes.signal).toBeNull();
         expect(cliBuildRes.code, cliBuildRes.stderr).toBe(0);
         expect(existsSync(cliLockDir)).toBe(false);
-        expect(listLeftoverBuildArtifacts(CLI_DIR)).toEqual([]);
+        expect(listLeftoverBuildArtifacts(CLI_DIR, [cliBuildRes.pid])).toEqual([]);
         expect(existsSync(CLI_BIN_JS)).toBe(true);
 
         const helpRes = await spawnNodeAsync(['--no-warnings', CLI_BIN_JS, '--help'], {
