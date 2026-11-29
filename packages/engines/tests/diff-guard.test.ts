@@ -374,6 +374,32 @@ describe('runDiffGuard (Rung 1)', () => {
       );
     });
 
+    it('W25-AUD-02: protects acronym- and interface-prefixed ALL-CAPS OAUTH PascalCase paths without false positives', () => {
+      const protectedPaths = [
+        'src/HTTPOAUTHClient.ts',
+        'src/APIOAUTHProvider.ts',
+        'src/SSOOAUTHHandler.ts',
+        'src/IOAUTHClient.ts',
+        'src/AWSOAUTHService.ts',
+        'src/AWSOAUTH.ts',
+      ];
+      const safePaths = [
+        'src/HTTPOAUTHORClient.ts',
+        'src/HTTPOAUTHOR.ts',
+        'src/OAuthor.ts',
+        'src/AuthorService.ts',
+      ];
+      const diffText = [...protectedPaths, ...safePaths]
+        .map((p) => makeDiff(p, '@@ -1,3 +1,2 @@', [' export function f(x: string) {', '-  if (!x) throw new Error("bad");', '   return x;', ' }']))
+        .join('\n');
+
+      const report = runDiffGuard({ repoRoot: '/repo', changedPaths: [...protectedPaths, ...safePaths], diffText });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path }))).toEqual(
+        protectedPaths.map((path) => ({ ruleId: 'SECURITY_GUARD_REGRESSION', path })),
+      );
+    });
+
     it('W22-AUD-03: normalizes long uppercase paths in O(N) (< 100ms) without ReDoS', () => {
       const p = 'A'.repeat(50000);
       const start = performance.now();

@@ -723,6 +723,10 @@ describe('evaluateShell (R3)', () => {
       ['W24-AUD-02 dash bare (( (case x in x) : ;; esac )) inside "$(...)"', ['dash', '-c', 'echo "$( (( (case x in x) : ;; esac )) ); # "\n)" ; echo \'echo PWNED_EXEC\' | sh']],
       ['W24-AUD-02 sh bare (( (case x in x) : ;; esac )) inside "$(...)"', ['sh', '-c', 'echo "$( (( (case x in x) : ;; esac )) ); # "\n)" ; echo \'echo PWNED_EXEC\' | sh']],
       ['W24-AUD-02 sh dual-dialect bare (( case + in )) inside "$(...)"', ['sh', '-c', 'echo "$( (( case + in )) )" ; echo \'echo PWNED_EXEC\' | sh']],
+      ['W25-AUD-01 sh backtick-escaped line continuation (( inside backticks', ['sh', '-c', "echo `echo \"$( (\\\\\n( case + in )) )\" ; echo 'echo PWNED' | sh`"]],
+      ['W25-AUD-01 sh backtick-escaped CRLF line continuation (( inside backticks', ['sh', '-c', "echo `echo \"$( (\\\\\r\n( case + in )) )\" ; echo 'echo PWNED' | sh`"]],
+      ['W25-AUD-01 sh backtick-escaped line continuation [[ inside backticks', ['sh', '-c', "echo `echo \"$( [\\\\\n[ ( case && in ) ]] )\" ; echo 'echo PWNED' | sh`"]],
+      ['W25-AUD-01 sh nested backtick-escaped (( inside double-quoted backticks', ['sh', '-c', 'echo "`echo \\"\\$( (\\\\\\\n( case + in )) )\\" ; echo \'echo PWNED\' | sh`"']],
     ])('blocks %s with R3_OBFUSCATED_PIPE', (_label, argv) => {
       const decision = evaluateShell({ argv }, ctx);
       expect(decision.ok).toBe(false);
@@ -791,6 +795,7 @@ describe('evaluateShell (R3)', () => {
         expect(evaluateShell({ argv: ['bash', '-c', s] }, ctx)).toEqual({ ok: true });
       }
       expect(evaluateShell({ argv: ['sh', '-c', 'echo "$(( 1 + 1 ))" | cat'] }, ctx)).toEqual({ ok: true });
+      expect(evaluateShell({ argv: ['sh', '-c', "echo `echo \"$( (\\\\\n( 1 + 1 )) )\" | cat`"] }, ctx)).toEqual({ ok: true });
       expect(evaluateShell({ argv: ['dash', '-c', 'echo "$( (( (case x in x) echo "a | sh" ;; esac )) )"'] }, ctx)).toEqual({ ok: true });
     });
   });

@@ -409,7 +409,7 @@ function hasPipeToShell(script: string, dialect: 'bash' | 'zsh' | 'sh' = 'bash',
 
 function isObfuscatedPipe(cmd: readonly string[], script: string | null): boolean {
   const head = (cmd[0] ?? '').toLowerCase(), bin = head.replace(/^.*\//, ''), dialect = bin === 'sh' || bin === 'dash' ? 'sh' : bin === 'zsh' ? 'zsh' : 'bash';
-  return (script !== null && (hasPipeToShell(script, dialect) || (bin === 'sh' && /(?:\[(?:\\\r?\n)*\[|\((?:\\\r?\n)*\()/.test(script) && hasPipeToShell(script, 'bash')) || EVAL_DYNAMIC_RE.test(script) || PROC_SUB_RE.test(script) || BASE64_PIPE_RE.test(script))) || head === 'eval' || head === 'source' || head === '.';
+  return (script !== null && (hasPipeToShell(script, dialect) || (bin === 'sh' && script.includes('|') && hasPipeToShell(script, 'bash')) || EVAL_DYNAMIC_RE.test(script) || PROC_SUB_RE.test(script) || BASE64_PIPE_RE.test(script))) || head === 'eval' || head === 'source' || head === '.';
 }
 
 /** R3 底线：危险命令在无 OS 沙箱时只收紧为「需确认」，不静默放行。 */

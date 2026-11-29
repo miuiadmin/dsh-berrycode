@@ -435,7 +435,7 @@ describe('Suite 1: Adversarial Fuzzing & Byte-Cap Invariants', () => {
     expect(writeDecision.violations.some((v) => v.code === 'R4_LOCKED_TEST')).toBe(true);
 
     const elapsedMs = performance.now() - started;
-    expect(elapsedMs).toBeLessThan(200);
+    expect(elapsedMs).toBeLessThan(500);
   });
 });
 

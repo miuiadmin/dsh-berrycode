@@ -169,7 +169,7 @@ function checkTypeSuppression(file: ParsedFileDiff, findings: DiffGuardFinding[]
 
 function checkSecurityGuardRegression(file: ParsedFileDiff, globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
   const camel = file.path.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2');
-  const isCritical = globs?.length ? globs.some((g) => globMatches(g, file.path)) : !isTestFile(file.path) && (DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(camel.replace(/([A-Z])((?:OAuth|OAUTH)2?(?=[/._-]|$)|[A-Z][a-z])/g, '$1/$2')));
+  const isCritical = globs?.length ? globs.some((g) => globMatches(g, file.path)) : !isTestFile(file.path) && (DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(camel.replace(/([A-Z])((?:OAuth|OAUTH)2?(?=[/._-]|$)|[A-Z][a-z])/g, '$1/$2').replace(/([A-Z])(OAUTH)(?=[/._-]|$)/g, '$1/$2')));
   if (!isCritical) return;
   const removedGuards = file.removed.filter((e) => GUARD_CHECK_RE.test(stripComments(e.text, file.path)));
   if (removedGuards.length && !file.added.some((e) => GUARD_CHECK_RE.test(stripComments(e.text, file.path)))) {
