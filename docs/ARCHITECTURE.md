@@ -2,7 +2,7 @@
 
 Type: standard
 Status: current
-Updated: 2026-11-28
+Updated: 2026-11-29
 Version: 1.2.0
 
 > **版本状态**：`v1.2.0`（经两轮 18-Agent 深度对抗审计与本机 DSH `0.2.2-rc.5` 源码实测收敛定版，唯一权威架构标准）  
@@ -201,7 +201,7 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 
 1. **强类型 FTS5 活体台账**：`ledger_notes` 取消自由文本 `trigger_predicate`，改用强类型可选列 `due_at`/`max_file_loc`，由 3 条 FTS5 触发器实时同步。
 2. **无损崩溃取证（MTTR < 10s）**：崩溃恢复先存脏现场至 `refs/berrycode/crash/<run>/<ts>`、不移分支 HEAD 仅还原受管路径并保留 Run 前人类 WIP；`forensics.ts` 末尾 4KB seek + 强制凭据脱敏生成 `RecoveryBriefing`（≤1.5KB）。
-3. **仓外黑匣子战报与一键 Curia 导出**：`flight-exporter.ts`（0 LLM `<50ms`）默认导出至仓外 `exports/<runId>.{md,json}`，显式 `/berry export --curia` 直出通过 `check-docs.mjs --strict` 的复盘档案；模块 `design.md` 双戳严格遵循 Curia 原版 `> Verified:` + `> Quality reviewed:`（见 [`.agents/README.md`](../.agents/README.md)）。
+3. **仓外黑匣子战报与一键 Curia 导出**：`flight-exporter.ts`（0 LLM `<50ms`）默认导出至仓外 `exports/<runId>.{md,json}`，显式 `/berry export --curia` 直出通过 `check-docs.mjs --strict` 的复盘档案；模块 `design.md` 可选沿用项目验收双戳惯例 `> Verified:` + `> Quality reviewed:`（Curia 2.7 默认检查器已移除节级双戳门禁，现行文档规范见 [`.agents/README.md`](../.agents/README.md)）。
 4. **12 腿 `berrycode selftest` 与消融四红线**：`selftest` 覆盖仓外哨兵、加固 Git、硬链接、0 用例、空壳评估与迁移器；四条发版红线：T0/T1 额外 Token = **0**（P99 < 1.0ms）、T2/T3 总 Token 增幅 **≤ +10%**、安全红线 **100%**、假阳性 **< 2%** 且启动 **< 3s**。
 
 ---
@@ -473,7 +473,7 @@ dsh-berrycode/
 ├── package.json                        # pnpm workspaces
 ├── tsconfig.base.json
 ├── .github/workflows/ci.yml            # CI 门禁流水线（build / verify / selftest / check-docs）
-├── AGENTS.md                           # Curia 2.6 工作区规则（CLAUDE.md 为符号链接桥）
+├── AGENTS.md                           # Curia 2.7 工作区规则（CLAUDE.md 为符号链接桥）
 ├── .agents/                            # Curia 过程根（plans / research / notes / skills / archive / tools）
 ├── docs/                               # Curia 现行标准根
 │   ├── ARCHITECTURE.md                 # 本架构白皮书（Type: standard, v1.2.0）

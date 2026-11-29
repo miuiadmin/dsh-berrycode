@@ -2,7 +2,7 @@
 
 Type: standard
 Status: current
-Updated: 2026-11-28
+Updated: 2026-11-29
 Version: 1.2.0
 
 > **所属体系**：`dsh-berrycode` 旗舰自治档位（**T3: UltraCode Mode**）  
@@ -271,13 +271,13 @@ Version: 1.2.0
 3. **P3 SQLite 真相交叉覆写合成 `verdict`**：由 `@berrycode/core#verifyAssessmentTruth` 独立校验——`requirementAudit` 必须 100% 覆盖 SQLite 全部活跃 `REQ/EDGE/CLAR`（杜绝空数组真空通过）；凡 SQLite 中存在未 `proven` / 过期 `dirty_epoch > proven_epoch` Oracle，或任一条需求非 `VERIFIED_100`，或存在 `planMandatedDefects`/`remediationTasks`，**宿主无条件覆写 `verdict` 为 `REMEDIATION_REQUIRED`**，绝不盲信 LLM 输出的 `READY_FOR_100PCT_CLOSEOUT`。
 4. **P4 磁盘 `file:line` 真实存在性核验**：宿主同步检查每条 `VERIFIED_100` 声明的 `evidenceRef`（`path:line`）对应文件在磁盘真实存在且行号在有效范围内，封杀幻觉路径（如 `src/ghost.ts:999`）。
 
-### 4.2 最终 100% 关单硬条件、防死循环熔断与双戳对齐
+### 4.2 最终 100% 关单硬条件、防死循环熔断与验收留痕
 
 - **100% 关单硬条件**：`runs.ultracode_clarified === 1`、`runs.last_assess_epoch >= runs.workspace_tree_epoch`、`runs.last_assess_verdict === 'READY_FOR_100PCT_CLOSEOUT'`，且经四重物理证明全绿；否则 `berry_step(close)` 返回 `ULTRACODE_ASSESSMENT_REQUIRED`、`tools/pre-execute` 对 `update_goal(complete)` 返回 `deny`。
 - **A2 周期计数与跨轮返工防死循环**：
   - 每次原子任务绿灯合入递增 `runs.units_done_since_assess`（评估通过后清零）；
   - 评估返回 `REMEDIATION_REQUIRED` 时计算规范化指纹 `gapSignature = sha256(sorted(reqId + ':' + status + ':' + normalizedGap))` 并递增 `runs.remediation_rounds`；若 `remediation_rounds >= maxRemediationRounds`（默认 `3`）或与上轮 `gapSignature` 完全相同，立即经 FSM 边 #10 切入 `PAUSED`（`PAUSE_FOR_HUMAN`）交由人类裁决；评估通过时 `remediation_rounds` 清零。
-- **Curia 2.6 原版双戳对齐**：凡落盘模块 `design.md` 的验收记录，严格使用 Curia 原版双戳（`> Verified: yyyy-mm-dd · <commit> · N/N · tests M` 与 `> Quality reviewed: workflow:<runId> <摘要>`，规范见 [`.agents/README.md`](../.agents/README.md)）；仓外战报导出见 [engines/design.md](../.agents/plans/engines/design.md)。
+- **项目验收双戳惯例**：凡落盘模块 `design.md` 的验收记录，可选沿用项目验收双戳格式（`> Verified: yyyy-mm-dd · <commit> · N/N · tests M` 与 `> Quality reviewed: workflow:<runId> <摘要>`；Curia 2.7 默认检查器已移除节级双戳门禁，现行文档规范见 [`.agents/README.md`](../.agents/README.md)）；仓外战报导出见 [engines/design.md](../.agents/plans/engines/design.md)。
 
 ### 4.3 DSH 能力探测与优雅降级
 

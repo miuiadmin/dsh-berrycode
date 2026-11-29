@@ -1,5 +1,5 @@
 /**
- * @berrycode/engines 仓外黑匣子战报与 Curia 2.6 合规导出器（Layer 1，零 DSH 依赖，0 LLM，< 50ms）。
+ * @berrycode/engines 仓外黑匣子战报与 Curia 2.7 合规导出器（Layer 1，零 DSH 依赖，0 LLM，< 50ms）。
  * 契约权威见 docs/ARCHITECTURE.md §4.5 与 .agents/plans/engines/design.md §4。
  */
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';

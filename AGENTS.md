@@ -18,7 +18,7 @@
 ## 本地追加（项目自定，不随上游）
 
 - 并行会话纪律：动手前 `git status`；只精确暂存自己的路径（禁 `git add -A` / `git add .`）；提交带显式路径（`git commit -- <自己的路径…>`）；推送前 `git log origin/main..HEAD` 确认推送范围；别人的未跟踪与已改文件一律不碰。
-- 基线记录：采用 create-curia `2.7.0`（检查器 `.agents/tools/check-docs.mjs` 原版未改，sha256 前 8 位 `173555f6`）；初次采用决策见 [2026-11-28-adopt-curia-md-2-6.md](./.agents/notes/implemented/2026-11-28-adopt-curia-md-2-6.md)。
+- 基线记录：采用 create-curia `2.7.0`（检查器 `.agents/tools/check-docs.mjs` 原版未改，sha256 前 8 位 `173555f6`）；初次采用见 [2026-11-28-adopt-curia-md-2-6.md](./.agents/notes/implemented/2026-11-28-adopt-curia-md-2-6.md)，2.7.0 升级裁决见 [2026-11-29-upgrade-curia-2-7.md](./.agents/notes/implemented/2026-11-29-upgrade-curia-2-7.md)。
 - 现行标准与研究基线：`dsh-berrycode` 总体架构以 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)（`Type: standard`，`v1.2.0`）为准，UltraCode 旗舰模式协议以 [docs/ULTRACODE_SPEC.md](./docs/ULTRACODE_SPEC.md)（`Type: standard`，`v1.2.0`）为准，立项源码调研档案见 [2026-11-28-benchmark-tools-and-dsh-source-survey.md](./.agents/research/2026-11-28-benchmark-tools-and-dsh-source-survey.md)（`Type: survey`），二轮对抗审计见 [2026-11-28-v1-2-adversarial-audit.md](./.agents/research/2026-11-28-v1-2-adversarial-audit.md)（`Type: survey`）。
 - 提交拦截：本仓 `.git/hooks/pre-commit` 采用 Curia 2.7 暂存区对拍档（全量索引快照 `git checkout-index -a` 以支撑仓内文档指向源码与测试的相对链接，再于快照根执行 `check-docs.mjs --strict`），仅在本次提交触及 `.agents/` 或 `docs/` 时触发。
 

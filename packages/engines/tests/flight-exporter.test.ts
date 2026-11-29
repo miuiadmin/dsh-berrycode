@@ -36,7 +36,7 @@ function seedRun(store: SqliteStateStore, runId: string, workspaceRoot: string):
   });
   store.upsertRequirements(runId, [
     { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Export external markdown and JSON flight reports under 50ms', revisionIntroduced: 1 },
-    { reqId: 'EDGE-1', kind: 'EDGE', status: 'active', statement: 'Pass Curia 2.6 check-docs strict mode with zero warnings', revisionIntroduced: 1 },
+    { reqId: 'EDGE-1', kind: 'EDGE', status: 'active', statement: 'Pass Curia 2.7 check-docs strict mode with zero warnings', revisionIntroduced: 1 },
   ]);
   store.upsertUnits(runId, [
     {
@@ -47,7 +47,7 @@ function seedRun(store: SqliteStateStore, runId: string, workspaceRoot: string):
     },
     {
       unitId: 'unit-2', parentId: null, kind: 'task', seq: 2, wave: 1, isSketch: false,
-      title: 'Add Curia 2.6 strict export and tests', reqIds: ['EDGE-1'], dependsOn: ['unit-1'],
+      title: 'Add Curia 2.7 strict export and tests', reqIds: ['EDGE-1'], dependsOn: ['unit-1'],
       allowedWriteGlobs: ['packages/engines/tests/flight-exporter.test.ts'], retryRung: 1, status: 'done',
       commitSha: 'ffeeddccbbaa99887766554433221100ffeeddcc',
     },
@@ -170,7 +170,7 @@ describe('flight-exporter', () => {
     }
   });
 
-  it('writes Curia 2.6 research report and implemented note that pass real check-docs.mjs --strict with 0 warnings', () => {
+  it('writes Curia 2.7 research report and implemented note that pass real check-docs.mjs --strict with 0 warnings', () => {
     expect(existsSync(CHECK_DOCS_SRC)).toBe(true);
     const root = mkTemp('berry-exporter-curia-');
     const curiaWs = join(root, 'curia-workspace');
@@ -200,7 +200,7 @@ describe('flight-exporter', () => {
       const reportText = readFileSync(res.curiaReportPath!, 'utf8');
       const noteText = readFileSync(res.curiaNotePath!, 'utf8');
 
-      // Validate strict Curia 2.6 structure and prose rules (no emoji, valid headers, required sections)
+      // Validate strict Curia 2.7 structure and prose rules (no emoji, valid headers, required sections)
       const emojiRe = /\p{Extended_Pictographic}/u;
       expect(emojiRe.test(reportText)).toBe(false);
       expect(emojiRe.test(noteText)).toBe(false);
@@ -218,7 +218,7 @@ describe('flight-exporter', () => {
       expect(noteText).toContain('## Consequences');
       expect(noteText).toContain('## Related');
 
-      // Run real Curia 2.6 checker in strict mode
+      // Run real Curia 2.7 checker in strict mode
       const check = spawnSync(process.execPath, ['.agents/tools/check-docs.mjs', '--strict'], {
         cwd: curiaWs,
         encoding: 'utf8',
