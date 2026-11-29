@@ -1,16 +1,17 @@
 {
   "name": "dsh-berrycode",
   "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",
-  "types": "./src/index.ts",
   "engines": {
     "node": ">=22.19.0",
     "dsh": ">=0.2.0-rc.2 <0.3.0-0"
   },
   "exports": {
     ".": "./lib/index.js",
-    "./client": "./lib/client.js"
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
   },
   "files": [
     "lib/",
@@ -32,12 +33,14 @@
   },
   "dependencies": {},
   "devDependencies": {
+    "@berrycode/client": "workspace:*",
     "@berrycode/core": "workspace:*",
     "@berrycode/engines": "workspace:*",
     "esbuild": "^0.28.2"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "build": "node ./scripts/build.mjs"
+    "build": "node ./scripts/build.mjs",
+    "prepack": "pnpm run build"
   }
 }

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -12,11 +12,13 @@ for (const [dep, spec] of Object.entries(pkgJson.dependencies ?? {})) {
   }
 }
 
-mkdirSync(resolve(pkgRoot, 'lib'), { recursive: true });
+const outDir = resolve(pkgRoot, 'lib');
+rmSync(outDir, { recursive: true, force: true });
+mkdirSync(outDir, { recursive: true });
 
 await build({
   entryPoints: [resolve(pkgRoot, 'src/index.ts')],
-  outfile: resolve(pkgRoot, 'lib/index.js'),
+  outfile: resolve(outDir, 'index.js'),
   bundle: true,
   format: 'esm',
   platform: 'node',
@@ -27,11 +29,10 @@ await build({
 
 const clientEntry = resolve(pkgRoot, '../client/src/index.ts');
 let builtClient = false;
-try {
-  readFileSync(clientEntry, 'utf8');
+if (existsSync(clientEntry)) {
   await build({
     entryPoints: [clientEntry],
-    outfile: resolve(pkgRoot, 'lib/client.js'),
+    outfile: resolve(outDir, 'client.js'),
     bundle: true,
     format: 'esm',
     platform: 'browser',
@@ -40,12 +41,12 @@ try {
     external: ['@deepseek-ai/*', 'react', 'react-dom'],
   });
   builtClient = true;
-} catch {
+} else {
   writeFileSync(
-    resolve(pkgRoot, 'lib/client.js'),
+    resolve(outDir, 'client.js'),
     "export const name = 'dsh-berrycode-client';\nexport function apply() {}\n",
     'utf8',
   );
 }
 
-console.log(`Built packages/dsh-host/lib/index.js and lib/client.js (${builtClient ? 'client bundle' : 'minimal stub'})`);
+console.error(`Built packages/dsh-host/lib/index.js and lib/client.js (${builtClient ? 'client bundle' : 'minimal stub'})`);

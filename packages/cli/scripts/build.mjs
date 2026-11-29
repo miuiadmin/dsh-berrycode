@@ -1,18 +1,26 @@
-import { chmodSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const outdir = resolve(pkgRoot, 'lib');
-const outfile = resolve(outdir, 'bin.js');
+const pkgJson = JSON.parse(readFileSync(resolve(pkgRoot, 'package.json'), 'utf8'));
 
-rmSync(outdir, { recursive: true, force: true });
-mkdirSync(outdir, { recursive: true });
+for (const [dep, spec] of Object.entries(pkgJson.dependencies ?? {})) {
+  if (typeof spec === 'string' && spec.startsWith('workspace:')) {
+    throw new Error(`Runtime dependency ${dep} must not use workspace:* (${spec})`);
+  }
+}
+
+const outDir = resolve(pkgRoot, 'lib');
+const outfile = resolve(outDir, 'bin.js');
+
+rmSync(outDir, { recursive: true, force: true });
+mkdirSync(outDir, { recursive: true });
 
 await build({
   entryPoints: { bin: resolve(pkgRoot, 'src/bin.ts') },
-  outdir,
+  outdir: outDir,
   bundle: true,
   splitting: true,
   format: 'esm',

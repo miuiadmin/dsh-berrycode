@@ -18,15 +18,20 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/node@22.20.7)
 
+  extensions/dsh-berrycode-cockpit: {}
+
+  extensions/dsh-berrycode-mutator: {}
+
+  extensions/dsh-berrycode-parallel: {}
+
   packages/cli:
-    dependencies:
+    devDependencies:
       '@berrycode/core':
         specifier: workspace:*
         version: link:../core
       '@berrycode/engines':
         specifier: workspace:*
         version: link:../engines
-    devDependencies:
       esbuild:
         specifier: ^0.28.2
         version: 0.28.2
@@ -37,6 +42,9 @@ importers:
 
   packages/dsh-host:
     devDependencies:
+      '@berrycode/client':
+        specifier: workspace:*
+        version: link:../client
       '@berrycode/core':
         specifier: workspace:*
         version: link:../core
