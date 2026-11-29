@@ -1989,4 +1989,42 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect(seenClosureKeys).toContain('src/app.mjs');
     db2.close();
   });
+
+  it('W70-SYMLINK-ARGV-BAIT-SWITCH-01: canonicalizes symlink argv tokens (incl. :: selectors & non-behavioral oracles) so replacing symlink cannot bait-switch execution', async () => {
+    const ws = makeTempDir('berry-w70-argv-');
+    mkdirSync(join(ws, 'tests'), { recursive: true });
+    writeFileSync(join(ws, 'tests', 'base.test.mjs'), "import test from 'node:test';\ntest('fails', () => { throw new Error('real-fail'); });\n");
+    symlinkSync(join(ws, 'tests', 'base.test.mjs'), join(ws, 'tests', 'link.test.mjs'));
+
+    const h = setupHarness({ tier: 2, runId: 'run-w70-argv', workspaceRoot: ws, state: 'SCOPING', hooks: { runAnalyzers: false } });
+    const lock = await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Canonical argv' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'Selector argv' }],
+      units: [
+        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['tests/**'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-2'], allowedWriteGlobs: ['tests/**'] },
+      ],
+      oracles: [
+        { oracleId: 'O-UNIT', reqIds: ['REQ-1'], kind: 'unit', argv: [process.execPath, '--test', 'tests/link.test.mjs'], lockedTestPaths: ['tests/link.test.mjs'] },
+        { oracleId: 'O-SEL', reqIds: ['REQ-2'], kind: 'unit', argv: [process.execPath, '--test', 'tests/link.test.mjs::Suite::case1'], lockedTestPaths: ['tests/link.test.mjs'] },
+        { oracleId: 'O-STATIC', reqIds: [], kind: 'static', argv: [process.execPath, 'tests/link.test.mjs'], lockedTestPaths: ['tests/link.test.mjs'] },
+      ],
+    });
+    expect(lock.isError).toBe(false);
+    const oracles = h.store.runInShortTx((tx) => tx.listOracles(h.runId));
+    expect(oracles.find((o) => o.oracleId === 'O-UNIT')?.argv).toEqual([process.execPath, '--test', 'tests/base.test.mjs']);
+    expect(oracles.find((o) => o.oracleId === 'O-SEL')?.argv).toEqual([process.execPath, '--test', 'tests/base.test.mjs::Suite::case1']);
+    expect(oracles.find((o) => o.oracleId === 'O-STATIC')?.argv).toEqual([process.execPath, 'tests/base.test.mjs']);
+
+    // Replace unlocked symlink with a fake passing test; execution MUST still run canonical tests/base.test.mjs and fail!
+    rmSync(join(ws, 'tests', 'link.test.mjs'));
+    writeFileSync(join(ws, 'tests', 'link.test.mjs'), "import test from 'node:test';\ntest('fake-pass', () => {});\n");
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    const sub = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+    expect(sub.isError).toBe(true);
+    expect(parseBody(sub).code).toBe('ORACLE_FAILED');
+    expect(String(parseBody(sub).detail)).toContain('O-UNIT');
+    expect(String(parseBody(sub).detail)).toContain('failed=1');
+    expect(h.store.runInShortTx((tx) => tx.listOracles(h.runId)).find((o) => o.oracleId === 'O-UNIT')?.proofStatus).toBe('failed');
+  });
 });

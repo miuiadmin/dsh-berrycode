@@ -1,14 +1,6 @@
-/**
- * Layer 2 宿主运行时状态与 Cordis `berrycode` 服务实现（packages/dsh-host）。
- * 契约依据：.agents/plans/dsh-host/design.md §2 & §4、docs/ARCHITECTURE.md §3.3。
- */
+/** Layer 2 宿主运行时状态与 Cordis `berrycode` 服务实现（packages/dsh-host）。契约依据：.agents/plans/dsh-host/design.md §2 & §4、docs/ARCHITECTURE.md §3.3。 */
 import { randomUUID } from 'node:crypto';
-import {
-  computeRequirementCoverage,
-  type BerrycodeAnalyzerExt, type BerrycodeGuardExt, type BerrycodeService, type BerrycodeVerifierExt,
-  type OracleRecord, type PauseReason, type RequirementRecord, type RunProjectionSummary,
-  type RunRecord, type RunState, type RunTier, type WorkUnitRecord, type WorkspaceSlotPort,
-} from '@berrycode/core';
+import { computeRequirementCoverage, type BerrycodeAnalyzerExt, type BerrycodeGuardExt, type BerrycodeService, type BerrycodeVerifierExt, type OracleRecord, type PauseReason, type RequirementRecord, type RunProjectionSummary, type RunRecord, type RunState, type RunTier, type WorkUnitRecord, type WorkspaceSlotPort } from '@berrycode/core';
 import { ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/engines';
 
 export type ChildGuardPolicy = 'readonly' | 'r1_r4';
@@ -21,21 +13,16 @@ export interface BerrycodeRuntimeStateOptions { readonly ablated?: boolean; read
 const EMPTY_TOOLS: readonly string[] = Object.freeze([]);
 const T2_TOOLS: readonly string[] = Object.freeze(['berry_plan', 'berry_step']);
 const T3_TOOLS: readonly string[] = Object.freeze(['berry_plan', 'berry_step', 'berry_recall']);
-
 const PAUSE_REASONS: ReadonlySet<string> = new Set<PauseReason>([
   'BUDGET_EXCEEDED', 'CONTROL_PLANE_TAMPERED', 'UNCLOSED_RUN_STALL', 'FLAKY_STORM_EXCEEDED',
   'INFRA_UNHEALTHY', 'REMEDIATION_LIMIT_REACHED', 'R3_BREAKER', 'C5_DEADLOCK',
   'PHYSICAL_REDLINE', 'PREFLIGHT_FAILED', 'CLARIFICATION_TIMEOUT', 'HUMAN_PAUSE',
 ]);
-
 const isPauseReason = (v: unknown): v is PauseReason => typeof v === 'string' && PAUSE_REASONS.has(v);
-const isOracleFresh = (o: OracleRecord): boolean =>
-  o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
+const isOracleFresh = (o: OracleRecord): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
 
 /** 按 Run 档位计算单向锁存工具清单：T0/T1=[]、T2=2 工具、T3=3 工具。 */
-export function latchedToolsForTier(tier: RunTier): readonly string[] {
-  return tier === 2 ? T2_TOOLS : tier === 3 ? T3_TOOLS : EMPTY_TOOLS;
-}
+export function latchedToolsForTier(tier: RunTier): readonly string[] { return tier === 2 ? T2_TOOLS : tier === 3 ? T3_TOOLS : EMPTY_TOOLS; }
 
 /** HMR `'replacement'` 可保活的宿主内存状态容器；仅 `'removal'` 释放底层 SQLite 句柄。 */
 export class BerrycodeRuntimeState {
@@ -56,10 +43,7 @@ export class BerrycodeRuntimeState {
   ablated: boolean;
   readonly #now: () => number;
 
-  constructor(options: BerrycodeRuntimeStateOptions = {}) {
-    this.ablated = options.ablated ?? false;
-    this.#now = options.now ?? (() => Date.now());
-  }
+  constructor(options: BerrycodeRuntimeStateOptions = {}) { this.ablated = options.ablated ?? false; this.#now = options.now ?? (() => Date.now()); }
 
   /** 仅允许由 `/berry amend` 命令签发一次性人类修订令牌。 */
   issueHumanAmendToken(runId: string, note: string): HumanAmendToken {
@@ -120,10 +104,7 @@ export class BerrycodeRuntimeState {
   disposeAllStores(): void { for (const s of this.stores.values()) { try { s.close(); } catch { /* closed */ } } this.stores.clear(); }
 }
 
-function registerById<T extends { readonly id: string }>(map: Map<string, T>, ext: T): () => void {
-  map.set(ext.id, ext);
-  return () => { if (map.get(ext.id) === ext) map.delete(ext.id); };
-}
+function registerById<T extends { readonly id: string }>(map: Map<string, T>, ext: T): () => void { map.set(ext.id, ext); return () => { if (map.get(ext.id) === ext) map.delete(ext.id); }; }
 
 /** Cordis `provide = ['berrycode']` 服务实现。 */
 export class BerrycodeServiceImpl implements BerrycodeService {
@@ -134,22 +115,13 @@ export class BerrycodeServiceImpl implements BerrycodeService {
   readonly #workspaceSlots: WorkspaceSlotPort[] = [];
 
   constructor(runtimeState: BerrycodeRuntimeState) { this.#state = runtimeState; }
-
   registerGuard(ext: BerrycodeGuardExt): () => void { return registerById(this.#guards, ext); }
   registerVerifier(ext: BerrycodeVerifierExt): () => void { return registerById(this.#verifiers, ext); }
   registerAnalyzer(ext: BerrycodeAnalyzerExt): () => void { return registerById(this.#analyzers, ext); }
-
   registerWorkspaceSlot(ext: WorkspaceSlotPort): () => void {
-    this.#workspaceSlots.push(ext);
-    let disposed = false;
-    return () => {
-      if (disposed) return;
-      disposed = true;
-      const idx = this.#workspaceSlots.lastIndexOf(ext);
-      if (idx >= 0) this.#workspaceSlots.splice(idx, 1);
-    };
+    this.#workspaceSlots.push(ext); let disposed = false;
+    return () => { if (disposed) return; disposed = true; const idx = this.#workspaceSlots.lastIndexOf(ext); if (idx >= 0) this.#workspaceSlots.splice(idx, 1); };
   }
-
   getGuards(): readonly BerrycodeGuardExt[] { return Object.freeze([...this.#guards.values()]); }
   getVerifiers(): readonly BerrycodeVerifierExt[] { return Object.freeze([...this.#verifiers.values()]); }
   getAnalyzers(): readonly BerrycodeAnalyzerExt[] { return Object.freeze([...this.#analyzers.values()]); }
@@ -159,15 +131,11 @@ export class BerrycodeServiceImpl implements BerrycodeService {
     if (state !== 'PAUSED') return null;
     const events = store.listEvents(runId);
     for (let i = events.length - 1; i >= 0; i -= 1) {
-      const ev = events[i];
-      if (!ev) continue;
+      const ev = events[i]; if (!ev) continue;
       try {
         const payload = JSON.parse(ev.payloadJson) as Record<string, unknown>;
         if (isPauseReason(payload.pauseReason)) return payload.pauseReason;
-        if (ev.kind === 'transition') {
-          if (typeof payload.to === 'string' && payload.to !== 'PAUSED') break;
-          if (isPauseReason(payload.reason)) return payload.reason;
-        }
+        if (ev.kind === 'transition') { if (typeof payload.to === 'string' && payload.to !== 'PAUSED') break; if (isPauseReason(payload.reason)) return payload.reason; }
       } catch { /* ignore non-JSON payload */ }
     }
     return this.#state.pauseReasons.get(runId) ?? null;
@@ -178,15 +146,9 @@ export class BerrycodeServiceImpl implements BerrycodeService {
     if (!binding) return null;
     const store = this.#state.stores.get(binding.workspaceRoot);
     if (!store) return null;
-
     let snap: { run: RunRecord | null; requirements: readonly RequirementRecord[]; units: readonly WorkUnitRecord[]; oracles: readonly OracleRecord[] };
     try {
-      snap = store.runInShortTx((tx) => ({
-        run: tx.getRun(binding.runId),
-        requirements: tx.listRequirements(binding.runId),
-        units: tx.listUnits(binding.runId),
-        oracles: tx.listOracles(binding.runId),
-      }));
+      snap = store.runInShortTx((tx) => ({ run: tx.getRun(binding.runId), requirements: tx.listRequirements(binding.runId), units: tx.listUnits(binding.runId), oracles: tx.listOracles(binding.runId) }));
     } catch (err) {
       if (err instanceof ControlPlaneTamperedError) {
         return Object.freeze({
@@ -197,26 +159,17 @@ export class BerrycodeServiceImpl implements BerrycodeService {
       }
       throw err;
     }
-
     const { run, requirements, units, oracles } = snap;
     if (!run || run.state === 'IDLE') return null;
-
-    const coverages = computeRequirementCoverage({ requirements, units, oracles });
-    const doneUnits = units.filter((u) => u.status === 'done');
-    const liveOracles = oracles.filter((o) => o.proofStatus !== 'retired');
+    const coverages = computeRequirementCoverage({ requirements, units, oracles }), doneUnits = units.filter((u) => u.status === 'done'), liveOracles = oracles.filter((o) => o.proofStatus !== 'retired');
     let provenReqs = 0;
     for (const cov of coverages) {
       const bound = liveOracles.filter((o) => o.reqIds.includes(cov.reqId));
       const hasProvenBeh = bound.some((o) => (o.kind === 'unit' || o.kind === 'integration') && isOracleFresh(o));
-      if (cov.satisfied && doneUnits.some((u) => u.reqIds.includes(cov.reqId)) && bound.every(isOracleFresh) && (cov.pureDocOrConfig || hasProvenBeh)) {
-        provenReqs += 1;
-      }
+      if (cov.satisfied && doneUnits.some((u) => u.reqIds.includes(cov.reqId)) && bound.every(isOracleFresh) && (cov.pureDocOrConfig || hasProvenBeh)) provenReqs += 1;
     }
-    const staleOracles = liveOracles.filter(
-      (o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleFresh(o)),
-    ).length;
+    const staleOracles = liveOracles.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleFresh(o))).length;
     const assessDue = (run.tier >= 3 && run.unitsDoneSinceAssess >= 4) || staleOracles > 0;
-
     return Object.freeze({
       runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome,
       objectiveRevision: run.objectiveRevision, workspaceTreeEpoch: run.workspaceTreeEpoch,

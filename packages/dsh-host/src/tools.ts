@@ -174,8 +174,7 @@ const filterClosureForProd = (hashes: Readonly<Record<string, string>>, lockedTe
 };
 function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: number, prodGlobs: readonly string[] = []): { oracles: UpsertOracleInput[]; metas: [string, OracleMeta][] } {
   if (!Array.isArray(raw)) return { oracles: [], metas: [] };
-  const absRoot = existsSync(root) ? realpathSync.native(root) : resolve(root);
-  const inRepoFile = (p: string): string | null => { const c = toCanonicalBaseRelPath(root, p); try { return c && lstatSync(resolve(absRoot, c)).isFile() ? c : null; } catch { return null; } };
+  const inRepoFile = (p: string): string | null => toCanonicalBaseRelPath(root, p);
   const oracles: UpsertOracleInput[] = []; const metas: [string, OracleMeta][] = [];
   for (const x of raw) {
     const o = asRec(x); const oracleId = asStr(o.oracleId); if (!oracleId) continue;
@@ -185,16 +184,22 @@ function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: numb
       const c = inRepoFile(lp); if (c && /[*?]/.test(c)) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must not contain glob wildcards`);
       if (c) return c; if (behavioral) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must resolve to an existing in-repo file`); return normalizePosixPath(lp);
     }))];
-    if (behavioral) {
-      if (lockedTestPaths.length === 0) throw new Error(`Behavioral oracle ${oracleId} requires non-empty lockedTestPaths`);
+    if (behavioral && lockedTestPaths.length === 0) throw new Error(`Behavioral oracle ${oracleId} requires non-empty lockedTestPaths`);
+    const canonArgv = [...argv];
+    if (lockedTestPaths.length > 0) {
       const lockedSet = new Set(lockedTestPaths);
-      for (const tok of argv.slice(1)) { if (!tok || tok.startsWith('-')) continue; const cand = tok.split('::')[0] ?? ''; const c = inRepoFile(cand); if ((c || TEST_FILE_ARG_RE.test(cand)) && (!c || !lockedSet.has(c))) throw new Error(`Oracle ${oracleId} argv test path "${cand}" is not covered by lockedTestPaths`); }
+      for (let idx = 1; idx < argv.length; idx += 1) {
+        const tok = argv[idx]!; if (!tok || tok.startsWith('-')) continue;
+        const sep = tok.indexOf('::'), cand = sep >= 0 ? tok.slice(0, sep) : tok, c = inRepoFile(cand);
+        if (behavioral && (c || TEST_FILE_ARG_RE.test(cand)) && (!c || !lockedSet.has(c))) throw new Error(`Oracle ${oracleId} argv test path "${cand}" is not covered by lockedTestPaths`);
+        if (c && lockedSet.has(c)) canonArgv[idx] = sep >= 0 ? `${c}${tok.slice(sep)}` : c;
+      }
     }
     const lockedClosureHashes = lockedTestPaths.length > 0 ? filterClosureForProd(computeTestClosureHashes(root, lockedTestPaths), lockedTestPaths, prodGlobs) : {};
     if (behavioral && Object.keys(lockedClosureHashes).length === 0) throw new Error(`Behavioral oracle ${oracleId} produced empty lockedClosureHashes`);
     const timeoutTier = (asStr(o.timeoutTier) || 'fast_30s') as TimeoutTier;
     metas.push([`${runId}:${oracleId}`, { lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, runCount: 0 }]);
-    oracles.push({ oracleId, reqIds: asArr(o.reqIds), kind, argv, lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, proofStatus: 'unverified', dirtyEpoch: treeEpoch, provenEpoch: null, lastExitCode: null });
+    oracles.push({ oracleId, reqIds: asArr(o.reqIds), kind, argv: canonArgv, lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, proofStatus: 'unverified', dirtyEpoch: treeEpoch, provenEpoch: null, lastExitCode: null });
   }
   return { oracles, metas };
 }

@@ -1,19 +1,10 @@
-/**
- * Layer 2 单动词命令面（/berry 与 /ultracode）及 Cordis commands 服务注册。
- * 契约依据：docs/ARCHITECTURE.md §7.2 与 .agents/plans/dsh-host/design.md。
- */
+/** Layer 2 单动词命令面（/berry 与 /ultracode）及 Cordis commands 服务注册。契约依据：docs/ARCHITECTURE.md §7.2 与 .agents/plans/dsh-host/design.md。 */
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import {
-  computeRequirementCoverage, transitionRun, type BerryErrorCode, type PauseReason, type RunEvent,
-  type RunRecord, type RunSnapshot, type RunState, type TransitionResult,
-} from '@berrycode/core';
-import {
-  ControlPlaneTamperedError, execHardenedGit, GitWorkspaceEngine, listDirtyPaths,
-  resolveExternalDbPath, runBerrySelftest, RunLockedError, SqliteStateStore,
-} from '@berrycode/engines';
+import { computeRequirementCoverage, transitionRun, type BerryErrorCode, type PauseReason, type RunEvent, type RunRecord, type RunSnapshot, type RunState, type TransitionResult } from '@berrycode/core';
+import { ControlPlaneTamperedError, execHardenedGit, GitWorkspaceEngine, listDirtyPaths, resolveExternalDbPath, runBerrySelftest, RunLockedError, SqliteStateStore } from '@berrycode/engines';
 import { disposeDsh, type DshAgent, type DshCommandsService, type DshContext, type DshPluginConfig } from './dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from './service.js';
 

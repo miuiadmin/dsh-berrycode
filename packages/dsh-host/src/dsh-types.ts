@@ -3,10 +3,7 @@
 export type DshDisposable = (() => void) | { readonly dispose?: () => unknown } | void;
 export const disposeDsh = (d: DshDisposable): void => { try { if (typeof d === 'function') d(); else if (d && typeof d.dispose === 'function') void Promise.resolve(d.dispose()).catch(() => {}); } catch { /* ignore */ } };
 export interface DshEventOptions { readonly prepend?: boolean; }
-export interface DshPluginConfig {
-  readonly verboseCapsule?: boolean; readonly economyMechanical?: boolean; readonly maxRemediationRounds?: number;
-  readonly periodicAssessInterval?: number; readonly dshHome?: string; readonly ablated?: boolean; readonly runAnalyzers?: boolean;
-}
+export interface DshPluginConfig { readonly verboseCapsule?: boolean; readonly economyMechanical?: boolean; readonly maxRemediationRounds?: number; readonly periodicAssessInterval?: number; readonly dshHome?: string; readonly ablated?: boolean; readonly runAnalyzers?: boolean; }
 export interface DshUserMessage { readonly id: string; readonly role: 'user'; readonly content: readonly { readonly type: 'text'; readonly text: string }[]; readonly source: { readonly kind: string }; }
 export interface DshAgent {
   readonly id: string; readonly sessionId?: string; readonly parentId?: string | null; readonly workspaceRoot?: string; readonly cwd?: string;
@@ -24,11 +21,7 @@ export interface DshToolExecution { readonly token: string | symbol; readonly ca
 export interface DshToolResult { readonly content?: unknown; readonly isError?: boolean; readonly error?: unknown; readonly value?: unknown; }
 export type DshPreExecuteDecision = { readonly kind: 'deny'; readonly reason: string; readonly info?: Record<string, unknown> } | undefined;
 export type DshToolGuardDecision = { readonly reason: string; readonly info?: Record<string, unknown> } | undefined;
-export interface DshToolOutputContract {
-  readonly schema: Record<string, unknown>;
-  readonly render: (args: Record<string, unknown>, value: unknown) => unknown;
-  readonly presentationMeta?: (args: Record<string, unknown>, value: unknown) => unknown;
-}
+export interface DshToolOutputContract { readonly schema: Record<string, unknown>; readonly render: (args: Record<string, unknown>, value: unknown) => unknown; readonly presentationMeta?: (args: Record<string, unknown>, value: unknown) => unknown; }
 export interface DshToolDefinition {
   readonly name: string; readonly description: string; readonly parameters?: Record<string, unknown>; readonly output?: DshToolOutputContract;
   readonly when?: (agent?: DshAgentEventArg) => boolean | Promise<boolean>;
@@ -41,9 +34,7 @@ export interface DshToolsService {
 }
 export interface DshSystemPromptService { context: (opts: { readonly name: string; readonly order?: number; readonly interpolate?: boolean; readonly text: (arg?: DshAgentEventArg) => string }) => DshDisposable; }
 export interface DshWorkflowRun { readonly id: string; readonly result: Promise<unknown>; readonly agentsStarted?: number; readonly dispose?: () => Promise<void> | void; }
-export interface DshWorkflowEngine {
-  start: (opts: { readonly script: string; readonly meta: { readonly name: string; readonly description: string }; readonly args?: Record<string, unknown>; readonly parent?: DshAgent }) => Promise<DshWorkflowRun> | DshWorkflowRun;
-}
+export interface DshWorkflowEngine { start: (opts: { readonly script: string; readonly meta: { readonly name: string; readonly description: string }; readonly args?: Record<string, unknown>; readonly parent?: DshAgent }) => Promise<DshWorkflowRun> | DshWorkflowRun; }
 export interface DshSessionEvent {
   readonly type: string; readonly sessionId?: string; readonly agentId?: string;
   readonly usage?: { readonly uncachedInput?: number; readonly output?: number; readonly cacheRead?: number; readonly cacheWrite?: number; readonly reasoningTokens?: number; readonly inputTokens?: number; readonly outputTokens?: number; readonly cacheReadTokens?: number; readonly cacheWriteTokens?: number };
@@ -68,10 +59,7 @@ export interface DshSubagentsService {
 }
 export interface DshTokenMeterService { contextPressure?: (session: unknown) => Promise<unknown> | unknown; }
 export interface DshLlmModelInfo { readonly id: string; readonly provider?: string; readonly family?: string; readonly name?: string; }
-export interface DshLlmService {
-  listModels?: (provider?: string) => Promise<readonly (string | DshLlmModelInfo)[]> | readonly (string | DshLlmModelInfo)[];
-  listProviders?: () => Promise<readonly (string | { readonly id: string })[]> | readonly (string | { readonly id: string })[];
-}
+export interface DshLlmService { listModels?: (provider?: string) => Promise<readonly (string | DshLlmModelInfo)[]> | readonly (string | DshLlmModelInfo)[]; listProviders?: () => Promise<readonly (string | { readonly id: string })[]> | readonly (string | { readonly id: string })[]; }
 export interface DshSessionProjectionsService {
   register: (spec: { readonly name: string; readonly kind?: string; readonly reduce?: (state: unknown, event: unknown) => unknown; readonly project?: (session: unknown) => Promise<unknown> | unknown; readonly initialState?: () => unknown }) => Promise<DshDisposable> | DshDisposable;
   appendPluginRecord?: (session: unknown, kind: string, payload: Record<string, unknown>) => Promise<void> | void;

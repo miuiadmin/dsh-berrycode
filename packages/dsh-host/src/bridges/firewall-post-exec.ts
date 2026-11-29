@@ -3,7 +3,7 @@
  * 契约依据：.agents/plans/dsh-host/design.md §4 与 docs/ARCHITECTURE.md §4.2 / §6.1。
  */
 import { execFileSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -37,7 +37,12 @@ const scopeGuidance = (policy: ActiveRunPolicy | null, includeForbidden = true):
 const ROOT_REALPATH_CACHE = new Map<string, string>(), BASE_TREE_CACHE = new Map<string, ReadonlySet<string> | null>(), HEX_40_RE = /^[0-9a-f]{40}$/i;
 export const MAX_CONSECUTIVE_FIREWALL_BLOCKS = 6;
 export function toCanonicalBaseRelPath(repoRoot: string, rawPath: string): string | null {
-  try { const realRoot = realpathSync.native(repoRoot), rel = path.relative(realRoot, realpathSync.native(path.resolve(realRoot, rawPath))); return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? normalizePosixPath(rel) : null; } catch { return null; }
+  try {
+    const realRoot = realpathSync.native(repoRoot), realTarget = realpathSync.native(path.resolve(realRoot, rawPath));
+    if (!lstatSync(realTarget).isFile()) return null;
+    const rel = path.relative(realRoot, realTarget).replace(/\\/g, '/');
+    return rel && rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel) ? normalizePosixPath(rel) : null;
+  } catch { return null; }
 }
 export function listBaseCommitFiles(repoRoot: string, baseCommitSha: string | null | undefined): ReadonlySet<string> | null {
   if (!baseCommitSha || !HEX_40_RE.test(baseCommitSha)) return null;

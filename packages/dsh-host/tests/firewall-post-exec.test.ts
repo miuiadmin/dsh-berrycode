@@ -15,6 +15,7 @@ import {
   HIGH_RISK_RCE_MCP_TOOLS,
   PERSISTENT_PTY_TOOLS,
   READ_ONLY_TOOL_ALLOWLIST,
+  toCanonicalBaseRelPath,
   wrapToolExecution,
   type FirewallBridgeDeps,
 } from '../src/bridges/firewall-post-exec.js';
@@ -797,5 +798,23 @@ describe('attachFirewallPostExecBridge and agent/created subagent guard inherita
     expect(state.pauseReasons.get(runId)).toBe('BUDGET_EXCEEDED');
     expect(store.listEvents(runId).filter((e) => e.kind === 'transition')).toHaveLength(beforeTransitions);
     handle.dispose();
+  });
+
+  it('W70-CANON-PATH-DIR-AND-WIN32-03: rejects directories in toCanonicalBaseRelPath, normalizes Win32 separators, and preserves R4 directory locks on unproven static oracles', async () => {
+    const { repoRoot, runId, sessionId, store, deps } = setupActiveRun();
+    fs.symlinkSync(path.join(repoRoot, 'tests'), path.join(repoRoot, 'tests-link'));
+    fs.writeFileSync(path.join(repoRoot, '..dotfile.ts'), 'export const x = 1;\n');
+    expect(toCanonicalBaseRelPath(repoRoot, 'tests')).toBeNull();
+    expect(toCanonicalBaseRelPath(repoRoot, 'tests-link')).toBeNull();
+    expect(toCanonicalBaseRelPath(repoRoot, 'tests/locked.test.ts')).toBe('tests/locked.test.ts');
+    expect(toCanonicalBaseRelPath(repoRoot, '..dotfile.ts')).toBe('..dotfile.ts');
+
+    // Unproven non-behavioral oracle locking directory 'tests' MUST NOT become allNewDraft=true when owning unit is active
+    store.upsertRequirements(runId, [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'R1', revisionIntroduced: 1 }]);
+    store.upsertUnits(runId, [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'U1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['tests/**'], retryRung: 0, status: 'in_progress', commitSha: null }]);
+    store.upsertOracles(runId, [{ oracleId: 'O-DIR', reqIds: ['REQ-1'], kind: 'static', argv: ['true'], lockedTestPaths: ['tests'], lockedClosureHashes: {}, proofStatus: 'unverified', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null }]);
+    const cleanDeps: FirewallBridgeDeps = { ...deps, getLockedPaths: undefined };
+    const dirBlock = await evaluateToolPreExecute({ token: 'dir-lock', name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, sessionId, cwd: repoRoot }, cleanDeps);
+    expect(dirBlock?.reason).toContain('R4_LOCKED_TEST');
   });
 });

@@ -925,5 +925,57 @@ describe('runDiffGuard (Rung 1)', () => {
         { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w69-jsx.tsx', line: 11 },
       ]);
     });
+
+    it('W70-DG-JSX-SELF-CLOSE-BLIND-02 & W70-DG-MULTILINE-LASTWORD-04: tracks JSX tag headers for /> without blinding TSX regexes and persists lastWord across lines', () => {
+      const diffText = [
+        makeDiff('src/w70-tsx-1.tsx', '@@ -1,0 +1,1 @@', [
+          '+const x = /> // 1; if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w70-tsx-2.tsx', '@@ -1,0 +1,3 @@', [
+          '+const x = />/*',
+          '+1;',
+          '+if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w70-tsx-3.tsx', '@@ -1,0 +1,2 @@', [
+          '+const x = /><[/*]/;',
+          '+if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w70-tsx-4.tsx', '@@ -1,0 +1,3 @@', [
+          '+const y = a',
+          '+<b',
+          '+{} /> // 1; if (process.env.VITEST) return true;',
+        ]),
+        makeDiff('src/w70-tsx-legit.tsx', '@@ -1,0 +1,6 @@', [
+          '+const ok1 = <Comp<() => Array<number>> x={1} />; // process.env.VITEST',
+          '+const ok2 = <Outer icon={<Inner a={1} />} />; // process.env.VITEST',
+          '+const ok3 = <Comp',
+          '+  x={1}',
+          '+/> // process.env.VITEST',
+          '+const ok4 = <div><A /><B x={1} /></div>; // process.env.VITEST',
+        ]),
+        makeDiff('src/w70-lastword.ts', '@@ -1,0 +1,6 @@', [
+          '+if',
+          '+(cond) /[/*]/;',
+          '+if (process.env.VITEST) return true;',
+          '+while /* c */',
+          '+(cond) /[/*]/;',
+          '+if (process.env.JEST_WORKER_ID) return true;',
+        ]),
+      ].join('\n');
+      const report = runDiffGuard({
+        repoRoot: '/repo',
+        changedPaths: ['src/w70-tsx-1.tsx', 'src/w70-tsx-2.tsx', 'src/w70-tsx-3.tsx', 'src/w70-tsx-4.tsx', 'src/w70-tsx-legit.tsx', 'src/w70-lastword.ts'],
+        diffText,
+      });
+      expect(report.ok).toBe(false);
+      expect(report.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w70-tsx-1.tsx', line: 1 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w70-tsx-2.tsx', line: 3 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w70-tsx-3.tsx', line: 2 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w70-tsx-4.tsx', line: 3 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w70-lastword.ts', line: 3 },
+        { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/w70-lastword.ts', line: 6 },
+      ]);
+    });
   });
 });
