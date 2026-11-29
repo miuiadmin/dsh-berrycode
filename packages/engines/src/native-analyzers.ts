@@ -4,45 +4,26 @@
  */
 import { execFile, type ExecFileOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { AnalyzerFinding, AnalyzerReport, CancelSignal } from '@berrycode/core';
 import { findArchManifestPath, runArchFitnessCheck } from './arch-fitness.js';
-import { resolveSafePath, sanitizeChildEnv } from './git-workspace.js';
+import { execHardenedGit, resolveSafePath, sanitizeChildEnv } from './git-workspace.js';
 
 export type NativeAnalyzerName = 'curia-docs' | 'tsc' | 'oxlint' | 'biome' | 'eslint' | 'ruff' | 'cargo-clippy';
 export interface AnalyzerCommandSpec { readonly name: NativeAnalyzerName; readonly command: string; readonly args: readonly string[]; }
-export interface CommandExecInput {
-  readonly command: string; readonly args: readonly string[]; readonly cwd: string;
-  readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number; readonly signal?: CancelSignal | undefined;
-}
+export interface CommandExecInput { readonly command: string; readonly args: readonly string[]; readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number; readonly signal?: CancelSignal | undefined; }
 export interface CommandExecResult { readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly aborted?: boolean; }
 export type CommandExecutor = (input: CommandExecInput) => Promise<CommandExecResult>;
 export interface DetectAnalyzersOptions { readonly hasBinary?: ((name: string) => boolean) | undefined; }
-export interface NativeAnalyzerOptions extends DetectAnalyzersOptions {
-  readonly signal?: CancelSignal | undefined;
-  readonly retiredSymbols?: readonly string[] | undefined;
-  readonly timeoutMs?: number | undefined;
-  readonly execCommand?: CommandExecutor | undefined;
-}
+export interface NativeAnalyzerOptions extends DetectAnalyzersOptions { readonly signal?: CancelSignal | undefined; readonly retiredSymbols?: readonly string[] | undefined; readonly timeoutMs?: number | undefined; readonly execCommand?: CommandExecutor | undefined; }
 
-const DEFAULT_TIMEOUT_MS = 30_000;
-const ANSI_RE = /\x1b\[[0-9;]*m/g;
-const TS_RE = /\.[cm]?tsx?$/i;
-const JS_TS_RE = /\.[cm]?[jt]sx?$/i;
-const PY_RE = /\.pyi?$/i;
-const RS_RE = /\.rs$/i;
-const BIOME_CONFIGS = ['biome.json', 'biome.jsonc'] as const;
-const ESLINT_CONFIGS = [
-  'eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts',
-  '.eslintrc', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.json', '.eslintrc.yml', '.eslintrc.yaml',
-] as const;
-const RUFF_CONFIGS = ['pyproject.toml', 'ruff.toml', '.ruff.toml'] as const;
-const CHECK_DOCS_RE = /^\[组\s*\d+\s*·\s*[^\]]+\]\s+(.+?)(?::(\d+))?\s+—\s+(.+)$/;
-const TSC_DIAG_RE = /^(.+?)\((\d+),\d+\):\s*(error|warning)\s+(TS\d+:\s*.+)$/;
-const COLON_DIAG_RE = /^([^:\s][^:]*?):(\d+)(?::\d+)?(?::|\s+-)\s+(.+)$/;
-const WARN_MSG_RE = /^(?:warning|warn)\b|\[Warning\//i;
+const DEFAULT_TIMEOUT_MS = 30_000, ANSI_RE = /\x1b\[[0-9;]*m/g, TS_RE = /\.[cm]?tsx?$/i, JS_TS_RE = /\.[cm]?[jt]sx?$/i, PY_RE = /\.pyi?$/i, RS_RE = /\.rs$/i;
+const BIOME_CONFIGS = ['biome.json', 'biome.jsonc'] as const, RUFF_CONFIGS = ['pyproject.toml', 'ruff.toml', '.ruff.toml'] as const;
+const ESLINT_CONFIGS = ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts', '.eslintrc', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.json', '.eslintrc.yml', '.eslintrc.yaml'] as const;
+const CHECK_DOCS_RE = /^\[组\s*\d+\s*·\s*[^\]]+\]\s+(.+?)(?::(\d+))?\s+—\s+(.+)$/, TSC_DIAG_RE = /^(.+?)\((\d+),\d+\):\s*(error|warning)\s+(TS\d+:\s*.+)$/;
+const COLON_DIAG_RE = /^([^:\s][^:]*?):(\d+)(?::\d+)?(?::|\s+-)\s+(.+)$/, WARN_MSG_RE = /^(?:warning|warn)\b|\[Warning\//i;
 
 const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
 const localBin = (repoRoot: string, tool: string): string => join(repoRoot, 'node_modules', '.bin', tool);
@@ -57,41 +38,63 @@ export const sanitizeEnv = sanitizeChildEnv;
 function filterSafePaths(repoRoot: string, paths: readonly string[]): { readonly rel: string; readonly abs: string }[] {
   const realRoot = resolveSafePath(repoRoot, '.').resolvedPath, out: { rel: string; abs: string }[] = [];
   for (const raw of paths) {
-    const res = resolveSafePath(repoRoot, raw);
-    if (!res.insideRepo || res.nestedSubmodule || !existsSync(res.resolvedPath)) continue;
-    const rel = normPath(relative(realRoot, res.resolvedPath));
-    if (rel && !rel.startsWith('..')) out.push({ rel, abs: res.resolvedPath });
+    const res = resolveSafePath(repoRoot, raw); if (!res.insideRepo || res.nestedSubmodule || !existsSync(res.resolvedPath)) continue;
+    const rel = normPath(relative(realRoot, res.resolvedPath)); if (rel && !rel.startsWith('..')) out.push({ rel, abs: res.resolvedPath });
   }
   return out;
 }
-
 function isBinaryOnPath(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  for (const dir of (env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
-    try { accessSync(join(dir, name), constants.X_OK); return true; } catch { /* next PATH entry */ }
-  }
+  for (const dir of (env.PATH ?? '').split(delimiter)) if (dir) try { accessSync(join(dir, name), constants.X_OK); return true; } catch { /* next */ }
   return false;
 }
-
 function toRelPath(repoRoot: string, raw: string): string {
-  const t = raw.trim();
-  if (!t) return '.';
+  const t = raw.trim(); if (!t) return '.';
   const abs = isAbsolute(t), root = abs ? resolveSafePath(repoRoot, '.').resolvedPath : resolve(repoRoot);
   return normPath(relative(root, abs ? resolveSafePath(repoRoot, t).resolvedPath : resolve(root, normPath(t))) || '.');
 }
 
-const TSC_CLEAN_CACHE = new Map<string, string>(), TSC_CFG_RE = /\.jsonc?$|^(?:pnpm-lock\.yaml|yarn\.lock|bun\.lock)$/i, DTS_RE = /\.d\.[cm]?ts$/i;
-function tscRepoDigest(realRoot: string): string | null {
-  const h = createHash('sha256'), walk = (d: string, inDist: boolean): boolean => {
+const TSC_CLEAN_CACHE = new Map<string, string>(), TSC_CFG_RE = /\.jsonc?$|(?:^|\/)(?:pnpm-lock\.yaml|yarn\.lock|bun\.lock)$/i, DTS_RE = /\.d\.[cm]?ts$/i, SKIP_SCAN = new Set(['node_modules', '.git', 'dist', 'lib', 'build', 'target']);
+async function tscRepoDigest(realRoot: string): Promise<string | null> {
+  const h = createHash('sha256'), matchPath = (rel: string, inDist: boolean): boolean => (inDist ? DTS_RE.test(rel) : JS_TS_RE.test(rel) || TSC_CFG_RE.test(rel));
+  const walk = (d: string, inDist: boolean): boolean => {
     for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       if (e.name === 'node_modules' || e.name === '.git') continue;
-      const abs = join(d, e.name), match = inDist ? DTS_RE.test(e.name) : (JS_TS_RE.test(e.name) || TSC_CFG_RE.test(e.name));
-      if (e.isSymbolicLink()) { if (match) return false; try { if (statSync(abs).isDirectory()) return false; } catch { return false; } continue; }
-      if (e.isDirectory()) { if (!walk(abs, inDist || e.name === 'dist')) return false; } else if (e.isFile() && match) h.update(relative(realRoot, abs)).update('\0').update(readFileSync(abs)).update('\0');
+      const abs = join(d, e.name), m = matchPath(e.name, inDist);
+      if (e.isSymbolicLink()) { if (m) return false; try { if (statSync(abs).isDirectory()) return false; } catch { return false; } continue; }
+      if (e.isDirectory()) { if (!walk(abs, inDist || e.name === 'dist')) return false; } else if (e.isFile() && m) h.update(relative(realRoot, abs)).update('\0').update(readFileSync(abs)).update('\0');
     }
     return true;
   };
+  if (existsSync(join(realRoot, '.git'))) {
+    const [hd, st, ls] = await Promise.all([execHardenedGit(realRoot, ['rev-parse', '--verify', 'HEAD']), execHardenedGit(realRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching']), execHardenedGit(realRoot, ['ls-files', '-s', '-z'])]);
+    if (hd.exitCode === 0 && st.exitCode === 0 && ls.exitCode === 0) {
+      for (const m of ls.stdout.matchAll(/(?:^|\0)120000 [0-9a-f]+ \d\t([^\0]+)/g)) { const rel = m[1]!, abs = join(realRoot, rel); if (matchPath(rel, /(?:^|\/)dist\//.test(rel))) return null; try { if (statSync(abs).isDirectory()) return null; } catch { return null; } }
+      h.update(hd.stdout.trim()).update('\0');
+      const toks = st.stdout.split('\0'), afterSp = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p < 0) return null; } return s.slice(p + 1); };
+      const hashFile = (rel: string): boolean => { const inDist = /(?:^|\/)dist\//.test(rel), m = matchPath(rel, inDist), abs = join(realRoot, rel); try { const s = lstatSync(abs); if (s.isSymbolicLink()) { if (m) return false; try { if (statSync(abs).isDirectory()) return false; } catch { return false; } return true; } if (s.isFile() && m) h.update(rel).update('\0').update(readFileSync(abs)).update('\0'); } catch { h.update(`D:${rel}\0`); } return true; };
+      for (let i = 0; i < toks.length; i += 1) {
+        const rec = toks[i]; if (!rec) continue;
+        if (rec.startsWith('! ')) { const p = rec.slice(2); if (/(?:^|\/)(?:node_modules|\.git)(?:\/|$)/.test(p)) continue; if (p.endsWith('/')) { const dir = join(realRoot, p.slice(0, -1)); try { if (lstatSync(dir).isSymbolicLink()) return null; } catch { continue; } if (!walk(dir, /(?:^|\/)dist\/$/.test(p))) return null; } else if (!hashFile(p)) return null; }
+        else { const p = rec.startsWith('? ') ? rec.slice(2) : rec.startsWith('1 ') ? afterSp(rec, 8) : rec.startsWith('2 ') ? (i += 1, afterSp(rec, 9)) : rec.startsWith('u ') ? afterSp(rec, 10) : null; if (p) { h.update(rec).update('\0'); if (!hashFile(p)) return null; } }
+      }
+      return h.digest('hex');
+    }
+  }
   try { return walk(realRoot, false) ? h.digest('hex') : null; } catch { return null; }
+}
+function findAllTsconfigs(repoRoot: string): string[] {
+  const found: string[] = [], realRoot = realNative(repoRoot);
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 4) return;
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      if (!e.isDirectory() || SKIP_SCAN.has(e.name)) continue;
+      const abs = join(dir, e.name), cfg = `${normPath(relative(realRoot, abs))}/tsconfig.json`;
+      if (existsSync(join(abs, '.git'))) continue;
+      if (existsSync(join(abs, 'tsconfig.json'))) { if (isSafeTsconfig(repoRoot, cfg)) found.push(cfg); } else walk(abs, depth + 1);
+    }
+  };
+  try { walk(realRoot, 1); } catch { /* ignore */ }
+  return found.sort();
 }
 
 function findNearestTsconfigs(repoRoot: string, tsPaths: readonly string[]): string[] {
@@ -111,7 +114,7 @@ export function detectNativeAnalyzers(repoRoot: string, changedPaths: readonly s
   const specs: AnalyzerCommandSpec[] = [];
   if (isSafeTsconfig(repoRoot, '.agents/tools/check-docs.mjs') && (allMode || normalized.some(isCuriaPath))) specs.push({ name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] });
   const tscBin = localBin(repoRoot, 'tsc');
-  if (existsSync(tscBin) && hasMatch(TS_RE)) for (const cfg of isSafeTsconfig(repoRoot, 'tsconfig.json') ? [''] : findNearestTsconfigs(repoRoot, normalized.filter((p) => TS_RE.test(p)))) {
+  if (existsSync(tscBin) && hasMatch(TS_RE)) for (const cfg of isSafeTsconfig(repoRoot, 'tsconfig.json') ? [''] : allMode ? findAllTsconfigs(repoRoot) : findNearestTsconfigs(repoRoot, normalized.filter((p) => TS_RE.test(p)))) {
     specs.push({ name: 'tsc', command: tscBin, args: cfg ? ['-p', cfg, '--noEmit'] : ['--noEmit'] });
   }
   const jsTsTargets = normalized.filter((p) => JS_TS_RE.test(p)), jsTsArgs = jsTsTargets.length > 0 ? jsTsTargets : ['.'];
@@ -132,81 +135,48 @@ export function detectNativeAnalyzers(repoRoot: string, changedPaths: readonly s
 export function parseAnalyzerOutput(analyzer: string, output: string, repoRoot: string): AnalyzerFinding[] {
   const findings: AnalyzerFinding[] = [];
   for (const rawLine of output.split(/\r?\n/)) {
-    const line = rawLine.replace(ANSI_RE, '').trim();
-    if (!line) continue;
+    const line = rawLine.replace(ANSI_RE, '').trim(); if (!line) continue;
     const docsMatch = CHECK_DOCS_RE.exec(line);
-    if (docsMatch?.[1] && docsMatch[3]) {
-      const lineNo = docsMatch[2] ? Number(docsMatch[2]) : undefined;
-      findings.push({ analyzer, severity: 'error', path: toRelPath(repoRoot, docsMatch[1]), ...(lineNo !== undefined ? { line: lineNo } : {}), message: docsMatch[3].trim() });
-      continue;
-    }
+    if (docsMatch?.[1] && docsMatch[3]) { const lineNo = docsMatch[2] ? Number(docsMatch[2]) : undefined; findings.push({ analyzer, severity: 'error', path: toRelPath(repoRoot, docsMatch[1]), ...(lineNo !== undefined ? { line: lineNo } : {}), message: docsMatch[3].trim() }); continue; }
     const tscMatch = TSC_DIAG_RE.exec(line);
-    if (tscMatch?.[1] && tscMatch[2] && tscMatch[4]) {
-      findings.push({ analyzer, severity: tscMatch[3] === 'warning' ? 'warn' : 'error', path: toRelPath(repoRoot, tscMatch[1]), line: Number(tscMatch[2]), message: tscMatch[4].trim() });
-      continue;
-    }
+    if (tscMatch?.[1] && tscMatch[2] && tscMatch[4]) { findings.push({ analyzer, severity: tscMatch[3] === 'warning' ? 'warn' : 'error', path: toRelPath(repoRoot, tscMatch[1]), line: Number(tscMatch[2]), message: tscMatch[4].trim() }); continue; }
     const colonMatch = COLON_DIAG_RE.exec(line);
-    if (colonMatch?.[1] && colonMatch[2] && colonMatch[3]) {
-      const msg = colonMatch[3].trim();
-      findings.push({ analyzer, severity: WARN_MSG_RE.test(msg) ? 'warn' : 'error', path: toRelPath(repoRoot, colonMatch[1]), line: Number(colonMatch[2]), message: msg });
-    }
+    if (colonMatch?.[1] && colonMatch[2] && colonMatch[3]) { const msg = colonMatch[3].trim(); findings.push({ analyzer, severity: WARN_MSG_RE.test(msg) ? 'warn' : 'error', path: toRelPath(repoRoot, colonMatch[1]), line: Number(colonMatch[2]), message: msg }); }
   }
   return findings;
 }
-
 function defaultExecCommand(input: CommandExecInput): Promise<CommandExecResult> {
   return new Promise((resolvePromise) => {
     if (input.signal?.aborted) { resolvePromise({ exitCode: 130, stdout: '', stderr: '', aborted: true }); return; }
     const bin = input.command === 'node' ? process.execPath : input.command;
-    const execOpts: ExecFileOptions = {
-      cwd: input.cwd, env: input.env, timeout: input.timeoutMs, maxBuffer: 4 * 1024 * 1024,
-      ...(input.signal instanceof AbortSignal ? { signal: input.signal } : {}),
-    };
+    const execOpts: ExecFileOptions = { cwd: input.cwd, env: input.env, timeout: input.timeoutMs, maxBuffer: 4 * 1024 * 1024, ...(input.signal instanceof AbortSignal ? { signal: input.signal } : {}) };
     execFile(bin, [...input.args], execOpts, (err, stdout, stderr) => {
       const out = String(stdout ?? ''), errOut = String(stderr ?? '');
       if (!err) { resolvePromise({ exitCode: 0, stdout: out, stderr: errOut }); return; }
-      const e = err as NodeJS.ErrnoException & { code?: number | string };
-      const aborted = Boolean(input.signal?.aborted || e.name === 'AbortError' || e.code === 'ABORT_ERR');
-      const exitCode = typeof e.code === 'number' ? e.code : 1;
-      resolvePromise({ exitCode, stdout: out, stderr: errOut || (aborted ? '' : e.message), ...(aborted ? { aborted: true } : {}) });
+      const e = err as NodeJS.ErrnoException & { code?: number | string }, aborted = Boolean(input.signal?.aborted || e.name === 'AbortError' || e.code === 'ABORT_ERR');
+      resolvePromise({ exitCode: typeof e.code === 'number' ? e.code : 1, stdout: out, stderr: errOut || (aborted ? '' : e.message), ...(aborted ? { aborted: true } : {}) });
     });
   });
 }
-
 function scanRetiredSymbols(repoRoot: string, changedPaths: readonly string[], symbols: readonly string[], signal?: CancelSignal): AnalyzerFinding[] {
-  const compiled = symbols.map((symbol) => {
-    const esc = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return { symbol, re: new RegExp(`${/^[A-Za-z0-9_$]/.test(symbol) ? '(?<![A-Za-z0-9_$])' : ''}${esc}${/[A-Za-z0-9_$]$/.test(symbol) ? '(?![A-Za-z0-9_$])' : ''}`) };
-  });
+  const compiled = symbols.map((symbol) => { const esc = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); return { symbol, re: new RegExp(`${/^[A-Za-z0-9_$]/.test(symbol) ? '(?<![A-Za-z0-9_$])' : ''}${esc}${/[A-Za-z0-9_$]$/.test(symbol) ? '(?![A-Za-z0-9_$])' : ''}`) }; });
   const findings: AnalyzerFinding[] = [];
   for (const { rel, abs } of filterSafePaths(repoRoot, changedPaths)) {
     if (signal?.aborted) break;
-    let text: string;
-    try { text = readFileSync(abs, 'utf8'); } catch { continue; }
+    let text: string; try { text = readFileSync(abs, 'utf8'); } catch { continue; }
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) for (const { symbol, re } of compiled) if (re.test(lines[i] ?? '')) findings.push({ analyzer: 'retired-refs', severity: 'error', path: rel, line: i + 1, message: `Stale reference to retired symbol "${symbol}"` });
   }
   return findings;
 }
-
-export async function runNativeAnalyzers(
-  repoRoot: string,
-  changedPaths: readonly string[],
-  optionsOrSignal?: NativeAnalyzerOptions | CancelSignal,
-): Promise<AnalyzerReport> {
-  const start = performance.now();
-  const opts: NativeAnalyzerOptions = isCancelSignal(optionsOrSignal) ? { signal: optionsOrSignal } : (optionsOrSignal ?? {});
+export async function runNativeAnalyzers(repoRoot: string, changedPaths: readonly string[], optionsOrSignal?: NativeAnalyzerOptions | CancelSignal): Promise<AnalyzerReport> {
+  const start = performance.now(), opts: NativeAnalyzerOptions = isCancelSignal(optionsOrSignal) ? { signal: optionsOrSignal } : (optionsOrSignal ?? {});
   const { signal, retiredSymbols, timeoutMs = DEFAULT_TIMEOUT_MS, execCommand = defaultExecCommand, hasBinary } = opts;
   if (signal?.aborted) return { ok: false, analyzersRun: [], durationMs: Math.round(performance.now() - start), findings: [] };
-
-  const specs = detectNativeAnalyzers(repoRoot, changedPaths, { hasBinary });
-  const env = sanitizeEnv();
-  const analyzersRun: string[] = [];
-  const findings: AnalyzerFinding[] = [];
+  const specs = detectNativeAnalyzers(repoRoot, changedPaths, { hasBinary }), env = sanitizeEnv(), analyzersRun: string[] = [], findings: AnalyzerFinding[] = [];
   let aborted = false;
-
   const useCache = opts.execCommand === undefined, realRoot = realNative(repoRoot);
-  const repoDigest = useCache && specs.some((s) => s.name === 'tsc') ? tscRepoDigest(realRoot) : null;
+  const repoDigest = useCache && specs.some((s) => s.name === 'tsc') ? await tscRepoDigest(realRoot) : null;
   const runSpec = async (spec: AnalyzerCommandSpec): Promise<readonly [string, readonly AnalyzerFinding[], boolean]> => {
     const cfg = spec.name === 'tsc' && spec.args[0] === '-p' ? (spec.args[1] ?? '') : '', cacheKey = useCache && spec.name === 'tsc' ? `${realRoot}\0${cfg}` : null, digest = cacheKey && repoDigest ? `${repoDigest}\0${cfg}` : null;
     if (cacheKey && digest && TSC_CLEAN_CACHE.get(cacheKey) === digest) return [spec.name, [], false];

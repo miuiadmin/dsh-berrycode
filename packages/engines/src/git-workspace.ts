@@ -167,32 +167,63 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
   return { ok: true, digest: h.update('INDEX_FLAGS\0').update(hidden.join('\n')).update('\0').digest('hex') };
 }
 
+async function loadSubmoduleMeta(realRoot: string): Promise<{ readonly modRoot: string; readonly byPath: ReadonlyMap<string, string> }> {
+  const [cg, gm] = await Promise.all([execHardenedGit(realRoot, ['rev-parse', '--git-common-dir']), execHardenedGit(realRoot, ['config', '--blob', 'HEAD:.gitmodules', '--null', '--get-regexp', '^submodule\\..*\\.path$'])]);
+  const commonDir = cg.exitCode === 0 && cg.stdout.trim() ? realAbs(path.resolve(realRoot, cg.stdout.trim())) : '', byPath = new Map<string, string>();
+  if (gm.exitCode === 0) for (const rec of gm.stdout.split('\0')) { const nl = rec.indexOf('\n'); if (nl > 15) byPath.set(normalizePosixPath(rec.slice(nl + 1)), rec.slice(10, nl - 5)); }
+  return { modRoot: commonDir ? path.join(commonDir, 'modules') : '', byPath };
+}
+function inspectSubmodulePtr(realRoot: string, rel: string, modRoot: string, byPath: ReadonlyMap<string, string>): { readonly modDir: string; readonly inMods: boolean; readonly okPtr: boolean } {
+  const fullPath = path.join(realRoot, rel), dotGit = path.join(fullPath, '.git'), modCand = modRoot ? realAbs(path.join(modRoot, byPath.get(rel) ?? rel)) : '';
+  const inMods = Boolean(modRoot && modCand.startsWith(`${modRoot}/`) && fs.existsSync(path.join(modCand, 'HEAD')));
+  const embedded = !inMods && (() => { try { return fs.lstatSync(fullPath).isDirectory() && fs.lstatSync(dotGit).isDirectory(); } catch { return false; } })();
+  const modDir = inMods ? modCand : embedded ? dotGit : '';
+  const okPtr = inMods ? (() => { try { if (!fs.lstatSync(fullPath).isDirectory() || !fs.lstatSync(dotGit).isFile()) return false; const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8')); return Boolean(m?.[1] && realAbs(path.resolve(fullPath, m[1].trim())) === modDir); } catch { return false; } })() : embedded;
+  return { modDir, inMods, okPtr };
+}
+
 /** 零写 .git/objects 枚举当前脏路径（status --porcelain=v2 -z --ignored=matching）。 */
-export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPathEntry[]> {
-  let res = await execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching']);
-  if (res.exitCode !== 0) res = await execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=dirty']);
+async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: readonly DirtyPathEntry[]; readonly gitlinks: ReadonlySet<string> }> {
+  const realRoot = realAbs(repoRoot);
+  let [res, lsHead] = await Promise.all([execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none']), execHardenedGit(repoRoot, ['ls-tree', '-r', '-z', 'HEAD'])]);
+  const fallback = res.exitCode !== 0;
+  if (fallback) res = await execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=dirty']);
   if (res.exitCode !== 0) throw new Error(`git status failed (${res.exitCode}): ${res.stderr.trim()}`);
   const afterSpace = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p === -1) return null; } return s.slice(p + 1); };
-  const tokens = res.stdout.split('\0'); const out: DirtyPathEntry[] = [];
+  const tokens = res.stdout.split('\0'), out: DirtyPathEntry[] = [];
   const walkIgnored = (relDir: string): void => { try { for (const e of fs.readdirSync(path.join(repoRoot, relDir), { withFileTypes: true })) { if (e.name === 'node_modules' || e.name === '.git') continue; const rel = `${relDir}${e.name}`; if (e.isDirectory()) walkIgnored(`${rel}/`); else out.push({ path: rel, untracked: true, status: '!' }); } } catch { /* ignore */ } };
   for (let i = 0; i < tokens.length; i += 1) {
-    const rec = tokens[i];
-    if (!rec) continue;
+    const rec = tokens[i]; if (!rec) continue;
     if (rec.startsWith('? ')) out.push({ path: rec.slice(2), untracked: true, status: '?' });
     else if (rec.startsWith('! ')) { const p = rec.slice(2); if (!IGNORED_CACHE_RE.test(p)) { if (p.endsWith('/')) walkIgnored(p); else out.push({ path: p, untracked: true, status: '!' }); } }
     else if (rec.startsWith('1 ')) { const p = afterSpace(rec, 8); if (p !== null) out.push({ path: p, untracked: false, status: rec.slice(2, 4) }); }
-    else if (rec.startsWith('2 ')) {
-      const dest = afterSpace(rec, 9);
-      const orig = tokens[++i];
-      if (dest !== null) {
-        out.push({ path: dest, untracked: false, status: rec.slice(2, 4) });
-        if (orig && orig !== dest) out.push({ path: orig, untracked: false, status: 'R_ORIG' });
-      }
-    } else if (rec.startsWith('u ')) { const p = afterSpace(rec, 10); if (p !== null) out.push({ path: p, untracked: false, status: rec.slice(2, 4) }); }
+    else if (rec.startsWith('2 ')) { const dest = afterSpace(rec, 9), orig = tokens[++i]; if (dest !== null) { out.push({ path: dest, untracked: false, status: rec.slice(2, 4) }); if (orig && orig !== dest) out.push({ path: orig, untracked: false, status: 'R_ORIG' }); } }
+    else if (rec.startsWith('u ')) { const p = afterSpace(rec, 10); if (p !== null) out.push({ path: p, untracked: false, status: rec.slice(2, 4) }); }
   }
-  try { const gm = fs.readFileSync(path.join(repoRoot, '.gitmodules'), 'utf8'), seen = new Set(out.map((e) => e.path)); for (const m of gm.matchAll(/^\s*path\s*=\s*(.+)$/gm)) { const sp = normalizePosixPath(m[1]!.trim()); if (sp && !seen.has(sp)) try { const fp = path.join(repoRoot, sp); if (fs.lstatSync(fp).isDirectory() && !fs.existsSync(path.join(fp, '.git')) && fs.readdirSync(fp).length > 0) out.push({ path: sp, untracked: false, status: '.M' }); } catch { /* ignore */ } } } catch { /* no .gitmodules */ }
-  return out;
+  const gitlinks = new Map<string, string>();
+  if (lsHead.exitCode === 0) for (const rec of lsHead.stdout.split('\0')) {
+    const m = /^160000 commit ([0-9a-f]{40,64})\t(.+)$/i.exec(rec);
+    const sp = m ? normalizePosixPath(m[2]!) : '';
+    if (m && sp && sp !== '.' && !sp.startsWith('..') && !path.isAbsolute(sp) && !sp.split('/').includes('..')) gitlinks.set(sp, m[1]!);
+  }
+  if (gitlinks.size > 0) {
+    const seen = new Set(out.map((e) => normalizePosixPath(e.path))), { modRoot, byPath } = await loadSubmoduleMeta(realRoot);
+    for (const [sp, oid] of gitlinks) {
+      if (seen.has(sp)) continue;
+      if (!resolveSafePath(realRoot, sp).insideRepo) { out.push({ path: sp, untracked: false, status: '.M' }); continue; }
+      const fullPath = path.join(realRoot, sp), { modDir, inMods, okPtr } = inspectSubmodulePtr(realRoot, sp, modRoot, byPath);
+      let dirty = inMods && !okPtr;
+      if (!dirty && !inMods && !okPtr) try { const st = fs.lstatSync(fullPath); dirty = !st.isDirectory() || fs.existsSync(path.join(fullPath, '.git')) || fs.readdirSync(fullPath).length > 0; } catch { dirty = true; }
+      if (!dirty && fallback && modDir) {
+        const [st, hd] = await Promise.all([execHardenedGit(fullPath, ['--git-dir', modDir, '--work-tree', fullPath, '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall']), execHardenedGit(fullPath, ['--git-dir', modDir, 'rev-parse', '--verify', 'HEAD'])]);
+        if (st.exitCode !== 0 || st.stdout.length > 0 || hd.exitCode !== 0 || hd.stdout.trim().toLowerCase() !== oid.toLowerCase()) dirty = true;
+      }
+      if (dirty) out.push({ path: sp, untracked: false, status: '.M' });
+    }
+  }
+  return { dirty: out, gitlinks: new Set(gitlinks.keys()) };
 }
+export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPathEntry[]> { return (await listDirtyInternal(repoRoot)).dirty; }
 
 const toRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
 
@@ -252,8 +283,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED', detail: postCp.ok ? 'Git control-plane digest changed during dispatch' : postCp.detail };
     }
     if (!mirror) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: 'Pre-dispatch mirror missing/evicted' };
-    const postDirty = new Map<string, DirtyPathEntry>();
-    for (const e of await listDirtyPaths(realRoot)) { const rel = toRel(realRoot, e.path); postDirty.set(rel, { ...e, path: rel }); }
+    const postDirty = new Map<string, DirtyPathEntry>(), { dirty: postList, gitlinks: headGitlinks } = await listDirtyInternal(realRoot);
+    for (const e of postList) { const rel = toRel(realRoot, e.path); postDirty.set(rel, { ...e, path: rel }); }
     const changed = new Set<string>();
     for (const [rel, e] of postDirty) {
       const pre = mirror.dirty.get(rel);
@@ -280,7 +311,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     for (const rel of changed) {
       const safe = resolveSafePath(realRoot, rel);
       if (!safe.insideRepo) { unauthorized.add(rel); details.push(`R2_ESCAPE(${rel} -> ${safe.resolvedPath})`); continue; }
-      if (safe.nestedSubmodule) { unauthorized.add(rel); details.push(`R2_NESTED_SUBMODULE(${rel})`); continue; }
+      if (safe.nestedSubmodule || headGitlinks.has(rel)) { unauthorized.add(rel); details.push(`R2_NESTED_SUBMODULE(${rel})`); continue; }
       const literalPath = path.join(realRoot, rel);
       try {
         const st = fs.lstatSync(literalPath);
@@ -328,20 +359,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         const gl = /^160000 commit ([0-9a-f]{40,64})\t/i.exec(ls)?.[1];
         if (gl) {
           clearSymAnc(rel, true);
-          const cg = await execHardenedGit(realRoot, ['rev-parse', '--git-common-dir']);
-          const commonDir = cg.exitCode === 0 && cg.stdout.trim() ? realAbs(path.resolve(realRoot, cg.stdout.trim())) : '';
-          const modRoot = commonDir ? path.join(commonDir, 'modules') : '';
-          let modName = rel;
-          const gm = await execHardenedGit(realRoot, ['config', '--blob', 'HEAD:.gitmodules', '--null', '--get-regexp', '^submodule\\..*\\.path$']);
-          if (gm.exitCode === 0) for (const rec of gm.stdout.split('\0')) { const nl = rec.indexOf('\n'); if (nl > 15 && normalizePosixPath(rec.slice(nl + 1)) === rel) { modName = rec.slice(10, nl - 5); break; } }
-          const modCand = modRoot ? realAbs(path.join(modRoot, modName)) : '', dotGit = path.join(fullPath, '.git');
-          const inMods = Boolean(modRoot && modCand.startsWith(`${modRoot}/`) && fs.existsSync(path.join(modCand, 'HEAD')));
-          const embedded = !inMods && (() => { try { return fs.lstatSync(fullPath).isDirectory() && fs.lstatSync(dotGit).isDirectory(); } catch { return false; } })();
-          const modDir = inMods ? modCand : embedded ? dotGit : '';
-          if (inMods) {
-            const okPtr = (() => { try { if (!fs.lstatSync(fullPath).isDirectory() || !fs.lstatSync(dotGit).isFile()) return false; const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8')); return Boolean(m?.[1] && realAbs(path.resolve(fullPath, m[1].trim())) === modDir); } catch { return false; } })();
-            if (!okPtr) { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(fullPath, { recursive: true }); fs.writeFileSync(dotGit, `gitdir: ${normalizePosixPath(path.relative(fullPath, modDir))}\n`); }
-          }
+          const { modRoot, byPath } = await loadSubmoduleMeta(realRoot), { modDir, inMods, okPtr } = inspectSubmodulePtr(realRoot, rel, modRoot, byPath);
+          if (inMods && !okPtr) { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(fullPath, { recursive: true }); fs.writeFileSync(path.join(fullPath, '.git'), `gitdir: ${normalizePosixPath(path.relative(fullPath, modDir))}\n`); }
           if (modDir) {
             const r = await execHardenedGit(fullPath, ['--git-dir', modDir, '--work-tree', fullPath, 'reset', '--hard', gl]);
             if (r.exitCode === 0) await execHardenedGit(fullPath, ['--git-dir', modDir, '--work-tree', fullPath, 'clean', '-fdx']);

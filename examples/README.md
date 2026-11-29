@@ -1,22 +1,22 @@
 # `dsh-berrycode` 可运行示例目录
 
-本目录收录 `dsh-berrycode` 全部 21 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
+本目录收录 `dsh-berrycode` 全部 24 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
 
 ## 快速开始
 
-在仓库根目录执行构建并一键串联运行全部 21 个示例（需 `Node >= 22.19.0`，零仓库污染）：
+在仓库根目录执行构建并一键串联运行全部 24 个示例（需 `Node >= 22.19.0`，零仓库污染）：
 
 ```bash
 pnpm run build && pnpm run demo:all
 ```
 
-如需单独运行某个示例、九大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
+如需单独运行某个示例、十二大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
 
 ```bash
 # 运行单个端到端示例（若尚未构建，脚本会自动补构所需 Bundle）
 node examples/run-demo.mjs
 
-# 单独运行九大规模化大型项目示例
+# 单独运行十二大规模化大型项目示例
 pnpm run demo:saas
 pnpm run demo:microservices
 pnpm run demo:legacy
@@ -26,12 +26,15 @@ pnpm run demo:fincore
 pnpm run demo:compiler
 pnpm run demo:k8s
 pnpm run demo:ecommerce
+pnpm run demo:game
+pnpm run demo:banking
+pnpm run demo:mega
 
 # 运行单个示例对应的 Vitest 回归套件
 pnpm vitest run evals/demo-script.test.ts
 ```
 
-## 21 个示例索引
+## 24 个示例索引
 
 下表按 [package.json](../package.json) 的 `demo:all` 执行顺序排列，每一项均附脚本相对路径、覆盖档位与架构层、核心验证能力及对应的回归测试文件：
 
@@ -58,10 +61,13 @@ pnpm vitest run evals/demo-script.test.ts
 | 19 | [run-compiler-sdk-monorepo-demo.mjs](./run-compiler-sdk-monorepo-demo.mjs) | `T3` / 全 4 插件 + 500 文件 | 500+ 文件 6 包 TypeScript 编译器与 Plugin-SDK Monorepo：冷启动 `runBuildBeforeTest`（`dist/*.d.ts`）与 `tsc` 缓存失效、`public_api` 破坏拦截、链式 Rung 5 `mutator` 与 V8 覆盖率保持、Vitest `:line` 符号链接安全及 `parallel` Worktree 集成。 | [compiler-sdk-monorepo-demo.test.ts](../evals/compiler-sdk-monorepo-demo.test.ts) |
 | 20 | [run-cloud-native-k8s-operator-demo.mjs](./run-cloud-native-k8s-operator-demo.mjs) | `T3` / 浅克隆 + 4 历史 Run | 450+ 文件云原生 Kubernetes Operator 真实 `--depth=1` 游离 `HEAD` 浅克隆：Go / Python `unittest` / TS 内置原地实跑、Terraform 与 Helm 密钥防线、单仓四轮顺序历史 Run（`completed` → `cancelled` → `aborted` → `completed`）与编译态 CLI 历史导出。 | [cloud-native-k8s-operator-demo.test.ts](../evals/cloud-native-k8s-operator-demo.test.ts) |
 | 21 | [run-realtime-ecommerce-high-churn-demo.mjs](./run-realtime-ecommerce-high-churn-demo.mjs) | `T3` / 3,000 文件 + `.tgz` | 3,000 文件 12 域高频实时电商马拉松：连续两次中段 `SIGKILL` 冷崩溃恢复与 `reuseCatalog` 回填、25 任务 5 Slice 全自动闭环（≥ 120 哈希链事件）及独立解包 `.tgz` 产物在仓外完成 Host 与 CLI 互操作。 | [realtime-ecommerce-high-churn-demo.test.ts](../evals/realtime-ecommerce-high-churn-demo.test.ts) |
+| 22 | [run-game-engine-monorepo-demo.mjs](./run-game-engine-monorepo-demo.mjs) | `T3` / 600+ 文件跨端游戏引擎 | 600+ 文件跨端游戏引擎 Monorepo（TS ECS、Rust WASM、Python 资产流水线、GLSL/WGSL 与二进制 `.wasm`/`.png`）：多文件 `apply_patch` 写前拦截与抛错字节级回滚、`runBuildBeforeTest` 冷构建 `dist/` 放行与越权 `dist/evil.js` 回滚、链式 Rung 5 `mutator` 及多语种原地实测。 | [game-engine-monorepo-demo.test.ts](../evals/game-engine-monorepo-demo.test.ts) |
+| 23 | [run-banking-compliance-multi-worktree-demo.mjs](./run-banking-compliance-multi-worktree-demo.mjs) | `T2–T3` / 800+ 文件三 Worktree | 800+ 文件金融合规 Monorepo 三路并发关联 `git worktree`（`main`、`audit/q4`、`hotfix/aml`）共享单库 `state.db`：Vitest / Go / Python 三路并行活跃 Run、按工作树隔离债项、单分支带外篡改隔离拒收且不阻断其余分支结案，以及深层子目录编译态 CLI 全命令核验。 | [banking-compliance-multi-worktree-demo.test.ts](../evals/banking-compliance-multi-worktree-demo.test.ts) |
+| 24 | [run-open-source-mega-workspace-demo.mjs](./run-open-source-mega-workspace-demo.mjs) | `T3` / 5,000 文件 20 包 + 双子模块 | 5,000 文件 20 包超大开源 Monorepo（20 份独立 `tsconfig.json`、双 `160000` Git 子模块、60 提交）：双子模块删除与篡改无损回滚、8 包并发 `tsc` 与 O(dirty) 缓存加速、20 层架构清单与 4 路预热包，以及 20 任务 4 Slice 全自动闭环与深层子目录 CLI 导出。 | [open-source-mega-workspace-demo.test.ts](../evals/open-source-mega-workspace-demo.test.ts) |
 
 ## 隔离与零污染保证
 
-所有 21 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
+所有 24 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
 
 多语言示例 [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) 会自动探测本机 `python3`、`go` 与 `cargo` 工具链：存在时执行真实命令并将 `CARGO_TARGET_DIR` 指向临时沙箱内目录，缺失时自动降级到确定性 `parseMachineReport` 校验或沙箱内隔离 `cargo` 垫片，因此无额外外部环境依赖即可在任意 `Node >= 22.19.0` 机器上稳定通过。
 

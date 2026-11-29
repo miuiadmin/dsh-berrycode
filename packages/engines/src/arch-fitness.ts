@@ -1,7 +1,9 @@
 /** Opt-in 架构适应度校验器（.berrycode/arch-manifest.yaml，Layer 1，零外部依赖）。契约见 docs/ARCHITECTURE.md §4.4 (I4)：缺省静默，存在即校验 Layer 矩阵、Canonical Owner 与 Public API。 */
+import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { globMatches, type AnalyzerFinding } from '@berrycode/core';
+import { sanitizeChildEnv } from './git-workspace.js';
 export interface ArchLayerRule { readonly name: string; readonly globs: readonly string[]; readonly forbidImports: readonly string[]; }
 export interface ArchManifest { readonly layers: readonly ArchLayerRule[]; readonly canonicalOwners: Readonly<Record<string, string>>; readonly publicApi: Readonly<Record<string, readonly string[]>>; }
 type MutableLayer = { name: string; globs: string[]; forbidImports: string[] };
@@ -21,7 +23,8 @@ const parseList = (v: string): string[] => (v.startsWith('[') && v.endsWith(']')
 const stripYaml = (line: string): string => { for (let i = 0, q = ''; i < line.length; i += 1) { const c = line[i]!; if (q) { if (c === '\\' && q === '"') i += 1; else if (c === q) { if (q === "'" && line[i + 1] === "'") i += 1; else q = ''; } } else if ((c === '"' || c === "'") && (i === 0 || /[\s[:,]/.test(line[i - 1]!))) q = c; else if (c === '#' && (i === 0 || /\s/.test(line[i - 1]!))) return line.slice(0, i).trimEnd(); } return line; };
 const toStrs = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
 const splitKV = (s: string): [string, string] | null => { const i = s.indexOf(':'); return i < 0 ? null : [unquote(s.slice(0, i)), s.slice(i + 1).trim()]; };
-const matchesForbid = (spec: string, pat: string): boolean => !pat ? false : pat.includes('*') || pat.includes('?') ? globMatches(pat, spec) || globMatches(pat.replace(/\*+/g, '**'), spec) : spec.includes(pat);
+const compileGlob = (g: string): ((p: string) => boolean) => (g.endsWith('/**') && !/[*?]/.test(g.slice(0, -3)) ? ((pre) => (p: string) => p.startsWith(pre))(g.slice(0, -2)) : (p: string) => globMatches(g, p));
+const compileForbid = (pat: string): ((spec: string) => boolean) => { if (!pat) return () => false; if (!pat.includes('*') && !pat.includes('?')) return (s) => s.includes(pat); const m = /^\*\*\/([^/*?]+)\/\*\*$/.exec(pat); if (m) { const sub = `/${m[1]}/`, pre = `${m[1]}/`; return (s) => s.includes(sub) || s.startsWith(pre); } const p2 = pat.replace(/\*+/g, '**'); return (s) => globMatches(pat, s) || globMatches(p2, s); };
 const parseNamedExports = (body: string): string[] => body.split(',').map((p) => { const c = p.replace(/^\s*type\s+/, '').trim(); return /\bas\s+([A-Za-z_$][\w$]*)$/.exec(c)?.[1] ?? /^([A-Za-z_$][\w$]*)$/.exec(c)?.[1] ?? ''; }).filter(Boolean);
 const insideRoot = (realRoot: string, p: string): string | null => { try { const r = realpathSync(p); return r === realRoot || r.startsWith(`${realRoot}${sep}`) ? r : null; } catch { return null; } };
 function stripComments(src: string): string {
@@ -123,37 +126,54 @@ function collectExports(realRoot: string, absFile: string, visited: Set<string>)
   }
   return syms;
 }
+function gitGrepCandidates(realRoot: string, hasForbids: boolean, ownerSyms: readonly string[]): string[] | null {
+  if (!existsSync(join(realRoot, '.git')) || ownerSyms.length > 64) return null;
+  const pats = [...(hasForbids ? ['import', 'require', 'from'] : []), ...ownerSyms]; if (pats.length === 0) return [];
+  const base = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotepath=false'];
+  const opts = { cwd: realRoot, env: sanitizeChildEnv(), encoding: 'utf8' as const, maxBuffer: 16 * 1024 * 1024 }, patArgs = pats.flatMap((p) => ['-e', p]), excl = ['--', ':(exclude)node_modules', ':(exclude)dist', ':(exclude)lib'], packDir = join(realRoot, '.git', 'objects', 'pack');
+  if (existsSync(packDir) && readdirSync(packDir).some((f) => f.endsWith('.pack'))) {
+    const g = spawnSync('git', [...base, 'grep', '-l', '-z', '-I', '-F', ...patArgs, 'HEAD', ...excl], opts), s = spawnSync('git', [...base, '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall'], opts);
+    if (!g.error && (g.status === 0 || g.status === 1) && !s.error && s.status === 0) {
+      const out = new Set<string>(g.stdout ? g.stdout.split('\0').filter(Boolean).map((p) => (p.startsWith('HEAD:') ? p.slice(5) : p)) : []), toks = s.stdout.split('\0');
+      const afterSp = (x: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = x.indexOf(' ', p + 1); if (p < 0) return null; } return x.slice(p + 1); };
+      for (let i = 0; i < toks.length; i += 1) { const r = toks[i]; if (!r) continue; const p = r.startsWith('? ') ? r.slice(2) : r.startsWith('1 ') ? afterSp(r, 8) : r.startsWith('2 ') ? (i += 1, afterSp(r, 9)) : r.startsWith('u ') ? afterSp(r, 10) : null; if (p) out.add(p); }
+      return [...out].sort();
+    }
+  }
+  const res = spawnSync('git', [...base, 'grep', '-l', '-z', '-I', '--untracked', '-F', ...patArgs, ...excl], opts);
+  return !res.error && (res.status === 0 || res.status === 1) ? (res.stdout ? res.stdout.split('\0').filter(Boolean).sort() : []) : null;
+}
 export function runArchFitnessCheck(repoRoot: string, changedPaths?: readonly string[]): readonly AnalyzerFinding[] {
   const manifestPath = findArchManifestPath(repoRoot); if (!manifestPath) return [];
   const realRoot = realpathSync(resolve(repoRoot)); if (!insideRoot(realRoot, manifestPath)) return [];
   const manifest = parseArchManifest(readFileSync(manifestPath, 'utf8')), targets = new Set<string>();
-  const all = !changedPaths?.length ? (() => { const o: string[] = []; collectFiles(realRoot, realRoot, o); return o.sort(); })() : [...changedPaths, ...Object.keys(manifest.publicApi)];
-  for (const raw of all) {
-    const real = insideRoot(realRoot, isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw)); if (!real) continue;
-    const rel = norm(relative(realRoot, real));
-    if (SRC_RE.test(rel) && !rel.split('/').some((seg) => SKIP_DIRS.has(seg))) targets.add(rel);
-  }
+  const compiledLayers = manifest.layers.map((l) => ({ name: l.name, globs: l.globs.map(compileGlob), forbids: l.forbidImports.map(compileForbid) }));
+  const ownerMap = new Map(Object.entries(manifest.canonicalOwners).map(([sym, owner]) => [sym, norm(owner)])), ownerSyms = [...ownerMap.keys()];
+  const ownerRe = ownerSyms.length > 0 ? new RegExp(`\\b(?:${ownerSyms.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\b`) : null;
+  const addSafe = (raw: string): void => { const real = insideRoot(realRoot, isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw)); if (!real) return; const rel = norm(relative(realRoot, real)); if (SRC_RE.test(rel) && !rel.split('/').some((seg) => SKIP_DIRS.has(seg))) targets.add(rel); };
+  if (!changedPaths?.length) {
+    const fast = gitGrepCandidates(realRoot, compiledLayers.some((l) => l.forbids.length > 0), ownerSyms);
+    if (fast !== null) { for (const rel of fast) if (SRC_RE.test(rel) && !rel.split('/').some((seg) => SKIP_DIRS.has(seg))) addSafe(rel); }
+    else { const o: string[] = []; collectFiles(realRoot, realRoot, o); for (const rel of o.sort()) targets.add(rel); }
+  } else for (const raw of [...changedPaths, ...Object.keys(manifest.publicApi)]) addSafe(raw);
   const findings: AnalyzerFinding[] = [];
   const add = (path: string, message: string, line?: number): void => { findings.push({ analyzer: 'arch-manifest', severity: 'error', path, ...(line !== undefined ? { line } : {}), message }); };
-  const ownerMap = new Map(Object.entries(manifest.canonicalOwners).map(([sym, owner]) => [sym, norm(owner)]));
-  const checkOwner = (relPath: string, sym: string, line: number): void => {
-    const owner = ownerMap.get(sym);
-    if (owner && relPath !== owner) add(relPath, `Canonical owner violation: ${sym} belongs to ${owner}`, line);
-  };
+  const checkOwner = (relPath: string, sym: string, line: number): void => { const owner = ownerMap.get(sym); if (owner && relPath !== owner) add(relPath, `Canonical owner violation: ${sym} belongs to ${owner}`, line); };
   for (const relPath of targets) {
-    let clean: string;
-    try { clean = stripComments(readFileSync(join(realRoot, relPath), 'utf8')); } catch { continue; }
-    const matched = manifest.layers.filter((l) => l.globs.some((g) => globMatches(g, relPath)));
-    for (const m of matched.length > 0 ? clean.matchAll(IMPORT_RE) : []) {
-      const spec = m[1] ?? m[2] ?? m[3] ?? m[4];
-      if (!spec) continue;
+    const matched = compiledLayers.filter((l) => l.globs.some((fn) => fn(relPath))), checkImp = matched.some((l) => l.forbids.length > 0);
+    if (!checkImp && !ownerRe) continue;
+    let raw: string; try { raw = readFileSync(join(realRoot, relPath), 'utf8'); } catch { continue; }
+    const wantImp = checkImp && (raw.includes("'") || raw.includes('"') || raw.includes('`')), wantOwn = Boolean(ownerRe?.test(raw));
+    if (!wantImp && !wantOwn) continue;
+    const clean = raw.includes('//') || raw.includes('/*') ? stripComments(raw) : raw;
+    for (const m of wantImp ? clean.matchAll(IMPORT_RE) : []) {
+      const spec = m[1] ?? m[2] ?? m[3] ?? m[4]; if (!spec) continue;
       const line = lineOf(clean, m.index ?? 0);
-      for (const l of matched) if (l.forbidImports.some((p) => matchesForbid(spec, p))) add(relPath, `Layer ${l.name} forbids import "${spec}"`, line);
+      for (const l of matched) if (l.forbids.some((fn) => fn(spec))) add(relPath, `Layer ${l.name} forbids import "${spec}"`, line);
     }
-    for (const m of clean.matchAll(DECL_EXPORT_RE)) checkOwner(relPath, (m[1] ?? m[2])!, lineOf(clean, m.index ?? 0));
-    for (const m of clean.matchAll(LOCAL_NAMED_EXPORT_RE)) {
-      const line = lineOf(clean, m.index ?? 0);
-      for (const sym of parseNamedExports(m[1] ?? '')) checkOwner(relPath, sym, line);
+    if (wantOwn) {
+      for (const m of clean.matchAll(DECL_EXPORT_RE)) checkOwner(relPath, (m[1] ?? m[2])!, lineOf(clean, m.index ?? 0));
+      for (const m of clean.matchAll(LOCAL_NAMED_EXPORT_RE)) { const line = lineOf(clean, m.index ?? 0); for (const sym of parseNamedExports(m[1] ?? '')) checkOwner(relPath, sym, line); }
     }
   }
   for (const [entry, reqs] of Object.entries(manifest.publicApi)) {

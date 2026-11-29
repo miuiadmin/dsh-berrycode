@@ -38,6 +38,7 @@ const UNITTEST_BAD_RE = /^(?:-[^-]*t|-[^-]+s|-s.+|--t|--s(?!tart-directory(?:=.+
 const GO_BAD_RE = /^--?(?:C|exec|toolexec|overlay|modfile|ldflags|gccgoflags)(?:=|$)/;
 const CARGO_BAD_RE = /^(?:-[qvr]*[Zm]|--(?:config|manifest-path)(?:=|$))/;
 const REPORT_FLAG_RE = /^--(?:output-?file(?:\.[^=]+)?|junit-?xml|test-reporter(?:-destination)?|reporters?)(?:=|$)/i;
+const VITEST_VAL_FLAG_RE = /^(?:-[tm]|--(?:test-?name-?pattern|exclude|include|project|bail|shard|mode|retry|changed|max-?concurrency|max-?workers|min-?workers|test-?timeout|hook-?timeout|teardown-?timeout))$/i;
 const GHOST_FILE_RE = /^(?:(?:\/|[A-Za-z]:\\)[^\n]*|\S+)\.[cm]?[jt]sx?$/;
 const ROOT_CONFIG_RE = /^(?:package\.json|tsconfig(?:\.[^.]+)?\.json|(?:vitest|jest)\.config\.[cm]?[jt]s|pytest\.ini|pyproject\.toml|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|\.env(?:\..+)?)$/;
 const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'] as const;
@@ -225,7 +226,7 @@ export function parseMachineReport(format: ReportFormat, content: string, lineFi
       for (const r of d.testResults) {
         const lines = format === 'vitest-json' && lineFiltered?.size && typeof r.name === 'string' ? lineFiltered.get(safeReal(r.name)) : undefined;
         let rf = 0;
-        for (const a of r.assertionResults ?? []) { if (a.status === 'passed') passed += 1; else if (a.status === 'failed') { failed += 1; rf += 1; } else if (a.status === 'pending' || a.status === 'skipped' || a.status === 'todo') { if (!(lines && a.status === 'skipped' && typeof a.duration !== 'number' && !lines.has(a.location?.line ?? -1))) skipped += 1; } }
+        for (const a of r.assertionResults ?? []) { if (a.status === 'passed') passed += 1; else if (a.status === 'failed') { failed += 1; rf += 1; } else if (a.status === 'pending' || a.status === 'skipped' || a.status === 'todo') { if (!(lines && a.status === 'skipped' && typeof a.duration !== 'number' && typeof a.location?.line === 'number' && !lines.has(a.location.line))) skipped += 1; } }
         if (rf === 0 && r.status === 'failed') suiteFailed += 1;
       }
       return { passed, failed: failed > 0 ? failed : suiteFailed > 0 ? suiteFailed : (d.success === false ? 1 : 0), skipped };
@@ -401,14 +402,17 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
   if (input.candidateTreeDigest && beforeDigest !== input.candidateTreeDigest) return mk(false, 'Candidate tree digest mismatch before verification', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_TIER_MS[input.timeoutTier];
   const buildArgv = opts.runBuildBeforeTest ? resolveBuildArgv(runCwd) : null;
+  let buildVerified = false;
   if (buildArgv) {
     const preSrc = !opts.computeTreeDigest && existsSync(join(absRoot, '.git')) ? await defaultComputeTreeDigest(input.repoRoot, true) : null;
     const b = await spawnWithGroupKill(buildArgv, { cwd: runCwd, env: sanitizeEnv(opts.env ?? process.env), timeoutMs, signal: opts.signal });
     if (b.exitCode !== 0 || b.timedOut || b.aborted) return mk(false, `Build-before-test failed: ${(b.stderr || b.stdout).trim().slice(-300)}`, b.exitCode, undefined, undefined, 'ORACLE_FAILED', classifyFailure({ exitCode: b.exitCode, stderrTail: b.stderr.slice(-4096), infraTimeout: b.timedOut }));
     const c2 = verifyTestClosureHashes(input.repoRoot, input.lockedClosureHashes, opts.knownShadowCheckDirs);
     if (!c2.ok) return mk(false, c2.detail ?? 'Closure tampered', null, undefined, undefined, 'FIREWALL_BLOCKED');
-    if (preSrc !== null && (await defaultComputeTreeDigest(input.repoRoot, true)) !== preSrc) return mk(false, 'Workspace mutated during build-before-test', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
-    beforeDigest = await digestFn(input.repoRoot);
+    if (preSrc !== null) {
+      if ((await defaultComputeTreeDigest(input.repoRoot, true)) !== preSrc) return mk(false, 'Workspace mutated during build-before-test', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
+      buildVerified = true; beforeDigest = await digestFn(input.repoRoot);
+    } else if ((await digestFn(input.repoRoot)) !== beforeDigest) return mk(false, 'Workspace mutated during build-before-test', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
   }
   const port = await allocateEphemeralPort();
   const reportDir = mkdtempSync(join(tmpdir(), 'berry-oracle-'));
@@ -418,10 +422,21 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
     const env = sanitizeEnv(opts.env ?? process.env, { PORT: String(port), BERRY_TEST_PORT: String(port), ...(v8Dir ? { NODE_V8_COVERAGE: v8Dir } : {}), ...(val.framework === 'pytest' || val.framework === 'unittest' ? { PYTHONDONTWRITEBYTECODE: '1' } : {}) });
     const proc = await spawnWithGroupKill(aug.argv, { cwd: runCwd, env, timeoutMs, signal: opts.signal });
     const afterDigest = await digestFn(input.repoRoot);
-    if ((!buildArgv && input.candidateTreeDigest && afterDigest !== input.candidateTreeDigest) || afterDigest !== beforeDigest) return mk(false, 'Workspace mutated during oracle verification (TOCTOU)', proc.exitCode, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
+    if ((!buildVerified && input.candidateTreeDigest && afterDigest !== input.candidateTreeDigest) || afterDigest !== beforeDigest) return mk(false, 'Workspace mutated during oracle verification (TOCTOU)', proc.exitCode, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
     const cov = v8Dir ? collectV8Coverage(v8Dir, input.repoRoot) : (opts.lcovPath && isFile(opts.lcovPath) ? parseLcovCoverage(readFileSync(opts.lcovPath, 'utf8'), input.repoRoot) : { coveredPaths: [], lineRate: null });
     const vitestLines = val.framework === 'vitest' ? new Map<string, Set<number>>() : undefined;
-    if (vitestLines) for (const a of input.argv.slice(1)) { const m = /^([^-].*):(\d+)(?::\d+)?$/.exec(a); if (m) { const k = safeReal(resolve(runCwd, m[1]!)); (vitestLines.get(k) ?? vitestLines.set(k, new Set()).get(k)!).add(Number(m[2])); } }
+    if (vitestLines) {
+      const vStart = input.argv.findIndex((a) => stripBin(a) === 'vitest') + 1, unfiltered: { raw: string; real: string }[] = [];
+      for (let i = Math.max(1, vStart); i < input.argv.length; i += 1) {
+        const a = input.argv[i]!;
+        if (a.startsWith('-')) { if (!a.includes('=') && VITEST_VAL_FLAG_RE.test(normFlag(a))) i += 1; continue; }
+        if (i === vStart && (a === 'run' || a === 'related')) continue;
+        const m = /^(.+):(\d+)(?::\d+)?$/.exec(a);
+        if (m) { const k = safeReal(resolve(runCwd, m[1]!)); (vitestLines.get(k) ?? vitestLines.set(k, new Set()).get(k)!).add(Number(m[2])); }
+        else unfiltered.push({ raw: normPath(a), real: safeReal(resolve(runCwd, a)) });
+      }
+      for (const k of [...vitestLines.keys()]) if (unfiltered.some((u) => k === u.real || (u.raw !== '' && (u.raw === '.' || k.includes(u.raw))))) vitestLines.delete(k);
+    }
     const parsed = parseMachineReport(aug.reportFormat, aug.reportFile && isFile(aug.reportFile) ? readFileSync(aug.reportFile, 'utf8') : aug.reportFormat === 'unittest-text' ? proc.stderr : proc.stdout, vitestLines);
     const c: MachineReportCounts = parsed ?? { passed: 0, failed: 0, skipped: 0 };
     if (proc.timedOut || proc.aborted) return mk(false, proc.timedOut ? `Timed out after ${timeoutMs}ms` : 'Oracle aborted', proc.exitCode, c, cov, 'ORACLE_FAILED', classifyFailure({ exitCode: proc.exitCode, stderrTail: proc.stderr.slice(-4096), infraTimeout: proc.timedOut }));

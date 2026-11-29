@@ -173,11 +173,11 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
     const draft = () => ({ reuseCatalog, neighborExports, coChangeHints, relevantNotes, curiaActivePointers });
     const shrink = (v: string, over: number): string => { const ls = v.split('\n'); return ls.length > 1 ? ls.slice(0, -1).join('\n') : truncateUtf8(v, Math.max(0, capsuleBytes(v) - Math.max(over, 16))); };
     for (let sz = packBytes(draft()); sz > budget; sz = packBytes(draft())) {
-      if (coChangeHints.length) coChangeHints.pop();
-      else if (neighborExports) neighborExports = shrink(neighborExports, sz - budget);
-      else if (relevantNotes.length) relevantNotes.pop();
-      else if (curiaActivePointers.length) curiaActivePointers.pop();
-      else if (reuseCatalog) reuseCatalog = shrink(reuseCatalog, sz - budget);
+      if (coChangeHints.length > 2) coChangeHints.pop(); else if (relevantNotes.length > 1) relevantNotes.pop();
+      else if (curiaActivePointers.length > 1) curiaActivePointers.pop(); else if (capsuleBytes(neighborExports) > 160) neighborExports = shrink(neighborExports, sz - budget);
+      else if (capsuleBytes(reuseCatalog) > 600) reuseCatalog = shrink(reuseCatalog, sz - budget); else if (coChangeHints.length) coChangeHints.pop();
+      else if (neighborExports) neighborExports = shrink(neighborExports, sz - budget); else if (relevantNotes.length) relevantNotes.pop();
+      else if (curiaActivePointers.length) curiaActivePointers.pop(); else if (reuseCatalog) reuseCatalog = shrink(reuseCatalog, sz - budget);
       else break;
     }
     return { ...draft(), totalBytes: packBytes(draft()) };
