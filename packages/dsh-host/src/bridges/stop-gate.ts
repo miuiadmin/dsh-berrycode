@@ -2,6 +2,7 @@
  * 关单门禁与停机兜底桥接（Layer 2：tools/pre-execute + agent/turn-stopping）。
  * 契约依据：.agents/plans/dsh-host/design.md §4、docs/ARCHITECTURE.md §4.1 & §6.1。
  */
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
   computeInvariants, transitionRun,
@@ -9,10 +10,16 @@ import {
   type RunEvent, type RunRecord, type RunSnapshot, type RunState, type WorkUnitRecord,
 } from '@berrycode/core';
 import { ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/engines';
-import { dshAgentSessionId, unwrapDshAgent, type DshAgentEventArg, type DshContext, type DshPreExecuteDecision, type DshToolExecution } from '../dsh-types.js';
+import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshAgentEventArg, type DshContext, type DshPreExecuteDecision, type DshToolExecution, type DshUserMessage } from '../dsh-types.js';
 import type { BerrycodeRuntimeState } from '../service.js';
 
 export const MAX_STOP_INTERVENTIONS = 2;
+
+async function deliverStopNotice(agent: DshAgent, text: string): Promise<void> {
+  if (!agent.session) { await (agent.inject ? agent.inject(text) : agent.steer?.(text)); return; }
+  const msg: DshUserMessage = { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'dsh-berrycode' } };
+  await (agent.steer ? agent.steer(msg) : agent.inject?.(msg));
+}
 
 interface LoadedRunData { readonly run: RunRecord | null; readonly requirements: readonly RequirementRecord[]; readonly units: readonly WorkUnitRecord[]; readonly oracles: readonly OracleRecord[]; }
 type CheckedRunLoad = { readonly ok: true; readonly data: LoadedRunData } | { readonly ok: false; readonly detail: string };
@@ -72,7 +79,7 @@ function loadCheckedRun(store: SqliteStateStore, state: BerrycodeRuntimeState, r
 export function checkGoalCompletePreExecute(exec: DshToolExecution, state: BerrycodeRuntimeState): DshPreExecuteDecision {
   try {
     if (exec?.name !== 'update_goal' || exec.arguments?.action !== 'complete' || state.ablated) return undefined;
-    const rawSessionId = exec.sessionId ?? exec.agent?.sessionId;
+    const rawSessionId = exec.sessionId ?? dshAgentSessionId(exec.agent) ?? exec.agent?.id;
     if (!rawSessionId) return undefined;
     const binding = state.sessionToRun.get(state.resolveRootSession(rawSessionId));
     const store = binding && binding.tier > 1 ? state.stores.get(binding.workspaceRoot) : undefined;
@@ -110,7 +117,7 @@ export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeSta
         state.turnStopInterventions.delete(binding.runId);
         if (state.pauseReasons.get(binding.runId) === 'CONTROL_PLANE_TAMPERED' && !tamperNotified.has(binding.runId)) {
           tamperNotified.add(binding.runId);
-          await agent.inject?.(`[BERRYCODE CONTROL_PLANE_TAMPERED] Run ${binding.runId} forced into PAUSED (${checked.detail}). Human inspection required.`);
+          await deliverStopNotice(agent, `[BERRYCODE CONTROL_PLANE_TAMPERED] Run ${binding.runId} forced into PAUSED (${checked.detail}). Human inspection required.`);
         }
         return;
       }
@@ -123,11 +130,11 @@ export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeSta
       const inv = computeInvariants(buildSnapshot({ ...checked.data, run }));
       const gapHint = inv.uncoveredReqIds.length > 0 ? ` Uncovered requirements: ${inv.uncoveredReqIds.join(', ')}.` : '';
       if (count < MAX_STOP_INTERVENTIONS) {
-        await agent.inject?.(`[BERRYCODE STOP_GATE ${count}/${MAX_STOP_INTERVENTIONS}] Run ${run.runId} is still in ${run.state}.${gapHint} Finish remaining work and close via berry_step(close) before stopping.`);
+        await deliverStopNotice(agent, `[BERRYCODE STOP_GATE ${count}/${MAX_STOP_INTERVENTIONS}] Run ${run.runId} is still in ${run.state}.${gapHint} Finish remaining work and close via berry_step(close) before stopping.`);
         return;
       }
       transitionRunToPaused(store, state, run.runId, 'UNCLOSED_RUN_STALL', { interventions: count, previousState: run.state });
-      await agent.inject?.(`[BERRYCODE UNCLOSED_RUN_STALL] Run ${run.runId} forced into PAUSED after ${count}/${MAX_STOP_INTERVENTIONS} unclosed turn-stop attempts (was ${run.state}).${gapHint} Human action required: run /berry status, /berry resume, or /berry abort.`);
+      await deliverStopNotice(agent, `[BERRYCODE UNCLOSED_RUN_STALL] Run ${run.runId} forced into PAUSED after ${count}/${MAX_STOP_INTERVENTIONS} unclosed turn-stop attempts (was ${run.state}).${gapHint} Human action required: run /berry status, /berry resume, or /berry abort.`);
     } catch { /* zero-throw contract */ }
   });
   return () => {

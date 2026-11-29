@@ -12,7 +12,7 @@ import {
 } from '@berrycode/core';
 import { ControlPlaneTamperedError, resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
 import { isWeakSandbox } from '../capabilities.js';
-import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshDisposable, type DshPreExecuteDecision, type DshToolExecution, type DshToolGuardDecision, type DshToolResult } from '../dsh-types.js';
+import { dshAgentParentId, dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshDisposable, type DshPreExecuteDecision, type DshToolExecution, type DshToolGuardDecision, type DshToolResult } from '../dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from '../service.js';
 
 export const READ_ONLY_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
@@ -101,7 +101,7 @@ function extractShellArgv(exec: DshToolExecution): readonly string[] {
   return cmd ? [exec.name === 'pwsh' ? 'pwsh' : 'bash', '-c', cmd] : [];
 }
 function resolveBinding(state: BerrycodeRuntimeState, exec: DshToolExecution): SessionRunBinding | undefined {
-  for (const id of [exec.sessionId, exec.agent?.sessionId, exec.agent?.id, exec.agent?.parentId]) {
+  for (const id of [exec.sessionId, dshAgentSessionId(exec.agent), exec.agent?.id, dshAgentParentId(exec.agent)]) {
     if (id) { const b = state.sessionToRun.get(state.resolveRootSession(id)); if (b) return b; }
   }
   return undefined;
@@ -166,7 +166,7 @@ function loadActiveRunPolicy(deps: FirewallBridgeDeps, exec: DshToolExecution): 
 function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   const out = (decision: DshToolGuardDecision, activePolicy: ActiveRunPolicy | null = null, resolvedPaths: readonly string[] = []) => ({ decision, activePolicy, resolvedPaths });
   if (deps.state.ablated) return out(undefined);
-  const childPolicy = (exec.agent?.id ? deps.state.childPolicies.get(exec.agent.id) : undefined) ?? (exec.sessionId ? deps.state.childPolicies.get(exec.sessionId) : undefined);
+  const execSid = exec.sessionId ?? dshAgentSessionId(exec.agent), childPolicy = (exec.agent?.id ? deps.state.childPolicies.get(exec.agent.id) : undefined) ?? (execSid ? deps.state.childPolicies.get(execSid) : undefined);
   if (childPolicy === 'readonly' && !READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return out(block(`Read-only subagent cannot invoke tool "${exec.name}"`, 'FIREWALL_BLOCKED', { tool: exec.name, policy: 'readonly' }));
   const activePolicy = loadActiveRunPolicy(deps, exec);
   if (activePolicy?.tampered && !READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return out(block(activePolicy.tampered, 'CONTROL_PLANE_TAMPERED', { tool: exec.name }), activePolicy);
@@ -280,10 +280,11 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
   return postErr ? { isError: true, content: result?.isError && typeof result.content === 'string' ? `${postErr}\n${result.content}` : postErr } : (result as DshToolResult);
 }
 function resolveChildRootSession(ctx: DshContext, state: BerrycodeRuntimeState, child: DshAgent): string | null {
-  if (!child.parentId) return null;
-  const direct = state.resolveRootSession(child.parentId);
+  const parentId = dshAgentParentId(child);
+  if (!parentId) return null;
+  const direct = state.resolveRootSession(parentId);
   if (state.sessionToRun.has(direct)) return direct;
-  const parentSession = (ctx.agents ?? ctx.get?.('agents'))?.get?.(child.parentId)?.sessionId;
+  const parentSession = dshAgentSessionId((ctx.agents ?? ctx.get?.('agents'))?.get?.(parentId));
   return parentSession && state.sessionToRun.has(state.resolveRootSession(parentSession)) ? state.resolveRootSession(parentSession) : null;
 }
 export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBridgeDeps): FirewallPostExecHandle {
@@ -299,11 +300,11 @@ export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBrid
     if (!child) return;
     const rootSession = resolveChildRootSession(ctx, wiredDeps.state, child);
     if (!rootSession) return;
-    const childSid = dshAgentSessionId(child);
+    const childSid = dshAgentSessionId(child), parentId = dshAgentParentId(child);
     wiredDeps.state.childToRootSession.set(child.id, rootSession);
     if (childSid) { wiredDeps.state.childAgentToSession.set(child.id, childSid); if (childSid !== child.id) wiredDeps.state.childToRootSession.set(childSid, rootSession); }
     const existing = wiredDeps.state.childPolicies.get(child.id) ?? (childSid ? wiredDeps.state.childPolicies.get(childSid) : undefined);
-    const inherited = existing ?? (child.parentId && wiredDeps.state.childPolicies.get(child.parentId) === 'readonly' ? 'readonly' : 'r1_r4');
+    const inherited = existing ?? (parentId && wiredDeps.state.childPolicies.get(parentId) === 'readonly' ? 'readonly' : 'r1_r4');
     wiredDeps.state.childPolicies.set(child.id, inherited);
     if (childSid && childSid !== child.id) wiredDeps.state.childPolicies.set(childSid, inherited);
     const childTools = child.ctx?.tools ?? child.ctx?.get?.('tools');

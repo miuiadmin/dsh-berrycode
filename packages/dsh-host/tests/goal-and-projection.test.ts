@@ -535,4 +535,46 @@ describe('session projection bridge', () => {
     expect(innerDisposers[1]).toHaveBeenCalledTimes(1);
     expect(outerDispose).toHaveBeenCalledTimes(1);
   });
+
+  it('V011-P0-01/02: registers stateSchema & wire.viewSchema, resolves agents.get(id).session, uses appendPluginRecord with plugin: namespace, and matches both apply event types', async () => {
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+    let captured: Record<string, unknown> | undefined;
+    const rawAppend = vi.fn();
+    const liveSess = { id: 'sess-real', append: rawAppend };
+    const ctx = {
+      agents: { get: (id: string) => (id === 'sess-real' ? { id: 'sess-real', session: liveSess } : undefined), list: () => [] },
+      sessionProjections: { register: async (spec: Record<string, unknown>) => { captured = spec; return { dispose: () => {} }; } },
+      get: (name: string) => (name === 'agents' ? ctx.agents : name === 'sessionProjections' ? ctx.sessionProjections : undefined),
+      inject: (_deps: readonly string[], cb: (c: DshContext) => void | Promise<void>) => { void cb(ctx as unknown as DshContext); return () => {}; },
+    } as unknown as DshContext;
+
+    attachSessionProjection(ctx, service, state);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const stateSchema = captured?.stateSchema as { parse: (v: unknown) => unknown } | undefined;
+    const wire = captured?.wire as { view: (v: unknown) => unknown; viewSchema?: { parse: (v: unknown) => unknown } } | undefined;
+    const applyFn = captured?.apply as ((prev: unknown, ev: { type?: string; data?: unknown }) => unknown) | undefined;
+    expect(typeof stateSchema?.parse).toBe('function');
+    expect(typeof wire?.viewSchema?.parse).toBe('function');
+
+    const summary: RunProjectionSummary = {
+      runId: 'r-real', tier: 3, state: 'EXECUTING', outcome: null, objectiveRevision: 1,
+      workspaceTreeEpoch: 0, activeUnitId: 'U-1', provenReqs: 0, totalReqs: 1, staleOracles: 0, pauseReason: null, assessDue: false,
+    };
+    expect(stateSchema!.parse(null)).toBeNull();
+    expect(stateSchema!.parse(summary)).toEqual(summary);
+    expect(wire!.viewSchema!.parse(summary)).toEqual(summary);
+    expect(() => stateSchema!.parse(123)).toThrow(TypeError);
+    expect(() => wire!.viewSchema!.parse({})).toThrow(TypeError);
+    expect(applyFn!(null, { type: 'plugin:dsh-berrycode/projection', data: summary })).toEqual(summary);
+    expect(applyFn!(null, { type: 'berrycode/projection', data: summary })).toEqual(summary);
+
+    const writer = vi.fn();
+    expect(await emitProjectionUpdate(ctx, 'sess-real', summary, writer)).toBe(true);
+    expect(writer).toHaveBeenCalledWith(liveSess, 'plugin:dsh-berrycode/projection', summary);
+    expect(rawAppend).not.toHaveBeenCalled();
+  });
 });

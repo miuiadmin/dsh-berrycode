@@ -558,4 +558,43 @@ describe('stop-gate bridge (update_goal pre-execute & agent/turn-stopping)', () 
     expect(sentinelSpy).not.toHaveBeenCalled();
     expect(txSpy).not.toHaveBeenCalled();
   });
+
+  it('V011-P0-03/04: resolves nested agent.session.id in checkGoalCompletePreExecute and sends valid UserMessage via steer/inject on real DSH agents', async () => {
+    const state = createState();
+    const host = createMockHost();
+    attachStopGateBridge(host.ctx, state);
+    seedRun(state, { runId: 'run-rc5-sg', sessionId: 'sess-rc5-sg', workspaceRoot: '/tmp/ws-rc5-sg', tier: 3, runState: 'EXECUTING' });
+
+    const steer = vi.fn();
+    const inject = vi.fn();
+    const realAgent: DshAgent = { id: 'sess-rc5-sg', session: { id: 'sess-rc5-sg' }, steer, inject };
+
+    // V011-P0-03: no exec.sessionId and no agent.sessionId -> resolves via dshAgentSessionId(exec.agent) / agent.id
+    const dec = checkGoalCompletePreExecute({ token: 't-rc5', name: 'update_goal', arguments: { action: 'complete' }, agent: realAgent }, state);
+    expect(dec?.kind).toBe('deny');
+    expect(dec?.info).toMatchObject({ code: 'ULTRACODE_ASSESSMENT_REQUIRED', runId: 'run-rc5-sg' });
+
+    // Also resolves via agent.id fallback when neither sessionId nor session.id is set
+    const idOnlyDec = checkGoalCompletePreExecute({ token: 't-id', name: 'update_goal', arguments: { action: 'complete' }, agent: { id: 'sess-rc5-sg' } }, state);
+    expect(idOnlyDec?.kind).toBe('deny');
+
+    // V011-P0-04: real DSH agent (agent.session present) receives valid UserMessage via steer (or inject when steer absent)
+    await host.fireTurnStopping(realAgent);
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(inject).not.toHaveBeenCalled();
+    const msg = steer.mock.calls[0]?.[0] as { id?: string; role?: string; content?: Array<{ type: string; text: string }>; source?: { kind: string } };
+    expect(typeof msg.id).toBe('string');
+    expect(msg.role).toBe('user');
+    expect(msg.source).toEqual({ kind: 'dsh-berrycode' });
+    expect(msg.content?.[0]?.type).toBe('text');
+    expect(msg.content?.[0]?.text).toContain('[BERRYCODE STOP_GATE 1/2]');
+
+    // Second intervention on real DSH agent with inject-only still sends UserMessage (never bare string)
+    await host.fireTurnStopping({ id: 'sess-rc5-sg', session: { id: 'sess-rc5-sg' }, inject });
+    expect(inject).toHaveBeenCalledTimes(1);
+    const msg2 = inject.mock.calls[0]?.[0] as { role?: string; content?: Array<{ type: string; text: string }>; source?: { kind: string } };
+    expect(msg2.role).toBe('user');
+    expect(msg2.source).toEqual({ kind: 'dsh-berrycode' });
+    expect(msg2.content?.[0]?.text).toContain('[BERRYCODE UNCLOSED_RUN_STALL]');
+  });
 });

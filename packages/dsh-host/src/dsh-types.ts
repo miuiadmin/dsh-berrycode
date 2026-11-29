@@ -6,17 +6,19 @@ export interface DshPluginConfig {
   readonly verboseCapsule?: boolean; readonly economyMechanical?: boolean; readonly maxRemediationRounds?: number;
   readonly periodicAssessInterval?: number; readonly dshHome?: string; readonly ablated?: boolean; readonly runAnalyzers?: boolean;
 }
+export interface DshUserMessage { readonly id: string; readonly role: 'user'; readonly content: readonly { readonly type: 'text'; readonly text: string }[]; readonly source: { readonly kind: string }; }
 export interface DshAgent {
   readonly id: string; readonly sessionId?: string; readonly parentId?: string | null; readonly workspaceRoot?: string; readonly cwd?: string;
-  readonly session?: { readonly id?: string; readonly cwd?: string; readonly header?: { readonly cwd?: string }; readonly append?: (type: string, data: unknown) => unknown };
+  readonly session?: { readonly id?: string; readonly cwd?: string; readonly header?: { readonly cwd?: string; readonly parentSession?: string }; readonly append?: (type: string, data: unknown) => unknown };
   readonly provider?: string; readonly model?: string; readonly sandboxMode?: string;
-  inject?: (message: string) => void | Promise<void>;
+  inject?(message: string | DshUserMessage): void | Promise<void>; steer?(message: string | DshUserMessage): void | Promise<void>;
   followup?: (message: string) => void | Promise<void>;
   readonly ctx?: DshContext;
 }
 export type DshAgentEventArg = DshAgent | { readonly agent?: DshAgent };
 export const unwrapDshAgent = (v: unknown): DshAgent | undefined => (v && typeof v === 'object' ? ('agent' in v && (v as { agent?: unknown }).agent && typeof (v as { agent?: unknown }).agent === 'object' ? ((v as { agent: DshAgent }).agent) : (v as DshAgent)) : undefined);
 export const dshAgentSessionId = (a: DshAgent | undefined): string | undefined => a?.sessionId ?? a?.session?.id;
+export const dshAgentParentId = (a: DshAgent | undefined): string | undefined => a?.parentId ?? a?.session?.header?.parentSession;
 export interface DshToolExecution { readonly token: string; readonly name: string; readonly arguments: Record<string, unknown>; readonly agent?: DshAgent; readonly sessionId?: string; readonly cwd?: string; }
 export interface DshToolResult { readonly content?: unknown; readonly isError?: boolean; readonly error?: unknown; }
 export type DshPreExecuteDecision = { readonly kind: 'deny'; readonly reason: string; readonly info?: Record<string, unknown> } | undefined;

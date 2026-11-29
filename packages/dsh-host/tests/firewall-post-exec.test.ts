@@ -654,4 +654,48 @@ describe('attachFirewallPostExecBridge and agent/created subagent guard inherita
     expect(host.preExec).toHaveLength(0);
     expect(host.execWrappers).toHaveLength(0);
   });
+
+  it('V011-P0-05: resolves subagent parent lineage via session.header.parentSession, inherits readonly, installs child guard, and binds real DSH ToolExecution', async () => {
+    const { repoRoot, sessionId, state, deps } = setupActiveRun();
+    const host = createMockHostCtx();
+    const handle = attachFirewallPostExecBridge(host.ctx, deps);
+
+    // Parent agent in registry has NO .sessionId, only .session.id (real DSH 0.2.2-rc.5)
+    const rootAgent: DshAgent = { id: 'root-agent-id', session: { id: sessionId, header: { cwd: repoRoot } } };
+    host.agentsMap.set(rootAgent.id, rootAgent);
+
+    // Child created via real DSH subagent: NO .parentId, only session.header.parentSession (pointing to root agent id)
+    const childGuards: Array<(e: DshToolExecution) => DshToolGuardDecision> = [];
+    const child: DshAgent = {
+      id: 'rc5-child-1',
+      session: { id: 'rc5-child-sess-1', header: { cwd: repoRoot, parentSession: rootAgent.id } },
+      ctx: { tools: { guard: (fn: (e: DshToolExecution) => DshToolGuardDecision) => { childGuards.push(fn); return undefined; } } } as unknown as DshContext,
+    };
+    await host.agentCreated[0]!(child);
+    expect(state.childToRootSession.get('rc5-child-1')).toBe(sessionId);
+    expect(state.childToRootSession.get('rc5-child-sess-1')).toBe(sessionId);
+    expect(state.childPolicies.get('rc5-child-1')).toBe('r1_r4');
+    expect(childGuards).toHaveLength(1);
+    expect(childGuards[0]!({ token: 'rc5-lock', name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, cwd: repoRoot })?.reason).toContain('R4_LOCKED_TEST');
+
+    // Grandchild inherits readonly via session.header.parentSession
+    state.childPolicies.set('rc5-child-sess-1', 'readonly');
+    const grandchild: DshAgent = {
+      id: 'rc5-grandchild-1',
+      session: { id: 'rc5-grandchild-sess-1', header: { cwd: repoRoot, parentSession: 'rc5-child-sess-1' } },
+    };
+    await host.agentCreated[0]!(grandchild);
+    expect(state.childPolicies.get('rc5-grandchild-1')).toBe('readonly');
+    expect(state.childPolicies.get('rc5-grandchild-sess-1')).toBe('readonly');
+
+    // resolveBinding resolves active run policy when ToolExecution carries ONLY agent.session.id / session.header.parentSession
+    const preDec = await evaluateToolPreExecute(
+      { token: 'rc5-pre', name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, agent: { id: 'unregistered-child', session: { id: 'unregistered-sess', header: { parentSession: sessionId } } }, cwd: repoRoot },
+      deps,
+    );
+    expect(preDec?.kind).toBe('deny');
+    expect(preDec?.reason).toContain('R4_LOCKED_TEST');
+
+    handle.dispose();
+  });
 });

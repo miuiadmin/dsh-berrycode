@@ -437,6 +437,7 @@ describe('Repository Hygiene, Dual Tarball Publishability & Secret Audit', () =>
       for (const required of [
         'package.json',
         'cordis.patch.yml',
+        'screenshots.json',
         'lib/index.js',
         'lib/client.js',
         ...EXPECTED_SKILLS.map((skill) => `skills/${skill}/SKILL.md`),
@@ -453,6 +454,7 @@ describe('Repository Hygiene, Dual Tarball Publishability & Secret Audit', () =>
         (p) =>
           p !== 'package.json' &&
           p !== 'cordis.patch.yml' &&
+          p !== 'screenshots.json' &&
           !p.startsWith('lib/') &&
           !p.startsWith('skills/'),
       );

@@ -7,23 +7,38 @@ import type { DshContext, DshDisposable, DshPluginConfig } from './dsh-types.js'
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from './service.js';
 
 export const BERRYCODE_PROJECTION_ID = 'dsh-berrycode' as const;
+export const BERRYCODE_PROJECTION_EVENT_TYPE = 'plugin:dsh-berrycode/projection' as const;
+const DSH_SESSION_MODULE = '@deepseek-ai/dsh-session';
+type ProjectionSchema = { readonly parse: (v: unknown) => Readonly<RunProjectionSummary> | null };
+type AppendPluginRecordFn = (session: unknown, type: string, data: Readonly<RunProjectionSummary> | null) => Promise<void> | void;
+const PROJECTION_SCHEMA: ProjectionSchema = {
+  parse(v) {
+    if (v === null) return null;
+    const r = typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+    if (!r || typeof r.runId !== 'string' || typeof r.tier !== 'number' || typeof r.state !== 'string') throw new TypeError('Invalid dsh-berrycode projection');
+    return v as Readonly<RunProjectionSummary>;
+  },
+};
+let cachedAppendPluginRecord: AppendPluginRecordFn | null | undefined;
+async function loadAppendPluginRecord(): Promise<AppendPluginRecordFn | null> {
+  if (cachedAppendPluginRecord !== undefined) return cachedAppendPluginRecord;
+  try { const mod = (await import(String(DSH_SESSION_MODULE))) as { readonly appendPluginRecord?: unknown }; cachedAppendPluginRecord = typeof mod?.appendPluginRecord === 'function' ? (mod.appendPluginRecord as AppendPluginRecordFn) : null; }
+  catch { cachedAppendPluginRecord = null; }
+  return cachedAppendPluginRecord;
+}
 
 interface SessionProjectionsRuntime {
   readonly register?: (spec: {
-    readonly id: string; readonly name?: string; readonly key?: string; readonly stateVersion?: number;
+    readonly id: string; readonly name?: string; readonly key?: string; readonly stateVersion?: number; readonly stateSchema?: ProjectionSchema;
     readonly init?: () => Readonly<RunProjectionSummary> | null;
     readonly apply?: (prev: Readonly<RunProjectionSummary> | null, ev: { readonly type?: string; readonly data?: Readonly<RunProjectionSummary> | null }) => Readonly<RunProjectionSummary> | null;
-    readonly wire?: { readonly view: (s: Readonly<RunProjectionSummary> | null) => Readonly<RunProjectionSummary> | null; readonly summary?: boolean };
+    readonly wire?: { readonly view: (s: Readonly<RunProjectionSummary> | null) => Readonly<RunProjectionSummary> | null; readonly viewSchema?: ProjectionSchema; readonly summary?: boolean };
     readonly project: (session: unknown) => Readonly<RunProjectionSummary> | null;
   }) => Promise<DshDisposable | { readonly dispose?: () => void | Promise<void> }> | DshDisposable | { readonly dispose?: () => void | Promise<void> };
   readonly appendPluginRecord?: (session: unknown, kind: string, payload: Readonly<RunProjectionSummary> | null) => Promise<void> | void;
 }
-
 const safeDispose = (fn: DshDisposable): void => { if (typeof fn === 'function') { try { fn(); } catch { /* ignore */ } } };
-
-function getProjectionsService(ctx: DshContext): SessionProjectionsRuntime | undefined {
-  return ctx.get?.<SessionProjectionsRuntime>('sessionProjections') ?? (ctx.sessionProjections as unknown as SessionProjectionsRuntime | undefined);
-}
+const getProjectionsService = (ctx: DshContext): SessionProjectionsRuntime | undefined => ctx.get?.<SessionProjectionsRuntime>('sessionProjections') ?? (ctx.sessionProjections as unknown as SessionProjectionsRuntime | undefined);
 
 function resolveSessionId(session: unknown): string | null {
   if (typeof session === 'string' && session.length > 0) return session;
@@ -78,10 +93,10 @@ export function attachSessionProjection(
     if (!svc?.register) return;
     try {
       const d = await svc.register({
-        id: BERRYCODE_PROJECTION_ID, name: BERRYCODE_PROJECTION_ID, key: BERRYCODE_PROJECTION_ID, stateVersion: 1,
+        id: BERRYCODE_PROJECTION_ID, name: BERRYCODE_PROJECTION_ID, key: BERRYCODE_PROJECTION_ID, stateVersion: 1, stateSchema: PROJECTION_SCHEMA,
         init: () => null,
-        apply: (prev, ev) => (ev?.type === 'berrycode/projection' ? (ev.data ?? null) : prev),
-        wire: { view: (s) => s, summary: true },
+        apply: (prev, ev) => (ev?.type === BERRYCODE_PROJECTION_EVENT_TYPE || ev?.type === 'berrycode/projection' ? (ev.data ?? null) : prev),
+        wire: { view: (s) => s, viewSchema: PROJECTION_SCHEMA, summary: true },
         project: (session) => projectActiveRun(session, service, state, config),
       });
       const disposeFn = typeof d === 'function' ? d : (typeof d?.dispose === 'function' ? () => { try { void Promise.resolve(d.dispose?.()).catch(() => {}); } catch { /* ignore */ } } : undefined);
@@ -91,15 +106,13 @@ export function attachSessionProjection(
   return () => { disposed = true; const prev = innerDispose; innerDispose = undefined; safeDispose(prev); safeDispose(outerDispose); };
 }
 
-/** 经原生 `sessionProjections.appendPluginRecord` 或 `session.append` 推送投影更新；Headless 缺失时静默无操作。 */
-export async function emitProjectionUpdate(ctx: DshContext, sessionId: string, summary: Readonly<RunProjectionSummary> | null): Promise<boolean> {
+/** 经原生 `sessionProjections.appendPluginRecord` 或 `@deepseek-ai/dsh-session` 的 `appendPluginRecord` 推送投影更新；Headless 缺失时静默无操作。 */
+export async function emitProjectionUpdate(ctx: DshContext, sessionId: string, summary: Readonly<RunProjectionSummary> | null, appendRecord?: AppendPluginRecordFn): Promise<boolean> {
   const svc = getProjectionsService(ctx);
-  if (svc?.appendPluginRecord) {
-    try { await svc.appendPluginRecord(sessionId, BERRYCODE_PROJECTION_ID, summary); return true; } catch { return false; }
-  }
-  const sess = (ctx.agents ?? ctx.get?.('agents'))?.bySession?.(sessionId)?.session;
-  if (typeof sess?.append === 'function') {
-    try { await sess.append('berrycode/projection', summary); return true; } catch { return false; }
-  }
+  if (svc?.appendPluginRecord) { try { await svc.appendPluginRecord(sessionId, BERRYCODE_PROJECTION_ID, summary); return true; } catch { return false; } }
+  const agents = ctx.agents ?? ctx.get?.('agents');
+  const sess = (agents?.bySession?.(sessionId) ?? agents?.get?.(sessionId))?.session;
+  const writer = appendRecord ?? (sess ? await loadAppendPluginRecord() : null);
+  if (sess && writer) { try { await writer(sess, BERRYCODE_PROJECTION_EVENT_TYPE, summary); return true; } catch { return false; } }
   return false;
 }

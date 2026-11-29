@@ -35,7 +35,8 @@
   "files": [
     "lib/",
     "skills/",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "screenshots.json"
   ],
   "dsh": {
     "bundle": {
