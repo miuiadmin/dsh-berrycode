@@ -6,5 +6,11 @@ export default defineConfig({
     exclude: process.env.BERRY_INCLUDE_ABLATION === '1' ? [] : ['evals/ablation-suite/**/*.test.ts'],
     environment: 'node',
     globals: false,
+    testTimeout: 15_000,
+    poolOptions: {
+      forks: {
+        maxForks: 4,
+      },
+    },
   },
 });

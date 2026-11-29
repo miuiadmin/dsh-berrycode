@@ -63,8 +63,8 @@ Version: 1.1.0
 - [x] `context-prewarmer.ts` 与 `flight-exporter.ts` 单测覆盖 L1 复用目录 ≤1.2KB、预热包 ≤2.2KB、Curia 取代链与 opt-in `.berrycode/specs/*.md` 解析及 `writeCuriaDir`（CLI `--curia`）通过 `check-docs.mjs --strict`
 - [x] `selftest.ts` 独立子进程 12 腿全绿，故意破坏任一守卫逻辑时自检必报红
 
-> Verified: 2026-11-29 · ee52154 · 5/5 · tests 136
-> Quality reviewed: lead agent 经 Wave 15–22 对抗加固复审 packages/engines/src/*：11 模块（含 index.ts 共 12 文件）合计 2,620 LOC ≤ 2,950 LOC，提供零 SQLite 子路径导出、线性时间 stripYaml 与 Racy-Git/符号链接祖先/子模块安全恢复，136 条单测与 12 腿自检全绿 · 2026-11-29
+> Verified: 2026-11-29 · 5bd7abd · 5/5 · tests 141
+> Quality reviewed: lead agent 经 Wave 15–27 对抗加固与 Wave 27 二次零缺陷收敛认证（certifiedClean: true）复审 packages/engines/src/*：11 模块（含 index.ts 共 12 文件）合计 2,621 LOC ≤ 2,950 LOC，提供零 SQLite 子路径导出、线性时间 stripYaml、OAuth2/HTTPOAUTH Diff-Guard 守卫与 Racy-Git/符号链接祖先/子模块安全恢复，141 条单测与 12 腿自检全绿 · 2026-11-29
 
 ## 适用边界
 

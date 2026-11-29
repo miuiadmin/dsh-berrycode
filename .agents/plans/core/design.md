@@ -119,8 +119,8 @@ export interface LedgerNote {
 - [x] `classifier.ts` 与 `model-router.ts` 单测覆盖 T0/T1 0 B、`activeRunTier` 单向锁定、默认 ≤ 260 B 微胶囊、camelCase 高危路径拆分/R2 锁 `frontier` 及单模型 `inherit`
 - [x] `firewall.ts` 单测覆盖 R1 凭据禁区、`~` 展开、Shell 包装器递归剥离（含 `env -S`）、`git update-index --skip-worktree` 阻断、R4 传递闭包/硬链接与 3 桶 Flaky 分诊硬帽
 
-> Verified: 2026-11-29 · ee52154 · 5/5 · tests 549
-> Quality reviewed: lead agent 经 Wave 15–22 对抗加固复审 packages/core/src/*（1,643 LOC ≤ 1,900 LOC，线性时间 DP globMatches、单遍扫描 hasPipeToShell 与 POSIX/ANSI-C Shell 解析闭合 Wave 20–22 审计绕过项，严格通过 AST 边界门禁与 549 条离线单测）· 2026-11-29
+> Verified: 2026-11-29 · 5bd7abd · 5/5 · tests 587
+> Quality reviewed: lead agent 经 Wave 15–27 对抗加固与 Wave 27 二次零缺陷收敛认证（certifiedClean: true）复审 packages/core/src/*（1,639 LOC ≤ 1,900 LOC，统一单遍线性 O(N) scan(pre) 扫描、线性时间 DP globMatches 与 POSIX sh 双括号/反引号双语方言闸门闭合全部审计绕过项，严格通过 AST 边界门禁与 587 条离线单测）· 2026-11-29
 
 ## 适用边界
 
