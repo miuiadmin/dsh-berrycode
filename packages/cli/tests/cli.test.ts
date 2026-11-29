@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -331,8 +331,9 @@ describe('@berrycode/cli runCli', () => {
     expect(checkProc.stderr).not.toContain('ExperimentalWarning');
     expect(checkProc.stderr).toBe('');
 
-    // Runtime hook proof: --help, check, and rollback succeed even when node:sqlite resolution throws
+    // Runtime hook proof: --help, check (tracked + untracked), and rollback succeed even when node:sqlite resolution throws
     writeFileSync(join(repoDir, 'src/clean.ts'), 'export const ok = 2;\n', 'utf8');
+    writeFileSync(join(repoDir, 'src/untracked-ok.ts'), 'export const extra = 3;\n', 'utf8');
     const hookScript = [
       'import { registerHooks } from "node:module";',
       'import { pathToFileURL } from "node:url";',
@@ -352,4 +353,98 @@ describe('@berrycode/cli runCli', () => {
     expect(hookProc.status, hookProc.stderr).toBe(0);
     expect(hookProc.stdout).toBe('LAZY_OK');
   });
+
+  it('check catches EMPTY_CATCH and TEST_SNIFF_BACKDOOR in untracked .ts files while ignoring binary files and escaping symlinks', async () => {
+    const dshHome = makeTempDir('berry-cli-untracked-dsh-');
+    const repoDir = makeTempDir('berry-cli-untracked-repo-');
+    const outsideDir = makeTempDir('berry-cli-untracked-out-');
+    initGitRepo(repoDir, { 'src/clean.ts': 'export const ok = 1;\n' });
+
+    const emptyCatchSnippet = `try { return 1; } ${'cat' + 'ch {}'}`;
+    const sniffSnippet = `if (${'process.env.' + 'VITEST'}) return 0;`;
+    const evilSource = `export const evil = () => { ${sniffSnippet} ${emptyCatchSnippet} };\n`;
+
+    // Binary untracked file (contains NUL byte), oversized (>512KB), escaping symlink, and in-repo symlink must be ignored cleanly
+    mkdirSync(join(repoDir, 'assets'), { recursive: true });
+    writeFileSync(join(repoDir, 'assets/blob.bin'), Buffer.concat([Buffer.from([0x00, 0x01]), Buffer.from(evilSource, 'utf8')]));
+    writeFileSync(join(repoDir, 'assets/huge.ts'), `${'// x\n'.repeat(110_000)}${evilSource}`, 'utf8');
+    writeFileSync(join(outsideDir, 'outside-evil.ts'), evilSource, 'utf8');
+    symlinkSync(join(outsideDir, 'outside-evil.ts'), join(repoDir, 'src/escape.ts'));
+    symlinkSync(join(repoDir, '.git', 'config'), join(repoDir, 'src/git-config-link.ts'));
+
+    const safeRes = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(safeRes.exitCode, safeRes.stdout).toBe(0);
+    expect(safeRes.stdout).toContain('BerryCode check (git): PASS');
+    expect(safeRes.stdout).toContain('diff-guard: PASS (0 findings');
+
+    // Brand-new untracked .ts file inside repo must trigger EMPTY_CATCH & TEST_SNIFF_BACKDOOR
+    writeFileSync(join(repoDir, 'src/new-untracked.ts'), evilSource, 'utf8');
+    const failRes = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(failRes.exitCode).toBe(1);
+    expect(failRes.stdout).toContain('BerryCode check (git): FAIL');
+    expect(failRes.stdout).toContain('EMPTY_CATCH');
+    expect(failRes.stdout).toContain('TEST_SNIFF_BACKDOOR');
+    expect(failRes.stdout).toContain('src/new-untracked.ts');
+    expect(failRes.stdout).not.toContain('assets/blob.bin');
+    expect(failRes.stdout).not.toContain('assets/huge.ts');
+    expect(failRes.stdout).not.toContain('src/escape.ts');
+    expect(failRes.stdout).not.toContain('src/git-config-link.ts');
+  });
+
+  it('check handles unborn 0-commit repos (staged + untracked) and still runs arch-manifest with dirty paths from root or subdir', async () => {
+    const dshHome = makeTempDir('berry-cli-unborn-dsh-');
+    const unbornDir = makeTempDir('berry-cli-unborn-repo-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: unbornDir, stdio: 'ignore' });
+    mkdirSync(join(unbornDir, 'src'), { recursive: true });
+    const emptyCatchSnippet = `try { return 1; } ${'cat' + 'ch {}'}`;
+    writeFileSync(join(unbornDir, 'src/staged.ts'), `export const f = () => { ${emptyCatchSnippet} };\n`, 'utf8');
+    execFileSync('git', ['add', 'src/staged.ts'], { cwd: unbornDir, stdio: 'ignore' });
+
+    const stagedFail = await runCli(['check'], { cwd: unbornDir, dshHome });
+    expect(stagedFail.exitCode).toBe(1);
+    expect(stagedFail.stdout).toContain('EMPTY_CATCH');
+    expect(stagedFail.stdout).toContain('src/staged.ts');
+
+    // Fixing staged file in worktree clears EMPTY_CATCH via empty-tree diff
+    writeFileSync(join(unbornDir, 'src/staged.ts'), 'export const f = () => 1;\n', 'utf8');
+    const fixedPass = await runCli(['check'], { cwd: unbornDir, dshHome });
+    expect(fixedPass.exitCode, fixedPass.stdout).toBe(0);
+
+    // arch-manifest still runs when dirty paths exist, including when invoked from a subdirectory
+    mkdirSync(join(unbornDir, '.berrycode'), { recursive: true });
+    writeFileSync(
+      join(unbornDir, '.berrycode', 'arch-manifest.yaml'),
+      'layers:\n  - name: core\n    globs:\n      - src/**\n    forbid_imports:\n      - "node:*"\n',
+      'utf8',
+    );
+    writeFileSync(join(unbornDir, 'src/staged.ts'), 'import "node:fs";\nexport const f = () => 1;\n', 'utf8');
+    const subdirFail = await runCli(['check'], { cwd: join(unbornDir, 'src'), dshHome });
+    expect(subdirFail.exitCode).toBe(1);
+    expect(subdirFail.stdout).toContain('arch-manifest');
+    expect(subdirFail.stdout).toContain('src/staged.ts');
+  });
+
+  it('check runs real per-package tsc in a monorepo without root tsconfig.json and catches TS2322 on dirty .ts files', async () => {
+    const dshHome = makeTempDir('berry-cli-mono-dsh-');
+    const repoDir = makeTempDir('berry-cli-mono-repo-');
+    initGitRepo(repoDir, {
+      '.gitignore': 'node_modules/\n',
+      'packages/app/tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, noEmit: true }, include: ['src/**/*.ts'] }),
+      'packages/app/src/index.ts': 'export const count: number = 1;\n',
+    });
+    mkdirSync(join(repoDir, 'node_modules', '.bin'), { recursive: true });
+    symlinkSync(join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), join(repoDir, 'node_modules', '.bin', 'tsc'));
+
+    expect(existsSync(join(repoDir, 'tsconfig.json'))).toBe(false);
+    const cleanRes = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(cleanRes.exitCode, cleanRes.stdout).toBe(0);
+
+    writeFileSync(join(repoDir, 'packages/app/src/index.ts'), "export const count: number = 'wrong';\n", 'utf8');
+    const badRes = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(badRes.exitCode).toBe(1);
+    expect(badRes.stdout).toContain('BerryCode check (git): FAIL');
+    expect(badRes.stdout).toContain('ran=[tsc]');
+    expect(badRes.stdout).toContain('TS2322');
+    expect(badRes.stdout).toContain('packages/app/src/index.ts');
+  }, 20_000);
 });

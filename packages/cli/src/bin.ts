@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -29,12 +29,12 @@ function findActiveRun(store: SqliteCtx['store'], cwd: string): RunRecord | null
   return store.getActiveRun(abs) ?? (real !== abs ? store.getActiveRun(real) : null);
 }
 
-async function resolveGitInfo(cwd: string): Promise<{ isGit: boolean; gitCommonDir: string }> {
+async function resolveGitInfo(cwd: string): Promise<{ isGit: boolean; gitCommonDir: string; repoRoot: string }> {
   const { execHardenedGit } = await import('@berrycode/engines/git-workspace');
-  const inside = await execHardenedGit(cwd, ['rev-parse', '--is-inside-work-tree']);
-  if (inside.exitCode !== 0 || inside.stdout.trim() !== 'true') return { isGit: false, gitCommonDir: resolve(cwd) };
-  const common = await execHardenedGit(cwd, ['rev-parse', '--git-common-dir']);
-  return { isGit: true, gitCommonDir: common.exitCode === 0 && common.stdout.trim() ? resolve(cwd, common.stdout.trim()) : resolve(cwd) };
+  const rev = await execHardenedGit(cwd, ['rev-parse', '--is-inside-work-tree', '--git-common-dir', '--show-toplevel']);
+  const [inside, common, top] = rev.stdout.trim().split(/\r?\n/);
+  if (rev.exitCode !== 0 || inside !== 'true') return { isGit: false, gitCommonDir: resolve(cwd), repoRoot: resolve(cwd) };
+  return { isGit: true, gitCommonDir: common ? resolve(cwd, common) : resolve(cwd), repoRoot: top ? resolve(cwd, top) : resolve(cwd) };
 }
 
 type StoreRes<T> = { readonly status: 'no_sqlite' | 'no_db' } | { readonly status: 'tampered'; readonly detail: string } | { readonly status: 'ok'; readonly value: T };
@@ -61,15 +61,27 @@ async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn
 }
 
 async function cmdCheck(cwd: string): Promise<CliResult> {
-  const [{ runDiffGuard }, { runNativeAnalyzers }, { execHardenedGit }] = await Promise.all([import('@berrycode/engines/diff-guard'), import('@berrycode/engines/native-analyzers'), import('@berrycode/engines/git-workspace')]);
-  const { isGit } = await resolveGitInfo(cwd);
-  let diffText = '';
+  const [{ runDiffGuard }, { runNativeAnalyzers }, { execHardenedGit, listDirtyPaths, resolveSafePath }] = await Promise.all([import('@berrycode/engines/diff-guard'), import('@berrycode/engines/native-analyzers'), import('@berrycode/engines/git-workspace')]);
+  const { isGit, repoRoot } = await resolveGitInfo(cwd);
+  let diffText = '', dirtyPaths: string[] = [], untrackedBytes = 0;
   if (isGit) {
-    const headDiff = await execHardenedGit(cwd, ['diff', 'HEAD']);
-    diffText = headDiff.exitCode === 0 ? headDiff.stdout : (await execHardenedGit(cwd, ['diff'])).stdout;
+    const [headDiff, rawDirty] = await Promise.all([execHardenedGit(repoRoot, ['diff', 'HEAD', '--']), listDirtyPaths(repoRoot)]);
+    const fallback = headDiff.exitCode === 0 ? headDiff : await execHardenedGit(repoRoot, ['diff', (await execHardenedGit(repoRoot, ['hash-object', '-t', 'tree', '/dev/null'])).stdout.trim() || '4b825dc642cb6eb9a060e54bf8d69288fbee4904', '--']);
+    diffText = fallback.exitCode === 0 ? fallback.stdout : (await execHardenedGit(repoRoot, ['diff', '--'])).stdout;
+    const dirty = rawDirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG'); dirtyPaths = dirty.map((d) => d.path);
+    for (const d of dirty) if (d.untracked && !/[\r\n]/.test(d.path)) {
+      const s = resolveSafePath(repoRoot, d.path); if (!s.insideRepo || s.nestedSubmodule) continue;
+      try {
+        const st = lstatSync(join(repoRoot, d.path)), buf = st.isFile() && st.size > 0 && st.size <= 512 * 1024 && untrackedBytes + st.size <= 4 * 1024 * 1024 ? readFileSync(s.resolvedPath) : null;
+        if (!buf || buf.length === 0 || buf.length > 512 * 1024 || buf.includes(0)) continue;
+        untrackedBytes += buf.length;
+        const hunk = buf.toString('utf8').replace(/\r?\n$/, '').split(/\r?\n/).map((l) => `+${l}`);
+        diffText += `${diffText && !diffText.endsWith('\n') ? '\n' : ''}diff --git a/${d.path} b/${d.path}\n--- /dev/null\n+++ b/${d.path}\n@@ -0,0 +1,${hunk.length} @@\n${hunk.join('\n')}\n`;
+      } catch { /* skip unreadable untracked entry */ }
+    }
   }
-  const guard = runDiffGuard({ repoRoot: cwd, diffText, changedPaths: [] });
-  const analyzers = await runNativeAnalyzers(cwd, []);
+  const guard = runDiffGuard({ repoRoot, diffText, changedPaths: dirtyPaths });
+  const analyzers = await runNativeAnalyzers(repoRoot, dirtyPaths);
   const passed = guard.ok && analyzers.ok;
   const lines = [
     `BerryCode check (${isGit ? 'git' : 'non-git'}): ${passed ? 'PASS' : 'FAIL'}`,
