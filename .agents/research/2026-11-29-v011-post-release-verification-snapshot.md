@@ -34,7 +34,7 @@ Updated: 2026-11-29
 | 验证维度 | 实测结果 | 覆盖说明与关联套件 |
 | --- | --- | --- |
 | 单元 / 集成 / E2E 测试 | `85` 组套件 / `1,211` 条测试全绿 | `packages/` 28 组 + `evals/` 57 组（含第 85 组 [t3-multi-slice-vitest-real-world.test.ts](../../evals/t3-multi-slice-vitest-real-world.test.ts)） |
-| 消融评测套件 | `1` 组套件 / `3` 条测试 / `96` 次隔离运行全绿 | `evals/ablation-suite/ablation.test.ts`（16 项 × `n = 3` 对照与实验隔离运行） |
+| 消融评测套件 | `1` 组套件 / `3` 条测试 / `96` 次隔离运行全绿 | [evals/ablation-suite/ablation.test.ts](../../evals/ablation-suite/ablation.test.ts)（16 项 × `n = 3` 对照与实验隔离运行） |
 | 总已验证测试数 | `1,214` 条测试全绿 | `1,211` 条单元 / E2E 测试 + `3` 条消融测试 = `1,214` 条总实证测试 |
 | 实运行示例矩阵 | `12/12` 全部通过 | 覆盖 `T0`–`T3`、四大语言 Monorepo、安全闯关与熔断救援，见 [examples/README.md](../../examples/README.md) |
 | 编译态 CLI 自检 | `12/12` 全部通过 | 12 腿合成检测器自检全绿，零异常退出 |

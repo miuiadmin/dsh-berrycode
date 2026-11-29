@@ -52,7 +52,7 @@
 - `packages/cli`（Layer 3b）：`@berrycode/cli` 独立命令行，提供 `check / status / debt / rollback / selftest / export` 六个子命令（锚定 Git toplevel、延迟加载 `node:sqlite`，永不修改 `.git/hooks/`）。
 - `extensions/`：三大独立可选编程扩展（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`），通过 `inject = ['berrycode']` 代码挂载。
 - `evals/`：四层 AST 依赖方向门禁（`arch-boundaries.test.ts`）、全量回归套件与 16 项跨仓 A/B 消融套件（`ablation-suite/`）。
-- `scripts/pack-release.mjs` 与 `.github/workflows/`：CI 门禁（`ci.yml`）与 `v*.*.*` Tag 自动发版流水线（`release.yml`，本地打包入口 `pnpm run release:pack`）。
+- [scripts/pack-release.mjs](./scripts/pack-release.mjs) 与 `.github/workflows/`：CI 门禁（`ci.yml`）与 `v*.*.*` Tag 自动发版流水线（`release.yml`，本地打包入口 `pnpm run release:pack`）。
 - `LICENSE`：MIT 开源许可证。
 
 ## 安装插件（DSH）
@@ -123,6 +123,6 @@ pnpm run demo:all
 
 ## 当前阶段
 
-- **发版状态**：插件与全部可发布包当前版本为 `v0.1.2`（架构标准 `v1.2.0`），由 `.github/workflows/release.yml` 与 `pnpm run release:pack` 原子产出 Tarball 及 `SHA256SUMS.txt`。
+- **发版状态**：插件与全部可发布包当前版本为 `v0.1.2`（架构标准 `v1.2.0`），由 [.github/workflows/release.yml](./.github/workflows/release.yml) 与 `pnpm run release:pack` 原子产出 Tarball 及 `SHA256SUMS.txt`。
 - **架构与质量状态**：核心微内核、三大可选扩展与跨平台构建发布链均已收敛；全仓遵守 Curia 2.7 文档治理与四层 AST 依赖方向门禁。
 - **实测证据与现场核验**：阶段实测快照与动态计数见上节证据档案（不在此重复手抄）；实时状态以 `pnpm run verify`、`pnpm run demo:all` 与 `node packages/cli/lib/bin.js selftest` 为准。
