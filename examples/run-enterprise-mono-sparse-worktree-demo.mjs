@@ -881,8 +881,13 @@ async function main() {
       mkdirSync(dir, { recursive: true });
     }
 
+    const hostPkg = JSON.parse(readFileSync(HOST_PKG_JSON, 'utf8'));
+    const cliPkg = JSON.parse(readFileSync(CLI_PKG_JSON, 'utf8'));
+    const version = hostPkg.version;
+    assert.ok(typeof version === 'string' && /^\d+\.\d+\.\d+/.test(version), `Invalid dsh-berrycode version: ${version}`);
+    assert.equal(cliPkg.version, version, `Expected @berrycode/cli version ${version}, got ${cliPkg.version}`);
     console.log(
-      'Large-Project Demo #41: 4,000-File Enterprise Mega-Repo (Dual Linked git worktrees + Per-Worktree git sparse-checkout --cone + 2x 160000 Submodules + All 4 Plugins + Unpacked v0.1.6 .tgz Interop)',
+      `Large-Project Demo #41: 4,000-File Enterprise Mega-Repo (Dual Linked git worktrees + Per-Worktree git sparse-checkout --cone + 2x 160000 Submodules + All 4 Plugins + Unpacked v${version} .tgz Interop)`,
     );
     console.log(`Temp Origin    : ${originRepo}`);
     console.log(`Temp Main repo : ${mainRepo}`);
@@ -1151,15 +1156,10 @@ async function main() {
     // ========================================================================
     stage(
       2,
-      'Unpacked Standalone dsh-berrycode-0.1.6.tgz + berrycode-cli-0.1.6.tgz + All 4 Plugins Concurrently Across Both Sparse Worktrees',
+      `Unpacked Standalone dsh-berrycode-${version}.tgz + berrycode-cli-${version}.tgz + All 4 Plugins Concurrently Across Both Sparse Worktrees`,
     );
 
-    // 2a. Pack & unpack REAL standalone v0.1.6 tarballs outside the monorepo
-    const hostPkg = JSON.parse(readFileSync(HOST_PKG_JSON, 'utf8'));
-    const cliPkg = JSON.parse(readFileSync(CLI_PKG_JSON, 'utf8'));
-    assert.equal(hostPkg.version, '0.1.6', `Expected dsh-berrycode version 0.1.6, got ${hostPkg.version}`);
-    assert.equal(cliPkg.version, '0.1.6', `Expected @berrycode/cli version 0.1.6, got ${cliPkg.version}`);
-    const version = hostPkg.version;
+    // 2a. Pack & unpack REAL standalone tarballs outside the monorepo
     const releaseTag = `v${version}`;
     const hostTgzName = `dsh-berrycode-${version}.tgz`;
     const cliTgzName = `berrycode-cli-${version}.tgz`;
