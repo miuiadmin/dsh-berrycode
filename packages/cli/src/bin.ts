@@ -63,22 +63,24 @@ async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn
 }
 
 async function cmdCheck(cwd: string): Promise<CliResult> {
-  const [{ runDiffGuard }, { runNativeAnalyzers }, { execHardenedGit, listDirtyPaths, resolveSafePath }] = await Promise.all([import('@berrycode/engines/diff-guard'), import('@berrycode/engines/native-analyzers'), import('@berrycode/engines/git-workspace')]);
+  const [{ runDiffGuard, decodeDiffBytes }, { runNativeAnalyzers }, { execHardenedGit, listDirtyPaths, resolveSafePath }] = await Promise.all([import('@berrycode/engines/diff-guard'), import('@berrycode/engines/native-analyzers'), import('@berrycode/engines/git-workspace')]);
   const { isGit, repoRoot } = await resolveGitInfo(cwd);
   let diffText = '', stagedDiff = '', dirtyPaths: string[] = [], untrackedBytes = 0;
   if (isGit) {
     const [headDiff, cachedDiff, rawDirty] = await Promise.all([execHardenedGit(repoRoot, ['diff', 'HEAD', '--']), execHardenedGit(repoRoot, ['diff', '--cached', '--']), listDirtyPaths(repoRoot)]);
-    const fallback = headDiff.exitCode === 0 ? headDiff : await execHardenedGit(repoRoot, ['diff', (await execHardenedGit(repoRoot, ['hash-object', '-t', 'tree', '/dev/null'])).stdout.trim() || '4b825dc642cb6eb9a060e54bf8d69288fbee4904', '--']);
-    diffText = fallback.exitCode === 0 ? fallback.stdout : (await execHardenedGit(repoRoot, ['diff', '--'])).stdout;
-    stagedDiff = cachedDiff.exitCode === 0 ? cachedDiff.stdout : '';
+    // W88：unborn HEAD（orphan 未提交）时 `git diff HEAD` 失败、`git diff --cached` 却会把整份暂存索引对隐式空树成功差分——二者都不能把既有工具（如 check-docs.mjs 的空 catch）重判为新增代码。unborn 时仅取工作树↔索引差分（`git diff --`）并抑制 staged 全索引重判，与引擎 buildHostGitDiff 对齐。
+    const unborn = headDiff.exitCode !== 0;
+    const fallback = unborn ? await execHardenedGit(repoRoot, ['diff', '--']) : headDiff;
+    diffText = fallback.exitCode === 0 ? fallback.stdout : '';
+    stagedDiff = !unborn && cachedDiff.exitCode === 0 ? cachedDiff.stdout : '';
     const dirty = rawDirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG'); dirtyPaths = dirty.map((d) => d.path);
     for (const d of dirty) if (d.untracked && !/[\r\n]/.test(d.path)) {
       const s = resolveSafePath(repoRoot, d.path); if (!s.insideRepo || s.nestedSubmodule) continue;
       try {
         const st = lstatSync(join(repoRoot, d.path)), buf = st.isFile() && st.size > 0 && st.size <= 512 * 1024 && untrackedBytes + st.size <= 4 * 1024 * 1024 ? readFileSync(s.resolvedPath) : null;
-        if (!buf || buf.length === 0 || buf.length > 512 * 1024 || buf.includes(0)) continue;
-        untrackedBytes += buf.length;
-        const hunk = buf.toString('utf8').replace(/\r?\n$/, '').split(/\r?\n/).map((l) => `+${l}`);
+        const text = buf && buf.length <= 512 * 1024 ? decodeDiffBytes(buf) : null; if (text === null || text.length === 0) continue;
+        untrackedBytes += buf!.length;
+        const hunk = text.replace(/\r?\n$/, '').split(/\r?\n/).map((l) => `+${l}`);
         diffText += `${diffText && !diffText.endsWith('\n') ? '\n' : ''}diff --git a/${d.path} b/${d.path}\n--- /dev/null\n+++ b/${d.path}\n@@ -0,0 +1,${hunk.length} @@\n${hunk.join('\n')}\n`;
       } catch { /* skip unreadable untracked entry */ }
     }

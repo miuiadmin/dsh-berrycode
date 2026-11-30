@@ -262,6 +262,9 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
   }
   h.update('CONFIG\0').update(view.cfg).update('\0');
   if (view.wt !== null) h.update('WT_CONFIG\0').update(view.wt).update('\0');
+  // W88-02：include 目标原始字节递归入摘要（深度上限 8，仅读常规文件，fifo/目录不阻塞）——config-list 超时回退到内容盲视图时，include 目标篡改仍翻转摘要（失败关闭）。
+  const hashInc = (fp: string, depth: number): void => { hashOpt('INCLUDE_RAW', fp); let raw: Buffer | null = null; try { if (depth < 8 && fs.lstatSync(fp).isFile()) raw = fs.readFileSync(fp); } catch { /* absent */ } if (raw) for (const line of canonicalSecurityConfig(raw).split('\n')) { const m = /^include(?:if\..+)?\.path=(.+)$/.exec(line); if (m) { const v = m[1]!; hashInc(v.startsWith('~/') ? path.join(process.env.HOME ?? '/', v.slice(2)) : path.resolve(path.dirname(fp), v), depth + 1); } } };
+  for (const t of view.targets) hashInc(t, 0);
   for (const [k, fp] of [['WORKTREE_CONFIG', path.join(gitDir, 'config.worktree')], ['COMMONDIR', cf], ['EXCLUDE', path.join(commonDir, 'info', 'exclude')], ['ATTRS', path.join(commonDir, 'info', 'attributes')], ['SPARSE_CHECKOUT', path.join(gitDir, 'info', 'sparse-checkout')], ...(gitDir !== commonDir ? [['COMMON_SPARSE_CHECKOUT', path.join(commonDir, 'info', 'sparse-checkout')] as const] : []), ['ALTERNATES', path.join(commonDir, 'objects', 'info', 'alternates')]] as const) hashOpt(k, fp);
   // W86-01/02：对象库缓存（commit-graph/midx，含 split/incremental 链目录）不做原始字节相等哈希——合法 gc/expire 重写会误报。
   // 健康判定：git 2.54 verify 校验 checksum + 结构 + 根树 OID↔对象一致性，graft/损坏 → BAD（失败关闭），合法重写保持 OK；脏枚举另以 core.commitGraph=false 免疫 graft。
@@ -285,6 +288,9 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
   };
   const hooksDir = path.join(commonDir, 'hooks'); hashOpt('HOOKS', hooksDir);
   try { if (fs.lstatSync(hooksDir).isDirectory()) walkHooks(hooksDir, ''); } catch { /* ignore */ }
+  // W88-01：merge/rebase/cherry-pick/revert/stash-pop 状态标记与状态树入摘要——派发期间新建/篡改（含 plumbing 伪造 MERGE_HEAD/sequencer  laundering）即翻转摘要 → CONTROL_PLANE_TAMPERED 失败关闭。AUTO_MERGE 覆盖 git stash pop 冲突（无 MERGE_HEAD）。
+  for (const f of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'AUTO_MERGE']) hashOpt(f, path.join(gitDir, f));
+  for (const d of ['sequencer', 'rebase-merge', 'rebase-apply']) { const dp = path.join(gitDir, d); hashOpt(`STATE:${d}`, dp); try { if (fs.lstatSync(dp).isDirectory()) walkHooks(dp, `STATE:${d}`); } catch { /* absent */ } }
   const allowSkip = parseSparseCone(gitDir, configRaw);
   if (!scanIndexClean(path.join(gitDir, 'index'), allowSkip)) {
     const ls = await execHardenedGit(repoRoot, ['-c', 'core.sparseCheckout=false', 'ls-files', '-v', '-z']);
@@ -455,9 +461,9 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
 
   private async rollbackUnauthorized(realRoot: string, unauthorized: ReadonlySet<string>, postDirty: ReadonlyMap<string, DirtyPathEntry>, mirror: SnapshotMirror, postIdx: ReadonlyMap<string, string>): Promise<{ readonly rolledBack: readonly string[]; readonly failed: readonly string[]; readonly preserved: readonly string[] }> {
     const rolledBack: string[] = [], failed: string[] = [], preserved: string[] = [];
-    // W87-01：UU 失败关闭保留仅认真实进行中的 merge/rebase/cherry-pick/revert 现场；纯 plumbing（read-tree -m 等）伪造的未合并态照常回滚。
+    // W87-01：UU 失败关闭保留仅认真实进行中的 merge/rebase/cherry-pick/revert/stash-pop 现场；纯 plumbing（read-tree -m 等）伪造的未合并态照常回滚。W88：AUTO_MERGE 覆盖 git stash pop 冲突（写 AUTO_MERGE 但无 MERGE_HEAD）。
     const headInfo = inspectGitHead(realRoot), mergeGitDir = headInfo.ok ? headInfo.gitDir : '';
-    const mergeState = mergeGitDir !== '' && ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'].some((f) => fs.existsSync(path.join(mergeGitDir, f)));
+    const mergeState = mergeGitDir !== '' && ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'AUTO_MERGE', 'rebase-merge', 'rebase-apply', 'sequencer'].some((f) => fs.existsSync(path.join(mergeGitDir, f)));
     const execRetry = async (args: readonly string[]): Promise<ExecGitResult> => { let r = await execHardenedGit(realRoot, args); for (let i = 1; i <= 5 && r.exitCode !== 0 && /index\.lock/i.test(r.stderr); i += 1) { await new Promise((res) => setTimeout(res, i * 30)); r = await execHardenedGit(realRoot, args); } return r; };
     const restoreIdx = async (rel: string, preIdx: string | undefined, curIdx: string | undefined, staged: boolean): Promise<boolean> => {
       if (preIdx === curIdx && (!staged || preIdx !== undefined)) return true;
@@ -495,8 +501,9 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
             if (modDir) { const r = await execHardenedGit(fullPath, ['--git-dir', modDir, '--work-tree', fullPath, 'reset', '--hard', gl]); if (r.exitCode === 0) await execHardenedGit(fullPath, ['--git-dir', modDir, '--work-tree', fullPath, 'clean', '-fdx']); else ok = false; }
             else { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(fullPath, { recursive: true }); }
           } else if (bm) {
-            clearSymAnc(rel, true); const blob = await readBlob(bm[2]!);
-            if (blob !== null) { if (bm[1] === '120000') { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(path.dirname(fullPath), { recursive: true }); fs.symlinkSync(blob.toString('utf8'), fullPath); } else atomicWrite(fullPath, blob, bm[1] === '100755' ? 0o755 : 0o644); }
+            // W88：非符号链接经 `git checkout HEAD --` 复原（应用 smudge/working-tree-encoding/eol，字节精确，partial clone 仍触发 promisor 懒 fetch）；filter.* 属控制面摘要键，派发期间无法植入敌意 filter，既有仓配置 filter 与 git checkout 同权执行。
+            clearSymAnc(rel, true);
+            if (bm[1] === '120000') { const blob = await readBlob(bm[2]!); if (blob !== null) { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(path.dirname(fullPath), { recursive: true }); fs.symlinkSync(blob.toString('utf8'), fullPath); } else { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; } }
             else { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; }
           } else {
             if (preDirty?.existed || preProt?.existed) clearSymAnc(rel, true);

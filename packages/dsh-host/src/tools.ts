@@ -6,16 +6,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
-  computeDownstreamBlocked, computeInvariants, globMatches, lockPlanGaps, normalizePosixPath, reduceFailureRung, sha256Hex,
-  shouldRecordRedReceipt, transitionRun, truncateUtf8,
-  type AssessVerdict, type BerryErrorCode, type FailureCategory, type InPlaceOracleInput, type InvariantEvidence,
-  type LedgerNote, type OracleExecutionReceipt, type OracleKind, type OracleRecord,
-  type PauseReason, type ReqKind, type RequirementRecord, type RunRecord, type RunSnapshot,
-  type TimeoutTier, type TransitionResult, type UnitKind, type WorkUnitRecord,
+  computeDownstreamBlocked, computeInvariants, globMatches, lockPlanGaps, normalizePosixPath, reduceFailureRung, sha256Hex, shouldRecordRedReceipt, transitionRun, truncateUtf8,
+  type AssessVerdict, type BerryErrorCode, type FailureCategory, type InPlaceOracleInput, type InvariantEvidence, type LedgerNote, type OracleExecutionReceipt, type OracleKind, type OracleRecord, type PauseReason, type ReqKind, type RequirementRecord, type RunRecord, type RunSnapshot, type TimeoutTier, type TransitionResult, type UnitKind, type WorkUnitRecord,
 } from '@berrycode/core';
 import {
-  computeTestClosureHashes, ControlPlaneTamperedError, execHardenedGit, listDirtyPaths, resolveSafePath,
-  runArchFitnessCheck, runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane,
+  computeTestClosureHashes, ControlPlaneTamperedError, decodeDiffBytes, execHardenedGit, listDirtyPaths, resolveSafePath, runArchFitnessCheck, runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane,
   type SqliteStateStore, type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
 import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-post-exec.js';
@@ -35,12 +30,10 @@ export interface ToolHostHooks {
   readonly canAskUser?: (agent?: DshAgent) => boolean;
   readonly runAnalyzers?: boolean;
 }
-
 interface OracleMeta { lockedTestPaths: readonly string[]; lockedClosureHashes: Readonly<Record<string, string>>; timeoutTier: TimeoutTier; redReceiptSha: string | null; cwd?: string; runCount: number; }
 interface RunData { readonly run: RunRecord; readonly requirements: readonly RequirementRecord[]; readonly units: readonly WorkUnitRecord[]; readonly oracles: readonly OracleRecord[]; }
 interface RunContext extends RunData { readonly rootSessionId: string; readonly binding: SessionRunBinding; readonly store: SqliteStateStore; }
 interface HostMem { readonly oracleMeta: Map<string, OracleMeta>; readonly sketchReqIds: Map<string, readonly string[]>; readonly attestations: Map<string, { readonly epoch: number; readonly ok: boolean; readonly workflowId: string; readonly verdict: AssessVerdict }>; readonly ladder: Map<string, { infraRetries: number; flakeIsolations: number }>; readonly failSigs: Map<string, string>; }
-
 const RECALL_CAP = 1536;
 const SYNTAX_ERR_RE = /\b(?:SyntaxError|IndentationError|TS\d{4}|Cannot find module)\b/i;
 const TEST_FILE_ARG_RE = /\.(?:[cm]?[jt]sx?|py|go|rs)$/i;
@@ -67,10 +60,10 @@ async function computeGitTreeDigest(repoRoot: string): Promise<string> {
 export async function buildHostGitDiff(root: string, preDirty?: readonly { readonly path: string; readonly untracked: boolean; readonly status: string }[]): Promise<string> {
   const [gd, dirty] = await Promise.all([execHardenedGit(root, ['diff', 'HEAD']), preDirty ?? listDirtyPaths(root)]);
   const parts: string[] = gd.exitCode === 0 && gd.stdout.trim() ? [gd.stdout] : [];
-  if (parts.length === 0 && gd.exitCode !== 0) { const cd = await execHardenedGit(root, ['diff', '--cached']); if (cd.exitCode === 0 && cd.stdout.trim()) parts.push(cd.stdout); }
+  if (parts.length === 0 && gd.exitCode !== 0) { const cd = await execHardenedGit(root, ['diff', '--']); if (cd.exitCode === 0 && cd.stdout.trim()) parts.push(cd.stdout); }
   for (const d of dirty) {
     if (!d.untracked || d.status !== '?') continue;
-    try { const p = resolve(root, d.path), st = lstatSync(p); if (!st.isFile() || st.size > 2 * 1024 * 1024) continue; const buf = readFileSync(p); if (buf.includes(0)) continue; const lines = buf.toString('utf8').replace(/\r?\n$/, '').split(/\r?\n/); parts.push(`diff --git a/${d.path} b/${d.path}\n--- /dev/null\n+++ b/${d.path}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`); } catch { /* ignore */ }
+    try { const p = resolve(root, d.path), st = lstatSync(p); if (!st.isFile() || st.size > 2 * 1024 * 1024) continue; const text = decodeDiffBytes(readFileSync(p)); if (text === null) continue; const lines = text.replace(/\r?\n$/, '').split(/\r?\n/); parts.push(`diff --git a/${d.path} b/${d.path}\n--- /dev/null\n+++ b/${d.path}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`); } catch { /* ignore */ }
   }
   return parts.join('\n');
 }
@@ -111,7 +104,6 @@ const applyTr = (s: SqliteStateStore, id: string, tr: Extract<TransitionResult, 
   s.runInShortTx((tx) => { tx.updateRunState(id, tr.to, tr.outcome); tx.appendEvent(id, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, ...(tr.outcome ? { outcome: tr.outcome } : {}), ...meta }), u); });
 };
 const loadRun = (s: SqliteStateStore, id: string): RunData | null => s.runInShortTx((tx) => { const run = tx.getRun(id); return run ? { run, requirements: tx.listRequirements(id), units: tx.listUnits(id), oracles: tx.listOracles(id) } : null; });
-
 function buildSnapshot(d: RunData, state: BerrycodeRuntimeState, mem: HostMem, ov: { humanAmendAuthorized?: boolean; activeUnitHasDiff?: boolean; requirements?: readonly RequirementRecord[]; units?: readonly WorkUnitRecord[]; oracles?: readonly OracleRecord[]; invariantEvidence?: Partial<InvariantEvidence> } = {}): RunSnapshot {
   const { run } = d;
   const units = (ov.units ?? d.units).map((u) => { const s = mem.sketchReqIds.get(`${run.runId}:${u.unitId}`); return s ? { ...u, sketchReqIds: s } : u; });
@@ -131,7 +123,6 @@ function buildSnapshot(d: RunData, state: BerrycodeRuntimeState, mem: HostMem, o
     invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk, ...ov.invariantEvidence },
   };
 }
-
 function resolveRun(exec: DshToolExecution, state: BerrycodeRuntimeState): { readonly ok: true; readonly rc: RunContext } | { readonly ok: false; readonly res: DshToolResult } {
   const raw = exec.sessionId ?? dshAgentSessionId(exec.agent) ?? exec.agent?.id ?? '';
   const rootSessionId = raw ? state.resolveRootSession(raw) : '';
@@ -143,7 +134,6 @@ function resolveRun(exec: DshToolExecution, state: BerrycodeRuntimeState): { rea
   const data = loadRun(store, binding.runId);
   return data ? { ok: true, rc: { rootSessionId, binding, store, ...data } } : { ok: false, res: errRes('GUARD_BLOCKED', `Run ${binding.runId} not found`) };
 }
-
 function parseReqs(raw: unknown, rev: number): UpsertRequirementInput[] {
   if (!Array.isArray(raw)) return [];
   return raw.map((x) => {
@@ -152,7 +142,6 @@ function parseReqs(raw: unknown, rev: number): UpsertRequirementInput[] {
     return { reqId: asStr(r.reqId), kind: (asStr(r.kind) || 'REQ') as ReqKind, status: 'active' as const, statement: asStr(r.statement), revisionIntroduced: typeof r.revisionIntroduced === 'number' ? r.revisionIntroduced : rev, forbiddenGlobs: asArr(r.forbiddenGlobs) };
   }).filter((r) => r.reqId.length > 0);
 }
-
 function parseUnits(raw: unknown, rev: number, parent: string | null = null, forceKind?: UnitKind): UpsertUnitInput[] {
   if (!Array.isArray(raw)) return [];
   return raw.map((x, idx) => {
@@ -166,7 +155,6 @@ function parseUnits(raw: unknown, rev: number, parent: string | null = null, for
     };
   }).filter((u) => u.unitId.length > 0);
 }
-
 const TEST_INFRA_RE = /(?:^|\/)(?:node_modules|conftest\.py|pyproject\.toml|pytest\.ini|setup\.cfg|package\.json|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work)|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|(?:vitest|jest)\.(?:config|setup)\.[^/]+|setupTests\.[^/]+|__tests__|tests?|fixtures?|helpers?)(?:\/|$)|\.(?:test|spec)\.[^/]+$|_test\.go$/i;
 const filterClosureForProd = (hashes: Readonly<Record<string, string>>, lockedTestPaths: readonly string[], prodGlobs: readonly string[]): Record<string, string> => {
   const globs = prodGlobs.map((g) => g.replace(/^(?:\.\/)+/, '')).filter(Boolean), locked = new Set(lockedTestPaths.map((p) => normalizePosixPath(p)));
@@ -211,7 +199,6 @@ function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: numb
   }
   return { oracles, metas };
 }
-
 async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution, rc: RunContext, state: BerrycodeRuntimeState, mem: HostMem, hooks?: ToolHostHooks): Promise<DshToolResult> {
   const { run, store, binding } = rc; const action = asStr(args.action);
   if (action === 'preflight') {
@@ -320,7 +307,6 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
   }
   return errRes('GUARD_BLOCKED', `Unknown berry_plan action: ${action}`);
 }
-
 async function runVerification(args: Record<string, unknown>, rc: RunContext, unit: WorkUnitRecord, service: BerrycodeServiceImpl, mem: HostMem, hooks?: ToolHostHooks): Promise<{ failCode: BerryErrorCode | null; failCat: FailureCategory; failDetail: string; failedOracleId?: string; receipts: OracleExecutionReceipt[]; changedPaths: readonly string[]; isGitRepo: boolean }> {
   const { run, store, binding } = rc; const explicitPaths = Array.isArray(args.changedPaths) ? asArr(args.changedPaths) : undefined; const receipts: OracleExecutionReceipt[] = [];
   const { isGitRepo, cp, changedPaths, dg, arch } = await checkHostGuards(binding.workspaceRoot, explicitPaths, typeof args.diffText === 'string' ? args.diffText : '');
@@ -386,7 +372,6 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
   }
   return { failCode: null, failCat: 'DETERMINISTIC_CODE_DEFECT', failDetail: '', receipts, changedPaths: unitPaths, isGitRepo };
 }
-
 async function handleStep(args: Record<string, unknown>, exec: DshToolExecution, rc: RunContext, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, mem: HostMem, hooks?: ToolHostHooks): Promise<DshToolResult> {
   const { run, store, binding } = rc; const action = asStr(args.action);
   if (action === 'claim_unit') {
@@ -520,7 +505,6 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
   }
   return errRes('GUARD_BLOCKED', `Unknown berry_step action: ${action}`);
 }
-
 function handleRecall(args: Record<string, unknown>, rc: RunContext, state: BerrycodeRuntimeState): DshToolResult {
   const { run, store, binding } = rc;
   if (run.tier < 3) return errRes('GUARD_BLOCKED', 'berry_recall is only available for T3 UltraCode runs');
@@ -556,7 +540,6 @@ function handleRecall(args: Record<string, unknown>, rc: RunContext, state: Berr
   }
   return errRes('GUARD_BLOCKED', `Unknown berry_recall action: ${action}`);
 }
-
 const STR = { type: 'string' } as const;
 const NUM = { type: 'number' } as const;
 const BOOL = { type: 'boolean' } as const;
@@ -567,12 +550,10 @@ const ORACLE_ARR = { type: 'array', items: { type: 'object', properties: { oracl
 const PLAN_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] }, sliceId: STR, reqs: REQ_ARR, units: UNIT_ARR, oracles: ORACLE_ARR, items: { type: 'array', items: { type: 'object', properties: { reqId: STR, statement: STR }, additionalProperties: true } }, tasks: UNIT_ARR, reqIds: STR_ARR, newObjective: STR, supersededReqIds: STR_ARR, addedReqs: REQ_ARR, impactedUnitIds: STR_ARR }, additionalProperties: true };
 const STEP_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] }, unitId: STR, summary: STR, checkpoint: STR, scopePath: STR, title: STR, finalSummary: STR, changedPaths: STR_ARR, commitSha: STR, hasDiff: BOOL, checkFlaky: BOOL, enableFlakyProbes: BOOL, diffText: STR, candidateTreeDigest: STR, minCoverage: NUM, enforceCoverage: BOOL }, additionalProperties: true };
 const RECALL_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['search', 'record_debt', 'retire_debt'] }, query: STR, scopePath: STR, maxBytes: NUM, noteId: STR, title: STR, summary: STR, ceiling: STR, dueAt: NUM, maxFileLoc: NUM, upgradePlan: STR }, additionalProperties: true };
-
 const BERRY_TOOL_OUTPUT = {
   schema: { type: 'object', properties: { isError: { type: 'boolean' }, content: { type: 'string' } }, required: ['content'], additionalProperties: true },
   render: (_args: Record<string, unknown>, value: unknown) => [{ type: 'text' as const, text: value && typeof value === 'object' && typeof (value as { content?: unknown }).content === 'string' ? (value as { content: string }).content : JSON.stringify(value) }],
 };
-
 function buildBerryTools(service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, hooks?: ToolHostHooks): { readonly defs: readonly DshToolDefinition[]; readonly dispose: () => void } {
   const mem: HostMem = { oracleMeta: new Map(), sketchReqIds: new Map(), attestations: new Map(), ladder: new Map(), failSigs: new Map() };
   const offClear = state.onRunCleared((runId) => clearRunMem(mem, runId));

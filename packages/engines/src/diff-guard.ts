@@ -5,6 +5,16 @@
 import { performance } from 'node:perf_hooks';
 import { globMatches, type DiffGuardFinding, type DiffGuardInput, type DiffGuardReport } from '@berrycode/core';
 
+/** W88：解码未跟踪差分字节——UTF-16LE/BE（BOM 或 NUL 交错）还原为文本，真二进制返回 null（跳过）。修复 buildHostGitDiff/CLI 对未跟踪 UTF-16 的 NUL 盲跳过。 */
+export function decodeDiffBytes(buf: Buffer): string | null {
+  if (buf.length === 0) return '';
+  if (buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString('utf16le');
+  if (buf[0] === 0xfe && buf[1] === 0xff) return buf.subarray(2).swap16().toString('utf16le');
+  if (!buf.includes(0)) return buf.toString('utf8');
+  let odd = 0; for (let i = 1; i < buf.length; i += 2) if (buf[i] === 0) odd += 1;
+  return odd >= buf.length / 4 ? buf.toString('utf16le') : null;
+}
+
 export type DiffGuardRuleId =
   | 'EMPTY_CATCH' | 'UNJUSTIFIED_TYPE_SUPPRESSION' | 'TEST_SNIFF_BACKDOOR'
   | 'SECURITY_GUARD_REGRESSION' | 'TEST_SKIP_OR_TAUTOLOGY' | 'SECRET_EXPOSURE';
@@ -251,7 +261,7 @@ function checkSecurityGuardRegression(path: string, oldPath: string | undefined,
 export function runDiffGuard(input: DiffGuardInput): DiffGuardReport {
   const started = performance.now();
   const findings: DiffGuardFinding[] = [];
-  for (const file of parseUnifiedDiff(input.diffText)) {
+  for (const file of parseUnifiedDiff(input.diffText.includes('\0') ? input.diffText.replace(/\0/g, '') : input.diffText)) {
     const testFile = isTestFile(file.path), added = stripDiffLines(file.added, file.path), removed = stripDiffLines(file.removed, file.path);
     checkEmptyCatch(file.path, added, findings);
     checkTypeSuppression(file.path, added, findings);

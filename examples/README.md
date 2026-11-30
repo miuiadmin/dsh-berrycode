@@ -1,22 +1,22 @@
 # `dsh-berrycode` 可运行示例目录
 
-本目录收录 `dsh-berrycode` 全部 60 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
+本目录收录 `dsh-berrycode` 全部 63 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
 
 ## 快速开始
 
-在仓库根目录执行构建并一键串联运行全部 60 个示例（需 `Node >= 22.19.0`，零仓库污染）：
+在仓库根目录执行构建并一键串联运行全部 63 个示例（需 `Node >= 22.19.0`，零仓库污染）：
 
 ```bash
 pnpm run build && pnpm run demo:all
 ```
 
-如需单独运行某个示例、四十八大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
+如需单独运行某个示例、五十一大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
 
 ```bash
 # 运行单个端到端示例（若尚未构建，脚本会自动补构所需 Bundle）
 node examples/run-demo.mjs
 
-# 单独运行四十八大规模化大型项目示例
+# 单独运行五十一大规模化大型项目示例
 pnpm run demo:saas
 pnpm run demo:microservices
 pnpm run demo:legacy
@@ -65,12 +65,15 @@ pnpm run demo:iot70k
 pnpm run demo:nestedwt
 pnpm run demo:casefold
 pnpm run demo:grid80k
+pnpm run demo:stash
+pnpm run demo:attrs
+pnpm run demo:health90k
 
 # 运行单个示例对应的 Vitest 回归套件
 pnpm vitest run evals/demo-script.test.ts
 ```
 
-## 60 个示例索引
+## 63 个示例索引
 
 下表按 [package.json](../package.json) 的 `demo:all` 执行顺序排列，每一项均附脚本相对路径、覆盖档位与架构层、核心验证能力及对应的回归测试文件：
 
@@ -136,10 +139,13 @@ pnpm vitest run evals/demo-script.test.ts
 | 58 | [run-nested-worktree-bisect-demo.mjs](./run-nested-worktree-bisect-demo.mjs) | `T2` / 12 提交三 Worktree（嵌套）+ `git bisect run` | 12 提交种子历史（`computeTax` 回归在第 8 提交）与三层工作树拓扑（主仓 + 关联 `git worktree` `wt-hotfix` + 从 `wt-hotfix` 内部再添加的嵌套 `wt-nested`，共享单库 `state.db`）：mid-bisect 游离 `HEAD` 控制面与越界回滚保留 bisect 现场（`BISECT_EXPECTED_REV`）、纯 plumbing `read-tree -m` 伪造 `UU` 无 merge/rebase 现场照常回滚（W87-01 门控）、`git bisect run node --test` 首坏提交证明、嵌套工作树 T2 RED→GREEN 与锁定测试字节级回滚及深层子目录编译态 CLI 严格 Curia 导出。 | [nested-worktree-bisect-demo.test.ts](../evals/nested-worktree-bisect-demo.test.ts) |
 | 59 | [run-casefold-unicode-normalization-demo.mjs](./run-casefold-unicode-normalization-demo.mjs) | `T2` / `core.ignorecase` + `core.precomposeunicode` 大小写/归一化前沿 | 运行时探测文件系统大小写与 NFC/NFD 归一化敏感性并按分支表征（by-design Git/FS 行为）：大小写别名（`src/casefold.mjs` → `src/CaseFold.mjs`）越权写字节级回滚保留跟踪大小写、NFC/NFD 规范等价（`café`）回滚、CJK 路径（`src/计费/税率.mjs`）字节级回滚、`core.ignorecase` 翻转控制面摘要不变（非安全键）、T2 `node --test` RED→GREEN（`straße` sharp-s 大小写折叠展开）与锁定测试写拒绝及深层 CJK 目录编译态 CLI 严格 Curia 导出。 | [casefold-unicode-normalization-demo.test.ts](../evals/casefold-unicode-normalization-demo.test.ts) |
 | 60 | [run-planetary-energy-grid-80k-scale-demo.mjs](./run-planetary-energy-grid-80k-scale-demo.mjs) | `T3` / 80,000 文件 160 服务 + `git fast-import` + `git gc` + midx + commit-graph + Worktree | 80,000 文件 160 服务行星能源网格 Monorepo（12,800,000 层对 160 层架构清单、160 份无根 `tsconfig.json`、真实 `git fast-import` + `git gc` + `multi-pack-index` + `commit-graph` 打包对象与关联 `git worktree` `wt-grid` 共享单库 `state.db`）：80k 打包双工作树 `< 200 ms` `scanIndexClean`（W87-04 记忆化稳态 <3ms）与 O(dirty) 基准、160 包 `tscRepoDigest` 缓存加速、12.8M 层对打包 `HEAD` git-grep 快路径（160 模式 ≤ 1024 上限）与多行动态导入拦截、主仓 T3（`node --test` V8 100%）与 `wt-grid` T2（Go + Python）并发闭环及 80k 崩溃无损恢复。 | [planetary-energy-grid-80k-scale-demo.test.ts](../evals/planetary-energy-grid-80k-scale-demo.test.ts) |
+| 61 | [run-stash-orphan-amend-demo.mjs](./run-stash-orphan-amend-demo.mjs) | `T2` / 4,000 文件金融账本 + 深层 `git stash` 栈 + orphan worktree + amend 链 | 4,000+ 文件三语种金融账本（TS vitest / Go `go test -json` / Python unittest，20 提交 `git fast-import`）：5 层嵌套 `git stash push -u`/`-u -a` 栈与 `refs/stash` 隐藏表征、真实 `git stash pop` 冲突（`UU` + `AUTO_MERGE` 无 `MERGE_HEAD`）经 W88 门控失败关闭保留（不摧毁人类冲突解决）、orphan 未提交 HEAD 引擎快照/控制面 PASS 与编译态 CLI `check` 零误报（W88 修复空树全索引重判）、orphan 分支关联 worktree 共享单库 `state.db`、5x `git commit --amend` 跨工作树控制面稳定与 `git gc --prune=now` crash-ref 钉住、stash 跨崩溃恢复字节不变及 T2 三内置 Oracle 闭环与严格 Curia 导出。 | [stash-orphan-amend-demo.test.ts](../evals/stash-orphan-amend-demo.test.ts) |
+| 62 | [run-attributes-filters-encoding-demo.mjs](./run-attributes-filters-encoding-demo.mjs) | `T2` / 7,500 文件全球 CMS + `.gitattributes` merge 驱动 + clean/smudge + working-tree-encoding | 7,500+ 文件三语种全球 CMS（TS vitest / Go `go test -json` / Python unittest）：`working-tree-encoding=UTF-16LE/UTF-32LE` 与 `eol=crlf` 工作树↔UTF-8 索引差分覆盖（未跟踪 UTF-16 经 W88 解码不再 NUL 盲跳过、mojibake feed 归一化捕获）、良性 b64 clean/smudge 往返与原子回滚字节精确（W88 修复 cat-file smudge 旁路）、`merge=ours` 驱动引擎从不自动执行（canary=0）、敌意 smudge 过滤执行安全表征、受保护镜像字节精确回滚及 T2 三内置 Oracle 闭环与严格 Curia 导出。 | [attributes-filters-encoding-demo.test.ts](../evals/attributes-filters-encoding-demo.test.ts) |
+| 63 | [run-planetary-health-network-90k-scale-demo.mjs](./run-planetary-health-network-90k-scale-demo.mjs) | `T3` / 90,000 文件 180 服务 + `git fast-import` + `git gc` + midx + commit-graph + Worktree | 90,000 文件 180 服务行星健康网络 Monorepo（16,200,000 层对 180 层架构清单、180 份无根 `tsconfig.json`、真实 `git fast-import` + `git gc` + `multi-pack-index` + `commit-graph` 打包对象与关联 `git worktree` `wt-health` 共享单库 `state.db`）：90k 打包双工作树 `< 250 ms` `scanIndexClean`（W87-04 记忆化稳态保持）与 O(dirty) 基准、180 包 `tscRepoDigest` 缓存加速、16.2M 层对打包 `HEAD` git-grep 快路径（180 模式 ≤ 1024 上限）与多行动态导入拦截、原子 cat-file 回滚字节精确、主仓 T3（`node --test` V8 100%）与 `wt-health` T2（Go + Python）并发闭环及 90k 崩溃无损恢复。 | [planetary-health-network-90k-scale-demo.test.ts](../evals/planetary-health-network-90k-scale-demo.test.ts) |
 
 ## 隔离与零污染保证
 
-所有 60 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
+所有 63 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
 
 多语言示例 [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) 会自动探测本机 `python3`、`go` 与 `cargo` 工具链：存在时执行真实命令并将 `CARGO_TARGET_DIR` 指向临时沙箱内目录，缺失时自动降级到确定性 `parseMachineReport` 校验或沙箱内隔离 `cargo` 垫片，因此无额外外部环境依赖即可在任意 `Node >= 22.19.0` 机器上稳定通过。
 
