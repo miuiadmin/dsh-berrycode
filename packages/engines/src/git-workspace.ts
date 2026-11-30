@@ -29,6 +29,7 @@ interface SnapshotMirror {
   readonly dirty: ReadonlyMap<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>;
   readonly protectedStates: ReadonlyMap<string, FileSnap>;
   readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string>;
+  readonly ignoredTruncated: boolean;
 }
 
 const DEFAULT_MAX_MIRROR_BYTES = 10 * 1024 * 1024;
@@ -54,6 +55,8 @@ const SECURITY_IGNORED_RE = /(?:^|\/)(?:\.env(?:\.[^/]+)?|USER-TOKEN\.txt|\.npmr
 const MAX_IGNORED_WALK_FILES = 5_000;
 /** 忽略文件内容哈希上限：超出预算的忽略文件退化为 stat 快照（仍能检测 size/mtime 变化）。 */
 const MAX_IGNORED_WALK_BYTES = 32 * 1024 * 1024;
+/** W87-02：安全敏感忽略文件豁免的专属硬上限（文件数）；超出即失败关闭截断标记，杜绝 O(全部安全命名忽略文件) DoS。 */
+const MAX_SECURITY_IGNORED_FILES = 5_000;
 const ABSENT: FileSnap = { existed: false, isFile: false, dev: 0, ino: 0, nlink: 0, mtimeMs: 0, ctimeMs: 0, size: 0, mode: 0, bytes: null, sha256: null, skippedTooLarge: false, linkTarget: null };
 const sha256 = (data: Buffer | string): string => createHash('sha256').update(data).digest('hex');
 /** 未合并（冲突）索引态：此类路径的人类冲突解决绝不能被回滚破坏，须失败关闭保留 rebase/merge 现场。 */
@@ -226,22 +229,54 @@ function securityConfigFromGit(stdout: string): string {
   for (const rec of stdout.split('\0')) { if (!rec) continue; const nl = rec.indexOf('\n'); const key = (nl < 0 ? rec : rec.slice(0, nl)).toLowerCase(); if (SECURITY_CONFIG_KEY_RE.test(key)) out.push(`${key}=${nl < 0 ? 'true' : rec.slice(nl + 1)}`); }
   return out.sort().join('\n');
 }
-/** 计算 Git 控制面 SHA-256 摘要（.git/HEAD 链/安全相关 config（git 解析器视图）/config.worktree/info/exclude/hooks/alternates + 对象库缓存健康判定）。 */
+/** W87-04：config 安全视图 / 对象库缓存健康判定按 (path,mtime,size) 签名记忆化——未变更控制面不再每次派发重复 spawn git（稳态 <3ms）。 */
+const CONFIG_VIEW_CACHE = new Map<string, { readonly sig: string; readonly cfg: string; readonly wt: string | null; readonly targets: readonly string[] }>();
+const CACHE_HEALTH_CACHE = new Map<string, { readonly sig: string; readonly ok: boolean }>();
+const fileSig = (fp: string): string => { try { const st = fs.lstatSync(fp); return `${st.mtimeMs}:${st.size}:${st.ctimeMs}`; } catch { return 'absent'; } };
+const sigOf = (paths: readonly string[]): string => paths.map((p) => `${p}=${fileSig(p)}`).join('|');
+const includeTargetsOf = (view: string, base: string): string[] => { const out: string[] = []; for (const line of view.split('\n')) { const m = /^include(?:if\..+)?\.path=(.+)$/.exec(line); if (!m) continue; const v = m[1]!; out.push(v.startsWith('~/') ? path.join(process.env.HOME ?? '/', v.slice(2)) : path.resolve(base, v)); } return out; };
+const evictOldest = (cache: Map<string, unknown>): void => { if (cache.size >= 64) cache.delete(cache.keys().next().value!); };
+/** 计算 Git 控制面 SHA-256 摘要（.git/HEAD 链/安全相关 config（git 解析器视图，含 worktree-config include 目标）/config.worktree/info/exclude/hooks/alternates + 对象库缓存健康判定）。 */
 export async function verifyGitControlPlane(repoRoot: string): Promise<GitControlPlaneCheck> {
   const h = createHash('sha256'), info = inspectGitHead(repoRoot, h);
   if (!info.ok) return info;
   const { gitDir, commonDir, cf, configRaw } = info;
   const hashOpt = (tag: string, fp: string): void => { h.update(`${tag}\0`); try { const st = fs.lstatSync(fp); h.update(st.isSymbolicLink() ? `L:${fs.readlinkSync(fp)}\0` : st.isFile() ? `F:${sha256(fs.readFileSync(fp))}\0` : 'D\0'); } catch { h.update('<absent>\0'); } };
-  const cfgList = await execHardenedGit(repoRoot, ['config', '--local', '--list', '--null', '--includes']);
-  h.update('CONFIG\0').update(cfgList.exitCode === 0 ? securityConfigFromGit(cfgList.stdout) : canonicalSecurityConfig(configRaw)).update('\0');
+  // W87-03/04：git 解析器安全视图（300ms 紧预算，超时失败关闭回退原始字节解析）按 config/config.worktree/include 目标签名缓存；worktreeConfig=true 时另取 --worktree --includes 视图使 worktree include 目标可见。
+  const cfgPath = path.join(commonDir, 'config'), wtPath = path.join(gitDir, 'config.worktree'), ck = realAbs(gitDir);
+  let view = CONFIG_VIEW_CACHE.get(ck);
+  if (view && view.sig !== sigOf([cfgPath, wtPath, ...view.targets])) view = undefined;
+  if (!view) {
+    const cfgList = await execHardenedGit(repoRoot, ['config', '--local', '--list', '--null', '--includes'], { timeoutMs: 300 });
+    const cfg = cfgList.exitCode === 0 ? securityConfigFromGit(cfgList.stdout) : canonicalSecurityConfig(configRaw);
+    let wt: string | null = null;
+    if (/(?:^|\n)extensions\.worktreeconfig=true(?:\n|$)/.test(cfg)) {
+      const wtList = await execHardenedGit(repoRoot, ['config', '--worktree', '--list', '--null', '--includes'], { timeoutMs: 300 });
+      let wtRaw = Buffer.alloc(0); try { wtRaw = fs.readFileSync(wtPath); } catch { /* absent */ }
+      wt = wtList.exitCode === 0 ? securityConfigFromGit(wtList.stdout) : canonicalSecurityConfig(wtRaw);
+    }
+    const targets = [...includeTargetsOf(cfg, commonDir), ...(wt === null ? [] : includeTargetsOf(wt, gitDir))];
+    const sig = sigOf([cfgPath, wtPath, ...targets]);
+    view = { sig, cfg, wt, targets };
+    if (sigOf([cfgPath, wtPath, ...targets]) === sig) { evictOldest(CONFIG_VIEW_CACHE); CONFIG_VIEW_CACHE.set(ck, view); }
+  }
+  h.update('CONFIG\0').update(view.cfg).update('\0');
+  if (view.wt !== null) h.update('WT_CONFIG\0').update(view.wt).update('\0');
   for (const [k, fp] of [['WORKTREE_CONFIG', path.join(gitDir, 'config.worktree')], ['COMMONDIR', cf], ['EXCLUDE', path.join(commonDir, 'info', 'exclude')], ['ATTRS', path.join(commonDir, 'info', 'attributes')], ['SPARSE_CHECKOUT', path.join(gitDir, 'info', 'sparse-checkout')], ...(gitDir !== commonDir ? [['COMMON_SPARSE_CHECKOUT', path.join(commonDir, 'info', 'sparse-checkout')] as const] : []), ['ALTERNATES', path.join(commonDir, 'objects', 'info', 'alternates')]] as const) hashOpt(k, fp);
-  // W86-01/02：对象库缓存（commit-graph/midx，含 split/incremental 链目录）不再做原始字节相等哈希——合法 gc/expire 重写会误报。
-  // 改为健康判定：git 2.54 `commit-graph verify`/`multi-pack-index verify` 校验 checksum + 结构 + 根树 OID↔对象一致性，
-  // 链 graft/损坏 → BAD（摘要变更，失败关闭）；合法重写保持 OK（摘要不变）。脏枚举另以 core.commitGraph=false 免疫 graft。
-  const cgOn = fs.existsSync(path.join(commonDir, 'objects', 'info', 'commit-graph')) || fs.existsSync(path.join(commonDir, 'objects', 'info', 'commit-graphs'));
-  const mxOn = fs.existsSync(path.join(commonDir, 'objects', 'pack', 'multi-pack-index')) || fs.existsSync(path.join(commonDir, 'objects', 'pack', 'multi-pack-index.d'));
-  const cacheOk = (!cgOn || (await execHardenedGit(repoRoot, ['commit-graph', 'verify'])).exitCode === 0) && (!mxOn || (await execHardenedGit(repoRoot, ['multi-pack-index', 'verify'])).exitCode === 0);
-  h.update('CACHE_HEALTH\0').update(cacheOk ? 'OK\0' : 'BAD\0');
+  // W86-01/02：对象库缓存（commit-graph/midx，含 split/incremental 链目录）不做原始字节相等哈希——合法 gc/expire 重写会误报。
+  // 健康判定：git 2.54 verify 校验 checksum + 结构 + 根树 OID↔对象一致性，graft/损坏 → BAD（失败关闭），合法重写保持 OK；脏枚举另以 core.commitGraph=false 免疫 graft。
+  // W87-04：判定按缓存文件 (path,mtime,size) 签名记忆化（2s 紧预算，超时失败关闭 BAD），未变更缓存不再每次派发重复 verify。
+  const cgFile = path.join(commonDir, 'objects', 'info', 'commit-graph'), cgDir = path.join(commonDir, 'objects', 'info', 'commit-graphs');
+  const mxFile = path.join(commonDir, 'objects', 'pack', 'multi-pack-index'), mxDir = path.join(commonDir, 'objects', 'pack', 'multi-pack-index.d');
+  const cgOn = fs.existsSync(cgFile) || fs.existsSync(cgDir), mxOn = fs.existsSync(mxFile) || fs.existsSync(mxDir);
+  const cachePaths = [cgFile, mxFile]; for (const d of [cgDir, mxDir]) { try { for (const e of fs.readdirSync(d)) cachePaths.push(path.join(d, e)); } catch { /* absent */ } }
+  const hk = realAbs(commonDir), hsig = sigOf(cachePaths.sort());
+  let health = CACHE_HEALTH_CACHE.get(hk);
+  if (!health || health.sig !== hsig) {
+    const ok = (!cgOn || (await execHardenedGit(repoRoot, ['commit-graph', 'verify'], { timeoutMs: 2_000 })).exitCode === 0) && (!mxOn || (await execHardenedGit(repoRoot, ['multi-pack-index', 'verify'], { timeoutMs: 2_000 })).exitCode === 0);
+    health = { sig: hsig, ok }; evictOldest(CACHE_HEALTH_CACHE); CACHE_HEALTH_CACHE.set(hk, health);
+  }
+  h.update('CACHE_HEALTH\0').update(health.ok ? 'OK\0' : 'BAD\0');
   const walkHooks = (dir: string, pre: string): void => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       const hp = path.join(dir, e.name), rel = pre ? `${pre}/${e.name}` : e.name;
@@ -293,7 +328,7 @@ async function resolveHeadGitlinks(realRoot: string): Promise<ReadonlyMap<string
 }
 
 /** 零写 .git/objects 枚举当前脏路径（status --porcelain=v2 -z --ignored=matching）。 */
-async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: readonly DirtyPathEntry[]; readonly gitlinks: ReadonlySet<string>; readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string> }> {
+async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: readonly DirtyPathEntry[]; readonly gitlinks: ReadonlySet<string>; readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string>; readonly ignoredTruncated: boolean }> {
   const realRoot = realAbs(repoRoot);
   let [res, gitlinks] = await Promise.all([execHardenedGit(repoRoot, ['-c', 'core.commitGraph=false', '-c', 'core.multiPackIndex=false', '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none']), resolveHeadGitlinks(realRoot)]);
   const fallback = res.exitCode !== 0;
@@ -301,8 +336,8 @@ async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: re
   if (res.exitCode !== 0) throw new Error(`git status failed (${res.exitCode}): ${res.stderr.trim()}`);
   const afterSpace = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p === -1) return null; } return s.slice(p + 1); };
   const tokens = res.stdout.split('\0'), out: DirtyPathEntry[] = [], indexEntries = new Map<string, string>(), renames = new Map<string, string>();
-  const ignoredWalk = { files: 0 };
-  const walkIgnored = (relDir: string): void => { try { const entries = fs.readdirSync(path.join(repoRoot, relDir), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)); for (const e of entries) { if (HEAVY_IGNORED_DIRS.has(e.name)) continue; const rel = `${relDir}${e.name}`; if (e.isDirectory()) { walkIgnored(`${rel}/`); continue; } const sec = SECURITY_IGNORED_RE.test(rel); if (!sec && ignoredWalk.files >= MAX_IGNORED_WALK_FILES) continue; if (!sec) ignoredWalk.files += 1; out.push({ path: rel, untracked: true, status: '!' }); } } catch { /* ignore */ } };
+  const ignoredWalk = { files: 0, sec: 0, truncated: false };
+  const walkIgnored = (relDir: string): void => { if (ignoredWalk.truncated) return; try { const entries = fs.readdirSync(path.join(repoRoot, relDir), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)); for (const e of entries) { if (ignoredWalk.truncated) return; if (HEAVY_IGNORED_DIRS.has(e.name)) continue; const rel = `${relDir}${e.name}`; if (e.isDirectory()) { walkIgnored(`${rel}/`); continue; } const sec = SECURITY_IGNORED_RE.test(rel); if (sec) { if (ignoredWalk.sec >= MAX_SECURITY_IGNORED_FILES) { ignoredWalk.truncated = true; return; } ignoredWalk.sec += 1; } else { if (ignoredWalk.files >= MAX_IGNORED_WALK_FILES) continue; ignoredWalk.files += 1; } out.push({ path: rel, untracked: true, status: '!' }); } } catch { /* ignore */ } };
   for (let i = 0; i < tokens.length; i += 1) {
     const rec = tokens[i]; if (!rec) continue;
     if (rec.startsWith('? ')) out.push({ path: rec.slice(2), untracked: true, status: '?' });
@@ -329,7 +364,7 @@ async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: re
       if (dirty) out.push({ path: sp, untracked: false, status: '.M' });
     }
   }
-  return { dirty: out, gitlinks: new Set(gitlinks.keys()), indexEntries, renames };
+  return { dirty: out, gitlinks: new Set(gitlinks.keys()), indexEntries, renames, ignoredTruncated: ignoredWalk.truncated };
 }
 export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPathEntry[]> { return (await listDirtyInternal(repoRoot)).dirty; }
 
@@ -358,15 +393,15 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const protectedStates = new Map<string, FileSnap>(), dirty = new Map<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>();
     for (const raw of protectedPaths) { const rel = toRel(realRoot, raw); protectedStates.set(rel, this.snapFile(realRoot, rel, false)); }
     const preInfo = await listDirtyInternal(realRoot);
-    let ignoredBytes = 0;
+    let ignoredBytes = 0, secBytes = 0, ignoredTruncated = preInfo.ignoredTruncated;
     for (const e of preInfo.dirty) {
       const rel = toRel(realRoot, e.path);
       const securityIgnored = e.status === '!' && SECURITY_IGNORED_RE.test(rel);
       let hashContent = e.status !== '!' || securityIgnored;
-      if (hashContent && e.status === '!' && !securityIgnored) { try { const st = fs.lstatSync(path.join(realRoot, rel)); if (!st.isFile() || ignoredBytes + st.size > MAX_IGNORED_WALK_BYTES) hashContent = false; else ignoredBytes += st.size; } catch { /* absent */ } }
+      if (hashContent && e.status === '!') { try { const st = fs.lstatSync(path.join(realRoot, rel)); if (!st.isFile()) hashContent = false; else if (securityIgnored) { if (secBytes + st.size > MAX_IGNORED_WALK_BYTES) { hashContent = false; ignoredTruncated = true; } else secBytes += st.size; } else if (ignoredBytes + st.size > MAX_IGNORED_WALK_BYTES) hashContent = false; else ignoredBytes += st.size; } catch { /* absent */ } }
       if (!dirty.has(rel) || !e.untracked) dirty.set(rel, { entry: { ...e, path: rel }, snap: this.snapFile(realRoot, rel, true, hashContent) });
     }
-    const mirrorId = randomUUID(); this.mirrors.set(mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries, renames: preInfo.renames });
+    const mirrorId = randomUUID(); this.mirrors.set(mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries, renames: preInfo.renames, ignoredTruncated });
     if (this.mirrors.size > MAX_STORED_MIRRORS) { const first = this.mirrors.keys().next().value; if (first) this.mirrors.delete(first); }
     return { repoRoot: realRoot, capturedAt: Date.now(), controlPlaneDigest: cp.digest, dirtyPaths: [...dirty.keys()], protectedPaths: [...protectedStates.keys()], mirrorId };
   }
@@ -375,7 +410,9 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     if (!postCp.ok || postCp.digest !== input.snapshot.controlPlaneDigest) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED', detail: postCp.ok ? 'Git control-plane digest changed during dispatch' : postCp.detail };
     const mirror = this.mirrors.get(input.snapshot.mirrorId);
     if (!mirror) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: 'Pre-dispatch mirror missing/evicted' };
-    const { dirty: postList, gitlinks: headGitlinks, indexEntries: postIdx, renames: postRenames } = await listDirtyInternal(realRoot), postDirty = new Map<string, DirtyPathEntry>(), changed = new Set<string>();
+    const { dirty: postList, gitlinks: headGitlinks, indexEntries: postIdx, renames: postRenames, ignoredTruncated: postTruncated } = await listDirtyInternal(realRoot), postDirty = new Map<string, DirtyPathEntry>(), changed = new Set<string>();
+    // W87-02：安全敏感忽略文件枚举/哈希超出硬预算（5,000 文件 / 32MB）→ 截断标记失败关闭，绝不无界行走或放行未哈希内容。
+    if (mirror.ignoredTruncated || postTruncated) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: `security-ignored walk truncated (fail-closed): exceeded ${MAX_SECURITY_IGNORED_FILES}-file / ${MAX_IGNORED_WALK_BYTES}-byte budget` };
     for (const e of postList) { const rel = toRel(realRoot, e.path); if (!postDirty.has(rel) || !e.untracked) postDirty.set(rel, { ...e, path: rel }); }
     for (const [rel, e] of postDirty) {
       const pre = mirror.dirty.get(rel); if (!pre) { changed.add(rel); continue; }
@@ -418,6 +455,9 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
 
   private async rollbackUnauthorized(realRoot: string, unauthorized: ReadonlySet<string>, postDirty: ReadonlyMap<string, DirtyPathEntry>, mirror: SnapshotMirror, postIdx: ReadonlyMap<string, string>): Promise<{ readonly rolledBack: readonly string[]; readonly failed: readonly string[]; readonly preserved: readonly string[] }> {
     const rolledBack: string[] = [], failed: string[] = [], preserved: string[] = [];
+    // W87-01：UU 失败关闭保留仅认真实进行中的 merge/rebase/cherry-pick/revert 现场；纯 plumbing（read-tree -m 等）伪造的未合并态照常回滚。
+    const headInfo = inspectGitHead(realRoot), mergeGitDir = headInfo.ok ? headInfo.gitDir : '';
+    const mergeState = mergeGitDir !== '' && ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'].some((f) => fs.existsSync(path.join(mergeGitDir, f)));
     const execRetry = async (args: readonly string[]): Promise<ExecGitResult> => { let r = await execHardenedGit(realRoot, args); for (let i = 1; i <= 5 && r.exitCode !== 0 && /index\.lock/i.test(r.stderr); i += 1) { await new Promise((res) => setTimeout(res, i * 30)); r = await execHardenedGit(realRoot, args); } return r; };
     const restoreIdx = async (rel: string, preIdx: string | undefined, curIdx: string | undefined, staged: boolean): Promise<boolean> => {
       if (preIdx === curIdx && (!staged || preIdx !== undefined)) return true;
@@ -436,7 +476,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     for (const rel of ordered) {
       if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
       const preSt = mirror.dirty.get(rel)?.entry.status ?? '', postSt = postDirty.get(rel)?.status ?? '';
-      if (UNMERGED_STATUS_RE.test(preSt) || UNMERGED_STATUS_RE.test(postSt)) { preserved.push(rel); continue; }
+      if (mergeState && (UNMERGED_STATUS_RE.test(preSt) || UNMERGED_STATUS_RE.test(postSt))) { preserved.push(rel); continue; }
       let ok = true;
       try {
         const fullPath = path.join(realRoot, rel), post = postDirty.get(rel), preDirty = mirror.dirty.get(rel)?.snap, preProt = mirror.protectedStates.get(rel), staged = Boolean(post && !post.untracked && post.status[0] !== '.');

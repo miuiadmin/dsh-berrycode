@@ -357,7 +357,7 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     expect(cycle20Ms - cycle1Ms).toBeLessThan(400);
   }, 60_000);
 
-  it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (57 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,475 hard cap', () => {
+  it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (60 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,475 hard cap', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:gameserver', 'examples/run-multiplayer-game-server-demo.mjs', 'evals/multiplayer-game-server-demo.test.ts'],
@@ -371,23 +371,23 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     }
 
     const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(57);
-    expect(steps.slice(-6, -3)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
+    expect(steps).toHaveLength(60);
+    expect(steps.slice(-9, -6)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
     const referenced = steps.map((s) => /^node\s+(examples\/run-[a-z0-9-]+\.mjs)$/.exec(s)?.[1]);
     expect(referenced.every((r): r is string => typeof r === 'string')).toBe(true);
-    expect(new Set(referenced).size).toBe(57);
+    expect(new Set(referenced).size).toBe(60);
     const diskDemos = readdirSync(join(REPO_ROOT, 'examples'))
       .filter((name) => /^run-.*\.mjs$/.test(name))
       .map((name) => `examples/${name}`)
       .sort();
-    expect(diskDemos).toHaveLength(57);
+    expect(diskDemos).toHaveLength(60);
     expect([...referenced].sort()).toEqual(diskDemos);
 
     const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 57 个示例索引');
-    expect(examplesReadme).toContain('全部 57 个');
-    expect(examplesReadme).toContain('所有 57 个示例脚本');
-    expect(examplesReadme).toContain('四十五大规模化');
+    expect(examplesReadme).toContain('## 60 个示例索引');
+    expect(examplesReadme).toContain('全部 60 个');
+    expect(examplesReadme).toContain('所有 60 个示例脚本');
+    expect(examplesReadme).toContain('四十八大规模化');
     expect(examplesReadme).not.toContain('51 个');
     expect(examplesReadme).not.toContain('三十九');
     for (const [script, demo, evalFile] of newDemos) {

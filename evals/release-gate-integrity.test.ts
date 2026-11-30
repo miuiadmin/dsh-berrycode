@@ -224,7 +224,7 @@ describe('Curia Mechanism Freeze Release Gate Integrity (ARCHITECTURE.md §1.1 &
     }
   });
 
-  it('6. Demo Catalog Integrity: package.json demo:all covers all 57 examples/*.mjs files bidirectionally', () => {
+  it('6. Demo Catalog Integrity: package.json demo:all covers all 60 examples/*.mjs files bidirectionally', () => {
     const rootPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
       readonly scripts?: Record<string, string>;
     };
@@ -244,8 +244,8 @@ describe('Curia Mechanism Freeze Release Gate Integrity (ARCHITECTURE.md §1.1 &
     }
 
     const uniqueReferenced = [...new Set(referencedDemos)];
-    expect(uniqueReferenced).toHaveLength(57);
-    expect(referencedDemos).toHaveLength(57);
+    expect(uniqueReferenced).toHaveLength(60);
+    expect(referencedDemos).toHaveLength(60);
 
     for (const relDemo of uniqueReferenced) {
       expect(existsSync(join(REPO_ROOT, relDemo)), `Missing demo script on disk: ${relDemo}`).toBe(true);
@@ -256,7 +256,7 @@ describe('Curia Mechanism Freeze Release Gate Integrity (ARCHITECTURE.md §1.1 &
       .map((entry) => `examples/${entry.name}`)
       .sort();
 
-    expect(diskDemos).toHaveLength(57);
+    expect(diskDemos).toHaveLength(60);
     expect([...uniqueReferenced].sort()).toEqual(diskDemos);
   });
 });

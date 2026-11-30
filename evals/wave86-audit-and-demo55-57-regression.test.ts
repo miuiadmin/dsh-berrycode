@@ -425,7 +425,7 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
     expect(ms).toBeLessThan(1500);
   }, 90_000);
 
-  it('W86-5 demos #55/#56/#57 wiring: root scripts + demo:all (57 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
+  it('W86-5 demos #55/#56/#57 wiring: root scripts + demo:all (60 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:rebase', 'examples/run-rebase-rerere-recovery-demo.mjs', 'evals/rebase-rerere-recovery-demo.test.ts'],
@@ -438,15 +438,15 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
       expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
     }
     const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(57);
-    expect(steps.slice(-3)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
-    expect(new Set(steps).size).toBe(57);
+    expect(steps).toHaveLength(60);
+    expect(steps.slice(-6, -3)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
+    expect(new Set(steps).size).toBe(60);
 
     const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 57 个示例索引');
-    expect(examplesReadme).toContain('全部 57 个');
-    expect(examplesReadme).toContain('所有 57 个示例脚本');
-    expect(examplesReadme).toContain('四十五大规模化');
+    expect(examplesReadme).toContain('## 60 个示例索引');
+    expect(examplesReadme).toContain('全部 60 个');
+    expect(examplesReadme).toContain('所有 60 个示例脚本');
+    expect(examplesReadme).toContain('四十八大规模化');
     for (const [script, demo, evalFile] of newDemos) {
       expect(examplesReadme).toContain(`pnpm run ${script}`);
       expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);
