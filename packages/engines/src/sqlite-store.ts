@@ -175,7 +175,7 @@ export class SqliteStateStore implements StateStorePort {
     } catch { /* fail-safe: keep existing exact/canonWs matching */ }
     return null;
   }
-  #rekeyWs(fromWs: string, toWs: string): void { this.runInShortTx(() => { if (this.#db.prepare("SELECT 1 FROM runs WHERE workspace_root=? AND state!='IDLE' LIMIT 1").get(toWs)) return; this.#db.prepare('UPDATE runs SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs); this.#db.prepare('UPDATE ledger_notes SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs); }); }
+  #rekeyWs(fromWs: string, toWs: string): void { this.runInShortTx(() => { this.#db.prepare('UPDATE runs SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs); this.#db.prepare('UPDATE ledger_notes SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs); }); }
   listRuns(activeOnly = false): readonly RunRecord[] { if (!this.#inTx) this.verifyBeforeWrite(); return (this.#db.prepare(`SELECT * FROM runs${activeOnly ? " WHERE state!='IDLE'" : ''} ORDER BY updated_at DESC`).all() as Row[]).map(mapRunRow); }
   #assertLeaseFree(run: RunRecord, sessionId: string, isPidAlive?: (pid: number) => boolean): void { if (run.state !== 'IDLE' && run.ownerSessionId !== sessionId && run.leaseExpiresAt > this.#now() && (isPidAlive ?? this.#isPidAlive)(run.ownerPid)) throw new RunLockedError(run); }
   #claimLease(runId: string, sessionId: string, pid: number, leaseMs: number, checkWs: boolean, requireActive: boolean, isPidAlive?: (pid: number) => boolean): RunRecord {

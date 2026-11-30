@@ -41,7 +41,7 @@ describe('examples/run-global-social-graph-20k-scale-demo.mjs Large-Project Demo
     for (const marker of [
       'Large-Project Demo #36: 20,000-File 40-Service Global Social Graph & Feed Monorepo (800,000 Layer-File Pairs + Real git gc Packed Objects + Linked git worktree wt-feed)',
       '[Stage 1] 20,000-File git gc Packed Repo + Linked Worktree Scale Benchmark',
-      'Scale verified : 40 services x 500 = 20000 graph files (20012 tracked) | git fast-import=',
+      'Scale verified : 40 services x 500 = 20000 graph files (20012 tracked) | git gc packed=',
       '| 2 worktrees (main, wt-feed) | tsconfigs=40 (no root) | layers=40 (800000 pairs)',
       'Shared state.db: repoHash=',
       '| dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0',

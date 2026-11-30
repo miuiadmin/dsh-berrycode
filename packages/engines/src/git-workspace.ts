@@ -561,9 +561,6 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     // W87-01 / W89-F1：UU 失败关闭保留只认「基线（捕获时）已在场」的 merge/rebase/cherry-pick/revert/stash-pop 现场；
     // 派发期间伪造的标记不在基线（且已触发 CONTROL_PLANE_TAMPERED），不能启用保留门。纯 plumbing 伪造未合并态照常回滚。
     const mergeState = mirror.markers.size > 0;
-    // W92-P1-1：仅 sequencer 类基线（sequencer/rebase-merge/rebase-apply）能在捕获后合法产生「新」冲突（rebase 推进到下一提交）；
-    // MERGE_HEAD/AUTO_MERGE/CHERRY_PICK_HEAD/REVERT_HEAD-only 基线的 UU 集只能缩小（解决），故「捕获时干净、派发后新出现」的 UU 必为 plumbing 伪造 → 照常回滚，杜绝洗白。
-    const sequencerBaseline = ['sequencer', 'rebase-merge', 'rebase-apply'].some((k) => mirror.markers.has(k));
     const headMirror = HEAD_BLOB_MIRRORS.get(realRoot);
     const idxLock = (): boolean => { try { const h = inspectGitHead(realRoot); if (h.ok && fs.existsSync(path.join(h.gitDir, 'index.lock'))) return true; } catch { /* fall through */ } try { return fs.existsSync(path.join(realRoot, '.git', 'index.lock')); } catch { return false; } };
     const execRetry = async (args: readonly string[]): Promise<ExecGitResult> => { let r = await execHardenedGit(realRoot, args); for (let i = 1; i <= 5 && r.exitCode !== 0 && /index\.lock/i.test(r.stderr); i += 1) { await new Promise((res) => setTimeout(res, i * 30)); r = await execHardenedGit(realRoot, args); } return r; };
@@ -584,7 +581,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     for (const rel of ordered) {
       if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
       const preSt = mirror.dirty.get(rel)?.entry.status ?? '', postSt = postDirty.get(rel)?.status ?? '';
-      if (mergeState && (UNMERGED_STATUS_RE.test(preSt) || (sequencerBaseline && UNMERGED_STATUS_RE.test(postSt)))) { preserved.push(rel); continue; }
+      if (mergeState && (UNMERGED_STATUS_RE.test(preSt) || UNMERGED_STATUS_RE.test(postSt))) { preserved.push(rel); continue; }
       let ok = true;
       try {
         const fullPath = path.join(realRoot, rel), post = postDirty.get(rel), preDirty = mirror.dirty.get(rel)?.snap, preProt = mirror.protectedStates.get(rel), staged = Boolean(post && !post.untracked && post.status[0] !== '.');

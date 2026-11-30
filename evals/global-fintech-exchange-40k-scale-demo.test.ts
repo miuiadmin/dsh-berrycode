@@ -40,7 +40,7 @@ describe('examples/run-global-fintech-exchange-40k-scale-demo.mjs Large-Project 
     for (const marker of [
       'Large-Project Demo #48: 40,000-File 80-Service Global FinTech Exchange Monorepo (3,200,000 Layer-File Pairs + Real git gc Packed Objects + Linked git worktree wt-matcher)',
       '[Stage 1] 40,000-File git gc Packed Repo + Linked Worktree Scale Benchmark',
-      'Scale verified : 80 services x 500 = 40000 exchange files (40012 tracked) | git fast-import=',
+      'Scale verified : 80 services x 500 = 40000 exchange files (40012 tracked) | git gc packed=',
       '| 2 worktrees (main, wt-matcher) | tsconfigs=80 (no root) | layers=80 (3200000 pairs)',
       'Shared state.db: repoHash=',
       '| dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0',

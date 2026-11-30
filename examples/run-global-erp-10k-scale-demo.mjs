@@ -15,7 +15,7 @@
  */
 import assert from 'node:assert/strict';
 import { perfBudget, machineBudget } from './perf-budget.mjs';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
@@ -28,6 +28,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -54,7 +55,7 @@ const DIRTY_TSC_PACKAGES = ['mod-01', 'mod-12', 'mod-25'];
 const REUSE_CATALOG_MAX_BYTES = 1200;
 const PREWARM_PACK_MAX_BYTES = 2200;
 const RECOVERY_BRIEFING_MAX_BYTES = 1536;
-const FAST_IMPORT_FLUSH_BYTES = 512 * 1024;
+const WRITE_BATCH_SIZE = 256;
 
 const tStart = performance.now();
 const hr = () => console.log('─'.repeat(80));
@@ -110,14 +111,14 @@ function loadBuiltClient() {
   });
 }
 
-function gitSync(cwd, args, extraEnv = {}, timeout = 45_000) {
+function gitSync(cwd, args, extraEnv = {}) {
   return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
     cwd,
     env: { ...process.env, ...extraEnv },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 32 * 1024 * 1024,
-    timeout,
+    timeout: 45_000,
   }).trim();
 }
 
@@ -396,103 +397,14 @@ const { specs: UNIT_SPECS, sliceUnitIds: SLICE_UNIT_IDS } = buildUnitSpecs();
 const UNIT_BY_MOD = new Map(Object.values(UNIT_SPECS).map((u) => [u.mod, u]));
 
 // ============================================================================
-// ULTRA-FAST `git fast-import` 10,000-File Seeding (3-Commit Co-Change History) +
-// `git checkout -f HEAD` + `git gc --quiet`
+// Fast Parallel-Batch 10,000-File Seeding + Batch git add / git commit
 // ============================================================================
 
-async function seedViaGitFastImport(repoRoot, filesToSeed, sharedTsconfig) {
-  const proc = spawn('git', ['-c', 'gc.auto=0', 'fast-import', '--quiet'], {
-    cwd: repoRoot,
-    env: process.env,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-
-  let stderr = '';
-  proc.stderr.on('data', (chunk) => {
-    stderr += chunk.toString('utf8');
-  });
-
-  const exitPromise = new Promise((resolveExit, rejectExit) => {
-    proc.on('error', rejectExit);
-    proc.on('close', (code) => {
-      if (code === 0) resolveExit();
-      else rejectExit(new Error(`git fast-import failed (exit ${code}): ${stderr.trim()}`));
-    });
-  });
-
-  let bufParts = [];
-  let bufBytes = 0;
-
-  const flush = async () => {
-    if (bufParts.length === 0) return;
-    const payload = bufParts.join('');
-    bufParts = [];
-    bufBytes = 0;
-    if (!proc.stdin.write(payload, 'utf8')) {
-      await new Promise((r) => proc.stdin.once('drain', r));
-    }
-  };
-
-  const pushStr = async (str) => {
-    bufParts.push(str);
-    bufBytes += Buffer.byteLength(str, 'utf8');
-    if (bufBytes >= FAST_IMPORT_FLUSH_BYTES) {
-      await flush();
-    }
-  };
-
-  const pushInlineFile = async (relPath, content) => {
-    const byteLen = Buffer.byteLength(content, 'utf8');
-    await pushStr(`M 100644 inline ${relPath}\ndata ${byteLen}\n${content}\n`);
-  };
-
-  const pushCommitHeader = async (mark, commitMsg, fromMark, epoch) => {
-    const commitMsgBytes = Buffer.byteLength(commitMsg, 'utf8');
-    const lines = [
-      'commit refs/heads/main',
-      `mark :${mark}`,
-      `author Global ERP Release <release@global-erp.local> ${epoch} +0000`,
-      `committer Global ERP Release <release@global-erp.local> ${epoch} +0000`,
-      `data ${commitMsgBytes}`,
-      commitMsg,
-    ];
-    if (fromMark !== null) lines.push(`from :${fromMark}`);
-    await pushStr(`${lines.join('\n')}\n`);
-  };
-
-  // Mark :1 = shared tsconfig.json blob reused across all 25 packages!
-  const tsconfigBytes = Buffer.byteLength(sharedTsconfig, 'utf8');
-  await pushStr(`blob\nmark :1\ndata ${tsconfigBytes}\n${sharedTsconfig}\n`);
-
-  // Commit #1 (root): all 10,006 real tracked files in ONE single-stream fast-import!
-  await pushCommitHeader(2, 'feat(erp): seed 10,000-file 25-package global ERP monorepo', null, 1764500000);
-  for (const [relPath, content] of filesToSeed) {
-    if (content === sharedTsconfig) await pushStr(`M 100644 :1 ${relPath}\n`);
-    else await pushInlineFile(relPath, content);
+async function writeFilesInBatches(baseDir, entries) {
+  for (let i = 0; i < entries.length; i += WRITE_BATCH_SIZE) {
+    const chunk = entries.slice(i, i + WRITE_BATCH_SIZE);
+    await Promise.all(chunk.map(([rel, content]) => writeFile(join(baseDir, rel), content, 'utf8')));
   }
-  await pushStr('\n');
-
-  // Commit #2 & #3: co-change mod-01 index.ts + entity-001.ts / entity-002.ts so prewarmer gets real coChangeHints!
-  const mod01IndexRev2 = makeModIndexTs(1, 'mod-01', 'Entry point for @global-erp/mod-01 (rev 2)');
-  const mod01Entity001Rev2 =
-    "import type { ErpModuleRule } from '../index.js';\nexport const ERP_ENT_001_CODE = 1001;\nexport function calcErpEnt001(rule: ErpModuleRule, v: number): number { return rule.layer + v + 1001; } // rev 2\n";
-  await pushCommitHeader(3, 'chore(mod-01): align ledger index with entity-001', 2, 1764500001);
-  await pushInlineFile('erp/mod-01/src/index.ts', mod01IndexRev2);
-  await pushInlineFile('erp/mod-01/src/entities/entity-001.ts', mod01Entity001Rev2);
-  await pushStr('\n');
-
-  const mod01IndexRev3 = makeModIndexTs(1, 'mod-01', 'Entry point for @global-erp/mod-01 (rev 3)');
-  const mod01Entity002Rev3 =
-    "import type { ErpModuleRule } from '../index.js';\nexport const ERP_ENT_002_CODE = 1002;\nexport function calcErpEnt002(rule: ErpModuleRule, v: number): number { return rule.layer + v + 1002; } // rev 3\n";
-  await pushCommitHeader(4, 'chore(mod-01): align ledger index with entity-002', 3, 1764500002);
-  await pushInlineFile('erp/mod-01/src/index.ts', mod01IndexRev3);
-  await pushInlineFile('erp/mod-01/src/entities/entity-002.ts', mod01Entity002Rev3);
-  await pushStr('\n');
-
-  await pushStr('done\n');
-  await flush();
-  proc.stdin.end();
-  await exitPromise;
 }
 
 async function createGlobalErp10kSandbox() {
@@ -504,7 +416,16 @@ async function createGlobalErp10kSandbox() {
     mkdirSync(repoRoot, { recursive: true });
     mkdirSync(dshHome, { recursive: true });
 
-    const filesToSeed = [
+    // Pre-create directory skeleton synchronously (very fast: ~100 dirs)
+    for (const d of ['docs', '.berrycode/specs']) {
+      mkdirSync(join(repoRoot, d), { recursive: true });
+    }
+    for (const mod of ERP_PACKAGES) {
+      mkdirSync(join(repoRoot, `erp/${mod}/src/entities`), { recursive: true });
+      mkdirSync(join(repoRoot, `erp/${mod}/tests`), { recursive: true });
+    }
+
+    const filesToWrite = [
       ['.gitignore', ['node_modules/', 'dist/', 'erp/*/dist/', '.env.local', ''].join('\n')],
       [
         'package.json',
@@ -582,29 +503,48 @@ async function createGlobalErp10kSandbox() {
       }
 
       assert.equal(pkgEntries.length, FILES_PER_PACKAGE, `Expected ${FILES_PER_PACKAGE} files in ${mod}`);
-      for (const entry of pkgEntries) filesToSeed.push(entry);
+      for (const entry of pkgEntries) filesToWrite.push(entry);
     }
 
+    const tWrite0 = performance.now();
+    await writeFilesInBatches(repoRoot, filesToWrite);
+    const writeMs = Math.round(performance.now() - tWrite0);
+
+    // Fast batch git init + git add + git commit (plus 2 co-change commits for ContextPrewarmerEngine!)
+    const tGit0 = performance.now();
     gitSync(repoRoot, ['init', '-b', 'main']);
     gitSync(repoRoot, ['config', 'user.name', 'Global ERP Release']);
     gitSync(repoRoot, ['config', 'user.email', 'release@global-erp.local']);
-    gitSync(repoRoot, ['config', 'gc.auto', '0']);
+    gitSync(repoRoot, ['-c', 'core.looseCompression=0', '-c', 'core.preloadIndex=true', 'add', '.']);
+    gitSync(repoRoot, ['-c', 'core.looseCompression=0', 'commit', '-q', '-m', 'feat(erp): seed 10,000-file 25-package global ERP monorepo']);
 
-    // CRITICAL SPEED TECHNIQUE: Stream ALL 10,006 real tracked files + the 3-commit co-change
-    // history (ContextPrewarmerEngine coChangeHints!) via a single `git fast-import`!
-    const tFastImport0 = performance.now();
-    await seedViaGitFastImport(repoRoot, filesToSeed, sharedTsconfig);
-    const fastImportMs = Math.round(performance.now() - tFastImport0);
+    // Commit #2 & #3: co-change mod-01 index.ts + entity-001.ts / entity-002.ts so prewarmer gets real coChangeHints!
+    writeFileSync(
+      join(repoRoot, 'erp/mod-01/src/index.ts'),
+      makeModIndexTs(1, 'mod-01', 'Entry point for @global-erp/mod-01 (rev 2)'),
+      'utf8',
+    );
+    writeFileSync(
+      join(repoRoot, 'erp/mod-01/src/entities/entity-001.ts'),
+      "import type { ErpModuleRule } from '../index.js';\nexport const ERP_ENT_001_CODE = 1001;\nexport function calcErpEnt001(rule: ErpModuleRule, v: number): number { return rule.layer + v + 1001; } // rev 2\n",
+      'utf8',
+    );
+    gitSync(repoRoot, ['add', 'erp/mod-01/src/index.ts', 'erp/mod-01/src/entities/entity-001.ts']);
+    gitSync(repoRoot, ['commit', '-q', '-m', 'chore(mod-01): align ledger index with entity-001']);
 
-    // Materialize all 10,006 files into working tree + index via `git checkout -f HEAD`
-    const tCheckout0 = performance.now();
-    gitSync(repoRoot, ['-c', 'core.preloadIndex=true', 'checkout', '-f', '-q', 'HEAD'], {}, 180_000);
-    const checkoutMs = Math.round(performance.now() - tCheckout0);
-
-    // Pack ALL 10,000+ objects AND refs via REAL `git gc --quiet`!
-    const tGc0 = performance.now();
-    gitSync(repoRoot, ['gc', '--quiet'], {}, 240_000);
-    const gitGcMs = Math.round(performance.now() - tGc0);
+    writeFileSync(
+      join(repoRoot, 'erp/mod-01/src/index.ts'),
+      makeModIndexTs(1, 'mod-01', 'Entry point for @global-erp/mod-01 (rev 3)'),
+      'utf8',
+    );
+    writeFileSync(
+      join(repoRoot, 'erp/mod-01/src/entities/entity-002.ts'),
+      "import type { ErpModuleRule } from '../index.js';\nexport const ERP_ENT_002_CODE = 1002;\nexport function calcErpEnt002(rule: ErpModuleRule, v: number): number { return rule.layer + v + 1002; } // rev 3\n",
+      'utf8',
+    );
+    gitSync(repoRoot, ['add', 'erp/mod-01/src/index.ts', 'erp/mod-01/src/entities/entity-002.ts']);
+    gitSync(repoRoot, ['commit', '-q', '-m', 'chore(mod-01): align ledger index with entity-002']);
+    const gitCommitMs = Math.round(performance.now() - tGit0);
 
     // Wire ignored node_modules/.bin/tsc symlink to workspace TypeScript compiler
     const binDir = join(repoRoot, 'node_modules', '.bin');
@@ -612,7 +552,7 @@ async function createGlobalErp10kSandbox() {
     symlinkSync(TSC_BIN, join(binDir, 'tsc'));
 
     const seedMs = Math.round(performance.now() - t0);
-    return { root, repoRoot, dshHome, seedMs, fastImportMs, checkoutMs, gitGcMs };
+    return { root, repoRoot, dshHome, seedMs, writeMs, gitCommitMs };
   } catch (err) {
     rmSync(root, { recursive: true, force: true });
     throw err;
@@ -951,7 +891,7 @@ const exposedBugs = [];
 
 try {
   sandbox = await createGlobalErp10kSandbox();
-  const { repoRoot, dshHome, seedMs, fastImportMs, checkoutMs, gitGcMs } = sandbox;
+  const { repoRoot, dshHome, seedMs, writeMs, gitCommitMs } = sandbox;
 
   console.log('Large-Project Demo #27: 10,000-File 25-Package Global Enterprise ERP Monorepo');
   console.log(`Temp Git repo  : ${repoRoot}`);
@@ -1035,7 +975,7 @@ try {
   assert.equal(readFileSync(join(repoRoot, strayRel), 'utf8'), strayOrig);
 
   console.log(
-    `Scale verified : 25 packages x 400 = ${trackedErpFiles.length} ERP files (${trackedTotal} tracked) | git fast-import=${fastImportMs}ms, checkout=${checkoutMs}ms, gc=${gitGcMs}ms (totalSeed=${seedMs}ms) | tsconfigs=${modTsconfigs.length} (no root) | layers=25 (${LAYER_FILE_PAIRS} pairs)`,
+    `Scale verified : 25 packages x 400 = ${trackedErpFiles.length} ERP files (${trackedTotal} tracked) | tsconfigs=${modTsconfigs.length} (no root) | layers=25 (${LAYER_FILE_PAIRS} pairs) | seed=${seedMs}ms (write=${writeMs}ms, git=${gitCommitMs}ms)`,
   );
   console.log(
     `Control plane  : verifyGitControlPlane=PASS (${cpMs.toFixed(1)}ms) | digest=${cpCheck.digest.slice(0, 12)} | ENOBUFS=0`,

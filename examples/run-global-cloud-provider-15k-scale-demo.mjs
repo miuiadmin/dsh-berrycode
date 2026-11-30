@@ -15,7 +15,7 @@
  */
 import assert from 'node:assert/strict';
 import { perfBudget, machineBudget } from './perf-budget.mjs';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -30,6 +30,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
@@ -56,7 +57,7 @@ const DIRTY_TSC_SERVICES = ['svc-01', 'svc-15', 'svc-30'];
 const SUBMODULE_PATHS = ['vendor/iam-spec', 'vendor/kms-spec'];
 const REUSE_CATALOG_MAX_BYTES = 1200;
 const RECOVERY_BRIEFING_MAX_BYTES = 1536;
-const FAST_IMPORT_FLUSH_BYTES = 512 * 1024;
+const WRITE_BATCH_SIZE = 256;
 
 // Dynamically assembled synthetic secret so Dogfood Diff Guard stays 100% clean
 const SYNTH_CLOUD_DATAPLANE_SECRET = ['sk', 'proj', 'CloudDataplaneKey7382910456'].join('-');
@@ -115,14 +116,14 @@ function loadBuiltClient() {
   });
 }
 
-function gitSync(cwd, args, extraEnv = {}, timeout = 60_000) {
+function gitSync(cwd, args, extraEnv = {}) {
   return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
     cwd,
     env: { ...process.env, ...extraEnv },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 32 * 1024 * 1024,
-    timeout,
+    timeout: 60_000,
   }).trim();
 }
 
@@ -676,83 +677,14 @@ const RUST_KMS_TEST = [
 ].join('\n');
 
 // ============================================================================
-// ULTRA-FAST `git fast-import` 15,000-File Seeding + 2 Real 160000 Submodules +
-// `git checkout -f HEAD` + `git gc --quiet` + Linked Worktree (`wt-canary`)
+// Fast Parallel-Batch 15,000-File Seeding + 2 Real 160000 Submodules + Linked Worktree
 // ============================================================================
 
-async function seedViaGitFastImport(mainRepo, filesToSeed, sharedTsconfig) {
-  const proc = spawn('git', ['-c', 'gc.auto=0', 'fast-import', '--quiet'], {
-    cwd: mainRepo,
-    env: process.env,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-
-  let stderr = '';
-  proc.stderr.on('data', (chunk) => {
-    stderr += chunk.toString('utf8');
-  });
-
-  const exitPromise = new Promise((resolveExit, rejectExit) => {
-    proc.on('error', rejectExit);
-    proc.on('close', (code) => {
-      if (code === 0) resolveExit();
-      else rejectExit(new Error(`git fast-import failed (exit ${code}): ${stderr.trim()}`));
-    });
-  });
-
-  let bufParts = [];
-  let bufBytes = 0;
-
-  const flush = async () => {
-    if (bufParts.length === 0) return;
-    const payload = bufParts.join('');
-    bufParts = [];
-    bufBytes = 0;
-    if (!proc.stdin.write(payload, 'utf8')) {
-      await new Promise((r) => proc.stdin.once('drain', r));
-    }
-  };
-
-  const pushStr = async (str) => {
-    bufParts.push(str);
-    bufBytes += Buffer.byteLength(str, 'utf8');
-    if (bufBytes >= FAST_IMPORT_FLUSH_BYTES) {
-      await flush();
-    }
-  };
-
-  const pushInlineFile = async (relPath, content) => {
-    const byteLen = Buffer.byteLength(content, 'utf8');
-    await pushStr(`M 100644 inline ${relPath}\ndata ${byteLen}\n${content}\n`);
-  };
-
-  // Mark :1 = shared tsconfig.json blob reused across all 30 services!
-  const tsconfigBytes = Buffer.byteLength(sharedTsconfig, 'utf8');
-  await pushStr(`blob\nmark :1\ndata ${tsconfigBytes}\n${sharedTsconfig}\n`);
-
-  const commitMsg = 'feat(cloud): seed 15,000-file 30-service 5-language global cloud provider control plane';
-  const commitMsgBytes = Buffer.byteLength(commitMsg, 'utf8');
-  await pushStr(
-    [
-      'commit refs/heads/main',
-      'mark :2',
-      'author Global Cloud Release <release@global-cloud.local> 1764500000 +0000',
-      'committer Global Cloud Release <release@global-cloud.local> 1764500000 +0000',
-      `data ${commitMsgBytes}`,
-      commitMsg,
-      '',
-    ].join('\n'),
-  );
-
-  for (const [relPath, content] of filesToSeed) {
-    if (content === sharedTsconfig) await pushStr(`M 100644 :1 ${relPath}\n`);
-    else await pushInlineFile(relPath, content);
+async function writeFilesInBatches(baseDir, entries) {
+  for (let i = 0; i < entries.length; i += WRITE_BATCH_SIZE) {
+    const chunk = entries.slice(i, i + WRITE_BATCH_SIZE);
+    await Promise.all(chunk.map(([rel, content]) => writeFile(join(baseDir, rel), content, 'utf8')));
   }
-
-  await pushStr('\ndone\n');
-  await flush();
-  proc.stdin.end();
-  await exitPromise;
 }
 
 function createLocalSubmoduleOrigin(dir, name, schemaFile, tsExportName) {
@@ -795,16 +727,27 @@ async function createCloudProvider15kSandbox(cargoInfo) {
     const iamOriginHead = createLocalSubmoduleOrigin(iamSpecOrigin, 'iam-spec', 'policy-schema.json', 'IAM_SPEC_VERSION');
     const kmsOriginHead = createLocalSubmoduleOrigin(kmsSpecOrigin, 'kms-spec', 'envelope-schema.json', 'KMS_SPEC_VERSION');
 
-    const cargoTomlContent = [
-      '[package]',
-      'name = "cloud_kms_crypto_rs"',
-      'version = "0.1.0"',
-      'edition = "2021"',
-      '',
-    ].join('\n');
+    // Pre-create directory skeleton synchronously
+    for (const d of [
+      'docs',
+      '.berrycode/specs',
+      'services/dataplane-cpp/include',
+      'services/dataplane-cpp/src',
+      'services/scheduler-go/scheduler',
+      'services/iam-policy-py/tests',
+      'services/kms-crypto-rs/.cargo',
+      'services/kms-crypto-rs/src',
+      'services/kms-crypto-rs/tests',
+    ]) {
+      mkdirSync(join(mainRepo, d), { recursive: true });
+    }
+    for (const svc of CLOUD_SERVICES) {
+      mkdirSync(join(mainRepo, `cloud/${svc}/src/handlers`), { recursive: true });
+      mkdirSync(join(mainRepo, `cloud/${svc}/tests`), { recursive: true });
+    }
 
     const cargoTargetPosix = cargoTargetDir.replace(/\\/g, '/');
-    const filesToSeed = [
+    const filesToWrite = [
       ['.gitignore', ['node_modules/', 'dist/', 'target/', 'cloud/*/dist/', '__pycache__/', '*.pyc', '.env.local', ''].join('\n')],
       [
         'package.json',
@@ -866,7 +809,16 @@ async function createCloudProvider15kSandbox(cargoInfo) {
       ['services/iam-policy-py/tests/test_policy.py', PY_IAM_POLICY_TEST],
 
       // Language 4: Real Rust KMS Crypto (`cargo test --quiet` -> `cargo-json`)
-      ['services/kms-crypto-rs/Cargo.toml', cargoTomlContent],
+      [
+        'services/kms-crypto-rs/Cargo.toml',
+        [
+          '[package]',
+          'name = "cloud_kms_crypto_rs"',
+          'version = "0.1.0"',
+          'edition = "2021"',
+          '',
+        ].join('\n'),
+      ],
       [
         'services/kms-crypto-rs/.cargo/config.toml',
         [
@@ -917,33 +869,35 @@ async function createCloudProvider15kSandbox(cargoInfo) {
       }
 
       assert.equal(svcEntries.length, FILES_PER_SERVICE, `Expected ${FILES_PER_SERVICE} files in cloud/${svc}`);
-      for (const entry of svcEntries) filesToSeed.push(entry);
+      for (const entry of svcEntries) filesToWrite.push(entry);
     }
 
-    // Pre-generate Cargo.lock offline in an external scratch dir so it can be streamed into
-    // the root fast-import commit (identical content to in-repo `cargo generate-lockfile
-    // --offline`), keeping `cargo test` from ever dirtying mainRepo.
-    const cargoLockFallback =
-      '# This file is automatically @generated by Cargo.\nversion = 4\n\n[[package]]\nname = "cloud_kms_crypto_rs"\nversion = "0.1.0"\n';
-    let cargoLockContent = cargoLockFallback;
+    const tWrite0 = performance.now();
+    await writeFilesInBatches(mainRepo, filesToWrite);
+    const writeMs = Math.round(performance.now() - tWrite0);
+
+    // Pre-generate Cargo.lock offline so `cargo test` never dirties mainRepo
     if (cargoInfo) {
-      const lockScratch = join(root, 'cargo-lock-scratch');
-      try {
-        mkdirSync(join(lockScratch, 'src'), { recursive: true });
-        writeFileSync(join(lockScratch, 'Cargo.toml'), cargoTomlContent, 'utf8');
-        writeFileSync(join(lockScratch, 'src/lib.rs'), RUST_KMS_STUB, 'utf8');
-        const genLock = spawnSync(join(cargoInfo.binDir, 'cargo'), ['generate-lockfile', '--offline'], {
-          cwd: lockScratch,
-          env: { ...process.env, PATH: `${cargoInfo.binDir}${delimiter}${process.env.PATH ?? ''}`, CARGO_TARGET_DIR: cargoTargetDir },
-          encoding: 'utf8',
-          timeout: 15_000,
-        });
-        if (genLock.status === 0) cargoLockContent = readFileSync(join(lockScratch, 'Cargo.lock'), 'utf8');
-      } finally {
-        rmSync(lockScratch, { recursive: true, force: true });
+      const genLock = spawnSync(join(cargoInfo.binDir, 'cargo'), ['generate-lockfile', '--offline'], {
+        cwd: join(mainRepo, 'services/kms-crypto-rs'),
+        env: { ...process.env, PATH: `${cargoInfo.binDir}${delimiter}${process.env.PATH ?? ''}`, CARGO_TARGET_DIR: cargoTargetDir },
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
+      if (genLock.status !== 0) {
+        writeFileSync(
+          join(mainRepo, 'services/kms-crypto-rs/Cargo.lock'),
+          '# This file is automatically @generated by Cargo.\nversion = 4\n\n[[package]]\nname = "cloud_kms_crypto_rs"\nversion = "0.1.0"\n',
+          'utf8',
+        );
       }
+    } else {
+      writeFileSync(
+        join(mainRepo, 'services/kms-crypto-rs/Cargo.lock'),
+        '# This file is automatically @generated by Cargo.\nversion = 4\n\n[[package]]\nname = "cloud_kms_crypto_rs"\nversion = "0.1.0"\n',
+        'utf8',
+      );
     }
-    filesToSeed.push(['services/kms-crypto-rs/Cargo.lock', cargoLockContent]);
 
     // Deterministic cargo-json fallback shim (used ONLY when host lacks real cargo)
     const cargoShimPath = join(cargoShimDir, 'cargo');
@@ -968,21 +922,21 @@ async function createCloudProvider15kSandbox(cargoInfo) {
     );
     chmodSync(cargoShimPath, 0o755);
 
+    // Fast batch git init + add + commit (15,000+ files)
+    const tGit0 = performance.now();
     gitSync(mainRepo, ['init', '-b', 'main']);
     gitSync(mainRepo, ['config', 'user.name', 'Global Cloud Release']);
     gitSync(mainRepo, ['config', 'user.email', 'release@global-cloud.local']);
-    gitSync(mainRepo, ['config', 'gc.auto', '0']);
-
-    // CRITICAL SPEED TECHNIQUE: Stream ALL 15,019 real tracked files (incl. Cargo.lock)
-    // via a single `git fast-import`!
-    const tFastImport0 = performance.now();
-    await seedViaGitFastImport(mainRepo, filesToSeed, sharedTsconfig);
-    const fastImportMs = Math.round(performance.now() - tFastImport0);
-
-    // Materialize all 15,019 files into working tree + index via `git checkout -f HEAD`
-    const tCheckout0 = performance.now();
-    gitSync(mainRepo, ['-c', 'core.preloadIndex=true', 'checkout', '-f', '-q', 'HEAD'], {}, 180_000);
-    const checkoutMs = Math.round(performance.now() - tCheckout0);
+    gitSync(mainRepo, ['-c', 'core.looseCompression=0', '-c', 'core.preloadIndex=true', 'add', '.']);
+    gitSync(mainRepo, [
+      '-c',
+      'core.looseCompression=0',
+      'commit',
+      '-q',
+      '-m',
+      'feat(cloud): seed 15,000-file 30-service 5-language global cloud provider control plane',
+    ]);
+    const gitCommitMs = Math.round(performance.now() - tGit0);
 
     // Add 2 real `160000` Git submodules (`vendor/iam-spec`, `vendor/kms-spec`)
     const tSub0 = performance.now();
@@ -997,11 +951,6 @@ async function createCloudProvider15kSandbox(cargoInfo) {
       'feat(cloud): pin vendor/iam-spec and vendor/kms-spec 160000 submodules',
     ]);
     const subMs = Math.round(performance.now() - tSub0);
-
-    // Pack ALL 15,000+ objects AND refs via REAL `git gc --quiet`!
-    const tGc0 = performance.now();
-    gitSync(mainRepo, ['gc', '--quiet'], {}, 240_000);
-    const gitGcMs = Math.round(performance.now() - tGc0);
 
     // Create REAL linked git worktree (`wt-canary`) from the 15,000-file repo!
     // Submodules remain uninitialized in `wt-canary` (empty dirs, no .git pointer) -> real-world W77-3 scenario!
@@ -1029,9 +978,8 @@ async function createCloudProvider15kSandbox(cargoInfo) {
       cargoTargetDir,
       cargoShimDir,
       seedMs,
-      fastImportMs,
-      checkoutMs,
-      gitGcMs,
+      writeMs,
+      gitCommitMs,
       subMs,
       wtMs,
     };
@@ -1403,9 +1351,8 @@ try {
     cargoTargetDir,
     cargoShimDir,
     seedMs,
-    fastImportMs,
-    checkoutMs,
-    gitGcMs,
+    writeMs,
+    gitCommitMs,
     subMs,
     wtMs,
   } = sandbox;
@@ -1602,7 +1549,7 @@ try {
   assert.equal(readFileSync(join(mainRepo, strayRel), 'utf8'), strayOrig);
 
   console.log(
-    `Scale verified : 30 services x 500 = ${trackedCloudFiles.length} cloud files (${trackedTotal} tracked) | git fast-import=${fastImportMs}ms, checkout=${checkoutMs}ms, gc=${gitGcMs}ms, sub=${subMs}ms, wt=${wtMs}ms (totalSeed=${seedMs}ms) | 2 submodules (160000: iam-spec, kms-spec) | 2 worktrees (main, wt-canary) | 5 languages | tsconfigs=30 (no root) | layers=30 (${LAYER_FILE_PAIRS} pairs)`,
+    `Scale verified : 30 services x 500 = ${trackedCloudFiles.length} cloud files (${trackedTotal} tracked) | 2 submodules (160000: iam-spec, kms-spec) | 2 worktrees (main, wt-canary) | 5 languages | tsconfigs=30 (no root) | layers=30 (${LAYER_FILE_PAIRS} pairs) | seed=${seedMs}ms (write=${writeMs}ms, git=${gitCommitMs}ms, sub=${subMs}ms, wt=${wtMs}ms)`,
   );
   console.log(
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | .dshInCheckouts=0`,
