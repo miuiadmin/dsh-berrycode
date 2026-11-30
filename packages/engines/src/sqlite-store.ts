@@ -49,6 +49,8 @@ const parseArr = (raw: unknown): readonly string[] => { const p: unknown = JSON.
 const toSnake = (key: string): string => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 const sanitizeFtsQuery = (query: string): string | null => { const toks = [...new Set(query.slice(0, 4096).replace(/[\x00-\x1f"'`]/g, ' ').split(/\s+/).map((t) => t.slice(0, 64)).filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t)))].slice(0, 32); return toks.length === 0 ? null : toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(' '); };
 const matchesScopePrefix = (noteScope: string, scopePath: string): boolean => { const norm = scopePath.replace(/\/+$/, ''); return norm === '' || (scopePath.endsWith('/') ? noteScope.startsWith(scopePath) : noteScope === norm || noteScope.startsWith(`${norm}/`)); };
+const canonWs = (ws: string): string => { try { return realpathSync(ws); } catch { return ws; } };
+const wsMatch = (ws: string): readonly string[] => { const c = canonWs(ws); return c === ws ? [ws] : [c, ws]; };
 
 const mapRunRow = (r: Row): RunRecord => ({ runId: String(r.run_id), workspaceRoot: String(r.workspace_root), ownerSessionId: String(r.owner_session_id), ownerPid: Number(r.owner_pid), leaseExpiresAt: Number(r.lease_expires_at), activeUnitId: optStr(r.active_unit_id), tier: Number(r.tier) as RunTier, state: String(r.state) as RunState, outcome: optStr(r.outcome) as RunOutcome, originalObjective: String(r.original_objective), currentObjective: String(r.current_objective), objectiveRevision: Number(r.objective_revision), baseCommitSha: String(r.base_commit_sha), activeCheckpointRef: optStr(r.active_checkpoint_ref), pendingIntegrationTreeSha: optStr(r.pending_integration_tree_sha), workspaceTreeEpoch: Number(r.workspace_tree_epoch), ultracodeClarified: Number(r.ultracode_clarified) !== 0, unitsDoneSinceAssess: Number(r.units_done_since_assess), remediationRounds: Number(r.remediation_rounds), lastAssessWorkflowId: optStr(r.last_assess_workflow_id), lastAssessEpoch: Number(r.last_assess_epoch), lastAssessVerdict: optStr(r.last_assess_verdict) as AssessVerdict | null, maxBudgetUsd: optNum(r.max_budget_usd), spentUsd: Number(r.spent_usd), spentTokens: Number(r.spent_tokens), maxHours: optNum(r.max_hours), startedAt: Number(r.started_at), updatedAt: Number(r.updated_at) });
 const mapReqRow = (r: Row): RequirementRecord => ({ reqId: String(r.req_id), kind: String(r.kind) as ReqKind, status: String(r.status) as ReqStatus, statement: String(r.statement), revisionIntroduced: Number(r.revision_introduced), forbiddenGlobs: parseArr(r.forbidden_globs_json) });
@@ -68,7 +70,7 @@ export class SqliteStateStore implements StateStorePort {
 
   private constructor(db: DatabaseSync, dbPath: string, isPidAlive: (pid: number) => boolean, now: () => number, readOnly = false, workspaceRoot?: string) {
     this.#db = db; this.dbPath = dbPath; this.#isPidAlive = isPidAlive; this.#now = now; this.#readOnly = readOnly;
-    this.#workspaces = new Set(workspaceRoot ? [workspaceRoot] : []);
+    this.#workspaces = new Set(workspaceRoot ? wsMatch(workspaceRoot) : []);
     this.#sentinel = this.#captureSentinel();
   }
 
@@ -98,7 +100,7 @@ export class SqliteStateStore implements StateStorePort {
     } catch (err) { db.close(); throw err; }
   }
   close(): void { if (this.#readOnly) { try { this.#db.exec('ROLLBACK;'); } catch { /* ignore */ } } try { this.#db.close(); } catch { /* already closed */ } }
-  addWorkspaceScope(workspaceRoot: string): void { if (workspaceRoot && this.#workspaces.size > 0 && !this.#workspaces.has(workspaceRoot)) { this.verifyBeforeWrite(); this.#workspaces.add(workspaceRoot); this.#sentinel = this.#captureSentinel(); } }
+  addWorkspaceScope(workspaceRoot: string): void { const ks = workspaceRoot ? wsMatch(workspaceRoot).filter((k) => !this.#workspaces.has(k)) : []; if (this.#workspaces.size > 0 && ks.length > 0) { this.verifyBeforeWrite(); for (const k of ks) this.#workspaces.add(k); this.#sentinel = this.#captureSentinel(); } }
 
   #captureSentinel(): SentinelTriple {
     const ws = [...this.#workspaces].sort(), sc = ws.length > 0, ph = ws.map(() => '?').join(','), rs = `WHERE run_id IN (SELECT run_id FROM runs WHERE workspace_root IN (${ph}))`;
@@ -166,7 +168,8 @@ export class SqliteStateStore implements StateStorePort {
 
   getActiveRun(workspaceRoot: string): RunRecord | null {
     if (!this.#inTx) this.verifyBeforeWrite();
-    const row = this.#db.prepare("SELECT * FROM runs WHERE workspace_root=? AND state!='IDLE' ORDER BY updated_at DESC LIMIT 1").get(workspaceRoot) as Row | undefined;
+    const ks = wsMatch(workspaceRoot), c = ks[0]!;
+    const row = (this.#db.prepare(`SELECT * FROM runs WHERE workspace_root IN (${ks.map(() => '?').join(',')}) AND state!='IDLE' ORDER BY updated_at DESC LIMIT 1`).get(...ks) as Row | undefined) ?? (this.#db.prepare("SELECT * FROM runs WHERE state!='IDLE' ORDER BY updated_at DESC").all() as Row[]).find((r) => canonWs(String(r.workspace_root)) === c);
     return row ? mapRunRow(row) : null;
   }
   listRuns(activeOnly = false): readonly RunRecord[] { if (!this.#inTx) this.verifyBeforeWrite(); return (this.#db.prepare(`SELECT * FROM runs${activeOnly ? " WHERE state!='IDLE'" : ''} ORDER BY updated_at DESC`).all() as Row[]).map(mapRunRow); }
@@ -187,14 +190,14 @@ export class SqliteStateStore implements StateStorePort {
   }
   createRun(input: CreateRunInput): RunRecord {
     return this.runInShortTx((tx) => {
-      const existing = this.getActiveRun(input.workspaceRoot);
+      const ws = canonWs(input.workspaceRoot), existing = this.getActiveRun(ws);
       if (existing) {
         this.#assertLeaseFree(existing, input.ownerSessionId, input.isPidAlive);
         throw new Error(`Active run ${existing.runId} already exists for ${input.workspaceRoot}; use takeoverRunLease or close it first`);
       }
       const now = this.#now();
       this.#db.prepare('INSERT INTO runs (run_id,workspace_root,owner_session_id,owner_pid,lease_expires_at,tier,state,outcome,original_objective,current_objective,base_commit_sha,max_budget_usd,max_hours,started_at,updated_at) VALUES (?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)')
-        .run(input.runId, input.workspaceRoot, input.ownerSessionId, input.ownerPid, now + input.leaseMs, input.tier, input.state ?? 'SCOPING', input.originalObjective, input.currentObjective ?? input.originalObjective, input.baseCommitSha, input.maxBudgetUsd ?? null, input.maxHours ?? null, now, now);
+        .run(input.runId, ws, input.ownerSessionId, input.ownerPid, now + input.leaseMs, input.tier, input.state ?? 'SCOPING', input.originalObjective, input.currentObjective ?? input.originalObjective, input.baseCommitSha, input.maxBudgetUsd ?? null, input.maxHours ?? null, now, now);
       return tx.getRun(input.runId)!;
     });
   }
@@ -252,8 +255,9 @@ export class SqliteStateStore implements StateStorePort {
     if (!this.#inTx) this.verifyBeforeWrite();
     const safeQuery = limitBytes > 0 ? sanitizeFtsQuery(query) : null;
     if (!safeQuery) return [];
-    const sql = `SELECT n.* FROM ledger_notes_fts f INNER JOIN ledger_notes n ON n.rowid=f.rowid WHERE ledger_notes_fts MATCH ?${workspaceRoot !== undefined ? ' AND n.workspace_root=?' : ''} ORDER BY bm25(ledger_notes_fts),n.updated_at DESC,n.note_id ASC`;
-    const rows = (workspaceRoot !== undefined ? this.#db.prepare(sql).all(safeQuery, workspaceRoot) : this.#db.prepare(sql).all(safeQuery)) as Row[];
+    const ks = workspaceRoot !== undefined ? wsMatch(workspaceRoot) : null;
+    const sql = `SELECT n.* FROM ledger_notes_fts f INNER JOIN ledger_notes n ON n.rowid=f.rowid WHERE ledger_notes_fts MATCH ?${ks ? ` AND n.workspace_root IN (${ks.map(() => '?').join(',')})` : ''} ORDER BY bm25(ledger_notes_fts),n.updated_at DESC,n.note_id ASC`;
+    const rows = (ks ? this.#db.prepare(sql).all(safeQuery, ...ks) : this.#db.prepare(sql).all(safeQuery)) as Row[];
     const out: LedgerNote[] = [];
     let used = 0;
     for (const row of rows) {
@@ -290,8 +294,9 @@ export class SqliteStateStore implements StateStorePort {
   }
   listLedgerNotes(workspaceRoot?: string, kind?: LedgerNoteKind): readonly LedgerNote[] {
     if (!this.#inTx) this.verifyBeforeWrite();
-    const conds = [...(workspaceRoot !== undefined ? ['workspace_root=?'] : []), ...(kind ? ['kind=?'] : [])];
-    const params: SQLInputValue[] = [...(workspaceRoot !== undefined ? [workspaceRoot] : []), ...(kind ? [kind] : [])];
+    const ks = workspaceRoot !== undefined ? wsMatch(workspaceRoot) : null;
+    const conds = [...(ks ? [`workspace_root IN (${ks.map(() => '?').join(',')})`] : []), ...(kind ? ['kind=?'] : [])];
+    const params: SQLInputValue[] = [...(ks ?? []), ...(kind ? [kind] : [])];
     return (this.#db.prepare(`SELECT * FROM ledger_notes${conds.length ? ` WHERE ${conds.join(' AND ')}` : ''} ORDER BY updated_at DESC,note_id ASC`).all(...params) as Row[]).map(mapNoteRow);
   }
   replaceOracleDepIndex(runId: string, oracleId: string, entries: readonly DepIndexEntry[]): void {
@@ -301,7 +306,7 @@ export class SqliteStateStore implements StateStorePort {
       for (const e of entries) s.run(oracleId, runId, e.repoPath, e.fileSha256);
     });
   }
-  upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void { this.runInShortTx(() => { this.#db.prepare(buildUpsertSql('ledger_notes', 'note_id', NOTE_COLS)).run(note.noteId, workspaceRoot, note.kind, note.scopePath, note.title, note.summary, note.ceiling ?? null, note.dueAt ?? null, note.maxFileLoc ?? null, note.upgradePlan ?? null, note.status, this.#now()); }); }
+  upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void { this.runInShortTx(() => { this.#db.prepare(buildUpsertSql('ledger_notes', 'note_id', NOTE_COLS)).run(note.noteId, canonWs(workspaceRoot), note.kind, note.scopePath, note.title, note.summary, note.ceiling ?? null, note.dueAt ?? null, note.maxFileLoc ?? null, note.upgradePlan ?? null, note.status, this.#now()); }); }
   deleteLedgerNote(noteId: string): boolean { return this.runInShortTx(() => Number(this.#db.prepare('DELETE FROM ledger_notes WHERE note_id=?').run(noteId).changes) > 0); }
   listEvents(runId: string): readonly StoredEventRecord[] {
     if (!this.#inTx) this.verifyBeforeWrite();

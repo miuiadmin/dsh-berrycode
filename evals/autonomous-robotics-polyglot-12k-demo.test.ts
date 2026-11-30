@@ -1,28 +1,36 @@
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEMO_SCRIPT = resolve(REPO_ROOT, 'examples/run-autonomous-robotics-polyglot-12k-demo.mjs');
 
 const isDemoTempDir = (name: string): boolean => name.startsWith('dsh-berrycode-robotics-12k-demo-');
 
 describe('examples/run-autonomous-robotics-polyglot-12k-demo.mjs Large-Project Demo #30 (Grand Finale #30: 12,000-File 30-Module 5-Language Autonomous Robotics Monorepo + 360,000 Layer-File Pairs + Built-In Polyglot Runners + 12k Crash Recovery)', () => {
-  it('runs all 4 live stages end-to-end on 12,000 tracked ROS files & 5 languages within 130s CI headroom with zero temp leakage', () => {
+  it('runs all 4 live stages end-to-end on 12,000 tracked ROS files & 5 languages within 130s CI headroom with zero temp leakage', async () => {
     const beforeTmp = new Set(readdirSync(tmpdir()).filter(isDemoTempDir));
 
-    const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-      timeout: 125_000,
-    });
+    let status = 0;
+    let out = '';
+    let err = '';
+    try {
+      const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], { cwd: REPO_ROOT, encoding: 'utf8', timeout: 125_000, maxBuffer: 16 * 1024 * 1024 });
+      out = r.stdout;
+      err = r.stderr;
+    } catch (e: unknown) {
+      const ce = e as { code?: number; stdout?: string; stderr?: string };
+      status = typeof ce.code === 'number' ? ce.code : 1;
+      out = ce.stdout ?? '';
+      err = ce.stderr ?? String(e);
+    }
 
-    expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
-
-    const out = res.stdout;
+    expect(status, `Demo stderr:\n${err}\nDemo stdout:\n${out}`).toBe(0);
     for (const marker of [
       'Large-Project Demo #30 (Grand Finale #30!): 12,000-File 30-Module 5-Language Autonomous Robotics Monorepo',
       '[Stage 1] 12,000-File Control-Plane (verifyGitControlPlane / scanIndexClean < 20ms) & O(dirty) Benchmark',

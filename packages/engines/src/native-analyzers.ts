@@ -9,7 +9,7 @@ import { delimiter, isAbsolute, join, posix, relative, resolve } from 'node:path
 import { performance } from 'node:perf_hooks';
 import type { AnalyzerFinding, AnalyzerReport, CancelSignal } from '@berrycode/core';
 import { findArchManifestPath, runArchFitnessCheck } from './arch-fitness.js';
-import { execHardenedGit, resolveSafePath, sanitizeChildEnv } from './git-workspace.js';
+import { execHardenedGit, inspectGitHead, resolveSafePath, sanitizeChildEnv } from './git-workspace.js';
 
 export type NativeAnalyzerName = 'curia-docs' | 'tsc' | 'oxlint' | 'biome' | 'eslint' | 'ruff' | 'cargo-clippy';
 export interface AnalyzerCommandSpec { readonly name: NativeAnalyzerName; readonly command: string; readonly args: readonly string[]; }
@@ -53,8 +53,17 @@ function toRelPath(repoRoot: string, raw: string): string {
   return normPath(relative(root, abs ? resolveSafePath(repoRoot, t).resolvedPath : resolve(root, normPath(t))) || '.');
 }
 
-const TSC_CLEAN_CACHE = new Map<string, string>(), TSC_CFG_RE = /\.jsonc?$|(?:^|\/)(?:pnpm-lock\.yaml|yarn\.lock|bun\.lock)$/i, DTS_RE = /\.d\.[cm]?ts$/i, SKIP_SCAN = new Set(['node_modules', '.git', 'dist', 'lib', 'build', 'target']);
-async function tscRepoDigest(realRoot: string): Promise<string | null> {
+const TSC_CLEAN_CACHE = new Map<string, string>(), TSC_HEAD_SPECIAL_CACHE = new Map<string, { readonly syms: readonly string[]; readonly subs: readonly string[] }>(), TSC_CFG_RE = /\.jsonc?$|(?:^|\/)(?:pnpm-lock\.yaml|yarn\.lock|bun\.lock)$/i, DTS_RE = /\.d\.[cm]?ts$/i, SKIP_SCAN = new Set(['node_modules', '.git', 'dist', 'lib', 'build', 'target']);
+async function loadHeadSpecials(realRoot: string, commonDir: string, headOid: string): Promise<{ readonly syms: readonly string[]; readonly subs: readonly string[] } | null> {
+  const key = `${realNative(commonDir)}\0${headOid}`, hit = TSC_HEAD_SPECIAL_CACHE.get(key);
+  if (hit) return hit;
+  const ls = await execHardenedGit(realRoot, ['ls-tree', '-r', '-z', 'HEAD']); if (ls.exitCode !== 0) return null;
+  const syms: string[] = [], subs: string[] = [];
+  for (const rec of ls.stdout.split('\0')) { const t = rec.indexOf('\t'); if (t > 0) { if (rec.startsWith('120000 ')) syms.push(rec.slice(t + 1)); else if (rec.startsWith('160000 ')) subs.push(rec.slice(t + 1)); } }
+  const val = { syms, subs }; if (TSC_HEAD_SPECIAL_CACHE.size >= 64) TSC_HEAD_SPECIAL_CACHE.delete(TSC_HEAD_SPECIAL_CACHE.keys().next().value!);
+  return TSC_HEAD_SPECIAL_CACHE.set(key, val), val;
+}
+async function tscRepoDigest(realRoot: string, depth = 0): Promise<string | null> {
   const h = createHash('sha256'), seenDirs = new Set<string>(), matchPath = (rel: string, inDist: boolean): boolean => (inDist ? DTS_RE.test(rel) : JS_TS_RE.test(rel) || TSC_CFG_RE.test(rel));
   const walk = (d: string, inDist: boolean): boolean => {
     const dk = d.replace(/\/+$/, ''); if (seenDirs.has(dk)) return true; seenDirs.add(dk);
@@ -66,18 +75,25 @@ async function tscRepoDigest(realRoot: string): Promise<string | null> {
     }
     return true;
   };
-  if (existsSync(join(realRoot, '.git'))) {
-    const [hd, st, ls] = await Promise.all([execHardenedGit(realRoot, ['rev-parse', '--verify', 'HEAD']), execHardenedGit(realRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching']), execHardenedGit(realRoot, ['ls-files', '-s', '-z'])]);
-    if (hd.exitCode === 0 && st.exitCode === 0 && ls.exitCode === 0) {
+  const hi = inspectGitHead(realRoot);
+  if (hi.ok && hi.headOid) {
+    const isSubDir = (p: string): boolean => { try { return lstatSync(p).isDirectory() && existsSync(join(p, '.git')); } catch { return false; } };
+    const cachedSp = TSC_HEAD_SPECIAL_CACHE.get(`${realNative(hi.commonDir)}\0${hi.headOid}`);
+    const stP = execHardenedGit(realRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none']);
+    const spP = cachedSp ? Promise.resolve(cachedSp) : loadHeadSpecials(realRoot, hi.commonDir, hi.headOid);
+    const subP = cachedSp ? Promise.all(cachedSp.subs.map(async (rel) => [rel, depth < 4 && isSubDir(join(realRoot, rel)) ? await tscRepoDigest(join(realRoot, rel), depth + 1) : undefined] as const)) : null;
+    const [st, special] = await Promise.all([stP, spP]);
+    if (st.exitCode === 0 && special) {
       const hashFile = (rel: string): boolean => { const inDist = /(?:^|\/)dist(?:\/|$)/.test(rel), m = matchPath(rel, inDist), abs = join(realRoot, rel); try { const s = lstatSync(abs); if (s.isSymbolicLink()) { if (m) return false; try { if (statSync(abs).isDirectory()) return false; } catch { return false; } return true; } if (s.isDirectory()) return walk(abs, inDist); if (s.isFile() && m) h.update(rel).update('\0').update(readFileSync(abs)).update('\0'); } catch { h.update(`D:${rel}\0`); } return true; };
-      for (const m of ls.stdout.matchAll(/(?:^|\0)120000 [0-9a-f]+ \d\t([^\0]+)/g)) { const rel = m[1]!, abs = join(realRoot, rel); if (matchPath(rel, /(?:^|\/)dist\//.test(rel))) return null; try { if (statSync(abs).isDirectory()) return null; } catch { return null; } }
-      for (const m of ls.stdout.matchAll(/(?:^|\0)160000 [0-9a-f]+ \d\t([^\0]+)/g)) if (!hashFile(m[1]!)) return null;
-      h.update(hd.stdout.trim()).update('\0');
-      const toks = st.stdout.split('\0'), afterSp = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p < 0) return null; } return s.slice(p + 1); };
+      for (const rel of special.syms) { const abs = join(realRoot, rel); if (matchPath(rel, /(?:^|\/)dist\//.test(rel))) return null; try { if (statSync(abs).isDirectory()) return null; } catch { return null; } }
+      const subDigests = subP ? await subP : await Promise.all(special.subs.map(async (rel) => [rel, depth < 4 && isSubDir(join(realRoot, rel)) ? await tscRepoDigest(join(realRoot, rel), depth + 1) : undefined] as const));
+      for (const [rel, sd] of subDigests) { if (sd === null) return null; if (sd !== undefined) h.update('SUB:').update(rel).update('\0').update(sd).update('\0'); else if (!hashFile(rel)) return null; }
+      h.update(hi.headOid).update('\0');
+      const toks = st.stdout.split('\0'), subSet = new Set(special.subs), afterSp = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p < 0) return null; } return s.slice(p + 1); };
       for (let i = 0; i < toks.length; i += 1) {
         const rec = toks[i]; if (!rec) continue;
         if (rec.startsWith('! ')) { const p = rec.slice(2); if (/(?:^|\/)(?:node_modules|\.git)(?:\/|$)/.test(p)) continue; if (p.endsWith('/')) { const dir = join(realRoot, p.slice(0, -1)); try { if (lstatSync(dir).isSymbolicLink()) return null; } catch { continue; } if (!walk(dir, /(?:^|\/)dist\/$/.test(p))) return null; } else if (!hashFile(p)) return null; }
-        else { const p = rec.startsWith('? ') ? rec.slice(2) : rec.startsWith('1 ') ? afterSp(rec, 8) : rec.startsWith('2 ') ? (i += 1, afterSp(rec, 9)) : rec.startsWith('u ') ? afterSp(rec, 10) : null; if (p) { h.update(rec).update('\0'); if (!hashFile(p)) return null; } }
+        else { const p = rec.startsWith('? ') ? rec.slice(2) : rec.startsWith('1 ') ? afterSp(rec, 8) : rec.startsWith('2 ') ? (i += 1, afterSp(rec, 9)) : rec.startsWith('u ') ? afterSp(rec, 10) : null; if (p) { h.update(rec).update('\0'); if (!subSet.has(p) && !hashFile(p)) return null; } }
       }
       return h.digest('hex');
     }

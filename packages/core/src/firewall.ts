@@ -5,22 +5,9 @@
 import type { BerryErrorCode, FailureCategory, OracleKind, WorkUnitRecord } from './types.js';
 
 export type FirewallViolationCode =
-  | 'R1_CONTROL_PLANE'
-  | 'R1_CREDENTIAL'
-  | 'R2_ESCAPE'
-  | 'R2_NON_GOAL'
-  | 'R2_OUT_OF_LEASE'
-  | 'R3_DESTRUCTIVE'
-  | 'R3_OBFUSCATED_PIPE'
-  | 'R3_NEW_SCRIPT'
-  | 'R4_LOCKED_TEST'
-  | 'R4_HARDLINK';
-
-export interface FirewallViolation {
-  readonly code: FirewallViolationCode;
-  readonly path: string;
-  readonly detail: string;
-}
+  | 'R1_CONTROL_PLANE' | 'R1_CREDENTIAL' | 'R2_ESCAPE' | 'R2_NON_GOAL' | 'R2_OUT_OF_LEASE'
+  | 'R3_DESTRUCTIVE' | 'R3_OBFUSCATED_PIPE' | 'R3_NEW_SCRIPT' | 'R4_LOCKED_TEST' | 'R4_HARDLINK';
+export interface FirewallViolation { readonly code: FirewallViolationCode; readonly path: string; readonly detail: string; }
 
 export interface FirewallContext {
   readonly repoRoot: string;
@@ -36,15 +23,9 @@ export interface FirewallContext {
   readonly hardlinkViolations?: readonly { readonly path: string; readonly nlink: number }[];
 }
 
-export interface WriteIntent {
-  readonly paths: readonly string[];
-  readonly tool: string;
-}
+export interface WriteIntent { readonly paths: readonly string[]; readonly tool: string; readonly content?: string; readonly arguments?: Readonly<Record<string, unknown>>; }
 
-export interface FirewallDecision {
-  readonly ok: boolean;
-  readonly violations: readonly FirewallViolation[];
-}
+export interface FirewallDecision { readonly ok: boolean; readonly violations: readonly FirewallViolation[]; }
 
 /** 折叠 `.`、`..` 与重复分隔符；保留绝对路径语义。 */
 export function normalizePosixPath(input: string): string {

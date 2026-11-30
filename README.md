@@ -101,7 +101,7 @@ dsh --profile berry-dev --dump-config | rg -n "dsh-berrycode"
 
 ## 可运行示例
 
-以下 30 个示例均在隔离临时 Git 仓库与仓外 `$DSH_HOME` 中运行并在退出时自动清理，不污染当前仓库；各示例详细说明与验收要点见 [examples/README.md](./examples/README.md)：
+以下 33 个示例均在隔离临时 Git 仓库与仓外 `$DSH_HOME` 中运行并在退出时自动清理，不污染当前仓库；各示例详细说明与验收要点见 [examples/README.md](./examples/README.md)：
 
 ```bash
 node examples/run-demo.mjs
@@ -134,8 +134,11 @@ node examples/run-global-erp-10k-scale-demo.mjs
 node examples/run-healthcare-hipaa-zero-trust-demo.mjs
 node examples/run-fintech-payments-chaos-failover-demo.mjs
 node examples/run-autonomous-robotics-polyglot-12k-demo.mjs
+node examples/run-devtools-ide-plugin-ecosystem-demo.mjs
+node examples/run-telecom-5g-core-ha-demo.mjs
+node examples/run-global-cloud-provider-15k-scale-demo.mjs
 
-# 或一键顺序运行全部 30/30 个示例
+# 或一键顺序运行全部 33/33 个示例
 pnpm run demo:all
 ```
 

@@ -167,15 +167,15 @@ function parseUnits(raw: unknown, rev: number, parent: string | null = null, for
   }).filter((u) => u.unitId.length > 0);
 }
 
-const TEST_INFRA_RE = /(?:^|\/)(?:node_modules|conftest\.py|pyproject\.toml|pytest\.ini|setup\.cfg|package\.json|tsconfig(?:\.[^/]+)?\.json|go\.mod|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|(?:vitest|jest)\.(?:config|setup)\.[^/]+|setupTests\.[^/]+|__tests__|tests?|fixtures?|helpers?)(?:\/|$)|\.(?:test|spec)\.[^/]+$|_test\.go$/i;
+const TEST_INFRA_RE = /(?:^|\/)(?:node_modules|conftest\.py|pyproject\.toml|pytest\.ini|setup\.cfg|package\.json|tsconfig(?:\.[^/]+)?\.json|go\.(?:mod|work)|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|(?:vitest|jest)\.(?:config|setup)\.[^/]+|setupTests\.[^/]+|__tests__|tests?|fixtures?|helpers?)(?:\/|$)|\.(?:test|spec)\.[^/]+$|_test\.go$/i;
 const filterClosureForProd = (hashes: Readonly<Record<string, string>>, lockedTestPaths: readonly string[], prodGlobs: readonly string[]): Record<string, string> => {
   const globs = prodGlobs.map((g) => g.replace(/^(?:\.\/)+/, '')).filter(Boolean), locked = new Set(lockedTestPaths.map((p) => normalizePosixPath(p)));
   return globs.length === 0 ? { ...hashes } : Object.fromEntries(Object.entries(hashes).filter(([p]) => { const n = normalizePosixPath(p); return locked.has(n) || TEST_INFRA_RE.test(n) || !globs.some((g) => globMatches(g, n)); }));
 };
 const inferOracleCwd = (root: string, argv: readonly string[], locked: readonly string[]): string | undefined => {
   const bin = (argv[0] ?? '').split(/[\\/]/).pop()?.toLowerCase() ?? '', marker = bin === 'go' ? 'go.mod' : bin === 'cargo' ? 'Cargo.toml' : (bin === 'python' || bin === 'python3') && argv[1] === '-m' && argv[2] === 'unittest' ? 'pyproject.toml' : null;
-  if (!marker || existsSync(join(root, marker)) || locked.length === 0) return undefined;
-  for (let d = normalizePosixPath(locked[0]!).split('/').slice(0, -1); d.length > 0; d.pop()) { const rel = d.join('/'); if (existsSync(join(root, rel, marker)) || (marker === 'pyproject.toml' && existsSync(join(root, rel, 'tests')))) return rel; }
+  if (!marker || existsSync(join(root, marker)) || (bin === 'go' && existsSync(join(root, 'go.work'))) || locked.length === 0) return undefined;
+  for (let d = normalizePosixPath(locked[0]!).split('/').slice(0, -1); d.length > 0; d.pop()) { const rel = d.join('/'); if (existsSync(join(root, rel, marker)) || (bin === 'go' && existsSync(join(root, rel, 'go.work'))) || (marker === 'pyproject.toml' && existsSync(join(root, rel, 'tests')))) return rel; }
   return undefined;
 };
 const mergeReceipts = (a: OracleExecutionReceipt, b: OracleExecutionReceipt): OracleExecutionReceipt => ({ ...b, ok: a.ok && b.ok, exitCode: b.ok ? (a.exitCode ?? b.exitCode) : b.exitCode, durationMs: a.durationMs + b.durationMs, passedCount: a.passedCount || b.passedCount, failedCount: a.failedCount + b.failedCount, skippedCount: a.skippedCount + b.skippedCount, coveredPaths: [...new Set([...a.coveredPaths, ...b.coveredPaths])].sort(), v8DiffCoverage: b.v8DiffCoverage ?? a.v8DiffCoverage, summary: a.summary && b.summary ? `${a.summary} | ${b.summary}` : (b.summary || a.summary) });
@@ -186,7 +186,7 @@ function parseOracles(raw: unknown, root: string, runId: string, treeEpoch: numb
   for (const x of raw) {
     const o = asRec(x); const oracleId = asStr(o.oracleId); if (!oracleId) continue;
     const kind = (asStr(o.kind) || 'unit') as OracleKind; const argv = asArr(o.argv); const rawLocked = asArr(o.lockedTestPaths); const behavioral = kind === 'unit' || kind === 'integration';
-    const rawCwd = asStr(o.cwd), cwd = rawCwd ? (() => { const sc = resolveSafePath(root, rawCwd); if (!sc.insideRepo || sc.nestedSubmodule) throw new Error(`Oracle ${oracleId} cwd "${rawCwd}" escapes repository`); return normalizePosixPath(rawCwd); })() : undefined;
+    const rawCwd = asStr(o.cwd), cwd = rawCwd ? (() => { const sc = resolveSafePath(root, rawCwd); if (!sc.insideRepo || sc.nestedSubmodule) throw new Error(`Oracle ${oracleId} cwd "${rawCwd}" escapes repository`); return normalizePosixPath(rawCwd) || '.'; })() : undefined;
     const lockedTestPaths = [...new Set(rawLocked.map((lp) => {
       if (/[*?]/.test(lp)) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must not contain glob wildcards`);
       const c = inRepoFile(lp); if (c && /[*?]/.test(c)) throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must not contain glob wildcards`);

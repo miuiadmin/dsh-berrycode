@@ -1,6 +1,6 @@
 /** Layer 2 单动词命令面（/berry 与 /ultracode）及 Cordis commands 服务注册。契约依据：docs/ARCHITECTURE.md §7.2 与 .agents/plans/dsh-host/design.md。 */
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { computeRequirementCoverage, transitionRun, type BerryErrorCode, type PauseReason, type RunEvent, type RunRecord, type RunSnapshot, type RunState, type TransitionResult } from '@berrycode/core';
@@ -126,8 +126,8 @@ function computeColdCoverage(store: SqliteStateStore, runId: string) {
 }
 function readLatestRun(store: SqliteStateStore, ws: string): RunRecord | null {
   if (!store.dbPath || store.dbPath === ':memory:') return null;
-  let ro: DatabaseSync | undefined;
-  try { ro = new DatabaseSync(store.dbPath, { readOnly: true }); const r = ro.prepare('SELECT run_id FROM runs ORDER BY CASE WHEN workspace_root=? THEN 0 ELSE 1 END, updated_at DESC LIMIT 1').get(ws) as { run_id?: string } | undefined; return r?.run_id ? store.runInShortTx((tx) => tx.getRun(r.run_id!)) : null; } catch { return null; } finally { ro?.close(); }
+  let ro: DatabaseSync | undefined, c = ws; try { c = realpathSync(ws); } catch { /* ignore */ }
+  try { ro = new DatabaseSync(store.dbPath, { readOnly: true }); const r = ro.prepare('SELECT run_id FROM runs ORDER BY CASE WHEN workspace_root IN (?,?) THEN 0 ELSE 1 END, updated_at DESC LIMIT 1').get(c, ws) as { run_id?: string } | undefined; return r?.run_id ? store.runInShortTx((tx) => tx.getRun(r.run_id!)) : null; } catch { return null; } finally { ro?.close(); }
 }
 function mapStoreErr(err: unknown): CommandResult {
   const code = (err as { code?: unknown } | null)?.code, msg = err instanceof Error ? err.message : String(err);
@@ -222,7 +222,7 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     const tr = applyFsmTransition(store, taken.runId, { type: parsed.mode === 'replan' ? 'resume_replan' : 'resume_exec' });
     if (!tr.ok) return fail(tr.code, tr.reason);
     for (const [sid, b] of deps.state.sessionToRun) if (b.runId === taken.runId && sid !== rootSessionId) deps.state.sessionToRun.delete(sid);
-    deps.state.latchSessionRun(rootSessionId, taken.runId, taken.workspaceRoot, taken.tier);
+    deps.state.stores.set(taken.workspaceRoot, store); deps.state.latchSessionRun(rootSessionId, taken.runId, taken.workspaceRoot, taken.tier);
     deps.state.pauseReasons.delete(taken.runId); deps.state.turnStopInterventions.delete(taken.runId);
     const extra = await deps.hooks?.onResume?.({ runId: taken.runId, workspaceRoot: taken.workspaceRoot, sessionId: rootSessionId, mode: parsed.mode, ...agentOpt });
     const base = `Resumed run ${taken.runId} (${crashed ? `${run.state} -> PAUSED -> ${tr.to}` : `PAUSED -> ${tr.to}`}).`;

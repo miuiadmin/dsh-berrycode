@@ -9,7 +9,7 @@ import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   evaluateShell, evaluateWrite, normalizePosixPath, type BerryErrorCode, type FirewallDecision, type FirewallViolationCode,
-  type PauseReason, type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort,
+  type PauseReason, type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort, type WriteIntent,
 } from '@berrycode/core';
 import { ControlPlaneTamperedError, resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
 import { isWeakSandbox } from '../capabilities.js';
@@ -100,7 +100,7 @@ const makeToolFailure = (text: string, code: BerryErrorCode, strict = false): Ds
 });
 const extractResultText = (c: unknown): string => typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b): b is { type?: unknown; text?: unknown } => typeof b === 'object' && b !== null && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string').map((b) => b.text as string).join('\n') : '';
 const execIdStr = (exec: DshToolExecution): string => nonEmpty(exec.callId) ?? (typeof exec.token === 'string' ? exec.token : 'exec');
-const joinRaw = (base: string, rel: string): string => `${base.replace(/[\\/]+$/, '')}/${rel.replace(/^[\\/]+/, '')}`;
+const joinRaw = (base: string, rel: string): string => !base ? rel : !rel ? base : `${base.replace(path.sep === '\\' ? /[\\/]+$/ : /\/+$/, '')}/${rel.replace(path.sep === '\\' ? /^[\\/]+/ : /^\/+/, '')}`;
 const expandEnvPath = (raw: string, homeDir: string, dshHome: string): string => {
   const s = raw.replace(/\$\{DSH_HOME\}|\$DSH_HOME\b/g, dshHome).replace(/\$\{HOME\}|\$HOME\b/g, homeDir);
   return s === '~' ? homeDir : s.startsWith('~/') ? joinRaw(homeDir, s.slice(2)) : s;
@@ -274,25 +274,33 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   return out(undefined, activePolicy, resolvedPaths);
 }
 
+const GUARD_EVAL_CACHE = new Map<string | symbol, { readonly args: unknown; readonly results: Map<object, FirewallDecision | Promise<FirewallDecision>> }>();
+const buildWriteIntent = (exec: DshToolExecution, paths: readonly string[]): WriteIntent => {
+  const args = exec.arguments, content = args ? (['content', 'new_string', 'new_str', 'file_text', 'patch', 'input'] as const).map((k) => args[k]).find((v): v is string => typeof v === 'string') : undefined;
+  return { paths, tool: exec.name, ...(content !== undefined ? { content } : {}), ...(args ? { arguments: args } : {}) };
+};
 export function evaluateToolGuard(exec: DshToolExecution, deps: FirewallBridgeDeps): DshToolGuardDecision {
   const { decision, activePolicy, resolvedPaths } = evaluateCoreSync(exec, deps);
   if (decision || !activePolicy || READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return decision;
-  const strict = isRealDshExec(exec);
+  const strict = isRealDshExec(exec), intent = buildWriteIntent(exec, resolvedPaths), results = new Map<object, FirewallDecision | Promise<FirewallDecision>>();
   for (const guard of deps.service?.getGuards() ?? []) {
-    const res = guard.evaluate({ paths: resolvedPaths, tool: exec.name });
+    const res = guard.evaluate(intent);
+    results.set(guard, res);
     if (isThenable(res)) { Promise.resolve(res).then(undefined, () => undefined); continue; }
     const ext = decisionFromExt(guard.id, exec.name, res, strict);
     if (ext) return ext;
   }
+  if (results.size > 0) { if (GUARD_EVAL_CACHE.size >= 64) GUARD_EVAL_CACHE.delete(GUARD_EVAL_CACHE.keys().next().value!); GUARD_EVAL_CACHE.set(exec.token, { args: exec.arguments, results }); }
   return undefined;
 }
 export async function evaluateToolPreExecute(exec: DshToolExecution, deps: FirewallBridgeDeps): Promise<DshPreExecuteDecision> {
+  const cached = GUARD_EVAL_CACHE.get(exec.token); if (cached) GUARD_EVAL_CACHE.delete(exec.token);
   const { decision, activePolicy, resolvedPaths } = evaluateCoreSync(exec, deps);
   if (decision) return { kind: 'deny', ...decision };
   if (!activePolicy || READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return undefined;
-  const strict = isRealDshExec(exec);
+  const strict = isRealDshExec(exec), intent = buildWriteIntent(exec, resolvedPaths), prior = cached && cached.args === exec.arguments ? cached.results : undefined;
   for (const guard of deps.service?.getGuards() ?? []) {
-    const ext = decisionFromExt(guard.id, exec.name, await guard.evaluate({ paths: resolvedPaths, tool: exec.name }), strict);
+    const ext = decisionFromExt(guard.id, exec.name, await (prior?.has(guard) ? prior.get(guard)! : guard.evaluate(intent)), strict);
     if (ext) return { kind: 'deny', ...ext };
   }
   return undefined;

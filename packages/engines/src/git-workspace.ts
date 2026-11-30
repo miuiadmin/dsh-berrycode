@@ -33,6 +33,7 @@ interface SnapshotMirror {
 const DEFAULT_MAX_MIRROR_BYTES = 10 * 1024 * 1024;
 const MAX_STORED_MIRRORS = 32;
 const HEAD_GITLINKS_CACHE = new Map<string, ReadonlyMap<string, string>>();
+const SUBMOD_PATH_CACHE = new Map<string, ReadonlyMap<string, string>>();
 const HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 const ALLOWED_ENV = new Set(['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'TERM', 'TZ', 'NODE_ENV', 'CI', 'DSH_HOME']);
 const DENIED_ENV_RE = /(?:_TOKEN|_KEY|_SECRET|_PASSWORD)$|^(?:AWS_|OPENAI_|ANTHROPIC_|DEEPSEEK_|DYLD_|GIT_EXTERNAL_DIFF$|GIT_CONFIG_PARAMETERS$|GIT_CONFIG_COUNT$|GIT_DIR$|GIT_WORK_TREE$|GIT_INDEX_FILE$|LD_PRELOAD$)/i;
@@ -125,7 +126,7 @@ function scanIndexClean(indexPath: string): boolean {
   return off === endLimit && createHash('sha1').update(buf.subarray(0, endLimit)).digest().equals(buf.subarray(endLimit));
 }
 
-function inspectGitHead(repoRoot: string, h?: ReturnType<typeof createHash>): { readonly ok: true; readonly gitDir: string; readonly commonDir: string; readonly cf: string; readonly configRaw: Buffer; readonly headOid: string | null } | { readonly ok: false; readonly detail: string } {
+export function inspectGitHead(repoRoot: string, h?: ReturnType<typeof createHash>): { readonly ok: true; readonly gitDir: string; readonly commonDir: string; readonly cf: string; readonly configRaw: Buffer; readonly headOid: string | null } | { readonly ok: false; readonly detail: string } {
   const dotGit = path.join(repoRoot, '.git');
   let gitDir: string, dotGitMeta: string;
   try {
@@ -188,10 +189,13 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
 }
 
 async function loadSubmoduleMeta(realRoot: string): Promise<{ readonly modRoot: string; readonly byPath: ReadonlyMap<string, string> }> {
-  const [gd, gm] = await Promise.all([execHardenedGit(realRoot, ['rev-parse', '--git-dir']), execHardenedGit(realRoot, ['config', '--blob', 'HEAD:.gitmodules', '--null', '--get-regexp', '^submodule\\..*\\.path$'])]);
-  const modRoot = gd.exitCode === 0 && gd.stdout.trim() ? `${realAbs(path.resolve(realRoot, gd.stdout.trim()))}/modules` : '';
-  const byPath = new Map<string, string>();
+  const info = inspectGitHead(realRoot);
+  const modRoot = info.ok ? `${realAbs(info.gitDir)}/modules` : await execHardenedGit(realRoot, ['rev-parse', '--git-dir']).then((gd) => (gd.exitCode === 0 && gd.stdout.trim() ? `${realAbs(path.resolve(realRoot, gd.stdout.trim()))}/modules` : ''));
+  const key = info.ok && info.headOid ? `${realAbs(info.commonDir)}\0${info.headOid}` : null, hit = key ? SUBMOD_PATH_CACHE.get(key) : undefined;
+  if (hit) return { modRoot, byPath: hit };
+  const gm = await execHardenedGit(realRoot, ['config', '--blob', 'HEAD:.gitmodules', '--null', '--get-regexp', '^submodule\\..*\\.path$']), byPath = new Map<string, string>();
   if (gm.exitCode === 0) for (const rec of gm.stdout.split('\0')) { const nl = rec.indexOf('\n'); if (nl > 15) byPath.set(normalizePosixPath(rec.slice(nl + 1)), rec.slice(10, nl - 5)); }
+  if (key) { if (SUBMOD_PATH_CACHE.size >= 64) SUBMOD_PATH_CACHE.delete(SUBMOD_PATH_CACHE.keys().next().value!); SUBMOD_PATH_CACHE.set(key, byPath); }
   return { modRoot, byPath };
 }
 function inspectSubmodulePtr(realRoot: string, rel: string, modRoot: string, byPath: ReadonlyMap<string, string>): { readonly modDir: string; readonly inMods: boolean; readonly okPtr: boolean } {

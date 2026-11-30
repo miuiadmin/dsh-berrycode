@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { globMatches, type AnalyzerFinding } from '@berrycode/core';
-import { sanitizeChildEnv } from './git-workspace.js';
+import { inspectGitHead, sanitizeChildEnv } from './git-workspace.js';
 export interface ArchLayerRule { readonly name: string; readonly globs: readonly string[]; readonly forbidImports: readonly string[]; }
 export interface ArchManifest { readonly layers: readonly ArchLayerRule[]; readonly canonicalOwners: Readonly<Record<string, string>>; readonly publicApi: Readonly<Record<string, readonly string[]>>; }
 type MutableLayer = { name: string; globs: string[]; forbidImports: string[] };
@@ -152,15 +152,15 @@ function gitGrepCandidates(realRoot: string, forbidPats: readonly string[] | nul
       else if (includeDirty) { const p = r.startsWith('? ') ? r.slice(2) : r.startsWith('1 ') ? afterSp(r, 8) : r.startsWith('2 ') ? (i += 1, afterSp(r, 9)) : r.startsWith('u ') ? afterSp(r, 10) : null; if (p) out.add(p); }
     }
   };
-  const packDir = join(realRoot, '.git', 'objects', 'pack');
-  if (existsSync(packDir) && readdirSync(packDir).some((f) => f.endsWith('.pack'))) {
+  const hi = inspectGitHead(realRoot), packDir = hi.ok ? join(hi.commonDir, 'objects', 'pack') : '';
+  if (packDir && existsSync(packDir) && readdirSync(packDir).some((f) => f.endsWith('.pack'))) {
     const g = spawnSync('git', [...base, 'grep', '-l', '-z', '-a', '-F', ...patArgs, 'HEAD', ...specs], opts);
     if (!g.error && (g.status === 0 || g.status === 1)) { const out = new Set<string>(g.stdout ? g.stdout.split('\0').filter(Boolean).map((p) => (p.startsWith('HEAD:') ? p.slice(5) : p)) : []); mergeStatus(out, true); return [...out].sort(); }
   }
-  const res = spawnSync('git', [...base, 'grep', '-l', '-z', '-a', '--untracked', '-F', ...patArgs, ...specs], opts);
+  const res = spawnSync('git', [...base, 'grep', '-l', '-z', '-a', '-F', ...patArgs, ...specs], opts);
   if (res.error || (res.status !== 0 && res.status !== 1)) return null;
   const out = new Set<string>(res.stdout ? res.stdout.split('\0').filter(Boolean) : []);
-  mergeStatus(out, false); return [...out].sort();
+  mergeStatus(out, true); return [...out].sort();
 }
 export function runArchFitnessCheck(repoRoot: string, changedPaths?: readonly string[]): readonly AnalyzerFinding[] {
   const manifestPath = findArchManifestPath(repoRoot); if (!manifestPath) return [];
