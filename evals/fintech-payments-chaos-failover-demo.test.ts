@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
@@ -16,14 +16,14 @@ const SYNTH_SWIFT_API_SECRET = ['sk', 'proj', 'FintechSwiftClearingKey290184'].j
 
 describe('examples/run-fintech-payments-chaos-failover-demo.mjs Large-Project Demo #29 (1,500-File Cross-Border Fintech Payments & Ledger Platform Under Full Chaos Engineering + Unborn->1500 Evolution + Multi-Branch + Dead-PID Atomic Takeover + All 4 Plugins + Standalone Unpacked .tgz Interop)', () => {
   it('runs all 4 live chaos stages end-to-end within 95s CI timeout with zero temp leakage or repo pollution', () => {
-    const beforeTmp = new Set(readdirSync(tmpdir()).filter(isDemoTempDir));
-    const beforeAux = new Set(readdirSync(tmpdir()).filter(isAuxTempDir));
-
-    const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-      timeout: 95_000,
-    });
+    const isoTmp = mkdtempSync(join(tmpdir(), 'berry-eval-fintech-iso-'));
+    try {
+      const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        timeout: 95_000,
+        env: { ...process.env, TMPDIR: isoTmp, TEMP: isoTmp, TMP: isoTmp },
+      });
 
     expect(res.error, `Demo spawn error: ${String(res.error)}`).toBeUndefined();
     expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
@@ -101,9 +101,12 @@ describe('examples/run-fintech-payments-chaos-failover-demo.mjs Large-Project De
     expect(existsSync(tempDsh!)).toBe(false);
     expect(existsSync(slotsDir!)).toBe(false);
 
-    const leakedDemoTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
-    const leakedAuxTmp = readdirSync(tmpdir()).filter((name) => isAuxTempDir(name) && !beforeAux.has(name));
-    expect(leakedDemoTmp).toEqual([]);
-    expect(leakedAuxTmp).toEqual([]);
+      const leakedDemoTmp = readdirSync(isoTmp).filter(isDemoTempDir);
+      const leakedAuxTmp = readdirSync(isoTmp).filter(isAuxTempDir);
+      expect(leakedDemoTmp).toEqual([]);
+      expect(leakedAuxTmp).toEqual([]);
+    } finally {
+      rmSync(isoTmp, { recursive: true, force: true });
+    }
   }, 105_000);
 });

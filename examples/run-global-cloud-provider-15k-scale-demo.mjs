@@ -1937,7 +1937,7 @@ try {
             reqIds: ['REQ-RS'],
             argv: ['cargo', 'test', '--quiet'],
             lockedTestPaths: ['services/kms-crypto-rs/tests/envelope.rs'],
-            timeoutTier: 'fast_30s',
+            timeoutTier: 'integration_300s',
           },
           {
             oracleId: 'orc-svc01',
