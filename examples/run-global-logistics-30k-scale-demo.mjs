@@ -2,7 +2,7 @@
 /**
  * Large-Project Demo #42:
  * 30,000-File 60-Service Global Logistics & Supply-Chain Monorepo
- * (1,800,000 Layer-File Pairs + Real `git gc --quiet` Packed Objects + Real Linked `git worktree` (`wt-routing`)
+ * (1,800,000 Layer-File Pairs + Single-Stream `git fast-import` Seeding + Real `git gc --quiet` Packed Objects + Real Linked `git worktree` (`wt-routing`)
  * at 30,000-File Scale Sharing ONE External `state.db` + Dual-Worktree Polyglot Execution:
  * Main T3 `node --test` V8 100% + `wt-routing` T2 Go `go test -json` + Python `unittest` +
  * 30k Non-Destructive Crash Recovery + Deep Nested CLI + Curia Strict).
@@ -15,7 +15,7 @@
  */
 import assert from 'node:assert/strict';
 import { perfBudget, machineBudget } from './perf-budget.mjs';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
@@ -30,14 +30,16 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
+
+const execFileAsync = promisify(execFile);
 
 const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(DEMO_DIR, '..');
@@ -56,7 +58,7 @@ const LAYER_FILE_PAIRS = TOTAL_LOGISTICS_FILES * SERVICE_COUNT; // 1,800,000 lay
 const DIRTY_TSC_SERVICES = ['svc-01', 'svc-30', 'svc-60'];
 const REUSE_CATALOG_MAX_BYTES = 1200;
 const RECOVERY_BRIEFING_MAX_BYTES = 1536;
-const WRITE_BATCH_SIZE = 256;
+const FAST_IMPORT_FLUSH_BYTES = 512 * 1024;
 
 // Dynamically assembled synthetic secret so Dogfood Diff Guard stays 100% clean
 const SYNTH_LOGISTICS_CUSTOMS_SECRET = ['sk', 'proj', 'GlobalLogisticsKey8462917350'].join('-');
@@ -124,6 +126,17 @@ function gitSync(cwd, args, extraEnv = {}, timeout = 120_000) {
     maxBuffer: 32 * 1024 * 1024,
     timeout,
   }).trim();
+}
+
+async function gitAsync(cwd, args, extraEnv = {}, timeout = 120_000) {
+  const { stdout } = await execFileAsync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
+    cwd,
+    env: { ...process.env, ...extraEnv },
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+    timeout,
+  });
+  return stdout.trim();
 }
 
 function median(values) {
@@ -514,14 +527,86 @@ const PY_CUSTOMS_POLICY_TEST = [
 ].join('\n');
 
 // ============================================================================
-// Fast Parallel-Batch 30,000-File Seeding + Real `git gc` + Linked Worktree
+// ULTRA-FAST `git fast-import` 30,000-File Seeding + `git checkout -f HEAD` +
+// `git gc --quiet` + Linked Worktree (`wt-routing`)
 // ============================================================================
 
-async function writeFilesInBatches(baseDir, entries) {
-  for (let i = 0; i < entries.length; i += WRITE_BATCH_SIZE) {
-    const chunk = entries.slice(i, i + WRITE_BATCH_SIZE);
-    await Promise.all(chunk.map(([rel, content]) => writeFile(join(baseDir, rel), content, 'utf8')));
+async function seedViaGitFastImport(mainRepo, entries, sharedTsconfig) {
+  const proc = spawn('git', ['-c', 'gc.auto=0', 'fast-import', '--quiet'], {
+    cwd: mainRepo,
+    env: process.env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stderr = '';
+  proc.stderr.on('data', (chunk) => {
+    stderr += chunk.toString('utf8');
+  });
+
+  const exitPromise = new Promise((resolveExit, rejectExit) => {
+    proc.on('error', rejectExit);
+    proc.on('close', (code) => {
+      if (code === 0) resolveExit();
+      else rejectExit(new Error(`git fast-import failed (exit ${code}): ${stderr.trim()}`));
+    });
+  });
+
+  let bufParts = [];
+  let bufBytes = 0;
+
+  const flush = async () => {
+    if (bufParts.length === 0) return;
+    const payload = bufParts.join('');
+    bufParts = [];
+    bufBytes = 0;
+    if (!proc.stdin.write(payload, 'utf8')) {
+      await new Promise((r) => proc.stdin.once('drain', r));
+    }
+  };
+
+  const pushStr = async (str) => {
+    bufParts.push(str);
+    bufBytes += Buffer.byteLength(str, 'utf8');
+    if (bufBytes >= FAST_IMPORT_FLUSH_BYTES) {
+      await flush();
+    }
+  };
+
+  const pushInlineFile = async (relPath, content) => {
+    const byteLen = Buffer.byteLength(content, 'utf8');
+    await pushStr(`M 100644 inline ${relPath}\ndata ${byteLen}\n${content}\n`);
+  };
+
+  // Mark :1 = shared tsconfig.json blob reused across all 60 services!
+  const tsconfigBytes = Buffer.byteLength(sharedTsconfig, 'utf8');
+  await pushStr(`blob\nmark :1\ndata ${tsconfigBytes}\n${sharedTsconfig}\n`);
+
+  const commitMsg = 'feat(logistics): seed 30,000-file 60-service global logistics & supply-chain monorepo';
+  const commitMsgBytes = Buffer.byteLength(commitMsg, 'utf8');
+  await pushStr(
+    [
+      'commit refs/heads/main',
+      'mark :2',
+      'author Global Logistics Release <release@global-logistics.local> 1764500000 +0000',
+      'committer Global Logistics Release <release@global-logistics.local> 1764500000 +0000',
+      `data ${commitMsgBytes}`,
+      commitMsg,
+      '',
+    ].join('\n'),
+  );
+
+  for (const [relPath, content] of entries) {
+    if (content === sharedTsconfig) {
+      await pushStr(`M 100644 :1 ${relPath}\n`);
+    } else {
+      await pushInlineFile(relPath, content);
+    }
   }
+
+  await pushStr('\ndone\n');
+  await flush();
+  proc.stdin.end();
+  await exitPromise;
 }
 
 async function createGlobalLogistics30kSandbox() {
@@ -535,20 +620,7 @@ async function createGlobalLogistics30kSandbox() {
     mkdirSync(mainRepo, { recursive: true });
     mkdirSync(dshHome, { recursive: true });
 
-    for (const d of [
-      'docs',
-      '.berrycode/specs',
-      'services/route-solver-go/solver',
-      'services/customs-policy-py/tests',
-    ]) {
-      mkdirSync(join(mainRepo, d), { recursive: true });
-    }
-    for (const svc of LOGISTICS_SERVICES) {
-      mkdirSync(join(mainRepo, `logistics/${svc}/src/handlers`), { recursive: true });
-      mkdirSync(join(mainRepo, `logistics/${svc}/tests`), { recursive: true });
-    }
-
-    const filesToWrite = [
+    const seedEntries = [
       ['.gitignore', ['node_modules/', 'dist/', 'logistics/*/dist/', '__pycache__/', '*.pyc', '.env.local', ''].join('\n')],
       [
         'package.json',
@@ -632,29 +704,23 @@ async function createGlobalLogistics30kSandbox() {
       }
 
       assert.equal(svcEntries.length, FILES_PER_SERVICE, `Expected ${FILES_PER_SERVICE} files in logistics/${svc}`);
-      for (const entry of svcEntries) filesToWrite.push(entry);
+      for (const entry of svcEntries) seedEntries.push(entry);
     }
 
-    const tWrite0 = performance.now();
-    await writeFilesInBatches(mainRepo, filesToWrite);
-    const writeMs = Math.round(performance.now() - tWrite0);
-
-    // Fast batch git init + add + commit (30,000+ real distinct files!)
-    const tGit0 = performance.now();
     gitSync(mainRepo, ['init', '-b', 'main']);
     gitSync(mainRepo, ['config', 'user.name', 'Global Logistics Release']);
     gitSync(mainRepo, ['config', 'user.email', 'release@global-logistics.local']);
     gitSync(mainRepo, ['config', 'gc.auto', '0']);
-    gitSync(mainRepo, ['-c', 'core.looseCompression=0', '-c', 'core.preloadIndex=true', 'add', '.']);
-    gitSync(mainRepo, [
-      '-c',
-      'core.looseCompression=0',
-      'commit',
-      '-q',
-      '-m',
-      'feat(logistics): seed 30,000-file 60-service global logistics & supply-chain monorepo',
-    ]);
-    const gitCommitMs = Math.round(performance.now() - tGit0);
+
+    // CRITICAL SPEED TECHNIQUE: Stream ALL 30,012 real tracked files via a single `git fast-import`!
+    const tFastImport0 = performance.now();
+    await seedViaGitFastImport(mainRepo, seedEntries, sharedTsconfig);
+    const fastImportMs = Math.round(performance.now() - tFastImport0);
+
+    // Materialize all 30,012 files into working tree + index via `git checkout -f HEAD`
+    const tCheckout0 = performance.now();
+    gitSync(mainRepo, ['-c', 'core.preloadIndex=true', 'checkout', '-f', '-q', 'HEAD'], {}, 180_000);
+    const checkoutMs = Math.round(performance.now() - tCheckout0);
 
     // Pack ALL 30,000+ objects AND refs via REAL `git gc --quiet`!
     const tGc0 = performance.now();
@@ -662,11 +728,14 @@ async function createGlobalLogistics30kSandbox() {
     const gitGcMs = Math.round(performance.now() - tGc0);
 
     // Create REAL linked git worktree (`wt-routing`) from the 30,000-file packed object store
-    // + one-time `git update-index --refresh` (after racy-git 1s window) so stat cache is warm!
+    // + one-time `git update-index --refresh` (after racy-git 1s window) so BOTH stat caches are warm!
     const tWt0 = performance.now();
     gitSync(mainRepo, ['-c', 'core.preloadIndex=true', 'worktree', 'add', '-q', '-b', 'routing/canary', wtRouting], {}, 120_000);
     await new Promise((r) => setTimeout(r, 1050));
-    gitSync(wtRouting, ['-c', 'core.preloadIndex=true', 'update-index', '--refresh'], {}, 45_000);
+    await Promise.all([
+      gitAsync(mainRepo, ['-c', 'core.preloadIndex=true', 'update-index', '--refresh'], {}, 60_000),
+      gitAsync(wtRouting, ['-c', 'core.preloadIndex=true', 'update-index', '--refresh'], {}, 60_000),
+    ]);
     const wtMs = Math.round(performance.now() - tWt0);
 
     // Wire gitignored node_modules/.bin/tsc symlink in BOTH worktrees
@@ -683,8 +752,8 @@ async function createGlobalLogistics30kSandbox() {
       wtRouting,
       dshHome,
       seedMs,
-      writeMs,
-      gitCommitMs,
+      fastImportMs,
+      checkoutMs,
       wtMs,
       gitGcMs,
     };
@@ -1041,7 +1110,7 @@ let worktreeRemoved = false;
 
 try {
   sandbox = await createGlobalLogistics30kSandbox();
-  const { mainRepo, wtRouting, dshHome, seedMs, writeMs, gitCommitMs, wtMs, gitGcMs } = sandbox;
+  const { mainRepo, wtRouting, dshHome, seedMs, fastImportMs, checkoutMs, wtMs, gitGcMs } = sandbox;
 
   console.log(
     'Large-Project Demo #42: 30,000-File 60-Service Global Logistics & Supply-Chain Monorepo (1,800,000 Layer-File Pairs + Real git gc Packed Objects + Linked git worktree wt-routing)',
@@ -1227,7 +1296,7 @@ try {
   assert.deepEqual(await listDirtyPaths(mainRepo), [], 'Expected main-repo clean immediately after atomic git cat-file rollback');
 
   console.log(
-    `Scale verified : 60 services x 500 = ${trackedLogisticsFiles.length} logistics files (${trackedTotal} tracked) | git gc packed=${packFiles.length} pack (${Math.round(packBytes / 1024)}KB, packed-refs=${packedRefsExists}) | 2 worktrees (main, wt-routing) | tsconfigs=60 (no root) | layers=60 (${LAYER_FILE_PAIRS} pairs) | seed=${seedMs}ms (write=${writeMs}ms, git=${gitCommitMs}ms, wt=${wtMs}ms, gc=${gitGcMs}ms)`,
+    `Scale verified : 60 services x 500 = ${trackedLogisticsFiles.length} logistics files (${trackedTotal} tracked) | git fast-import=${fastImportMs}ms, checkout=${checkoutMs}ms, gc=${gitGcMs}ms, wt=${wtMs}ms (totalSeed=${seedMs}ms) | packed=${packFiles.length} pack (${Math.round(packBytes / 1024)}KB, packed-refs=${packedRefsExists}) | 2 worktrees (main, wt-routing) | tsconfigs=60 (no root) | layers=60 (${LAYER_FILE_PAIRS} pairs)`,
   );
   console.log(
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`,

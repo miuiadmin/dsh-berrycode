@@ -40,7 +40,7 @@ describe('examples/run-streaming-search-engine-25k-scale-demo.mjs Large-Project 
     for (const marker of [
       'Large-Project Demo #39: 25,000-File 50-Service Distributed Search Engine Monorepo (1,250,000 Layer-File Pairs + Real git gc Packed Objects + Linked git worktree wt-ranker)',
       '[Stage 1] 25,000-File git gc Packed Repo + Linked Worktree Scale Benchmark',
-      'Scale verified : 50 services x 500 = 25000 search files (25012 tracked) | git gc packed=',
+      'Scale verified : 50 services x 500 = 25000 search files (25012 tracked) | git fast-import=',
       '| 2 worktrees (main, wt-ranker) | tsconfigs=50 (no root) | layers=50 (1250000 pairs)',
       'Shared state.db: repoHash=',
       '| dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0',

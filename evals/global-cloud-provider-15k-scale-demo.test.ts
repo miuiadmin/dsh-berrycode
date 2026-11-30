@@ -35,7 +35,8 @@ describe('examples/run-global-cloud-provider-15k-scale-demo.mjs Large-Project De
     for (const marker of [
       'Large-Project Demo #33: 15,000-File 30-Service Global Cloud Provider Control Plane (450,000 Layer-File Pairs + 2 Real 160000 Submodules + Real Linked git worktree + 5 Languages)',
       '[Stage 1] 15,000-File + 2-Submodule (160000) + Linked Worktree Scale Benchmark & W77-3 Verification',
-      'Scale verified : 30 services x 500 = 15000 cloud files (15022 tracked) | 2 submodules (160000: iam-spec, kms-spec) | 2 worktrees (main, wt-canary) | 5 languages | tsconfigs=30 (no root) | layers=30 (450000 pairs)',
+      'Scale verified : 30 services x 500 = 15000 cloud files (15022 tracked) | git fast-import=',
+      '| 2 submodules (160000: iam-spec, kms-spec) | 2 worktrees (main, wt-canary) | 5 languages | tsconfigs=30 (no root) | layers=30 (450000 pairs)',
       'Shared state.db: repoHash=',
       '| dualWorktreeIdentical=true | .dshInCheckouts=0',
       'Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=',
