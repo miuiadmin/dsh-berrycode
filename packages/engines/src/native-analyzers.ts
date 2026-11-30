@@ -32,6 +32,7 @@ const isCuriaPath = (p: string): boolean => p === 'AGENTS.md' || p.startsWith('.
 const isCancelSignal = (v: NativeAnalyzerOptions | CancelSignal | undefined): v is CancelSignal => v !== undefined && 'aborted' in v && typeof v.aborted === 'boolean';
 const realNative = (p: string): string => { try { return realpathSync.native(p); } catch { return resolve(p); } };
 const isSafeTsconfig = (repoRoot: string, cfg: string): boolean => { const s = resolveSafePath(repoRoot, cfg); try { return s.insideRepo && !s.nestedSubmodule && statSync(s.resolvedPath).isFile(); } catch { return false; } };
+const hasTsRefs = (fp: string): boolean => { try { const j = JSON.parse(readFileSync(fp, 'utf8').replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m) => (m[0] === '"' ? m : '')).replace(/,\s*([}\]])/g, '$1')) as { references?: unknown }; return Array.isArray(j.references) && j.references.length > 0; } catch { return false; } };
 
 export const sanitizeEnv = sanitizeChildEnv;
 
@@ -132,8 +133,15 @@ export function detectNativeAnalyzers(repoRoot: string, changedPaths: readonly s
   const specs: AnalyzerCommandSpec[] = [];
   if (isSafeTsconfig(repoRoot, '.agents/tools/check-docs.mjs') && (allMode || normalized.some(isCuriaPath))) specs.push({ name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] });
   const tscBin = localBin(repoRoot, 'tsc');
-  if (existsSync(tscBin) && hasMatch(TS_RE)) for (const cfg of isSafeTsconfig(repoRoot, 'tsconfig.json') ? [''] : allMode ? findAllTsconfigs(repoRoot) : findNearestTsconfigs(repoRoot, normalized.filter((p) => TS_RE.test(p)))) {
-    specs.push({ name: 'tsc', command: tscBin, args: cfg ? ['-p', cfg, '--noEmit'] : ['--noEmit'] });
+  if (existsSync(tscBin) && hasMatch(TS_RE)) {
+    if (isSafeTsconfig(repoRoot, 'tsconfig.json')) specs.push({ name: 'tsc', command: tscBin, args: hasTsRefs(join(repoRoot, 'tsconfig.json')) ? ['-b', '--force'] : ['--noEmit'] });
+    else {
+      const bCfgs: string[] = [];
+      for (const cfg of allMode ? findAllTsconfigs(repoRoot) : findNearestTsconfigs(repoRoot, normalized.filter((p) => TS_RE.test(p)))) {
+        if (hasTsRefs(join(repoRoot, cfg))) bCfgs.push(cfg); else specs.push({ name: 'tsc', command: tscBin, args: ['-p', cfg, '--noEmit'] });
+      }
+      if (bCfgs.length > 0) specs.push({ name: 'tsc', command: tscBin, args: ['-b', '--force', ...bCfgs] });
+    }
   }
   const jsTsTargets = normalized.filter((p) => JS_TS_RE.test(p)), jsTsArgs = jsTsTargets.length > 0 ? jsTsTargets : ['.'];
   const oxlintBin = localBin(repoRoot, 'oxlint');
@@ -196,7 +204,7 @@ export async function runNativeAnalyzers(repoRoot: string, changedPaths: readonl
   const useCache = opts.execCommand === undefined, realRoot = realNative(repoRoot);
   const repoDigest = useCache && specs.some((s) => s.name === 'tsc') ? await tscRepoDigest(realRoot) : null;
   const runSpec = async (spec: AnalyzerCommandSpec): Promise<readonly [string, readonly AnalyzerFinding[], boolean]> => {
-    const cfg = spec.name === 'tsc' && spec.args[0] === '-p' ? (spec.args[1] ?? '') : '', cacheKey = useCache && spec.name === 'tsc' ? `${realRoot}\0${cfg}` : null, digest = cacheKey && repoDigest ? `${repoDigest}\0${cfg}` : null;
+    const cfg = spec.name === 'tsc' ? spec.args.join('\0') : '', cacheKey = useCache && spec.name === 'tsc' ? `${realRoot}\0${cfg}` : null, digest = cacheKey && repoDigest ? `${repoDigest}\0${cfg}` : null;
     if (cacheKey && digest && TSC_CLEAN_CACHE.get(cacheKey) === digest) return [spec.name, [], false];
     const res = await execCommand({ command: spec.command, args: spec.args, cwd: repoRoot, env, timeoutMs, signal });
     if (res.aborted || signal?.aborted) { aborted = true; return [spec.name, [], true]; }

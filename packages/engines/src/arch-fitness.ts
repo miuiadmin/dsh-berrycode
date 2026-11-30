@@ -24,7 +24,7 @@ const stripYaml = (line: string): string => { for (let i = 0, q = ''; i < line.l
 const toStrs = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
 const splitKV = (s: string): [string, string] | null => { const i = s.indexOf(':'); return i < 0 ? null : [unquote(s.slice(0, i)), s.slice(i + 1).trim()]; };
 const compileGlob = (g: string): ((p: string) => boolean) => (g.endsWith('/**') && !/[*?]/.test(g.slice(0, -3)) ? ((pre) => (p: string) => p.startsWith(pre))(g.slice(0, -2)) : (p: string) => globMatches(g, p));
-const compileForbid = (pat: string): ((spec: string) => boolean) => { if (!pat) return () => false; if (!pat.includes('*') && !pat.includes('?')) return (s) => s.includes(pat); const m = /^\*\*\/([^/*?]+)\/\*\*$/.exec(pat); if (m) { const sub = `/${m[1]}/`, pre = `${m[1]}/`; return (s) => s.includes(sub) || s.startsWith(pre); } const p2 = pat.replace(/\*+/g, '**'); return (s) => globMatches(pat, s) || globMatches(p2, s); };
+const compileForbid = (pat: string): ((spec: string) => boolean) => { if (!pat) return () => false; if (!pat.includes('*') && !pat.includes('?')) return (s) => s.includes(pat); const m = /^\*\*\/([^/*?]+)\/\*\*$/.exec(pat); if (m) { const sub = `/${m[1]}/`, pre = `${m[1]}/`; return (s) => s.includes(sub) || s.startsWith(pre); } const p2 = pat.replace(/\*+/g, '**'), bare = pat.endsWith('/**') ? pat.slice(0, -3) : ''; return (s) => globMatches(pat, s) || globMatches(p2, s) || (bare !== '' && globMatches(bare, s)); };
 const parseNamedExports = (body: string): string[] => body.split(',').map((p) => { const c = p.replace(/^\s*type\s+/, '').trim(); return /\bas\s+([A-Za-z_$][\w$]*)$/.exec(c)?.[1] ?? /^([A-Za-z_$][\w$]*)$/.exec(c)?.[1] ?? ''; }).filter(Boolean);
 const insideRoot = (realRoot: string, p: string): string | null => { try { const r = realpathSync(p); return r === realRoot || r.startsWith(`${realRoot}${sep}`) ? r : null; } catch { return null; } };
 function stripComments(src: string): string {
@@ -130,7 +130,7 @@ const forbidTokens = (layers: readonly ArchLayerRule[]): string[] | null => {
   const toks = new Set<string>();
   for (const l of layers) for (const pat of l.forbidImports) {
     if (!pat) continue;
-    const lit = !pat.includes('*') && !pat.includes('?') ? pat : /^\*\*\/([^/*?]+)\/\*\*$/.exec(pat)?.[1]?.concat('/') ?? pat.replace(/\*+/g, '**').replace(/\*\*\//g, '*').split(/[*?]+/).reduce((a, b) => (b.length > a.length ? b : a), '');
+    const lit = !pat.includes('*') && !pat.includes('?') ? pat : /^\*\*\/([^/*?]+)\/\*\*$/.exec(pat)?.[1]?.concat('/') ?? pat.replace(/\/\*\*$/, '').replace(/\*+/g, '**').replace(/\*\*\//g, '*').split(/[*?]+/).reduce((a, b) => (b.length > a.length ? b : a), '');
     if (lit.length < 2) return null;
     toks.add(lit);
   }

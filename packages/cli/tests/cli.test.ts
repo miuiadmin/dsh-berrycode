@@ -416,8 +416,14 @@ describe('@berrycode/cli runCli', () => {
     expect(stagedFail.stdout).toContain('EMPTY_CATCH');
     expect(stagedFail.stdout).toContain('src/staged.ts');
 
-    // Fixing staged file in worktree clears EMPTY_CATCH via empty-tree diff
+    // Fixing only the worktree while leaving EMPTY_CATCH staged in the index must STILL fail (prevents committing staged slop)
     writeFileSync(join(unbornDir, 'src/staged.ts'), 'export const f = () => 1;\n', 'utf8');
+    const stillStagedFail = await runCli(['check'], { cwd: unbornDir, dshHome });
+    expect(stillStagedFail.exitCode, stillStagedFail.stdout).toBe(1);
+    expect(stillStagedFail.stdout).toContain('EMPTY_CATCH');
+
+    // Re-staging the fixed file clears EMPTY_CATCH across both index and worktree
+    execFileSync('git', ['add', 'src/staged.ts'], { cwd: unbornDir, stdio: 'ignore' });
     const fixedPass = await runCli(['check'], { cwd: unbornDir, dshHome });
     expect(fixedPass.exitCode, fixedPass.stdout).toBe(0);
 

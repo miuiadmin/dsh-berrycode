@@ -65,11 +65,12 @@ async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn
 async function cmdCheck(cwd: string): Promise<CliResult> {
   const [{ runDiffGuard }, { runNativeAnalyzers }, { execHardenedGit, listDirtyPaths, resolveSafePath }] = await Promise.all([import('@berrycode/engines/diff-guard'), import('@berrycode/engines/native-analyzers'), import('@berrycode/engines/git-workspace')]);
   const { isGit, repoRoot } = await resolveGitInfo(cwd);
-  let diffText = '', dirtyPaths: string[] = [], untrackedBytes = 0;
+  let diffText = '', stagedDiff = '', dirtyPaths: string[] = [], untrackedBytes = 0;
   if (isGit) {
-    const [headDiff, rawDirty] = await Promise.all([execHardenedGit(repoRoot, ['diff', 'HEAD', '--']), listDirtyPaths(repoRoot)]);
+    const [headDiff, cachedDiff, rawDirty] = await Promise.all([execHardenedGit(repoRoot, ['diff', 'HEAD', '--']), execHardenedGit(repoRoot, ['diff', '--cached', '--']), listDirtyPaths(repoRoot)]);
     const fallback = headDiff.exitCode === 0 ? headDiff : await execHardenedGit(repoRoot, ['diff', (await execHardenedGit(repoRoot, ['hash-object', '-t', 'tree', '/dev/null'])).stdout.trim() || '4b825dc642cb6eb9a060e54bf8d69288fbee4904', '--']);
     diffText = fallback.exitCode === 0 ? fallback.stdout : (await execHardenedGit(repoRoot, ['diff', '--'])).stdout;
+    stagedDiff = cachedDiff.exitCode === 0 ? cachedDiff.stdout : '';
     const dirty = rawDirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG'); dirtyPaths = dirty.map((d) => d.path);
     for (const d of dirty) if (d.untracked && !/[\r\n]/.test(d.path)) {
       const s = resolveSafePath(repoRoot, d.path); if (!s.insideRepo || s.nestedSubmodule) continue;
@@ -82,7 +83,11 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
       } catch { /* skip unreadable untracked entry */ }
     }
   }
-  const guard = runDiffGuard({ repoRoot, diffText, changedPaths: dirtyPaths });
+  let guard = runDiffGuard({ repoRoot, diffText, changedPaths: dirtyPaths });
+  if (stagedDiff.trim() && stagedDiff !== diffText) {
+    const sg = runDiffGuard({ repoRoot, diffText: stagedDiff, changedPaths: dirtyPaths }), seen = new Set(guard.findings.map((f) => `${f.ruleId}\0${f.path}\0${f.line ?? ''}\0${f.message}`));
+    guard = { ok: guard.ok && sg.ok, durationMs: guard.durationMs + sg.durationMs, findings: [...guard.findings, ...sg.findings.filter((f) => !seen.has(`${f.ruleId}\0${f.path}\0${f.line ?? ''}\0${f.message}`))] };
+  }
   const analyzers = await runNativeAnalyzers(repoRoot, dirtyPaths);
   const passed = guard.ok && analyzers.ok;
   const lines = [

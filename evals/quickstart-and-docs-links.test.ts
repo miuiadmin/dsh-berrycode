@@ -211,14 +211,14 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
     expect(discoveredByDoc.get('examples/README.md')).toEqual(expect.arrayContaining(['build', 'demo:all']));
   });
 
-  it('3. Documented examples/run-*.mjs Catalog Parity: README.md and examples/README.md cover 100% of all 42 disk scripts with zero omissions or stale names', () => {
+  it('3. Documented examples/run-*.mjs Catalog Parity: README.md and examples/README.md cover 100% of all 45 disk scripts with zero omissions or stale names', () => {
     const examplesDir = join(REPO_ROOT, 'examples');
     const diskDemos = readdirSync(examplesDir)
       .filter((entry) => /^run-.*\.mjs$/.test(entry))
       .map((entry) => `examples/${entry}`)
       .sort();
 
-    expect(diskDemos, 'Expected exactly 42 examples/run-*.mjs scripts on disk').toHaveLength(42);
+    expect(diskDemos, 'Expected exactly 45 examples/run-*.mjs scripts on disk').toHaveLength(45);
 
     const readmeText = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8');
     const readmeEnText = readFileSync(join(REPO_ROOT, 'README.en.md'), 'utf8');
@@ -233,10 +233,10 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
     expect(readmeEnText).toContain('examples/README.md');
     for (const ref of readmeAllDemos) expect(diskDemos).toContain(ref);
 
-    // Every mention in examples/README.md must match the 42 files on disk with zero omissions or stale names
+    // Every mention in examples/README.md must match the 45 files on disk with zero omissions or stale names
     expect(examplesReadmeDemos).toEqual(diskDemos);
 
-    // Cross-check root package.json scripts["demo:all"] parity with the same 42 files
+    // Cross-check root package.json scripts["demo:all"] parity with the same 45 files
     const pkgJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>;
     };

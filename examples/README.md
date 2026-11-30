@@ -1,22 +1,22 @@
 # `dsh-berrycode` 可运行示例目录
 
-本目录收录 `dsh-berrycode` 全部 42 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
+本目录收录 `dsh-berrycode` 全部 45 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
 
 ## 快速开始
 
-在仓库根目录执行构建并一键串联运行全部 42 个示例（需 `Node >= 22.19.0`，零仓库污染）：
+在仓库根目录执行构建并一键串联运行全部 45 个示例（需 `Node >= 22.19.0`，零仓库污染）：
 
 ```bash
 pnpm run build && pnpm run demo:all
 ```
 
-如需单独运行某个示例、三十大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
+如需单独运行某个示例、三十三大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
 
 ```bash
 # 运行单个端到端示例（若尚未构建，脚本会自动补构所需 Bundle）
 node examples/run-demo.mjs
 
-# 单独运行三十大规模化大型项目示例
+# 单独运行三十三大规模化大型项目示例
 pnpm run demo:saas
 pnpm run demo:microservices
 pnpm run demo:legacy
@@ -47,12 +47,15 @@ pnpm run demo:search25k
 pnpm run demo:openbanking
 pnpm run demo:sparsewt
 pnpm run demo:logistics30k
+pnpm run demo:tsrefs
+pnpm run demo:scada
+pnpm run demo:adtech35k
 
 # 运行单个示例对应的 Vitest 回归套件
 pnpm vitest run evals/demo-script.test.ts
 ```
 
-## 42 个示例索引
+## 45 个示例索引
 
 下表按 [package.json](../package.json) 的 `demo:all` 执行顺序排列，每一项均附脚本相对路径、覆盖档位与架构层、核心验证能力及对应的回归测试文件：
 
@@ -100,10 +103,13 @@ pnpm vitest run evals/demo-script.test.ts
 | 40 | [run-open-banking-graphql-federation-demo.mjs](./run-open-banking-graphql-federation-demo.mjs) | `T3` / 1,600+ 文件开放银行 + `100755`/`120000` | 1,600+ 文件开放银行 GraphQL Federation Monorepo（`100755` 可执行脚本、`120000` 仓内跟踪符号链接、Apollo `.graphql` 子图与 TS / Go / Python 三语种）：权限位与符号链接原子回滚保真、OAuth2/JWT `SECURITY_GUARD_REGRESSION` 与 `DECL_HEADER_RE` 声明头验证、三语种内置子图实跑与延迟联邦集成证明及编译态 CLI 严格导出。 | [open-banking-graphql-federation-demo.test.ts](../evals/open-banking-graphql-federation-demo.test.ts) |
 | 41 | [run-enterprise-mono-sparse-worktree-demo.mjs](./run-enterprise-mono-sparse-worktree-demo.mjs) | `T3` / 4,000 文件双稀疏 Worktree + 全 4 插件 + `.tgz` | 4,000 文件企业级三域单仓与双关联 `git worktree` 独立逐工作树锥形稀疏检出（`wt-payments` 仅 `domains/payments`、`wt-risk` 仅 `domains/risk`、双 `160000` 不可变子模块、全 4 插件同宿挂载与独立解包 `v0.1.6` `.tgz`）：双工作树零误报稀疏控制面与锥外子模块零脏报、锥内 `--skip-worktree` 篡改拦截、Go / Python / TS V8 100% 链式 Rung 5 变异击杀及双分支洁净回收。 | [enterprise-mono-sparse-worktree-demo.test.ts](../evals/enterprise-mono-sparse-worktree-demo.test.ts) |
 | 42 | [run-global-logistics-30k-scale-demo.mjs](./run-global-logistics-30k-scale-demo.mjs) | `T3` / 30,000 文件 60 服务 + `git gc` + Worktree | 30,000 文件 60 服务全球物流与供应链 Monorepo（1,800,000 层对 60 层架构清单、60 份无根 `tsconfig.json`、真实 `git gc` 打包对象与关联 `git worktree` `wt-routing`）：30k 打包双工作树 `< 60 ms` `scanIndexClean` 与 O(dirty) 基准、60 包 `tscRepoDigest` 缓存加速、1.8M 层对打包 `HEAD` 快路径与多行动态导入拦截、主仓 T3 与 `wt-routing` T2 并发闭环及 30k 崩溃无损恢复。 | [global-logistics-30k-scale-demo.test.ts](../evals/global-logistics-30k-scale-demo.test.ts) |
+| 43 | [run-monorepo-pnpm-workspace-refs-demo.mjs](./run-monorepo-pnpm-workspace-refs-demo.mjs) | `T3` / 1,400 文件 TS Project-References + 暂存拆分 | 1,400+ 文件 TypeScript 项目引用 Monorepo（`tsconfig.base.json`、`composite: true`、`references`、`@acme/*` 别名、暂存与工作区拆分编辑及真实合并冲突 `UU`）：未构建与上游过期 `.d.ts` 及根解决方案 `tsconfig.json` `tsc -b` 实测、`@acme/billing/**` 裸桶导入拦截、索引暂存态 `berrycode check` 检出与 `MM` 索引无损保留、跨包 `stale_by_ripple` 及嵌套子目录 CLI 导出。 | [monorepo-pnpm-workspace-refs-demo.test.ts](../evals/monorepo-pnpm-workspace-refs-demo.test.ts) |
+| 44 | [run-energy-grid-scada-chaos-demo.mjs](./run-energy-grid-scada-chaos-demo.mjs) | `T3` / 2,800 文件电网 SCADA 混沌 + 五语种 | 2,800+ 文件智能电网 SCADA 关键基础设施混沌 Monorepo（真实 `chmod 0555` `EACCES` 部分回滚韧性、`--no-cone` 对比有序 `--cone` 稀疏检出、捕获 `SIGTERM` 的 `-pgid` 孤儿进程组击杀、SQLite `user_version = 99` 与损坏头失败关闭）：零崩溃部分回滚并恢复可执行位、锥外/乱序稀疏检出拒收、零存活孤儿进程及五语种（C++ / Rust / Go / Python / TS V8 100%）内置闭环。 | [energy-grid-scada-chaos-demo.test.ts](../evals/energy-grid-scada-chaos-demo.test.ts) |
+| 45 | [run-global-adtech-rtb-35k-scale-demo.mjs](./run-global-adtech-rtb-35k-scale-demo.mjs) | `T3` / 35,000 文件 70 服务 + `git gc` + Worktree | 35,000 文件 70 服务全球 AdTech RTB 实时竞价 Monorepo（2,450,000 层对 70 层架构清单、70 份无根 `tsconfig.json`、真实 `git gc` 打包对象与关联 `git worktree` `wt-bidder`）：35k 打包双工作树 `< 80 ms` `scanIndexClean` 与 O(dirty) 基准、70 包 `tscRepoDigest` 缓存加速、2.45M 层对打包 `HEAD` 快路径与多行动态导入拦截、主仓 T3 与 `wt-bidder` T2 并发闭环及 35k 崩溃无损恢复。 | [global-adtech-rtb-35k-scale-demo.test.ts](../evals/global-adtech-rtb-35k-scale-demo.test.ts) |
 
 ## 隔离与零污染保证
 
-所有 42 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
+所有 45 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
 
 多语言示例 [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) 会自动探测本机 `python3`、`go` 与 `cargo` 工具链：存在时执行真实命令并将 `CARGO_TARGET_DIR` 指向临时沙箱内目录，缺失时自动降级到确定性 `parseMachineReport` 校验或沙箱内隔离 `cargo` 垫片，因此无额外外部环境依赖即可在任意 `Node >= 22.19.0` 机器上稳定通过。
 
