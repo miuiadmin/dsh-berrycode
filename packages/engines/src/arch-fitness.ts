@@ -142,7 +142,7 @@ function gitGrepCandidates(realRoot: string, forbidPats: readonly string[] | nul
   const base = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotepath=false'];
   const opts = { cwd: realRoot, env: sanitizeChildEnv(), encoding: 'utf8' as const, maxBuffer: 16 * 1024 * 1024 }, patArgs = pats.flatMap((p) => ['-e', p]);
   const specs = ['--', ...RESOLVE_EXTS.map((e) => `:(icase)*${e}`), ':(exclude)node_modules', ':(exclude)dist', ':(exclude)lib', ':(exclude)*/node_modules/*', ':(exclude)*/dist/*', ':(exclude)*/lib/*'];
-  const s = spawnSync('git', [...base, 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching'], opts);
+  const s = spawnSync('git', [...base, '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching'], opts);
   if (s.error || s.status !== 0) return null;
   const mergeStatus = (out: Set<string>, includeDirty: boolean): void => {
     const toks = s.stdout.split('\0'), afterSp = (x: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = x.indexOf(' ', p + 1); if (p < 0) return null; } return x.slice(p + 1); };

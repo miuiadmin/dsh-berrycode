@@ -511,7 +511,11 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
           .filter(Boolean);
         expect(prodShas.length).toBeGreaterThanOrEqual(Math.min(3, commitCount));
 
-        for (const sha of commitCount >= 2 ? prodShas : []) {
+        const prodShasWithParent = gitSync(tmpClone, ['rev-list', '--min-parents=1', '-n', '5', 'HEAD', '--', ...srcDirs])
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean);
+        for (const sha of prodShasWithParent) {
           const prodDiff = gitSync(tmpClone, ['diff', `${sha}~1..${sha}`, '--', ...srcDirs]);
           expect(prodDiff.length).toBeGreaterThan(0);
           const prodReport = runDiffGuard({

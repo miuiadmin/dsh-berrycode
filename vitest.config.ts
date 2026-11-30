@@ -9,7 +9,7 @@ export default defineConfig({
     testTimeout: 15_000,
     poolOptions: {
       forks: {
-        maxForks: 4,
+        maxForks: 2,
       },
     },
   },

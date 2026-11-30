@@ -664,6 +664,8 @@ async function createSocialGraph20kSandbox() {
     // Create REAL linked git worktree (`wt-feed`) from the 20,000-file packed object store!
     const tWt0 = performance.now();
     gitSync(mainRepo, ['-c', 'core.preloadIndex=true', 'worktree', 'add', '-q', '-b', 'feed/canary', wtFeed]);
+    await new Promise((r) => setTimeout(r, 1050));
+    gitSync(wtFeed, ['-c', 'core.preloadIndex=true', 'update-index', '--really-refresh']);
     const wtMs = Math.round(performance.now() - tWt0);
 
     // Wire gitignored node_modules/.bin/tsc symlink in BOTH worktrees

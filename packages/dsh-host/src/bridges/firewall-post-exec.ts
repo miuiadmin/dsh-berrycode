@@ -7,6 +7,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { types } from 'node:util';
 import {
   evaluateShell, evaluateWrite, normalizePosixPath, type BerryErrorCode, type FirewallDecision, type FirewallViolationCode,
   type PauseReason, type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort, type WriteIntent,
@@ -276,7 +277,18 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
 
 const GUARD_EVAL_CACHE = new Map<string | symbol, { readonly runId: string; readonly tool: string; readonly pathsKey: string; readonly args: unknown; readonly argsSnap: string; readonly results: Map<object, FirewallDecision | Promise<FirewallDecision>> }>();
 const isCacheToken = (t: unknown): t is string | symbol => typeof t === 'symbol' || (typeof t === 'string' && t.length > 0);
-const snapArgs = (a: unknown): string | null => { try { return a === undefined ? '' : (JSON.stringify(a) ?? ''); } catch { return null; } };
+const isPlainJson = (v: unknown, seen: Set<object>): boolean => {
+  if (v === null || typeof v === 'string' || typeof v === 'boolean') return true;
+  if (typeof v === 'number') return Number.isFinite(v);
+  if (typeof v !== 'object' || types.isProxy(v) || seen.has(v)) return false;
+  const arr = Array.isArray(v), proto = Object.getPrototypeOf(v);
+  if ((arr ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) || 'toJSON' in v || Object.getOwnPropertySymbols(v).length > 0) return false;
+  const names = Object.getOwnPropertyNames(v); if (arr && names.length !== v.length + 1) return false;
+  seen.add(v);
+  for (const k of names) { if (arr && k === 'length') continue; const d = Object.getOwnPropertyDescriptor(v, k); if (!d || !d.enumerable || d.get || d.set || (arr && (!/^(?:0|[1-9]\d*)$/.test(k) || Number(k) >= v.length)) || !isPlainJson(d.value, seen)) { seen.delete(v); return false; } }
+  seen.delete(v); return true;
+};
+const snapArgs = (a: unknown): string | null => { try { if (a === undefined) return ''; if (!isPlainJson(a, new Set())) return null; const s = JSON.stringify(a); return typeof s === 'string' ? s : null; } catch { return null; } };
 const buildWriteIntent = (exec: DshToolExecution, paths: readonly string[]): WriteIntent => {
   const args = exec.arguments, content = args ? (['content', 'new_string', 'new_str', 'file_text', 'patch', 'input'] as const).map((k) => args[k]).find((v): v is string => typeof v === 'string') : undefined;
   return { paths, tool: exec.name, ...(content !== undefined ? { content } : {}), ...(args ? { arguments: args } : {}) };
@@ -286,15 +298,15 @@ export function evaluateToolGuard(exec: DshToolExecution, deps: FirewallBridgeDe
   if (tok !== null) GUARD_EVAL_CACHE.delete(tok);
   const { decision, activePolicy, resolvedPaths } = evaluateCoreSync(exec, deps);
   if (decision || !activePolicy || READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return decision;
+  const guards = deps.service?.getGuards() ?? [], argsSnap = tok !== null && guards.length > 0 ? snapArgs(exec.arguments) : null;
   const strict = isRealDshExec(exec), intent = buildWriteIntent(exec, resolvedPaths), results = new Map<object, FirewallDecision | Promise<FirewallDecision>>();
-  for (const guard of deps.service?.getGuards() ?? []) {
+  for (const guard of guards) {
     const res = guard.evaluate(intent);
     results.set(guard, res);
     if (isThenable(res)) { Promise.resolve(res).then(undefined, () => undefined); continue; }
     const ext = decisionFromExt(guard.id, exec.name, res, strict);
     if (ext) return ext;
   }
-  const argsSnap = tok !== null && results.size > 0 ? snapArgs(exec.arguments) : null;
   if (tok !== null && argsSnap !== null) { if (GUARD_EVAL_CACHE.size >= 64) GUARD_EVAL_CACHE.delete(GUARD_EVAL_CACHE.keys().next().value!); GUARD_EVAL_CACHE.set(tok, { runId: activePolicy.runId, tool: exec.name, pathsKey: resolvedPaths.join('\0'), args: exec.arguments, argsSnap, results }); }
   return undefined;
 }

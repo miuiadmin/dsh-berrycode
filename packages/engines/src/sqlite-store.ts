@@ -93,13 +93,14 @@ export class SqliteStateStore implements StateStorePort {
       return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()), false, options.workspaceRoot);
     } catch (err) { db.close(); throw err; }
   }
-  #expandWs(ws: string): string[] { const ks = new Set(wsMatch(ws)), c = canonWs(ws); for (const r of this.#db.prepare('SELECT DISTINCT workspace_root FROM runs UNION SELECT DISTINCT workspace_root FROM ledger_notes').all() as { workspace_root?: unknown }[]) { const rw = String(r.workspace_root ?? ''); if (rw && canonWs(rw) === c) ks.add(rw); } return [...ks]; }
+  #expandWsSet(seeds: Iterable<string>): string[] { const ks = new Set(seeds), cs = new Set([...ks].map(canonWs)); if (ks.size > 0) for (const r of this.#db.prepare('SELECT DISTINCT workspace_root FROM runs UNION SELECT DISTINCT workspace_root FROM ledger_notes').all() as { workspace_root?: unknown }[]) { const rw = String(r.workspace_root ?? ''); if (rw && cs.has(canonWs(rw))) ks.add(rw); } return [...ks].sort(); }
+  #expandWs(ws: string): string[] { return this.#expandWsSet(wsMatch(ws)); }
   #trackWs(ws: string): void { if (this.#workspaces.size > 0 && !this.#workspaces.has(ws) && [...this.#workspaces].some((m) => canonWs(m) === ws)) this.#workspaces.add(ws); }
   close(): void { if (this.#readOnly) { try { this.#db.exec('ROLLBACK;'); } catch { /* ignore */ } } try { this.#db.close(); } catch { /* already closed */ } }
   addWorkspaceScope(workspaceRoot: string): void { const ks = this.#workspaces.size > 0 && workspaceRoot ? this.#expandWs(workspaceRoot).filter((k) => !this.#workspaces.has(k)) : []; if (ks.length > 0) { this.verifyBeforeWrite(); for (const k of ks) this.#workspaces.add(k); this.#sentinel = this.#captureSentinel(); } }
 
   #captureSentinel(): SentinelTriple {
-    const ws = [...this.#workspaces].sort(), sc = ws.length > 0, ph = ws.map(() => '?').join(','), rs = `WHERE run_id IN (SELECT run_id FROM runs WHERE workspace_root IN (${ph}))`;
+    const ws = this.#expandWsSet(this.#workspaces), sc = ws.length > 0, ph = ws.map(() => '?').join(','), rs = `WHERE run_id IN (SELECT run_id FROM runs WHERE workspace_root IN (${ph}))`;
     const q = (sql: string): unknown[] => (sc ? this.#db.prepare(sql).all(...ws) : this.#db.prepare(sql).all());
     const critical = { runs: q(`SELECT * FROM runs${sc ? ` WHERE workspace_root IN (${ph})` : ''} ORDER BY run_id`), requirements: q(`SELECT * FROM requirements${sc ? ` ${rs}` : ''} ORDER BY req_id`), work_units: q(`SELECT * FROM work_units${sc ? ` ${rs}` : ''} ORDER BY unit_id`), oracles: q(`SELECT * FROM oracles${sc ? ` ${rs}` : ''} ORDER BY oracle_id`), dep_index: q(`SELECT * FROM dep_index${sc ? ` ${rs}` : ''} ORDER BY source_kind,source_id,repo_path`), ledger_notes: q(`SELECT * FROM ledger_notes${sc ? ` WHERE workspace_root IN (${ph})` : ''} ORDER BY note_id`), events: q(sc ? `SELECT seq,run_id,unit_id,kind,event_hash,payload_json FROM events ${rs} ORDER BY seq` : 'SELECT e.run_id,e.seq,e.event_hash FROM events e INNER JOIN (SELECT run_id,MAX(seq) AS max_seq FROM events GROUP BY run_id) m ON e.run_id=m.run_id AND e.seq=m.max_seq ORDER BY e.run_id') };
     const ino = this.dbPath === ':memory:' ? 0 : statSync(this.dbPath).ino, dv = this.#db.prepare('PRAGMA data_version').get() as { data_version?: unknown } | undefined;

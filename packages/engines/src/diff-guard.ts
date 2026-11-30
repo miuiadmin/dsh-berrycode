@@ -32,7 +32,9 @@ const SUPPRESS_ANY_RE = /@ts-(?:ignore|nocheck|expect-error)\b|\beslint-disable(
 const AS_ANY_RE = /\bas\s+any\b/;
 const TS_SUPPRESS_RE = /@ts-(?:ignore|nocheck)\b|\beslint-disable(?:-next-line|-line)?\b/;
 const TS_EXPECT_ERROR_RE = /@ts-expect-error\b(.*)$/;
-const GUARD_CHECK_RE = /(?:\b(?:throw|reject|deny|assert|verify|validate|authorize)|\bif\s*\(\s*!)/i;
+const GUARD_CHECK_RE = /(?:\b(?:throw|revert)\b|\b(?:reject|deny|assert|verify|validate|authorize)|\brequire\s*\(\s*(?!['"`])|\bif\s*\(\s*!)/i;
+const DECL_HEADER_RE = /^\s*(?:import\b.*|export\s+(?:type\s+)?(?:\*|\{[^}]*\})\s+from\b.*|(?:(?:export(?:\s+default)?|declare|public|private|protected|internal|external|override|virtual|static|abstract|readonly|async|pub(?:\([^)]*\))?)\s+)*(?:(?:function\*?|fn|func|class|interface|type|struct|contract|modifier)\b[^{]*\{?|def\b[^:]*:?|(?:const|let|var)\s+[A-Za-z_$][\w$]*(?:\s*:[^=]+)?\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=>]+)?=>|(?!(?:if|for|while|switch|catch|return|throw|revert|require|assert)\b)[A-Za-z_$][\w$]*(?:\s*<[^>]*>)?\s*\([^)]*\)\s*(?::[^{;]+)?\{))/;
+const isGuardCode = (code: string): boolean => GUARD_CHECK_RE.test(code.replace(DECL_HEADER_RE, ''));
 
 const TEST_SNIFF_RULES: readonly PatternRule[] = [
   { re: /\bprocess\s*\??\.\s*env(?:\s*\??\.\s*VITEST\b|\s*(?:\?\.\s*)?\[\s*(['"`])VITEST\1\s*\])/, label: 'process.env.VITEST' },
@@ -225,8 +227,8 @@ function checkSecurityGuardRegression(path: string, added: readonly StrippedLine
   const camel = path.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2');
   const isCritical = globs?.length ? globs.some((g) => globMatches(g, path)) : !isTestFile(path) && (DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(camel.replace(/([A-Z])((?:OAuth|OAUTH)2?(?=[/._-]|$)|[A-Z][a-z])/g, '$1/$2').replace(/([A-Z])(OAUTH)(?=[/._-]|$)/g, '$1/$2')));
   if (!isCritical) return;
-  const removedGuards = removed.filter((e) => GUARD_CHECK_RE.test(e.code));
-  if (removedGuards.length && !added.some((e) => GUARD_CHECK_RE.test(e.code))) {
+  const removedGuards = removed.filter((e) => isGuardCode(e.code));
+  if (removedGuards.length && !added.some((e) => isGuardCode(e.code))) {
     pushError(findings, 'SECURITY_GUARD_REGRESSION', path, `Security-critical path removed ${removedGuards.length} guard/validation check(s) with 0 added.`, removedGuards.find((e) => e.line > 0)?.line);
   }
 }

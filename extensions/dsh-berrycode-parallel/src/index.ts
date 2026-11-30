@@ -215,6 +215,7 @@ export function createParallelWorkspaceSlot(config: ParallelSlotConfig): Workspa
         if (hasHead) {
           worktreeAttempted = true;
           if ((await runGit(repoRoot, ['worktree', 'add', '--detach', slotPath, 'HEAD'])).exitCode === 0) {
+            await runGit(slotPath, ['update-index', '--refresh']);
             isWorktree = true;
           } else {
             rmSync(slotPath, { recursive: true, force: true });

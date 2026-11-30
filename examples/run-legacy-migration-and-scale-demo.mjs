@@ -736,6 +736,10 @@ try {
   assert.equal(cpMain.ok, true);
   assert.equal(cpWt.ok, true);
 
+  // Refresh freshly fast-imported checkout index stat-cache once before measuring read-only --no-optional-locks O(dirty)
+  await new Promise((r) => setTimeout(r, 1050));
+  try { execFileSync('git', ['update-index', '--really-refresh'], { cwd: repoRoot, stdio: 'ignore' }); } catch { /* dirty human WIP expected */ }
+
   // Measure O(dirty) capture + reconcile across 1 warmup + 5 timed iterations on 1,200 files
   const gitEngine = new GitWorkspaceEngine({ dshHome });
   const benchProbePath = 'legacy/v1/core/billing/engine/rules/tax/mod-0012.mjs';

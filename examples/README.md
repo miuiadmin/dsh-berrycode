@@ -1,22 +1,22 @@
 # `dsh-berrycode` 可运行示例目录
 
-本目录收录 `dsh-berrycode` 全部 36 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
+本目录收录 `dsh-berrycode` 全部 39 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
 
 ## 快速开始
 
-在仓库根目录执行构建并一键串联运行全部 36 个示例（需 `Node >= 22.19.0`，零仓库污染）：
+在仓库根目录执行构建并一键串联运行全部 39 个示例（需 `Node >= 22.19.0`，零仓库污染）：
 
 ```bash
 pnpm run build && pnpm run demo:all
 ```
 
-如需单独运行某个示例、二十四大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
+如需单独运行某个示例、二十七大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
 
 ```bash
 # 运行单个端到端示例（若尚未构建，脚本会自动补构所需 Bundle）
 node examples/run-demo.mjs
 
-# 单独运行二十四大规模化大型项目示例
+# 单独运行二十七大规模化大型项目示例
 pnpm run demo:saas
 pnpm run demo:microservices
 pnpm run demo:legacy
@@ -41,12 +41,15 @@ pnpm run demo:cloud15k
 pnpm run demo:biotech
 pnpm run demo:aerospace
 pnpm run demo:social20k
+pnpm run demo:defi
+pnpm run demo:adas
+pnpm run demo:search25k
 
 # 运行单个示例对应的 Vitest 回归套件
 pnpm vitest run evals/demo-script.test.ts
 ```
 
-## 36 个示例索引
+## 39 个示例索引
 
 下表按 [package.json](../package.json) 的 `demo:all` 执行顺序排列，每一项均附脚本相对路径、覆盖档位与架构层、核心验证能力及对应的回归测试文件：
 
@@ -88,10 +91,13 @@ pnpm vitest run evals/demo-script.test.ts
 | 34 | [run-biotech-genomics-hpc-demo.mjs](./run-biotech-genomics-hpc-demo.mjs) | `T3` / 1,100+ 文件 CRLF + BOM + 四语种 | 1,100+ 文件生物基因 HPC 流水线 Monorepo（Windows CRLF、UTF-8 BOM、`core.autocrlf=false`、C/C++ SIMD、Rust `cargo-json`、Python `unittest`、TS 与二进制 `.bam.bin`）：BOM + CRLF 反注水与架构 / 预热回归、`WriteIntent.content` 生物安全守卫与 `GUARD_EVAL_CACHE` 严格单次调用验证、同秒二进制 racy-git 字节级回滚及零 `__pycache__` 全自动闭环。 | [biotech-genomics-hpc-demo.test.ts](../evals/biotech-genomics-hpc-demo.test.ts) |
 | 35 | [run-aerospace-avionics-cert-demo.mjs](./run-aerospace-avionics-cert-demo.mjs) | `T0 → T3` / 2,400 文件航电 + 全 4 插件 | 2,400 文件 DO-178C 航空电子飞控认证 Monorepo（全四档 `T0 → T1 → T2 → T3` 演进、双真实 `160000` 子模块、全 4 插件同宿挂载与编译态浏览器 Dock）：`/berry amend` 对多需求联合集成 Oracle 实机零死锁放行、`mutator` Rung 5 变异击杀、`public_api` / 权威拥有者与 `maxFileLoc` 债项重构及双子模块完整性核验。 | [aerospace-avionics-cert-demo.test.ts](../evals/aerospace-avionics-cert-demo.test.ts) |
 | 36 | [run-global-social-graph-20k-scale-demo.mjs](./run-global-social-graph-20k-scale-demo.mjs) | `T3` / 20,000 文件 40 服务 + `git gc` + Worktree | 20,000 文件 40 服务全球社交图谱与信息流 Monorepo（800,000 层对 40 层架构清单、40 份无根 `tsconfig.json`、真实 `git gc` 打包对象与关联 `git worktree` `wt-feed`）：20k 打包双工作树 `< 40 ms` `scanIndexClean` 与 O(dirty) 基准、800k 层对打包 `HEAD` 快路径与多行动态导入拦截、主仓 T3（TS V8）与 `wt-feed` T2（Go + Python）并发闭环及 20k 崩溃无损恢复。 | [global-social-graph-20k-scale-demo.test.ts](../evals/global-social-graph-20k-scale-demo.test.ts) |
+| 37 | [run-blockchain-defi-protocol-demo.mjs](./run-blockchain-defi-protocol-demo.mjs) | `T3` / 1,300+ 文件 Web3 DeFi + ZK | 1,300+ 文件 Web3 DeFi 智能合约与零知识协议 Monorepo（Solidity `.sol`、Circom `.circom`、Rust `cargo-json` 证明器、Go `go test -json` 中继器、TS SDK Vitest）：Solidity `require` / `revert` 与声明头防绕过 `SECURITY_GUARD_REGRESSION`、自定义 `securityCriticalGlobs`、多任务拆需求延迟集成证明、100 条 FTS5 台账检索（`< 20 ms`）与 14 项对抗查询及编译态 CLI 严格导出。 | [blockchain-defi-protocol-demo.test.ts](../evals/blockchain-defi-protocol-demo.test.ts) |
+| 38 | [run-automotive-adas-safety-monorepo-demo.mjs](./run-automotive-adas-safety-monorepo-demo.mjs) | `T3` / 3,200 文件 ADAS + 稀疏检出 | 3,200 文件 ISO-26262 车规 ADAS 安全 Monorepo（真实 `git sparse-checkout init --cone` 排除 2,500 份 `CE_SKIP_WORKTREE` 文件）：原生锥形稀疏检出控制面校验与锥内 `--skip-worktree` 篡改拦截、4 进程并发编译态 CLI `check` 与宿主原子回滚零锁争用零丢文件压测、Stop-Gate 提前停机拦截与上限封顶及五语种（C++20 / Rust / Go / Python / TS V8 100%）内置闭环。 | [automotive-adas-safety-monorepo-demo.test.ts](../evals/automotive-adas-safety-monorepo-demo.test.ts) |
+| 39 | [run-streaming-search-engine-25k-scale-demo.mjs](./run-streaming-search-engine-25k-scale-demo.mjs) | `T3` / 25,000 文件 50 服务 + `git gc` + Worktree | 25,000 文件 50 服务分布式搜索引擎 Monorepo（1,250,000 层对 50 层架构清单、50 份无根 `tsconfig.json`、真实 `git gc` 打包对象与关联 `git worktree` `wt-ranker`）：25k 打包双工作树 `< 10 ms` `scanIndexClean` 与 O(dirty) 基准、50 包 `tscRepoDigest` 缓存加速、1.25M 层对打包 `HEAD` 快路径与多行动态导入拦截、主仓 T3 与 `wt-ranker` T2 并发闭环及 25k 崩溃无损恢复。 | [streaming-search-engine-25k-scale-demo.test.ts](../evals/streaming-search-engine-25k-scale-demo.test.ts) |
 
 ## 隔离与零污染保证
 
-所有 36 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
+所有 39 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
 
 多语言示例 [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) 会自动探测本机 `python3`、`go` 与 `cargo` 工具链：存在时执行真实命令并将 `CARGO_TARGET_DIR` 指向临时沙箱内目录，缺失时自动降级到确定性 `parseMachineReport` 校验或沙箱内隔离 `cargo` 垫片，因此无额外外部环境依赖即可在任意 `Node >= 22.19.0` 机器上稳定通过。
 
