@@ -7,14 +7,12 @@ export const BERRYCODE_PROJECTION_EVENT_TYPE = 'plugin:dsh-berrycode/projection'
 const DSH_SESSION_MODULE = '@deepseek-ai/dsh-session';
 type ProjectionSchema = { readonly parse: (v: unknown) => Readonly<RunProjectionSummary> | null };
 type AppendPluginRecordFn = (session: unknown, type: string, data: Readonly<RunProjectionSummary> | null) => Promise<void> | void;
-const PROJECTION_SCHEMA: ProjectionSchema = {
-  parse(v) {
-    if (v === null) return null;
-    const r = typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-    if (!r || typeof r.runId !== 'string' || typeof r.tier !== 'number' || typeof r.state !== 'string') throw new TypeError('Invalid dsh-berrycode projection');
-    return v as Readonly<RunProjectionSummary>;
-  },
-};
+const PROJECTION_SCHEMA: ProjectionSchema = { parse(v) {
+  if (v === null) return null;
+  const r = typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  if (!r || typeof r.runId !== 'string' || typeof r.tier !== 'number' || typeof r.state !== 'string') throw new TypeError('Invalid dsh-berrycode projection');
+  return v as Readonly<RunProjectionSummary>;
+} };
 let cachedAppendPluginRecord: AppendPluginRecordFn | null | undefined;
 async function loadAppendPluginRecord(): Promise<AppendPluginRecordFn | null> {
   if (cachedAppendPluginRecord !== undefined) return cachedAppendPluginRecord;
@@ -41,20 +39,16 @@ function resolveSessionId(session: unknown): string | null {
 }
 /** 统一计算 assessDue（供 prompt-context 与 sessionProjections 共享，保证同口径）。 */
 export function resolveAssessDue(state: BerrycodeRuntimeState, workspaceRoot: string, summary: Readonly<RunProjectionSummary>, interval?: number): boolean {
-  if (summary.staleOracles > 0) return true;
-  if (interval === undefined) return Boolean(summary.assessDue);
+  if (summary.staleOracles > 0) return true; if (interval === undefined) return Boolean(summary.assessDue);
   if (summary.tier < 3 || summary.pauseReason === 'CONTROL_PLANE_TAMPERED') return false;
   const store = state.stores.get(workspaceRoot); if (!store) return Boolean(summary.assessDue);
   try { const run = store.getActiveRun(workspaceRoot); return run !== null && run.runId === summary.runId && run.unitsDoneSinceAssess >= interval; } catch { return Boolean(summary.assessDue); }
 }
 function projectActiveRun(session: unknown, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, config?: DshPluginConfig): Readonly<RunProjectionSummary> | null {
-  if (state.ablated) return null;
-  const sessionId = resolveSessionId(session); if (!sessionId) return null;
+  if (state.ablated) return null; const sessionId = resolveSessionId(session); if (!sessionId) return null;
   const binding = state.sessionToRun.get(state.resolveRootSession(sessionId)); if (!binding || binding.tier <= 1) return null;
-  let summary: Readonly<RunProjectionSummary> | null;
-  try { summary = service.getActiveRunSummary(sessionId); } catch { return null; }
-  if (!summary || summary.tier <= 1 || summary.state === 'IDLE') return null;
-  if (config?.periodicAssessInterval === undefined) return summary;
+  let summary: Readonly<RunProjectionSummary> | null; try { summary = service.getActiveRunSummary(sessionId); } catch { return null; }
+  if (!summary || summary.tier <= 1 || summary.state === 'IDLE') return null; if (config?.periodicAssessInterval === undefined) return summary;
   const assessDue = resolveAssessDue(state, binding.workspaceRoot, summary, config.periodicAssessInterval);
   return summary.assessDue === assessDue ? summary : Object.freeze({ ...summary, assessDue });
 }
@@ -63,12 +57,10 @@ export function attachSessionProjection(ctx: DshContext, service: BerrycodeServi
   if (typeof ctx.inject !== 'function') return undefined;
   let disposed = false, innerDispose: DshDisposable;
   const outerDispose = ctx.inject(['sessionProjections'], async (projCtx) => {
-    const svc = getProjectionsService(projCtx);
-    if (!svc?.register) return;
+    const svc = getProjectionsService(projCtx); if (!svc?.register) return;
     try {
       const d = await svc.register({
-        id: BERRYCODE_PROJECTION_ID, name: BERRYCODE_PROJECTION_ID, key: BERRYCODE_PROJECTION_ID, stateVersion: 1, stateSchema: PROJECTION_SCHEMA,
-        init: () => null,
+        id: BERRYCODE_PROJECTION_ID, name: BERRYCODE_PROJECTION_ID, key: BERRYCODE_PROJECTION_ID, stateVersion: 1, stateSchema: PROJECTION_SCHEMA, init: () => null,
         apply: (prev, ev) => (ev?.type === BERRYCODE_PROJECTION_EVENT_TYPE || ev?.type === 'berrycode/projection' ? visibleProjection(ev.data) : prev),
         wire: { view: visibleProjection, viewSchema: PROJECTION_SCHEMA, summary: true },
         project: (session) => projectActiveRun(session, service, state, config),
@@ -85,11 +77,9 @@ export async function emitProjectionUpdate(ctx: DshContext, sessionId: string, s
     const binding = state.sessionToRun.get(state.resolveRootSession(sessionId));
     if (binding) { const assessDue = resolveAssessDue(state, binding.workspaceRoot, clean, config.periodicAssessInterval); if (clean.assessDue !== assessDue) clean = { ...clean, assessDue }; }
   }
-  const payload = clean === null ? null : (JSON.parse(JSON.stringify(clean)) as Readonly<RunProjectionSummary>);
-  const svc = getProjectionsService(ctx);
+  const payload = clean === null ? null : (JSON.parse(JSON.stringify(clean)) as Readonly<RunProjectionSummary>), svc = getProjectionsService(ctx);
   if (svc?.appendPluginRecord) { try { await svc.appendPluginRecord(sessionId, BERRYCODE_PROJECTION_ID, payload); return true; } catch { return false; } }
-  const agents = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents;
-  const sess = (agents?.get?.(sessionId) ?? agents?.bySession?.(sessionId))?.session;
+  const agents = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents, sess = (agents?.get?.(sessionId) ?? agents?.bySession?.(sessionId))?.session;
   const writer = appendRecord ?? (sess ? await loadAppendPluginRecord() : null);
   if (sess && writer) { try { await writer(sess, BERRYCODE_PROJECTION_EVENT_TYPE, payload); return true; } catch { return false; } }
   return false;

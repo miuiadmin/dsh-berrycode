@@ -163,7 +163,7 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
         coChangeHints.push(...[...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 6).map(([p]) => p));
       }
     }
-    const tokens = [...new Set([...relTargets, input.unitId].flatMap((s) => s.split(/[^\p{L}\p{N}]+/u)).map((t) => t.toLowerCase()).filter((t) => t.length >= (/[^\x00-\x7f]/.test(t) ? 2 : 3) && !STOP_WORDS.has(t)))].slice(0, 6);
+    const tokens = [...new Set([...relTargets, input.unitId].flatMap((s) => s.split(/[^\p{L}\p{M}\p{N}]+/u)).map((t) => t.toLowerCase()).filter((t) => t.length >= (/[^\x00-\x7f]/.test(t) ? 2 : 3) && !STOP_WORDS.has(t)))].slice(0, 6);
     const seen = new Set<string>(), relevantNotes: string[] = [];
     for (const tok of tokens) for (const n of this.#store.searchLedgerNotes(tok, undefined, 1024, this.#workspaceRoot)) {
       if (relevantNotes.length >= 5 || n.kind === 'shared_primitive' || n.status === 'retired' || seen.has(n.noteId)) continue;

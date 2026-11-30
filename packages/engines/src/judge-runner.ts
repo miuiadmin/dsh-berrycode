@@ -112,15 +112,30 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
     if (logicalInside) { const lRel = normPath(relative(absRoot, logicalAbs)); if (!(lRel in hashes)) hashes[lRel] = sha; }
     if (traverse && !visited.has(real)) { visited.add(real); queue.push(real); }
   };
+  const pickTs = (base: string, relExt: boolean): string | undefined => {
+    if (relExt && isSym(base) && isDir(base) && !isInsideRoot(safeReal(base), absRoot)) { record(base, false); return undefined; }
+    return [base, `${base}.json`, join(base, 'tsconfig.json')].find((c) => isFile(c) || (isSym(c) && !isDir(c)));
+  };
+  const unwrapExp = (v: unknown): string | undefined => typeof v === 'string' ? v : v && typeof v === 'object' ? unwrapExp((v as Record<string, unknown>).default ?? (v as Record<string, unknown>).import ?? (v as Record<string, unknown>).require ?? Object.values(v)[0]) : undefined;
+  const resolvePkgTs = (d: string, spec: string): string | undefined => {
+    const direct = pickTs(join(d, 'node_modules', spec), false); if (direct) return direct;
+    const parts = spec.split('/'), pLen = spec.startsWith('@') ? 2 : 1, pkgDir = join(d, 'node_modules', parts.slice(0, pLen).join('/')), pkgJson = join(pkgDir, 'package.json');
+    if (!isFile(pkgJson) || !isInsideRoot(safeReal(pkgJson), absRoot)) return undefined;
+    try {
+      const m = JSON.parse(readFileSync(pkgJson, 'utf8')) as { exports?: unknown; tsconfig?: unknown; main?: unknown }, sub = parts.length > pLen ? `./${parts.slice(pLen).join('/')}` : '.';
+      const ex = typeof m.exports === 'string' ? (sub === '.' ? m.exports : undefined) : m.exports && typeof m.exports === 'object' ? unwrapExp((m.exports as Record<string, unknown>)[sub] ?? (m.exports as Record<string, unknown>)[`${sub}.json`] ?? (sub === '.' && !Object.keys(m.exports).some((k) => k.startsWith('.')) ? m.exports : undefined)) : undefined;
+      const ep = ex ?? (sub === '.' ? (typeof m.tsconfig === 'string' ? m.tsconfig : typeof m.main === 'string' ? m.main : undefined) : undefined);
+      return ep ? pickTs(resolve(pkgDir, ep), false) : undefined;
+    } catch { return undefined; }
+  };
   const seenTs = new Set<string>(), followTs = (absCfg: string): void => {
     const real = safeReal(toLogical(absCfg, rawRoot, absRoot)); if (seenTs.has(real) || !isInsideRoot(real, absRoot) || !isFile(real)) return;
     seenTs.add(real);
     try {
       const j = JSON.parse(readFileSync(real, 'utf8').replace(/^\uFEFF/, '').replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m) => (m[0] === '"' ? m : '')).replace(/,\s*([}\]])/g, '$1')) as { extends?: unknown };
       for (const ext of typeof j.extends === 'string' ? [j.extends] : Array.isArray(j.extends) ? j.extends.filter((x): x is string => typeof x === 'string') : []) {
-        if (!ext.startsWith('.')) continue;
-        const base = resolve(dirname(real), ext), hit = [base, `${base}.json`, join(base, 'tsconfig.json')].find((c) => isFile(c) || isSym(c));
-        if (hit) { record(hit, false); followTs(hit); }
+        if (ext.startsWith('.')) { const hit = pickTs(resolve(dirname(real), ext), true); if (hit) { record(hit, false); followTs(hit); } }
+        else if (!isAbsolute(ext)) for (let d = dirname(real); d === absRoot || isInsideRoot(d, absRoot); d = dirname(d)) { const hit = resolvePkgTs(d, ext); if (hit) { if (isInsideRoot(safeReal(hit), absRoot)) { record(hit, false); followTs(hit); } break; } if (d === absRoot || dirname(d) === d) break; }
       }
     } catch { /* ignore */ }
   };

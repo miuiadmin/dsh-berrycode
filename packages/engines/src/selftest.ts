@@ -1,7 +1,4 @@
-/**
- * 12 腿检测器自检引擎（Layer 1，零活树读写，零 DSH 依赖）。
- * 契约见 .agents/plans/engines/design.md §5；所有夹具均在 os.tmpdir() 合成并在 finally 回收。
- */
+/** 12 腿检测器自检引擎（Layer 1，零活树读写，零 DSH 依赖）。契约见 .agents/plans/engines/design.md §5；所有夹具均在 os.tmpdir() 合成并在 finally 回收。 */
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -29,14 +26,9 @@ export interface SelftestOptions {
   readonly exportCuriaHook?: ((repoRoot: string) => Promise<readonly string[]> | readonly string[]) | undefined; readonly checkDocsScriptPath?: string | undefined;
 }
 
-const NODE_BIN = process.execPath;
-const roundMs = (ms: number): number => Math.round(ms * 100) / 100;
+const NODE_BIN = process.execPath, roundMs = (ms: number): number => Math.round(ms * 100) / 100;
 function assert(cond: unknown, msg: string): asserts cond { if (!cond) throw new Error(msg); }
-
-function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
-  for (const [rel, content] of Object.entries(files)) { const abs = join(root, rel); mkdirSync(dirname(abs), { recursive: true }); writeFileSync(abs, content, 'utf8'); }
-}
-
+function writeFiles(root: string, files: Readonly<Record<string, string>>): void { for (const [rel, content] of Object.entries(files)) { const abs = join(root, rel); mkdirSync(dirname(abs), { recursive: true }); writeFileSync(abs, content, 'utf8'); } }
 function gitInitCommit(dir: string, files: Readonly<Record<string, string>>): string {
   mkdirSync(dir, { recursive: true });
   const git = (args: readonly string[]): void => { execFileSync('git', [...args], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] }); };
@@ -44,30 +36,25 @@ function gitInitCommit(dir: string, files: Readonly<Record<string, string>>): st
   writeFiles(dir, files); git(['add', '-A']); git(['commit', '-m', 'init']);
   return dir;
 }
-
 function defaultVerifyAssessment(repoRoot: string, activeReqs: readonly RequirementRecord[], oracles: readonly OracleRecord[], report: AssessmentAuditReport): AssessmentVerificationResult {
   const gaps = [...verifyAssessmentTruth(activeReqs, oracles, report).blockingGaps];
   for (const item of report.requirementAudit) {
-    const m = /^([^:\s]+):(\d+)$/.exec(item.evidenceRef.trim());
-    if (!m?.[1] || !m[2]) continue;
+    const m = /^([^:\s]+):(\d+)$/.exec(item.evidenceRef.trim()); if (!m?.[1] || !m[2]) continue;
     const target = resolve(repoRoot, m[1]);
     if (!resolveSafePath(repoRoot, m[1]).insideRepo || !existsSync(target) || readFileSync(target, 'utf8').split(/\r?\n/).length < Number(m[2])) gaps.push(`Ghost evidenceRef: ${item.evidenceRef}`);
   }
   const overridden = gaps.length > 0;
   return { verdict: overridden ? 'REMEDIATION_REQUIRED' : report.verdict, overridden, blockingGaps: gaps };
 }
-
 function findCheckDocsScript(override?: string): string | null {
   const pkgRoot = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
   return [...(override ? [override] : []), join(pkgRoot, '.agents', 'tools', 'check-docs.mjs'), join(pkgRoot, 'evals', 'fixtures', 'check-docs.mjs'), resolve(process.cwd(), '.agents', 'tools', 'check-docs.mjs'), resolve(process.cwd(), 'evals', 'fixtures', 'check-docs.mjs')].find((p) => existsSync(p)) ?? null;
 }
-
 async function runLeg(leg: number, name: string, fn: () => Promise<string> | string): Promise<SelftestLegResult> {
   const t0 = performance.now();
   try { return { leg, name, ok: true, durationMs: roundMs(performance.now() - t0), detail: await fn() }; }
   catch (err) { return { leg, name, ok: false, durationMs: roundMs(performance.now() - t0), detail: err instanceof Error ? err.message : String(err) }; }
 }
-
 /** 在独立 os.tmpdir() 中执行全部 12 腿必绿/必红检测器自检，绝不触碰活仓库。 */
 export async function runBerrySelftest(options: SelftestOptions = {}): Promise<SelftestReport> {
   const started = performance.now();
@@ -76,7 +63,6 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
   const root = mkdtempSync(join(tmpdir(), 'berry-selftest-')), fakeHome = join(root, 'home'), fakeDsh = join(fakeHome, '.dsh');
   mkdirSync(fakeDsh, { recursive: true });
   const ws = new GitWorkspaceEngine({ homeDir: fakeHome, dshHome: fakeDsh });
-
   try {
     const legs: SelftestLegResult[] = [];
     // 1. 合法提交全绿：Git 仓 + 合法 diff + diff-guard + O(dirty) 对账 + 真实 node --test Oracle

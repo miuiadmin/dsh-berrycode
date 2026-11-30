@@ -355,7 +355,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       });
       if (!fw.ok) { unauthorized.add(rel); details.push(...fw.violations.map((v) => `${v.code}(${rel}): ${v.detail}`)); }
     }
-    for (const [orig, dest] of postRenames) if (unauthorized.has(orig) && !unauthorized.has(dest) && mirror.renames.get(orig) !== dest) { unauthorized.add(dest); details.push(`R2_RENAME_DEST(${orig} -> ${dest})`); }
+    for (const [orig, dest] of postRenames) { const prevDest = mirror.renames.get(orig); if (prevDest !== dest && !unauthorized.has(dest) && (unauthorized.has(orig) || (prevDest !== undefined && unauthorized.has(prevDest)))) { unauthorized.add(dest); details.push(`R2_RENAME_DEST(${prevDest ?? orig} -> ${dest})`); } }
     const changedPaths = [...changed].sort();
     if (unauthorized.size === 0) return { ok: true, changedPaths, rolledBackPaths: [], controlPlaneTampered: false };
     const rb = await this.rollbackUnauthorized(realRoot, unauthorized, postDirty, mirror, postIdx);

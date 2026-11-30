@@ -158,14 +158,22 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
   };
   let current: ParsedFileDiff | null = null, pendingOld: string | undefined, inHunk = false, hasDiffGit = false, oldLine = 0, newLine = 0, oldRemaining = 0, newRemaining = 0;
   for (const line of diffText.split(/\r?\n/)) {
-    const diffMatch = DIFF_GIT_RE.exec(line);
-    if (diffMatch) { current = getOrCreate(diffMatch[2]!); const prev = cleanDiffPath(diffMatch[1]!); if (prev && prev !== current.path) current.oldPath = prev; pendingOld = undefined; inHunk = false; hasDiffGit = true; oldLine = newLine = oldRemaining = newRemaining = 0; continue; }
+    if (line.startsWith('diff --git ')) {
+      const diffMatch = DIFF_GIT_RE.exec(line);
+      if (diffMatch) { current = getOrCreate(diffMatch[2]!); const prev = cleanDiffPath(diffMatch[1]!); if (prev && prev !== current.path) current.oldPath = prev; hasDiffGit = true; }
+      else { current = null; hasDiffGit = false; }
+      pendingOld = undefined; inHunk = false; oldLine = newLine = oldRemaining = newRemaining = 0; continue;
+    }
     if (!inHunk || (oldRemaining <= 0 && newRemaining <= 0)) {
-      if (current && (line.startsWith('rename from ') || line.startsWith('copy from '))) { const prev = cleanDiffPath(line.slice(line.indexOf('from ') + 5)); if (prev && prev !== current.path) current.oldPath = prev; continue; }
+      if (line.startsWith('rename from ') || line.startsWith('copy from ')) {
+        const prev = cleanDiffPath(line.slice(line.indexOf('from ') + 5));
+        if (hasDiffGit && current) { if (prev && prev !== current.path) current.oldPath = prev; } else if (prev) pendingOld = prev;
+        continue;
+      }
       if (line.startsWith('--- ') || line.startsWith('+++ ')) {
         const raw = line.slice(4);
         if (line.startsWith('+++ ')) { if (raw !== '/dev/null') { current = getOrCreate(raw); if (pendingOld && pendingOld !== current.path) current.oldPath = pendingOld; } pendingOld = undefined; }
-        else { pendingOld = raw !== '/dev/null' ? cleanDiffPath(raw) : undefined; if (!hasDiffGit) current = pendingOld ? getOrCreate(pendingOld) : null; }
+        else { pendingOld = pendingOld ?? (raw !== '/dev/null' ? cleanDiffPath(raw) : undefined); if (!hasDiffGit) current = pendingOld ? getOrCreate(pendingOld) : null; }
         inHunk = false; continue;
       }
     }

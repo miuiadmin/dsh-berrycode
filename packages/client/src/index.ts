@@ -38,17 +38,12 @@ export const name = 'dsh-berrycode-client';
 export const inject = ['slots'] as const;
 const STATE_TONES: Readonly<Record<Exclude<BerryDockState, 'IDLE'>, BerryDockTone>> = { SCOPING: 'scoping', EXECUTING: 'running', VERIFYING: 'verifying', PAUSED: 'paused' };
 const safeInt = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0);
-const oneLine = (v: unknown, fb = ''): string => typeof v === 'string'
-  ? v.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/<[^>]*>/g, '').replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069<>]/g, '').replace(/\s+/g, ' ').trim() || fb : fb;
-export function shouldRenderBerryDock(projection: BerryDockProjection | null | undefined): boolean {
-  return projection != null && (projection.tier === 2 || projection.tier === 3) && typeof projection.state === 'string' && Object.hasOwn(STATE_TONES, projection.state);
-}
+const oneLine = (v: unknown, fb = ''): string => typeof v === 'string' ? v.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/<[^>]*>/g, '').replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069<>]/g, '').replace(/\s+/g, ' ').trim() || fb : fb;
+export function shouldRenderBerryDock(projection: BerryDockProjection | null | undefined): boolean { return projection != null && (projection.tier === 2 || projection.tier === 3) && typeof projection.state === 'string' && Object.hasOwn(STATE_TONES, projection.state); }
 export function formatDockStatusText(projection: BerryDockProjection): string {
   const state = oneLine(projection.state, 'IDLE'), stale = safeInt(projection.staleOracles);
   const parts = [`T${safeInt(projection.tier)}`, state, `r${safeInt(projection.objectiveRevision)}/e${safeInt(projection.workspaceTreeEpoch)}`, `req ${safeInt(projection.provenReqs)}/${safeInt(projection.totalReqs)}`, `unit ${oneLine(projection.activeUnitId, '-')}`];
-  if (stale > 0) parts.push(`stale ${stale}`);
-  if (state === 'PAUSED') parts.push(`paused: ${oneLine(projection.pauseReason, 'manual')}`);
-  if (projection.assessDue === true) parts.push('assess due');
+  if (stale > 0) parts.push(`stale ${stale}`); if (state === 'PAUSED') parts.push(`paused: ${oneLine(projection.pauseReason, 'manual')}`); if (projection.assessDue === true) parts.push('assess due');
   return parts.join(' · ');
 }
 export function buildDockViewModel(projection: BerryDockProjection | null | undefined): BerryDockViewModel | null {
@@ -60,17 +55,14 @@ export function buildDockViewModel(projection: BerryDockProjection | null | unde
 }
 function asProjection(value: unknown): BerryDockProjection | null {
   if (!value || typeof value !== 'object') return null;
-  const v = value as Partial<BerryDockProjection>;
-  const okTier = v.tier === 0 || v.tier === 1 || v.tier === 2 || v.tier === 3;
-  const okState = typeof v.state === 'string' && (v.state === 'IDLE' || Object.hasOwn(STATE_TONES, v.state));
+  const v = value as Partial<BerryDockProjection>, okTier = v.tier === 0 || v.tier === 1 || v.tier === 2 || v.tier === 3, okState = typeof v.state === 'string' && (v.state === 'IDLE' || Object.hasOwn(STATE_TONES, v.state));
   return oneLine(v.runId) && okTier && okState ? (v as BerryDockProjection) : null;
 }
 type ReactLike = { readonly createElement: (type: string, props: Record<string, unknown> | null, ...children: unknown[]) => unknown };
 declare const require: ((id: string) => unknown) | undefined;
 function getReact(): ReactLike | null {
   try { const r = (typeof require === 'function' ? require('react') : null) as ReactLike | null; if (r?.createElement) return r; } catch { /* pure JS host without react */ }
-  const g = (globalThis as { readonly React?: ReactLike }).React;
-  return g?.createElement ? g : null;
+  const g = (globalThis as { readonly React?: ReactLike }).React; return g?.createElement ? g : null;
 }
 const getSvc = <T>(ctx: ClientPluginContext, key: string): T | undefined => typeof ctx.get === 'function' ? ctx.get<T>(key) : ((ctx as Record<string, unknown>)[key] as T | undefined);
 function resolveProjection(ctx: ClientPluginContext, props?: BerryDockSlotProps, hookValue?: unknown): BerryDockProjection | null {
@@ -88,21 +80,15 @@ export function BerryDock(props?: BerryDockSlotProps): unknown {
   const viewModel = buildDockViewModel(projection), react = getReact();
   if (!projection || !viewModel || !react) return null;
   const runCmd = (cmd: string): void => { if (props?.inputActions?.setDraft) { props.inputActions.setDraft(cmd); props.inputActions.submit?.(); } else (props?.dispatchCommand ?? props?.sendCommand ?? props?.submitInput)?.(cmd); };
-  return react.createElement(
-    'div',
+  return react.createElement('div',
     { 'data-berrycode-dock': 'true', 'data-run-id': oneLine(projection.runId), 'data-tone': viewModel.tone, style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', padding: '4px 10px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } },
-    react.createElement('span', { style: { fontWeight: 600 } }, viewModel.badge),
-    react.createElement('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, viewModel.text),
+    react.createElement('span', { style: { fontWeight: 600 } }, viewModel.badge), react.createElement('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, viewModel.text),
     ...viewModel.actions.map((a) => react.createElement('button', { key: a.id, type: 'button', onClick: () => runCmd(a.command), style: { fontSize: '11px', padding: '1px 6px', cursor: 'pointer' } }, a.label)),
   );
 }
 export function apply(ctx: ClientPluginContext): void {
   const slots = ctx.get?.<SlotRegistryHost>('slots') ?? ctx.slots;
-  if (slots?.register) {
-    const mount = () => slots.register!({ name: DOCK_SLOT_NAME, id: 'dsh-berrycode-dock', order: 20 }, BerryDock);
-    if (typeof slots.inject === 'function') slots.inject(DOCK_SLOT_NAME, mount); else mount();
-    return;
-  }
+  if (slots?.register) { const mount = () => slots.register!({ name: DOCK_SLOT_NAME, id: 'dsh-berrycode-dock', order: 20 }, BerryDock); if (typeof slots.inject === 'function') slots.inject(DOCK_SLOT_NAME, mount); else mount(); return; }
   const reg: BerryDockSlotRegistration = {
     id: 'dsh-berrycode-dock', slot: DOCK_SLOT_NAME,
     render: (props) => {

@@ -138,7 +138,7 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
     const indexPath = path.join(gitDir, 'index'), origIndex = fs.existsSync(indexPath) ? fs.readFileSync(indexPath) : null;
     const origStat = origIndex ? fs.statSync(indexPath) : null;
     try {
-      const addRes = stagePaths.length > 0 ? await execHardenedGit(realRoot, ['--literal-pathspecs', 'add', '-A', '--', ...stagePaths]) : { exitCode: 0 };
+      const addRes = stagePaths.length > 0 ? await execHardenedGit(realRoot, ['--literal-pathspecs', 'add', '-A', '--sparse', '--', ...stagePaths]) : { exitCode: 0 };
       const treeSha = addRes.exitCode === 0 ? (await execHardenedGit(realRoot, ['write-tree'])).stdout.trim() : '';
       if (HEX_OID_RE.test(treeSha)) {
         const commitSha = (await execHardenedGit(realRoot, ['-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local', 'commit-tree', treeSha, ...(headSha ? ['-p', headSha] : []), '-m', `berrycode crash snapshot (${options.runId})`])).stdout.trim();

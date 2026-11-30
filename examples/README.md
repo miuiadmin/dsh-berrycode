@@ -1,22 +1,22 @@
 # `dsh-berrycode` 可运行示例目录
 
-本目录收录 `dsh-berrycode` 全部 48 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
+本目录收录 `dsh-berrycode` 全部 51 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
 
 ## 快速开始
 
-在仓库根目录执行构建并一键串联运行全部 48 个示例（需 `Node >= 22.19.0`，零仓库污染）：
+在仓库根目录执行构建并一键串联运行全部 51 个示例（需 `Node >= 22.19.0`，零仓库污染）：
 
 ```bash
 pnpm run build && pnpm run demo:all
 ```
 
-如需单独运行某个示例、三十六大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
+如需单独运行某个示例、三十九大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
 
 ```bash
 # 运行单个端到端示例（若尚未构建，脚本会自动补构所需 Bundle）
 node examples/run-demo.mjs
 
-# 单独运行三十六大规模化大型项目示例
+# 单独运行三十九大规模化大型项目示例
 pnpm run demo:saas
 pnpm run demo:microservices
 pnpm run demo:legacy
@@ -53,12 +53,15 @@ pnpm run demo:adtech35k
 pnpm run demo:edtech
 pnpm run demo:siem
 pnpm run demo:exchange40k
+pnpm run demo:quant
+pnpm run demo:superapp
+pnpm run demo:telco50k
 
 # 运行单个示例对应的 Vitest 回归套件
 pnpm vitest run evals/demo-script.test.ts
 ```
 
-## 48 个示例索引
+## 51 个示例索引
 
 下表按 [package.json](../package.json) 的 `demo:all` 执行顺序排列，每一项均附脚本相对路径、覆盖档位与架构层、核心验证能力及对应的回归测试文件：
 
@@ -112,10 +115,13 @@ pnpm vitest run evals/demo-script.test.ts
 | 46 | [run-edtech-lms-monorepo-i18n-demo.mjs](./run-edtech-lms-monorepo-i18n-demo.mjs) | `T3` / 1,700+ 文件五文字体系 i18n + 4 字节 UTF-8 | 1,700+ 文件全球教育 LMS 评测 Monorepo（中文、日文、韩文、阿拉伯文、西里尔文与 4 字节代理对路径、敌意 `core.quotepath=true` 与三级嵌套 `tsconfig.json` `extends` 链）：全 4 处字节上限（微胶囊、复用目录、预热包、恢复简报）零孤立代理对截断、非 ASCII FTS5 台账检索、三层 `tsconfig` 闭包锁存、Vitest / Go / Python 内置实测及严格 Curia 零告警导出。 | [edtech-lms-monorepo-i18n-demo.test.ts](../evals/edtech-lms-monorepo-i18n-demo.test.ts) |
 | 47 | [run-cybersecurity-siem-soar-demo.mjs](./run-cybersecurity-siem-soar-demo.mjs) | `T3` / 3,600+ 文件 SIEM/SOAR 零误报 + `git mv` | 3,600+ 文件企业级网络安全 SIEM/SOAR 检测平台（200+ 份良性安全规则/取证/正则文件 0.0% 误报压测、`git mv` `R100` 与 `C100` 复制差分、10 路红队攻击全拦截及 Go / Python / Rust / TS 四语种内置实测）：跨租约 `git mv` 原子双端回滚、`rename from` 安全守卫退化防绕过与编译态 CLI 严格核验。 | [cybersecurity-siem-soar-demo.test.ts](../evals/cybersecurity-siem-soar-demo.test.ts) |
 | 48 | [run-global-fintech-exchange-40k-scale-demo.mjs](./run-global-fintech-exchange-40k-scale-demo.mjs) | `T3` / 40,000 文件 80 服务 + `git gc` + Worktree | 40,000 文件 80 服务全球金融交易所 Monorepo（3,200,000 层对 80 层架构清单、80 份无根 `tsconfig.json`、真实 `git gc` 打包对象与关联 `git worktree` `wt-matcher`）：40k 打包双工作树 `< 100 ms` `scanIndexClean` 与 O(dirty) 基准、80 包 `tscRepoDigest` 缓存加速、3.2M 层对打包 `HEAD` 快路径与多行动态导入拦截、主仓 T3 与 `wt-matcher` T2 并发闭环及 40k 崩溃无损恢复。 | [global-fintech-exchange-40k-scale-demo.test.ts](../evals/global-fintech-exchange-40k-scale-demo.test.ts) |
+| 49 | [run-quant-trading-cpp-rust-py-demo.mjs](./run-quant-trading-cpp-rust-py-demo.mjs) | `T3` / 2,200 文件量化交易四语种 + 内存 VFS 零落盘 | 2,200 文件低延迟量化交易 Monorepo（C++20 订单簿、真实 Rust `cargo-json` 撮合引擎、Python 回测 `unittest` 与 TS 项目引用风险看板）：内存 VFS `createSolutionBuilder` 零落盘证明与跨复合引用 `TS2322` 拦截、越权 `git rm --cached` 与跨租约 `git mv` 孤儿目标双端原子回滚、安全守卫 `rename from` 退化防绕过，以及四语种内置实测（TS V8 100%）与编译态 CLI 严格导出。 | [quant-trading-cpp-rust-py-demo.test.ts](../evals/quant-trading-cpp-rust-py-demo.test.ts) |
+| 50 | [run-global-payments-superapp-50-milestone-demo.mjs](./run-global-payments-superapp-50-milestone-demo.mjs) | `T0 → T3` / 4,500 文件支付 SuperApp + 双稀疏 Worktree + `.tgz` | 4,500 文件全球支付 SuperApp 全特性里程碑 Monorepo（仓外独立解包 `.tgz` 产物、双关联 `git worktree` 独立锥形稀疏检出、双真实 `160000` 子模块与全 4 插件同宿挂载）：全四档 `T0 → T1 → T2 → T3` 渐进演进、同仓触发并恢复全部 5 类熔断器（`BUDGET`、`HOURS`、`C5_DEADLOCK`、`maxFileLoc`、`REMEDIATION_LIMIT`）及 `SIGKILL` 崩溃无损恢复。 | [global-payments-superapp-50-milestone-demo.test.ts](../evals/global-payments-superapp-50-milestone-demo.test.ts) |
+| 51 | [run-planetary-telco-50k-scale-demo.mjs](./run-planetary-telco-50k-scale-demo.mjs) | `T3` / 50,000 文件 100 服务 + `git fast-import` + `git gc` + Worktree | 50,000 文件 100 服务全球电信与边缘云 Monorepo（5,000,000 层对 100 层架构清单、100 份无根 `tsconfig.json`、真实 `git fast-import` 单流快速播种与 `git gc` 打包对象及关联 `git worktree` `wt-edge`）：50k 打包双工作树 `< 120 ms` `scanIndexClean` 与 O(dirty) 基准、100 包 `tscRepoDigest` 缓存加速、5M 层对打包 `HEAD` 快路径与多行动态导入拦截、主仓 T3 与 `wt-edge` T2 并发闭环及 50k 崩溃无损恢复。 | [planetary-telco-50k-scale-demo.test.ts](../evals/planetary-telco-50k-scale-demo.test.ts) |
 
 ## 隔离与零污染保证
 
-所有 48 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
+所有 51 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
 
 多语言示例 [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) 会自动探测本机 `python3`、`go` 与 `cargo` 工具链：存在时执行真实命令并将 `CARGO_TARGET_DIR` 指向临时沙箱内目录，缺失时自动降级到确定性 `parseMachineReport` 校验或沙箱内隔离 `cargo` 垫片，因此无额外外部环境依赖即可在任意 `Node >= 22.19.0` 机器上稳定通过。
 
