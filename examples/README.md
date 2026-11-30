@@ -1,22 +1,22 @@
 # `dsh-berrycode` 可运行示例目录
 
-本目录收录 `dsh-berrycode` 全部 63 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
+本目录收录 `dsh-berrycode` 全部 66 个端到端实机可运行示例脚本，按 [package.json](../package.json) 中 `scripts["demo:all"]` 的顺序覆盖从 `T0` 到 `T3`、核心四层架构、三大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。
 
 ## 快速开始
 
-在仓库根目录执行构建并一键串联运行全部 63 个示例（需 `Node >= 22.19.0`，零仓库污染）：
+在仓库根目录执行构建并一键串联运行全部 66 个示例（需 `Node >= 22.19.0`，零仓库污染）：
 
 ```bash
 pnpm run build && pnpm run demo:all
 ```
 
-如需单独运行某个示例、五十一大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
+如需单独运行某个示例、五十四大规模化专项命令或执行其对应的 Vitest 回归测试，可使用以下命令：
 
 ```bash
 # 运行单个端到端示例（若尚未构建，脚本会自动补构所需 Bundle）
 node examples/run-demo.mjs
 
-# 单独运行五十一大规模化大型项目示例
+# 单独运行五十四大规模化大型项目示例
 pnpm run demo:saas
 pnpm run demo:microservices
 pnpm run demo:legacy
@@ -68,12 +68,15 @@ pnpm run demo:grid80k
 pnpm run demo:stash
 pnpm run demo:attrs
 pnpm run demo:health90k
+pnpm run demo:wtmove
+pnpm run demo:megadiff
+pnpm run demo:space100k
 
 # 运行单个示例对应的 Vitest 回归套件
 pnpm vitest run evals/demo-script.test.ts
 ```
 
-## 63 个示例索引
+## 66 个示例索引
 
 下表按 [package.json](../package.json) 的 `demo:all` 执行顺序排列，每一项均附脚本相对路径、覆盖档位与架构层、核心验证能力及对应的回归测试文件：
 
@@ -142,10 +145,13 @@ pnpm vitest run evals/demo-script.test.ts
 | 61 | [run-stash-orphan-amend-demo.mjs](./run-stash-orphan-amend-demo.mjs) | `T2` / 4,000 文件金融账本 + 深层 `git stash` 栈 + orphan worktree + amend 链 | 4,000+ 文件三语种金融账本（TS vitest / Go `go test -json` / Python unittest，20 提交 `git fast-import`）：5 层嵌套 `git stash push -u`/`-u -a` 栈与 `refs/stash` 隐藏表征、真实 `git stash pop` 冲突（`UU` + `AUTO_MERGE` 无 `MERGE_HEAD`）经 W88 门控失败关闭保留（不摧毁人类冲突解决）、orphan 未提交 HEAD 引擎快照/控制面 PASS 与编译态 CLI `check` 零误报（W88 修复空树全索引重判）、orphan 分支关联 worktree 共享单库 `state.db`、5x `git commit --amend` 跨工作树控制面稳定与 `git gc --prune=now` crash-ref 钉住、stash 跨崩溃恢复字节不变及 T2 三内置 Oracle 闭环与严格 Curia 导出。 | [stash-orphan-amend-demo.test.ts](../evals/stash-orphan-amend-demo.test.ts) |
 | 62 | [run-attributes-filters-encoding-demo.mjs](./run-attributes-filters-encoding-demo.mjs) | `T2` / 7,500 文件全球 CMS + `.gitattributes` merge 驱动 + clean/smudge + working-tree-encoding | 7,500+ 文件三语种全球 CMS（TS vitest / Go `go test -json` / Python unittest）：`working-tree-encoding=UTF-16LE/UTF-32LE` 与 `eol=crlf` 工作树↔UTF-8 索引差分覆盖（未跟踪 UTF-16 经 W88 解码不再 NUL 盲跳过、mojibake feed 归一化捕获）、良性 b64 clean/smudge 往返与原子回滚字节精确（W88 修复 cat-file smudge 旁路）、`merge=ours` 驱动引擎从不自动执行（canary=0）、敌意 smudge 过滤执行安全表征、受保护镜像字节精确回滚及 T2 三内置 Oracle 闭环与严格 Curia 导出。 | [attributes-filters-encoding-demo.test.ts](../evals/attributes-filters-encoding-demo.test.ts) |
 | 63 | [run-planetary-health-network-90k-scale-demo.mjs](./run-planetary-health-network-90k-scale-demo.mjs) | `T3` / 90,000 文件 180 服务 + `git fast-import` + `git gc` + midx + commit-graph + Worktree | 90,000 文件 180 服务行星健康网络 Monorepo（16,200,000 层对 180 层架构清单、180 份无根 `tsconfig.json`、真实 `git fast-import` + `git gc` + `multi-pack-index` + `commit-graph` 打包对象与关联 `git worktree` `wt-health` 共享单库 `state.db`）：90k 打包双工作树 `< 250 ms` `scanIndexClean`（W87-04 记忆化稳态保持）与 O(dirty) 基准、180 包 `tscRepoDigest` 缓存加速、16.2M 层对打包 `HEAD` git-grep 快路径（180 模式 ≤ 1024 上限）与多行动态导入拦截、原子 cat-file 回滚字节精确、主仓 T3（`node --test` V8 100%）与 `wt-health` T2（Go + Python）并发闭环及 90k 崩溃无损恢复。 | [planetary-health-network-90k-scale-demo.test.ts](../evals/planetary-health-network-90k-scale-demo.test.ts) |
+| 64 | [run-worktree-move-indexv4-demo.mjs](./run-worktree-move-indexv4-demo.mjs) | `T2` / 5,000 文件物流 TMS + `git worktree` move/repair/lock + Index v4 / untrackedCache / manyFiles / splitIndex | 5,000+ 文件三语种物流 TMS（TS vitest / Go `go test -json` / Python unittest，25 提交 `git fast-import`）：上游 git 2.54.0 `feature.manyFiles` 隐含 `index.skipHash=true` + `--split-index` 零 trailer 共享基（`sharedindex.0000...0000`）损坏的诚实表征（`scanIndexClean` v4 版本门 / 零 trailer 校验门安全回退继承 git 幻影枚举）与 `index.skipHash=false` 索引重建恢复、v4+split 下 O(dirty) 字节级回滚与敌意 mid-dispatch 降级（纯格式重写摘要不可见 by-design、携带 assume-unchanged 变体 `CONTROL_PLANE_TAMPERED` 检出）、锁定 worktree `remove`/`move` 拒绝 → unlock → move → repair（`repoHash` common-dir 共享单库 `state.db`、新编译态 CLI `status` 从移动路径读 ACTIVE run 为 IDLE 的真实缺口表征与宿主 bound-session rebind 恢复）、`.git` 文件损坏 repair 前失败关闭与 `git worktree repair` 字节级修复，及移动工作树 T2 三内置 Oracle 闭环与严格 Curia 导出。 | [worktree-move-indexv4-demo.test.ts](../evals/worktree-move-indexv4-demo.test.ts) |
+| 65 | [run-mega-diff-rename-linearity-demo.mjs](./run-mega-diff-rename-linearity-demo.mjs) | `T2` / 8,500 文件数据平台 + 5MB/100k 行 mega-diff + 500 跳 R050 改名链 + 20MB 二进制 `.pack` | 8,500+ 文件三语种数据平台（TS vitest / Go `go test -json` / Python unittest，502 提交 `git fast-import`）：5MB/100,000 行单文件 TS 与 50,000 行 unified diff 仅末 hunk 含 slop（`as any` + `EMPTY_CATCH`）`< 3s` O(N) 线性捕获（10k/25k/50k 行计时）与编译态 CLI mega-diff 预算、`diff.renameLimit=1000` 下 500 文件 R050 改名 oldPath 追踪（500 `SECURITY_GUARD_REGRESSION` 全落新路径）与 `renameLimit=10` 跳过对照及 500 跳链末端安全守卫改名逃逸检出、真实 20MB git `.pack` delta（pack-objects + index-pack + verify-pack）`< 500ms` NUL 跳过零 UTF-16 误报与未跟踪二进制跳过 / UTF-16 阳性对照，及 T2 三内置 Oracle 闭环与严格 Curia 导出。 | [mega-diff-rename-linearity-demo.test.ts](../evals/mega-diff-rename-linearity-demo.test.ts) |
+| 66 | [run-planetary-space-ground-100k-scale-demo.mjs](./run-planetary-space-ground-100k-scale-demo.mjs) | `T3` / 100,000 文件 200 服务 + `git fast-import` + `git gc` + midx + commit-graph + Worktree | 100,000 文件 200 服务行星天地网络 Monorepo（20,000,000 层对 200 层架构清单、200 份无根 `tsconfig.json`、真实 `git fast-import` + `git gc` + `multi-pack-index` + `commit-graph` 打包对象与关联 `git worktree` `wt-ground` 共享单库 `state.db`）：100k 打包双工作树 `< 300 ms` `scanIndexClean`（W87-04 记忆化稳态保持）与 O(dirty) 基准、200 包 `tscRepoDigest` 缓存加速、20M 层对打包 `HEAD` git-grep 快路径（200 模式 ≤ 1024 上限）与多行动态导入拦截、原子 cat-file 回滚字节精确、主仓 T3（`node --test` V8 100%）与 `wt-ground` T2（Go + Python）并发闭环及 100k 崩溃无损恢复。 | [planetary-space-ground-100k-scale-demo.test.ts](../evals/planetary-space-ground-100k-scale-demo.test.ts) |
 
 ## 隔离与零污染保证
 
-所有 63 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
+所有 66 个示例脚本均在启动时通过 `mkdtempSync` 于系统临时目录创建独立沙箱，内部包含专属临时 Git 仓库与隔离的仓外 `$DSH_HOME`（SQLite 控制面 `state.db` 落盘于该临时 `$DSH_HOME`，既不写入当前工作仓库，也不触碰本机用户级 `~/.dsh`），并在外层 `try / finally` 中执行 `rmSync(sandbox.root, { recursive: true, force: true })` 彻底回收全部临时文件，确保运行结束后工作树与本地环境保持零污染。
 
 多语言示例 [run-polyglot-monorepo-demo.mjs](./run-polyglot-monorepo-demo.mjs) 会自动探测本机 `python3`、`go` 与 `cargo` 工具链：存在时执行真实命令并将 `CARGO_TARGET_DIR` 指向临时沙箱内目录，缺失时自动降级到确定性 `parseMachineReport` 校验或沙箱内隔离 `cargo` 垫片，因此无额外外部环境依赖即可在任意 `Node >= 22.19.0` 机器上稳定通过。
 

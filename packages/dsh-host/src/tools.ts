@@ -10,7 +10,7 @@ import {
   type AssessVerdict, type BerryErrorCode, type FailureCategory, type InPlaceOracleInput, type InvariantEvidence, type LedgerNote, type OracleExecutionReceipt, type OracleKind, type OracleRecord, type PauseReason, type ReqKind, type RequirementRecord, type RunRecord, type RunSnapshot, type TimeoutTier, type TransitionResult, type UnitKind, type WorkUnitRecord,
 } from '@berrycode/core';
 import {
-  computeTestClosureHashes, ControlPlaneTamperedError, decodeDiffBytes, execHardenedGit, listDirtyPaths, resolveSafePath, runArchFitnessCheck, runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, verifyGitControlPlane,
+  computeTestClosureHashes, ControlPlaneTamperedError, decodeDiffBytes, execHardenedGit, listDirtyPaths, resolveSafePath, runArchFitnessCheck, runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, unbornStagedDiff, verifyGitControlPlane,
   type SqliteStateStore, type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
 import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-post-exec.js';
@@ -61,6 +61,8 @@ export async function buildHostGitDiff(root: string, preDirty?: readonly { reado
   const [gd, dirty] = await Promise.all([execHardenedGit(root, ['diff', 'HEAD']), preDirty ?? listDirtyPaths(root)]);
   const parts: string[] = gd.exitCode === 0 && gd.stdout.trim() ? [gd.stdout] : [];
   if (parts.length === 0 && gd.exitCode !== 0) { const cd = await execHardenedGit(root, ['diff', '--']); if (cd.exitCode === 0 && cd.stdout.trim()) parts.push(cd.stdout); }
+  // W89-F3：unborn HEAD 不再整体抑制 staged——经 unbornStagedDiff 以既有本地 ref 树为基线只判新增/改后重暂存内容（与 CLI cmdCheck 对齐）。
+  if (gd.exitCode !== 0) { const us = await unbornStagedDiff(root); if (us.trim()) parts.push(us); }
   for (const d of dirty) {
     if (!d.untracked || d.status !== '?') continue;
     try { const p = resolve(root, d.path), st = lstatSync(p); if (!st.isFile() || st.size > 2 * 1024 * 1024) continue; const text = decodeDiffBytes(readFileSync(p)); if (text === null) continue; const lines = text.replace(/\r?\n$/, '').split(/\r?\n/); parts.push(`diff --git a/${d.path} b/${d.path}\n--- /dev/null\n+++ b/${d.path}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`); } catch { /* ignore */ }

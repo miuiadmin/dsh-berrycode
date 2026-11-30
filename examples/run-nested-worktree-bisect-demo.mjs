@@ -174,6 +174,23 @@ const CALC_TEST = [
   '',
 ].join('\n');
 
+// Portable `git bisect run` oracle. Invoked as plain `node <abs script> <abs repo>` (no shebang/env or
+// macOS-only tooling). It runs the locked `node --test` oracle via an ABSOLUTE test path and collapses the
+// child exit status to a clean 0(good)/1(bad) so git bisect never sees 125(skip)/126/127/128+(abort) codes.
+const BISECT_RUN_SCRIPT = [
+  "import { spawnSync } from 'node:child_process';",
+  "import { realpathSync } from 'node:fs';",
+  "import { join } from 'node:path';",
+  'const repo = realpathSync(process.argv[2]);',
+  "const r = spawnSync(process.execPath, ['--test', join(repo, 'tests', 'calc.test.mjs')], {",
+  '  cwd: repo,',
+  "  stdio: 'inherit',",
+  "  env: { ...process.env, LC_ALL: 'C' },",
+  '});',
+  'process.exit(r.status === 0 ? 0 : 1);',
+  '',
+].join('\n');
+
 // ============================================================================
 // 12-commit fast-import seed + linked worktree wt-hotfix + NESTED worktree wt-nested
 // ============================================================================
@@ -740,8 +757,11 @@ try {
   assert.equal(readFileSync(join(mainRepo, 'src/calc.mjs'), 'utf8'), midCalc);
   assert.equal(existsSync(bisectStatePath), true, 'bisect state must survive fabricated-UU rollback');
 
-  // Real `git bisect run node --test` hunts the first bad commit.
-  const bisectRun = spawnSync('git', ['-c', 'gc.auto=0', 'bisect', 'run', process.execPath, '--test', 'tests/calc.test.mjs'], {
+  // Real `git bisect run` hunts the first bad commit via a portable plain-`node` wrapper script (absolute
+  // paths + clean 0/1 exit codes), kept OUTSIDE the repo so it never pollutes the worktree purity audit.
+  const bisectRunScript = join(root, 'bisect-run.mjs');
+  writeFileSync(bisectRunScript, BISECT_RUN_SCRIPT, 'utf8');
+  const bisectRun = spawnSync('git', ['-c', 'gc.auto=0', 'bisect', 'run', process.execPath, bisectRunScript, mainRepo], {
     cwd: mainRepo,
     env: { ...process.env, LC_ALL: 'C' },
     encoding: 'utf8',
