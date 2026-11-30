@@ -444,15 +444,15 @@ describe('stop-gate bridge (update_goal pre-execute & agent/turn-stopping)', () 
       }
     };
 
-    // Verify SQLite is already forced to PAUSED (outcome=NULL) BEFORE inject is invoked
+    // F-12：IDLE 守卫在兜底模式同样生效 —— 被伪造为 IDLE 的行不得被改写；仅内存标记 tamper 并通知
     let rowAtInject: { state: string; outcome: string | null } | undefined;
     const inject = vi.fn(async () => { rowAtInject = readRow(); });
     await host.fireTurnStopping({ id: 'root-dc09', sessionId: 'sess-dc09', inject });
 
     expect(inject).toHaveBeenCalledTimes(1);
     expect(inject.mock.calls[0]?.[0]).toContain('[BERRYCODE CONTROL_PLANE_TAMPERED]');
-    expect(rowAtInject).toEqual({ state: 'PAUSED', outcome: null });
-    expect(readRow()).toEqual({ state: 'PAUSED', outcome: null });
+    expect(rowAtInject).toEqual({ state: 'IDLE', outcome: 'completed' });
+    expect(readRow()).toEqual({ state: 'IDLE', outcome: 'completed' });
     expect(() => store.getActiveRun(dir)).toThrow(ControlPlaneTamperedError);
     expect(state.pauseReasons.get('run-dc09')).toBe('CONTROL_PLANE_TAMPERED');
   });
@@ -548,15 +548,17 @@ describe('stop-gate bridge (update_goal pre-execute & agent/turn-stopping)', () 
     expect(sentinelSpy).not.toHaveBeenCalled();
     expect(txSpy).not.toHaveBeenCalled();
 
-    // Already-PAUSED run in state.pauseReasons (e.g. HUMAN_PAUSE / BUDGET_EXCEEDED) bypasses DB completely and clears counter
+    // F-10：HUMAN_PAUSE 等陈旧内存原因不得短路；必须回读 store 状态后才判定（PAUSED 时仍清计数器）
+    store.runInShortTx((tx) => tx.updateRunState('run-t2-sg03', 'PAUSED', null));
     state.pauseReasons.set('run-t2-sg03', 'HUMAN_PAUSE');
     state.turnStopInterventions.set('run-t2-sg03', 1);
     const inject = vi.fn();
+    sentinelSpy.mockClear(); txSpy.mockClear();
     await host.fireTurnStopping({ id: 'a-t2', sessionId: 'sess-t2-sg03', inject });
     expect(inject).not.toHaveBeenCalled();
     expect(state.turnStopInterventions.has('run-t2-sg03')).toBe(false);
-    expect(sentinelSpy).not.toHaveBeenCalled();
-    expect(txSpy).not.toHaveBeenCalled();
+    expect(sentinelSpy).toHaveBeenCalledTimes(1);
+    expect(txSpy).toHaveBeenCalledTimes(1);
   });
 
   it('V011-P0-03/04: resolves nested agent.session.id in checkGoalCompletePreExecute and sends valid UserMessage via steer/inject on real DSH agents', async () => {

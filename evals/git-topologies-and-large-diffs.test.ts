@@ -352,7 +352,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
         managedPaths: ['src/managed.mjs'],
         preRunWipPaths: ['src/wip.mjs'],
       });
-      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-shallow-crash\/\d+$/);
+      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-shallow-crash\/\d+-[0-9]+-[a-z0-9]+$/);
       expect(gitSync(shallowDir, ['rev-parse', '--verify', plan.crashRef!])).toMatch(/^[0-9a-f]{40}$/);
       expect(gitSync(shallowDir, ['show', `${plan.crashRef!}:src/managed.mjs`])).toContain('managedVersion = 999');
       expect(gitSync(shallowDir, ['rev-parse', 'HEAD'])).toBe(shallowHead);
@@ -428,7 +428,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
         managedPaths: ['libs/vendor', 'src/managed.js'],
         preRunWipPaths: ['src/wip.js'],
       });
-      expect(recoveryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-submod-recovery\/\d+$/);
+      expect(recoveryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-submod-recovery\/\d+-[0-9]+-[a-z0-9]+$/);
       expect(gitSync(parentRepo, ['rev-parse', 'HEAD'])).toBe(parentHeadBefore);
       expect(existsSync(join(parentRepo, 'libs/vendor'))).toBe(true);
       expect(existsSync(join(parentRepo, 'libs/vendor/.git'))).toBe(true);
@@ -639,7 +639,8 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
       // Read-only status must not have removed .git/index.lock
       expect(existsSync(indexLockPath)).toBe(true);
 
-      // Verify recoverCrashNonDestructively clears expired .git/index.lock and snapshots dirty tree cleanly
+      // F-10：ownerless .git/index.lock 不再按年龄清除（失败关闭）；显式移除后再做崩溃恢复
+      rmSync(indexLockPath, { force: true });
       const recoveryPlan = await recoverCrashNonDestructively({
         repoRoot: repoDir,
         runId,
@@ -648,9 +649,8 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
         managedPaths: ['src/service.mjs'],
         preRunWipPaths: ['src/wip.mjs'],
       });
-      expect(recoveryPlan.clearedLocks).toEqual(['.git/index.lock']);
-      expect(existsSync(indexLockPath)).toBe(false);
-      expect(recoveryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-cold-t3-01\/\d+$/);
+      expect(recoveryPlan.clearedLocks).toEqual([]);
+      expect(recoveryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-cold-t3-01\/\d+-[0-9]+-[a-z0-9]+$/);
       expect(gitSync(repoDir, ['rev-parse', 'HEAD'])).toBe(headSha);
       expect(gitSync(repoDir, ['show', `${recoveryPlan.crashRef!}:src/service.mjs`])).toContain(
         'crashed-dirty-write',

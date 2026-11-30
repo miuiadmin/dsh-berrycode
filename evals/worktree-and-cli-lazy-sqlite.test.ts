@@ -430,7 +430,7 @@ describe('Linked Git Worktree E2E Verification & CLI Lazy SQLite', () => {
       expect(plan.clearedLocks[0]!.endsWith('index.lock')).toBe(true);
 
       // Crash ref snapshotted with full dirty tree before restoration
-      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/wt-crash-01\/\d+$/);
+      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/wt-crash-01\/\d+-[0-9]+-[a-z0-9]+$/);
       const refOid = gitSync(wtDir, ['rev-parse', '--verify', plan.crashRef!]);
       expect(refOid).toMatch(/^[0-9a-f]{40}$/);
       expect(gitSync(wtDir, ['show', `${plan.crashRef!}:src/managed.mjs`])).toContain('crashed-partial-edit');
@@ -438,7 +438,8 @@ describe('Linked Git Worktree E2E Verification & CLI Lazy SQLite', () => {
       expect(gitSync(wtDir, ['show', `${plan.crashRef!}:src/wip.mjs`])).toContain('human-pre-run-wip');
 
       // Managed files restored while pre-run WIP and unmanaged WIP are 100% preserved
-      expect(plan.restoredPaths).toEqual(['src/managed.mjs', 'src/orphan-managed.mjs']);
+      expect(plan.restoredPaths).toEqual(['src/managed.mjs']);
+      expect(plan.deletedPaths).toEqual(['src/orphan-managed.mjs']);
       expect(plan.preservedWipPaths).toEqual(['src/other-wip.mjs', 'src/wip.mjs']);
       expect(readFileSync(join(wtDir, 'src/managed.mjs'), 'utf8')).toBe('export const managed = "clean";\n');
       expect(existsSync(join(wtDir, 'src/orphan-managed.mjs'))).toBe(false);

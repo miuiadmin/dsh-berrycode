@@ -633,7 +633,7 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
         writeFileSync(enginePath, 'export const PARTIAL_SIGKILL_CORRUPTION = true;\n// truncated write\n', 'utf8');
         mkdirSync(dirname(designWipPath), { recursive: true });
         writeFileSync(designWipPath, HUMAN_DESIGN_WIP, 'utf8');
-        writeFileSync(indexLockPath, '', 'utf8');
+        writeFileSync(indexLockPath, 'pid=999999\n', 'utf8');
         const expiredDate = new Date(Date.now() - 5 * 60_000);
         utimesSync(indexLockPath, expiredDate, expiredDate);
         expect(existsSync(indexLockPath)).toBe(true);

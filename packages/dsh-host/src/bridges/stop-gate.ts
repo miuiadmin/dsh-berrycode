@@ -24,13 +24,15 @@ function loadCheckedRun(store: SqliteStateStore, state: BerrycodeRuntimeState, r
   }
 }
 export function checkGoalCompletePreExecute(exec: DshToolExecution, state: BerrycodeRuntimeState): DshPreExecuteDecision {
+  let binding: ReturnType<BerrycodeRuntimeState['sessionToRun']['get']> = undefined, store: SqliteStateStore | undefined;
   try {
-    if (exec?.name !== 'update_goal' || exec.arguments?.action !== 'complete' || state.ablated) return undefined;
+    if (!/(?:^|__)update_goal$/.test(exec?.name ?? '') || exec.arguments?.action !== 'complete' || state.ablated) return undefined;
     const rawSessionId = exec.sessionId ?? dshAgentSessionId(exec.agent) ?? exec.agent?.id;
     if (!rawSessionId) return undefined;
-    const binding = state.sessionToRun.get(state.resolveRootSession(rawSessionId));
-    const store = binding && binding.tier > 1 ? state.stores.get(binding.workspaceRoot) : undefined;
-    if (!binding || binding.tier <= 1 || !store) return undefined;
+    binding = state.sessionToRun.get(state.resolveRootSession(rawSessionId));
+    store = binding && binding.tier > 1 ? state.stores.get(binding.workspaceRoot) : undefined;
+    if (!binding || binding.tier <= 1) return undefined;
+    if (!store) { pauseRunInStore(state, undefined, binding.runId, 'CONTROL_PLANE_TAMPERED', { detail: 'run binding without store' }, true); return { kind: 'deny', reason: 'CONTROL_PLANE_TAMPERED: run binding without store', info: { name: 'BerrycodeStopGateError', code: 'CONTROL_PLANE_TAMPERED', runId: binding.runId } }; }
     const checked = loadCheckedRun(store, state, binding.runId);
     if (!checked.ok) return { kind: 'deny', reason: `CONTROL_PLANE_TAMPERED: ${checked.detail}`, info: { name: 'BerrycodeStopGateError', code: 'CONTROL_PLANE_TAMPERED', runId: binding.runId, detail: checked.detail } };
     const { run } = checked.data;
@@ -40,23 +42,28 @@ export function checkGoalCompletePreExecute(exec: DshToolExecution, state: Berry
     const gapSuffix = inv.uncoveredReqIds.length > 0 ? `（未覆盖需求：${inv.uncoveredReqIds.join(', ')}）` : '';
     const reason = `${code}: Run ${run.runId} (state=${run.state}) 尚未通过 berry_step(close) 闭合五大不变量${gapSuffix}`;
     return { kind: 'deny', reason, info: { name: 'BerrycodeStopGateError', code, reason, runId: run.runId, state: run.state } };
-  } catch { return undefined; }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err), runId = binding?.runId ?? 'unknown';
+    if (binding) pauseRunInStore(state, store, binding.runId, 'CONTROL_PLANE_TAMPERED', { detail }, true);
+    return { kind: 'deny', reason: `CONTROL_PLANE_TAMPERED: goal-complete guard failed closed (${detail})`, info: { name: 'BerrycodeStopGateError', code: 'CONTROL_PLANE_TAMPERED', runId, detail } };
+  }
 }
 export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeState): () => void {
   const tamperNotified = new Set<string>();
   const offCleared = state.onRunCleared((rid) => { tamperNotified.delete(rid); });
   const offPre = ctx.on('tools/pre-execute', (exec, next) => checkGoalCompletePreExecute(exec, state) ?? next?.(), { prepend: true });
   const offStop = ctx.on('agent/turn-stopping', async (raw: DshAgentEventArg) => {
+    let binding: ReturnType<BerrycodeRuntimeState['sessionToRun']['get']> = undefined, store: SqliteStateStore | undefined, agent: DshAgent | undefined;
     try {
-      const agent = unwrapDshAgent(raw);
+      agent = unwrapDshAgent(raw);
       if (state.ablated || !agent || Boolean(dshAgentParentId(agent) || agent.session?.header?.origin === 'subagent' || (agent.session?.header?.delegationDepth ?? 0) > 0)) return;
       const sid = dshAgentSessionId(agent);
-      const binding = sid ? state.sessionToRun.get(sid) : undefined;
-      const store = binding && binding.tier > 1 ? state.stores.get(binding.workspaceRoot) : undefined;
+      binding = sid ? state.sessionToRun.get(sid) : undefined;
+      store = binding && binding.tier > 1 ? state.stores.get(binding.workspaceRoot) : undefined;
       if (!binding || binding.tier <= 1 || !store) return;
       const pauseReason = state.pauseReasons.get(binding.runId);
       if (pauseReason !== 'CONTROL_PLANE_TAMPERED') tamperNotified.delete(binding.runId);
-      if (pauseReason && (pauseReason !== 'CONTROL_PLANE_TAMPERED' || tamperNotified.has(binding.runId))) { state.turnStopInterventions.delete(binding.runId); return; }
+      if (pauseReason === 'CONTROL_PLANE_TAMPERED' && tamperNotified.has(binding.runId)) { state.turnStopInterventions.delete(binding.runId); return; }
       const checked = loadCheckedRun(store, state, binding.runId);
       if (!checked.ok) {
         state.turnStopInterventions.delete(binding.runId);
@@ -68,7 +75,12 @@ export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeSta
       }
       const { run } = checked.data;
       if (!run) return;
-      if (run.state === 'IDLE' || run.state === 'PAUSED') { state.turnStopInterventions.delete(run.runId); return; }
+      if (run.state === 'IDLE' || run.state === 'PAUSED') {
+        state.turnStopInterventions.delete(run.runId);
+        if (run.state === 'PAUSED' && state.pauseReasons.get(run.runId) === 'CONTROL_PLANE_TAMPERED' && !tamperNotified.has(run.runId)) { tamperNotified.add(run.runId); await deliverStopNotice(agent, `[BERRYCODE CONTROL_PLANE_TAMPERED] Run ${run.runId} forced into PAUSED. Human inspection required.`); }
+        return;
+      }
+      if (state.pauseReasons.get(run.runId) !== 'CONTROL_PLANE_TAMPERED') tamperNotified.delete(run.runId);
       const count = (state.turnStopInterventions.get(run.runId) ?? 0) + 1;
       state.turnStopInterventions.set(run.runId, count);
       const inv = computeInvariants(buildRunSnapshot(run, checked.data.requirements, checked.data.units, checked.data.oracles));
@@ -79,7 +91,11 @@ export function attachStopGateBridge(ctx: DshContext, state: BerrycodeRuntimeSta
       }
       pauseRunInStore(state, store, run.runId, 'UNCLOSED_RUN_STALL', { interventions: count, previousState: run.state }, true);
       await deliverStopNotice(agent, `[BERRYCODE UNCLOSED_RUN_STALL] Run ${run.runId} forced into PAUSED after ${count}/${MAX_STOP_INTERVENTIONS} unclosed turn-stop attempts (was ${run.state}).${gapHint} Human action required: run /berry status, /berry resume, or /berry abort.`);
-    } catch { /* zero-throw contract */ }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      if (binding) pauseRunInStore(state, store, binding.runId, 'CONTROL_PLANE_TAMPERED', { detail }, true);
+      if (agent && binding && !tamperNotified.has(binding.runId) && state.turnStopInterventions.get(binding.runId) === undefined) { tamperNotified.add(binding.runId); try { await deliverStopNotice(agent, `[BERRYCODE CONTROL_PLANE_TAMPERED] turn-stop gate failed closed: ${detail}`); } catch { /* zero-throw contract */ } }
+    }
   });
   return () => { tamperNotified.clear(); for (const fn of [offCleared, offPre, offStop]) if (typeof fn === 'function') { try { fn(); } catch { /* ignore */ } } };
 }

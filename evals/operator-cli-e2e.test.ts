@@ -366,12 +366,13 @@ describe('Operator CLI Zero-Mock Subprocess E2E Workflow', () => {
         expect(rollbackRes.status, rollbackRes.stderr).toBe(0);
         expect(rollbackRes.stderr).toBe('');
         expect(rollbackRes.stdout).toContain(`Rollback snapshot complete: run=${runId}`);
-        expect(rollbackRes.stdout).toContain('clearedLocks=1');
+        expect(rollbackRes.stdout).toContain('clearedLocks=0');
         const crashRefMatch = /crashRef=(refs\/berrycode\/crash\/[^\s]+)/.exec(rollbackRes.stdout);
         expect(crashRefMatch?.[1]).toBeTruthy();
         const crashRef = crashRefMatch![1]!;
 
-        expect(existsSync(indexLockPath)).toBe(false);
+        expect(existsSync(indexLockPath)).toBe(true);
+        rmSync(indexLockPath, { force: true });
         const crashCommitSha = gitSync(repoDir, ['rev-parse', '--verify', crashRef]);
         expect(crashCommitSha).toMatch(/^[0-9a-f]{40}$/);
         expect(gitSync(repoDir, ['show', `${crashRef}:src/crashed-wip.ts`])).toContain('unsaved-t3-wip');

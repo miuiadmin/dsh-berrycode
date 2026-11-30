@@ -7,7 +7,6 @@ import { probeSubagentsService, probeWorkflowEngine, READ_ONLY_AUDIT_TOOLS, TOOL
 import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshAgentEventArg, type DshContext, type DshSessionEvent } from '../dsh-types.js';
 import { buildRunSnapshot, type BerrycodeRuntimeState } from '../service.js';
 import { ASSESSMENT_WORKFLOW_META, ASSESSMENT_WORKFLOW_SCRIPT, PREFLIGHT_WORKFLOW_META, PREFLIGHT_WORKFLOW_SCRIPT, type AssessCheckpoint, type BlockingQuestion, type PreflightReport } from './workflow-templates.js';
-
 export type WorkflowExecMode = 'workflow' | 'subagent_fallback' | 'deterministic_fast_path';
 export interface AttestationEnvelope { readonly workflowId: string; readonly mode: WorkflowExecMode; readonly minAgents: number; readonly agentsStarted: number; readonly readOnlyViolations: number; readonly readOnlyToolCalls: number; readonly p1AgentsOk: boolean; readonly p2ToolEvidenceOk: boolean; readonly p3TruthOverridden: boolean; readonly p4DiskEvidenceOk: boolean; readonly failures: readonly string[]; }
 export interface EvidenceRefCheckResult { readonly ok: boolean; readonly failures: readonly string[]; }
@@ -39,7 +38,6 @@ const recordAttestedWorkflowId = (state: BerrycodeRuntimeState, runId: string, w
 /** 通用 workflow 工具隔离：仅由宿主直调 runHostAssessmentWorkflow 且通过证明的 workflowId 返回 true。 */
 export const isHostAttestedWorkflowId = (state: BerrycodeRuntimeState, runId: string, workflowId: string): boolean => Boolean(workflowId) && !workflowId.startsWith('deterministic-') && (HOST_MEM.get(state)?.attestedIds.get(runId)?.has(workflowId) ?? false);
 export const clearRunGapSignature = (state: BerrycodeRuntimeState, runId: string): void => { HOST_MEM.get(state)?.lastGapSigs.delete(runId); };
-
 /** P4：校验每条 VERIFIED_100 的 evidenceRef（path:line）在仓内真实存在且 1 <= line <= fileLineCount。 */
 export function verifyEvidenceRefsOnDisk(repoRoot: string, items: readonly RequirementAuditItem[]): EvidenceRefCheckResult {
   const failures: string[] = []; const lineCounts = new Map<string, number>();
@@ -63,7 +61,6 @@ export function verifyEvidenceRefsOnDisk(repoRoot: string, items: readonly Requi
   }
   return { ok: failures.length === 0, failures };
 }
-
 /** 四重物理证明（P1–P4）：P1/P2/P4 失败一律 SHELL_WORKFLOW_REJECTED；P3 按 SQLite 真相覆写 verdict。 */
 export function verifyAttestationEnvelope(input: VerifyAttestationInput): AttestationVerificationResult {
   const failures: string[] = [];
@@ -155,9 +152,7 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: {
   if (deps.meter) for (const id of new Set([...spawned, ...extraIds])) meterDelta += Math.max(0, deps.meter.getReadOnlyToolCount(id) - (baseCounts.get(id) ?? 0));
   return { workflowId, mode, raw, error, agentsStarted, readOnlyToolCalls: Math.max(eventReadOnlyCalls, meterDelta), readOnlyViolations };
 }
-
 type NormalizedAuditReport = Omit<AssessmentAuditReport, 'remediationTasks'> & { readonly remediationTasks?: readonly RemediationTaskItem[] };
-
 function normalizeAuditReport(raw: Record<string, unknown>): NormalizedAuditReport {
   const requirementAudit: RequirementAuditItem[] = (Array.isArray(raw.requirementAudit) ? raw.requirementAudit : []).map((x) => { const r = asRec(x); const st = asStr(r.status); return { reqId: asStr(r.reqId), status: (VALID_STATUSES.has(st) ? st : 'MISSING') as RequirementAuditItem['status'], evidenceRef: asStr(r.evidenceRef), gap: asStr(r.gap) }; }).filter((i) => i.reqId.length > 0);
   const v = asStr(raw.verdict); const ev = asRec(raw.evidenceAudit); const ah = asRec(raw.architectureHealth); const ahSt = asStr(ah.status);
@@ -187,7 +182,6 @@ function getLastGapSignature(state: BerrycodeRuntimeState, store: SqliteStateSto
   }
   return null;
 }
-
 /** 宿主直调前置调研 Workflow（3 路只读 + 1 路汇总；无 workflowEngine 时降级 3 并发只读 subagents）。 */
 export async function runHostPreflightWorkflow(ctx: DshContext, deps: WorkflowGateDeps, input: PreflightWorkflowInput): Promise<PreflightGateOutcome> {
   const objective = input.objective ?? (deps.store ?? deps.state.stores.get(input.workspaceRoot))?.runInShortTx((tx) => tx.getRun(input.runId)?.currentObjective) ?? '';

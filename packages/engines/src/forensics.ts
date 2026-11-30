@@ -104,25 +104,32 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
   const dirtyEntries = await listDirtyPaths(realRoot), activeDirty = dirtyEntries.filter((d) => d.status !== '!');
   const dirtyPaths = [...new Set(dirtyEntries.map((d) => toRepoRel(realRoot, d.path)).filter(Boolean))].sort();
   const stagePaths = [...new Set(activeDirty.filter((d) => d.status !== 'R_ORIG' && d.status !== 'D.').map((d) => toRepoRel(realRoot, d.path)).filter((p) => Boolean(p) && !hasSymlinkAncestor(realRoot, p)))].sort();
+  let snapshotError = false;
   if (activeDirty.length > 0 && gitDir) {
-    const indexPath = path.join(gitDir, 'index'), origIndex = fs.existsSync(indexPath) ? fs.readFileSync(indexPath) : null;
-    const origStat = origIndex ? fs.statSync(indexPath) : null;
     try {
-      const addRes = stagePaths.length > 0 ? await execHardenedGit(realRoot, ['--literal-pathspecs', 'add', '-A', '--sparse', '--', ...stagePaths]) : { exitCode: 0 };
-      const treeSha = addRes.exitCode === 0 ? (await execHardenedGit(realRoot, ['write-tree'])).stdout.trim() : '';
+    const indexPath = path.join(gitDir, 'index'), tmpIndex = path.join(gitDir, `.berry-index-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    try {
+      if (fs.existsSync(indexPath)) fs.copyFileSync(indexPath, tmpIndex);
+      const opts = { indexFile: tmpIndex };
+      const addRes = stagePaths.length > 0 ? await execHardenedGit(realRoot, ['--literal-pathspecs', 'add', '-A', '--sparse', '--', ...stagePaths], opts) : { exitCode: 0 };
+      const treeSha = addRes.exitCode === 0 ? (await execHardenedGit(realRoot, ['write-tree'], opts)).stdout.trim() : '';
       if (OID_RE.test(treeSha)) {
-        const commitSha = (await execHardenedGit(realRoot, ['-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local', 'commit-tree', treeSha, ...(headSha ? ['-p', headSha] : []), '-m', `berrycode crash snapshot (${options.runId})`])).stdout.trim();
-        const refName = `refs/berrycode/crash/${options.runId.replace(/[^A-Za-z0-9._-]/g, '_')}/${Date.now()}`;
-        if (OID_RE.test(commitSha) && (await execHardenedGit(realRoot, ['update-ref', refName, commitSha])).exitCode === 0) crashRef = refName;
+        const commitSha = (await execHardenedGit(realRoot, ['-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local', 'commit-tree', treeSha, ...(headSha ? ['-p', headSha] : []), '-m', `berrycode crash snapshot (${options.runId})`], opts)).stdout.trim();
+        const refName = `refs/berrycode/crash/${options.runId.replace(/[^A-Za-z0-9._-]/g, '_')}/${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+        if (OID_RE.test(commitSha) && (await execHardenedGit(realRoot, ['update-ref', refName, commitSha, '0'.repeat(commitSha.length)], opts)).exitCode === 0) crashRef = refName;
       }
-    } finally {
-      if (origIndex) { fs.writeFileSync(indexPath, origIndex); if (origStat) fs.utimesSync(indexPath, origStat.atime, origStat.mtime); }
-      else fs.rmSync(indexPath, { force: true });
-    }
+    // 临时索引的旁路锁（GIT_INDEX_FILE=<tmp> 会写 <tmp>.lock）必须一并清除，否则每轮崩溃快照都在 .git 里
+    // 留下一个无主 *.lock，被后续 clearStaleGitLocks 按年龄回收成假的 clearedLocks 计数。
+    } finally { fs.rmSync(tmpIndex, { force: true }); fs.rmSync(`${tmpIndex}.lock`, { force: true }); }
+    } catch { snapshotError = true; }
   }
-  const preRunWipSet = new Set((options.preRunWipPaths ?? []).map((p) => toRepoRel(realRoot, p)).filter(Boolean)), restored: string[] = [];
+  // W97-F09：`preRunWipPaths` 缺省时，入场即脏的路径要区分来源——落在 managedPaths 内的脏是崩溃单元自己的半成品
+  // （必须恢复/回滚），其余才是人类 WIP（绝不删改）。故缺省 WIP = 脏路径 − managedPaths。
+  const managedRel = new Set(options.managedPaths.map((p) => toRepoRel(realRoot, p)).filter(Boolean));
+  const defaultWip = dirtyPaths.filter((p) => !managedRel.has(p) && ![...managedRel].some((m) => p.startsWith(`${m}/`)));
+  const preRunWipSet = new Set((options.preRunWipPaths ?? defaultWip).map((p) => toRepoRel(realRoot, p)).filter(Boolean)), restored: string[] = [], deleted: string[] = [];
   const isWip = (p: string): boolean => preRunWipSet.has(p) || [...preRunWipSet].some((w) => p.startsWith(`${w}/`));
-  const snapshotOk = activeDirty.length === 0 || !gitDir || crashRef !== null;
+  const lockHeld = Boolean(gitDir && fs.existsSync(path.join(gitDir, 'index.lock'))), snapshotOk = (activeDirty.length === 0 || !gitDir || crashRef !== null) && !lockHeld;
   for (const rel of snapshotOk ? new Set(options.managedPaths.map((p) => toRepoRel(realRoot, p))) : []) {
     if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel) || isWip(rel)) continue;
     const full = path.join(realRoot, rel);
@@ -139,10 +146,11 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
     }
     if (headSha) await execHardenedGit(realRoot, ['--literal-pathspecs', 'reset', 'HEAD', '--', rel]);
     if (hasSymlinkAncestor(realRoot, rel) || [...preRunWipSet].some((w) => w.startsWith(`${rel}/`))) continue;
-    try { fs.lstatSync(full); fs.rmSync(full, { recursive: true, force: true }); restored.push(rel); } catch { /* ignore */ }
+    try { fs.lstatSync(full); fs.rmSync(full, { recursive: true, force: true }); deleted.push(rel); } catch { /* ignore */ }
   }
-  const restoredPaths = [...new Set(restored)].sort(), restoredSet = new Set(restoredPaths);
-  const preservedWipPaths = [...new Set([...preRunWipSet, ...dirtyPaths.filter((p) => !restoredSet.has(p))])].sort();
+  const restoredPaths = [...new Set(restored)].sort(), restoredSet = new Set(restoredPaths), deletedSet = new Set(deleted);
+  const preservedWipPaths = [...new Set([...preRunWipSet, ...dirtyPaths.filter((p) => !restoredSet.has(p) && !deletedSet.has(p))])].sort();
+  const degraded = lockHeld || snapshotError || (activeDirty.length > 0 && Boolean(gitDir) && crashRef === null);
   const briefing = fitRecoveryBriefing({ runId: options.runId, state: options.state, activeUnitId: options.activeUnitId, crashRef, restoredPaths, preservedWipPaths, lastEventsSummary: (options.lastEventsSummary ?? []).map(redactSensitiveText), redactedLogTail: options.logPath ? readTailRedacted(options.logPath) : '' });
-  return { runId: options.runId, crashRef, clearedLocks, restoredPaths, preservedWipPaths, briefing };
+  return { runId: options.runId, crashRef, clearedLocks, restoredPaths, preservedWipPaths, briefing, ...(degraded ? { degraded: true } : {}), ...(deleted.length > 0 ? { deletedPaths: deleted.sort() } : {}) };
 }

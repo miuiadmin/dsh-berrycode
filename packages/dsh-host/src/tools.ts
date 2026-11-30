@@ -17,7 +17,6 @@ import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-
 import { clearRunGapSignature, isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshToolDefinition, type DshToolExecution, type DshToolResult } from './dsh-types.js';
 import { buildRunSnapshot, type BerrycodeRuntimeState, type BerrycodeServiceImpl, type SessionRunBinding } from './service.js';
-
 export interface ToolHostHooks {
   readonly runPreflightWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<{ readonly ok?: boolean; readonly workflowId: string; readonly blockingQuestions?: readonly unknown[]; readonly codebaseSummary?: string; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
   readonly runAssessmentWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: string; readonly agent?: DshAgent }) => Promise<{ readonly ok: boolean; readonly verdict: AssessVerdict; readonly workflowId: string; readonly paused?: boolean; readonly pauseReason?: PauseReason; readonly remediationTasks?: readonly unknown[]; readonly remediationUnitIds?: readonly string[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
@@ -198,9 +197,10 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
       return errRes(code, res.detail ?? 'Preflight workflow rejected', { workflowId: res.workflowId });
     }
     const blockingQuestions = res.blockingQuestions ?? [];
+    const blockingQuestionIds = blockingQuestions.map((q) => asStr((q as Record<string, unknown>)?.id)).filter((id): id is string => id.length > 0);
     const prev = state.preflightReceipts.get(run.runId);
     const autoResolvedDecisions = res.autoResolvedDecisions ?? (prev?.workflowId === res.workflowId ? prev.autoResolvedDecisions : undefined);
-    state.preflightReceipts.set(run.runId, { runId: run.runId, workflowId: res.workflowId, blockingQuestionCount: blockingQuestions.length, ...(autoResolvedDecisions ? { autoResolvedDecisions } : {}), completedAt: Date.now() });
+    state.preflightReceipts.set(run.runId, { runId: run.runId, workflowId: res.workflowId, blockingQuestionCount: blockingQuestions.length, ...(blockingQuestionIds.length > 0 ? { blockingQuestionIds } : {}), ...(autoResolvedDecisions ? { autoResolvedDecisions } : {}), completedAt: Date.now() });
     logEv(store, run.runId, 'assessment', { phase: 'preflight', workflowId: res.workflowId, blockingQuestionCount: blockingQuestions.length });
     const headlessNoAskUserTool = blockingQuestions.length > 0 && hooks?.canAskUser ? !hooks.canAskUser(exec.agent) : false;
     return okRes({ action, runId: run.runId, workflowId: res.workflowId, blockingQuestions, ...(headlessNoAskUserTool ? { headlessNoAskUserTool: true } : {}), ...(res.codebaseSummary !== undefined ? { codebaseSummary: res.codebaseSummary } : {}) });
@@ -211,9 +211,13 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     const rawItems = Array.isArray(args.items) ? args.items.map(asRec) : [];
     const clars: UpsertRequirementInput[] = rawItems.map((i, idx) => { const id = asStr(i.reqId) || `CLAR-${idx + 1}`; return { reqId: id.startsWith('CLAR-') ? id : `CLAR-${id}`, kind: 'CLAR' as const, status: 'active' as const, statement: asStr(i.statement), revisionIntroduced: run.objectiveRevision }; }).filter((c) => c.statement.length > 0);
     const interactiveAsk = hooks?.canAskUser ? hooks.canAskUser(exec.agent) : true;
-    const headlessDefaultClar = !interactiveAsk && receipt.blockingQuestionCount > 0 && (state.clarificationAnswers.get(run.runId)?.length ?? 0) === 0;
-    if (receipt.blockingQuestionCount > 0 && (state.clarificationAnswers.get(run.runId)?.length ?? 0) === 0 && (interactiveAsk || clars.length === 0)) {
-      return errRes('GUARD_BLOCKED', interactiveAsk ? 'Blocking preflight questions require host-recorded human clarification answers' : 'No ask_user_question tool in headless profile; pass explicit Recommended default CLAR-* items in record_clarification(items)');
+    const answers = state.clarificationAnswers.get(run.runId) ?? [];
+    const answeredIds = new Set(answers.map((a) => a.questionId));
+    const blockingIds = receipt.blockingQuestionIds?.length ? receipt.blockingQuestionIds : Array.from({ length: receipt.blockingQuestionCount }, (_, i) => `Q${i + 1}`);
+    const unanswered = blockingIds.filter((id) => !answeredIds.has(id));
+    const headlessDefaultClar = !interactiveAsk && receipt.blockingQuestionCount > 0 && answers.length === 0;
+    if (receipt.blockingQuestionCount > 0 && (interactiveAsk ? unanswered.length > 0 || clars.length === 0 : answers.length === 0 && clars.length === 0)) {
+      return errRes('GUARD_BLOCKED', interactiveAsk ? `Blocking preflight questions require host-recorded human clarification answers (unanswered: ${unanswered.join(', ') || 'all'})` : 'No ask_user_question tool in headless profile; pass explicit Recommended default CLAR-* items in record_clarification(items)');
     }
     if (clars.length > 0) store.upsertRequirements(run.runId, clars);
     let autoResolvedCount = 0;
@@ -284,7 +288,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     const impactedUnitIds = asArr(args.impactedUnitIds);
     const reconciled = store.reconcileAmendment({ runId: run.runId, newObjective: asStr(args.newObjective) || run.currentObjective, supersededReqIds: asArr(args.supersededReqIds), addedReqs, impactedUnitIds });
     clearRunGapSignature(state, run.runId);
-    if (tr?.ok) applyTr(store, run.runId, tr);
+    if (tr?.ok) { applyTr(store, run.runId, tr); state.pauseReasons.delete(run.runId); }
     const affectedSlices = new Set(impactedUnitIds.map((id) => rc.units.find((u) => u.unitId === id)?.parentId ?? id)).size;
     const amended = hooks?.onAmended ? await hooks.onAmended({ runId: run.runId, workspaceRoot: binding.workspaceRoot, impactedUnitIds, affectedSlices, ...(exec.agent ? { agent: exec.agent } : {}) }) : undefined;
     const nextState = loadRun(store, run.runId)?.run.state ?? 'SCOPING';

@@ -331,7 +331,7 @@ try {
   writeFileSync(ledgerPath, 'export const PARTIAL_SIGKILL_CORRUPTION = true;\n// truncated write...\n', 'utf8');
   // 2) Expired .git/index.lock (backdated 5 minutes past STALE_LOCK_AGE_MS)
   const indexLockPath = join(repoRoot, '.git', 'index.lock');
-  writeFileSync(indexLockPath, '', 'utf8');
+  writeFileSync(indexLockPath, '999999\n', 'utf8');
   const expiredAt = new Date(Date.now() - 5 * 60_000);
   utimesSync(indexLockPath, expiredAt, expiredAt);
   // 3) Expire run lease while state stays EXECUTING, then tear down host memory

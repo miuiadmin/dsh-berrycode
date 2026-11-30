@@ -1596,7 +1596,7 @@ try {
     // 1) Corrupt managed file for active unit u-s3-03
     writeFileSync(targetAbs, `export const SIGKILL_CORRUPTION_${crashNum} = true;\n// truncated write...\n`, 'utf8');
     // 2) Create stale .git/index.lock backdated beyond STALE_LOCK_AGE_MS
-    writeFileSync(indexLockAbs, '', 'utf8');
+    writeFileSync(indexLockAbs, '999999\n', 'utf8');
     const staleDate = new Date(Date.now() - lockAgeMin * 60_000);
     utimesSync(indexLockAbs, staleDate, staleDate);
     // 3) Expire run lease while state remains EXECUTING, then simulate cold SIGKILL teardown

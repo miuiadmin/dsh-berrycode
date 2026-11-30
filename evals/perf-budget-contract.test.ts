@@ -52,10 +52,10 @@ describe('examples/perf-budget.mjs — machine-adaptive E2E perf budget contract
     const offenders: string[] = [];
     for (const f of readdirSync(join(REPO_ROOT, 'evals')).filter((n) => n.endsWith('.test.ts'))) {
       const src = readFileSync(join(REPO_ROOT, 'evals', f), 'utf8');
-      // 逐行判定，并跳过本文件（本文件用字面量喂 helper，从不包裹实测值）。
+      // 先压平空白再判定：跨行换行（`expect(\n  evalPerfBudget(x),\n)`）同样是包裹实测值，逐行匹配会漏。
+      // 跳过本文件（本文件用字面量喂 helper，从不包裹实测值）。
       if (f === 'perf-budget-contract.test.ts') continue;
-      const re = /expect\((?:evalPerfBudget|perfBudget|machineBudget)\(/;
-      if (src.split('\n').some((line) => re.test(line))) offenders.push(f);
+      if (/expect\(\s*(?:evalPerfBudget|perfBudget|machineBudget)\(/.test(src.replace(/\s+/g, ' '))) offenders.push(f);
     }
     expect(offenders, `measured value must be unwrapped; found: ${offenders.join(', ')}`).toEqual([]);
   });

@@ -12,9 +12,9 @@ import {
   type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort,
 } from '@berrycode/core';
 import { recoverCrashNonDestructively } from './forensics.js';
-import { boundedSet, OID_RE } from './internal.js';
+import { boundedSet, isPidAlive, OID_RE } from './internal.js';
 
-export interface ExecGitOptions { readonly timeoutMs?: number; readonly maxBuffer?: number; readonly env?: NodeJS.ProcessEnv; /** 写入子进程 stdin（批量 `check-attr --stdin` 等），未提供时保持原行为。 */ readonly input?: string; }
+export interface ExecGitOptions { readonly timeoutMs?: number; readonly maxBuffer?: number; readonly env?: NodeJS.ProcessEnv; readonly indexFile?: string; /** 写入子进程 stdin（批量 `check-attr --stdin` 等），未提供时保持原行为。 */ readonly input?: string; }
 export interface ExecGitResult { readonly stdout: string; readonly stderr: string; readonly exitCode: number; }
 export interface SafePathResolution { readonly resolvedPath: string; readonly insideRepo: boolean; readonly nestedSubmodule: boolean; }
 export interface DirtyPathEntry { readonly path: string; readonly untracked: boolean; readonly status: string; }
@@ -142,7 +142,7 @@ export function execHardenedGit(repoRoot: string, args: readonly string[], optio
     ? [...HARDENED_PREFIX, ...args.slice(0, subIdx + 1), '--no-ext-diff', '--no-textconv', ...args.slice(subIdx + 1)]
     : [...HARDENED_PREFIX, ...args];
   return new Promise((resolve) => {
-    const child = execFile('git', fullArgs, { cwd: repoRoot, env: { ...sanitizeChildEnv(options.env), GIT_ATTR_NOSYSTEM: '1' }, timeout: options.timeoutMs ?? 15_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
+    const child = execFile('git', fullArgs, { cwd: repoRoot, env: { ...sanitizeChildEnv(options.env), GIT_ATTR_NOSYSTEM: '1', ...(options.indexFile ? { GIT_INDEX_FILE: options.indexFile } : {}) }, timeout: options.timeoutMs ?? 15_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
       const code = (err as NodeJS.ErrnoException | null)?.code;
       resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? (err ? err.message : '')), exitCode: err ? (typeof code === 'number' ? code : 1) : 0 });
     });
@@ -505,7 +505,7 @@ export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPa
 const toRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
 export class GitWorkspaceEngine implements WorkspaceGitPort {
   private readonly homeDir: string; private readonly dshHome: string; private readonly maxMirrorBytes: number;
-  private readonly fileCache = new Map<string, FileSnap>(); private readonly mirrors = new Map<string, SnapshotMirror>();
+  private readonly fileCache = new Map<string, FileSnap>(); private readonly mirrors = new Map<string, SnapshotMirror>(); private readonly dispatchLocks = new Map<string, string>();
   constructor(options: GitWorkspaceOptions = {}) {
     this.homeDir = options.homeDir ?? process.env.HOME ?? '/'; this.dshHome = options.dshHome ?? process.env.DSH_HOME ?? path.join(this.homeDir, '.dsh');
     this.maxMirrorBytes = options.maxMirrorBytes ?? DEFAULT_MAX_MIRROR_BYTES;
@@ -535,10 +535,28 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     }
     const mirrorId = randomUUID(), headInfo = inspectGitHead(realRoot);
     scheduleHeadBlobSeed(realRoot, headInfo.ok ? headInfo.headOid : null);
+    const lockPath = this.#acquireDispatchLock(realRoot); this.dispatchLocks.set(mirrorId, lockPath);
     boundedSet(this.mirrors, mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries, renames: preInfo.renames, ignoredTruncated, heavyDirs: preInfo.heavyDirs, markers: headInfo.ok ? markerBaseline(headInfo.gitDir) : new Map() }, MAX_STORED_MIRRORS);
     return { repoRoot: realRoot, capturedAt: Date.now(), controlPlaneDigest: cp.digest, dirtyPaths: [...dirty.keys()], protectedPaths: [...protectedStates.keys()], mirrorId };
   }
+  #acquireDispatchLock(realRoot: string): string {
+    const head = inspectGitHead(realRoot); if (!head.ok) throw new Error(`Workspace dispatch lock: ${head.detail}`);
+    const lockPath = path.join(head.gitDir, 'berrycode-dispatch.lock');
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try { fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx', mode: 0o600 }); return lockPath; }
+      catch {
+        let owner: { readonly pid?: unknown } | null = null; try { owner = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { readonly pid?: unknown }; } catch { /* unreadable -> fail closed */ }
+        const pid = Number(owner?.pid); if (pid > 0 && !isPidAlive(pid)) { fs.rmSync(lockPath, { force: true }); continue; }
+        throw new Error(`Workspace dispatch lock held by live process ${pid || 'unknown'}; refusing concurrent capture->reconcile`);
+      }
+    }
+    throw new Error('Unable to acquire workspace dispatch lock');
+  }
+  #releaseDispatchLock(mirrorId: string): void { const lockPath = this.dispatchLocks.get(mirrorId); if (!lockPath) return; this.dispatchLocks.delete(mirrorId); try { fs.rmSync(lockPath, { force: true }); } catch { /* ignore */ } }
   async reconcilePostDispatch(input: PostDispatchReconcileInput): Promise<PostDispatchReconcileResult> {
+    try { return await this.#reconcileLocked(input); } finally { this.#releaseDispatchLock(input.snapshot.mirrorId); }
+  }
+  async #reconcileLocked(input: PostDispatchReconcileInput): Promise<PostDispatchReconcileResult> {
     const realRoot = realAbs(input.repoRoot), postCp = await verifyGitControlPlane(realRoot);
     if (!postCp.ok || postCp.digest !== input.snapshot.controlPlaneDigest) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED', detail: postCp.ok ? 'Git control-plane digest changed during dispatch' : postCp.detail };
     const mirror = this.mirrors.get(input.snapshot.mirrorId);

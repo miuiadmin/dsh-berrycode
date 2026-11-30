@@ -3,14 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { computeRequirementCoverage, isOracleProvenAndFresh, transitionRun, type BerrycodeAnalyzerExt, type BerrycodeGuardExt, type BerrycodeService, type BerrycodeVerifierExt, type BudgetSnapshot, type InvariantEvidence, type OracleRecord, type PauseReason, type RequirementRecord, type RunEvent, type RunProjectionSummary, type RunRecord, type RunSnapshot, type RunState, type RunTier, type WorkUnitRecord, type WorkspaceSlotPort } from '@berrycode/core';
 import { ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/engines';
-
 export type ChildGuardPolicy = 'readonly' | 'r1_r4';
 export interface SessionRunBinding { readonly runId: string; readonly workspaceRoot: string; readonly tier: RunTier; readonly latchedTools: readonly string[]; }
 export interface HumanAmendToken { readonly token: string; readonly issuedAt: number; readonly note: string; }
-export interface PreflightReceipt { readonly runId: string; readonly workflowId: string; readonly blockingQuestionCount: number; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly completedAt: number; }
+export interface PreflightReceipt { readonly runId: string; readonly workflowId: string; readonly blockingQuestionCount: number; readonly blockingQuestionIds?: readonly string[]; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly completedAt: number; }
 export interface ClarificationAnswer { readonly questionId: string; readonly answer: string; }
 export interface BerrycodeRuntimeStateOptions { readonly ablated?: boolean; readonly now?: () => number; }
-
 const EMPTY_TOOLS: readonly string[] = Object.freeze([]);
 const T2_TOOLS: readonly string[] = Object.freeze(['berry_plan', 'berry_step']);
 const T3_TOOLS: readonly string[] = Object.freeze(['berry_plan', 'berry_step', 'berry_recall']);
@@ -18,10 +16,8 @@ const PAUSE_REASONS: ReadonlySet<string> = new Set<PauseReason>([
   'BUDGET_EXCEEDED', 'CONTROL_PLANE_TAMPERED', 'UNCLOSED_RUN_STALL', 'FLAKY_STORM_EXCEEDED', 'INFRA_UNHEALTHY', 'REMEDIATION_LIMIT_REACHED', 'R3_BREAKER', 'C5_DEADLOCK',
   'PHYSICAL_REDLINE', 'PREFLIGHT_FAILED', 'CLARIFICATION_TIMEOUT', 'HUMAN_PAUSE', ]);
 const isPauseReason = (v: unknown): v is PauseReason => typeof v === 'string' && PAUSE_REASONS.has(v);
-
 /** 按 Run 档位计算单向锁存工具清单：T0/T1=[]、T2=2 工具、T3=3 工具。 */
 export function latchedToolsForTier(tier: RunTier): readonly string[] { return tier === 2 ? T2_TOOLS : tier === 3 ? T3_TOOLS : EMPTY_TOOLS; }
-
 export interface RunSnapshotOptions {
   readonly cleanWorkspace?: boolean; readonly activeUnitHasDiff?: boolean; readonly humanAmendAuthorized?: boolean;
   readonly backgroundWriters?: number; readonly remediationRounds?: number; readonly maxRemediationRounds?: number;
@@ -46,14 +42,12 @@ export function buildRunSnapshot(run: RunRecord, requirements: readonly Requirem
 /** 幂等将活跃 Run 置为 PAUSED 并落 transition 事件；`bestEffort` 为停机兜底模式（任意错误直写状态库）。 */
 export function pauseRunInStore(state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, reason: PauseReason, meta: Record<string, unknown> = {}, bestEffort = false): boolean {
   if (!store) { if (reason !== 'CONTROL_PLANE_TAMPERED' && state.pauseReasons.has(runId)) return false; state.pauseReasons.set(runId, reason); return true; }
-  if (bestEffort) state.pauseReasons.set(runId, reason);
-  let transitioned = false;
+  let transitioned = false, alreadyPaused = false;
   try {
     store.runInShortTx((tx) => {
       const run = tx.getRun(runId);
       if (!run || run.state === 'IDLE' || (run.state === 'PAUSED' && reason !== 'CONTROL_PLANE_TAMPERED')) return;
-      state.pauseReasons.set(runId, reason);
-      if (run.state === 'PAUSED') return;
+      if (run.state === 'PAUSED') { alreadyPaused = true; return; }
       const ev: RunEvent = run.state === 'SCOPING' ? { type: 'pause_scoping', reason } : run.state === 'VERIFYING' ? { type: 'breaker_or_redline', reason } : { type: 'pause_or_stop', reason };
       const tr = transitionRun(buildRunSnapshot(run, tx.listRequirements(runId), tx.listUnits(runId), tx.listOracles(runId), { invariantEvidence: { attestationOk: false } }), ev);
       if (!tr.ok) return;
@@ -63,10 +57,11 @@ export function pauseRunInStore(state: BerrycodeRuntimeState, store: SqliteState
     });
   } catch (err) {
     if (!bestEffort && !(err instanceof ControlPlaneTamperedError) && (err as { code?: unknown } | null)?.code !== 'CONTROL_PLANE_TAMPERED') return false;
-    state.pauseReasons.set(runId, reason);
-    if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); db.prepare(`UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=?${bestEffort ? '' : " AND state!='IDLE'"}`).run(Date.now(), runId); } catch { /* latched */ } finally { db?.close(); } }
-    return true;
+    if (reason === 'CONTROL_PLANE_TAMPERED') state.pauseReasons.set(runId, reason);
+    if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); const changes = Number(db.prepare("UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=? AND state!='IDLE'").run(Date.now(), runId).changes); if (changes === 0) return false; } catch { return false; } finally { db?.close(); } state.pauseReasons.set(runId, reason); return true; }
+    return false;
   }
+  if (transitioned || alreadyPaused) state.pauseReasons.set(runId, reason);
   return transitioned;
 }
 /** HMR `'replacement'` 可保活的宿主内存状态容器；仅 `'removal'` 释放底层 SQLite 句柄。 */
@@ -77,12 +72,10 @@ export class BerrycodeRuntimeState {
   readonly preflightReceipts = new Map<string, PreflightReceipt>(); readonly clarificationAnswers = new Map<string, readonly ClarificationAnswer[]>();
   readonly activeBackgroundWriters = new Map<string, Set<string>>(); readonly turnStopInterventions = new Map<string, number>();
   readonly stores = new Map<string, SqliteStateStore>(); readonly pauseReasons = new Map<string, PauseReason>();
-  readonly reuseCatalogs = new Map<string, string>();
+  readonly reuseCatalogs = new Map<string, string>(); readonly runWipBaselines = new Map<string, readonly string[]>();
   readonly #runClearedListeners = new Set<(runId: string) => void>();
   ablated: boolean; readonly #now: () => number;
-
   constructor(options: BerrycodeRuntimeStateOptions = {}) { this.ablated = options.ablated ?? false; this.#now = options.now ?? (() => Date.now()); }
-
   /** 仅允许由 `/berry amend` 命令签发一次性人类修订令牌。 */
   issueHumanAmendToken(runId: string, note: string): HumanAmendToken {
     const entry: HumanAmendToken = Object.freeze({ token: randomUUID(), issuedAt: this.#now(), note }); this.pendingHumanAmendTokens.set(runId, entry);
@@ -121,7 +114,7 @@ export class BerrycodeRuntimeState {
     }
     for (const k of desc) { this.childToRootSession.delete(k); this.childAgentToSession.delete(k); this.childPolicies.delete(k); }
     if (![...this.sessionToRun.values()].some((b) => b.runId === existing.runId)) {
-      for (const m of [this.pendingHumanAmendTokens, this.pendingHumanDebtTokens, this.preflightReceipts, this.clarificationAnswers, this.activeBackgroundWriters, this.turnStopInterventions, this.pauseReasons, this.reuseCatalogs]) m.delete(existing.runId);
+      for (const m of [this.pendingHumanAmendTokens, this.pendingHumanDebtTokens, this.preflightReceipts, this.clarificationAnswers, this.activeBackgroundWriters, this.turnStopInterventions, this.pauseReasons, this.reuseCatalogs, this.runWipBaselines]) m.delete(existing.runId);
       for (const cb of [...this.#runClearedListeners]) { try { cb(existing.runId); } catch { /* ignore */ } }
     }
     return true;

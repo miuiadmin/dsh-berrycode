@@ -2395,7 +2395,7 @@ async function main() {
 
     // 1) Corrupt the managed file of the active unit 2) stale .git/index.lock 3) expire lease 4) SIGKILL teardown
     writeFileSync(targetAbs, 'export const SIGKILL_CORRUPTION = true;\n// truncated write...\n', 'utf8');
-    writeFileSync(indexLockAbs, '', 'utf8');
+    writeFileSync(indexLockAbs, '999999\n', 'utf8');
     const staleDate = new Date(Date.now() - 5 * 60_000);
     utimesSync(indexLockAbs, staleDate, staleDate);
     storeWallet.updateRunFields(runId, { leaseExpiresAt: Date.now() - 10_000 });

@@ -1471,7 +1471,7 @@ try {
   writeFileSync(ledgerLibPath, 'pub fn post_entry_PARTIAL_SIGKILL_TRUNCATED(\n', 'utf8');
   // 2) Stale .git/index.lock (backdated 5 minutes past STALE_LOCK_AGE_MS)
   const indexLockPath = join(repoRoot, '.git/index.lock');
-  writeFileSync(indexLockPath, '', 'utf8');
+  writeFileSync(indexLockPath, '999999\n', 'utf8');
   const staleTime = new Date(Date.now() - 5 * 60_000);
   utimesSync(indexLockPath, staleTime, staleTime);
   // 3) Expire run lease while state stays EXECUTING, record HEAD, tear down host memory

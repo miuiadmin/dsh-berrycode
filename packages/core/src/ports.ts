@@ -7,7 +7,7 @@ import type {
 
 /** 纯 ES2023 最小取消信号接口；标准 DOM/Node AbortSignal 可结构化赋值。 */
 export interface CancelSignal { readonly aborted: boolean; }
-export type IntegritySentinelResult = { readonly ok: true } | { readonly ok: false; readonly code: 'CONTROL_PLANE_TAMPERED'; readonly detail: string };
+export type IntegritySentinelResult = { readonly ok: true; readonly degraded?: string } | { readonly ok: false; readonly code: 'CONTROL_PLANE_TAMPERED'; readonly detail: string };
 export interface RunRecord {
   readonly runId: string; readonly workspaceRoot: string; readonly ownerSessionId: string; readonly ownerPid: number;
   readonly leaseExpiresAt: number; readonly activeUnitId: string | null; readonly tier: RunTier; readonly state: RunState; readonly outcome: RunOutcome;
@@ -62,6 +62,7 @@ export interface PostDispatchReconcileResult {
 export interface GitRecoveryPlan {
   readonly runId: string; readonly crashRef: string | null; readonly clearedLocks: readonly string[];
   readonly restoredPaths: readonly string[]; readonly preservedWipPaths: readonly string[]; readonly briefing: RecoveryBriefing;
+  readonly degraded?: boolean; readonly deletedPaths?: readonly string[];
 }
 export interface WorkspaceGitPort {
   capturePreDispatchSnapshot(repoRoot: string, protectedPaths: readonly string[]): Promise<PreDispatchSnapshot>;

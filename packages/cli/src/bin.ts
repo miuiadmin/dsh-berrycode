@@ -108,13 +108,14 @@ async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
   const res = await withExistingStore(cwd, dshHome, ({ repoRoot, store }) => {
     const sentinel = store.assertIntegritySentinel();
     if (!sentinel.ok) return fail(`CONTROL_PLANE_TAMPERED: ${sentinel.detail}`);
+    const sentinelLabel = store.snapshotPinned ? 'OK(snapshot-pinned; post-open changes not observable)' : 'OK';
     const run = findActiveRun(store, repoRoot);
-    if (!run) return ok('BerryCode status: IDLE (no active run) | sentinel=OK');
+    if (!run) return ok(`BerryCode status: IDLE (no active run) | sentinel=${sentinelLabel}`);
     const chain = verifyEventHashChain(store.listEvents(run.runId));
     if (!chain.ok) return fail(`CONTROL_PLANE_TAMPERED: broken event chain at index ${chain.brokenAtIndex}`);
     const snap = store.runInShortTx((tx) => ({ reqs: tx.listRequirements(run.runId), units: tx.listUnits(run.runId), oracles: tx.listOracles(run.runId) }));
     const done = snap.units.filter((u) => u.status === 'done').length, proven = snap.oracles.filter((o) => o.proofStatus === 'proven').length;
-    return ok(`BerryCode status: run=${run.runId} state=${run.state} tier=T${run.tier} rev=${run.objectiveRevision} epoch=${run.workspaceTreeEpoch} reqs=${snap.reqs.length} units=${done}/${snap.units.length} oracles=${proven}/${snap.oracles.length} sentinel=OK tokens=${run.spentTokens} usd=${run.spentUsd.toFixed(4)}`);
+    return ok(`BerryCode status: run=${run.runId} state=${run.state} tier=T${run.tier} rev=${run.objectiveRevision} epoch=${run.workspaceTreeEpoch} reqs=${snap.reqs.length} units=${done}/${snap.units.length} oracles=${proven}/${snap.oracles.length} sentinel=${sentinelLabel} tokens=${run.spentTokens} usd=${run.spentUsd.toFixed(4)}`);
   });
   if (res.status === 'tampered') return fail(`CONTROL_PLANE_TAMPERED: ${res.detail}`);
   return res.status === 'ok' ? res.value : ok(`BerryCode status: IDLE (${res.status === 'no_sqlite' ? 'sqlite unavailable' : 'no active run'})`);
@@ -139,7 +140,7 @@ async function cmdRollback(cwd: string, args: readonly string[]): Promise<CliRes
   const { isGit, repoRoot } = await resolveGitInfo(cwd); if (!isGit) return fail(`Rollback requires a git repository: ${cwd}`);
   const { recoverCrashNonDestructively } = await import('@berrycode/engines/forensics');
   const plan = await recoverCrashNonDestructively({ repoRoot, runId: args[0]?.trim() || 'manual', state: 'PAUSED', activeUnitId: null, managedPaths: [], pendingIntegrationTreeSha: null });
-  return ok(`Rollback snapshot complete: run=${plan.runId} crashRef=${plan.crashRef ?? 'none'} clearedLocks=${plan.clearedLocks.length} restored=${plan.restoredPaths.length} preservedWip=${plan.preservedWipPaths.length}`);
+  return ok(`Rollback snapshot complete: run=${plan.runId}${plan.degraded ? ' DEGRADED(crash snapshot failed)' : ''} crashRef=${plan.crashRef ?? 'none'} clearedLocks=${plan.clearedLocks.length} restored=${plan.restoredPaths.length} deleted=${plan.deletedPaths?.length ?? 0} preservedWip=${plan.preservedWipPaths.length}`);
 }
 
 async function cmdSelftest(): Promise<CliResult> {

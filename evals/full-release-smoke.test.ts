@@ -674,8 +674,9 @@ describe('Full Release-Readiness Smoke Suite', () => {
         isPidAlive: () => false,
       });
 
-      // Hidden crash ref created under refs/berrycode/crash/... and resolves to the crashed tree
-      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-alpha-crash\/\d+$/);
+      // Hidden crash ref created under refs/berrycode/crash/... and resolves to the crashed tree.
+      // W97-F08：ref 名追加 pid+uuid，避免同 runId 同毫秒跨进程覆盖（create-only update-ref）。
+      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-alpha-crash\/\d+-\d+-[0-9a-z]+$/);
       const crashCommitSha = gitSync(repoRoot, ['rev-parse', '--verify', plan.crashRef!]);
       expect(crashCommitSha).toMatch(/^[0-9a-f]{40,64}$/i);
       expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:src/alpha.ts`])).toContain('crashed partial edit');

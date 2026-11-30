@@ -161,7 +161,7 @@ describe('examples/run-global-payments-superapp-50-milestone-demo.mjs Large-Proj
       writeFileSync(join(wt, 'docs/wip.txt'), wipBody, 'utf8');
       const gitDir = resolve(wt, git(wt, ['rev-parse', '--git-dir']));
       const lockPath = join(gitDir, 'index.lock');
-      writeFileSync(lockPath, '', 'utf8');
+      writeFileSync(lockPath, 'pid=999999\n', 'utf8');
       const stale = new Date(Date.now() - 5 * 60_000);
       utimesSync(lockPath, stale, stale);
 

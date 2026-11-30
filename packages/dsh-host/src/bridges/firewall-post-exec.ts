@@ -16,18 +16,19 @@ import { ControlPlaneTamperedError, resolveSafePath, type SqliteStateStore } fro
 import { isWeakSandbox } from '../capabilities.js';
 import { dshAgentParentId, dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshDisposable, type DshPreExecuteDecision, type DshToolExecution, type DshToolGuardDecision, type DshToolResult } from '../dsh-types.js';
 import { pauseRunInStore, type BerrycodeRuntimeState, type BerrycodeServiceImpl, type SessionRunBinding } from '../service.js';
-
 export const READ_ONLY_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
   'read', 'read_image', 'glob', 'grep', 'list_agents', 'get_goal', 'job_list', 'job_output',
-  'working_directory', 'structured_output', 'berry_recall', 'web_search', 'web_fetch', 'ask_user_question',
+  'structured_output', 'web_search', 'web_fetch', 'ask_user_question',
 ]);
 export const PERSISTENT_PTY_TOOLS: ReadonlySet<string> = new Set(['terminal_open', 'terminal_send', 'bash-persistent', 'pty_open', 'pty_write']);
 export const HIGH_RISK_RCE_MCP_TOOLS: ReadonlySet<string> = new Set(['mcp__node_repl__js', 'mcp__playwright__browser_run_code_unsafe']);
-
 const WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor']);
 const SHELL_TOOLS = new Set(['bash', 'pwsh', 'sh', 'zsh', 'shell']);
-const SHELL_R1_CP_RE = /(?:^|[\s"'`/=<>:(,;])(?:(?:\$\{?DSH_HOME\}?|(?:~|\$\{?HOME\}?)\/\.dsh|\.dsh)[/\\]berrycode|berrycode\/repos)(?:[/\\]|$|[\s"'`<>|;&),])/i;
-const SHELL_R1_CRED_RE = /(?:^|[\s"'`/=<>:(,;]|~\\)\.(?:ssh|aws|oppo-agent)(?:[/\\]|$|[\s"'`<>|;&),])|(?:^|[\s"'`/=<>:(,;])\.env|USER-TOKEN\.txt/i;
+const RCE_MCP_RE = /^mcp__.*(?:js|eval|exec|shell|run_code|repl)/i;
+const R1_CRED_GLOBS = ['**/.ssh', '**/.ssh/**', '**/.aws', '**/.aws/**', '**/.oppo-agent', '**/.oppo-agent/**', '**/.env*', '**/USER-TOKEN.txt'];
+const R1_CP_GLOBS = ['**/.dsh/berrycode', '**/.dsh/berrycode/**', '**/berrycode/repos', '**/berrycode/repos/**'];
+const globToRe = (g: string): RegExp => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '\0').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\0/g, '.*')}$`);
+const R1_CRED_RES = R1_CRED_GLOBS.map(globToRe), R1_CP_RES = R1_CP_GLOBS.map(globToRe);
 const HOST_INTERNAL_TOOLS = new Set(['berry_plan', 'berry_step']);
 const R1_CODES: ReadonlySet<FirewallViolationCode> = new Set(['R1_CONTROL_PLANE', 'R1_CREDENTIAL']);
 const DRIFT_CODES: ReadonlySet<FirewallViolationCode> = new Set(['R2_OUT_OF_LEASE', 'R2_NON_GOAL']);
@@ -75,6 +76,7 @@ export interface FirewallReconcileNotice {
 export interface FirewallBridgeDeps {
   readonly state: BerrycodeRuntimeState; readonly service?: BerrycodeServiceImpl; readonly gitEngine: WorkspaceGitPort; readonly ctx?: DshContext;
   readonly dshHome?: string; readonly homeDir?: string; readonly allowPersistentPtyAsWriter?: boolean;
+  readonly listPersistentPtyIds?: () => readonly string[]; readonly ptyScanned?: Set<string>;
   readonly dispatchedSnapshots?: Map<string | symbol, PreDispatchSnapshot>; readonly consecutiveBlocks?: Map<string, number>;
   readonly getLockedPaths?: (runId: string) => LockedPathsOverride;
   readonly onReconciled?: (notice: FirewallReconcileNotice) => void;
@@ -123,10 +125,40 @@ export function extractTargetPaths(exec: DshToolExecution): readonly string[] {
 }
 const trackBgWriter = (state: BerrycodeRuntimeState, runId: string, id: string): void => { const s = state.activeBackgroundWriters.get(runId) ?? new Set<string>(); s.add(id); state.activeBackgroundWriters.set(runId, s); };
 const normShell = (s: string): string => s.replace(/\\+/g, '/').replace(/\/{2,}/g, '/').replace(/\/(?:\.\/)+/g, '/');
-function detectShellR1(cmd: string, dshHome: string, homeDir: string): FirewallViolationCode | null {
-  const normCmd = normShell(cmd), exp = normShell(cmd.replace(/\$\{DSH_HOME\}|\$DSH_HOME\b/g, dshHome).replace(/\$\{HOME\}|\$HOME\b/g, homeDir));
-  if (SHELL_R1_CP_RE.test(normCmd) || SHELL_R1_CP_RE.test(exp) || [normalizePosixPath(dshHome.replace(/\\/g, '/')), resolveRootRealpath(dshHome)].some((b) => exp.includes(`${b}/berrycode`))) return 'R1_CONTROL_PLANE';
-  return SHELL_R1_CRED_RE.test(normCmd) || SHELL_R1_CRED_RE.test(exp) ? 'R1_CREDENTIAL' : null;
+function shellWords(script: string): string[] {
+  const words: string[] = []; let cur = '', quote = '';
+  for (let i = 0; i < script.length; i += 1) {
+    const c = script[i]!;
+    if (quote) { if (c === quote) quote = ''; else if (c === '\\' && quote === '"') { i += 1; cur += script[i] ?? ''; } else cur += c; continue; }
+    if (c === "'" || c === '"') { quote = c; continue; }
+    if (c === '\\') { i += 1; cur += script[i] ?? ''; continue; }
+    if (/\s/.test(c) || ';|&<>()'.includes(c)) { if (cur) { words.push(cur); cur = ''; } continue; }
+    cur += c;
+  }
+  if (cur) words.push(cur);
+  return words;
+}
+/** F1/F2：先按 shell 词法展开（去引号、变量、~、cd/pushd 有效 cwd、通配符），再按路径判定 R1。 */
+function detectShellR1(argv: readonly string[], dshHome: string, homeDir: string, baseCwd: string): FirewallViolationCode | null {
+  const env = new Map<string, string>([['HOME', homeDir], ['DSH_HOME', dshHome]]);
+  const expand = (w: string): string => w.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, a: string, b: string) => env.get(a ?? b) ?? `$${a ?? b}`).replace(/^~(?=\/|$)/, homeDir);
+  const roots = [normalizePosixPath(dshHome.replace(/\\/g, '/')), resolveRootRealpath(dshHome), normalizePosixPath(path.resolve(homeDir, '.dsh'))], words = shellWords(argv.join(' ').replace(/\\/g, '/'));
+  let cwd = baseCwd, cdNext = false;
+  for (const raw of words) {
+    const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(raw);
+    if (assigned) { env.set(assigned[1]!, expand(assigned[2]!)); continue; }
+    const word = expand(raw), isPathLike = word.startsWith('/') || word.includes('/') || word.includes('.') || cdNext;
+    const candidate = isPathLike && word !== '' ? normalizePosixPath((word.startsWith('/') ? path.resolve(word) : path.resolve(cwd, word)).replace(/\\/g, '/')) : '';
+    if (candidate) {
+      const cpPaths = [`${dshHome}/berrycode/repos/x/state.db`, `${homeDir}/.dsh/berrycode/repos/x/state.db`];
+      const credPaths = [`${homeDir}/.ssh/id_rsa`, `${homeDir}/.aws/credentials`, `${homeDir}/.oppo-agent/token`, `${homeDir}/.env`, `${homeDir}/USER-TOKEN.txt`];
+      const wild = /[*?]/.test(candidate) ? new RegExp(`^${candidate.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]')}$`) : null;
+      if (R1_CP_RES.some((re) => re.test(candidate)) || roots.some((r) => candidate === r || candidate.startsWith(`${r}/`) || r.startsWith(`${candidate}/`)) || Boolean(wild && cpPaths.some((p) => wild.test(p)))) return 'R1_CONTROL_PLANE';
+      if (R1_CRED_RES.some((re) => re.test(candidate)) || Boolean(wild && credPaths.some((p) => wild.test(p)))) return 'R1_CREDENTIAL';
+    }
+    if (cdNext) { cwd = candidate || cwd; cdNext = false; } else if (word === 'cd' || word === 'pushd') cdNext = true;
+  }
+  return null;
 }
 function extractShellArgv(exec: DshToolExecution): readonly string[] {
   const args = exec.arguments ?? {};
@@ -159,7 +191,7 @@ function readOracleLocks(store: SqliteStateStore | undefined, runId: string, dep
         if (draftSet) { for (const c of draftSet) draftTestPaths.add(c); } else { for (const p of paths) tests.add(p); for (const c of canon) if (c) tests.add(c); }
         if (ch && typeof ch === 'object') for (const k of Object.keys(ch as Record<string, unknown>)) if (k && !draftSet?.has(normalizePosixPath(k))) closure.add(k);
       }
-    } catch { /* ignore */ } finally { roDb?.close(); }
+    } catch (err) { throw new ControlPlaneTamperedError(`Oracle lock DB unreadable (fail-closed): ${err instanceof Error ? err.message : String(err)}`); } finally { roDb?.close(); }
   }
   return { lockedTestPaths: [...tests], lockedClosurePaths: [...closure], draftTestPaths: [...draftTestPaths] };
 }
@@ -206,28 +238,29 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   const activePolicy = loadActiveRunPolicy(deps, exec);
   if (activePolicy?.tampered && !READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return out(mkBlock(activePolicy.tampered, 'CONTROL_PLANE_TAMPERED', { tool: exec.name }), activePolicy);
   if (activePolicy) {
-    if (HIGH_RISK_RCE_MCP_TOOLS.has(exec.name)) return out(mkBlock(`High-risk RCE MCP tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
+    if (HIGH_RISK_RCE_MCP_TOOLS.has(exec.name) || (exec.name.startsWith('mcp__') && RCE_MCP_RE.test(exec.name))) return out(mkBlock(`High-risk RCE MCP tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
+    if (deps.listPersistentPtyIds && deps.ptyScanned && !deps.ptyScanned.has(activePolicy.runId)) { deps.ptyScanned.add(activePolicy.runId); for (const id of deps.listPersistentPtyIds()) trackBgWriter(deps.state, activePolicy.runId, `pty:${id}`); }
     if (PERSISTENT_PTY_TOOLS.has(exec.name)) {
       if (!deps.allowPersistentPtyAsWriter) return out(mkBlock(`Persistent PTY tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
       const args = exec.arguments ?? {};
       const writerKey = nonEmpty(args.terminal_id) ?? nonEmpty(args.sessionId) ?? nonEmpty(args.session_id) ?? nonEmpty(args.pty_id) ?? nonEmpty(args.id) ?? execIdStr(exec);
       trackBgWriter(deps.state, activePolicy.runId, `pty:${writerKey}`);
     }
-    if (exec.name === 'update_goal' && exec.arguments?.action === 'complete') return out(mkBlock('Cannot mark goal complete while a Berrycode Run is active; use berry_step(close)', 'GUARD_BLOCKED', { tool: exec.name }), activePolicy);
+    if (/(?:^|__)update_goal$/.test(exec.name) && exec.arguments?.action === 'complete') return out(mkBlock('Cannot mark goal complete while a Berrycode Run is active; use berry_step(close)', 'GUARD_BLOCKED', { tool: exec.name }), activePolicy);
   }
   const homeDir = deps.homeDir ?? process.env.HOME ?? homedir();
   const dshHome = deps.dshHome ?? process.env.DSH_HOME ?? path.join(homeDir, '.dsh');
   const wdCwd = exec.agent?.session ? (deps.ctx ?? exec.agent.ctx)?.get?.('workingDirectory')?.get?.(exec.agent.session) : undefined;
   const rawRepoRoot = activePolicy?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? exec.agent?.workspaceRoot ?? exec.cwd ?? exec.agent?.cwd ?? process.cwd();
   const realRepoRoot = resolveRootRealpath(rawRepoRoot);
+  const shellCwd = path.isAbsolute(wdCwd ?? exec.cwd ?? '') ? (wdCwd ?? exec.cwd)! : exec.agent?.session?.header?.cwd ?? realRepoRoot;
   if (SHELL_TOOLS.has(exec.name)) {
     const argv = extractShellArgv(exec);
-    if (argv.length > 0) {
-      const r1 = detectShellR1(argv.join(' '), dshHome, homeDir);
-      if (r1) return out(mkBlock(`${r1}: Shell command references restricted R1 path`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: r1 }), activePolicy);
-      const sh = evaluateShell({ argv, weakSandbox: isWeakSandbox(exec.agent, deps.ctx), ...(exec.arguments?.createsLocalScript === true ? { createsLocalScript: true } : {}) }, { repoRoot: realRepoRoot });
-      if (!sh.ok) return out(mkBlock(`${sh.code}: ${sh.detail}`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: sh.code, requiresConfirmation: sh.requiresConfirmation }), activePolicy);
-    }
+    if (argv.length === 0) return out(mkBlock('R1_CONTROL_PLANE: shell argv cannot be extracted', 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: 'R1_CONTROL_PLANE' }), activePolicy);
+    const r1 = detectShellR1(argv, dshHome, homeDir, shellCwd);
+    if (r1) return out(mkBlock(`${r1}: Shell command references restricted R1 path`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: r1 }), activePolicy);
+    const sh = evaluateShell({ argv, weakSandbox: isWeakSandbox(exec.agent, deps.ctx), ...(exec.arguments?.createsLocalScript === true ? { createsLocalScript: true } : {}) }, { repoRoot: realRepoRoot });
+    if (!sh.ok) return out(mkBlock(`${sh.code}: ${sh.detail}`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: sh.code, requiresConfirmation: sh.requiresConfirmation }), activePolicy);
   }
   const rawPaths = extractTargetPaths(exec), isReadOnly = READ_ONLY_TOOL_ALLOWLIST.has(exec.name), resolvedPaths: string[] = [];
   if (rawPaths.length > 0 && (WRITE_TOOLS.has(exec.name) || activePolicy !== null || isReadOnly)) {
@@ -241,6 +274,10 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
       let resolvedTarget = safe?.resolvedPath ?? '';
       if (!safe) { try { resolvedTarget = normalizePosixPath(realpathSync(absTarget).replace(/\\/g, '/')); } catch { resolvedTarget = resolveSafePath(realRepoRoot, absTarget).resolvedPath; } }
       resolvedPaths.push(resolvedTarget);
+      if (isReadOnly || activePolicy === null) {
+        const r1Roots = [`${realDshHome}/berrycode`, `${realHomeDir}/.ssh`, `${realHomeDir}/.aws`, `${realHomeDir}/.oppo-agent`, realHomeDir];
+        if (r1Roots.some((p) => p === resolvedTarget || p.startsWith(resolvedTarget === '/' ? '/' : `${resolvedTarget}/`))) return out(mkBlock(`R1_RESTRICTED_PARENT(${raw} -> ${resolvedTarget}): directory contains an R1-protected root`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: 'R1_CONTROL_PLANE' }), activePolicy, resolvedPaths);
+      }
       const fw = evaluateWrite({ paths: [resolvedTarget], tool: exec.name }, {
         repoRoot: realRepoRoot, dshHome: realDshHome, homeDir: realHomeDir,
         lockedTestPaths: activePolicy?.lockedTestPaths ?? [], lockedClosurePaths: activePolicy?.lockedClosurePaths ?? [],
@@ -355,9 +392,9 @@ function resolveChildRootSession(ctx: DshContext, state: BerrycodeRuntimeState, 
 }
 export function attachFirewallPostExecBridge(ctx: DshContext, deps: FirewallBridgeDeps): FirewallPostExecHandle {
   const dispatchedSnapshots = deps.dispatchedSnapshots ?? new Map<string | symbol, PreDispatchSnapshot>();
-  const consecutiveBlocks = new Map<string, number>();
-  const wiredDeps: FirewallBridgeDeps = { ...deps, ctx, dispatchedSnapshots, consecutiveBlocks };
-  const disposers: DshDisposable[] = [deps.state.onRunCleared((rid) => { consecutiveBlocks.delete(rid); })];
+  const consecutiveBlocks = new Map<string, number>(), ptyScanned = new Set<string>();
+  const wiredDeps: FirewallBridgeDeps = { ...deps, ctx, dispatchedSnapshots, consecutiveBlocks, ptyScanned };
+  const disposers: DshDisposable[] = [deps.state.onRunCleared((rid) => { consecutiveBlocks.delete(rid); ptyScanned.delete(rid); })];
   const toolsSvc = ctx.tools ?? ctx.get?.('tools');
   if (toolsSvc?.guard) disposers.push(toolsSvc.guard((exec) => evaluateToolGuard(exec, wiredDeps)));
   disposers.push(ctx.on('tools/pre-execute', async (exec, next) => {

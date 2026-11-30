@@ -230,7 +230,8 @@ describe('clearStaleGitLocks', () => {
     expect(seenPids).toEqual([]);
     expect(fs.existsSync(indexLock)).toBe(true);
 
-    // Once expired (>= STALE_LOCK_AGE_MS), the ownerless lock IS cleared without invoking probe(0)
+    // 过期（>= STALE_LOCK_AGE_MS）后无主锁被清理，且从不调用 probe(0)（无 PID 不能探测）。
+    // F-10 的顾虑（活着的 git 进程持有无主锁）由 F-07 结构性收窄：崩溃快照改走临时索引后不再写真实 index。
     const expiredSec = Date.now() / 1000 - 120;
     fs.utimesSync(indexLock, expiredSec, expiredSec);
     expect(clearStaleGitLocks(repo, probe)).toEqual(['.git/index.lock']);
@@ -254,10 +255,8 @@ describe('recoverCrashNonDestructively', () => {
     fs.writeFileSync(path.join(repo, 'src/other-wip.ts'), 'export const other = 99; // untouched\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'src/managed.ts'), 'export const v = 999; // crashed partial edit\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'src/new-managed.ts'), 'export const orphan = true;\n', 'utf8');
-    const staleIndexLock = path.join(repo, '.git', 'index.lock');
-    fs.writeFileSync(staleIndexLock, '', 'utf8');
-    const staleSec = Date.now() / 1000 - 120;
-    fs.utimesSync(staleIndexLock, staleSec, staleSec);
+    const staleIndexLock = path.join(repo, '.git', 'HEAD.lock');
+    fs.writeFileSync(staleIndexLock, 'pid=999999\n', 'utf8');
 
     const logDir = makeTempDir('berry-logs-');
     const logPath = path.join(logDir, 'run.log');
@@ -288,22 +287,23 @@ describe('recoverCrashNonDestructively', () => {
     const elapsedMs = performance.now() - t0;
 
     expect(elapsedMs).toBeLessThan(2000);
-    expect(plan.clearedLocks).toEqual(['.git/index.lock']);
-    expect(fs.existsSync(path.join(repo, '.git', 'index.lock'))).toBe(false);
+    expect(plan.clearedLocks).toEqual(['.git/HEAD.lock']);
+    expect(fs.existsSync(staleIndexLock)).toBe(false);
 
     // Branch HEAD never moved
     expect(gitSync(repo, ['rev-parse', 'HEAD'])).toBe(headBefore);
     expect(gitSync(repo, ['symbolic-ref', 'HEAD'])).toBe(branchBefore);
 
     // Dirty tree was snapshotted to refs/berrycode/crash/<runId>/<ts>
-    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-crash-01\/\d+$/);
+    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-crash-01\/\d+-[0-9]+-[a-z0-9]+$/);
     const snapManaged = gitSync(repo, ['show', `${plan.crashRef!}:src/managed.ts`]);
     const snapUntracked = gitSync(repo, ['show', `${plan.crashRef!}:src/new-managed.ts`]);
     expect(snapManaged).toContain('crashed partial edit');
     expect(snapUntracked).toContain('orphan = true');
 
     // Managed files restored, pre-run human WIP 100% preserved and unstaged
-    expect(plan.restoredPaths).toEqual(['src/managed.ts', 'src/new-managed.ts']);
+    expect(plan.restoredPaths).toEqual(['src/managed.ts']);
+    expect(plan.deletedPaths).toEqual(['src/new-managed.ts']);
     expect(plan.preservedWipPaths).toEqual(['src/human-wip.ts', 'src/other-wip.ts']);
     expect(fs.readFileSync(path.join(repo, 'src/managed.ts'), 'utf8')).toBe('export const v = 1;\n');
     expect(fs.existsSync(path.join(repo, 'src/new-managed.ts'))).toBe(false);
@@ -365,6 +365,7 @@ describe('recoverCrashNonDestructively', () => {
       state: 'VERIFYING',
       activeUnitId: 'u-2',
       managedPaths: ['src/feature.ts'],
+      preRunWipPaths: [],
       pendingIntegrationTreeSha: fakeExpectedTreeSha,
     });
     expect(forgedPlan.restoredPaths).toEqual(['src/feature.ts']);
@@ -379,6 +380,7 @@ describe('recoverCrashNonDestructively', () => {
       state: 'VERIFYING',
       activeUnitId: 'u-2',
       managedPaths: ['src/feature.ts'],
+      preRunWipPaths: [],
       pendingIntegrationTreeSha: greenTreeSha,
     });
     expect(verifiedPlan.restoredPaths).toEqual(['src/feature.ts']);
@@ -422,9 +424,11 @@ describe('recoverCrashNonDestructively', () => {
         state: 'EXECUTING',
         activeUnitId: 'u-1',
         managedPaths: ['src/broken-link', `../${path.basename(outsideFile)}`, '../outside.txt'],
+        preRunWipPaths: [],
       });
 
-      expect(plan.restoredPaths).toEqual(['src/broken-link']);
+      expect(plan.restoredPaths).toEqual([]);
+      expect(plan.deletedPaths).toEqual(['src/broken-link']);
       expect(fs.lstatSync(brokenLink, { throwIfNoEntry: false })).toBeUndefined();
       expect(fs.readFileSync(outsideFile, 'utf8')).toBe('do-not-delete\n');
       expect(fs.readFileSync(path.join(repo, 'outside.txt'), 'utf8')).toBe('dirty-inside-wip\n');
@@ -463,6 +467,7 @@ describe('recoverCrashNonDestructively', () => {
       state: 'EXECUTING',
       activeUnitId: 'u-1',
       managedPaths: ['dir/victim.txt'],
+      preRunWipPaths: [],
     });
 
     expect(fs.existsSync(outsideVictim)).toBe(true);
@@ -528,7 +533,7 @@ describe('recoverCrashNonDestructively', () => {
     fs.writeFileSync(path.join(repo, 'ignored.log'), 'ignored-data\n', 'utf8');
 
     const plan = await recoverCrashNonDestructively({
-      repoRoot: repo, runId: 'run-fr01', state: 'EXECUTING', activeUnitId: 'u-1', managedPaths: ['src.ts'],
+      repoRoot: repo, runId: 'run-fr01', state: 'EXECUTING', activeUnitId: 'u-1', managedPaths: ['src.ts'], preRunWipPaths: [],
     });
     expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-fr01\//);
     expect(gitSync(repo, ['show', `${plan.crashRef!}:src.ts`])).toContain('dirty');
@@ -538,20 +543,22 @@ describe('recoverCrashNonDestructively', () => {
     expect(fs.readFileSync(path.join(repo, 'src.ts'), 'utf8')).toBe('export const v = 1;\n');
     expect(fs.readFileSync(path.join(repo, 'ignored.log'), 'utf8')).toBe('ignored-data\n');
 
-    // If git add fails (e.g. live-PID .git/index.lock blocks staging), must NOT forge crashRef or overwrite dirty managed files
+    // F-11：快照不可写（.git 只读）→ degraded 失败关闭，绝不伪造 crashRef 或覆盖脏的受管文件
     fs.writeFileSync(path.join(repo, 'src.ts'), 'export const v = 3; // must-not-lose\n', 'utf8');
-    const lockPath = path.join(repo, '.git', 'index.lock');
-    fs.writeFileSync(lockPath, `pid=${process.pid}\n`, 'utf8');
+    const gitDir = path.join(repo, '.git'), mode = fs.statSync(gitDir).mode;
+    fs.chmodSync(gitDir, 0o500);
     try {
       const blocked = await recoverCrashNonDestructively({
         repoRoot: repo, runId: 'run-fr01-lock', state: 'EXECUTING', activeUnitId: 'u-1',
-        managedPaths: ['src.ts'], isPidAlive: (p) => p === process.pid,
+        managedPaths: ['src.ts'],
       });
       expect(blocked.crashRef).toBeNull();
+      expect(blocked.degraded).toBe(true);
       expect(blocked.restoredPaths).toEqual([]);
       expect(fs.readFileSync(path.join(repo, 'src.ts'), 'utf8')).toBe('export const v = 3; // must-not-lose\n');
     } finally {
-      fs.rmSync(lockPath, { force: true });
+      fs.chmodSync(gitDir, mode);
+      fs.rmSync(path.join(gitDir, 'index.lock'), { force: true });
     }
   });
 

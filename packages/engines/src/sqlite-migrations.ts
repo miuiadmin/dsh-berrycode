@@ -4,7 +4,6 @@ import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { BerryErrorCode } from '@berrycode/core';
 export const CODE_SCHEMA_VERSION = 1;
-
 export const SCHEMA_V1_SQL = `
 CREATE TABLE runs (run_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, owner_session_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, lease_expires_at INTEGER NOT NULL, active_unit_id TEXT, tier INTEGER NOT NULL CHECK (tier IN (2, 3)), state TEXT NOT NULL CHECK (state IN ('IDLE','SCOPING','EXECUTING','VERIFYING','PAUSED')), outcome TEXT CHECK (outcome IS NULL OR outcome IN ('completed','cancelled','aborted')), original_objective TEXT NOT NULL, current_objective TEXT NOT NULL, objective_revision INTEGER NOT NULL DEFAULT 1, base_commit_sha TEXT NOT NULL, active_checkpoint_ref TEXT, pending_integration_tree_sha TEXT, workspace_tree_epoch INTEGER NOT NULL DEFAULT 0, ultracode_clarified INTEGER NOT NULL DEFAULT 0, units_done_since_assess INTEGER NOT NULL DEFAULT 0, remediation_rounds INTEGER NOT NULL DEFAULT 0, last_assess_workflow_id TEXT, last_assess_epoch INTEGER NOT NULL DEFAULT 0, last_assess_verdict TEXT CHECK (last_assess_verdict IS NULL OR last_assess_verdict IN ('CONTINUE','REFINE_NEXT_SLICE','REMEDIATION_REQUIRED','READY_FOR_100PCT_CLOSEOUT','PAUSE_FOR_HUMAN')), max_budget_usd REAL, spent_usd REAL NOT NULL DEFAULT 0, spent_tokens INTEGER NOT NULL DEFAULT 0, max_hours REAL, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX idx_runs_workspace_state ON runs(workspace_root, state);
@@ -24,25 +23,20 @@ CREATE TRIGGER ledger_notes_ai AFTER INSERT ON ledger_notes BEGIN INSERT INTO le
 CREATE TRIGGER ledger_notes_ad AFTER DELETE ON ledger_notes BEGIN INSERT INTO ledger_notes_fts(ledger_notes_fts, rowid, title, scope_path, summary) VALUES ('delete', old.rowid, old.title, old.scope_path, old.summary); END;
 CREATE TRIGGER ledger_notes_au AFTER UPDATE ON ledger_notes BEGIN INSERT INTO ledger_notes_fts(ledger_notes_fts, rowid, title, scope_path, summary) VALUES ('delete', old.rowid, old.title, old.scope_path, old.summary); INSERT INTO ledger_notes_fts(rowid, title, scope_path, summary) VALUES (new.rowid, new.title, new.scope_path, new.summary); END;
 `;
-
 export interface SchemaMigration { readonly toVersion: number; readonly description: string; readonly up: (db: DatabaseSync) => void; }
 export interface RunSqliteMigrationsOptions { readonly dbPath?: string; readonly migrations?: readonly SchemaMigration[]; readonly targetVersion?: number; readonly maxBackups?: number; }
 export interface MigrationReport { readonly fromVersion: number; readonly toVersion: number; readonly appliedVersions: readonly number[]; readonly backupPath: string | null; }
-
 export class SchemaVersionTooNewError extends Error {
   readonly code: Extract<BerryErrorCode, 'SCHEMA_VERSION_TOO_NEW'> = 'SCHEMA_VERSION_TOO_NEW'; override readonly name = 'SchemaVersionTooNewError'; readonly diskVersion: number; readonly codeVersion: number;
   constructor(diskVersion: number, codeVersion: number) { super(`SQLite schema version ${diskVersion} is newer than supported version ${codeVersion}`); this.diskVersion = diskVersion; this.codeVersion = codeVersion; }
 }
-
 export const BUILTIN_MIGRATIONS: readonly SchemaMigration[] = [{ toVersion: 1, description: 'Initial v1.2.0 schema (6 core tables + ledger_notes FTS5)', up: (db) => db.exec(SCHEMA_V1_SQL) }];
 
 let backupCounter = 0;
-
 function readUserVersion(db: DatabaseSync): number {
   const row = db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined;
   return typeof row?.user_version === 'number' ? row.user_version : Number(row?.user_version ?? 0);
 }
-
 function assertForeignKeysClean(db: DatabaseSync, version: number): void {
   const v = db.prepare('PRAGMA foreign_key_check').all() as readonly Record<string, unknown>[];
   if (v.length > 0) throw new Error(`PRAGMA foreign_key_check failed at schema v${version}: ${v.map((r) => `${String(r.table)}#${String(r.rowid)}->${String(r.parent)}`).join(', ')}`);

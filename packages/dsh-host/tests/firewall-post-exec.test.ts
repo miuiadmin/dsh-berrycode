@@ -155,10 +155,10 @@ afterEach(() => {
 
 describe('constants and pre-execute / tools.guard contracts', () => {
   it('exposes exact READ_ONLY_TOOL_ALLOWLIST, PERSISTENT_PTY_TOOLS, and HIGH_RISK_RCE_MCP_TOOLS', () => {
-    for (const ro of ['read', 'read_image', 'glob', 'grep', 'list_agents', 'get_goal', 'job_list', 'job_output', 'working_directory', 'structured_output', 'berry_recall', 'web_search', 'web_fetch', 'ask_user_question']) {
+    for (const ro of ['read', 'read_image', 'glob', 'grep', 'list_agents', 'get_goal', 'job_list', 'job_output', 'structured_output', 'web_search', 'web_fetch', 'ask_user_question']) {
       expect(READ_ONLY_TOOL_ALLOWLIST.has(ro)).toBe(true);
     }
-    for (const mut of ['write', 'edit', 'apply_patch', 'str_replace_editor', 'bash', 'pwsh', 'mcp__node_repl__js', 'terminal_open']) {
+    for (const mut of ['write', 'edit', 'apply_patch', 'str_replace_editor', 'bash', 'pwsh', 'mcp__node_repl__js', 'terminal_open', 'working_directory', 'berry_recall']) {
       expect(READ_ONLY_TOOL_ALLOWLIST.has(mut)).toBe(false);
     }
     expect([...PERSISTENT_PTY_TOOLS].sort()).toEqual(['bash-persistent', 'pty_open', 'pty_write', 'terminal_open', 'terminal_send']);

@@ -776,7 +776,7 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     execFileSync('git', ['mv', 'src/a.ts', 'src/b.ts'], { cwd: repo, stdio: 'pipe' });
     expect(await berryCmd.execute({ sessionId: 'sess-w1001', workspaceRoot: repo }, 'pause')).toContain('PAUSED');
     const resumeOut2 = await berryCmd.execute({ sessionId: 'sess-w1001', workspaceRoot: repo }, 'resume');
-    const payload2 = JSON.parse(resumeOut2.slice(resumeOut2.indexOf('\n') + 1)) as { briefing: { restoredPaths: string[] } };
+    const payload2 = JSON.parse(resumeOut2.slice(resumeOut2.indexOf('\n') + 1)) as { briefing: { restoredPaths: string[] }; deletedPaths: string[] };
     expect(existsSync(join(repo, 'src/.env.local'))).toBe(true);
     expect(existsSync(join(repo, 'src/a.ts'))).toBe(true);
     expect(readFileSync(join(repo, 'src/a.ts'), 'utf8')).toBe('export const a = 1;\n');
@@ -784,7 +784,7 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     expect(execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).trim()).toBe('');
     expect(payload2.briefing.restoredPaths).not.toContain('src/.env.local');
     expect(payload2.briefing.restoredPaths).toContain('src/a.ts');
-    expect(payload2.briefing.restoredPaths).toContain('src/b.ts');
+    expect(payload2.deletedPaths).toContain('src/b.ts');
   });
 
   it('W10-04 & W10-05: preserves billed cost across priced attempt -> unpriced message and re-seeds usageBaselines from SQLite on resume', async () => {

@@ -499,12 +499,21 @@ describe('2. Live-PID vs Dead-PID Atomic Lease Takeover & Stale .git/index.lock 
       },
     });
 
-    expect(expiredPlan.clearedLocks).toEqual(['.git/index.lock']);
+    // F-10/F-11：ownerless 锁不再按年龄清除；锁在场时恢复失败关闭（degraded），绝不删除受管文件
+    expect(expiredPlan.clearedLocks).toEqual([]);
     expect(probeAfterExpiry).toEqual([]);
-    expect(existsSync(indexLockPath)).toBe(false);
-    expect(expiredPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-expired-lock-clear\/\d+$/);
-    expect(expiredPlan.restoredPaths).toEqual(['src/service.ts']);
-    expect(expiredPlan.preservedWipPaths).toEqual(['src/wip.ts']);
+    expect(existsSync(indexLockPath)).toBe(true);
+    expect(expiredPlan.degraded).toBe(true);
+    expect(expiredPlan.restoredPaths).toEqual([]);
+    expect(readFileSync(join(repoRoot, 'src/service.ts'), 'utf8')).toBe('export const rev = 999; // crashed edit\n');
+    rmSync(indexLockPath, { force: true });
+    const retryPlan = await recoverCrashNonDestructively({
+      repoRoot, runId: 'run-expired-lock-clear-2', state: 'EXECUTING', activeUnitId: 'U-1',
+      managedPaths: ['src/service.ts'], preRunWipPaths: ['src/wip.ts'],
+    });
+    expect(retryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-expired-lock-clear-2\/\d+-[0-9]+-[a-z0-9]+$/);
+    expect(retryPlan.restoredPaths).toEqual(['src/service.ts']);
+    expect(retryPlan.preservedWipPaths).toEqual(['src/wip.ts']);
     expect(readFileSync(join(repoRoot, 'src/service.ts'), 'utf8')).toBe('export const rev = 1;\n');
     expect(readFileSync(join(repoRoot, 'src/wip.ts'), 'utf8')).toBe('export const draft = 42; // human wip\n');
     expect(gitSync(repoRoot, ['rev-parse', 'HEAD'])).toBe(headSha);
@@ -610,14 +619,12 @@ describe('3. Adversarial Filenames in recoverCrashNonDestructively', () => {
     for (const expectedRestored of [
       '-leading-dash.txt',
       '--double-dash.txt',
-      '--exec-inject.txt',
       'space name.txt',
       'CJK 目录/税率.txt',
-      'broken-link',
-      '-broken-dash-link',
     ]) {
       expect(plan.restoredPaths, `expected ${expectedRestored} in restoredPaths`).toContain(expectedRestored);
     }
+    expect(plan.deletedPaths).toEqual(expect.arrayContaining(['--exec-inject.txt', 'broken-link', '-broken-dash-link']));
 
     // B) Broken symlinks removed via lstatSync
     expect(lstatSync(brokenLink, { throwIfNoEntry: false })).toBeUndefined();
@@ -629,7 +636,7 @@ describe('3. Adversarial Filenames in recoverCrashNonDestructively', () => {
     expect(plan.restoredPaths).not.toContain('escape-parent/outside-secret.txt');
 
     // D) Crash snapshot captured dirty adversarial files prior to restoration (zero option injection on git add)
-    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-adv-filenames\/\d+$/);
+    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-adv-filenames\/\d+-[0-9]+-[a-z0-9]+$/);
     expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:-leading-dash.txt`])).toBe('crashed-dirty-leading-dash');
     expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:--double-dash.txt`])).toBe('crashed-dirty-double-dash');
     expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:space name.txt`])).toBe('crashed-dirty-space-name');
