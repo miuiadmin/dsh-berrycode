@@ -57,6 +57,7 @@ async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn
       if (qc !== 'ok' || uv < 1) return { status: 'tampered', detail: qc !== 'ok' ? `quick_check=${qc ?? 'failed'}` : 'uninitialized schema (user_version=0)' };
     } finally { probe.close(); }
     store = engines.SqliteStateStore.open({ dbPath, readOnly: true });
+    await store.bridgeMovedWorktreeRun(repoRoot);
     return { status: 'ok', value: fn({ engines, repoRoot, store }) };
   } catch (err) { return { status: 'tampered', detail: err instanceof Error ? err.message : String(err) }; }
   finally { store?.close(); }

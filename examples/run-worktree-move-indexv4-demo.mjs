@@ -30,11 +30,12 @@
  *      design, while a downgrade carrying assume-unchanged flags is DETECTED.
  *   2. `git worktree lock` (locked `remove` AND `move` refused) -> unlock ->
  *      `git worktree move` to a new path -> `git worktree repair`. The engine
- *      store is keyed by the OLD path: characterize honestly that the moved
- *      checkout resolves the SAME external state.db, that a fresh compiled CLI
- *      `status` loses sight of the ACTIVE run (real gap, reported), that the
- *      gitdir backpointer is repaired, and that a bound-session rebind recovers
- *      host dispatch at the new path.
+ *      store is initially keyed by the OLD path: characterize honestly that the
+ *      moved checkout resolves the SAME external state.db, that a fresh compiled
+ *      CLI `status` now BRIDGES the move (W89 EXPOSED-2 fix: the stranded runs
+ *      row is re-keyed to the canonical moved path), that the gitdir backpointer
+ *      is repaired, and that a bound-session rebind recovers host dispatch at
+ *      the new path.
  *   3. Manual `.git` file corruption on the moved worktree: the control plane
  *      must catch it PRE-repair (inspectGitHead invalid, snapshot throws,
  *      berry_step fails closed CONTROL_PLANE_TAMPERED; CLI check degrades to
@@ -1118,6 +1119,8 @@ verifyBuiltBundles();
 const { verifyEventHashChain } = await import(pathToFileURL(CORE_ENTRY).href);
 const {
   GitWorkspaceEngine,
+  SqliteStateStore,
+  canonWs,
   execHardenedGit,
   inspectGitHead,
   listDirtyPaths,
@@ -1374,7 +1377,7 @@ try {
   assert.equal(startTms.ok, true, `T2 start failed: ${startTms.text}`);
   assert.ok(startTms.text.includes('Started T2 run'));
   const tmsState = hostTms.getState();
-  const storeOld = tmsState.stores.get(wtOld);
+  let storeOld = tmsState.stores.get(wtOld);
   assert.ok(storeOld, 'Expected the host to open a SqliteStateStore keyed by the OLD worktree path');
   assert.equal(storeOld.dbPath, sharedDbPath, 'Worktree store must resolve the shared external state.db');
   const activeRun = storeOld.getActiveRun(wtOld);
@@ -1463,9 +1466,10 @@ try {
   const dbNew = resolveExternalDbPath(resolve(wtNew, revCommonNew.stdout.trim()), dshHome);
   assert.equal(dbNew.dbPath, sharedDbPath, 'Moved worktree must resolve the SAME external state.db');
   assert.equal(dbNew.repoHash, dbMain.repoHash);
-  // ...but the runs row is keyed by the OLD workspace root, and a FRESH compiled
-  // CLI process cannot bridge the move: findActiveRun's canonWs/safeReal
-  // fallbacks resolve the vanished old path literally -> ACTIVE reads as IDLE.
+  // ...the runs row is initially keyed by the OLD workspace root. The compiled
+  // CLI's worktree-move re-key bridge (W89 EXPOSED-2 fix) re-keys it to the
+  // canonical moved path on first status: vanished old root + kept admin dir +
+  // gitdir backpointer resolving to the SAME git common-dir.
   const dbProbe = new DatabaseSync(sharedDbPath, { readOnly: true });
   let activeRows;
   try {
@@ -1488,15 +1492,30 @@ try {
   assert.ok(cliCheckMoved.stdout.includes('BerryCode check (git): PASS'), cliCheckMoved.stdout);
   const cliStatusMoved = runCompiledCli(['status'], wtNew, dshHome);
   assert.equal(cliStatusMoved.status, 0);
-  assert.ok(cliStatusMoved.stdout.includes('BerryCode status: IDLE (no active run)'), `Expected the moved-path CLI status gap, got: ${cliStatusMoved.stdout}`);
+  assert.ok(
+    cliStatusMoved.stdout.includes(`run=${runId}`) && cliStatusMoved.stdout.includes('state=EXECUTING'),
+    `Expected the moved-path CLI re-key bridge to surface the ACTIVE run, got: ${cliStatusMoved.stdout}`,
+  );
+  // The bridge re-keyed the shared runs row to the canonical moved path. That is an
+  // external write from the host store's perspective: its RAM sentinel is now stale,
+  // so refresh the host handle on the SAME DB before continuing host dispatch.
+  const rekeyProbe = new DatabaseSync(sharedDbPath, { readOnly: true });
+  let rekeyedRoot;
+  try {
+    rekeyedRoot = String(rekeyProbe.prepare('SELECT workspace_root FROM runs WHERE run_id=?').get(runId).workspace_root);
+  } finally {
+    rekeyProbe.close();
+  }
+  assert.equal(rekeyedRoot, canonWs(wtNew), 'CLI bridge must re-key the runs row to the canonical moved path');
+  storeOld.close();
+  storeOld = SqliteStateStore.open({ dbPath: sharedDbPath, workspaceRoot: wtNew });
+  tmsState.stores.set(wtOld, storeOld);
+  assert.equal(storeOld.assertIntegritySentinel().ok, true, 'Refreshed host store sentinel must re-sync to the re-keyed DB');
   // The bound host session (binding still keyed by the OLD path) DOES see the run.
   const hostStatusBound = await hostTms.runCommandHandler('berry', 'status', { sessionId: tmsAgent.sessionId, workspaceRoot: wtNew, agent: tmsAgent });
   assert.equal(hostStatusBound.ok, true);
   assert.ok(hostStatusBound.text.includes(`run=${runId}`), `Bound-session status must see the active run: ${hostStatusBound.text}`);
   assert.ok(hostStatusBound.text.includes('state=EXECUTING'), hostStatusBound.text);
-  exposedBugs.push(
-    'CLI status/findActiveRun cannot bridge `git worktree move`: the runs row keeps the pre-move workspace_root and canonWs/safeReal resolve the vanished old path literally, so a fresh compiled CLI reads an ACTIVE T2 run as IDLE from the moved checkout even though it resolves the SAME external state.db (host bound-session status still sees the run).',
-  );
 
   // Engine snapshot/reconcile across the move: the control-plane digest is
   // move-neutral (admin dir + .git bytes + HEAD + config all unchanged).
@@ -1504,15 +1523,16 @@ try {
   assert.equal(recMove.ok, true, `Cross-move reconcile must pass: ${JSON.stringify(recMove)}`);
   assert.equal(recMove.changedPaths.length, 0, 'Move must not change any worktree file');
   console.log(
-    `State identity : sameStateDb=true repoHash=${dbNew.repoHash} | stores[oldPath]=present stores[newPath]=absent(pre-rebind) | dbRowWorkspaceRoot=oldPath`,
+    `State identity : sameStateDb=true repoHash=${dbNew.repoHash} | stores[oldPath]=present stores[newPath]=absent(pre-rebind) | dbRowWorkspaceRoot=movedPath(CLI-bridge re-key)`,
   );
   console.log(
-    'CLI from moved : check=PASS(zero node:sqlite) | status=IDLE(run invisible: ACTIVE row keyed by old path) | hostBoundStatus=ACTIVE | crossMoveReconcile=PASS(0 changes, digest STABLE)',
+    'CLI from moved : check=PASS(zero node:sqlite) | status=ACTIVE(CLI re-key bridge moved the runs row to the canonical new path) | hostBoundStatus=ACTIVE | crossMoveReconcile=PASS(0 changes, digest STABLE)',
   );
 
   // Recovery: rebind the session to the moved path (clearSessionRun + latch +
-  // stores.set mirrors getStore's same-dbPath aliasing). The DB row keeps the
-  // old root — tools resolve via binding.runId, so dispatch continues cleanly.
+  // stores.set mirrors getStore's same-dbPath aliasing). The DB row was already
+  // re-keyed by the CLI bridge — tools resolve via binding.runId, so dispatch
+  // continues cleanly.
   assert.equal(tmsState.clearSessionRun(tmsAgent.sessionId), true);
   tmsState.stores.set(wtNew, storeOld);
   const rebound = tmsState.latchSessionRun(tmsAgent.sessionId, runId, wtNew, 2);
@@ -1524,9 +1544,9 @@ try {
   assert.equal(hostStatusRebound.ok, true);
   assert.ok(hostStatusRebound.text.includes(`run=${runId}`), `Rebound status must see the run: ${hostStatusRebound.text}`);
   assert.equal(tmsState.stores.get(wtNew).dbPath, sharedDbPath);
-  assert.equal(storeOld.getActiveRun(wtNew), null, 'DB row keeps the pre-move root even after rebind (honest)');
+  assert.equal(storeOld.getActiveRun(wtNew)?.runId, runId, 'CLI bridge re-keyed the DB row to the moved path (rebind sees it directly)');
   console.log(
-    'Rebind recovery: clearSessionRun+latch(newPath)+stores.set | hostStatus=ACTIVE | runWorkspaceRootRow=oldPath (honest)',
+    'Rebind recovery: clearSessionRun+latch(newPath)+stores.set | hostStatus=ACTIVE | runWorkspaceRootRow=movedPath (CLI-bridge re-key)',
   );
 
   // ==========================================================================
@@ -1553,7 +1573,7 @@ try {
   assert.equal(stepCorrupt.ok, false, 'berry_step must fail closed while .git is corrupted');
   assert.equal(stepCorrupt.code, 'CONTROL_PLANE_TAMPERED');
   assert.equal(stepCorrupt.state, 'PAUSED', 'Corruption must trip the breaker -> run PAUSED');
-  assert.equal(storeOld.getActiveRun(wtOld).state, 'PAUSED');
+  assert.equal(storeOld.getActiveRun(wtNew).state, 'PAUSED');
   // Compiled CLI characterization: rev-parse agrees with git that this is no
   // longer a repository, so check degrades to non-git mode (diff-guard blind)
   // and status cannot even locate the shared DB (different repoHash).
@@ -1586,11 +1606,11 @@ try {
   // The corruption probe tripped the breaker (CONTROL_PLANE_TAMPERED -> PAUSED).
   // With the control plane repaired, `/berry resume` must bring the run back to
   // EXECUTING at the MOVED path so Stage 4 can close it out.
-  assert.equal(storeOld.getActiveRun(wtOld).state, 'PAUSED', 'Run must be PAUSED after the corruption breaker');
+  assert.equal(storeOld.getActiveRun(wtNew).state, 'PAUSED', 'Run must be PAUSED after the corruption breaker');
   const resumeTms = await hostTms.runCommandHandler('berry', 'resume', ctxNew);
   assert.equal(resumeTms.ok, true, `/berry resume after repair failed: ${JSON.stringify(resumeTms)}`);
   assert.ok(resumeTms.text.includes('Resumed run'), resumeTms.text);
-  assert.equal(storeOld.getActiveRun(wtOld).state, 'EXECUTING', 'Resume must restore EXECUTING after repair');
+  assert.equal(storeOld.getActiveRun(wtNew).state, 'EXECUTING', 'Resume must restore EXECUTING after repair');
   console.log('Resume         : breaker PAUSED -> /berry resume -> EXECUTING (control plane repaired, moved path)');
 
   // ==========================================================================
@@ -1767,7 +1787,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${mainCommitCount} commits | indexV4+untrackedCache+manyFiles+splitIndex (safe fallback, O(dirty) byte-exact rollback, downgrade probes) | worktree lock/move/repair (same state.db, old-path keying characterized, rebind recovery) | .git corruption caught pre-repair | T2(3-Lang, 0 custom verifiers) | Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+    `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${mainCommitCount} commits | indexV4+untrackedCache+manyFiles+splitIndex (safe fallback, O(dirty) byte-exact rollback, downgrade probes) | worktree lock/move/repair (same state.db, CLI re-key bridge + rebind recovery) | .git corruption caught pre-repair | T2(3-Lang, 0 custom verifiers) | Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
   );
 } finally {
   for (const h of hosts) {

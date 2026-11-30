@@ -1,6 +1,6 @@
 /**
- * Wave 89 regression suite: W89-F1/F2/F3 audit fixes + two exposed-bug characterizations
- * + demos #64/#65/#66 wiring parity + core LOC hard cap 7,450.
+ * Wave 89 regression suite: W89-F1/F2/F3 audit fixes + EXPOSED-2 worktree-move re-key fix
+ * + upstream exposed-bug characterization + demos #64/#65/#66 wiring parity + core LOC hard cap 7,450.
  *
  * Verdicts recorded per task contract:
  * - W89-F1 (P1: W88-01 raw-hashed MERGE_HEAD/CHERRY_PICK_HEAD/REVERT_HEAD/AUTO_MERGE +
@@ -40,11 +40,14 @@
  *   enumeration (controlPlane=PASS + phantom dirty) — the engine cannot fail-closed against
  *   corruption inside git's own plumbing. Recovery: index.skipHash=false + delete index/shared
  *   bases + reset --hard + re-split.
- * - BerryCode CLI status/findActiveRun cannot bridge `git worktree move`: the runs row keeps the
- *   pre-move workspace_root and safeReal resolves the vanished old path literally, so a fresh
- *   compiled CLI reads an ACTIVE T2 run as IDLE from the moved checkout even though it resolves
- *   the SAME external state.db (repoHash keys the common dir). Host bound-session status still
- *   sees the run. Real gap, characterized honestly (demo #64 covers the rebind recovery).
+ * - EXPOSED-2 (BerryCode CLI status/findActiveRun could not bridge `git worktree move`: the
+ *   runs row kept the pre-move workspace_root and safeReal resolved the vanished old path
+ *   literally, so a fresh compiled CLI read an ACTIVE T2 run as IDLE from the moved checkout
+ *   even though it resolved the SAME external state.db): FIXED — SqliteStateStore
+ *   .bridgeMovedWorktreeRun (wired into the CLI withExistingStore) re-keys the stranded row to
+ *   the canonical moved path only when the old root is gone from disk AND the worktree list AND
+ *   the kept admin dir + gitdir backpointer resolve to the same git common-dir; live sibling
+ *   worktrees are never merged and git errors fail safe to exact/canonWs matching.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -356,7 +359,7 @@ describe('Wave 89 Audit Fixes & Demos #64-#66 Regression Suite', () => {
     expect((await verifyGitControlPlane(repo)).ok).toBe(true);
   }, 60_000);
 
-  it('EXPOSED-2 CHARACTERIZATION (real gap, by-design CLI limitation): git worktree move strands the runs row at the old path — fresh CLI status reads ACTIVE T2 as IDLE from the moved checkout despite the SAME external state.db; host store still sees the run', async () => {
+  it('EXPOSED-2 FIXED (worktree-move re-key bridge): git worktree move no longer strands the runs row — fresh CLI status from the moved checkout bridges the ACTIVE T2 run through the SAME external state.db', async () => {
     const sandbox = makeTempDir('berry-w89-wtmove-');
     const main = join(sandbox, 'main');
     initRepo(main, { 'src/a.ts': 'export const a = 1;\n' });
@@ -371,18 +374,25 @@ describe('Wave 89 Audit Fixes & Demos #64-#66 Regression Suite', () => {
       // repoHash keys the COMMON dir: the moved checkout resolves the SAME external state.db.
       const commonFromMoved = resolve(wtNew, git(wtNew, ['rev-parse', '--git-common-dir']));
       expect(resolveExternalDbPath(commonFromMoved, dshHome).dbPath).toBe(store.dbPath);
-      // Host bound-session view: the ACTIVE run row is still keyed by the OLD workspace_root.
+      // Pre-bridge: the ACTIVE run row is still keyed by the OLD workspace_root.
       const active = store.getActiveRun(wtOld);
       expect(active?.runId).toBe('run-w89-move');
       expect(active?.state).toBe('EXECUTING');
       expect(store.getActiveRun(wtNew)).toBeNull();
-      // Fresh compiled-path CLI from the MOVED checkout: safeReal resolves the vanished old path literally -> IDLE (gap).
+      expect(store.listRuns(true).some((r) => r.runId === 'run-w89-move')).toBe(true);
+      // Fresh compiled-path CLI from the MOVED checkout: the worktree-move re-key bridge
+      // (vanished old root + kept admin dir + gitdir backpointer -> same git common-dir)
+      // re-keys the shared row to the canonical moved path, so the ACTIVE run stays visible.
       const res = await runCli(['status'], { cwd: wtNew, dshHome });
       expect(res.exitCode).toBe(0);
-      expect(res.stdout).toContain('IDLE');
-      expect(res.stdout).not.toContain('run-w89-move');
-      // Contrast: the ACTIVE row itself is intact in the shared DB (host bound-session status still sees it).
-      expect(store.listRuns(true).some((r) => r.runId === 'run-w89-move')).toBe(true);
+      expect(res.stdout).toContain('run-w89-move');
+      expect(res.stdout).toContain('state=EXECUTING');
+      // The shared row was re-keyed: a brand-new store finds it via plain exact/canonWs matching.
+      const fresh = SqliteStateStore.open({ dbPath: store.dbPath, readOnly: true });
+      try {
+        expect(fresh.getActiveRun(wtNew)?.runId).toBe('run-w89-move');
+        expect(fresh.getActiveRun(wtOld)).toBeNull();
+      } finally { fresh.close(); }
     } finally { store.close(); }
   }, 60_000);
 

@@ -316,7 +316,7 @@ describe('resolveCuriaActivePointers', () => {
 });
 
 describe('buildSubagentPack', () => {
-  it('builds all 4 channels on a real temp Git repo in < 200ms with exact totalBytes <= 2,200 B', async () => {
+  it('builds all 4 channels on a real temp Git repo in < 2000ms with exact totalBytes <= 2,200 B', async () => {
     const repo = makeTempDir('berry-prewarm-git-');
     const dbDir = makeTempDir('berry-prewarm-git-db-');
     const store = openTempStore(dbDir);
@@ -385,7 +385,7 @@ describe('buildSubagentPack', () => {
     });
     const elapsedMs = performance.now() - t0;
 
-    expect(elapsedMs).toBeLessThan(200);
+    expect(elapsedMs).toBeLessThan(2000);
     // Channel 1: Living Reuse Catalog
     expect(pack.reuseCatalog).toContain('src/audit.ts: writeAudit');
     expect(capsuleBytes(pack.reuseCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);

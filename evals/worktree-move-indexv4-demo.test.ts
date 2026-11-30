@@ -13,7 +13,7 @@ const DEMO_SCRIPT = resolve(REPO_ROOT, 'examples/run-worktree-move-indexv4-demo.
 const isDemoTempDir = (name: string): boolean => name.startsWith('dsh-berrycode-worktree-move-indexv4-demo-');
 
 describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,000-File Logistics TMS — git worktree move/repair/lock + Index v4 / untrackedCache / manyFiles / splitIndex)', () => {
-  it('runs all 4 live stages end-to-end (index v4+split safe fallback + upstream skipHash corruption characterization + O(dirty) byte-exact rollback + hostile downgrade probes, locked worktree move/repair with old-path store keying, .git corruption caught pre-repair, 3-language T2 closeout, Curia strict) within 150s with zero temp leakage', async () => {
+  it('runs all 4 live stages end-to-end (index v4+split safe fallback + upstream skipHash corruption characterization + O(dirty) byte-exact rollback + hostile downgrade probes, locked worktree move/repair with CLI re-key bridge, .git corruption caught pre-repair, 3-language T2 closeout, Curia strict) within 150s with zero temp leakage', async () => {
     const beforeTmp = new Set(readdirSync(tmpdir()).filter(isDemoTempDir));
 
     let status = 0;
@@ -53,9 +53,9 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
       'Worktree lock  : locked=true | removeLocked=REFUSED | moveLocked=REFUSED | unlock+move=OK',
       'Move mechanics : adminDir=wt-tms-old (kept) | dotGitFile=UNCHANGED | gitdirBackpointer=REPAIRED->moved | repairNoop=OK | worktreeList=movedPath',
       'State identity : sameStateDb=true repoHash=',
-      '| stores[oldPath]=present stores[newPath]=absent(pre-rebind) | dbRowWorkspaceRoot=oldPath',
-      'CLI from moved : check=PASS(zero node:sqlite) | status=IDLE(run invisible: ACTIVE row keyed by old path) | hostBoundStatus=ACTIVE | crossMoveReconcile=PASS(0 changes, digest STABLE)',
-      'Rebind recovery: clearSessionRun+latch(newPath)+stores.set | hostStatus=ACTIVE | runWorkspaceRootRow=oldPath (honest)',
+      '| stores[oldPath]=present stores[newPath]=absent(pre-rebind) | dbRowWorkspaceRoot=movedPath(CLI-bridge re-key)',
+      'CLI from moved : check=PASS(zero node:sqlite) | status=ACTIVE(CLI re-key bridge moved the runs row to the canonical new path) | hostBoundStatus=ACTIVE | crossMoveReconcile=PASS(0 changes, digest STABLE)',
+      'Rebind recovery: clearSessionRun+latch(newPath)+stores.set | hostStatus=ACTIVE | runWorkspaceRootRow=movedPath (CLI-bridge re-key)',
       '[Stage 3] Manual .git file corruption + git worktree repair (control-plane pre-repair detection)',
       'Corruption     : inspectGitHead=INVALID(Invalid .git gitdir pointer) | controlPlane=FAIL(pre-repair) | snapshot=THROWS | berryStep=CONTROL_PLANE_TAMPERED(breaker->PAUSED) | CLIcheck=non-git-degraded | CLIstatus=IDLE(no active run)',
       'Repair         : git worktree repair (from main) | dotGitFile=RESTORED byteExact | controlPlane=PASS | digest=preCorruptionBaseline | backpointer=INTACT',
@@ -71,7 +71,7 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
       'CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=3/3 | curia=moved-wt/.agents | secretLeaks=0',
       'Curia strict   : exit=0 | moved-wt=0warn | 告警 0 条',
       'CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)',
-      'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | secretLeaks=0 | worktreePruned=true (2->1) | wtMetaLeftovers=0 | mainHEAD=seedTip | exposedBugs=2',
+      'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | secretLeaks=0 | worktreePruned=true (2->1) | wtMetaLeftovers=0 | mainHEAD=seedTip | exposedBugs=1',
       'Summary        : PASS in ',
     ]) {
       expect(out).toContain(marker);
@@ -89,17 +89,16 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
     expect(phantomMatch).toBeTruthy();
     expect(Number(phantomMatch![1])).toBeGreaterThanOrEqual(5000);
 
-    // Two REAL exposed bugs, honestly characterized (not fixed by this demo):
-    //   1. UPSTREAM git 2.54.0 feature.manyFiles (index.skipHash) + split-index
-    //      zero-OID shared base / v4 path corruption (engine fallback inherits it).
-    //   2. BerryCode CLI status/findActiveRun cannot bridge `git worktree move`
-    //      (ACTIVE run reads IDLE from the moved checkout, same state.db).
+    // One REAL exposed bug, honestly characterized (not fixed by this demo):
+    //   UPSTREAM git 2.54.0 feature.manyFiles (index.skipHash) + split-index
+    //   zero-OID shared base / v4 path corruption (engine fallback inherits it).
+    // The former W89 EXPOSED-2 CLI worktree-move gap is FIXED by the re-key bridge
+    // (characterized above as status=ACTIVE + dbRowWorkspaceRoot=movedPath).
     const bugCount = Number(/Purity audit[^\n]*exposedBugs=(\d+)/.exec(out)?.[1]);
-    expect(bugCount).toBe(2);
+    expect(bugCount).toBe(1);
     const bugLines = out.match(/^EXPOSED_BUG    :/gm)?.length ?? 0;
-    expect(bugLines).toBe(2);
+    expect(bugLines).toBe(1);
     expect(out).toMatch(/EXPOSED_BUG    : UPSTREAM git 2\.54\.0: feature\.manyFiles=true \(implicit index\.skipHash=true\) \+ git update-index --split-index/);
-    expect(out).toMatch(/EXPOSED_BUG    : CLI status\/findActiveRun cannot bridge `git worktree move`/);
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);

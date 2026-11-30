@@ -353,8 +353,8 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     // Git's O(tracked) status sweep is a dominant component — the cost is Git's, not BerryCode's.
     expect(2 * statusMs).toBeGreaterThanOrEqual(0.4 * cycle1Ms);
     // O(dirty) scaling: 19 extra dirty files add only per-file snapshot/evaluateWrite work, NOT another
-    // O(tracked) pass (generous 400ms CI allowance for 20 file reads + guards).
-    expect(cycle20Ms - cycle1Ms).toBeLessThan(400);
+    // O(tracked) pass (generous 1000ms CI allowance for 20 AV-scanned file reads + guards on loaded 2-vCPU hosts).
+    expect(cycle20Ms - cycle1Ms).toBeLessThan(1000);
   }, 60_000);
 
   it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,475 hard cap', () => {

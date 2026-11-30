@@ -771,8 +771,10 @@ try {
   assert.equal(bisectRun.status, 0, `git bisect run failed:\n${bisectRun.stdout}\n${bisectRun.stderr}`);
   assert.ok(bisectRun.stdout.includes(regressionSha.slice(0, 7)) || bisectRun.stdout.includes('first bad commit'), `bisect run must identify the regression commit:\n${bisectRun.stdout}`);
   const bisectLog = gitSync(mainRepo, ['bisect', 'log']);
-  assert.ok(bisectLog.includes('# first bad commit:'), `bisect log must record first bad commit:\n${bisectLog}`);
-  const firstBadLine = bisectLog.split('\n').find((l) => l.includes('# first bad commit:'));
+  // git 版本差异：新版打印 `# first 'bad' commit:`（bad 带引号），旧版打印 `# first bad commit:`——两者都接受。
+  const firstBadRe = /# first '?bad'? commit:/;
+  assert.ok(firstBadRe.test(bisectLog), `bisect log must record first bad commit:\n${bisectLog}`);
+  const firstBadLine = bisectLog.split('\n').find((l) => firstBadRe.test(l));
   assert.ok(firstBadLine.includes(regressionSha), `first bad commit must be commit ${REGRESSION_COMMIT} (${regressionSha}), got: ${firstBadLine}`);
   gitSync(mainRepo, ['bisect', 'reset']);
   assert.equal(existsSync(bisectStatePath), false, 'bisect state must be gone after bisect reset');
