@@ -1390,7 +1390,7 @@ try {
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`,
   );
   console.log(
-    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< 250ms) | memoization=HOLD(warmMain=${cpMainWarmMs.toFixed(1)}ms<first=${cpMainFirstMs.toFixed(1)}ms, warmWt=${cpWtWarmMs.toFixed(1)}ms<first=${cpWtFirstMs.toFixed(1)}ms) | ENOBUFS=0`,
+    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< 250ms) | memoization=HOLD(warmMain=${cpMainWarmMs.toFixed(1)}ms/first=${cpMainFirstMs.toFixed(1)}ms, warmWt=${cpWtWarmMs.toFixed(1)}ms/first=${cpWtFirstMs.toFixed(1)}ms, allowance=25%+25ms) | ENOBUFS=0`,
   );
   console.log(
     `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms | cold=${coldDirtyMs.toFixed(1)}ms | wt=${wtDirtyMs.toFixed(1)}ms (wtCold=${wtDirtyColdMs.toFixed(1)}ms, < 4500ms on 90,000 packed files) | atomicCatFileRollback=PASS (${rollbackMs.toFixed(1)}ms, leftovers=0)`,
