@@ -28,6 +28,9 @@ Long coding sessions with AI agents usually break down in three predictable ways
 Requires **DeepSeek Harness `0.2.x`** and **Node.js `>= 22.19.0`**. Install the prebuilt tarball directly from GitHub Releases—no npm account or local build needed:
 
 ```bash
+# DeepSeek Harness Desktop app (recommended; includes the single-line progress bar)
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.6/dsh-berrycode-0.1.6.tgz
+
 # Web profile (includes the single-line progress bar above the input box)
 dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.6/dsh-berrycode-0.1.6.tgz
 
@@ -35,7 +38,9 @@ dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases
 dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.6/dsh-berrycode-0.1.6.tgz
 ```
 
-Restart DSH (for example `dsh web`), then use these slash commands in chat:
+> For DeepSeek Harness Desktop, launch the app at least once (so `~/.dsh/profiles/desktop` is initialized) with the `dsh` CLI installed, run the `--profile desktop` command above, and **restart DeepSeek Harness Desktop** (or restart `dsh web`).
+
+After restarting, use these slash commands in chat:
 
 - **Start a run**: `/berry <objective>`, `/berry ultracode <objective>` (alias `/ultracode`)
 - **Inspect & report**: `/berry status`, `/berry review`, `/berry export`
@@ -45,6 +50,7 @@ Restart DSH (for example `dsh web`), then use these slash commands in chat:
 To uninstall:
 
 ```bash
+dsh plugin --profile desktop remove dsh-berrycode
 dsh plugin --profile web remove dsh-berrycode
 dsh plugin --profile headless remove dsh-berrycode
 ```

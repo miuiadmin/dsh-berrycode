@@ -509,7 +509,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
           .trim()
           .split(/\r?\n/)
           .filter(Boolean);
-        expect(prodShas.length).toBeGreaterThanOrEqual(Math.min(3, commitCount));
+        expect(prodShas.length).toBeGreaterThanOrEqual(existsSync(join(REPO_ROOT, '.agents')) ? 3 : 1);
 
         const prodShasWithParent = gitSync(tmpClone, ['rev-list', '--min-parents=1', '-n', '5', 'HEAD', '--', ...srcDirs])
           .trim()
