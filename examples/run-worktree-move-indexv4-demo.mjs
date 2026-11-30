@@ -1187,18 +1187,32 @@ try {
   assert.ok(!lsCorrupt.includes(tmsRel), `Corrupted split must lose real paths: ${lsCorrupt.slice(0, 120)}`);
   const cpCorruptIdx = await verifyGitControlPlane(mainRepo);
   assert.equal(cpCorruptIdx.ok, true, 'Engine fallback trusts git plumbing: cp stays PASS on the git-corrupted index');
-  const dirtyCorruptIdx = await listDirtyPaths(mainRepo);
-  const phantomUntracked = dirtyCorruptIdx.filter((d) => d.untracked).length;
-  assert.ok(phantomUntracked >= trackedCount - 16, `Corrupted split must make tracked files phantom-dirty, got ${phantomUntracked}/${dirtyCorruptIdx.length} (tracked=${trackedCount})`);
+  // The same upstream corruption has TWO honest platform outcomes; accept both:
+  //  (a) macOS: git status still exits 0 and enumerates 5,000 phantom untracked paths;
+  //  (b) Linux git 2.54: git aborts with `BUG: wt-status.c:585: multiple renames on
+  //      the same target? how?` -> listDirtyPaths throws GitStatusUnavailableError,
+  //      a governed FIREWALL_BLOCKED outcome (never a raw uncaught throw from dispatch).
+  let corruptStatus;
+  try {
+    const dirtyCorruptIdx = await listDirtyPaths(mainRepo);
+    const phantomUntracked = dirtyCorruptIdx.filter((d) => d.untracked).length;
+    assert.ok(phantomUntracked >= trackedCount - 16, `Corrupted split must make tracked files phantom-dirty, got ${phantomUntracked}/${dirtyCorruptIdx.length} (tracked=${trackedCount})`);
+    corruptStatus = `status=PHANTOM(phantomDirty=${dirtyCorruptIdx.length})`;
+  } catch (err) {
+    assert.equal(err?.code, 'FIREWALL_BLOCKED', `git-status failure must be governed by .code, got ${err?.name ?? typeof err}: ${err?.message ?? err}`);
+    assert.ok(String(err?.message ?? '').includes('git status unavailable'), `governed detail must say git status unavailable: ${err?.message ?? err}`);
+    corruptStatus = 'status=GOVERNED_FAIL_CLOSED(violationCode=FIREWALL_BLOCKED, git status unavailable)';
+  }
   const markCorrupt = gitTry(mainRepo, ['update-index', '--assume-unchanged', dispatchProbeRel]);
   assert.notEqual(markCorrupt.status, 0, 'git cannot even mark flags on the corrupted split');
   assert.ok(markCorrupt.stderr.includes('Unable to mark file'), markCorrupt.stderr);
   exposedBugs.push(
-    'UPSTREAM git 2.54.0: feature.manyFiles=true (implicit index.skipHash=true) + git update-index --split-index writes a zero-trailer shared base (sharedindex.0000...0000) and corrupts v4 path expansion — ls-files loses every real path, git status reports all 5,000 tracked files as phantom-untracked, and git reset --hard SIGABRTs (unpack-trees BUG). BerryCode scanIndexClean falls back safely (v4 version gate + zero-trailer checksum gate) but the fallback inherits git\'s phantom enumeration (controlPlane=PASS + 5,000 phantom dirty): the engine cannot fail-closed against corruption inside git\'s own plumbing. Recovery: index.skipHash=false + delete index/shared bases + reset --hard + re-split.',
+    'UPSTREAM git 2.54.0: feature.manyFiles=true (implicit index.skipHash=true) + git update-index --split-index writes a zero-trailer shared base (sharedindex.0000...0000) and corrupts v4 path expansion — ls-files loses every real path, and git reset --hard SIGABRTs (unpack-trees BUG). git status itself is platform-dependent: macOS enumerates 5,000 phantom-untracked paths, while Linux git 2.54 aborts with `BUG: wt-status.c:585: multiple renames on the same target? how?`. BerryCode scanIndexClean falls back safely (v4 version gate + zero-trailer checksum gate); on Linux the failing status is now a governed FIREWALL_BLOCKED outcome (GitStatusUnavailableError, reconcile never lets it escape) instead of a raw throw. Recovery: index.skipHash=false + delete index/shared bases + reset --hard + re-split.',
   );
   console.log(
-    `manyFiles as-is: sharedindex.0000...0000 (skipHash zero trailer) | ls-files paths=CORRUPTED | controlPlane=PASS(fallback trusts git) | phantomDirty=${dirtyCorruptIdx.length} | flagMark=REFUSED | UPSTREAM-BUG(git 2.54.0)`,
+    `manyFiles as-is: sharedindex.0000...0000 (skipHash zero trailer) | ls-files paths=CORRUPTED | controlPlane=PASS(fallback trusts git) | ${corruptStatus} | flagMark=REFUSED | UPSTREAM-BUG(git 2.54.0)`,
   );
+  if (corruptStatus.includes('GOVERNED_FAIL_CLOSED')) console.log('  governed detail: git status unavailable (FIREWALL_BLOCKED; no raw throw escaped listDirtyPaths)');
 
   // Recovery: override index.skipHash=false, rebuild the index from HEAD (the
   // corrupted names survive a plain merge, and reset --hard SIGABRTs while the

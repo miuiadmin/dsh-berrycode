@@ -4,7 +4,7 @@
  * Casefold & Unicode Normalization Frontier
  * (core.ignorecase + core.precomposeunicode Characterization + Case-Alias Unauthorized Write
  * Rollback + NFC/NFD Canonical-Equivalence Rollback + CJK Path Byte-Exact Rollback +
- * control-plane digest invariance under non-security core.ignorecase flips +
+ * control-plane digest movement under security-relevant core.ignorecase flips +
  * T2 `node --test` RED->GREEN (straße sharp-s casefold expansion) + Locked-Test Protection +
  * Deep CJK-Directory Compiled CLI + Curia Strict + Zero-Pollution Audit).
  *
@@ -580,7 +580,7 @@ try {
   // ==========================================================================
   // Stage 1 — FS Sensitivity Probes + Git Casefold/Normalization Characterization
   // ==========================================================================
-  stage(1, 'FS Sensitivity Probes + Git Casefold/Normalization Characterization + Control-Plane Digest Invariance');
+  stage(1, 'FS Sensitivity Probes + Git Casefold/Normalization Characterization + Control-Plane Digest Movement');
 
   const lsFiles = gitSync(repo, ['ls-files']);
   assert.ok(lsFiles.includes('src/CaseFold.mjs'), 'git must preserve tracked mixed-case path');
@@ -612,7 +612,7 @@ try {
     `FS probes      : caseInsensitive=${caseInsensitive} | normInsensitive=${normInsensitive} | trackedCase=src/CaseFold.mjs | trackedNFC=src/${NFC_CAFE}.mjs | trackedCJK=${CJK_FILE} | forceCaseSensitive=${forceCaseSensitive}`,
   );
   console.log(
-    `Control plane  : verifyGitControlPlane=PASS | ignorecaseFlipDigestInvariant=false (security key: checkout byte-affecting) | repoHash=${dbInfo.repoHash} | clean=true`,
+    `Control plane  : verifyGitControlPlane=PASS | ignorecaseFlipDigest=MOVED (security key: checkout byte-affecting) | repoHash=${dbInfo.repoHash} | clean=true`,
   );
 
   // ==========================================================================
@@ -887,7 +887,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | caseInsensitive=${caseInsensitive}/normInsensitive=${normInsensitive} | case-alias+NFC/NFD+CJK rollback | ignorecaseDigestInvariant | T2 RED->GREEN | 0 custom verifiers | zero repo pollution | proves=casefold and Unicode normalization stay lossless`,
+    `Summary        : PASS in ${elapsedSec}s | caseInsensitive=${caseInsensitive}/normInsensitive=${normInsensitive} | case-alias+NFC/NFD+CJK rollback | ignorecaseDigest=MOVED | T2 RED->GREEN | 0 custom verifiers | zero repo pollution | proves=casefold and Unicode normalization stay lossless`,
   );
 } finally {
   for (const h of hosts) {

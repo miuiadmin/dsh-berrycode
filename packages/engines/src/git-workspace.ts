@@ -8,17 +8,22 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   evaluateWrite, normalizePosixPath,
-  type GitControlPlaneCheck, type GitRecoveryPlan, type PostDispatchReconcileInput,
+  type BerryErrorCode, type GitControlPlaneCheck, type GitRecoveryPlan, type PostDispatchReconcileInput,
   type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort,
 } from '@berrycode/core';
 import { recoverCrashNonDestructively } from './forensics.js';
 import { boundedSet, OID_RE } from './internal.js';
 
-export interface ExecGitOptions { readonly timeoutMs?: number; readonly maxBuffer?: number; readonly env?: NodeJS.ProcessEnv; }
+export interface ExecGitOptions { readonly timeoutMs?: number; readonly maxBuffer?: number; readonly env?: NodeJS.ProcessEnv; /** 写入子进程 stdin（批量 `check-attr --stdin` 等），未提供时保持原行为。 */ readonly input?: string; }
 export interface ExecGitResult { readonly stdout: string; readonly stderr: string; readonly exitCode: number; }
 export interface SafePathResolution { readonly resolvedPath: string; readonly insideRepo: boolean; readonly nestedSubmodule: boolean; }
 export interface DirtyPathEntry { readonly path: string; readonly untracked: boolean; readonly status: string; }
 export interface GitWorkspaceOptions { readonly dshHome?: string; readonly homeDir?: string; readonly maxMirrorBytes?: number; }
+/** W95：git status 自身失败（如 git 2.54 feature.manyFiles/split-index 的 wt-status BUG）→ 失败关闭而非裸抛；宿主按 `.code` 分类。 */
+export class GitStatusUnavailableError extends Error {
+  override readonly name = 'GitStatusUnavailableError'; readonly code: Extract<BerryErrorCode, 'FIREWALL_BLOCKED'> = 'FIREWALL_BLOCKED'; readonly detail: string;
+  constructor(detail: string) { super(`git status unavailable: ${detail}`); this.detail = detail; }
+}
 
 interface FileSnap {
   readonly existed: boolean; readonly isFile: boolean; readonly dev: number; readonly ino: number; readonly nlink: number; readonly mtimeMs: number;
@@ -114,8 +119,7 @@ const MARKER_DIRS = ['sequencer', 'rebase-merge', 'rebase-apply'] as const;
 function markerBaseline(gitDir: string): Map<string, string> { const m = new Map<string, string>();
   for (const f of MARKER_FILES) { const fp = path.join(gitDir, f); try { if (fs.lstatSync(fp).isFile()) m.set(f, sha256(fs.readFileSync(fp))); } catch { /* absent */ } }
   for (const d of MARKER_DIRS) { try { if (fs.lstatSync(path.join(gitDir, d)).isDirectory()) m.set(d, 'D'); } catch { /* absent */ } }
-  return m;
-}
+  return m; }
 
 /** 白名单导向的子进程环境脱敏，并显式剥离凭据/Git 覆盖/动态链接注入变量。 */
 export function sanitizeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -125,8 +129,7 @@ export function sanitizeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.P
     // P2-12：PATH 只保留绝对目录，杜绝仓库内相对目录（. / ./node_modules/.bin）里的 `git` 垫片抢先被执行。
     clean[k] = k === 'PATH' ? v.split(path.delimiter).filter((d) => d && path.isAbsolute(d)).join(path.delimiter) : v;
   }
-  return clean;
-}
+  return clean; }
 
 /** 禁 shell 直调加固 Git，对 diff/show/log 家族自动追加 --no-ext-diff --no-textconv。 */
 export function execHardenedGit(repoRoot: string, args: readonly string[], options: ExecGitOptions = {}): Promise<ExecGitResult> {
@@ -140,10 +143,11 @@ export function execHardenedGit(repoRoot: string, args: readonly string[], optio
     ? [...HARDENED_PREFIX, ...args.slice(0, subIdx + 1), '--no-ext-diff', '--no-textconv', ...args.slice(subIdx + 1)]
     : [...HARDENED_PREFIX, ...args];
   return new Promise((resolve) => {
-    execFile('git', fullArgs, { cwd: repoRoot, env: { ...sanitizeChildEnv(options.env), GIT_ATTR_NOSYSTEM: '1' }, timeout: options.timeoutMs ?? 15_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
+    const child = execFile('git', fullArgs, { cwd: repoRoot, env: { ...sanitizeChildEnv(options.env), GIT_ATTR_NOSYSTEM: '1' }, timeout: options.timeoutMs ?? 15_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
       const code = (err as NodeJS.ErrnoException | null)?.code;
       resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? (err ? err.message : '')), exitCode: err ? (typeof code === 'number' ? code : 1) : 0 });
     });
+    if (options.input !== undefined) { child.stdin?.on('error', () => undefined); child.stdin?.end(options.input); }
   });
 }
 
@@ -166,8 +170,7 @@ function realpathNearest(target: string, base = '/'): { readonly resolved: strin
     } catch { /* 段不存在或不可遍历 */ }
     cur = next;
   }
-  return { resolved: normalizePosixPath(cur), loop: false };
-}
+  return { resolved: normalizePosixPath(cur), loop: false }; }
 const realAbs = (p: string): string => { try { return normalizePosixPath(fs.realpathSync(p).replace(/\\/g, '/')); } catch { return realpathNearest(path.isAbsolute(p) ? p : `${process.cwd()}/${p}`).resolved; } };
 /** 逐段解析 realpath 校验仓内边界（含 `<symlink>/..` 与悬空 symlink 逃逸），并探测嵌套子模块/.git。 */
 export function resolveSafePath(repoRoot: string, targetPath: string): SafePathResolution {
@@ -178,8 +181,7 @@ export function resolveSafePath(repoRoot: string, targetPath: string): SafePathR
     let walk = realRoot;
     for (const seg of resolvedPath.slice(realRoot.length + 1).split('/').filter(Boolean)) { walk = `${walk}/${seg}`; if (fs.existsSync(`${walk}/.git`)) { nestedSubmodule = true; break; } }
   }
-  return { resolvedPath, insideRepo, nestedSubmodule };
-}
+  return { resolvedPath, insideRepo, nestedSubmodule }; }
 function parseSparseCone(gitDir: string, configRaw: Buffer): ((rel: string) => boolean) | undefined {
   const spPath = path.join(gitDir, 'info', 'sparse-checkout');
   try { if (!fs.lstatSync(spPath).isFile()) return undefined; } catch { return undefined; }
@@ -256,8 +258,7 @@ export function inspectGitHead(repoRoot: string, h?: ReturnType<typeof createHas
       break;
     }
   }
-  return { ok: true, gitDir, commonDir, cf, configRaw, headOid };
-}
+  return { ok: true, gitDir, commonDir, cf, configRaw, headOid }; }
 /**
  * 控制面摘要只对安全相关的 Git 配置键取哈希：并发 `git fetch` / `branch --set-upstream-to` / `worktree` 产生的
  * `[branch]` / `[user]` 等噪声不应把只读派发判成 CONTROL_PLANE_TAMPERED；而 hooksPath/fsmonitor/filter/include/
@@ -472,7 +473,7 @@ async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: re
   let [res, gitlinks] = await Promise.all([execHardenedGit(repoRoot, ['-c', 'core.commitGraph=false', '-c', 'core.multiPackIndex=false', '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none']), resolveHeadGitlinks(realRoot)]);
   const fallback = res.exitCode !== 0;
   if (fallback) res = await execHardenedGit(repoRoot, ['-c', 'core.commitGraph=false', '-c', 'core.multiPackIndex=false', '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=dirty']);
-  if (res.exitCode !== 0) throw new Error(`git status failed (${res.exitCode}): ${res.stderr.trim()}`);
+  if (res.exitCode !== 0) throw new GitStatusUnavailableError(`exit ${res.exitCode}: ${res.stderr.trim().replace(/\s+/g, ' ').slice(0, 300)}`);
   const afterSpace = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p === -1) return null; } return s.slice(p + 1); };
   const tokens = res.stdout.split('\0'), out: DirtyPathEntry[] = [], indexEntries = new Map<string, string>(), renames = new Map<string, string>();
   const ignoredWalk = { files: 0, sec: 0, truncated: false }, heavyDirs = new Map<string, string>();
@@ -553,7 +554,9 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const postHead = inspectGitHead(realRoot), postMarkers = postHead.ok ? markerBaseline(postHead.gitDir) : new Map<string, string>();
     const appeared = [...postMarkers.keys()].filter((k) => !mirror.markers.has(k));
     if (appeared.length > 0) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED', detail: `Git control-plane digest changed during dispatch: merge-state markers appeared mid-dispatch (${appeared.join(', ')})` };
-    const { dirty: postList, gitlinks: headGitlinks, indexEntries: postIdx, renames: postRenames, ignoredTruncated: postTruncated, heavyDirs: postHeavy } = await listDirtyInternal(realRoot), postDirty = new Map<string, DirtyPathEntry>(), changed = new Set<string>();
+    let listed: Awaited<ReturnType<typeof listDirtyInternal>>;
+    try { listed = await listDirtyInternal(realRoot); } catch (err) { if ((err as { name?: string }).name !== 'GitStatusUnavailableError' || (err as { code?: string }).code !== 'FIREWALL_BLOCKED') throw err; return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: `git status unavailable: ${(err as GitStatusUnavailableError).detail}` }; }
+    const { dirty: postList, gitlinks: headGitlinks, indexEntries: postIdx, renames: postRenames, ignoredTruncated: postTruncated, heavyDirs: postHeavy } = listed, postDirty = new Map<string, DirtyPathEntry>(), changed = new Set<string>();
     // W87-02：安全敏感忽略文件枚举/哈希超出硬预算（5,000 文件 / 32MB）→ 截断标记失败关闭，绝不无界行走或放行未哈希内容。
     if (mirror.ignoredTruncated || postTruncated) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: `security-ignored walk truncated (fail-closed): exceeded ${MAX_SECURITY_IGNORED_FILES}-file / ${MAX_IGNORED_WALK_BYTES}-byte budget` };
     for (const e of postList) { const rel = toRel(realRoot, e.path); if (!postDirty.has(rel) || !e.untracked) postDirty.set(rel, { ...e, path: rel }); }
@@ -625,15 +628,25 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       try { fs.writeFileSync(tmp, bytes, { mode }); fs.renameSync(tmp, fp); } catch (err) { try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ } throw err; }
     };
     const clearSymAnc = (rel: string, unlink: boolean): boolean => { let cur = realRoot; for (const seg of rel.split('/').slice(0, -1)) { cur = path.join(cur, seg); try { if (!fs.lstatSync(cur).isDirectory()) { if (!unlink) return true; fs.unlinkSync(cur); } } catch { break; } } return false; };
-    // W94-A4：`git checkout` 会应用工作树里（含未跟踪）`.gitattributes` 的 filter/working-tree-encoding/eol/ident/crlf；
-    // 这些文件不在控制面摘要内（摘要只哈希 .git 内控制面）。若工作树属性视图与 HEAD 树视图不一致，回滚字节即被
-    // 未跟踪属性改写，必须失败关闭保留现场。两个视图一致时（含跟踪的 LFS/filter 属性）仍走 git checkout 保持 smudge 语义。
-    const attrsTrusted = async (rel: string): Promise<boolean> => {
-      const q = async (src?: string): Promise<string | null> => { const r = await execHardenedGit(realRoot, ['check-attr', '-z', ...(src ? [`--source=${src}`] : []), 'filter', 'working-tree-encoding', 'text', 'eol', 'ident', 'crlf', '--', rel]); return r.exitCode === 0 ? r.stdout : null; };
-      const [wt, head] = await Promise.all([q(), q('HEAD')]);
-      return wt !== null && head !== null && wt === head;
-    };
     const ordered = [...unauthorized].sort((a, b) => ((postDirty.get(a)?.untracked === true && !mirror.dirty.has(a) && !postIdx.has(a) ? 0 : 1) - (postDirty.get(b)?.untracked === true && !mirror.dirty.has(b) && !postIdx.has(b) ? 0 : 1)) || (a < b ? -1 : a > b ? 1 : 0));
+    // W94-A4/W95-perf：工作树（含未跟踪）`.gitattributes` 的属性会改写 checkout 字节，与 HEAD 树视图不一致即失败关闭；每视图一次批量 `check-attr -z --stdin`（`-z` 同时把 stdin 切为 NUL 分隔，换行路径也能精确传回），三元组按请求顺序解析；任一视图失败/解析异常 → 全部不可信；只喂可能走 checkout 的路径，且仅首次需要时懒执行一次。
+    const ATTR_NAMES = ['filter', 'working-tree-encoding', 'text', 'eol', 'ident', 'crlf'] as const;
+    const attrPaths = ordered.filter((rel) => {
+      if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+      const preSt = mirror.dirty.get(rel)?.entry.status ?? '', postSt = postDirty.get(rel)?.status ?? '';
+      if (mergeState && (UNMERGED_STATUS_RE.test(preSt) || (sequencerBaseline && UNMERGED_STATUS_RE.test(postSt)))) return false;
+      const post = postDirty.get(rel), pre = mirror.dirty.get(rel)?.snap, prot = mirror.protectedStates.get(rel);
+      if (post?.untracked && !mirror.dirty.has(rel) && !postIdx.has(rel)) return false;
+      const rs = pre?.existed && (pre.bytes !== null || pre.linkTarget !== null) ? pre : (prot?.existed && (prot.bytes !== null || prot.linkTarget !== null) && !mirror.dirty.has(rel) ? prot : null);
+      return rs === null && !pre?.skippedTooLarge;
+    });
+    const parseAttrs = (s: string): Map<string, Map<string, string>> | null => { const t = s.split('\0'), m = new Map<string, Map<string, string>>(); let i = 0; for (const p of attrPaths) { const a = new Map<string, string>(); for (const n of ATTR_NAMES) { if (i + 2 >= t.length || t[i] !== p || t[i + 1] !== n) return null; a.set(n, t[i + 2] as string); i += 3; } m.set(p, a); } return m; };
+    let views: { readonly wt: Map<string, Map<string, string>>; readonly head: Map<string, Map<string, string>> } | null | undefined;
+    const attrsTrusted = async (rel: string): Promise<boolean> => {
+      if (views === undefined) { const input = attrPaths.length > 0 ? `${attrPaths.join('\0')}\0` : null, q = async (src?: string): Promise<Map<string, Map<string, string>> | null> => { if (input === null) return new Map(); const r = await execHardenedGit(realRoot, ['check-attr', '-z', '--stdin', ...(src ? [`--source=${src}`] : []), ...ATTR_NAMES], { input, maxBuffer: 64 * 1024 * 1024 }); return r.exitCode === 0 ? parseAttrs(r.stdout) : null; }; const [wt, head] = await Promise.all([q(), q('HEAD')]); views = wt !== null && head !== null ? { wt, head } : null; }
+      const a = views?.wt.get(rel), b = views?.head.get(rel);
+      return a !== undefined && b !== undefined && a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
+    };
     for (const rel of ordered) {
       if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
       const preSt = mirror.dirty.get(rel)?.entry.status ?? '', postSt = postDirty.get(rel)?.status ?? '';

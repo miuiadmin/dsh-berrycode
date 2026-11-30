@@ -14,7 +14,7 @@ const DEMO_SCRIPT = resolve(REPO_ROOT, 'examples/run-casefold-unicode-normalizat
 const isDemoTempDir = (name: string): boolean => name.startsWith('dsh-berrycode-casefold-unicode-demo-');
 
 describe('examples/run-casefold-unicode-normalization-demo.mjs Large-Project Demo #59 (Casefold & Unicode Normalization Frontier + core.ignorecase/precomposeunicode + Case-Alias/NFC-NFD/CJK Rollback + T2)', () => {
-  it('runs all 4 live stages end-to-end (FS probes, digest invariance, case-alias/NFC-NFD/CJK rollback, T2 sharp-s, deep CJK CLI) within 120s with zero temp leakage', async () => {
+  it('runs all 4 live stages end-to-end (FS probes, digest movement, case-alias/NFC-NFD/CJK rollback, T2 sharp-s, deep CJK CLI) within 120s with zero temp leakage', async () => {
     const beforeTmp = new Set(readdirSync(tmpdir()).filter(isDemoTempDir));
 
     let status = 0;
@@ -39,10 +39,10 @@ describe('examples/run-casefold-unicode-normalization-demo.mjs Large-Project Dem
     expect(status, `Demo stderr:\n${err}\nDemo stdout:\n${out}`).toBe(0);
     for (const marker of [
       'Large-Project Demo #59: Casefold & Unicode Normalization Frontier (core.ignorecase + core.precomposeunicode + case-alias/NFC-NFD/CJK rollback)',
-      '[Stage 1] FS Sensitivity Probes + Git Casefold/Normalization Characterization + Control-Plane Digest Invariance',
+      '[Stage 1] FS Sensitivity Probes + Git Casefold/Normalization Characterization + Control-Plane Digest Movement',
       'FS probes      : caseInsensitive=',
       '| trackedCase=src/CaseFold.mjs | trackedNFC=src/café.mjs | trackedCJK=src/计费/税率.mjs',
-      'Control plane  : verifyGitControlPlane=PASS | ignorecaseFlipDigestInvariant=false (security key: checkout byte-affecting) | repoHash=',
+      'Control plane  : verifyGitControlPlane=PASS | ignorecaseFlipDigest=MOVED (security key: checkout byte-affecting) | repoHash=',
       '[Stage 2] Case-Alias + NFC/NFD Canonical-Equivalence + CJK Unauthorized Write Byte-Exact Rollback',
       'Case-alias     : ',
       '| CJK=ROLLED_BACK(byte-exact) | leftovers=0',
@@ -57,7 +57,7 @@ describe('examples/run-casefold-unicode-normalization-demo.mjs Large-Project Dem
       'Curia strict   : exit=0 | repo=0warn | 告警 0 条',
       'Purity audit   : sqliteInRepo=0 | HEAD=UNTOUCHED | trackedCase+NFC preserved | exposedBugs=0',
       'Summary        : PASS in ',
-      '| case-alias+NFC/NFD+CJK rollback | ignorecaseDigestInvariant | T2 RED->GREEN | 0 custom verifiers | zero repo pollution',
+      '| case-alias+NFC/NFD+CJK rollback | ignorecaseDigest=MOVED | T2 RED->GREEN | 0 custom verifiers | zero repo pollution',
     ]) {
       expect(out).toContain(marker);
     }

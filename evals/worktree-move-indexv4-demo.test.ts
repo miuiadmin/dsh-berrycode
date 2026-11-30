@@ -41,7 +41,7 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
       'files / 25 commits via fast-import',
       '[Stage 1] Index v4 + core.untrackedCache + feature.manyFiles + splitIndex (scanIndexClean safe fallback, O(dirty) byte-exact rollback, hostile mid-dispatch downgrade)',
       'Index baseline : v2 fastPath=true',
-      'manyFiles as-is: sharedindex.0000...0000 (skipHash zero trailer) | ls-files paths=CORRUPTED | controlPlane=PASS(fallback trusts git) | phantomDirty=',
+      'manyFiles as-is: sharedindex.0000...0000 (skipHash zero trailer) | ls-files paths=CORRUPTED | controlPlane=PASS(fallback trusts git) | status=',
       '| flagMark=REFUSED | UPSTREAM-BUG(git 2.54.0)',
       'v4+untrackedCache: ver=4 UNTR=present link=present (skipHash=false recovery) | fastPath=false(version-gate, safe ls-files fallback) | controlPlane=PASS | dirty=0',
       'skipHash trailer: v2 zero-trailer fastPath=false(checksum gate, safe fallback) | controlPlane=PASS | restored skipHash=false',
@@ -83,11 +83,16 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
     expect(Number(seedMatch![1])).toBeGreaterThanOrEqual(5000);
     expect(Number(seedMatch![2])).toBe(25);
 
-    // The verbatim manyFiles+split combination must expose the upstream git
-    // skipHash corruption at full scale (phantom dirty >= 5,000 tracked files).
-    const phantomMatch = /phantomDirty=(\d+)/.exec(out);
-    expect(phantomMatch).toBeTruthy();
-    expect(Number(phantomMatch![1])).toBeGreaterThanOrEqual(5000);
+    // The verbatim manyFiles+split combination must expose the upstream git bug
+    // at full scale, in one of its two honest platform outcomes:
+    //   (a) macOS: git status exits 0 and enumerates >= 5,000 phantom untracked;
+    //   (b) Linux git 2.54: git aborts (wt-status BUG) and the engine fails closed
+    //       with a governed FIREWALL_BLOCKED "git status unavailable" outcome.
+    const phantomMatch = /status=PHANTOM\(phantomDirty=(\d+)\)/.exec(out);
+    const governedMatch = /status=GOVERNED_FAIL_CLOSED\(violationCode=FIREWALL_BLOCKED, git status unavailable\)/.exec(out);
+    expect(phantomMatch || governedMatch, 'expected one honest upstream-bug outcome (phantom enumeration OR governed fail-closed)').toBeTruthy();
+    if (phantomMatch) expect(Number(phantomMatch[1])).toBeGreaterThanOrEqual(5000);
+    expect(out).toContain('| flagMark=REFUSED | UPSTREAM-BUG(git 2.54.0)');
 
     // One REAL exposed bug, honestly characterized (not fixed by this demo):
     //   UPSTREAM git 2.54.0 feature.manyFiles (index.skipHash) + split-index
