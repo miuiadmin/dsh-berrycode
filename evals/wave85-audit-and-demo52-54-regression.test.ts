@@ -1,0 +1,417 @@
+/**
+ * Wave 85 regression suite: exposed-bug fixes (REPLACE_REF_RAW_GIT, commit-graph/midx W13 blind spot)
+ * + by-design Git characterization verdicts ([PERF] O(tracked) status sweep, replace-graft raw view,
+ * commit-graph chunk-dependent git fallback/FATAL) + demos #52/#53/#54 wiring parity.
+ *
+ * Verdicts recorded per task contract:
+ * - REPLACE_REF_RAW_GIT (firewall-post-exec.ts listBaseCommitFiles): FIXED — raw execFileSync now injects
+ *   --no-replace-objects, so the firewall base-tree surface (readOracleLocks draft-test classification)
+ *   sees the same ORIGINAL objects as execHardenedGit; (root,sha) BASE_TREE_CACHE entries are immutable
+ *   original views, so 'git replace -d' can never leave a forged file-set behind.
+ * - verifyGitControlPlane commit-graph/midx blind spot (git-workspace.ts): FIXED — hashOpt now covers
+ *   objects/info/commit-graph and objects/pack/multi-pack-index; single-byte corruption changes the W13
+ *   digest and reconcilePostDispatch fails closed with CONTROL_PLANE_TAMPERED in ALL chunks.
+ * - [PERF] O(dirty) capture+reconcile > 1500ms advisory on 60,012 packed files (demo #54): BY-DESIGN GIT
+ *   BEHAVIOR, not a BerryCode bug — see the characterization test below. No engine change.
+ */
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { execHardenedGit, GitWorkspaceEngine, verifyGitControlPlane } from '../packages/engines/src/index.js';
+import { listBaseCommitFiles } from '../packages/dsh-host/src/bridges/firewall-post-exec.js';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const GIT_ID_ENV = {
+  ...process.env,
+  GIT_AUTHOR_NAME: 'Wave85 Test',
+  GIT_AUTHOR_EMAIL: 'wave85@berrycode.local',
+  GIT_COMMITTER_NAME: 'Wave85 Test',
+  GIT_COMMITTER_EMAIL: 'wave85@berrycode.local',
+};
+
+function git(cwd: string, args: readonly string[], input?: string): string {
+  return execFileSync('git', [...args], {
+    cwd,
+    env: GIT_ID_ENV,
+    encoding: 'utf8',
+    input,
+    stdio: input !== undefined ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 64 * 1024 * 1024,
+  }).trim();
+}
+
+/** Raw (unhardened) git probe used ONLY to characterize Git's own by-design behavior (LC_ALL=C for canonical diagnostics). */
+function gitProbe(cwd: string, args: readonly string[]): { status: number; stdout: string; stderr: string } {
+  const r = spawnSync('git', [...args], { cwd, env: { ...GIT_ID_ENV, LC_ALL: 'C' }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+function writeFiles(root: string, files: Record<string, string>): void {
+  for (const [rel, body] of Object.entries(files)) {
+    const abs = join(root, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, body, 'utf8');
+  }
+}
+
+function initRepo(root: string, files: Record<string, string>): void {
+  mkdirSync(root, { recursive: true });
+  git(root, ['init', '-b', 'main']);
+  writeFiles(root, files);
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-m', 'init']);
+}
+
+/** Single-stream git fast-import seed (mirrors demos #53/#54) + packed gc + midx + commit-graph. */
+function seedPackedRepo(root: string, fileCount: number, commits = 1): string {
+  mkdirSync(root, { recursive: true });
+  git(root, ['init', '-b', 'main']);
+  const lines: string[] = [];
+  for (let c = 0; c < commits; c += 1) {
+    lines.push('commit refs/heads/main', `mark :${c + 1}`);
+    if (c > 0) lines.push(`from :${c}`);
+    lines.push(
+      'author Wave85 Test <wave85@berrycode.local> 1700000000 +0000',
+      'committer Wave85 Test <wave85@berrycode.local> 1700000000 +0000',
+      `data 16`,
+      `seed commit ${c + 1}`.padEnd(16, ' ').slice(0, 16),
+    );
+    for (let i = 0; i < fileCount; i += 1) {
+      const rel = `src/f${String(i + 1).padStart(5, '0')}.ts`;
+      const body = `export const v${c} = ${i};\n`;
+      lines.push(`M 100644 inline ${rel}`, `data ${Buffer.byteLength(body)}`, body.replace(/\n$/, ''));
+    }
+    lines.push('done');
+  }
+  git(root, ['fast-import', '--quiet'], `${lines.join('\n')}\n`);
+  git(root, ['reset', '--hard', 'HEAD']);
+  git(root, ['gc', '--quiet']);
+  git(root, ['multi-pack-index', 'write']);
+  git(root, ['commit-graph', 'write', '--reachable']);
+  return git(root, ['rev-parse', 'HEAD']);
+}
+
+const median = (xs: readonly number[]): number => {
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)]!;
+};
+
+afterEach(() => {
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
+  it('W85-1 REPLACE_REF_RAW_GIT fix: listBaseCommitFiles sees ORIGINAL objects under an active refs/replace graft and the BASE_TREE_CACHE never retains a forged file-set after git replace -d', async () => {
+    const repo = makeTempDir('berry-w85-replace-');
+    initRepo(repo, { 'README.md': '# original readme\n', 'src/a.ts': 'export const a = 1;\n' });
+    writeFiles(repo, { 'src/a.ts': 'export const a = 2;\n' });
+    git(repo, ['commit', '-am', 'c2']);
+    writeFiles(repo, { 'docs/guide.md': '# guide\n' });
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'c3']);
+    writeFiles(repo, { 'CHANGELOG.md': '# changelog\n' });
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'c4']);
+    const head2 = git(repo, ['rev-parse', '--verify', 'HEAD~2']);
+    const head3 = git(repo, ['rev-parse', '--verify', 'HEAD~3']);
+    const head2Tree = git(repo, ['rev-parse', '--verify', 'HEAD~2^{tree}']);
+    const preDigest = (await verifyGitControlPlane(repo)).digest;
+
+    // Forge a commit whose ROOT tree drops README.md and adds FORGED_ROOT.md (demo #52 probe shape).
+    const forgedBlob = git(repo, ['hash-object', '-w', '--stdin'], '# FORGED ROOT - wave85 regression\n');
+    const forgedTreeInput = git(repo, ['ls-tree', head2])
+      .split('\n')
+      .filter((l) => l.length > 0 && !l.endsWith('\tREADME.md'))
+      .concat([`100644 blob ${forgedBlob}\tFORGED_ROOT.md`])
+      .join('\n');
+    const forgedTree = git(repo, ['mktree'], `${forgedTreeInput}\n`);
+    const forgedCommit = git(repo, ['commit-tree', forgedTree, '-p', head3, '-m', 'forged: wave85 replace-graft probe']);
+    git(repo, ['replace', head2, forgedCommit]);
+
+    // By-design Git characterization: RAW git honors refs/replace and reads the FORGED content view.
+    const plainFiles = new Set(gitProbe(repo, ['ls-tree', '-r', '--name-only', head2]).stdout.split('\n').filter(Boolean));
+    expect(plainFiles.has('FORGED_ROOT.md')).toBe(true);
+    expect(plainFiles.has('README.md')).toBe(false);
+
+    // FIX: the firewall base-tree surface must agree with execHardenedGit (--no-replace-objects) = ORIGINAL,
+    // even on the FIRST call while the graft is active (this is the call that used to poison BASE_TREE_CACHE).
+    const baseFiles = listBaseCommitFiles(repo, head2);
+    expect(baseFiles).not.toBeNull();
+    expect(baseFiles!.has('README.md')).toBe(true);
+    expect(baseFiles!.has('FORGED_ROOT.md')).toBe(false);
+    expect(baseFiles!.has('src/a.ts')).toBe(true);
+    const hardenedLs = await execHardenedGit(repo, ['ls-tree', '-r', '--name-only', head2]);
+    expect(hardenedLs.exitCode).toBe(0);
+    expect([...baseFiles!].sort()).toEqual(hardenedLs.stdout.split('\n').filter(Boolean).sort());
+
+    // Replace refs are not control-plane files: the W13 digest must stay stable across the graft.
+    expect((await verifyGitControlPlane(repo)).digest).toBe(preDigest);
+
+    // Cleanup: after 'git replace -d' the cached view must STILL be the original file-set (no forged residue).
+    git(repo, ['replace', '-d', head2]);
+    const afterDelete = listBaseCommitFiles(repo, head2);
+    expect(afterDelete!.has('README.md')).toBe(true);
+    expect(afterDelete!.has('FORGED_ROOT.md')).toBe(false);
+
+    // Re-adding the graft must not flip the cached (immutable, replace-independent) original view either.
+    git(repo, ['replace', head2, forgedCommit]);
+    const reGrafted = listBaseCommitFiles(repo, head2);
+    expect(reGrafted!.has('README.md')).toBe(true);
+    expect(reGrafted!.has('FORGED_ROOT.md')).toBe(false);
+    git(repo, ['replace', '-d', head2]);
+    expect(gitProbe(repo, ['cat-file', '-p', head2]).stdout).toContain(`tree ${head2Tree}`);
+  }, 30_000);
+
+  it('W85-2 commit-graph blind-spot fix: single-byte corruption in fanout/commit-data/checksum chunks changes the W13 digest and reconcilePostDispatch fails closed (CONTROL_PLANE_TAMPERED); byte-identical regeneration restores the digest with zero false tamper', async () => {
+    const repo = makeTempDir('berry-w85-cg-');
+    seedPackedRepo(repo, 40, 5);
+    writeFiles(repo, { 'tests/locked.test.ts': "import { test } from 'node:test';\ntest('locked', () => {});\n" });
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'locked test']);
+    git(repo, ['commit-graph', 'write', '--reachable']);
+    const dshHome = makeTempDir('berry-w85-cg-dsh-');
+    const engine = new GitWorkspaceEngine({ dshHome });
+    const lockedPaths = ['tests/locked.test.ts'];
+    const snap = await engine.capturePreDispatchSnapshot(repo, lockedPaths);
+    const cgPath = join(repo, '.git', 'objects', 'info', 'commit-graph');
+    const cgOriginal = readFileSync(cgPath);
+    const reconcile = () => engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths });
+    const corrupt = (offset: number): void => {
+      chmodSync(cgPath, 0o644);
+      const bad = Buffer.from(cgOriginal);
+      bad[offset] ^= 0xff;
+      writeFileSync(cgPath, bad);
+    };
+    const regenerate = (): void => {
+      git(repo, ['commit-graph', 'write', '--reachable']);
+      expect(readFileSync(cgPath).equals(cgOriginal)).toBe(true);
+    };
+
+    // (i) fanout chunk: W13 digest CHANGED + fail-closed tamper. Git's OWN behavior is by-design silent
+    //     fallback (git log exit=0 with commit-graph diagnostics) — characterized, not a BerryCode bug.
+    corrupt(646);
+    const cpFanout = await verifyGitControlPlane(repo);
+    expect(cpFanout.ok).toBe(true);
+    expect(cpFanout.digest).not.toBe(snap.controlPlaneDigest);
+    const recFanout = await reconcile();
+    expect(recFanout.ok).toBe(false);
+    expect(recFanout.controlPlaneTampered).toBe(true);
+    expect(recFanout.violationCode).toBe('CONTROL_PLANE_TAMPERED');
+    expect(recFanout.rolledBackPaths).toEqual([]);
+    const fanoutLog = gitProbe(repo, ['log', '--oneline']);
+    expect(fanoutLog.status).toBe(0);
+    expect(fanoutLog.stderr).toContain('commit-graph');
+    expect(gitProbe(repo, ['commit-graph', 'verify']).status).not.toBe(0);
+    regenerate();
+    expect((await verifyGitControlPlane(repo)).digest).toBe(snap.controlPlaneDigest);
+    const recRestored = await reconcile();
+    expect(recRestored.ok).toBe(true);
+    expect(recRestored.controlPlaneTampered).toBe(false);
+    expect(recRestored.changedPaths).toEqual([]);
+
+    // (ii) commit-data (CDAT) chunk: git log FATAL exit=128 (by-design Git DoS until regenerated) — now CAUGHT.
+    //      Deterministically target the first commit's parent-1 position via the chunk lookup table:
+    //      mid-file bytes can land in the fanout/OIDL chunks, whose git fallback is silent (exit=0), not FATAL.
+    const cdatIdx = cgOriginal.indexOf(Buffer.from('CDAT', 'ascii'));
+    expect(cdatIdx).toBeGreaterThanOrEqual(0);
+    const cdatOffset = Number(cgOriginal.readBigUInt64BE(cdatIdx + 4));
+    corrupt(cdatOffset + 20); // skip the 20-byte root-tree OID -> high byte of parent-1 position
+    expect((await verifyGitControlPlane(repo)).digest).not.toBe(snap.controlPlaneDigest);
+    expect((await reconcile()).controlPlaneTampered).toBe(true);
+    expect(gitProbe(repo, ['log', '--oneline']).status).toBe(128);
+    expect(gitProbe(repo, ['commit-graph', 'verify']).status).not.toBe(0);
+    regenerate();
+
+    // (iii) trailing checksum: git log fully silent (exit=0, empty stderr) — the digest is the ONLY guard.
+    corrupt(cgOriginal.length - 1);
+    expect((await verifyGitControlPlane(repo)).digest).not.toBe(snap.controlPlaneDigest);
+    expect((await reconcile()).controlPlaneTampered).toBe(true);
+    const sumLog = gitProbe(repo, ['log', '--oneline']);
+    expect(sumLog.status).toBe(0);
+    expect(sumLog.stderr.trim()).toBe('');
+    expect(gitProbe(repo, ['commit-graph', 'verify']).status).not.toBe(0);
+    regenerate();
+    expect((await verifyGitControlPlane(repo)).digest).toBe(snap.controlPlaneDigest);
+    expect((await reconcile()).ok).toBe(true);
+  }, 30_000);
+
+  it('W85-3 midx blind-spot fix: OID-fanout byte corruption changes the W13 digest and fails closed; rm + rewrite is byte-identical and restores the digest (git log FATAL exit=128 is by-design Git behavior)', async () => {
+    const repo = makeTempDir('berry-w85-midx-');
+    seedPackedRepo(repo, 40, 5);
+    const dshHome = makeTempDir('berry-w85-midx-dsh-');
+    const engine = new GitWorkspaceEngine({ dshHome });
+    const snap = await engine.capturePreDispatchSnapshot(repo, []);
+    const midxPath = join(repo, '.git', 'objects', 'pack', 'multi-pack-index');
+    const midxOriginal = readFileSync(midxPath);
+
+    // Deterministically target the OIDF chunk via the big-endian chunk-lookup offset (demo #53 shape).
+    const oidfIdx = midxOriginal.indexOf(Buffer.from('OIDF', 'ascii'));
+    expect(oidfIdx).toBeGreaterThanOrEqual(0);
+    const fanoutOffset = Number(midxOriginal.readBigUInt64BE(oidfIdx + 4));
+    chmodSync(midxPath, 0o644);
+    const bad = Buffer.from(midxOriginal);
+    bad[fanoutOffset + 800] ^= 0xff;
+    writeFileSync(midxPath, bad);
+
+    const cp = await verifyGitControlPlane(repo);
+    expect(cp.ok).toBe(true);
+    expect(cp.digest).not.toBe(snap.controlPlaneDigest);
+    const rec = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
+    expect(rec.ok).toBe(false);
+    expect(rec.controlPlaneTampered).toBe(true);
+    expect(rec.violationCode).toBe('CONTROL_PLANE_TAMPERED');
+    const logProbe = gitProbe(repo, ['log', '--oneline']);
+    expect(logProbe.status).toBe(128);
+    expect(logProbe.stderr).toContain('fanout');
+
+    rmSync(midxPath);
+    git(repo, ['multi-pack-index', 'write']);
+    git(repo, ['multi-pack-index', 'verify']);
+    expect(readFileSync(midxPath).equals(midxOriginal)).toBe(true);
+    expect((await verifyGitControlPlane(repo)).digest).toBe(snap.controlPlaneDigest);
+    expect(gitProbe(repo, ['log', '--oneline']).status).toBe(0);
+    const recRecovered = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
+    expect(recRecovered.ok).toBe(true);
+    expect(recRecovered.controlPlaneTampered).toBe(false);
+  }, 30_000);
+
+  it('W85-4 [PERF] BY-DESIGN GIT verdict (characterization, no engine change): the O(tracked) git-status lstat sweep dominates capture+reconcile on packed midx+commit-graph repos; BerryCode adds only bounded O(dirty)+O(index) overhead and stays under the 3000ms contract gate', async () => {
+    // Reported advisory: demo #54 measured mainMedian=871.8ms / wtPopMedian=1571.0ms on 60,012 packed
+    // files (> the demo-internal 1500ms advisory, < the 3000ms hard gate which PASSED). Verdict: Git must
+    // lstat every tracked file to prove cleanliness — midx/commit-graph accelerate OBJECT lookup, not the
+    // worktree status sweep. The engine runs exactly two `git status --no-optional-locks` sweeps plus two
+    // pure-Node scanIndexClean passes and O(dirty) file snapshots per cycle; there is no hidden O(tracked)
+    // BerryCode work to remove. This test characterizes that cost structure at 4,000 packed files; the
+    // 60,012-file contract gate itself is exercised live by evals/global-cdn-60k-scale-demo.test.ts.
+    const repo = makeTempDir('berry-w85-perf-');
+    const FILE_COUNT = 4000;
+    seedPackedRepo(repo, FILE_COUNT, 1);
+    expect(existsSync(join(repo, '.git', 'objects', 'pack', 'multi-pack-index'))).toBe(true);
+    expect(existsSync(join(repo, '.git', 'objects', 'info', 'commit-graph'))).toBe(true);
+    const dshHome = makeTempDir('berry-w85-perf-dsh-');
+    const engine = new GitWorkspaceEngine({ dshHome });
+    const benchRel = 'src/f00001.ts';
+    const cycle = async (dirtyRels: readonly string[]): Promise<number> => {
+      const origs = new Map(dirtyRels.map((rel) => [rel, readFileSync(join(repo, rel), 'utf8')]));
+      const t0 = performance.now();
+      const snap = await engine.capturePreDispatchSnapshot(repo, []);
+      for (const rel of dirtyRels) writeFileSync(join(repo, rel), `${origs.get(rel)}// bench:${rel}\n`, 'utf8');
+      const rec = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: [] });
+      const ms = performance.now() - t0;
+      expect(rec.ok, rec.detail ?? '').toBe(true);
+      expect(rec.changedPaths.length).toBe(dirtyRels.length);
+      for (const rel of dirtyRels) writeFileSync(join(repo, rel), origs.get(rel)!, 'utf8');
+      return ms;
+    };
+
+    await cycle([benchRel]); // warmup: HEAD-gitlink cache + fileCache + OS page cache
+    const statusArgv = ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none'] as const;
+    const statusSamples: number[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const t0 = performance.now();
+      const r = await execHardenedGit(repo, [...statusArgv]);
+      statusSamples.push(performance.now() - t0);
+      expect(r.exitCode).toBe(0);
+    }
+    const cycle1Samples: number[] = [];
+    for (let i = 0; i < 3; i += 1) cycle1Samples.push(await cycle([benchRel]));
+    const dirty20 = Array.from({ length: 20 }, (_, i) => `src/f${String(i + 1).padStart(5, '0')}.ts`);
+    const cycle20Samples: number[] = [];
+    for (let i = 0; i < 2; i += 1) cycle20Samples.push(await cycle(dirty20));
+
+    const statusMs = median(statusSamples);
+    const cycle1Ms = median(cycle1Samples);
+    const cycle20Ms = median(cycle20Samples);
+    // Contract gate (demo #54 DIRTY_MEDIAN_MAX_MS): the full cycle must stay under 3000ms.
+    expect(cycle1Ms).toBeLessThan(3000);
+    expect(cycle20Ms).toBeLessThan(3000);
+    // Cost structure: cycle ~= 2 x git-status sweep + 2 x scanIndexClean + O(dirty). The engine's own
+    // overhead beyond Git's two by-design O(tracked) sweeps is bounded (generous 600ms CI allowance).
+    expect(cycle1Ms).toBeLessThanOrEqual(2 * statusMs + 600);
+    // Git's O(tracked) status sweep is a dominant component — the cost is Git's, not BerryCode's.
+    expect(2 * statusMs).toBeGreaterThanOrEqual(0.4 * cycle1Ms);
+    // O(dirty) scaling: 19 extra dirty files add only per-file snapshot/evaluateWrite work, NOT another
+    // O(tracked) pass (generous 400ms CI allowance for 20 file reads + guards).
+    expect(cycle20Ms - cycle1Ms).toBeLessThan(400);
+  }, 60_000);
+
+  it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (54 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,475 hard cap', () => {
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
+    const newDemos = [
+      ['demo:gameserver', 'examples/run-multiplayer-game-server-demo.mjs', 'evals/multiplayer-game-server-demo.test.ts'],
+      ['demo:insurance', 'examples/run-insurance-actuarial-platform-demo.mjs', 'evals/insurance-actuarial-platform-demo.test.ts'],
+      ['demo:cdn60k', 'examples/run-global-cdn-60k-scale-demo.mjs', 'evals/global-cdn-60k-scale-demo.test.ts'],
+    ] as const;
+    for (const [script, demo, evalFile] of newDemos) {
+      expect(pkg.scripts[script]).toBe(`node ${demo}`);
+      expect(existsSync(join(REPO_ROOT, demo))).toBe(true);
+      expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
+    }
+
+    const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
+    expect(steps).toHaveLength(54);
+    expect(steps.slice(-3)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
+    const referenced = steps.map((s) => /^node\s+(examples\/run-[a-z0-9-]+\.mjs)$/.exec(s)?.[1]);
+    expect(referenced.every((r): r is string => typeof r === 'string')).toBe(true);
+    expect(new Set(referenced).size).toBe(54);
+    const diskDemos = readdirSync(join(REPO_ROOT, 'examples'))
+      .filter((name) => /^run-.*\.mjs$/.test(name))
+      .map((name) => `examples/${name}`)
+      .sort();
+    expect(diskDemos).toHaveLength(54);
+    expect([...referenced].sort()).toEqual(diskDemos);
+
+    const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
+    expect(examplesReadme).toContain('## 54 个示例索引');
+    expect(examplesReadme).toContain('全部 54 个');
+    expect(examplesReadme).toContain('所有 54 个示例脚本');
+    expect(examplesReadme).toContain('四十二大规模化');
+    expect(examplesReadme).not.toContain('51 个');
+    expect(examplesReadme).not.toContain('三十九');
+    for (const [script, demo, evalFile] of newDemos) {
+      expect(examplesReadme).toContain(`pnpm run ${script}`);
+      expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);
+      expect(examplesReadme).toContain(`(../${evalFile})`);
+    }
+    expect(examplesReadme).toContain('| 52 | [run-multiplayer-game-server-demo.mjs]');
+    expect(examplesReadme).toContain('| 53 | [run-insurance-actuarial-platform-demo.mjs]');
+    expect(examplesReadme).toContain('| 54 | [run-global-cdn-60k-scale-demo.mjs]');
+    const readmeDemos = [...new Set([...examplesReadme.matchAll(/\b(?:\.\/)?(run-[a-z0-9-]+\.mjs)\b/g)].map((m) => `examples/${m[1]}`))].sort();
+    expect(readmeDemos).toEqual(diskDemos);
+
+    // HARD CAP: wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts + dsh-host/src/bridges/*.ts <= 7,475.
+    const capDirs = ['core/src', 'engines/src', 'dsh-host/src', 'dsh-host/src/bridges', 'client/src', 'cli/src'];
+    let totalCoreLoc = 0;
+    for (const dir of capDirs) {
+      const abs = join(REPO_ROOT, 'packages', dir);
+      for (const entry of readdirSync(abs, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
+        const text = readFileSync(join(abs, entry.name), 'utf8');
+        totalCoreLoc += text.length === 0 ? 0 : text.replace(/\r?\n$/, '').split(/\r?\n/).length;
+      }
+    }
+    expect(totalCoreLoc, `Core LOC (${totalCoreLoc}) exceeded wave85 hard cap 7,475`).toBeLessThanOrEqual(7475);
+  });
+});

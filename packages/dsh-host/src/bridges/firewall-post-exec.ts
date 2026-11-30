@@ -51,7 +51,8 @@ export function listBaseCommitFiles(repoRoot: string, baseCommitSha: string | nu
   if (BASE_TREE_CACHE.has(key)) return BASE_TREE_CACHE.get(key) ?? null;
   let files: ReadonlySet<string> | null = null;
   try {
-    const out = execFileSync('git', ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', baseCommitSha], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 });
+    // --no-replace-objects 与 execHardenedGit 的对象视图对齐：refs/replace 嫁接不得改变基线树；对象不可变 ⇒ (root,sha) 缓存恒为原始视图。
+    const out = execFileSync('git', ['--no-replace-objects', '-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', baseCommitSha], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 });
     files = new Set(out.split(/\r?\n/).map((l) => normalizePosixPath(l.trim())).filter(Boolean));
   } catch { files = null; }
   if (BASE_TREE_CACHE.size >= 64) BASE_TREE_CACHE.delete(BASE_TREE_CACHE.keys().next().value!);

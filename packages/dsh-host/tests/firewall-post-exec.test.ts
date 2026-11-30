@@ -495,7 +495,7 @@ describe('unconditional tools/execute around-dispatch O(dirty) reconciliation', 
     const res = await wrapToolExecution(
       { token: 'tok-git-cp', name: 'bash', arguments: { command: 'git config core.hooksPath /tmp/evil' }, sessionId, cwd: repoRoot },
       async () => {
-        fs.appendFileSync(gitConfig, '\n# tampered\n');
+        fs.appendFileSync(gitConfig, '\n[core]\n\thooksPath = /tmp/evil-hooks\n');
         return { isError: false, content: 'ok' };
       },
       deps,
@@ -563,7 +563,7 @@ describe('unconditional tools/execute around-dispatch O(dirty) reconciliation', 
     const cpRes = await wrapToolExecution(
       { token: 'tok-err-cp', name: 'bash', arguments: { command: 'tamper-git && exit 1' }, sessionId, cwd: repoRoot },
       async () => {
-        fs.appendFileSync(gitConfig, '\n# tampered\n');
+        fs.appendFileSync(gitConfig, '\n[core]\n\thooksPath = /tmp/evil-hooks\n');
         return { isError: true, content: 'git command exited 1' };
       },
       deps,

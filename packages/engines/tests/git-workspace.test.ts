@@ -576,6 +576,47 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     }
   });
 
+  it('R1-CP-1: ignores benign [branch]/[user] config churn but still detects hooksPath tamper', async () => {
+    const repo = initRepo();
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, []);
+    gitSync(repo, ['config', '--local', 'branch.main.remote', 'origin']);
+    gitSync(repo, ['config', '--local', 'branch.main.merge', 'refs/heads/main']);
+    gitSync(repo, ['config', '--local', 'user.name', 'Concurrent Session']);
+    const benign = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
+    expect(benign).toMatchObject({ ok: true, controlPlaneTampered: false });
+
+    const snap2 = await engine.capturePreDispatchSnapshot(repo, []);
+    gitSync(repo, ['config', '--local', 'core.hooksPath', '/tmp/evil-hooks']);
+    const evil = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap2, forbiddenGlobs: [], lockedPaths: [] });
+    expect(evil).toMatchObject({ ok: false, controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED' });
+  });
+
+  it('R1-CP-2: skips tool-internal ignored cache dirs but keeps .env content detection', async () => {
+    const repo = initRepo({ '.gitignore': '.cache/\n.env\n' });
+    fs.mkdirSync(path.join(repo, '.cache'), { recursive: true });
+    for (let i = 0; i < 100; i += 1) fs.writeFileSync(path.join(repo, '.cache', `chunk${i}.bin`), 'x');
+    fs.writeFileSync(path.join(repo, '.env'), 'SECRET=1\n');
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, []);
+    expect(snap.dirtyPaths.some((p) => p.startsWith('.cache/'))).toBe(false);
+    expect(snap.dirtyPaths).toContain('.env');
+    fs.writeFileSync(path.join(repo, '.env'), 'SECRET=2\n');
+    const res = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
+    expect(res.changedPaths).toContain('.env');
+  });
+
+  it('R1-CP-3: caps ignored-directory walk at MAX_IGNORED_WALK_FILES', async () => {
+    const repo = initRepo({ '.gitignore': 'vendor/\n' });
+    fs.mkdirSync(path.join(repo, 'vendor'), { recursive: true });
+    for (let i = 0; i < 5_050; i += 1) fs.writeFileSync(path.join(repo, 'vendor', `f${String(i).padStart(5, '0')}.txt`), 'x');
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, []);
+    const walked = snap.dirtyPaths.filter((p) => p.startsWith('vendor/'));
+    expect(walked.length).toBeGreaterThan(0);
+    expect(walked.length).toBeLessThanOrEqual(5_000);
+  });
+
   it('R2-05: catches & rolls back .gitignore-d dist/evil.js and protected node_modules/.bin/vitest tamper', async () => {
     const repo = initRepo({ '.gitignore': 'node_modules/\ndist/\n', 'src/allowed.ts': 'export const a = 1;\n' });
     fs.mkdirSync(path.join(repo, 'dist'), { recursive: true });
