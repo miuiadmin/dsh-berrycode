@@ -28,7 +28,7 @@ interface FileSnap {
 interface SnapshotMirror {
   readonly dirty: ReadonlyMap<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>;
   readonly protectedStates: ReadonlyMap<string, FileSnap>;
-  readonly indexEntries: ReadonlyMap<string, string>;
+  readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string>;
 }
 
 const DEFAULT_MAX_MIRROR_BYTES = 10 * 1024 * 1024;
@@ -247,21 +247,21 @@ async function resolveHeadGitlinks(realRoot: string): Promise<ReadonlyMap<string
 }
 
 /** 零写 .git/objects 枚举当前脏路径（status --porcelain=v2 -z --ignored=matching）。 */
-async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: readonly DirtyPathEntry[]; readonly gitlinks: ReadonlySet<string>; readonly indexEntries: ReadonlyMap<string, string> }> {
+async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: readonly DirtyPathEntry[]; readonly gitlinks: ReadonlySet<string>; readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string> }> {
   const realRoot = realAbs(repoRoot);
   let [res, gitlinks] = await Promise.all([execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none']), resolveHeadGitlinks(realRoot)]);
   const fallback = res.exitCode !== 0;
   if (fallback) res = await execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=dirty']);
   if (res.exitCode !== 0) throw new Error(`git status failed (${res.exitCode}): ${res.stderr.trim()}`);
   const afterSpace = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p === -1) return null; } return s.slice(p + 1); };
-  const tokens = res.stdout.split('\0'), out: DirtyPathEntry[] = [], indexEntries = new Map<string, string>();
+  const tokens = res.stdout.split('\0'), out: DirtyPathEntry[] = [], indexEntries = new Map<string, string>(), renames = new Map<string, string>();
   const walkIgnored = (relDir: string): void => { try { for (const e of fs.readdirSync(path.join(repoRoot, relDir), { withFileTypes: true })) { if (e.name === 'node_modules' || e.name === '.git') continue; const rel = `${relDir}${e.name}`; if (e.isDirectory()) walkIgnored(`${rel}/`); else out.push({ path: rel, untracked: true, status: '!' }); } } catch { /* ignore */ } };
   for (let i = 0; i < tokens.length; i += 1) {
     const rec = tokens[i]; if (!rec) continue;
     if (rec.startsWith('? ')) out.push({ path: rec.slice(2), untracked: true, status: '?' });
     else if (rec.startsWith('! ')) { const p = rec.slice(2); if (!IGNORED_CACHE_RE.test(p)) { if (p.endsWith('/')) walkIgnored(p); else out.push({ path: p, untracked: true, status: '!' }); } }
     else if (rec.startsWith('1 ')) { const p = afterSpace(rec, 8); if (p !== null) { const st = rec.slice(2, 4); out.push({ path: p, untracked: false, status: st }); if (st[0] !== '.') { const f = rec.split(' '); indexEntries.set(normalizePosixPath(p), `${f[4]},${f[7]}`); } } }
-    else if (rec.startsWith('2 ')) { const dest = afterSpace(rec, 9), orig = tokens[++i]; if (dest !== null) { const st = rec.slice(2, 4); out.push({ path: dest, untracked: false, status: st }); if (st[0] !== '.') { const f = rec.split(' '); indexEntries.set(normalizePosixPath(dest), `${f[4]},${f[7]}`); } if (orig && orig !== dest) out.push({ path: orig, untracked: false, status: 'R_ORIG' }); } }
+    else if (rec.startsWith('2 ')) { const dest = afterSpace(rec, 9), orig = tokens[++i]; if (dest !== null) { const st = rec.slice(2, 4); out.push({ path: dest, untracked: false, status: st }); if (st[0] !== '.') { const f = rec.split(' '); indexEntries.set(normalizePosixPath(dest), `${f[4]},${f[7]}`); } if (orig && orig !== dest) { out.push({ path: orig, untracked: false, status: 'R_ORIG' }); if (st[0] === 'R') { const oNorm = normalizePosixPath(orig); indexEntries.set(oNorm, '000000,0000000000000000000000000000000000000000'); renames.set(oNorm, normalizePosixPath(dest)); } } } }
     else if (rec.startsWith('u ')) { const p = afterSpace(rec, 10); if (p !== null) out.push({ path: p, untracked: false, status: rec.slice(2, 4) }); }
   }
   if (gitlinks.size > 0) {
@@ -282,7 +282,7 @@ async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: re
       if (dirty) out.push({ path: sp, untracked: false, status: '.M' });
     }
   }
-  return { dirty: out, gitlinks: new Set(gitlinks.keys()), indexEntries };
+  return { dirty: out, gitlinks: new Set(gitlinks.keys()), indexEntries, renames };
 }
 export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPathEntry[]> { return (await listDirtyInternal(repoRoot)).dirty; }
 
@@ -311,8 +311,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const protectedStates = new Map<string, FileSnap>(), dirty = new Map<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>();
     for (const raw of protectedPaths) { const rel = toRel(realRoot, raw); protectedStates.set(rel, this.snapFile(realRoot, rel, false)); }
     const preInfo = await listDirtyInternal(realRoot);
-    for (const e of preInfo.dirty) { const rel = toRel(realRoot, e.path); dirty.set(rel, { entry: { ...e, path: rel }, snap: this.snapFile(realRoot, rel, true) }); }
-    const mirrorId = randomUUID(); this.mirrors.set(mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries });
+    for (const e of preInfo.dirty) { const rel = toRel(realRoot, e.path); if (!dirty.has(rel) || !e.untracked) dirty.set(rel, { entry: { ...e, path: rel }, snap: this.snapFile(realRoot, rel, true) }); }
+    const mirrorId = randomUUID(); this.mirrors.set(mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries, renames: preInfo.renames });
     if (this.mirrors.size > MAX_STORED_MIRRORS) { const first = this.mirrors.keys().next().value; if (first) this.mirrors.delete(first); }
     return { repoRoot: realRoot, capturedAt: Date.now(), controlPlaneDigest: cp.digest, dirtyPaths: [...dirty.keys()], protectedPaths: [...protectedStates.keys()], mirrorId };
   }
@@ -321,8 +321,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     if (!postCp.ok || postCp.digest !== input.snapshot.controlPlaneDigest) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED', detail: postCp.ok ? 'Git control-plane digest changed during dispatch' : postCp.detail };
     const mirror = this.mirrors.get(input.snapshot.mirrorId);
     if (!mirror) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: 'Pre-dispatch mirror missing/evicted' };
-    const { dirty: postList, gitlinks: headGitlinks, indexEntries: postIdx } = await listDirtyInternal(realRoot), postDirty = new Map<string, DirtyPathEntry>(), changed = new Set<string>();
-    for (const e of postList) { const rel = toRel(realRoot, e.path); postDirty.set(rel, { ...e, path: rel }); }
+    const { dirty: postList, gitlinks: headGitlinks, indexEntries: postIdx, renames: postRenames } = await listDirtyInternal(realRoot), postDirty = new Map<string, DirtyPathEntry>(), changed = new Set<string>();
+    for (const e of postList) { const rel = toRel(realRoot, e.path); if (!postDirty.has(rel) || !e.untracked) postDirty.set(rel, { ...e, path: rel }); }
     for (const [rel, e] of postDirty) {
       const pre = mirror.dirty.get(rel); if (!pre) { changed.add(rel); continue; }
       const cur = this.snapFile(realRoot, rel, false);
@@ -355,6 +355,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       });
       if (!fw.ok) { unauthorized.add(rel); details.push(...fw.violations.map((v) => `${v.code}(${rel}): ${v.detail}`)); }
     }
+    for (const [orig, dest] of postRenames) if (unauthorized.has(orig) && !unauthorized.has(dest) && mirror.renames.get(orig) !== dest) { unauthorized.add(dest); details.push(`R2_RENAME_DEST(${orig} -> ${dest})`); }
     const changedPaths = [...changed].sort();
     if (unauthorized.size === 0) return { ok: true, changedPaths, rolledBackPaths: [], controlPlaneTampered: false };
     const rb = await this.rollbackUnauthorized(realRoot, unauthorized, postDirty, mirror, postIdx);
@@ -377,14 +378,14 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       try { fs.writeFileSync(tmp, bytes, { mode }); fs.renameSync(tmp, fp); } catch (err) { try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ } throw err; }
     };
     const clearSymAnc = (rel: string, unlink: boolean): boolean => { let cur = realRoot; for (const seg of rel.split('/').slice(0, -1)) { cur = path.join(cur, seg); try { if (!fs.lstatSync(cur).isDirectory()) { if (!unlink) return true; fs.unlinkSync(cur); } } catch { break; } } return false; };
-    const ordered = [...unauthorized].sort((a, b) => ((postDirty.get(a)?.untracked === true && !mirror.dirty.has(a) ? 0 : 1) - (postDirty.get(b)?.untracked === true && !mirror.dirty.has(b) ? 0 : 1)) || (a < b ? -1 : a > b ? 1 : 0));
+    const ordered = [...unauthorized].sort((a, b) => ((postDirty.get(a)?.untracked === true && !mirror.dirty.has(a) && !postIdx.has(a) ? 0 : 1) - (postDirty.get(b)?.untracked === true && !mirror.dirty.has(b) && !postIdx.has(b) ? 0 : 1)) || (a < b ? -1 : a > b ? 1 : 0));
     for (const rel of ordered) {
       if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
       let ok = true;
       try {
         const fullPath = path.join(realRoot, rel), post = postDirty.get(rel), preDirty = mirror.dirty.get(rel)?.snap, preProt = mirror.protectedStates.get(rel), staged = Boolean(post && !post.untracked && post.status[0] !== '.');
         const restoreSnap = preDirty?.existed && (preDirty.bytes !== null || preDirty.linkTarget !== null) ? preDirty : (preProt?.existed && (preProt.bytes !== null || preProt.linkTarget !== null) && !mirror.dirty.has(rel) ? preProt : null);
-        if (post?.untracked && !mirror.dirty.has(rel)) { if (!clearSymAnc(rel, false)) fs.rmSync(fullPath, { recursive: true, force: true }); }
+        if (post?.untracked && !mirror.dirty.has(rel) && !postIdx.has(rel)) { if (!clearSymAnc(rel, false)) fs.rmSync(fullPath, { recursive: true, force: true }); }
         else if (restoreSnap) {
           if (!(await restoreIdx(rel, mirror.indexEntries.get(rel), postIdx.get(rel), staged))) ok = false;
           clearSymAnc(rel, true);

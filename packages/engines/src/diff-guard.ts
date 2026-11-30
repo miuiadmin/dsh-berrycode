@@ -11,13 +11,13 @@ export type DiffGuardRuleId =
 
 interface DiffLine { readonly line: number; readonly text: string; }
 interface StrippedLine extends DiffLine { readonly code: string; readonly comments: readonly string[]; }
-interface ParsedFileDiff { path: string; readonly added: DiffLine[]; readonly removed: DiffLine[]; }
+interface ParsedFileDiff { path: string; oldPath?: string; readonly added: DiffLine[]; readonly removed: DiffLine[]; }
 interface PatternRule { readonly re: RegExp; readonly label: string; }
 
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests)\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|rs|py)$/i;
 const DEFAULT_SECURITY_PATH_RE = /(?:^|[/._-])(auth[nz]?|oauth2?|authentication|authorization|crypto(?:graphy)?|payments?|migrations?|firewalls?|fsm|guards?|permissions?|polic(?:y|ies))(?:[/._-]|$)/i;
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
-const DIFF_GIT_RE = /^diff --git (?:"?a\/.+?"?) (?:"?b\/(.+?)"?)$/;
+const DIFF_GIT_RE = /^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/;
 
 const SINGLE_EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{[\s;]*\}|^\s*except(?:\s*|\s+[^\s:#][^:#]*):\s*(?:pass|\.\.\.)\s*$/;
 const CATCH_WITH_COMMENT_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\/\*[\s*]*[^\s*/](?:[^*]|\*(?!\/))*\*\/\s*\}/;
@@ -156,14 +156,18 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
     if (!entry) { entry = { path, added: [], removed: [] }; byPath.set(path, entry); }
     return entry;
   };
-  let current: ParsedFileDiff | null = null, inHunk = false, hasDiffGit = false, oldLine = 0, newLine = 0, oldRemaining = 0, newRemaining = 0;
+  let current: ParsedFileDiff | null = null, pendingOld: string | undefined, inHunk = false, hasDiffGit = false, oldLine = 0, newLine = 0, oldRemaining = 0, newRemaining = 0;
   for (const line of diffText.split(/\r?\n/)) {
     const diffMatch = DIFF_GIT_RE.exec(line);
-    if (diffMatch) { current = getOrCreate(diffMatch[1]!); inHunk = false; hasDiffGit = true; oldLine = newLine = oldRemaining = newRemaining = 0; continue; }
-    if ((!inHunk || (oldRemaining <= 0 && newRemaining <= 0)) && (line.startsWith('--- ') || line.startsWith('+++ '))) {
-      const raw = line.slice(4);
-      if (line.startsWith('+++ ')) { if (raw !== '/dev/null') current = getOrCreate(raw); } else if (!hasDiffGit) current = raw !== '/dev/null' ? getOrCreate(raw) : null;
-      inHunk = false; continue;
+    if (diffMatch) { current = getOrCreate(diffMatch[2]!); const prev = cleanDiffPath(diffMatch[1]!); if (prev && prev !== current.path) current.oldPath = prev; pendingOld = undefined; inHunk = false; hasDiffGit = true; oldLine = newLine = oldRemaining = newRemaining = 0; continue; }
+    if (!inHunk || (oldRemaining <= 0 && newRemaining <= 0)) {
+      if (current && (line.startsWith('rename from ') || line.startsWith('copy from '))) { const prev = cleanDiffPath(line.slice(line.indexOf('from ') + 5)); if (prev && prev !== current.path) current.oldPath = prev; continue; }
+      if (line.startsWith('--- ') || line.startsWith('+++ ')) {
+        const raw = line.slice(4);
+        if (line.startsWith('+++ ')) { if (raw !== '/dev/null') { current = getOrCreate(raw); if (pendingOld && pendingOld !== current.path) current.oldPath = pendingOld; } pendingOld = undefined; }
+        else { pendingOld = raw !== '/dev/null' ? cleanDiffPath(raw) : undefined; if (!hasDiffGit) current = pendingOld ? getOrCreate(pendingOld) : null; }
+        inHunk = false; continue;
+      }
     }
     const hunkMatch = HUNK_HEADER_RE.exec(line);
     if (hunkMatch) { inHunk = true; hasDiffGit = false; oldLine = Number(hunkMatch[1]); oldRemaining = Number(hunkMatch[2] ?? 1); newLine = Number(hunkMatch[3]); newRemaining = Number(hunkMatch[4] ?? 1); continue; }
@@ -223,10 +227,12 @@ function checkTypeSuppression(path: string, added: readonly StrippedLine[], find
   }
 }
 
-function checkSecurityGuardRegression(path: string, added: readonly StrippedLine[], removed: readonly StrippedLine[], globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
-  const camel = path.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2');
-  const isCritical = globs?.length ? globs.some((g) => globMatches(g, path)) : !isTestFile(path) && (DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(camel.replace(/([A-Z])((?:OAuth|OAUTH)2?(?=[/._-]|$)|[A-Z][a-z])/g, '$1/$2').replace(/([A-Z])(OAUTH)(?=[/._-]|$)/g, '$1/$2')));
-  if (!isCritical) return;
+const isSecurityCriticalPath = (p: string, globs: readonly string[] | undefined): boolean => {
+  const camel = p.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2');
+  return globs?.length ? globs.some((g) => globMatches(g, p)) : !isTestFile(p) && (DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(camel.replace(/([A-Z])((?:OAuth|OAUTH)2?(?=[/._-]|$)|[A-Z][a-z])/g, '$1/$2').replace(/([A-Z])(OAUTH)(?=[/._-]|$)/g, '$1/$2')));
+};
+function checkSecurityGuardRegression(path: string, oldPath: string | undefined, added: readonly StrippedLine[], removed: readonly StrippedLine[], globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
+  if (!isSecurityCriticalPath(path, globs) && !(oldPath && isSecurityCriticalPath(oldPath, globs))) return;
   const removedGuards = removed.filter((e) => isGuardCode(e.code));
   if (removedGuards.length && !added.some((e) => isGuardCode(e.code))) {
     pushError(findings, 'SECURITY_GUARD_REGRESSION', path, `Security-critical path removed ${removedGuards.length} guard/validation check(s) with 0 added.`, removedGuards.find((e) => e.line > 0)?.line);
@@ -241,7 +247,7 @@ export function runDiffGuard(input: DiffGuardInput): DiffGuardReport {
     const testFile = isTestFile(file.path), added = stripDiffLines(file.added, file.path), removed = stripDiffLines(file.removed, file.path);
     checkEmptyCatch(file.path, added, findings);
     checkTypeSuppression(file.path, added, findings);
-    checkSecurityGuardRegression(file.path, added, removed, input.securityCriticalGlobs, findings);
+    checkSecurityGuardRegression(file.path, file.oldPath, added, removed, input.securityCriticalGlobs, findings);
     for (const entry of added) {
       const secret = matchRule(entry.text, SECRET_RULES);
       if (secret) pushError(findings, 'SECRET_EXPOSURE', file.path, `Detected added ${secret.label}.`, entry.line);

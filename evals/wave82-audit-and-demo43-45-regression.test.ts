@@ -190,16 +190,18 @@ describe('Wave 82 Audit Fixes & Demos #43-#45 Bug Regressions', () => {
     symlinkSync(TSC_BIN, join(repo, 'node_modules/.bin/tsc'));
     initGitRepo(repo);
 
-    // detectNativeAnalyzers picks `-b --force` for JSONC tsconfig with references, `-p --noEmit` for leaf without references
-    const billingSpecs = detectNativeAnalyzers(repo, ['packages/billing/src/index.ts']);
-    expect(billingSpecs.find((s) => s.name === 'tsc')?.args).toEqual(['-b', '--force', 'packages/billing/tsconfig.json']);
+    // detectNativeAnalyzers picks in-memory VFS SolutionBuilder (`node -e ... -- <cfg>`) for JSONC tsconfig with references, `-p --noEmit` for leaf without references
+    const billingSpec = detectNativeAnalyzers(repo, ['packages/billing/src/index.ts']).find((s) => s.name === 'tsc');
+    expect(billingSpec?.command).toBe('node');
+    expect(billingSpec?.args.slice(-2)).toEqual(['--', 'packages/billing/tsconfig.json']);
     const coreSpecs = detectNativeAnalyzers(repo, ['packages/core/src/index.ts']);
     expect(coreSpecs.find((s) => s.name === 'tsc')?.args).toEqual(['-p', 'packages/core/tsconfig.json', '--noEmit']);
 
-    // 1) Unbuilt composite refs pass cleanly (no TS6305!)
+    // 1) Unbuilt composite refs pass cleanly (no TS6305!) with ZERO files emitted to disk
     const unbuilt = await runNativeAnalyzers(repo, ['packages/billing/src/index.ts']);
     expect(unbuilt.ok).toBe(true);
     expect(unbuilt.findings).toEqual([]);
+    expect(git(repo, ['status', '--porcelain'])).toBe('');
 
     // 2) Upstream composite return-type change caught without manual `tsc -b` (no stale .d.ts blind spot!)
     writeFileSync(join(repo, 'packages/core/src/index.ts'), 'export function fee(n: number): string { return String(n * 2); }\n', 'utf8');
@@ -207,13 +209,15 @@ describe('Wave 82 Audit Fixes & Demos #43-#45 Bug Regressions', () => {
     expect(stale.ok).toBe(false);
     expect(stale.findings.some((f) => f.analyzer === 'tsc' && f.message.includes('TS2322'))).toBe(true);
 
-    // Restore core and verify root solution tsconfig.json uses `-b --force` and catches TS2322 even under same-ms mtime
+    // Restore core and verify root solution tsconfig.json uses in-memory VFS SolutionBuilder and catches TS2322 even under same-ms mtime
     writeFileSync(join(repo, 'packages/core/src/index.ts'), 'export function fee(n: number): number { return n * 2; }\n', 'utf8');
     writeFileSync(join(repo, 'tsconfig.json'), JSON.stringify({
       files: [],
       references: [{ path: './packages/core' }, { path: './packages/billing' }],
     }, null, 2), 'utf8');
-    expect(detectNativeAnalyzers(repo, ['packages/billing/src/index.ts']).find((s) => s.name === 'tsc')?.args).toEqual(['-b', '--force']);
+    const rootSolSpec = detectNativeAnalyzers(repo, ['packages/billing/src/index.ts']).find((s) => s.name === 'tsc');
+    expect(rootSolSpec?.command).toBe('node');
+    expect(rootSolSpec?.args.slice(-2)).toEqual(['--', 'tsconfig.json']);
     writeFileSync(join(repo, 'packages/billing/src/index.ts'), 'import { fee } from "@acme/core";\nexport const total: string = fee(10);\n', 'utf8');
     const solution = await runNativeAnalyzers(repo, ['packages/billing/src/index.ts']);
     expect(solution.ok).toBe(false);

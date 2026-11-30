@@ -112,12 +112,25 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
     if (logicalInside) { const lRel = normPath(relative(absRoot, logicalAbs)); if (!(lRel in hashes)) hashes[lRel] = sha; }
     if (traverse && !visited.has(real)) { visited.add(real); queue.push(real); }
   };
+  const seenTs = new Set<string>(), followTs = (absCfg: string): void => {
+    const real = safeReal(toLogical(absCfg, rawRoot, absRoot)); if (seenTs.has(real) || !isInsideRoot(real, absRoot) || !isFile(real)) return;
+    seenTs.add(real);
+    try {
+      const j = JSON.parse(readFileSync(real, 'utf8').replace(/^\uFEFF/, '').replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m) => (m[0] === '"' ? m : '')).replace(/,\s*([}\]])/g, '$1')) as { extends?: unknown };
+      for (const ext of typeof j.extends === 'string' ? [j.extends] : Array.isArray(j.extends) ? j.extends.filter((x): x is string => typeof x === 'string') : []) {
+        if (!ext.startsWith('.')) continue;
+        const base = resolve(dirname(real), ext), hit = [base, `${base}.json`, join(base, 'tsconfig.json')].find((c) => isFile(c) || isSym(c));
+        if (hit) { record(hit, false); followTs(hit); }
+      }
+    } catch { /* ignore */ }
+  };
   const scanDir = (dir: string): void => {
     const realDir = safeReal(dir); if (!existsSync(dir) || (realDir !== absRoot && !isInsideRoot(realDir, absRoot))) return;
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       if (!(e.isFile() || e.isSymbolicLink()) || !ROOT_CONFIG_RE.test(e.name)) continue;
       const full = join(dir, e.name); const isRunnerCfg = /^(?:vitest|jest)\.config\.[cm]?[jt]s$/.test(e.name);
       record(full, isRunnerCfg);
+      if (/^tsconfig(?:\.[^.]+)?\.json$/i.test(e.name)) followTs(full);
       if (!isRunnerCfg || !isFile(full) || !isInsideRoot(safeReal(full), absRoot)) continue;
       for (const m of readFileSync(full, 'utf8').matchAll(SETUP_FIELD_RE)) for (const q of (m[1] ?? '').matchAll(/['"]([^'"]+)['"]/g)) {
         const raw = q[1] ?? ''; if (!raw || raw.startsWith('@') || raw.includes('*')) continue;

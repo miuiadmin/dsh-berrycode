@@ -7,7 +7,7 @@ import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 
 import { join, resolve } from 'node:path';
 import {
   computeDownstreamBlocked, computeInvariants, globMatches, lockPlanGaps, normalizePosixPath, reduceFailureRung, sha256Hex,
-  shouldRecordRedReceipt, transitionRun,
+  shouldRecordRedReceipt, transitionRun, truncateUtf8,
   type AssessVerdict, type BerryErrorCode, type FailureCategory, type InPlaceOracleInput, type InvariantEvidence,
   type LedgerNote, type OracleExecutionReceipt, type OracleKind, type OracleRecord,
   type PauseReason, type ReqKind, type RequirementRecord, type RunRecord, type RunSnapshot,
@@ -248,7 +248,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
       for (const [idx, d] of receipt.autoResolvedDecisions.entries()) {
         const topic = asStr(d.topic); const decision = asStr(d.decision); const evidence = asStr(d.evidence);
         if (!topic && !decision) continue;
-        store.upsertLedgerNote(binding.workspaceRoot, { noteId: `ruling-${sha256Hex(`${run.runId}:${idx}:${topic}:${decision}`).slice(0, 12)}`, kind: 'ruling_precedent', scopePath: evidence.split(':')[0]?.trim() || '.', title: topic || decision, summary: `${decision}${evidence ? ` (evidence: ${evidence})` : ''}`.slice(0, 400), status: 'active' });
+        store.upsertLedgerNote(binding.workspaceRoot, { noteId: `ruling-${sha256Hex(`${run.runId}:${idx}:${topic}:${decision}`).slice(0, 12)}`, kind: 'ruling_precedent', scopePath: evidence.split(':')[0]?.trim() || '.', title: topic || decision, summary: truncateUtf8(`${decision}${evidence ? ` (evidence: ${evidence})` : ''}`, 400), status: 'active' });
         autoResolvedCount += 1;
       }
     }
@@ -455,7 +455,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     }
     const touchedPaths = verPaths.length > 0 ? verPaths : [...unit.allowedWriteGlobs];
     if (ladder.decision === 'ISOLATE_DEBT') {
-      store.upsertLedgerNote(binding.workspaceRoot, { noteId: `flake-${sha256Hex(`${run.runId}:${unitId}:${failedOracleId ?? ''}:${ladder.next.flakeIsolations}`).slice(0, 12)}`, kind: 'debt', scopePath: touchedPaths[0] ?? '.', title: `Flaky oracle isolated (${failedOracleId ?? unitId})`, summary: `Isolated suspected flake #${ladder.next.flakeIsolations}/3 for ${unitId}: ${failDetail}`.slice(0, 400), ceiling: 'max 3 flake isolations per run', dueAt: null, maxFileLoc: null, upgradePlan: `Stabilize flaky oracle ${failedOracleId ?? unitId} and remove isolation`, status: 'active' });
+      store.upsertLedgerNote(binding.workspaceRoot, { noteId: `flake-${sha256Hex(`${run.runId}:${unitId}:${failedOracleId ?? ''}:${ladder.next.flakeIsolations}`).slice(0, 12)}`, kind: 'debt', scopePath: touchedPaths[0] ?? '.', title: `Flaky oracle isolated (${failedOracleId ?? unitId})`, summary: truncateUtf8(`Isolated suspected flake #${ladder.next.flakeIsolations}/3 for ${unitId}: ${failDetail}`, 400), ceiling: 'max 3 flake isolations per run', dueAt: null, maxFileLoc: null, upgradePlan: `Stabilize flaky oracle ${failedOracleId ?? unitId} and remove isolation`, status: 'active' });
     }
     let r2Dispatch: { readonly dispatched: boolean; readonly selection?: string } | undefined;
     if (ladder.decision === 'FRESH_SUBAGENT' && hooks?.dispatchR2Subagent) {
@@ -504,7 +504,7 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     return okRes({ action, runId: run.runId, checkpoint, verdict, workflowId, assessEpoch: run.workspaceTreeEpoch, state: nextState, ...(paused !== undefined ? { paused } : {}), ...(pauseReason ? { pauseReason } : {}), ...(remediationTasks ? { remediationTasks } : {}), ...(remediationUnitIds?.length ? { remediationUnitIds } : {}) });
   }
   if (action === 'record_ruling') {
-    const scopePath = asStr(args.scopePath); const title = asStr(args.title); const summary = asStr(args.summary).slice(0, 400);
+    const scopePath = asStr(args.scopePath); const title = asStr(args.title); const summary = truncateUtf8(asStr(args.summary), 400);
     if (!scopePath || !title || !summary) return errRes('GUARD_BLOCKED', 'record_ruling requires scopePath, title, and summary');
     const note: LedgerNote = { noteId: `ruling-${randomUUID().slice(0, 8)}`, kind: 'ruling_precedent', scopePath, title, summary, status: 'active' };
     store.upsertLedgerNote(binding.workspaceRoot, note); logEv(store, run.runId, 'ruling', { noteId: note.noteId, scopePath, title });
@@ -531,7 +531,7 @@ function handleRecall(args: Record<string, unknown>, rc: RunContext, state: Berr
     return okRes({ action, query, limitBytes, notes: store.searchLedgerNotes(query, scopePath, limitBytes, binding.workspaceRoot) });
   }
   if (action === 'record_debt') {
-    const scopePath = asStr(args.scopePath); const title = asStr(args.title); const summary = asStr(args.summary).slice(0, 400);
+    const scopePath = asStr(args.scopePath); const title = asStr(args.title); const summary = truncateUtf8(asStr(args.summary), 400);
     const ceiling = asStr(args.ceiling); const upgradePlan = asStr(args.upgradePlan);
     if (!scopePath || !title || !summary || !ceiling || !upgradePlan) return errRes('GUARD_BLOCKED', 'record_debt requires scopePath, title, summary, ceiling, and upgradePlan');
     const note: LedgerNote = { noteId: `debt-${randomUUID().slice(0, 8)}`, kind: 'debt', scopePath, title, summary, ceiling, dueAt: typeof args.dueAt === 'number' ? args.dueAt : null, maxFileLoc: typeof args.maxFileLoc === 'number' ? args.maxFileLoc : null, upgradePlan, status: 'active' };

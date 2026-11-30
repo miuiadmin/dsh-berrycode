@@ -1,7 +1,7 @@
 /** 无损崩溃恢复、环形日志与凭据脱敏取证引擎（Layer 1，零 DSH 依赖）。契约权威见 docs/ARCHITECTURE.md §4.5 与 .agents/plans/engines/design.md §2。 */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { normalizePosixPath, type GitRecoveryPlan, type RecoveryBriefing, type RunState } from '@berrycode/core';
+import { normalizePosixPath, truncateUtf8, type GitRecoveryPlan, type RecoveryBriefing, type RunState } from '@berrycode/core';
 import { execHardenedGit, listDirtyPaths } from './git-workspace.js';
 export const RECOVERY_BRIEFING_MAX_BYTES = 1536, RING_LOG_HEAD_BYTES = 16 * 1024, RING_LOG_TAIL_BYTES = 64 * 1024, LOG_DIR_MAX_BYTES = 50 * 1024 * 1024;
 export interface CrashRecoveryOptions {
@@ -104,11 +104,16 @@ export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) 
 function fitRecoveryBriefing(input: RecoveryBriefing): RecoveryBriefing {
   const bytesOf = (b: RecoveryBriefing): number => Buffer.byteLength(JSON.stringify(b), 'utf8');
   if (bytesOf(input) <= RECOVERY_BRIEFING_MAX_BYTES) return input;
+  let { runId, activeUnitId, crashRef } = input;
   const restoredPaths = [...input.restoredPaths], preservedWipPaths = [...input.preservedWipPaths], lastEventsSummary = [...input.lastEventsSummary];
-  const make = (redactedLogTail: string): RecoveryBriefing => ({ ...input, restoredPaths, preservedWipPaths, lastEventsSummary, redactedLogTail });
+  const make = (redactedLogTail: string): RecoveryBriefing => ({ ...input, runId, activeUnitId, crashRef, restoredPaths, preservedWipPaths, lastEventsSummary, redactedLogTail });
+  const trim = (val: string, set: (v: string) => void): void => { let lo = 0, hi = Buffer.byteLength(val, 'utf8'); while (lo < hi) { const mid = (lo + hi + 1) >> 1; set(truncateUtf8(val, mid)); if (bytesOf(make('')) <= RECOVERY_BRIEFING_MAX_BYTES) lo = mid; else hi = mid - 1; } set(truncateUtf8(val, lo)); };
   while (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES) {
     if (lastEventsSummary.length > 0) lastEventsSummary.shift(); else if (preservedWipPaths.length > 0) preservedWipPaths.pop(); else if (restoredPaths.length > 0) restoredPaths.pop(); else break;
   }
+  if (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES && activeUnitId) trim(activeUnitId, (v) => { activeUnitId = v; });
+  if (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES && crashRef) trim(crashRef, (v) => { crashRef = v; });
+  if (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES && runId) trim(runId, (v) => { runId = v; });
   const tail = input.redactedLogTail, sliceTail = (n: number): string => { const s = tail.length - n; return tail.slice(s > 0 && tail.charCodeAt(s) >= 0xdc00 && tail.charCodeAt(s) <= 0xdfff ? s + 1 : s); };
   let lo = 0, hi = tail.length;
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (bytesOf(make(sliceTail(mid))) <= RECOVERY_BRIEFING_MAX_BYTES) lo = mid; else hi = mid - 1; }

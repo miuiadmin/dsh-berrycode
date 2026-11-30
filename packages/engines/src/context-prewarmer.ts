@@ -63,7 +63,7 @@ function extractExportEntries(fileContent: string): readonly ExportEntry[] {
     for (const [re, build] of EXPORT_RULES) {
       const m = re.exec(line);
       if (!m) continue;
-      const e = build(m), raw = cleanWs(e.sig).replace(/[\s{=;:,]+$/, ''), sig = raw.length <= 96 ? raw : `${raw.slice(0, 95)}…`;
+      const e = build(m), raw = cleanWs(e.sig).replace(/[\s{=;:,]+$/, ''), cps = [...raw], sig = cps.length <= 96 ? raw : `${cps.slice(0, 95).join('')}…`;
       if (sig && !seen.has(sig)) { seen.add(sig); out.push({ name: e.name, sig }); }
       break;
     }
@@ -131,7 +131,7 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
       const rel = toRepoRel(root, raw), content = rel && CODE_EXT_RE.test(rel) && !TEST_PATH_RE.test(rel) ? safeRead(path.join(root, rel)) : null;
       if (!rel || !content) continue;
       for (const entry of extractExportEntries(content)) {
-        const note: LedgerNote = { noteId: `sp:${createHash('sha256').update(`${rel}\0${entry.name}`).digest('hex').slice(0, 16)}`, kind: 'shared_primitive', scopePath: rel, title: entry.name.slice(0, 80), summary: truncateUtf8(entry.sig, 380).slice(0, 400), status: 'active' };
+        const note: LedgerNote = { noteId: `sp:${createHash('sha256').update(`${rel}\0${entry.name}`).digest('hex').slice(0, 16)}`, kind: 'shared_primitive', scopePath: rel, title: entry.name.slice(0, 80), summary: truncateUtf8(entry.sig, 380), status: 'active' };
         this.#store.upsertLedgerNote(this.#workspaceRoot, note); recorded.push(entry.sig);
       }
     }
@@ -163,7 +163,7 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
         coChangeHints.push(...[...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 6).map(([p]) => p));
       }
     }
-    const tokens = [...new Set([...relTargets, input.unitId].flatMap((s) => s.split(/[^A-Za-z0-9]+/)).map((t) => t.toLowerCase()).filter((t) => t.length >= 3 && !STOP_WORDS.has(t)))].slice(0, 6);
+    const tokens = [...new Set([...relTargets, input.unitId].flatMap((s) => s.split(/[^\p{L}\p{N}]+/u)).map((t) => t.toLowerCase()).filter((t) => t.length >= (/[^\x00-\x7f]/.test(t) ? 2 : 3) && !STOP_WORDS.has(t)))].slice(0, 6);
     const seen = new Set<string>(), relevantNotes: string[] = [];
     for (const tok of tokens) for (const n of this.#store.searchLedgerNotes(tok, undefined, 1024, this.#workspaceRoot)) {
       if (relevantNotes.length >= 5 || n.kind === 'shared_primitive' || n.status === 'retired' || seen.has(n.noteId)) continue;

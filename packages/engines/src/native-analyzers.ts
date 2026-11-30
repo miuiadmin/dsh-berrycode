@@ -33,6 +33,7 @@ const isCancelSignal = (v: NativeAnalyzerOptions | CancelSignal | undefined): v 
 const realNative = (p: string): string => { try { return realpathSync.native(p); } catch { return resolve(p); } };
 const isSafeTsconfig = (repoRoot: string, cfg: string): boolean => { const s = resolveSafePath(repoRoot, cfg); try { return s.insideRepo && !s.nestedSubmodule && statSync(s.resolvedPath).isFile(); } catch { return false; } };
 const hasTsRefs = (fp: string): boolean => { try { const j = JSON.parse(readFileSync(fp, 'utf8').replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m) => (m[0] === '"' ? m : '')).replace(/,\s*([}\]])/g, '$1')) as { references?: unknown }; return Array.isArray(j.references) && j.references.length > 0; } catch { return false; } };
+const TS_VFS_BUILD_SCRIPT = `const fs=require('node:fs'),p=require('node:path'),{createRequire}=require('node:module');let ts;try{ts=createRequire(fs.realpathSync(p.resolve('node_modules/.bin/tsc')))('../lib/typescript.js');}catch{ts=createRequire(p.resolve('package.json'))('typescript');}const k=(x)=>{const a=p.resolve(x);return ts.sys.useCaseSensitiveFileNames?a:a.toLowerCase();},vfs=new Map(),mt=new Map(),dirs=new Set(),addD=(d)=>{for(let c=k(d),pr='';c&&c!==pr;pr=c,c=p.dirname(c))dirs.add(c);},sys={...ts.sys,createDirectory:addD,directoryExists:(d)=>dirs.has(k(d))||ts.sys.directoryExists(d),fileExists:(f)=>{const n=k(f);return vfs.has(n)?vfs.get(n)!==null:ts.sys.fileExists(f);},readFile:(f,e)=>{const n=k(f);return vfs.has(n)?(vfs.get(n)??undefined):ts.sys.readFile(f,e);},writeFile:(f,d)=>{const n=k(f);vfs.set(n,d);mt.set(n,new Date());addD(p.dirname(f));},deleteFile:(f)=>{const n=k(f);vfs.set(n,null);mt.delete(n);},getModifiedTime:(f)=>{const n=k(f);return vfs.has(n)?(vfs.get(n)===null?undefined:mt.get(n)):ts.sys.getModifiedTime?.(f);},setModifiedTime:(f,t)=>{const n=k(f);if(vfs.has(n)&&vfs.get(n)!==null)mt.set(n,t);},getFileSize:(f)=>{const n=k(f);return vfs.has(n)?(vfs.get(n)===null?0:Buffer.byteLength(vfs.get(n),'utf8')):(ts.sys.getFileSize?.(f)??0);}};const fh={getCanonicalFileName:(f)=>ts.sys.useCaseSensitiveFileNames?f:f.toLowerCase(),getCurrentDirectory:()=>sys.getCurrentDirectory(),getNewLine:()=>'\\n'};let errs=0;const host=ts.createSolutionBuilderHost(sys,undefined,(d)=>{if(d.category===ts.DiagnosticCategory.Error)errs++;process.stdout.write(ts.formatDiagnostic(d,fh));},()=>{});const st=ts.createSolutionBuilder(host,process.argv.slice(1),{force:true}).build();process.exitCode=st||errs?1:0;`;
 
 export const sanitizeEnv = sanitizeChildEnv;
 
@@ -134,13 +135,13 @@ export function detectNativeAnalyzers(repoRoot: string, changedPaths: readonly s
   if (isSafeTsconfig(repoRoot, '.agents/tools/check-docs.mjs') && (allMode || normalized.some(isCuriaPath))) specs.push({ name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] });
   const tscBin = localBin(repoRoot, 'tsc');
   if (existsSync(tscBin) && hasMatch(TS_RE)) {
-    if (isSafeTsconfig(repoRoot, 'tsconfig.json')) specs.push({ name: 'tsc', command: tscBin, args: hasTsRefs(join(repoRoot, 'tsconfig.json')) ? ['-b', '--force'] : ['--noEmit'] });
+    if (isSafeTsconfig(repoRoot, 'tsconfig.json')) specs.push(hasTsRefs(join(repoRoot, 'tsconfig.json')) ? { name: 'tsc', command: 'node', args: ['-e', TS_VFS_BUILD_SCRIPT, '--', 'tsconfig.json'] } : { name: 'tsc', command: tscBin, args: ['--noEmit'] });
     else {
       const bCfgs: string[] = [];
       for (const cfg of allMode ? findAllTsconfigs(repoRoot) : findNearestTsconfigs(repoRoot, normalized.filter((p) => TS_RE.test(p)))) {
         if (hasTsRefs(join(repoRoot, cfg))) bCfgs.push(cfg); else specs.push({ name: 'tsc', command: tscBin, args: ['-p', cfg, '--noEmit'] });
       }
-      if (bCfgs.length > 0) specs.push({ name: 'tsc', command: tscBin, args: ['-b', '--force', ...bCfgs] });
+      if (bCfgs.length > 0) specs.push({ name: 'tsc', command: 'node', args: ['-e', TS_VFS_BUILD_SCRIPT, '--', ...bCfgs] });
     }
   }
   const jsTsTargets = normalized.filter((p) => JS_TS_RE.test(p)), jsTsArgs = jsTsTargets.length > 0 ? jsTsTargets : ['.'];
