@@ -696,7 +696,7 @@ try {
   console.log(`Temp Git repo  : ${repoRoot}`);
   console.log(`Linked worktree: ${wtRoot}`);
   console.log(`External DSH   : ${dshHome}`);
-  console.log(`Fixture built  : 1,200 files / 40 commits / 8-level tree + linked worktree in ${buildMs}ms`);
+  console.log(`Fixture built  : 1,200 files / 40 commits / 8-level tree + linked worktree in ${(buildMs).toFixed(1)}ms`);
 
   const exposedBugs = [];
 
@@ -1591,7 +1591,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | files=1200 | commits=40 | oDirtyMedian=${medianMs.toFixed(1)}ms | draftLock+flake+maxFileLoc+c5+worktree+curia=verified | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | files=1200 | commits=40 | oDirtyMedian=${medianMs.toFixed(1)}ms | draftLock+flake+maxFileLoc+c5+worktree+curia=verified | zero repo pollution | proves=legacy strangler migration retires debt without regressions`,
   );
 } finally {
   try {

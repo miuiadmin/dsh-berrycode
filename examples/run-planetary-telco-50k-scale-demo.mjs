@@ -1282,7 +1282,7 @@ try {
   assert.deepEqual(await listDirtyPaths(mainRepo), [], 'Expected main-repo clean immediately after atomic git cat-file rollback');
 
   console.log(
-    `Scale verified : 100 services x 500 = ${trackedTelcoFiles.length} telco files (${trackedTotal} tracked) | git fast-import=${fastImportMs}ms, checkout=${checkoutMs}ms, gc=${gitGcMs}ms, wt=${wtMs}ms (totalSeed=${seedMs}ms) | packed=${packFiles.length} pack (${Math.round(packBytes / 1024)}KB, packed-refs=${packedRefsExists}) | 2 worktrees (main, wt-edge) | tsconfigs=100 (no root) | layers=100 (${LAYER_FILE_PAIRS} pairs)`,
+    `Scale verified : 100 services x 500 = ${trackedTelcoFiles.length} telco files (${trackedTotal} tracked) | git fast-import=${(fastImportMs).toFixed(1)}ms, checkout=${(checkoutMs).toFixed(1)}ms, gc=${(gitGcMs).toFixed(1)}ms, wt=${(wtMs).toFixed(1)}ms (totalSeed=${(seedMs).toFixed(1)}ms) | packed=${packFiles.length} pack (${Math.round(packBytes / 1024)}KB, packed-refs=${packedRefsExists}) | 2 worktrees (main, wt-edge) | tsconfigs=100 (no root) | layers=100 (${LAYER_FILE_PAIRS} pairs)`,
   );
   console.log(
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`,
@@ -2367,7 +2367,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 100 svcs/50000 files/5000000 layer-pairs/git fast-import+gc packed/2 worktrees | scanIndexClean=${cpMainMedianMs.toFixed(1)}ms(wt=${cpWtMedianMs.toFixed(1)}ms) | O(dirty)=${medianDirtyMs.toFixed(1)}ms(wt=${wtDirtyMs.toFixed(1)}ms) | atomicRollback=${rollbackMs.toFixed(1)}ms | 50k tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | archFull=${archFullMs.toFixed(1)}ms(wt=${archWtFullMs.toFixed(1)}ms) | crash=${crashMs.toFixed(1)}ms | 0 false tamper | 0 custom verifiers | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 100 svcs/50000 files/5000000 layer-pairs/git fast-import+gc packed/2 worktrees | scanIndexClean=${cpMainMedianMs.toFixed(1)}ms(wt=${cpWtMedianMs.toFixed(1)}ms) | O(dirty)=${medianDirtyMs.toFixed(1)}ms(wt=${wtDirtyMs.toFixed(1)}ms) | atomicRollback=${rollbackMs.toFixed(1)}ms | 50k tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | archFull=${archFullMs.toFixed(1)}ms(wt=${archWtFullMs.toFixed(1)}ms) | crash=${crashMs.toFixed(1)}ms | 0 false tamper | 0 custom verifiers | zero repo pollution | proves=50k-file telco monorepo holds at scale`,
   );
 } finally {
   for (const h of hosts) {

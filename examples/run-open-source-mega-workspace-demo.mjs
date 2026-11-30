@@ -1089,7 +1089,7 @@ try {
   assert.equal(existsSync(join(repoRoot, 'vendor/spec-a/injected.mjs')), false);
 
   console.log(
-    `Scale verified : 20 packages x 250 = ${trackedPkgFiles.length} package files (${trackedTotal} tracked) | tsconfigs=${pkgTsconfigs.length} (no root) | commits=${commitCount} | seed=${seedMs}ms`,
+    `Scale verified : 20 packages x 250 = ${trackedPkgFiles.length} package files (${trackedTotal} tracked) | tsconfigs=${pkgTsconfigs.length} (no root) | commits=${commitCount} | seed=${(seedMs).toFixed(1)}ms`,
   );
   console.log(
     `Submodules x2  : vendor/spec-a (${specA.commitSha.slice(0, 12)}) & vendor/spec-b (${specB.commitSha.slice(0, 12)}) | verifyGitControlPlane=PASS (${cpMs.toFixed(1)}ms)`,
@@ -1765,7 +1765,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 20 pkgs/5000 files+2x160000 submodules+60 commits | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 8x tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | 20 units/4 slices | events=${exportedRun.events.length} | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 20 pkgs/5000 files+2x160000 submodules+60 commits | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 8x tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | 20 units/4 slices | events=${exportedRun.events.length} | zero repo pollution | proves=5k-file mega-workspace scales tsc and slices`,
   );
 } finally {
   try {

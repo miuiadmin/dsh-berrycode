@@ -3,12 +3,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { normalizePosixPath, truncateUtf8, type GitRecoveryPlan, type RecoveryBriefing, type RunState } from '@berrycode/core';
 import { execHardenedGit, listDirtyPaths } from './git-workspace.js';
+import { isPidAlive as probePidAlive, OID_RE } from './internal.js';
 export const RECOVERY_BRIEFING_MAX_BYTES = 1536, RING_LOG_HEAD_BYTES = 16 * 1024, RING_LOG_TAIL_BYTES = 64 * 1024, LOG_DIR_MAX_BYTES = 50 * 1024 * 1024;
 export interface CrashRecoveryOptions {
-  readonly repoRoot: string; readonly runId: string; readonly state: RunState; readonly activeUnitId: string | null; readonly managedPaths: readonly string[]; readonly preRunWipPaths?: readonly string[];
-  readonly pendingIntegrationTreeSha?: string | null; readonly logPath?: string; readonly lastEventsSummary?: readonly string[]; readonly isPidAlive?: (pid: number) => boolean;
+  readonly repoRoot: string; readonly runId: string; readonly state: RunState; readonly activeUnitId: string | null; readonly managedPaths: readonly string[]; readonly preRunWipPaths?: readonly string[]; readonly pendingIntegrationTreeSha?: string | null; readonly logPath?: string; readonly lastEventsSummary?: readonly string[]; readonly isPidAlive?: (pid: number) => boolean;
 }
-const RING_MARKER = Buffer.from('\n...[RING_TRUNCATED]...\n', 'utf8'), STALE_LOCK_AGE_MS = 60_000, HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
+const RING_MARKER = Buffer.from('\n...[RING_TRUNCATED]...\n', 'utf8'), STALE_LOCK_AGE_MS = 60_000;
 const REDACT_RULES: readonly (readonly [RegExp, string])[] = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, '[REDACTED]'],
   [/\bsk-[A-Za-z0-9_-]{12,}/g, '[REDACTED]'], [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, '[REDACTED]'],
@@ -23,10 +23,7 @@ export function writeRingLog(logPath: string, content: string, logDirMaxBytes = 
   const out = raw.length > RING_LOG_HEAD_BYTES + RING_LOG_TAIL_BYTES ? Buffer.concat([raw.subarray(0, RING_LOG_HEAD_BYTES), RING_MARKER, raw.subarray(raw.length - RING_LOG_TAIL_BYTES)]) : raw;
   fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(absPath, out);
   const logs: { full: string; mtimeMs: number; size: number }[] = []; let total = 0;
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!e.isFile() || !e.name.endsWith('.log')) continue;
-    try { const full = path.join(dir, e.name), st = fs.statSync(full); total += st.size; logs.push({ full, mtimeMs: st.mtimeMs, size: st.size }); } catch { /* ignore */ }
-  }
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isFile() && e.name.endsWith('.log')) try { const full = path.join(dir, e.name), st = fs.statSync(full); total += st.size; logs.push({ full, mtimeMs: st.mtimeMs, size: st.size }); } catch { /* ignore */ }
   for (const item of total > logDirMaxBytes ? logs.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.full < b.full ? -1 : 1)) : []) {
     if (total <= logDirMaxBytes) break;
     if (item.full !== absPath) { try { fs.unlinkSync(item.full); total -= item.size; } catch { /* ignore */ } }
@@ -53,12 +50,7 @@ const resolveGitDir = (repoRoot: string): string | null => {
   try {
     const dotGit = path.join(repoRoot, '.git'), st = fs.lstatSync(dotGit);
     if (st.isDirectory()) return dotGit; const m = st.isFile() ? /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8')) : null;
-    const t = m?.[1] ? path.resolve(repoRoot, m[1].trim()) : null; return t && fs.existsSync(t) ? t : null;
-  } catch { return null; }
-};
-const defaultIsPidAlive = (pid: number): boolean => {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
+    const t = m?.[1] ? path.resolve(repoRoot, m[1].trim()) : null; return t && fs.existsSync(t) ? t : null; } catch { return null; }
 };
 const toRepoRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
 const hasSymlinkAncestor = (realRoot: string, rel: string): boolean => {
@@ -73,7 +65,7 @@ export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) 
   const realRoot = fs.existsSync(repoRoot) ? fs.realpathSync(path.resolve(repoRoot)) : path.resolve(repoRoot);
   const gitDir = resolveGitDir(realRoot);
   if (!gitDir) return [];
-  const checkPid = isPidAlive ?? defaultIsPidAlive, locks: string[] = [], cleared: string[] = [];
+  const checkPid = isPidAlive ?? probePidAlive, locks: string[] = [], cleared: string[] = [];
   const scan = (dir: string, rec: boolean): void => {
     try { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const f = path.join(dir, e.name); if (e.isFile() && e.name.endsWith('.lock')) locks.push(f); else if (rec && e.isDirectory()) scan(f, true); } } catch { /* ignore */ }
   };
@@ -105,12 +97,12 @@ function fitRecoveryBriefing(input: RecoveryBriefing): RecoveryBriefing {
 export async function recoverCrashNonDestructively(options: CrashRecoveryOptions): Promise<GitRecoveryPlan> {
   const realRoot = fs.realpathSync(path.resolve(options.repoRoot)), clearedLocks = clearStaleGitLocks(realRoot, options.isPidAlive);
   const gitDir = resolveGitDir(realRoot), headRes = await execHardenedGit(realRoot, ['rev-parse', '--verify', 'HEAD']);
-  const headSha = headRes.exitCode === 0 && HEX_OID_RE.test(headRes.stdout.trim()) ? headRes.stdout.trim() : null;
+  const headSha = headRes.exitCode === 0 && OID_RE.test(headRes.stdout.trim()) ? headRes.stdout.trim() : null;
   let restoreTarget = 'HEAD', crashRef: string | null = null;
   const pendingSha = options.pendingIntegrationTreeSha?.trim().toLowerCase() ?? null;
-  if (pendingSha && HEX_OID_RE.test(pendingSha)) {
+  if (pendingSha && OID_RE.test(pendingSha)) {
     const logRes = await execHardenedGit(realRoot, ['log', '--all', '-n', '64', '--format=%H %T']);
-    const hit = logRes.exitCode === 0 ? logRes.stdout.split('\n').map((l) => l.trim().split(' ')).find(([c, t]) => c && HEX_OID_RE.test(c) && t?.toLowerCase() === pendingSha) : undefined;
+    const hit = logRes.exitCode === 0 ? logRes.stdout.split('\n').map((l) => l.trim().split(' ')).find(([c, t]) => c && OID_RE.test(c) && t?.toLowerCase() === pendingSha) : undefined;
     if (hit?.[0]) restoreTarget = hit[0];
   }
   const dirtyEntries = await listDirtyPaths(realRoot), activeDirty = dirtyEntries.filter((d) => d.status !== '!');
@@ -122,10 +114,10 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
     try {
       const addRes = stagePaths.length > 0 ? await execHardenedGit(realRoot, ['--literal-pathspecs', 'add', '-A', '--sparse', '--', ...stagePaths]) : { exitCode: 0 };
       const treeSha = addRes.exitCode === 0 ? (await execHardenedGit(realRoot, ['write-tree'])).stdout.trim() : '';
-      if (HEX_OID_RE.test(treeSha)) {
+      if (OID_RE.test(treeSha)) {
         const commitSha = (await execHardenedGit(realRoot, ['-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local', 'commit-tree', treeSha, ...(headSha ? ['-p', headSha] : []), '-m', `berrycode crash snapshot (${options.runId})`])).stdout.trim();
         const refName = `refs/berrycode/crash/${options.runId.replace(/[^A-Za-z0-9._-]/g, '_')}/${Date.now()}`;
-        if (HEX_OID_RE.test(commitSha) && (await execHardenedGit(realRoot, ['update-ref', refName, commitSha])).exitCode === 0) crashRef = refName;
+        if (OID_RE.test(commitSha) && (await execHardenedGit(realRoot, ['update-ref', refName, commitSha])).exitCode === 0) crashRef = refName;
       }
     } finally {
       if (origIndex) { fs.writeFileSync(indexPath, origIndex); if (origStat) fs.utimesSync(indexPath, origStat.atime, origStat.mtime); }
@@ -155,9 +147,6 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
   }
   const restoredPaths = [...new Set(restored)].sort(), restoredSet = new Set(restoredPaths);
   const preservedWipPaths = [...new Set([...preRunWipSet, ...dirtyPaths.filter((p) => !restoredSet.has(p))])].sort();
-  const briefing = fitRecoveryBriefing({
-    runId: options.runId, state: options.state, activeUnitId: options.activeUnitId, crashRef, restoredPaths, preservedWipPaths,
-    lastEventsSummary: (options.lastEventsSummary ?? []).map(redactSensitiveText), redactedLogTail: options.logPath ? readTailRedacted(options.logPath) : '',
-  });
+  const briefing = fitRecoveryBriefing({ runId: options.runId, state: options.state, activeUnitId: options.activeUnitId, crashRef, restoredPaths, preservedWipPaths, lastEventsSummary: (options.lastEventsSummary ?? []).map(redactSensitiveText), redactedLogTail: options.logPath ? readTailRedacted(options.logPath) : '' });
   return { runId: options.runId, crashRef, clearedLocks, restoredPaths, preservedWipPaths, briefing };
 }

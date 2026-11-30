@@ -1230,7 +1230,7 @@ async function main() {
     );
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 5500) | commits=${commitCount} | fast-import=${seedMs}ms | originRepack=${repackMs}ms | bundleCreate=${bundleMs}ms`,
+      `Scale verified : ${trackedCount} tracked files (>= 5500) | commits=${commitCount} | fast-import=${(seedMs).toFixed(1)}ms | originRepack=${(repackMs).toFixed(1)}ms | bundleCreate=${(bundleMs).toFixed(1)}ms`,
     );
     console.log(
       `localFilterProbe: git clone --filter=blob:none (no --no-local) -> IGNORED(warning) | promisorPacks=0 | promisorCfg=${localPromisorCfg} -> --no-local required`,
@@ -1248,11 +1248,11 @@ async function main() {
     const cpBundleMs = Number((performance.now() - cpT0).toFixed(2));
     assert.equal(cpBundle.ok, true, `verifyGitControlPlane failed on bundle clone: ${cpBundle.detail}`);
     console.log(
-      `Bundle boot    : bundleVerify=PASS | offlineClone(remote=bundle,promisorPacks=0) | verifyGitControlPlane=PASS | cp=${cpBundleMs}ms`,
+      `Bundle boot    : bundleVerify=PASS | offlineClone(remote=bundle,promisorPacks=0) | verifyGitControlPlane=PASS | cp=${(cpBundleMs).toFixed(1)}ms`,
     );
 
     const medianBundleDirty = await runDirtyBench(bundleRoot);
-    console.log(`O(dirty) bench : median=${medianBundleDirty}ms (50 dirty / ${trackedCount} files, bundle) | reconciles=5/5`);
+    console.log(`O(dirty) bench : median=${(medianBundleDirty).toFixed(1)}ms (50 dirty / ${trackedCount} files, bundle) | reconciles=5/5`);
 
     // Atomic cat-file rollback on the bundle clone: locked TS file + out-of-lease BINARY blob
     const renditionOriginal = readFileSync(join(bundleRoot, renditionRel));
@@ -1312,14 +1312,14 @@ async function main() {
     const packsAfterHist = countPacks(partialRoot);
     assert.ok(packsAfterHist > packsBeforeHist, 'Lazy fetch must materialize a NEW promisor pack');
     console.log(
-      `Promisor boot  : promisor=true | filter=blob:none | promisorPacks=${promisorMarkers.length} | HEADblobs=LOCAL(checkout-fetched) | historyBlobs=MISSING | cp=PASS(scanIndexClean median=${cpPartialMedian}ms)`,
+      `Promisor boot  : promisor=true | filter=blob:none | promisorPacks=${promisorMarkers.length} | HEADblobs=LOCAL(checkout-fetched) | historyBlobs=MISSING | cp=PASS(scanIndexClean median=${(cpPartialMedian).toFixed(1)}ms)`,
     );
     console.log(
-      `LazyFetchProbe : historyBlob cat-file -> FETCH_TRIGGERED(${histMs}ms, packs ${packsBeforeHist}->${packsAfterHist}) | contentMatchesOrigin=PASS`,
+      `LazyFetchProbe : historyBlob cat-file -> FETCH_TRIGGERED(${(histMs).toFixed(1)}ms, packs ${packsBeforeHist}->${packsAfterHist}) | contentMatchesOrigin=PASS`,
     );
 
     const medianPartialDirty = await runDirtyBench(partialRoot);
-    console.log(`O(dirty) bench : median=${medianPartialDirty}ms (50 dirty / ${trackedCount} files, partial-promisor) | reconciles=5/5`);
+    console.log(`O(dirty) bench : median=${(medianPartialDirty).toFixed(1)}ms (50 dirty / ${trackedCount} files, partial-promisor) | reconciles=5/5`);
 
     // Park the checkout-fetched blob packs -> HEAD blobs become MISSING (pure promisor dependency)
     const preParkDigest = (await verifyGitControlPlane(partialRoot)).digest;
@@ -1351,7 +1351,7 @@ async function main() {
     assert.equal(cpParked.ok, true, `scanIndexClean must pass with blobs missing: ${cpParked.detail}`);
     assert.equal(cpParked.digest, preParkDigest, 'Parking blob packs must not change the control-plane digest');
     console.log(
-      `ParkedBlobProbe: park ${parkedBases.length} blob packs -> HEADblob=MISSING | hardened cat-file -> LAZY_FETCH(${soloMs}ms, packs ${packsBeforeSolo}->${packsAfterSolo}) | scanIndexClean=PASS(no blob access)`,
+      `ParkedBlobProbe: park ${parkedBases.length} blob packs -> HEADblob=MISSING | hardened cat-file -> LAZY_FETCH(${(soloMs).toFixed(1)}ms, packs ${packsBeforeSolo}->${packsAfterSolo}) | scanIndexClean=PASS(no blob access)`,
     );
 
     // Atomic cat-file rollback WITH lazy fetch: 2 out-of-lease files (binary + JSON), blobs missing
@@ -1374,7 +1374,7 @@ async function main() {
     const rb2FetchPacks = countPacks(partialRoot) - packsBeforeRb2;
     assert.ok(rb2FetchPacks >= 1, 'Atomic cat-file rollback must trigger promisor lazy fetches (new packs)');
     console.log(
-      `AtomicCatFileRB: promisor(lazyFetch) -> FIREWALL_BLOCKED+ROLLBACK=2/2 | bytesRestored=2/2 | newPromisorPacks=${rb2FetchPacks} | latency=${rb2Ms}ms | gitStatus=CLEAN`,
+      `AtomicCatFileRB: promisor(lazyFetch) -> FIREWALL_BLOCKED+ROLLBACK=2/2 | bytesRestored=2/2 | newPromisorPacks=${rb2FetchPacks} | latency=${(rb2Ms).toFixed(1)}ms | gitStatus=CLEAN`,
     );
 
     // Hostile promisor remote URL repoint -> W13 digest MUST catch it
@@ -1824,7 +1824,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${commitCount} commits | bundle(offline)=PASS | partial(promisor+lazyFetchRB)=PASS | fsmonitor(canary=0)=PASS | 3-Lang+T2=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${commitCount} commits | bundle(offline)=PASS | partial(promisor+lazyFetchRB)=PASS | fsmonitor(canary=0)=PASS | 3-Lang+T2=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=bundle and partial clones work offline with lazy fetch`,
     );
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {

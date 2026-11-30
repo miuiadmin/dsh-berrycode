@@ -2432,7 +2432,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${trackedFiles.length} files | O(dirty)=${medianDirtyMs.toFixed(1)}ms | legacy v1->cwd+.bak=PASS | 5/5 breakers=RECOVERED | 4/4 plugins + Go/Py + Dock 5/5 + Curia 0 warnings | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | ${trackedFiles.length} files | O(dirty)=${medianDirtyMs.toFixed(1)}ms | legacy v1->cwd+.bak=PASS | 5/5 breakers=RECOVERED | 4/4 plugins + Go/Py + Dock 5/5 + Curia 0 warnings | zero repo pollution | proves=media CDN platform recovers breakers and legacy paths`,
   );
 } finally {
   try { disposeMutator?.(); } catch { /* ignore */ }

@@ -2007,7 +2007,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${fileCount} files | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 5-lang built-in runners=4/4 (0 custom) | PTY+bg job/settled=PASS | Curia --strict 0 warnings | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | ${fileCount} files | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 5-lang built-in runners=4/4 (0 custom) | PTY+bg job/settled=PASS | Curia --strict 0 warnings | zero repo pollution | proves=IoT fleet monorepo runs five languages and background jobs`,
   );
 } finally {
   if (savedPath === undefined) delete process.env.PATH;

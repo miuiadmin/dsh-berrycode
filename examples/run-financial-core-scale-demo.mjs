@@ -1403,7 +1403,7 @@ try {
   assert.equal(readFileSync(join(repoRoot, 'vendor/crypto-spec/spec.mjs'), 'utf8'), vendorSpecContent);
 
   console.log(
-    `Scale verified : 10 modules x 200 = ${trackedModuleFiles.length} module files (${trackedTotal} tracked) | seed=${seedMs}ms`,
+    `Scale verified : 10 modules x 200 = ${trackedModuleFiles.length} module files (${trackedTotal} tracked) | seed=${(seedMs).toFixed(1)}ms`,
   );
   console.log(
     `Submodule 160000: vendor/crypto-spec (${childCommit.slice(0, 12)}) | verifyGitControlPlane=PASS | nestedSubmodule=true | crashRollback=INTACT`,
@@ -1965,7 +1965,7 @@ try {
   assert.equal(walBusyCount, 0, 'Zero SQLITE_BUSY/SQLITE_CORRUPT allowed');
 
   console.log(
-    `6x WAL readers : status(x2)+debt(x2)+check(x2) ALL 6 exit=0 in ${walElapsedMs}ms | CONTROL_PLANE_TAMPERED=${walTamperedCount} | SQLITE_BUSY=${walBusyCount}`,
+    `6x WAL readers : status(x2)+debt(x2)+check(x2) ALL 6 exit=0 in ${(walElapsedMs).toFixed(1)}ms | CONTROL_PLANE_TAMPERED=${walTamperedCount} | SQLITE_BUSY=${walBusyCount}`,
   );
 
   provenReqIds.push(...s3Ids.map((id) => UNIT_SPECS[id].reqId));
@@ -2243,7 +2243,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 10 modules/2000 files+160000 submodule | O(dirty)=${medianDirtyMs.toFixed(1)}ms | HMR=retained | 16 units/4 slices | 6x WAL CLI=0 errors | chains=${totalEvents} events | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 10 modules/2000 files+160000 submodule | O(dirty)=${medianDirtyMs.toFixed(1)}ms | HMR=retained | 16 units/4 slices | 6x WAL CLI=0 errors | chains=${totalEvents} events | zero repo pollution | proves=financial core scales with HMR, WAL readers, and chains`,
   );
 } finally {
   try {

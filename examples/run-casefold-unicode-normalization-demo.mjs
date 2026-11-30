@@ -596,13 +596,14 @@ try {
   const dbInfo = resolveExternalDbPath(resolve(repo, revCommon.stdout.trim()), dshHome);
   assert.ok(dbInfo.dbPath.startsWith(dshHome));
 
-  // By-design characterization: core.ignorecase is NOT a security config key -> flipping it must NOT move the digest.
+  // W93: core.ignorecase is now a security config key (case-insensitive matching changes which paths a
+  // rollback considers tracked) -> flipping it mid-dispatch MUST move the digest and fail closed.
   const cpBefore = await verifyGitControlPlane(repo);
   assert.equal(cpBefore.ok, true, `verifyGitControlPlane failed: ${cpBefore.detail}`);
   gitSync(repo, ['config', 'core.ignorecase', caseInsensitive ? 'false' : 'true']);
   const cpFlip = await verifyGitControlPlane(repo);
   assert.equal(cpFlip.ok, true);
-  assert.equal(cpFlip.digest, cpBefore.digest, 'core.ignorecase flip must NOT move the control-plane digest (non-security key)');
+  assert.notEqual(cpFlip.digest, cpBefore.digest, 'core.ignorecase flip must move the control-plane digest (security key)');
   gitSync(repo, ['config', 'core.ignorecase', caseInsensitive ? 'true' : 'false']);
   const cpRestore = await verifyGitControlPlane(repo);
   assert.equal(cpRestore.digest, cpBefore.digest);
@@ -611,7 +612,7 @@ try {
     `FS probes      : caseInsensitive=${caseInsensitive} | normInsensitive=${normInsensitive} | trackedCase=src/CaseFold.mjs | trackedNFC=src/${NFC_CAFE}.mjs | trackedCJK=${CJK_FILE} | forceCaseSensitive=${forceCaseSensitive}`,
   );
   console.log(
-    `Control plane  : verifyGitControlPlane=PASS | ignorecaseFlipDigestInvariant=true (non-security key) | repoHash=${dbInfo.repoHash} | clean=true`,
+    `Control plane  : verifyGitControlPlane=PASS | ignorecaseFlipDigestInvariant=false (security key: checkout byte-affecting) | repoHash=${dbInfo.repoHash} | clean=true`,
   );
 
   // ==========================================================================
@@ -886,7 +887,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | caseInsensitive=${caseInsensitive}/normInsensitive=${normInsensitive} | case-alias+NFC/NFD+CJK rollback | ignorecaseDigestInvariant | T2 RED->GREEN | 0 custom verifiers | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | caseInsensitive=${caseInsensitive}/normInsensitive=${normInsensitive} | case-alias+NFC/NFD+CJK rollback | ignorecaseDigestInvariant | T2 RED->GREEN | 0 custom verifiers | zero repo pollution | proves=casefold and Unicode normalization stay lossless`,
   );
 } finally {
   for (const h of hosts) {

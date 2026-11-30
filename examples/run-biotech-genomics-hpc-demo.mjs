@@ -1484,7 +1484,7 @@ async function main() {
     assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 1100) | core.autocrlf=${autocrlfVal} | LF=${lfCount} CRLF=${crlfCount} BOM+CRLF=${bomCrlfCount} | binary=hg38.bam.bin(4096B) | seed=${seedMs}ms`,
+      `Scale verified : ${trackedCount} tracked files (>= 1100) | core.autocrlf=${autocrlfVal} | LF=${lfCount} CRLF=${crlfCount} BOM+CRLF=${bomCrlfCount} | binary=hg38.bam.bin(4096B) | seed=${(seedMs).toFixed(1)}ms`,
     );
     console.log(
       `Diff-Guard BOM : CRLF+BOM caught=[TEST_SNIFF_BACKDOOR, EMPTY_CATCH(TS+Py), UNJUSTIFIED_TYPE_SUPPRESSION, SECRET_EXPOSURE(TS+C)] | justified/comments=0 false positives`,
@@ -2217,7 +2217,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (LF+CRLF+BOM) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | GUARD_EVAL_CACHE=1-call | Rust+Py(0 pycache)+TS(V8 100%)+C SIMD+BAM racy-git+P1-P4=PASS | Curia 0 warnings | zero repo pollution`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (LF+CRLF+BOM) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | GUARD_EVAL_CACHE=1-call | Rust+Py(0 pycache)+TS(V8 100%)+C SIMD+BAM racy-git+P1-P4=PASS | Curia 0 warnings | zero repo pollution | proves=genomics HPC repo survives CRLF/BOM/binary edge cases`,
     );
   } finally {
     if (savedPath !== undefined) process.env.PATH = savedPath;

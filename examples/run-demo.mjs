@@ -508,7 +508,7 @@ try {
 
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
-  console.log(`Summary        : PASS in ${elapsedSec}s | units=${doneUnits}/${report.units.length} done | reqs=${provenReqs}/${report.requirementMatrix.length} proven | zero repo pollution`);
+  console.log(`Summary        : PASS in ${elapsedSec}s | units=${doneUnits}/${report.units.length} done | reqs=${provenReqs}/${report.requirementMatrix.length} proven | zero repo pollution | proves=pricing and invoice units close with full attestation`);
 } finally {
   host?.dispose();
   if (retainedModule) {

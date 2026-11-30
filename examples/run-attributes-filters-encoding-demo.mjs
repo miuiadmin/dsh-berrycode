@@ -981,7 +981,7 @@ async function main() {
     console.log(`Toolchains     : node=${process.version} | go=${goInfo.version} | python3=${pyInfo.version}`);
     console.log(`Temp Git repo  : ${repo}`);
     console.log(`External DSH   : ${dshHome}`);
-    console.log(`Scale verified : ${trackedCount} tracked files (>= 7500) | fast-import=${seedMs}ms | commits=1`);
+    console.log(`Scale verified : ${trackedCount} tracked files (>= 7500) | fast-import=${(seedMs).toFixed(1)}ms | commits=1`);
 
     // ========================================================================
     // Stage 1 — UTF-16 working-tree files: diff-guard coverage + locked rollback
@@ -1377,7 +1377,7 @@ async function main() {
 
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
-    console.log(`Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | UTF16(diffGuard+rollback) | b64(W88-smudge-restore) | hostileSmudge(git-parity) | merge=ours(canary=0) | eol=crlf | 3-Lang+T2=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length}`);
+    console.log(`Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | UTF16(diffGuard+rollback) | b64(W88-smudge-restore) | hostileSmudge(git-parity) | merge=ours(canary=0) | eol=crlf | 3-Lang+T2=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=gitattributes encodings and smudge filters stay safe`);
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];

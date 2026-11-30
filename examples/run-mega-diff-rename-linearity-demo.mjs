@@ -992,7 +992,7 @@ async function main() {
     console.log(`Toolchains     : node=${process.version} | go=${goInfo.version} | python3=${pyInfo.version}`);
     console.log(`Temp Git repo  : ${repo}`);
     console.log(`External DSH   : ${dshHome}`);
-    console.log(`Scale verified : ${trackedCount} tracked files (>= 8500) | fast-import=${seedMs}ms | commits=${commitCount} | megaFile=${(megaBytes / 1048576).toFixed(2)}MB/${MEGA_LINES} lines (gen=${megaGenMs}ms)`);
+    console.log(`Scale verified : ${trackedCount} tracked files (>= 8500) | fast-import=${(seedMs).toFixed(1)}ms | commits=${commitCount} | megaFile=${(megaBytes / 1048576).toFixed(2)}MB/${MEGA_LINES} lines (gen=${(megaGenMs).toFixed(1)}ms)`);
 
     // diff.renameLimit is a NON-security config key: hardened control-plane digest stays OK.
     const cpRename = await verifyGitControlPlane(repo);
@@ -1058,7 +1058,7 @@ async function main() {
     }
     const ratio = lin['50k'].ms / Math.max(1, lin['10k'].ms);
     assert.ok(ratio < 20, `O(N) linearity: 50k/10k time ratio must be bounded, got ${ratio.toFixed(2)}`);
-    console.log(`Mega-diff      : ${megaDiffLines} lines | hunks=${hunkHeaders.length} | slop=asAny@99990+EMPTY_CATCH@99992 (LAST hunk) | CAUGHT(2) in ${dgMega.durationMs}ms (wall=${guardWallMs.toFixed(1)}ms) < 3000ms`);
+    console.log(`Mega-diff      : ${megaDiffLines} lines | hunks=${hunkHeaders.length} | slop=asAny@99990+EMPTY_CATCH@99992 (LAST hunk) | CAUGHT(2) in ${(dgMega.durationMs).toFixed(1)}ms (wall=${guardWallMs.toFixed(1)}ms) < 3000ms`);
     console.log(`Linearity O(N) : 10k=${lin['10k'].ms.toFixed(1)}ms(${lin['10k'].lines}L) | 25k=${lin['25k'].ms.toFixed(1)}ms(${lin['25k'].lines}L) | 50k=${lin['50k'].ms.toFixed(1)}ms(${lin['50k'].lines}L) | ratio50k/10k=${ratio.toFixed(2)}`);
 
     // Compiled CLI check on the DIRTY mega-diff: mega-diff budget (diff-guard FAIL, analyzers PASS).
@@ -1071,7 +1071,7 @@ async function main() {
     assert.ok(cliMega.stdout.includes('UNJUSTIFIED_TYPE_SUPPRESSION') && cliMega.stdout.includes('EMPTY_CATCH'));
     assert.ok(cliMega.stdout.includes('analyzers: PASS'), `tsc must pass on valid-TS slop:\n${cliMega.stdout}`);
     assert.ok(cliMegaMs < 30_000, `CLI mega-diff budget exceeded: ${cliMegaMs}ms`);
-    console.log(`CLI mega-budget: dirty check exit=1 | diff-guard=FAIL(2) | analyzers=PASS(tsc) | wall=${cliMegaMs}ms < 30000ms`);
+    console.log(`CLI mega-budget: dirty check exit=1 | diff-guard=FAIL(2) | analyzers=PASS(tsc) | wall=${(cliMegaMs).toFixed(1)}ms < 30000ms`);
 
     // Revert the mega-file; working tree clean again.
     gitSync(repo, ['checkout', '--', MEGA_REL]);
@@ -1099,7 +1099,7 @@ async function main() {
     assert.equal(secRename.length, RENAMES, `oldPath tracking must flag all ${RENAMES} renames, got ${secRename.length}`);
     assert.ok(secRename.every((f) => f.path.startsWith('archive/notes_')), 'All findings must be at the NEW non-security archive paths (oldPath tracked)');
     assert.ok(secRename.every((f) => f.path.endsWith('.ts')));
-    console.log(`500-file R050  : renameFrom=${renameFromCount} | similarity50=${sim50Count} | SECURITY_GUARD_REGRESSION=${secRename.length} all at archive/notes_* (oldPath tracked) | ${dgRename.durationMs}ms`);
+    console.log(`500-file R050  : renameFrom=${renameFromCount} | similarity50=${sim50Count} | SECURITY_GUARD_REGRESSION=${secRename.length} all at archive/notes_* (oldPath tracked) | ${(dgRename.durationMs).toFixed(1)}ms`);
 
     // 2b. renameLimit=10 positive control: rename detection skipped, findings fall back to OLD paths.
     const lowLimit = gitProbe(repo, ['-c', 'diff.renameLimit=10', 'diff', '-M50%', c1, c2]);
@@ -1154,7 +1154,7 @@ async function main() {
     assert.equal(verifyPack.status, 0);
     assert.ok(/:\s*ok\s*$/.test(verifyPack.stdout.trim()), `verify-pack must report ok:\n${verifyPack.stdout}`);
     assert.ok(/chain length|链长/.test(verifyPack.stdout) || /delta/.test(indexPack.stderr), 'Pack must contain a real delta chain');
-    console.log(`Binary delta   : pack-objects=${packMs}ms | pack=${(packBuf.length / 1048576).toFixed(2)}MB | index-pack=OK | verify-pack=ok (real delta chain)`);
+    console.log(`Binary delta   : pack-objects=${(packMs).toFixed(1)}ms | pack=${(packBuf.length / 1048576).toFixed(2)}MB | index-pack=OK | verify-pack=ok (real delta chain)`);
 
     // 3b. decodeDiffBytes on the 20MB pack: NUL-skip -> null, < 500ms, NOT misclassified as UTF-16.
     const decT0 = performance.now();
@@ -1209,7 +1209,7 @@ async function main() {
     // The binary segment is dirty (v2) but binary -> no diff-guard findings; UTF-16 slop IS caught.
     assert.equal(cliBin.status, 1, 'CLI check must FAIL on the untracked UTF-16 slop');
     assert.ok(cliBin.stdout.includes('UNJUSTIFIED_TYPE_SUPPRESSION'));
-    console.log(`CLI binary     : exit=1 (UTF-16 slop caught) | 20MB .pack + NUL binary skipped | wall=${cliBinMs}ms`);
+    console.log(`CLI binary     : exit=1 (UTF-16 slop caught) | 20MB .pack + NUL binary skipped | wall=${(cliBinMs).toFixed(1)}ms`);
 
     // Clean up binary probes + revert segment.
     rmSync(join(repo, 'warehouse/untracked_delta.pack'));
@@ -1400,7 +1400,7 @@ async function main() {
 
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
-    console.log(`Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | megaDiff(50k,O(N)<3s) | R050(500 renames+500-hop chain) | binary20MB(NUL-skip<500ms,noUTF16-FP) | 3-Lang+T2=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length}`);
+    console.log(`Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | megaDiff(50k,O(N)<3s) | R050(500 renames+500-hop chain) | binary20MB(NUL-skip<500ms,noUTF16-FP) | 3-Lang+T2=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=mega-diff stays linear and skips binary false positives`);
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];

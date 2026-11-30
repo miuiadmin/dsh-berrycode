@@ -1109,7 +1109,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | fuzzCases=${FUZZ_CASES}(${crashes} crashes) | dockStates=${dockStatesVerified}/7 | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | fuzzCases=${FUZZ_CASES}(${crashes} crashes) | dockStates=${dockStatesVerified}/7 | zero repo pollution | proves=fuzz corpus and browser Dock survive adversarial input`,
   );
 } finally {
   try {

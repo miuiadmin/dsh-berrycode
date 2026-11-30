@@ -1187,7 +1187,7 @@ async function main() {
     );
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 3000) | commits=${mainCommitCount} | fast-import=${seedMs}ms | feature diverged from main`,
+      `Scale verified : ${trackedCount} tracked files (>= 3000) | commits=${mainCommitCount} | fast-import=${(seedMs).toFixed(1)}ms | feature diverged from main`,
     );
 
     const engine = new GitWorkspaceEngine({ dshHome });
@@ -1782,7 +1782,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${mainCommitCount} commits | midRebase(cp/snapshot/CLI)=CHARACTERIZED | UUwatch=${uuWatchVerdict} | rerere(resolve+replay)=PASS | cherryPick(conflict+cleanup)=PASS | T2(3-Lang+lockedRB+crashRecovery)=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${mainCommitCount} commits | midRebase(cp/snapshot/CLI)=CHARACTERIZED | UUwatch=${uuWatchVerdict} | rerere(resolve+replay)=PASS | cherryPick(conflict+cleanup)=PASS | T2(3-Lang+lockedRB+crashRecovery)=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=mid-rebase and rerere recovery characterize conflicts`,
     );
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {

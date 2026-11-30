@@ -1518,7 +1518,7 @@ async function main() {
     );
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 6000) | commits=${commitCount} | fast-import=${seedMs}ms | baseRepack=${repackMs}ms`,
+      `Scale verified : ${trackedCount} tracked files (>= 6000) | commits=${commitCount} | fast-import=${(seedMs).toFixed(1)}ms | baseRepack=${(repackMs).toFixed(1)}ms`,
     );
     console.log(
       'dissociateProbe: git clone --dissociate=false -> REJECTED(option takes no value) | using --reference --no-dissociate (semantic false)',
@@ -1571,7 +1571,7 @@ async function main() {
     assert.equal(restored.ok, true, `Byte-exact alternates restore must reconcile clean: ${restored.detail}`);
 
     console.log(
-      `Alternates boot: alternates=<base>/objects | W13 verifyGitControlPlane=ACCEPTS(ok=true) | pureAlternate(packs=0,in-pack=0,log=${commitCount}commits)=PASS | cp=${cpMs}ms`,
+      `Alternates boot: alternates=<base>/objects | W13 verifyGitControlPlane=ACCEPTS(ok=true) | pureAlternate(packs=0,in-pack=0,log=${commitCount}commits)=PASS | cp=${(cpMs).toFixed(1)}ms`,
     );
     console.log(
       'Hostile alternates: repoint -> /tmp/evil-objects -> CONTROL_PLANE_TAMPERED(digestChanged=true) | byteExactRestore=PASS',
@@ -1775,7 +1775,7 @@ async function main() {
     const baseFullInventory = captureObjectInventory(baseRoot, true);
 
     console.log(
-      `O(dirty) bench : median=${medianDirtyMs}ms (50 dirty / ${trackedCount} files, pure-alternate) | reconciles=5/5`,
+      `O(dirty) bench : median=${(medianDirtyMs).toFixed(1)}ms (50 dirty / ${trackedCount} files, pure-alternate) | reconciles=5/5`,
     );
     console.log(
       'AtomicCatFileRB: blobsOnlyInBasePack(workObjects=0) -> FIREWALL_BLOCKED+ROLLBACK=2/2 | bytesRestored=2/2 | gitStatus=CLEAN',
@@ -2297,7 +2297,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${commitCount} commits | alternates(W13-accepts+hostile-caught)=PASS | midx+commit-graph(both)=PASS | catFileRB(external)=PASS | 4-Lang+DeferredE2E=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${commitCount} commits | alternates(W13-accepts+hostile-caught)=PASS | midx+commit-graph(both)=PASS | catFileRB(external)=PASS | 4-Lang+DeferredE2E=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=insurance platform verifies alternates and graft probes`,
     );
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {

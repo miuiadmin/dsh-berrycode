@@ -993,7 +993,7 @@ try {
   assert.notEqual(sepaHeadSha, fxHeadSha);
 
   console.log(
-    `Fintech scale  : ${trackedFiles.length} tracked files (>= 1,500) across 6 modules | branches=[main, feature/sepa, hotfix/fx] | seed=${seedMs}ms`,
+    `Fintech scale  : ${trackedFiles.length} tracked files (>= 1,500) across 6 modules | branches=[main, feature/sepa, hotfix/fx] | seed=${(seedMs).toFixed(1)}ms`,
   );
 
   // 1d. Benchmark O(dirty) pre-dispatch snapshot + post-dispatch reconcile (< 1500ms median on 1,500 files!) + synthetic secret check
@@ -2027,7 +2027,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${trackedFiles.length} files | O(dirty)=${medianDirtyMs.toFixed(1)}ms | unborn->1500+3 branches | dead-PID takeover=PASS | 4/4 plugins + binary ISO cert + flaky 2-probe | unpacked .tgz host<->CLI=PASS | Curia 0 warnings | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | ${trackedFiles.length} files | O(dirty)=${medianDirtyMs.toFixed(1)}ms | unborn->1500+3 branches | dead-PID takeover=PASS | 4/4 plugins + binary ISO cert + flaky 2-probe | unpacked .tgz host<->CLI=PASS | Curia 0 warnings | zero repo pollution | proves=payments failover survives dead PIDs and flaky probes`,
   );
 } finally {
   try { extraStoreHandle?.close(); } catch { /* ignore */ }

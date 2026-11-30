@@ -1321,7 +1321,7 @@ async function main() {
     assert.equal(readlinkSync(symAbs), SYMLINK_TARGET_SCHEMA);
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 1600) | ${graphqlCount} .graphql + ${tsCount} .ts + Go payments + Python risk | 100755=${migrateRel} | 120000=${symRel} -> ${SYMLINK_TARGET_SCHEMA} | seeded in ${seedMs}ms`,
+      `Scale verified : ${trackedCount} tracked files (>= 1600) | ${graphqlCount} .graphql + ${tsCount} .ts + Go payments + Python risk | 100755=${migrateRel} | 120000=${symRel} -> ${SYMLINK_TARGET_SCHEMA} | seeded in ${(seedMs).toFixed(1)}ms`,
     );
 
     const gitEngine = new GitWorkspaceEngine({ dshHome });
@@ -2078,7 +2078,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (${graphqlCount} .graphql) | 100755+120000 rollback=${exposedBugs.length === 0 ? 'PRESERVED' : 'BUG_EXPOSED'} | O(dirty)=${medianDirtyMs.toFixed(1)}ms | Vitest+Go+Python=PASS | Curia 0 warnings | zero repo pollution`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (${graphqlCount} .graphql) | 100755+120000 rollback=${exposedBugs.length === 0 ? 'PRESERVED' : 'BUG_EXPOSED'} | O(dirty)=${medianDirtyMs.toFixed(1)}ms | Vitest+Go+Python=PASS | Curia 0 warnings | zero repo pollution | proves=GraphQL federation preserves modes and symlinks`,
     );
   } finally {
     process.env.PATH = savedPath;

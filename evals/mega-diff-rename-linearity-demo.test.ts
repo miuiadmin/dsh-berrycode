@@ -105,7 +105,7 @@ describe('examples/run-mega-diff-rename-linearity-demo.mjs Large-Project Demo #6
       const linRatio = Number(/ratio50k\/10k=([\d.]+)/.exec(out)?.[1]);
       expect(Number.isFinite(linRatio)).toBe(true);
       expect(linRatio).toBeLessThan(20);
-      const cliMegaMs = Number(/CLI mega-budget:.*wall=(\d+)ms/.exec(out)?.[1]);
+      const cliMegaMs = Number(/CLI mega-budget:.*wall=([\d.]+)ms/.exec(out)?.[1]);
       expect(Number.isFinite(cliMegaMs)).toBe(true);
       expect(cliMegaMs).toBeLessThan(30_000);
 

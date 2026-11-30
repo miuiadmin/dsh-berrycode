@@ -786,7 +786,7 @@ try {
 
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
-  console.log(`Summary        : PASS in ${elapsedSec}s | amend+A3+flaky+lastFailSig+retireDebt=verified | zero repo pollution`);
+  console.log(`Summary        : PASS in ${elapsedSec}s | amend+A3+flaky+lastFailSig+retireDebt=verified | zero repo pollution | proves=mid-run amendment recovers a flaky plan and retires debt`);
 } finally {
   try {
     host?.dispose();

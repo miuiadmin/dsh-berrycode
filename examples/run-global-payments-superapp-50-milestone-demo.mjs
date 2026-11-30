@@ -1426,7 +1426,7 @@ async function main() {
     assert.equal(cockpitRoute({ method: 'POST', path: '/api/berrycode.v1/status', query: {} }).status, 405);
 
     console.log(`Loaded bundles : unpacked dsh-berrycode-${version}.tgz lib/index.js + lib/client.js + berrycode-cli-${version}.tgz lib/bin.js`);
-    console.log(`Scale verified : ${TOTAL_DOMAIN_FILES} domain files (wallet=${WALLET_FILE_COUNT}, fx=${FX_FILE_COUNT}, ledger=${LEDGER_FILE_COUNT}; ${allTracked.length} total tracked) + 2x 160000 submodules (iso20022, pci-spec) | seed=${seedMs}ms (wt=${wtMs}ms)`);
+    console.log(`Scale verified : ${TOTAL_DOMAIN_FILES} domain files (wallet=${WALLET_FILE_COUNT}, fx=${FX_FILE_COUNT}, ledger=${LEDGER_FILE_COUNT}; ${allTracked.length} total tracked) + 2x 160000 submodules (iso20022, pci-spec) | seed=${(seedMs).toFixed(1)}ms (wt=${(wtMs).toFixed(1)}ms)`);
     console.log(`Sparse cones   : wt-wallet=domains/wallet(skip=${walletFlags.skip.length}, onDisk=wallet-only) | wt-fx=domains/fx(skip=${fxFlags.skip.length}, onDisk=fx-only) | perWorktreeInfo=2/2`);
     console.log('Control plane  : main=PASS | wt-wallet=PASS | wt-fx=PASS | inConeTamper(both)=CAUGHT | submoduleDirty=0');
     console.log(`O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | lockedRollback=PASS | diffGuardSecret=CAUGHT(2/2)`);
@@ -2670,7 +2670,7 @@ async function main() {
     for (const bug of exposedBugs) console.log(`EXPOSED_BUG    : ${bug}`);
 
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
-    console.log(`Summary        : PASS in ${elapsedSec}s | 4500 files (900 wallet + 900 fx + 2700 ledger) + 2x 160000 submodules + dual sparse worktrees | T0->T3 | 5/5 breakers=RECOVERED | SIGKILL=RECOVERED | unpacked v${version} .tgz + 4/4 plugins | Go+Python+TS(100% V8 Rung-5) | Curia 0 warnings | zero repo pollution`);
+    console.log(`Summary        : PASS in ${elapsedSec}s | 4500 files (900 wallet + 900 fx + 2700 ledger) + 2x 160000 submodules + dual sparse worktrees | T0->T3 | 5/5 breakers=RECOVERED | SIGKILL=RECOVERED | unpacked v${version} .tgz + 4/4 plugins | Go+Python+TS(100% V8 Rung-5) | Curia 0 warnings | zero repo pollution | proves=payments superapp survives breakers, SIGKILL, and unpacking`);
   } finally {
     const runDisposer = (item) => {
       try {

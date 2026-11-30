@@ -1029,7 +1029,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 12 commits/3 worktrees (nested-of-linked)/bisect firstBad=${regressionSha.slice(0, 7)} | mid-bisect rollback + fabricated-UU rollback + locked-test rollback | T2 RED->GREEN | 0 custom verifiers | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 12 commits/3 worktrees (nested-of-linked)/bisect firstBad=${regressionSha.slice(0, 7)} | mid-bisect rollback + fabricated-UU rollback + locked-test rollback | T2 RED->GREEN | 0 custom verifiers | zero repo pollution | proves=nested worktree bisect finds the first bad commit`,
   );
 } finally {
   for (const h of hosts) {

@@ -1132,7 +1132,7 @@ async function main() {
     );
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 1400) | ${tsCount} .ts | ${tsconfigCount} tsconfigs (6 composite:true packages + tsconfig.base.json) | seeded in ${seedMs}ms`,
+      `Scale verified : ${trackedCount} tracked files (>= 1400) | ${tsCount} .ts | ${tsconfigCount} tsconfigs (6 composite:true packages + tsconfig.base.json) | seeded in ${(seedMs).toFixed(1)}ms`,
     );
 
     // 1a. Probe unbuilt `composite: true` project references BEFORE `tsc -b`!
@@ -1314,7 +1314,7 @@ async function main() {
     assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
 
     console.log(
-      `Real tsc refs  : unbuiltTS6305=${unbuiltTs6305 ? 'EXPOSED' : 'CLEAN'} | crossPkgTS2322=CAUGHT | staleDtsUpstream=${staleDtsReport.ok ? 'EXPOSED' : 'CAUGHT'} | solutionRootTsconfig=${solutionTsconfigReport.ok ? 'EXPOSED(0 files checked)' : 'CAUGHT'} | tsconfigBaseCacheInvalidation=PASS(TS2307) | warmMs=${warm1.durationMs}ms->${warm2.durationMs}ms`,
+      `Real tsc refs  : unbuiltTS6305=${unbuiltTs6305 ? 'EXPOSED' : 'CLEAN'} | crossPkgTS2322=CAUGHT | staleDtsUpstream=${staleDtsReport.ok ? 'EXPOSED' : 'CAUGHT'} | solutionRootTsconfig=${solutionTsconfigReport.ok ? 'EXPOSED(0 files checked)' : 'CAUGHT'} | tsconfigBaseCacheInvalidation=PASS(TS2307) | warmMs=${(warm1.durationMs).toFixed(1)}ms->${(warm2.durationMs).toFixed(1)}ms`,
     );
     console.log(
       `Arch @acme/*   : exactAliasForbid=CAUGHT | globBarrel(@acme/billing/**)=${globArchFindings.length === 0 ? 'EXPOSED(0 findings)' : 'CAUGHT'}`,
@@ -1983,7 +1983,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (6 TS composite refs) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | ripple=PASS | W81-04=PASS | nested CLI+Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (6 TS composite refs) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | ripple=PASS | W81-04=PASS | nested CLI+Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=TS project references ripple through a pnpm workspace`,
     );
   } finally {
     try {

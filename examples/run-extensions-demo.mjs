@@ -510,7 +510,7 @@ try {
 
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
-  console.log(`Summary        : PASS in ${elapsedSec}s | extensions=3/3 verified | zero repo pollution`);
+  console.log(`Summary        : PASS in ${elapsedSec}s | extensions=3/3 verified | zero repo pollution | proves=optional extensions load and verify end-to-end`);
 } finally {
   try { disposeMutator?.(); } catch { /* ignore */ }
   try { cockpitHandle?.dispose(); } catch { /* ignore */ }

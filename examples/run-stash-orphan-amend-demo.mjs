@@ -1093,7 +1093,7 @@ try {
   console.log(`Temp Main repo : ${mainRepo}`);
   console.log(`Temp Release wt: ${wtRelease}`);
   console.log(`External DSH   : ${dshHome}`);
-  console.log(`Seed           : ${trackedCount} files / ${mainCommitCount} commits via fast-import in ${seedMs}ms`);
+  console.log(`Seed           : ${trackedCount} files / ${mainCommitCount} commits via fast-import in ${(seedMs).toFixed(1)}ms`);
 
   // ==========================================================================
   // Stage 1 — Deep Stash Stack + Pop-Conflict Characterization + Crash-Recovery WIP Preservation
@@ -1609,7 +1609,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${mainCommitCount} commits | stashStack=5 (refs/stash concealed, pop-conflict characterized, crash-recovery preserved) | orphanReleaseNotes+worktree=PASS | amendChain=5 (baseCommitSha resolvable, gc crash-ref pinning) | T2(3-Lang, 0 custom verifiers) | Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+    `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${mainCommitCount} commits | stashStack=5 (refs/stash concealed, pop-conflict characterized, crash-recovery preserved) | orphanReleaseNotes+worktree=PASS | amendChain=5 (baseCommitSha resolvable, gc crash-ref pinning) | T2(3-Lang, 0 custom verifiers) | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=stash stacks and orphan histories survive amend chains`,
   );
 } finally {
   for (const h of hosts) {

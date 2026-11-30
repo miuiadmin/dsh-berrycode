@@ -1139,7 +1139,7 @@ async function main() {
     assert.ok(secretGuard.findings.some((f) => f.ruleId === 'SECRET_EXPOSURE'));
 
     console.log(
-      `Scale verified : ${TOTAL_DOMAIN_FILES} domain files (payments=${PAYMENTS_FILE_COUNT}, risk=${RISK_FILE_COUNT}, legacy=${LEGACY_FILE_COUNT}; ${allTracked.length} total tracked) + 2x 160000 submodules (iso20022-spec, basel-rules) | seed=${seedMs}ms (wt=${wtMs}ms)`,
+      `Scale verified : ${TOTAL_DOMAIN_FILES} domain files (payments=${PAYMENTS_FILE_COUNT}, risk=${RISK_FILE_COUNT}, legacy=${LEGACY_FILE_COUNT}; ${allTracked.length} total tracked) + 2x 160000 submodules (iso20022-spec, basel-rules) | seed=${(seedMs).toFixed(1)}ms (wt=${(wtMs).toFixed(1)}ms)`,
     );
     console.log(
       `Sparse cones   : wt-payments=domains/payments(skip=${payFlags.skip.length}, onDisk=payments-only) | wt-risk=domains/risk(skip=${riskFlags.skip.length}, onDisk=risk-only) | perWorktreeInfo=2/2`,
@@ -2088,7 +2088,7 @@ async function main() {
 
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | 4000 files (600 pay + 600 risk + 2800 legacy) + 2x 160000 submodules + 2 sparse linked worktrees | O(dirty)=${medianDirtyMs.toFixed(1)}ms | unpacked v${version} .tgz + 4/4 plugins | Go+Python+TS(100% V8 Rung-5) | Curia 0 warnings | zero repo pollution`,
+      `Summary        : PASS in ${elapsedSec}s | 4000 files (600 pay + 600 risk + 2800 legacy) + 2x 160000 submodules + 2 sparse linked worktrees | O(dirty)=${medianDirtyMs.toFixed(1)}ms | unpacked v${version} .tgz + 4/4 plugins | Go+Python+TS(100% V8 Rung-5) | Curia 0 warnings | zero repo pollution | proves=4k-file mega-repo unpacks and runs dual sparse worktrees`,
     );
   } finally {
     while (extDisposers.length > 0) {

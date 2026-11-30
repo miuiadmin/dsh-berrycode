@@ -1102,7 +1102,7 @@ try {
   console.log(`Temp Git repo  : ${repoRoot}`);
   console.log(`External DSH   : ${dshHome}`);
   console.log(
-    `Monorepo scale : 6 packages | ${sourceFileCount} real .ts/.tsx/.mjs files | ${commitCount} commits | root tsconfig=false | seed=${seedMs}ms`,
+    `Monorepo scale : 6 packages | ${sourceFileCount} real .ts/.tsx/.mjs files | ${commitCount} commits | root tsconfig=false | seed=${(seedMs).toFixed(1)}ms`,
   );
   console.log(`Loaded bundles : dsh-host/lib/index.js (${hostMod.name}) + dsh-host/lib/client.js (${clientMod.name}) + cli/lib/bin.js`);
   console.log(
@@ -2134,7 +2134,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 6 pkgs/${sourceFileCount} files/${commitCount} commits | O(dirty)=${medianDirtyMs.toFixed(1)}ms | reuse=${reuseCatalogBytes}B/1200B | prewarm=${prewarmBytes}B/2200B | cli(nested)=PASS | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 6 pkgs/${sourceFileCount} files/${commitCount} commits | O(dirty)=${medianDirtyMs.toFixed(1)}ms | reuse=${reuseCatalogBytes}B/1200B | prewarm=${prewarmBytes}B/2200B | cli(nested)=PASS | zero repo pollution | proves=SaaS monorepo reuses compiled slices under caps`,
   );
 } finally {
   try {

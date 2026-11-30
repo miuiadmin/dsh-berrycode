@@ -681,7 +681,7 @@ try {
   assert.equal(attacksBlocked, 12);
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
-  console.log(`Summary        : PASS in ${elapsedSec}s | attacksBlocked=${attacksBlocked}/12 | zero repo pollution`);
+  console.log(`Summary        : PASS in ${elapsedSec}s | attacksBlocked=${attacksBlocked}/12 | zero repo pollution | proves=red-team gauntlet blocks all twelve attacks`);
 } finally {
   try { host?.dispose(); } catch { /* ignore */ }
   resetRetainedPluginBucket(retainedModule);

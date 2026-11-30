@@ -1154,7 +1154,7 @@ try {
   console.log(`Temp Main repo : ${mainRepo}`);
   console.log(`Temp Moved wt  : ${wtNew}`);
   console.log(`External DSH   : ${dshHome}`);
-  console.log(`Seed           : ${trackedCount} files / ${mainCommitCount} commits via fast-import in ${seedMs}ms`);
+  console.log(`Seed           : ${trackedCount} files / ${mainCommitCount} commits via fast-import in ${(seedMs).toFixed(1)}ms`);
 
   // ==========================================================================
   // Stage 1 — Index v4 + untrackedCache + manyFiles + splitIndex: safe fallback,
@@ -1787,7 +1787,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${mainCommitCount} commits | indexV4+untrackedCache+manyFiles+splitIndex (safe fallback, O(dirty) byte-exact rollback, downgrade probes) | worktree lock/move/repair (same state.db, CLI re-key bridge + rebind recovery) | .git corruption caught pre-repair | T2(3-Lang, 0 custom verifiers) | Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+    `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/${mainCommitCount} commits | indexV4+untrackedCache+manyFiles+splitIndex (safe fallback, O(dirty) byte-exact rollback, downgrade probes) | worktree lock/move/repair (same state.db, CLI re-key bridge + rebind recovery) | .git corruption caught pre-repair | T2(3-Lang, 0 custom verifiers) | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=worktree move and index v4 recover from corruption`,
   );
 } finally {
   for (const h of hosts) {

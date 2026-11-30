@@ -1636,10 +1636,10 @@ async function main() {
     assert.equal(gitSync(repoRoot, ['status', '--porcelain']), '', 'Repo must be clean after Stage 1 restore');
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 3600) | fast-import=${seedMs}ms | cp=${cpMs}ms | O(dirty) median=${medianDirtyMs}ms (200 dirty)`,
+      `Scale verified : ${trackedCount} tracked files (>= 3600) | fast-import=${(seedMs).toFixed(1)}ms | cp=${(cpMs).toFixed(1)}ms | O(dirty) median=${(medianDirtyMs).toFixed(1)}ms (200 dirty)`,
     );
     console.log(
-      `Benign 200 FP  : filesEdited=200 (edit=${editMs}ms) | diffBytes=${benignDiff.length} | runDiffGuard=${dgReport.durationMs}ms | findings=0 | falsePositives=0 (0.0% FP)`,
+      `Benign 200 FP  : filesEdited=200 (edit=${(editMs).toFixed(1)}ms) | diffBytes=${benignDiff.length} | runDiffGuard=${(dgReport.durationMs).toFixed(1)}ms | findings=0 | falsePositives=0 (0.0% FP)`,
     );
 
     // ========================================================================
@@ -2463,7 +2463,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | benign200=0 FP (0.0%) | git mv R100+C100=PASS | attacks=10/10 CAUGHT | 4-Lang=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | benign200=0 FP (0.0%) | git mv R100+C100=PASS | attacks=10/10 CAUGHT | 4-Lang=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=SIEM/SOAR detection catches attacks with zero false positives`,
     );
   } finally {
     process.env.PATH = savedPath;

@@ -2148,7 +2148,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${fileCount} files | O(dirty)=${medianDirtyMs.toFixed(1)}ms | binary+shader diff-guard=0 crashes | apply_patch+throw rollback=byte-exact | runBuildBeforeTest=PASS vs R2-05 dist/evil.js=ROLLED_BACK | mutator=100% V8 | Py+Vitest+Rust+Owner=PASS | Curia --strict 0 warnings | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | ${fileCount} files | O(dirty)=${medianDirtyMs.toFixed(1)}ms | binary+shader diff-guard=0 crashes | apply_patch+throw rollback=byte-exact | runBuildBeforeTest=PASS vs R2-05 dist/evil.js=ROLLED_BACK | mutator=100% V8 | Py+Vitest+Rust+Owner=PASS | Curia --strict 0 warnings | zero repo pollution | proves=game engine guards binary/shader diffs and build order`,
   );
 } finally {
   if (savedPath === undefined) delete process.env.PATH;

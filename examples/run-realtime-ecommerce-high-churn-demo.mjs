@@ -1265,7 +1265,7 @@ try {
   let execCtx = makeExecCtx('sess-ecom-main', 'agent-ecom-main');
 
   console.log(
-    `Scale verified : 12 domains x ${FILES_PER_DOMAIN} = ${trackedDomainFiles.length} tracked files | ${IGNORED_CACHE_COUNT} ignored cache | ${commitCount} commits | ${specialAssetCount} CJK/brackets/binary assets | seed=${seedMs}ms`,
+    `Scale verified : 12 domains x ${FILES_PER_DOMAIN} = ${trackedDomainFiles.length} tracked files | ${IGNORED_CACHE_COUNT} ignored cache | ${commitCount} commits | ${specialAssetCount} CJK/brackets/binary assets | seed=${(seedMs).toFixed(1)}ms`,
   );
   console.log(
     `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms (< 450ms across 5 cycles on 3,000 files)`,
@@ -1898,7 +1898,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 12 domains/3000 files+100 cache+50 commits | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 25 units/5 slices | double SIGKILL recovery=PASS | events=${events.length} | unpacked .tgz host<->CLI=PASS`,
+    `Summary        : PASS in ${elapsedSec}s | 12 domains/3000 files+100 cache+50 commits | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 25 units/5 slices | double SIGKILL recovery=PASS | events=${events.length} | unpacked .tgz host<->CLI=PASS | proves=high-churn commerce repo survives double SIGKILL`,
   );
 } finally {
   try {

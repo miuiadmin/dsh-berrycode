@@ -10,6 +10,7 @@ import { performance } from 'node:perf_hooks';
 import type { AnalyzerFinding, AnalyzerReport, CancelSignal } from '@berrycode/core';
 import { findArchManifestPath, runArchFitnessCheck } from './arch-fitness.js';
 import { execHardenedGit, inspectGitHead, resolveSafePath, sanitizeChildEnv } from './git-workspace.js';
+import { boundedSet } from './internal.js';
 
 export type NativeAnalyzerName = 'curia-docs' | 'tsc' | 'oxlint' | 'biome' | 'eslint' | 'ruff' | 'cargo-clippy';
 export interface AnalyzerCommandSpec { readonly name: NativeAnalyzerName; readonly command: string; readonly args: readonly string[]; }
@@ -54,8 +55,7 @@ async function loadHeadSpecials(realRoot: string, commonDir: string, headOid: st
   const ls = await execHardenedGit(realRoot, ['ls-tree', '-r', '-z', 'HEAD']); if (ls.exitCode !== 0) return null;
   const syms: string[] = [], subs: string[] = [];
   for (const rec of ls.stdout.split('\0')) { const t = rec.indexOf('\t'); if (t > 0) { if (rec.startsWith('120000 ')) syms.push(rec.slice(t + 1)); else if (rec.startsWith('160000 ')) subs.push(rec.slice(t + 1)); } }
-  const val = { syms, subs }; if (TSC_HEAD_SPECIAL_CACHE.size >= 64) TSC_HEAD_SPECIAL_CACHE.delete(TSC_HEAD_SPECIAL_CACHE.keys().next().value!);
-  return TSC_HEAD_SPECIAL_CACHE.set(key, val), val;
+  return boundedSet(TSC_HEAD_SPECIAL_CACHE, key, { syms, subs }, 64);
 }
 async function tscRepoDigest(realRoot: string, depth = 0): Promise<string | null> {
   const h = createHash('sha256'), seenDirs = new Set<string>(), matchPath = (rel: string, inDist: boolean): boolean => (inDist ? DTS_RE.test(rel) : JS_TS_RE.test(rel) || TSC_CFG_RE.test(rel));
@@ -195,7 +195,7 @@ export async function runNativeAnalyzers(repoRoot: string, changedPaths: readonl
     if (res.aborted || signal?.aborted) { aborted = true; return [spec.name, [], true]; }
     const combined = [res.stdout, res.stderr].filter(Boolean).join('\n'), parsed = parseAnalyzerOutput(spec.name, combined, repoRoot);
     if (res.exitCode !== 0 && !parsed.some((f) => f.severity === 'error')) parsed.push({ analyzer: spec.name, severity: 'error', path: '.', message: combined.replace(ANSI_RE, '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || `${spec.name} exited with code ${res.exitCode}` });
-    if (cacheKey && digest && res.exitCode === 0 && parsed.length === 0) { if (TSC_CLEAN_CACHE.size >= 64) TSC_CLEAN_CACHE.delete(TSC_CLEAN_CACHE.keys().next().value!); TSC_CLEAN_CACHE.set(cacheKey, digest); } else if (cacheKey) TSC_CLEAN_CACHE.delete(cacheKey);
+    if (cacheKey && digest && res.exitCode === 0 && parsed.length === 0) boundedSet(TSC_CLEAN_CACHE, cacheKey, digest, 64); else if (cacheKey) TSC_CLEAN_CACHE.delete(cacheKey);
     return [spec.name, parsed, false];
   };
   for (let i = 0; i < specs.length && !aborted && !signal?.aborted; ) {

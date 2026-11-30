@@ -1678,7 +1678,7 @@ async function main() {
     assert.equal(statusAfterStage1, '', `Expected empty git status --porcelain, got:\n${statusAfterStage1}`);
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 2200) | fast-import=${seedMs}ms | cp=${cpMs}ms | O(dirty) median=${medianDirtyMs}ms (50 dirty)`,
+      `Scale verified : ${trackedCount} tracked files (>= 2200) | fast-import=${(seedMs).toFixed(1)}ms | cp=${(cpMs).toFixed(1)}ms | O(dirty) median=${(medianDirtyMs).toFixed(1)}ms (50 dirty)`,
     );
     console.log(
       `W83-01 VFS TSC : noOutDir(packages/pricing -> packages/risk-ui) | runner=node-VFS-createSolutionBuilder | emittedOnDisk=0 | gitStatus=CLEAN | crossRefTS2322=CAUGHT(api+cli) | fixed=PASS(api+cli)`,
@@ -2337,7 +2337,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | W83-01 VFS-tsc(0 emit)=PASS | W83-02+CrossLeaseMv+SecRename=PASS | 4-Lang(C++20/Rust/Py/TS V8 100%)=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | W83-01 VFS-tsc(0 emit)=PASS | W83-02+CrossLeaseMv+SecRename=PASS | 4-Lang(C++20/Rust/Py/TS V8 100%)=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=quant trading monorepo runs C++/Rust/Python oracles`,
     );
   } finally {
     process.env.PATH = savedPath;

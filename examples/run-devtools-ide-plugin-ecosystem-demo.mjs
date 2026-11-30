@@ -1358,7 +1358,7 @@ try {
   assert.equal(lockPlanRes.ok, true, `lock_plan failed: ${JSON.stringify(lockPlanRes)}`);
 
   console.log(
-    `IDE scale      : ${trackedFiles.length} tracked files (>= 850) across 6 packages | JSONC tsconfigs=4/4 (+base, strict JSON.parse=throws) | seed=${seedMs}ms (write=${writeMs}ms, git=${gitCommitMs}ms)`,
+    `IDE scale      : ${trackedFiles.length} tracked files (>= 850) across 6 packages | JSONC tsconfigs=4/4 (+base, strict JSON.parse=throws) | seed=${(seedMs).toFixed(1)}ms (write=${(writeMs).toFixed(1)}ms, git=${(gitCommitMs).toFixed(1)}ms)`,
   );
   console.log(
     `JSONC real tsc : 4/4 packages PASS (0 JSON.parse crashes) | TS2322 caught in ast-core-ts + webview-ui-tsx(.tsx) -> restored PASS`,
@@ -1995,7 +1995,7 @@ try {
     }
   }
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${trackedFiles.length} files/6 pkgs/4 JSONC tsconfigs | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 4 custom hooks+dispose=PASS | 3-hop tamper=BLOCKED | Rust+Py+Node+TSX=PASS | Curia 0 warnings`,
+    `Summary        : PASS in ${elapsedSec}s | ${trackedFiles.length} files/6 pkgs/4 JSONC tsconfigs | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 4 custom hooks+dispose=PASS | 3-hop tamper=BLOCKED | Rust+Py+Node+TSX=PASS | Curia 0 warnings | proves=IDE plugin ecosystem enforces hooks and tamper blocks`,
   );
 } finally {
   try {

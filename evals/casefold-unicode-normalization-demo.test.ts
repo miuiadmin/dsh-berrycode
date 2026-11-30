@@ -42,7 +42,7 @@ describe('examples/run-casefold-unicode-normalization-demo.mjs Large-Project Dem
       '[Stage 1] FS Sensitivity Probes + Git Casefold/Normalization Characterization + Control-Plane Digest Invariance',
       'FS probes      : caseInsensitive=',
       '| trackedCase=src/CaseFold.mjs | trackedNFC=src/café.mjs | trackedCJK=src/计费/税率.mjs',
-      'Control plane  : verifyGitControlPlane=PASS | ignorecaseFlipDigestInvariant=true (non-security key) | repoHash=',
+      'Control plane  : verifyGitControlPlane=PASS | ignorecaseFlipDigestInvariant=false (security key: checkout byte-affecting) | repoHash=',
       '[Stage 2] Case-Alias + NFC/NFD Canonical-Equivalence + CJK Unauthorized Write Byte-Exact Rollback',
       'Case-alias     : ',
       '| CJK=ROLLED_BACK(byte-exact) | leftovers=0',

@@ -81,10 +81,8 @@ function resolveCuriaEndpoint(root: string, startAbs: string): { readonly abs: s
 /** 扫描 docs/*.md 与 .agents/plans/<mod>/design.md，解析 Curia 头块并沿 Superseded-by 链定位现行文档。 */
 export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): readonly string[] {
   const root = realRootOf(repoRoot), active = new Map<string, string>();
-  const candidates = [
-    ...listDir(path.join(root, 'docs')).filter((e) => e.isFile() && e.name.endsWith('.md')).map((e) => path.join(root, 'docs', e.name)),
-    ...listDir(path.join(root, '.agents', 'plans')).filter((e) => e.isDirectory()).map((e) => path.join(root, '.agents', 'plans', e.name, 'design.md')).filter((p) => fs.existsSync(p)),
-  ];
+  const candidates = [...listDir(path.join(root, 'docs')).filter((e) => e.isFile() && e.name.endsWith('.md')).map((e) => path.join(root, 'docs', e.name)),
+    ...listDir(path.join(root, '.agents', 'plans')).filter((e) => e.isDirectory()).map((e) => path.join(root, '.agents', 'plans', e.name, 'design.md')).filter((p) => fs.existsSync(p))];
   for (const abs of candidates) {
     const res = resolveCuriaEndpoint(root, abs); if (!res) continue;
     const rel = normalizePosixPath(path.relative(root, res.abs));
@@ -94,8 +92,7 @@ export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): r
   for (const entry of listDir(path.join(root, '.berrycode', 'specs')).filter((e) => e.isFile() && e.name.endsWith('.md'))) {
     if (active.size >= maxPointers) break;
     const abs = realInside(root, path.join(root, '.berrycode', 'specs', entry.name)); if (!abs) continue;
-    const rel = normalizePosixPath(path.relative(root, abs));
-    if (!active.has(rel)) active.set(rel, `${rel} (opt-in spec)`);
+    const rel = normalizePosixPath(path.relative(root, abs)); if (!active.has(rel)) active.set(rel, `${rel} (opt-in spec)`);
   }
   return [...active.values()];
 }

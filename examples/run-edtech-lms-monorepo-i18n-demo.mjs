@@ -1340,7 +1340,7 @@ async function main() {
     );
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 1700) | ${tsCount} .ts | 5 scripts + 4-byte emoji | core.quotepath=true (raw octal=CONFIRMED) | seeded in ${seedMs}ms`,
+      `Scale verified : ${trackedCount} tracked files (>= 1700) | ${tsCount} .ts | 5 scripts + 4-byte emoji | core.quotepath=true (raw octal=CONFIRMED) | seeded in ${(seedMs).toFixed(1)}ms`,
     );
     console.log(
       `O(dirty) bench : cp=${cpMs.toFixed(1)}ms | median=${medianDirtyMs.toFixed(1)}ms (< 1000ms) | max=${maxDirtyMs.toFixed(1)}ms over 6 i18n+emoji files`,
@@ -2033,7 +2033,7 @@ async function main() {
     assert.equal(integrityOk, 'ok', `Expected PRAGMA integrity_check=ok, got ${integrityOk}`);
 
     console.log(
-      `Nested tsconfig: 3-level extends (base -> config/tsconfig.strict.json -> lms-assessment) | strictTS2322=CAUGHT | cacheInvalidation=PASS | warmMs=${tscWarm1.durationMs}ms->${tscWarm2.durationMs}ms | closureExtends=${intermediateLocked ? 'LOCKED' : 'EXPOSED'}`,
+      `Nested tsconfig: 3-level extends (base -> config/tsconfig.strict.json -> lms-assessment) | strictTS2322=CAUGHT | cacheInvalidation=PASS | warmMs=${(tscWarm1.durationMs).toFixed(1)}ms->${(tscWarm2.durationMs).toFixed(1)}ms | closureExtends=${intermediateLocked ? 'LOCKED' : 'EXPOSED'}`,
     );
     console.log(
       `3-Lang Runners : Vitest(${vitestGreen.receipts[0].passedCount}/3) + Go go-test-json(${goGreen.receipts[0].passedCount}/3) + Python unittest(${pyGreen.receipts[0].passedCount}/3, __pycache__=0) | customVerifiers=0 | hostRulingSlice400=${hostRulingSliceBugExposed ? 'EXPOSED' : 'CLEAN'}`,
@@ -2154,7 +2154,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (5 scripts + emoji, quotepath=true) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 4-cap lone-surrogate audit=PASS | Vitest+Go+Python+tsconfig-extends=PASS | CLI+Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (5 scripts + emoji, quotepath=true) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 4-cap lone-surrogate audit=PASS | Vitest+Go+Python+tsconfig-extends=PASS | CLI+Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=EdTech LMS handles five-script i18n and Unicode audits`,
     );
   } finally {
     try {

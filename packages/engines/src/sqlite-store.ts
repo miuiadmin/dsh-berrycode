@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { computeEventHash, GENESIS_HASH, type AmendmentReconcileInput, type AmendmentReconcileResult, type AssessVerdict, type BerryErrorCode, type IntegritySentinelResult, type LedgerNote, type LedgerNoteKind, type OracleKind, type OracleProofStatus, type OracleRecord, type ReqKind, type ReqStatus, type RequirementRecord, type RunOutcome, type RunRecord, type RunState, type RunTier, type StateStorePort, type StateTx, type TimeoutTier, type UnitKind, type UnitStatus, type WorkUnitRecord } from '@berrycode/core';
+import { isPidAlive } from './internal.js';
 import { CODE_SCHEMA_VERSION, runSqliteMigrations, SchemaVersionTooNewError } from './sqlite-migrations.js';
 
 export interface ExternalDbPath { readonly dir: string; readonly dbPath: string; readonly repoHash: string; }
@@ -18,11 +19,9 @@ export interface StoredOracleMeta { readonly lockedTestPaths: readonly string[];
 export interface StoredEventRecord { readonly seq: number; readonly runId: string; readonly unitId: string | null; readonly kind: string; readonly eventHash: string; readonly payloadJson: string; readonly createdAt: number; }
 export type RunFieldPatch = Partial<Pick<RunRecord, 'activeUnitId' | 'state' | 'outcome' | 'currentObjective' | 'objectiveRevision' | 'activeCheckpointRef' | 'pendingIntegrationTreeSha' | 'workspaceTreeEpoch' | 'ultracodeClarified' | 'unitsDoneSinceAssess' | 'remediationRounds' | 'lastAssessWorkflowId' | 'lastAssessEpoch' | 'lastAssessVerdict' | 'maxBudgetUsd' | 'spentUsd' | 'spentTokens' | 'maxHours' | 'leaseExpiresAt'>>;
 export class ControlPlaneTamperedError extends Error {
-  readonly code: Extract<BerryErrorCode, 'CONTROL_PLANE_TAMPERED'> = 'CONTROL_PLANE_TAMPERED'; override readonly name = 'ControlPlaneTamperedError'; constructor(detail: string) { super(detail); }
-}
+  readonly code: Extract<BerryErrorCode, 'CONTROL_PLANE_TAMPERED'> = 'CONTROL_PLANE_TAMPERED'; override readonly name = 'ControlPlaneTamperedError'; constructor(detail: string) { super(detail); } }
 export class RunLockedError extends Error {
-  readonly code: Extract<BerryErrorCode, 'RUN_LOCKED_BY_OTHER_SESSION'> = 'RUN_LOCKED_BY_OTHER_SESSION'; override readonly name = 'RunLockedError';
-  readonly activeRunId: string; readonly ownerSessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number;
+  readonly code: Extract<BerryErrorCode, 'RUN_LOCKED_BY_OTHER_SESSION'> = 'RUN_LOCKED_BY_OTHER_SESSION'; override readonly name = 'RunLockedError'; readonly activeRunId: string; readonly ownerSessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number;
   constructor(run: RunRecord) { super(`Workspace locked by session ${run.ownerSessionId} (pid=${run.ownerPid}, run=${run.runId})`); this.activeRunId = run.runId; this.ownerSessionId = run.ownerSessionId; this.ownerPid = run.ownerPid; this.leaseExpiresAt = run.leaseExpiresAt; } }
 interface SentinelTriple { readonly ino: number; readonly dataVersion: number; readonly criticalTableSha256: string; }
 type Row = Record<string, unknown>;
@@ -35,7 +34,6 @@ const NOTE_COLS = ['note_id', 'workspace_root', 'kind', 'scope_path', 'title', '
 
 const buildUpsertSql = (table: string, pk: string, cols: readonly string[], skip: readonly string[] = [], where = ''): string => { const skipSet = new Set([pk, ...skip]); return `INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')}) ON CONFLICT(${pk}) DO UPDATE SET ${cols.filter((c) => !skipSet.has(c)).map((c) => `${c}=excluded.${c}`).join(',')}${where ? ` WHERE ${where}` : ''}`; };
 export function resolveExternalDbPath(gitCommonDir: string, dshHome?: string): ExternalDbPath { const repoHash = createHash('sha256').update(realpathSync(gitCommonDir)).digest('hex').slice(0, 16); const dir = join(dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'berrycode', 'repos', repoHash); return { dir, dbPath: join(dir, 'state.db'), repoHash }; }
-function defaultIsPidAlive(pid: number): boolean { if (!Number.isSafeInteger(pid) || pid <= 0) return false; try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; } }
 const isThenable = (v: unknown): v is PromiseLike<unknown> => (typeof v === 'object' || typeof v === 'function') && v !== null && typeof (v as { then?: unknown }).then === 'function';
 const optStr = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
 const optNum = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
@@ -69,20 +67,15 @@ export class SqliteStateStore implements StateStorePort {
       if (!options.gitCommonDir) throw new Error('SqliteStateStore.open requires dbPath or gitCommonDir');
       ({ dbPath, dir } = resolveExternalDbPath(options.gitCommonDir, options.dshHome));
     } else if (dbPath !== ':memory:') dir = dirname(dbPath);
+    const file = dbPath, pidAlive = options.isPidAlive ?? isPidAlive, clock = options.now ?? (() => Date.now());
+    const launch = (db: DatabaseSync, readOnly: boolean, setup: () => void): SqliteStateStore => { try { setup(); return new SqliteStateStore(db, file, pidAlive, clock, readOnly, options.workspaceRoot); } catch (err) { db.close(); throw err; } };
     if (options.readOnly) {
-      const db = new DatabaseSync(dbPath, { readOnly: true });
-      try {
-        db.exec('PRAGMA busy_timeout = 5000;'); const uv = Number((db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined)?.user_version ?? 0);
-        if (uv > CODE_SCHEMA_VERSION) throw new SchemaVersionTooNewError(uv, CODE_SCHEMA_VERSION);
-        db.exec('BEGIN;'); return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()), true, options.workspaceRoot);
-      } catch (err) { db.close(); throw err; }
+      const db = new DatabaseSync(file, { readOnly: true });
+      return launch(db, true, () => { db.exec('PRAGMA busy_timeout = 5000;'); const uv = Number((db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined)?.user_version ?? 0); if (uv > CODE_SCHEMA_VERSION) throw new SchemaVersionTooNewError(uv, CODE_SCHEMA_VERSION); db.exec('BEGIN;'); });
     }
     if (dir !== null) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
-    const db = new DatabaseSync(dbPath);
-    try {
-      runSqliteMigrations(db, { dbPath }); if (dir !== null) { chmodSync(dir, 0o700); chmodSync(dbPath, 0o600); }
-      return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()), false, options.workspaceRoot);
-    } catch (err) { db.close(); throw err; }
+    const db = new DatabaseSync(file);
+    return launch(db, false, () => { runSqliteMigrations(db, { dbPath: file }); if (dir !== null) { chmodSync(dir, 0o700); chmodSync(file, 0o600); } });
   }
   #expandWsSet(seeds: Iterable<string>): string[] { const ks = new Set(seeds), cs = new Set([...ks].map(canonWs)); if (ks.size > 0) for (const r of this.#db.prepare('SELECT DISTINCT workspace_root FROM runs UNION SELECT DISTINCT workspace_root FROM ledger_notes').all() as { workspace_root?: unknown }[]) { const rw = String(r.workspace_root ?? ''); if (rw && cs.has(canonWs(rw))) ks.add(rw); } return [...ks].sort(); }
   #expandWs(ws: string): string[] { return this.#expandWsSet(wsMatch(ws)); }

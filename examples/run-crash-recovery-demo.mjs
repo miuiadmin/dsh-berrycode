@@ -522,7 +522,7 @@ try {
 
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
-  console.log(`Summary        : PASS in ${elapsedSec}s | crashRef=${briefing.crashRef} | briefing=${briefingBytes}B/${RECOVERY_BRIEFING_MAX_BYTES}B | chainValid=${report.eventChain.valid} | zero repo pollution`);
+  console.log(`Summary        : PASS in ${elapsedSec}s | crashRef=${briefing.crashRef} | briefing=${briefingBytes}B/${RECOVERY_BRIEFING_MAX_BYTES}B | chainValid=${report.eventChain.valid} | zero repo pollution | proves=SIGKILL recovery resumes a T3 run with redacted briefing`);
 } finally {
   try { crashedHost?.dispose(); } catch { /* ignore */ }
   try { host?.dispose(); } catch { /* ignore */ }

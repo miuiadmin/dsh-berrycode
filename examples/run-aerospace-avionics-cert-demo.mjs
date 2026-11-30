@@ -1073,7 +1073,7 @@ try {
   }
 
   console.log(
-    `Scale verified : 8 subsystems x 300 = ${trackedAvionicsChannels.length} avionics files (${trackedAll.length} tracked) | 2 submodules (160000: vendor/arinc-429, vendor/do178-spec) | seed=${sandbox.seedMs}ms`,
+    `Scale verified : 8 subsystems x 300 = ${trackedAvionicsChannels.length} avionics files (${trackedAll.length} tracked) | 2 submodules (160000: vendor/arinc-429, vendor/do178-spec) | seed=${(sandbox.seedMs).toFixed(1)}ms`,
   );
   console.log(
     `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms (< 1000ms over 2,400 files + 2 submodules) | lockedRollback=PASS | diffGuardSecret=CAUGHT`,
@@ -2262,7 +2262,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 2400 avionics files (${trackedAll.length} tracked) + 2x 160000 submodules | O(dirty)=${medianDirtyMs.toFixed(1)}ms | T0->T1->T2->T3 + W57-AUD-01 + 4/4 plugins + Dock 5/5 + Curia 0 warnings | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 2400 avionics files (${trackedAll.length} tracked) + 2x 160000 submodules | O(dirty)=${medianDirtyMs.toFixed(1)}ms | T0->T1->T2->T3 + W57-AUD-01 + 4/4 plugins + Dock 5/5 + Curia 0 warnings | zero repo pollution | proves=DO-178C avionics monorepo passes T0->T3 with amend and plugins`,
   );
 } finally {
   try {

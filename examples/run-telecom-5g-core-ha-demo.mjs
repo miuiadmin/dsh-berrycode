@@ -1141,7 +1141,7 @@ try {
   console.log(`External DSH   : ${dshHome}`);
   console.log(`Base temp dir  : ${sandbox.baseTmp}`);
   console.log(
-    `Scale verified : ${trackedFiles.length} tracked files (>= 1,800) | maxDepth=${maxDepth} (>= 10) | go.work=[ran/amf-go, ran/smf-go] | .gitignore negation=VERIFIED | seed=${seedMs}ms`,
+    `Scale verified : ${trackedFiles.length} tracked files (>= 1,800) | maxDepth=${maxDepth} (>= 10) | go.work=[ran/amf-go, ran/smf-go] | .gitignore negation=VERIFIED | seed=${(seedMs).toFixed(1)}ms`,
   );
 
   // ==========================================================================
@@ -2343,7 +2343,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${trackedFiles.length} files/10-level tree/symRepoRoot | O(dirty)=${medianDirtyMs.toFixed(1)}ms | BerrycodeConfig matrix=PASS | Go go.work+Py+TS(100% V8)+/berry amend+P1-P4=PASS | Curia 0 warnings | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | ${trackedFiles.length} files/10-level tree/symRepoRoot | O(dirty)=${medianDirtyMs.toFixed(1)}ms | BerrycodeConfig matrix=PASS | Go go.work+Py+TS(100% V8)+/berry amend+P1-P4=PASS | Curia 0 warnings | zero repo pollution | proves=5G core HA monorepo handles symlinked roots and config`,
   );
 } finally {
   for (const [k, v] of Object.entries(savedGoEnv)) {

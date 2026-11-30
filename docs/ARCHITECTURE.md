@@ -2,7 +2,7 @@
 
 Type: standard
 Status: current
-Updated: 2026-11-30
+Updated: 2026-12-01
 Version: 1.2.0
 
 > **版本状态**：`v1.2.0`（经两轮 18-Agent 深度对抗审计与本机 DSH `0.2.2-rc.5` 源码实测收敛定版，唯一权威架构标准）  
@@ -43,7 +43,7 @@ Version: 1.2.0
 - **一轮三路红队裁决（`D-01`–`D-18`，v1.0.0）**：确立 5 态 FSM、6+1 单职责 SQLite 表、4 条写前零误报红线、砍掉内存 HMAC / `TodoUnitFold` / 自研多语言解析器 / 强制 git hook，并对齐 DSH 0.2.2-rc.5 顶层最小 `inject = ['agents', 'tools']` 与 `provide = ['berrycode']`。
 - **二轮五路审计与终审复验裁决（`D-19`–`D-25`，v1.2.0，完整实测证据见 `2026-11-28-v1-2-adversarial-audit.md` 与 `2026-11-28-architecture-v1-2-resilience-upgrade.md`）**：
   - **D-19（仓外控制面 + RAM 哨兵 fail-closed）**：废除仓内 `.dsh/berrycode/state.db` 与 `.git/info/exclude`，迁至仓外 `$DSH_HOME/berrycode/repos/<hash>/`；严禁跨 `await` 持有同步 SQLite 写锁，改以极短同步事务 + RAM `(ino, PRAGMA data_version, criticalTableSha256)` 哨兵失配即 fail-closed `PAUSED(CONTROL_PLANE_TAMPERED)` + `PRAGMA user_version` 在线迁移器。
-  - **D-20（O(dirty) 全非只读工具对账 + 加固 Git）**：废弃 10 万文件阻塞 5–45s 的全仓临时 `GIT_INDEX_FILE` + `git add -A`，改为 `tools/execute` around-dispatch 登记 `exec.token`（禁 `!result.isError` 跳过）+ `git --no-optional-locks status --porcelain=v2 -z` 选择性预镜像（引擎开销 O(dirty)，延迟预算见 §4.2）+ `execHardenedGit()` + POSIX 硬链接 `nlink === 1` + 持久化 PTY/MCP 纳管。
+  - **D-20（O(dirty) 全非只读工具对账 + 加固 Git）**：废弃 10 万文件阻塞 5–45s 的全仓临时 `GIT_INDEX_FILE` + `git add -A`，改为 `tools/execute` around-dispatch 登记 `exec.token`（禁 `!result.isError` 跳过）+ `git --no-optional-locks status --porcelain=v2 -z` 选择性预镜像（引擎开销 O(dirty)+O(index)，大仓总延迟由 `git status` 的 O(tracked) lstat 扫描主导，延迟预算见 §4.2）+ `execHardenedGit()` + POSIX 硬链接 `nlink === 1` + 持久化 PTY/MCP 纳管。
   - **D-21（传递测试闭包原地验证）**：砍掉 Task 2+ 冲突且 pnpm 逃逸的核心独立裁判 Worktree 与并发槽位池（留 `WorkspaceSlotPort` 给可选 `dsh-berrycode-parallel`），改为传递式测试底座闭包冻结 + `argv` 白名单 + JSON/JUnit 机器报告 + Build-Before-Test + `bind(0)`/`pgid` 回收 + 统一 V8/LCOV 回填 `dep_index`。
   - **D-22（宿主直调 `workflowEngine.start()`）**：彻底封死模型自传 3 行傀儡脚本绕过 UltraCode 门禁；`berry_step(assess)` 与 `berry_plan(preflight)` 宿主内直调原生 `workflowEngine.start()` 同步拿回执，砍掉后台 `job_output`/正则剥壳双通道；合并 Cross-Exam，A1/A5/A6 走同步 LLM、A2/A3/A4 默认走 `<50ms` 0-Token 确定性门。
   - **D-23（DSH 0.2.2-rc.5 API 精准校准）**：Preset 工具按 `agent` 动态调用 `ctx.tools.get(name, agent)`；技能挂载改用 `skillCtx.plugin(skillFilesystem, ...)`（无 `applyFilesystemProvider`）；单一全局 `session/event` 采四互斥桶与 `job/settled`；复用原生 `dsh-token-meter` 与 `llm.listModels(provider)`；自包含打包收口于 `packages/dsh-host/`；`amend` 改人类独占内存令牌。
@@ -93,7 +93,7 @@ Version: 1.2.0
             ▼                        ▼                              ▼
 ┌───────────────────────────────────────────────────────────────────────────────────────┐
 │         Layer 0: Pure Domain Kernel (packages/core, ≤1,900 LOC, 0 I/O)                │
-│  - 5-State 14-Edge Pure FSM & Transition Guards (完整领域类型见 plans/core/design.md)   │
+│  - 5-State 14-Edge Pure FSM & Transition Guards (核心领域类型见 plans/core/design.md)   │
 │  - Coverage Graph / reconcileAmendment / verifyAssessmentTruth / event_hash           │
 │  - 4-Gear Classifier / Micro-Capsule (≤260B) / Risk-Aware Model Router                │
 │  - R1-R4 Pure Firewall / 3-Bucket Failure & Flaky Reducer / Outbound Ports            │
@@ -109,7 +109,7 @@ Version: 1.2.0
 
 ### 3.3 跨层 Port 与 Cordis 原生扩展契约
 
-> 完整 Layer 0 领域值对象与纯函数算法唯一归属 `core/design.md`，本节仅定义跨层 Outbound Ports 与 Cordis 服务接口（遵守一事实一归属）。
+> Layer 0 领域值对象与纯函数算法唯一归属 `core/design.md`（完整公共导出以 `packages/core/src/index.ts` 为准），本节仅定义跨层 Outbound Ports 与 Cordis 服务接口（遵守一事实一归属）。
 
 ```ts
 export interface StateStorePort {
@@ -118,7 +118,7 @@ export interface StateStorePort {
   getActiveRun(workspaceRoot: string): RunRecord | null;
   reconcileAmendment(input: AmendmentReconcileInput): AmendmentReconcileResult;
   invalidateOraclesByPaths(runId: string, changedPaths: readonly string[]): readonly string[];
-  searchLedgerNotes(query: string, scopePath?: string, limitBytes?: number): readonly LedgerNote[];
+  searchLedgerNotes(query: string, scopePath?: string, limitBytes?: number, workspaceRoot?: string): readonly LedgerNote[];
 }
 
 export interface WorkspaceGitPort {
@@ -210,7 +210,7 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 
 ## 五、精炼核心数据模型、极简状态机与上下文经济学
 
-### 5.1 强类型仓外 SQLite 核心模型（6 张单职责运行表 + 1 张 FTS5 台账表）
+### 5.1 强类型仓外 SQLite 核心模型（6 张单职责运行表 + 1 张台账表 `ledger_notes`，含 FTS5 影子表）
 
 > **存储铁律**：`$DSH_HOME/berrycode/repos/<sha256(realpath(git-common-dir)).slice(0,16)>/state.db`（权限 `0700`/`0600`、WAL、短同步事务、`PRAGMA user_version` 在线迁移器）是运行态唯一权威，目标仓库零点文件污染。
 
@@ -302,6 +302,7 @@ CREATE TABLE oracles (
   locked_closure_hashes_json TEXT NOT NULL DEFAULT '{}', -- 传递式测试底座闭包 SHA-256 快照
   timeout_tier TEXT NOT NULL CHECK (timeout_tier IN ('fast_30s','integration_300s','heavy_600s')),
   red_receipt_sha TEXT,
+  cwd TEXT,                                  -- 可选测试工作目录（旧 v1 库经在线迁移补列）
   proof_status TEXT NOT NULL CHECK (proof_status IN ('unverified','proven','stale_by_ripple','failed','retired')),
   v8_diff_coverage REAL,
   dirty_epoch INTEGER NOT NULL DEFAULT 0,
@@ -400,7 +401,7 @@ END;
 | 7 | `EXECUTING` | `pause_or_stop` | `PAUSED` | 触发预算/Token 天花板、时间天花板、物理红线、`CONTROL_PLANE_TAMPERED`、`UNCLOSED_RUN_STALL` 或 `/berry pause` |
 | 8 | `VERIFYING` | `retry_or_advance` | `EXECUTING` | ① 确定性代码失败且 `retry_rung < 3`；② 当前单元绿灯提交但仍有下一待办单元 |
 | 9 | `VERIFYING` | `refine_next_slice` | `SCOPING` | 当前 Slice 评估通过且返回 `REFINE_NEXT_SLICE`（下一 Slice `is_sketch = 1`） |
-| 10 | `VERIFYING` | `breaker_or_redline` | `PAUSED` | R3 熔断（下游标 `blocked_by_upstream`）、跨轮 `remediation_rounds` 达上限、`FLAKY_STORM_EXCEEDED`、`CONTROL_PLANE_TAMPERED`、`UNCLOSED_RUN_STALL`、`C5` 死锁或物理硬停 |
+| 10 | `VERIFYING` | `breaker_or_redline` | `PAUSED` | R3 熔断（下游标 `blocked_by_upstream`）、跨轮 `remediation_rounds` 达上限或重复缺口 `gapSignature`、`FLAKY_STORM_EXCEEDED`、`CONTROL_PLANE_TAMPERED`、`UNCLOSED_RUN_STALL`、`C5` 死锁或物理硬停 |
 | 11 | `VERIFYING` | `all_invariants_closed` | `IDLE` | 五大不变量原子全绿（T3 另须四重物理证明全绿），置 `outcome = 'completed'` |
 | 12 | `PAUSED` | `resume_exec` | `EXECUTING` | 人类输入裁决并执行 `/berry resume`，注入脱敏 `RecoveryBriefing` 热恢复执行 |
 | 13 | `PAUSED` | `resume_replan` | `SCOPING` | 人类要求调整规划或执行 `/berry amend` 后恢复至 `SCOPING` |

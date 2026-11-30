@@ -1104,7 +1104,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | debtGate=verified | budgetBreaker=verified | remRescue=verified | cliGate=5/5 | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | debtGate=verified | budgetBreaker=verified | remRescue=verified | cliGate=5/5 | zero repo pollution | proves=debt gates, budget breakers, and remediation work together`,
   );
 } finally {
   try {

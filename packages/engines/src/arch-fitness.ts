@@ -77,10 +77,8 @@ export function parseArchManifest(raw: string): ArchManifest {
     if (!t) continue;
     const ind = clean.search(/\S/);
     if (ind === 0) {
-      cur = null; field = ''; curApi = '';
-      const k = splitKV(t)?.[0] ?? '';
-      sec = k === 'layers' ? 'layers' : k === 'canonical_owners' || k === 'canonicalOwners' ? 'canonical' : k === 'public_api' || k === 'publicApi' ? 'public' : '';
-      continue;
+      cur = null; field = ''; curApi = ''; const k = splitKV(t)?.[0] ?? '';
+      sec = k === 'layers' ? 'layers' : k === 'canonical_owners' || k === 'canonicalOwners' ? 'canonical' : k === 'public_api' || k === 'publicApi' ? 'public' : ''; continue;
     }
     if (sec === 'layers') {
       if (t.startsWith('- ')) {
@@ -102,10 +100,8 @@ export function parseArchManifest(raw: string): ArchManifest {
   return { layers, canonicalOwners, publicApi };
 }
 function collectFiles(root: string, dir: string, out: string[]): void {
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    if (SKIP_DIRS.has(e.name)) continue;
-    const full = join(dir, e.name);
-    if (e.isDirectory()) collectFiles(root, full, out); else if (e.isFile() && SRC_RE.test(e.name)) out.push(norm(relative(root, full)));
+  for (const e of readdirSync(dir, { withFileTypes: true })) { if (SKIP_DIRS.has(e.name)) continue;
+    const full = join(dir, e.name); if (e.isDirectory()) collectFiles(root, full, out); else if (e.isFile() && SRC_RE.test(e.name)) out.push(norm(relative(root, full)));
   }
 }
 function collectExports(realRoot: string, absFile: string, visited: Set<string>): Set<string> {

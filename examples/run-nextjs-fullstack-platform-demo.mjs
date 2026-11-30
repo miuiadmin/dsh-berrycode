@@ -1380,7 +1380,7 @@ try {
   console.log(`Temp Git repo  : ${repoRoot}`);
   console.log(`External DSH   : ${dshHome}`);
   console.log(
-    `Platform scale : 4 packages/apps | ${fileCount} real files | ${commitCount} commits | root tsconfig=false | seed=${seedMs}ms`,
+    `Platform scale : 4 packages/apps | ${fileCount} real files | ${commitCount} commits | root tsconfig=false | seed=${(seedMs).toFixed(1)}ms`,
   );
   console.log(
     `Loaded bundles : dsh-host/lib/index.js (${hostMod.name}) + dsh-host/lib/client.js (${clientMod.name}) + cli/lib/bin.js`,
@@ -2005,7 +2005,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 4 pkgs/${fileCount} files/${commitCount} commits | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 3-hop=4100tok | cli((marketing))=PASS | curiaWarnings=0 | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 4 pkgs/${fileCount} files/${commitCount} commits | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 3-hop=4100tok | cli((marketing))=PASS | curiaWarnings=0 | zero repo pollution | proves=Next.js platform runs marketing and 3-hop context safely`,
   );
 } finally {
   try {

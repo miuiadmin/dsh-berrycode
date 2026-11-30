@@ -63,8 +63,7 @@ const sanitizeEnv = (base: NodeJS.ProcessEnv = process.env, extra: Record<string
 function walkFiles(dir: string, absRoot: string, onFile: (abs: string, name: string) => void, seen = new Set<string>()): void {
   const realDir = safeReal(dir); if (!existsSync(dir) || (realDir !== absRoot && !isInsideRoot(realDir, absRoot)) || seen.has(realDir)) return; seen.add(realDir);
   for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    if (e.name === 'node_modules' || e.name === '.git') continue;
-    const f = join(dir, e.name); if (e.isDirectory()) walkFiles(f, absRoot, onFile, seen); else if (e.isFile()) onFile(f, e.name);
+    if (e.name === 'node_modules' || e.name === '.git') continue; const f = join(dir, e.name); if (e.isDirectory()) walkFiles(f, absRoot, onFile, seen); else if (e.isFile()) onFile(f, e.name);
     else if (e.isSymbolicLink()) { try { if (statSync(f).isDirectory() && isInsideRoot(safeReal(f), absRoot)) walkFiles(f, absRoot, onFile, seen); else onFile(f, e.name); } catch { onFile(f, e.name); } }
   }
 }
@@ -391,8 +390,7 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
   const start = Date.now();
   const opts: RunOracleOptions = isCancelSignal(optionsOrSignal) ? { signal: optionsOrSignal } : (optionsOrSignal ?? {});
   const mk = (ok: boolean, summary: string, exitCode: number | null = null, c: MachineReportCounts = { passed: 0, failed: 0, skipped: 0 }, cov: CoverageSummary = { coveredPaths: [], lineRate: null }, errorCode?: BerryErrorCode, failureCategory?: FailureCategory): OracleExecutionReceipt => ({
-    oracleId: input.oracleId, ok, exitCode, durationMs: Date.now() - start,
-    passedCount: c.passed, failedCount: c.failed, skippedCount: c.skipped, coveredPaths: cov.coveredPaths, v8DiffCoverage: cov.lineRate, summary,
+    oracleId: input.oracleId, ok, exitCode, durationMs: Date.now() - start, passedCount: c.passed, failedCount: c.failed, skippedCount: c.skipped, coveredPaths: cov.coveredPaths, v8DiffCoverage: cov.lineRate, summary,
     ...(errorCode ? { errorCode } : {}), ...(failureCategory ? { failureCategory } : {}),
   });
   const val = validateOracleArgv(input.argv);

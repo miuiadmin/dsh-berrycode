@@ -1416,7 +1416,7 @@ try {
   }
 
   console.log(
-    `Sparse cone    : origin=${originTracked.length} tracked | cone=adas (${materializedEntries.length} on disk) | excluded=${skipEntries.length} CE_SKIP_WORKTREE (infotainment+manufacturing) | seed=${seedMs}ms (write=${writeMs}ms, commit=${originCommitMs}ms, sparse=${sparseMs}ms)`,
+    `Sparse cone    : origin=${originTracked.length} tracked | cone=adas (${materializedEntries.length} on disk) | excluded=${skipEntries.length} CE_SKIP_WORKTREE (infotainment+manufacturing) | seed=${(seedMs).toFixed(1)}ms (write=${(writeMs).toFixed(1)}ms, commit=${(originCommitMs).toFixed(1)}ms, sparse=${(sparseMs).toFixed(1)}ms)`,
   );
   console.log(
     `Control plane  : sparseVerify=${cpSparse.ok ? 'PASS' : 'FAIL_EXPOSED_BUG'} (${cpSparseMs.toFixed(1)}ms) | captureReconcile=${sparseCaptureOk ? 'PASS' : 'FAIL_EXPOSED_BUG'} | inConeTamper=${inConeTamperStatus} | mode=${sparseSupportMode}`,
@@ -2152,7 +2152,7 @@ try {
   const totalSec = ((performance.now() - tStart) / 1000).toFixed(2);
   hr();
   console.log(
-    `Summary        : PASS in ${totalSec}s | ${originTracked.length} files (${skipEntries.length} sparse-excluded) | 4x CLI contention=0 lock/tamper | Stop-Gate cap=2 verified | 5-lang built-in (0 custom verifiers) | exposedBugs=${exposedBugs.length}`,
+    `Summary        : PASS in ${totalSec}s | ${originTracked.length} files (${skipEntries.length} sparse-excluded) | 4x CLI contention=0 lock/tamper | Stop-Gate cap=2 verified | 5-lang built-in (0 custom verifiers) | exposedBugs=${exposedBugs.length} | proves=ISO-26262 ADAS sparse monorepo holds safety and stop-gates`,
   );
 } finally {
   process.env.PATH = origPath;

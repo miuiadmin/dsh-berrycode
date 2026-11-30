@@ -1352,7 +1352,7 @@ try {
   assert.equal(readFileSync(join(repoRoot, strayRel), 'utf8'), strayOrig);
 
   console.log(
-    `Scale verified : 30 modules x 400 = ${trackedRosFiles.length} ROS files (${trackedTotal} tracked) | 5 languages (C++/Rust/Go/Python/TS) | tsconfigs=${modTsconfigs.length} (no root) | layers=30 (${LAYER_FILE_PAIRS} pairs) | seed=${seedMs}ms (write=${writeMs}ms, git=${gitCommitMs}ms)`,
+    `Scale verified : 30 modules x 400 = ${trackedRosFiles.length} ROS files (${trackedTotal} tracked) | 5 languages (C++/Rust/Go/Python/TS) | tsconfigs=${modTsconfigs.length} (no root) | layers=30 (${LAYER_FILE_PAIRS} pairs) | seed=${(seedMs).toFixed(1)}ms (write=${(writeMs).toFixed(1)}ms, git=${(gitCommitMs).toFixed(1)}ms)`,
   );
   console.log(
     `Control plane  : verifyGitControlPlane=PASS | scanIndexClean median=${cpMedianMs.toFixed(1)}ms (first=${cpFirstMs.toFixed(1)}ms, < 20ms) | digest=${cpCheck.digest.slice(0, 12)} | ENOBUFS=0`,
@@ -2359,7 +2359,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 30 mods/12000 files/360000 layer-pairs/5 langs | scanIndexClean=${cpMedianMs.toFixed(1)}ms | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 12k tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | archFull=${archFullMs.toFixed(1)}ms | crash=${crashMs.toFixed(1)}ms | 8 units/3 slices | 0 custom verifiers | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 30 mods/12000 files/360000 layer-pairs/5 langs | scanIndexClean=${cpMedianMs.toFixed(1)}ms | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 12k tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | archFull=${archFullMs.toFixed(1)}ms | crash=${crashMs.toFixed(1)}ms | 8 units/3 slices | 0 custom verifiers | zero repo pollution | proves=12k-file 5-language robotics monorepo scales and recovers`,
   );
 } finally {
   if (savedPath !== undefined) process.env.PATH = savedPath;

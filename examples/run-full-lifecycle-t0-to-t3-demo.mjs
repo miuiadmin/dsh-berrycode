@@ -897,7 +897,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | tiers=T0->T1->T2->T3(4/4) | curiaStrict=PASS | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | tiers=T0->T1->T2->T3(4/4) | curiaStrict=PASS | zero repo pollution | proves=all four tiers progress with zero-tax shortcuts`,
   );
 } finally {
   try {

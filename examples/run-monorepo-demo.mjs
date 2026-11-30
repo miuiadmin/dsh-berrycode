@@ -758,7 +758,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | prewarm=${prewarmBytes}B/${hostMod.SUBAGENT_PREWARM_MAX_BYTES}B | ripple=re-proven | cli=check+curia | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | prewarm=${prewarmBytes}B/${hostMod.SUBAGENT_PREWARM_MAX_BYTES}B | ripple=re-proven | cli=check+curia | zero repo pollution | proves=three-package monorepo keeps ripple and prewarm bounded`,
   );
 } finally {
   try {

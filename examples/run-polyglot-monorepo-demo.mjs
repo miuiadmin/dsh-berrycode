@@ -1331,7 +1331,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | langs=JS/TS+Python+Go+Rust(4/4) | cliCheck=${cliCheck.status} | chainValid=${exportMeta.eventChainValid} | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | langs=JS/TS+Python+Go+Rust(4/4) | cliCheck=${cliCheck.status} | chainValid=${exportMeta.eventChainValid} | zero repo pollution | proves=four-language monorepo verifies every toolchain`,
   );
 } finally {
   try {

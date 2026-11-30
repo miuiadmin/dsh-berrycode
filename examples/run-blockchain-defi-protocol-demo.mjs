@@ -1482,7 +1482,7 @@ async function main() {
     stage(1, '1,300-File DeFi Protocol Boot + Solidity/Circom SECURITY_GUARD_REGRESSION & O(dirty) Benchmark');
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 1300) | ${solCount} Solidity .sol + ${circomCount} Circom .circom + Rust prover + Go relayer + TS SDK | seeded in ${seedMs}ms`,
+      `Scale verified : ${trackedCount} tracked files (>= 1300) | ${solCount} Solidity .sol + ${circomCount} Circom .circom + Rust prover + Go relayer + TS SDK | seeded in ${(seedMs).toFixed(1)}ms`,
     );
 
     // 1a. Default heuristic SECURITY_GUARD_REGRESSION:
@@ -2313,10 +2313,10 @@ async function main() {
     assert.equal(queryOracleRow(dbPath, runId, 'orc-prover-rs')?.cwd, 'prover/zk-rs');
 
     console.log(
-      `FTS5 100-notes : 100 seeded (${totalNotes.length} total: ${noteKindCounts.decision} decision + ${noteKindCounts.ruling_precedent} ruling_precedent + ${noteKindCounts.debt} debt) | recall median=${medianRecallMs.toFixed(2)}ms | max=${maxRecallMs.toFixed(2)}ms (< 20ms) | caps(99999->1536B, 512B)=STRICT`,
+      `FTS5 100-notes : 100 seeded (${totalNotes.length} total: ${noteKindCounts.decision} decision + ${noteKindCounts.ruling_precedent} ruling_precedent + ${noteKindCounts.debt} debt) | recall median=${medianRecallMs.toFixed(1)}ms | max=${maxRecallMs.toFixed(1)}ms (< 20ms) | caps(99999->1536B, 512B)=STRICT`,
     );
     console.log(
-      `Adversarial FTS: ${adversarialQueries.length}/${adversarialQueries.length} safe (NEAR/0, ((, OR *, SQLi, NUL, 12KB bomb) | max=${Math.max(...advLatenciesMs).toFixed(2)}ms | notesIntact=${totalNotes.length}`,
+      `Adversarial FTS: ${adversarialQueries.length}/${adversarialQueries.length} safe (NEAR/0, ((, OR *, SQLi, NUL, 12KB bomb) | max=${Math.max(...advLatenciesMs).toFixed(1)}ms | notesIntact=${totalNotes.length}`,
     );
     console.log(
       `Rust cargo-json: built-in runOracleInPlace (cwd=prover/zk-rs) | ${cargoInfo ? cargoInfo.version : 'cargo-json-shim'} | RED -> GREEN (passed=${rsGreen.receipts[0].passedCount}) | targetInRepo=0 | customVerifiers=0`,
@@ -2437,7 +2437,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (${solCount} .sol + ${circomCount} .circom) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | W57-AUD-02=PASS | FTS5(100 notes)=${medianRecallMs.toFixed(2)}ms | Rust+Go+Vitest=PASS | Curia 0 warnings | zero repo pollution`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (${solCount} .sol + ${circomCount} .circom) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | W57-AUD-02=PASS | FTS5(100 notes)=${medianRecallMs.toFixed(1)}ms | Rust+Go+Vitest=PASS | Curia 0 warnings | zero repo pollution | proves=DeFi protocol ships contracts, proofs, and FTS5 recall safely`,
     );
   } finally {
     process.env.PATH = savedPath;

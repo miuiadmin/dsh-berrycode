@@ -1152,7 +1152,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | subagents=3 | routing=${routingPassed}/5 | prewarm=${prewarmBytes}B/2200B | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | subagents=3 | routing=${routingPassed}/5 | prewarm=${prewarmBytes}B/2200B | zero repo pollution | proves=subagent routing and prewarm stay isolated`,
   );
 } finally {
   try {

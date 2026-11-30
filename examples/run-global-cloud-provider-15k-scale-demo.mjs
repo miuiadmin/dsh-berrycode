@@ -1602,7 +1602,7 @@ try {
   assert.equal(readFileSync(join(mainRepo, strayRel), 'utf8'), strayOrig);
 
   console.log(
-    `Scale verified : 30 services x 500 = ${trackedCloudFiles.length} cloud files (${trackedTotal} tracked) | git fast-import=${fastImportMs}ms, checkout=${checkoutMs}ms, gc=${gitGcMs}ms, sub=${subMs}ms, wt=${wtMs}ms (totalSeed=${seedMs}ms) | 2 submodules (160000: iam-spec, kms-spec) | 2 worktrees (main, wt-canary) | 5 languages | tsconfigs=30 (no root) | layers=30 (${LAYER_FILE_PAIRS} pairs)`,
+    `Scale verified : 30 services x 500 = ${trackedCloudFiles.length} cloud files (${trackedTotal} tracked) | git fast-import=${(fastImportMs).toFixed(1)}ms, checkout=${(checkoutMs).toFixed(1)}ms, gc=${(gitGcMs).toFixed(1)}ms, sub=${(subMs).toFixed(1)}ms, wt=${(wtMs).toFixed(1)}ms (totalSeed=${(seedMs).toFixed(1)}ms) | 2 submodules (160000: iam-spec, kms-spec) | 2 worktrees (main, wt-canary) | 5 languages | tsconfigs=30 (no root) | layers=30 (${LAYER_FILE_PAIRS} pairs)`,
   );
   console.log(
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | .dshInCheckouts=0`,
@@ -2768,7 +2768,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 30 svcs/15000 files/450000 layer-pairs/2 submodules/2 worktrees/5 langs | scanIndexClean=${cpMainMedianMs.toFixed(1)}ms(wt=${cpWtMedianMs.toFixed(1)}ms) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 15k tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | archFull=${archFullMs.toFixed(1)}ms(wt=${archWtFullMs.toFixed(1)}ms) | crash=${crashMs.toFixed(1)}ms | 0 false tamper | 0 custom verifiers | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 30 svcs/15000 files/450000 layer-pairs/2 submodules/2 worktrees/5 langs | scanIndexClean=${cpMainMedianMs.toFixed(1)}ms(wt=${cpWtMedianMs.toFixed(1)}ms) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 15k tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | archFull=${archFullMs.toFixed(1)}ms(wt=${archWtFullMs.toFixed(1)}ms) | crash=${crashMs.toFixed(1)}ms | 0 false tamper | 0 custom verifiers | zero repo pollution | proves=15k-file cloud control plane scales across languages`,
   );
 } finally {
   if (savedPath !== undefined) process.env.PATH = savedPath;

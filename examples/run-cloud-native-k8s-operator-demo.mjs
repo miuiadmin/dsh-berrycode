@@ -1966,7 +1966,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${trackedFiles.length} files (shallow --depth=1 detached-HEAD) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | Go+Py+TS built-in oracles (0 custom) | 4 runs (completed->cancelled->aborted->completed) | Curia --strict 0 warnings | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | ${trackedFiles.length} files (shallow --depth=1 detached-HEAD) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | Go+Py+TS built-in oracles (0 custom) | 4 runs (completed->cancelled->aborted->completed) | Curia --strict 0 warnings | zero repo pollution | proves=K8s operator handles shallow clone and four run outcomes`,
   );
 } finally {
   try {

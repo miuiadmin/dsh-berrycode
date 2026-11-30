@@ -1903,7 +1903,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | ${fileCount} files x 3 linked worktrees | O(dirty)=${oDirtyMedianMs.toFixed(1)}ms | 3-way Vitest+Go+Py simultaneous runs | per-worktree debt=0 leaks | OOB tamper isolated | Curia --strict 0 warnings | clean worktree removal`,
+    `Summary        : PASS in ${elapsedSec}s | ${fileCount} files x 3 linked worktrees | O(dirty)=${oDirtyMedianMs.toFixed(1)}ms | 3-way Vitest+Go+Py simultaneous runs | per-worktree debt=0 leaks | OOB tamper isolated | Curia --strict 0 warnings | clean worktree removal | proves=three linked worktrees share one ledger without leaks`,
   );
 } finally {
   for (const h of hosts.splice(0)) {

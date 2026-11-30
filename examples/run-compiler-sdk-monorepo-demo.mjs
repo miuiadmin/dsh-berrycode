@@ -1211,7 +1211,7 @@ try {
   assert.equal(buildBeforeTestRes.ok, true, `runBuildBeforeTest failed: ${JSON.stringify(buildBeforeTestRes)}`);
   assert.equal(buildBeforeTestRes.passedCount, 1);
   console.log(
-    `Build-before   : runBuildBeforeTest=true -> npm run build emitted dist/tokens.js + dist/tokens.d.ts -> oracle PASS (${buildBeforeTestRes.passedCount} passed, ${buildBeforeTestRes.durationMs}ms${exposedBugs.length > 0 ? ', cold-build TOCTOU bug exposed' : ''})`,
+    `Build-before   : runBuildBeforeTest=true -> npm run build emitted dist/tokens.js + dist/tokens.d.ts -> oracle PASS (${buildBeforeTestRes.passedCount} passed, ${(buildBeforeTestRes.durationMs).toFixed(1)}ms${exposedBugs.length > 0 ? ', cold-build TOCTOU bug exposed' : ''})`,
   );
 
   // 2b. Clean runNativeAnalyzers on packages/parser/src/expr-parser.ts populates TSC_CLEAN_CACHE
@@ -1256,7 +1256,7 @@ try {
   assert.equal((await runNativeAnalyzers(repoRoot, parserTarget)).ok, true);
 
   console.log(
-    `Wave 74 cache  : clean(${tscClean1.durationMs}ms) -> cached(${tscCached.durationMs}ms) -> break tokens.ts+dist/tokens.d.ts -> CAUGHT TS2322@${ts2322.path}:${ts2322.line} | dist-only edit also CAUGHT TS2322`,
+    `Wave 74 cache  : clean(${(tscClean1.durationMs).toFixed(1)}ms) -> cached(${(tscCached.durationMs).toFixed(1)}ms) -> break tokens.ts+dist/tokens.d.ts -> CAUGHT TS2322@${ts2322.path}:${ts2322.line} | dist-only edit also CAUGHT TS2322`,
   );
 
   // Submit u-lexer-parser through host tool -> orc-parser PASSES!
@@ -1843,7 +1843,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 6 pkgs/${fileCount} files/${commitCount} commits | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 4 plugins | dist/*.d.ts cache=INVALIDATED | public_api=CAUGHT | mutator v8=100% | vitest :line+slot=PASS | cli(cli-driver)=PASS | curiaWarnings=0 | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 6 pkgs/${fileCount} files/${commitCount} commits | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 4 plugins | dist/*.d.ts cache=INVALIDATED | public_api=CAUGHT | mutator v8=100% | vitest :line+slot=PASS | cli(cli-driver)=PASS | curiaWarnings=0 | zero repo pollution | proves=compiler SDK monorepo caches and catches API breaks`,
   );
 } finally {
   try {

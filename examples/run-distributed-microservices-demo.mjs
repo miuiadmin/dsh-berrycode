@@ -1726,7 +1726,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | plugins=4/4 | services=5/5 | chainValid=${exportMeta.eventChainValid} | curiaWarnings=0 | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | plugins=4/4 | services=5/5 | chainValid=${exportMeta.eventChainValid} | curiaWarnings=0 | zero repo pollution | proves=five-service polyglot platform keeps a valid chain`,
   );
 } finally {
   try { disposeMutator1?.(); } catch { /* ignore */ }

@@ -1372,7 +1372,7 @@ try {
   assert.ok(peakGitStdoutBytes < GIT_SYNC_MAX_BUFFER_BYTES, `Demo git stdout peak ${peakGitStdoutBytes}B must stay under ${GIT_SYNC_MAX_BUFFER_BYTES}B maxBuffer`);
 
   console.log(
-    `Scale verified : 200 services x 500 = ${trackedSpaceFiles.length} space files (${trackedTotal} tracked) | git fast-import=${fastImportMs}ms, checkout=${checkoutMs}ms, gc=${gitGcMs}ms, midx=${midxMs}ms, commitGraph=${commitGraphMs}ms, wt=${wtMs}ms (totalSeed=${seedMs}ms) | packed=${packFiles.length} pack (${Math.round(packBytes / 1024)}KB, packed-refs=${packedRefsExists}) | midx=VERIFIED (${midxBytes}B) commitGraph=VERIFIED (${commitGraphBytes}B) | 2 worktrees (main, wt-ground) | tsconfigs=200 (no root) | layers=200 (${LAYER_FILE_PAIRS} pairs)`,
+    `Scale verified : 200 services x 500 = ${trackedSpaceFiles.length} space files (${trackedTotal} tracked) | git fast-import=${(fastImportMs).toFixed(1)}ms, checkout=${(checkoutMs).toFixed(1)}ms, gc=${(gitGcMs).toFixed(1)}ms, midx=${(midxMs).toFixed(1)}ms, commitGraph=${(commitGraphMs).toFixed(1)}ms, wt=${(wtMs).toFixed(1)}ms (totalSeed=${(seedMs).toFixed(1)}ms) | packed=${packFiles.length} pack (${Math.round(packBytes / 1024)}KB, packed-refs=${packedRefsExists}) | midx=VERIFIED (${midxBytes}B) commitGraph=VERIFIED (${commitGraphBytes}B) | 2 worktrees (main, wt-ground) | tsconfigs=200 (no root) | layers=200 (${LAYER_FILE_PAIRS} pairs)`,
   );
   console.log(
     `maxBuffer watch: peakGitStdout=${Math.round(peakGitStdoutBytes / 1024)}KB / 65536KB | lsTreeHead=${Math.round(lsTreeHeadBytes / 1024)}KB / 16384KB | ENOBUFS=0`,
@@ -2514,7 +2514,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 200 svcs/100000 files/20000000 layer-pairs/git fast-import+gc+midx+commit-graph packed/2 worktrees | scanIndexClean=${cpMainMedianMs.toFixed(1)}ms(wt=${cpWtMedianMs.toFixed(1)}ms) | O(dirty)=${medianDirtyMs.toFixed(1)}ms(wt=${wtDirtyMs.toFixed(1)}ms) | atomicRollback=${rollbackMs.toFixed(1)}ms | 100k tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | archFull=${archFullMs.toFixed(1)}ms(wt=${archWtFullMs.toFixed(1)}ms) | crash=${crashMs.toFixed(1)}ms | 0 false tamper | 0 custom verifiers | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 200 svcs/100000 files/20000000 layer-pairs/git fast-import+gc+midx+commit-graph packed/2 worktrees | scanIndexClean=${cpMainMedianMs.toFixed(1)}ms(wt=${cpWtMedianMs.toFixed(1)}ms) | O(dirty)=${medianDirtyMs.toFixed(1)}ms(wt=${wtDirtyMs.toFixed(1)}ms) | atomicRollback=${rollbackMs.toFixed(1)}ms | 100k tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | archFull=${archFullMs.toFixed(1)}ms(wt=${archWtFullMs.toFixed(1)}ms) | crash=${crashMs.toFixed(1)}ms | 0 false tamper | 0 custom verifiers | zero repo pollution | proves=100k-file space-ground monorepo holds at scale`,
   );
 } catch (err) {
   // Surface runtime failures (incl. maxBuffer/ENOBUFS) verbatim in exposedBugs before propagating.

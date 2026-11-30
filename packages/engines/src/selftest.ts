@@ -20,9 +20,8 @@ export interface SelftestReport { readonly ok: boolean; readonly passed: number;
 export interface AssessmentVerificationResult { readonly verdict: AssessVerdict; readonly overridden: boolean; readonly blockingGaps: readonly string[]; }
 export type VerifyAssessmentHook = (repoRoot: string, activeReqs: readonly RequirementRecord[], oracles: readonly OracleRecord[], report: AssessmentAuditReport) => Promise<AssessmentVerificationResult> | AssessmentVerificationResult;
 export interface SelftestOptions {
-  readonly diffGuardFn?: typeof runDiffGuard | undefined; readonly evaluateWriteFn?: typeof evaluateWrite | undefined;
-  readonly execHardenedGitFn?: typeof execHardenedGit | undefined; readonly runOracleInPlaceFn?: typeof runOracleInPlace | undefined;
-  readonly runNativeAnalyzersFn?: typeof runNativeAnalyzers | undefined; readonly verifyAssessmentHook?: VerifyAssessmentHook | undefined;
+  readonly diffGuardFn?: typeof runDiffGuard | undefined; readonly evaluateWriteFn?: typeof evaluateWrite | undefined; readonly execHardenedGitFn?: typeof execHardenedGit | undefined;
+  readonly runOracleInPlaceFn?: typeof runOracleInPlace | undefined; readonly runNativeAnalyzersFn?: typeof runNativeAnalyzers | undefined; readonly verifyAssessmentHook?: VerifyAssessmentHook | undefined;
   readonly exportCuriaHook?: ((repoRoot: string) => Promise<readonly string[]> | readonly string[]) | undefined; readonly checkDocsScriptPath?: string | undefined;
 }
 
@@ -52,8 +51,7 @@ function findCheckDocsScript(override?: string): string | null {
 }
 async function runLeg(leg: number, name: string, fn: () => Promise<string> | string): Promise<SelftestLegResult> {
   const t0 = performance.now();
-  try { return { leg, name, ok: true, durationMs: roundMs(performance.now() - t0), detail: await fn() }; }
-  catch (err) { return { leg, name, ok: false, durationMs: roundMs(performance.now() - t0), detail: err instanceof Error ? err.message : String(err) }; }
+  try { return { leg, name, ok: true, durationMs: roundMs(performance.now() - t0), detail: await fn() }; } catch (err) { return { leg, name, ok: false, durationMs: roundMs(performance.now() - t0), detail: err instanceof Error ? err.message : String(err) }; }
 }
 /** 在独立 os.tmpdir() 中执行全部 12 腿必绿/必红检测器自检，绝不触碰活仓库。 */
 export async function runBerrySelftest(options: SelftestOptions = {}): Promise<SelftestReport> {

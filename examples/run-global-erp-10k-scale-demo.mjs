@@ -1035,7 +1035,7 @@ try {
   assert.equal(readFileSync(join(repoRoot, strayRel), 'utf8'), strayOrig);
 
   console.log(
-    `Scale verified : 25 packages x 400 = ${trackedErpFiles.length} ERP files (${trackedTotal} tracked) | git fast-import=${fastImportMs}ms, checkout=${checkoutMs}ms, gc=${gitGcMs}ms (totalSeed=${seedMs}ms) | tsconfigs=${modTsconfigs.length} (no root) | layers=25 (${LAYER_FILE_PAIRS} pairs)`,
+    `Scale verified : 25 packages x 400 = ${trackedErpFiles.length} ERP files (${trackedTotal} tracked) | git fast-import=${(fastImportMs).toFixed(1)}ms, checkout=${(checkoutMs).toFixed(1)}ms, gc=${(gitGcMs).toFixed(1)}ms (totalSeed=${(seedMs).toFixed(1)}ms) | tsconfigs=${modTsconfigs.length} (no root) | layers=25 (${LAYER_FILE_PAIRS} pairs)`,
   );
   console.log(
     `Control plane  : verifyGitControlPlane=PASS (${cpMs.toFixed(1)}ms) | digest=${cpCheck.digest.slice(0, 12)} | ENOBUFS=0`,
@@ -1736,7 +1736,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | 25 pkgs/10000 files/250000 layer-pairs | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 10k tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | archFull=${archFullMs.toFixed(1)}ms | crash=${crashMs.toFixed(1)}ms | 9 units/3 slices | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | 25 pkgs/10000 files/250000 layer-pairs | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 10k tsc cold=${coldMs.toFixed(1)}ms cached=${cachedMs.toFixed(1)}ms (${speedup.toFixed(2)}x) | archFull=${archFullMs.toFixed(1)}ms | crash=${crashMs.toFixed(1)}ms | 9 units/3 slices | zero repo pollution | proves=10k-file ERP monorepo keeps tsc and arch gates`,
   );
 } finally {
   try {

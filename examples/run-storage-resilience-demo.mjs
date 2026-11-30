@@ -776,7 +776,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | migrations=v1..v5(.bak<=3) | futureRefused=true | tamperCaught=true | cliExit=0/1 | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | migrations=v1..v5(.bak<=3) | futureRefused=true | tamperCaught=true | cliExit=0/1 | zero repo pollution | proves=storage migrations refuse future refs and tamper`,
   );
 } finally {
   try {

@@ -1280,7 +1280,7 @@ async function main() {
     assert.ok(medianDirtyMs < perfBudget(2500), `Expected O(dirty) median < 2500ms on shallow 2,600-file repo, got ${medianDirtyMs.toFixed(1)}ms`);
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 2600) | originCommits=30 | fast-import+clone=${seedMs}ms | cloneDepth=3`,
+      `Scale verified : ${trackedCount} tracked files (>= 2600) | originCommits=30 | fast-import+clone=${(seedMs).toFixed(1)}ms | cloneDepth=3`,
     );
     console.log(`Control plane  : verifyGitControlPlane=PASS | digest=${cpBoot.digest.slice(0, 16)} | shallow=true`);
     console.log(
@@ -1940,7 +1940,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/30 commits/shallow --depth=3+--deepen=10 | notes=5 clean | replace graft probes=PASS | reflog expiry+crash recovery=PASS | 4-Lang(TS vitest/Rust cargo-json/Go/Py)=PASS | P1-P4=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length}`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files/30 commits/shallow --depth=3+--deepen=10 | notes=5 clean | replace graft probes=PASS | reflog expiry+crash recovery=PASS | 4-Lang(TS vitest/Rust cargo-json/Go/Py)=PASS | P1-P4=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=game server history survives notes, grafts, and reflog expiry`,
     );
   } finally {
     process.env.PATH = savedPath;

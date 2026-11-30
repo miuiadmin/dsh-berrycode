@@ -12,6 +12,7 @@ import {
   type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort,
 } from '@berrycode/core';
 import { recoverCrashNonDestructively } from './forensics.js';
+import { boundedSet, OID_RE } from './internal.js';
 
 export interface ExecGitOptions { readonly timeoutMs?: number; readonly maxBuffer?: number; readonly env?: NodeJS.ProcessEnv; }
 export interface ExecGitResult { readonly stdout: string; readonly stderr: string; readonly exitCode: number; }
@@ -20,16 +21,12 @@ export interface DirtyPathEntry { readonly path: string; readonly untracked: boo
 export interface GitWorkspaceOptions { readonly dshHome?: string; readonly homeDir?: string; readonly maxMirrorBytes?: number; }
 
 interface FileSnap {
-  readonly existed: boolean; readonly isFile: boolean; readonly dev: number; readonly ino: number; readonly nlink: number;
-  readonly mtimeMs: number; readonly ctimeMs: number; readonly size: number; readonly mode: number;
-  readonly bytes: Buffer | null; readonly sha256: string | null;
-  readonly skippedTooLarge: boolean; readonly linkTarget: string | null;
+  readonly existed: boolean; readonly isFile: boolean; readonly dev: number; readonly ino: number; readonly nlink: number; readonly mtimeMs: number;
+  readonly ctimeMs: number; readonly size: number; readonly mode: number; readonly bytes: Buffer | null; readonly sha256: string | null; readonly skippedTooLarge: boolean; readonly linkTarget: string | null;
 }
 interface SnapshotMirror {
-  readonly dirty: ReadonlyMap<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>;
-  readonly protectedStates: ReadonlyMap<string, FileSnap>;
-  readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string>;
-  readonly ignoredTruncated: boolean; readonly markers: ReadonlyMap<string, string>;
+  readonly dirty: ReadonlyMap<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>; readonly protectedStates: ReadonlyMap<string, FileSnap>;
+  readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string>; readonly ignoredTruncated: boolean; readonly markers: ReadonlyMap<string, string>;
   /** P1-6：被 HEAVY_IGNORED_DIRS 剪枝的目录仅存 (dev,ino,mtime,ctime) 指纹——增删/改名会 bump 目录 mtime，无需下钻。 */
   readonly heavyDirs: ReadonlyMap<string, string>;
 }
@@ -39,6 +36,7 @@ const DEFAULT_MAX_MIRROR_BYTES = 10 * 1024 * 1024;
 // 回滚必须能免索引地按 blob 原子复原；无镜像时保持既有 checkout 路径不变。
 const HEAD_BLOB_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const HEAD_BLOB_MIRRORS = new Map<string, { readonly headOid: string | null; readonly entries: ReadonlyMap<string, { readonly oid: string; readonly blob: Buffer | null }> }>();
+const MAX_STORED_MIRRORS = 32;
 // W90-perf：单进程 `git cat-file --batch` 流式读取（替代逐文件 spawn，300 文件仓 ~3.3s → ~30ms）；累计 stdout 超预算即杀进程，已完整解析的条目保留。
 const readHeadBlobsBatch = (repoRoot: string, oids: readonly string[], budget: number): Promise<Map<string, Buffer>> => new Promise((res) => {
   const child = spawn('git', [...HARDENED_PREFIX, 'cat-file', '--batch'], { cwd: repoRoot, env: sanitizeChildEnv(), stdio: ['pipe', 'pipe', 'ignore'] });
@@ -80,14 +78,11 @@ async function indexHeadBlobMirror(repoRoot: string, headOid: string | null): Pr
   const blobs = await readHeadBlobsBatch(repoRoot, [...new Set(entries.map((e) => e.oid))], HEAD_BLOB_CACHE_MAX_BYTES);
   const mirror = new Map<string, { readonly oid: string; readonly blob: Buffer | null }>(); let total = 0;
   for (const e of entries) { const blob = blobs.get(e.oid) ?? null; if (blob === null) { mirror.set(e.rel, { oid: e.oid, blob: null }); continue; } if (total + blob.length > HEAD_BLOB_CACHE_MAX_BYTES) break; total += blob.length; mirror.set(e.rel, { oid: e.oid, blob }); }
-  HEAD_BLOB_MIRRORS.set(repoRoot, { headOid, entries: mirror });
-  if (HEAD_BLOB_MIRRORS.size > 32) HEAD_BLOB_MIRRORS.delete(HEAD_BLOB_MIRRORS.keys().next().value as string);
+  boundedSet(HEAD_BLOB_MIRRORS, repoRoot, { headOid, entries: mirror }, MAX_STORED_MIRRORS);
   } finally { HEAD_BLOB_BUILDING.delete(repoRoot); }
 }
-const MAX_STORED_MIRRORS = 32;
 const HEAD_GITLINKS_CACHE = new Map<string, ReadonlyMap<string, string>>();
 const SUBMOD_PATH_CACHE = new Map<string, ReadonlyMap<string, string>>();
-const HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 const ALLOWED_ENV = new Set(['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'TERM', 'TZ', 'NODE_ENV', 'CI', 'DSH_HOME']);
 const DENIED_ENV_RE = /(?:_TOKEN|_KEY|_SECRET|_PASSWORD)$|^(?:AWS_|OPENAI_|ANTHROPIC_|DEEPSEEK_|GIT_|SSH_|DYLD_|LD_)/i;
 const HARDENED_PREFIX = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'diff.external=', '-c', 'core.quotepath=false'] as const;
@@ -116,8 +111,7 @@ const UNMERGED_STATUS_RE = /^(?:UU|AA|DD|AU|UA|DU|UD)$/;
  * （人类 abort/continue/重 merge 改写或清除），派发期间「新出现」的标记 = 伪造 → CONTROL_PLANE_TAMPERED 失败关闭（W88-01 反 laundering 保留）。 */
 const MARKER_FILES = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'AUTO_MERGE'] as const;
 const MARKER_DIRS = ['sequencer', 'rebase-merge', 'rebase-apply'] as const;
-function markerBaseline(gitDir: string): Map<string, string> {
-  const m = new Map<string, string>();
+function markerBaseline(gitDir: string): Map<string, string> { const m = new Map<string, string>();
   for (const f of MARKER_FILES) { const fp = path.join(gitDir, f); try { if (fs.lstatSync(fp).isFile()) m.set(f, sha256(fs.readFileSync(fp))); } catch { /* absent */ } }
   for (const d of MARKER_DIRS) { try { if (fs.lstatSync(path.join(gitDir, d)).isDirectory()) m.set(d, 'D'); } catch { /* absent */ } }
   return m;
@@ -146,7 +140,7 @@ export function execHardenedGit(repoRoot: string, args: readonly string[], optio
     ? [...HARDENED_PREFIX, ...args.slice(0, subIdx + 1), '--no-ext-diff', '--no-textconv', ...args.slice(subIdx + 1)]
     : [...HARDENED_PREFIX, ...args];
   return new Promise((resolve) => {
-    execFile('git', fullArgs, { cwd: repoRoot, env: sanitizeChildEnv(options.env), timeout: options.timeoutMs ?? 15_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
+    execFile('git', fullArgs, { cwd: repoRoot, env: { ...sanitizeChildEnv(options.env), GIT_ATTR_NOSYSTEM: '1' }, timeout: options.timeoutMs ?? 15_000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
       const code = (err as NodeJS.ErrnoException | null)?.code;
       resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? (err ? err.message : '')), exitCode: err ? (typeof code === 'number' ? code : 1) : 0 });
     });
@@ -242,9 +236,9 @@ export function inspectGitHead(repoRoot: string, h?: ReturnType<typeof createHas
   try { commonDir = fs.existsSync(cf) ? path.resolve(gitDir, fs.readFileSync(cf, 'utf8').trim()) : gitDir; headRaw = fs.readFileSync(path.join(gitDir, 'HEAD')); configRaw = fs.readFileSync(path.join(commonDir, 'config')); }
   catch (err) { return { ok: false, detail: `Corrupt Git control plane: ${(err as Error).message}` }; }
   const headText = headRaw.toString('utf8').trim();
-  if (!headText.startsWith('ref: ') && !HEX_OID_RE.test(headText)) return { ok: false, detail: 'Corrupt .git/HEAD content' };
+  if (!headText.startsWith('ref: ') && !OID_RE.test(headText)) return { ok: false, detail: 'Corrupt .git/HEAD content' };
   h?.update('DOTGIT\0').update(dotGitMeta).update('\0').update(realAbs(gitDir)).update('\0').update(realAbs(commonDir)).update('\0').update('HEAD\0').update(headRaw).update('\0');
-  let headOid: string | null = HEX_OID_RE.test(headText) ? headText : null;
+  let headOid: string | null = OID_RE.test(headText) ? headText : null;
   for (let curRef = headText, hops = 0; curRef.startsWith('ref: '); hops += 1) {
     if (hops >= 10) return { ok: false, detail: 'Symbolic ref loop in HEAD' };
     const ref = curRef.slice(5).trim();
@@ -253,8 +247,8 @@ export function inspectGitHead(repoRoot: string, h?: ReturnType<typeof createHas
     if (loose) {
       const raw = fs.readFileSync(loose); h?.update(`REF:${ref}\0`).update(raw).update('\0');
       curRef = raw.toString('utf8').trim();
-      if (!curRef.startsWith('ref: ') && !HEX_OID_RE.test(curRef)) return { ok: false, detail: `Corrupt ref ${ref}` };
-      if (HEX_OID_RE.test(curRef)) headOid = curRef;
+      if (!curRef.startsWith('ref: ') && !OID_RE.test(curRef)) return { ok: false, detail: `Corrupt ref ${ref}` };
+      if (OID_RE.test(curRef)) headOid = curRef;
     } else {
       const packed = path.join(commonDir, 'packed-refs'), line = fs.existsSync(packed) ? fs.readFileSync(packed, 'utf8').split('\n').find((l) => { const sp = l.indexOf(' '); return !l.startsWith('#') && !l.startsWith('^') && sp > 0 && l.slice(sp + 1) === ref; }) ?? 'unborn' : 'unborn';
       h?.update(`REF:${ref}\0`).update(line).update('\0');
@@ -296,7 +290,6 @@ const CACHE_HEALTH_CACHE = new Map<string, { readonly sig: string; readonly ok: 
 const fileSig = (fp: string): string => { try { const st = fs.lstatSync(fp); return `${st.mtimeMs}:${st.size}:${st.ctimeMs}`; } catch { return 'absent'; } };
 const sigOf = (paths: readonly string[]): string => paths.map((p) => `${p}=${fileSig(p)}`).join('|');
 const includeTargetsOf = (view: string, base: string): string[] => { const out: string[] = []; for (const line of view.split('\n')) { const m = /^include(?:if\..+)?\.path=(.+)$/.exec(line); if (!m) continue; const v = m[1]!; out.push(v.startsWith('~/') ? path.join(process.env.HOME ?? '/', v.slice(2)) : path.resolve(base, v)); } return out; };
-const evictOldest = (cache: Map<string, unknown>): void => { if (cache.size >= 64) cache.delete(cache.keys().next().value!); };
 /** 计算 Git 控制面 SHA-256 摘要（.git/HEAD 链/安全相关 config（git 解析器视图，含 worktree-config include 目标）/config.worktree/info/exclude/hooks/alternates + 对象库缓存健康判定）。 */
 export async function verifyGitControlPlane(repoRoot: string): Promise<GitControlPlaneCheck> {
   const h = createHash('sha256'), info = inspectGitHead(repoRoot, h);
@@ -311,7 +304,7 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
     const cfgList = await execHardenedGit(repoRoot, ['config', '--local', '--list', '--null', '--includes'], { timeoutMs: 300 });
     const cfg = cfgList.exitCode === 0 ? securityConfigFromGit(cfgList.stdout) : canonicalSecurityConfig(configRaw);
     let wt: string | null = null;
-    if (/(?:^|\n)extensions\.worktreeconfig=true(?:\n|$)/.test(cfg)) {
+    if (/(?:^|\n)extensions\.worktreeconfig=(?:true|yes|on|1)(?:\n|$)/i.test(cfg)) {
       const wtList = await execHardenedGit(repoRoot, ['config', '--worktree', '--list', '--null', '--includes'], { timeoutMs: 300 });
       let wtRaw = Buffer.alloc(0); try { wtRaw = fs.readFileSync(wtPath); } catch { /* absent */ }
       wt = wtList.exitCode === 0 ? securityConfigFromGit(wtList.stdout) : canonicalSecurityConfig(wtRaw);
@@ -319,22 +312,29 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
     const targets = [...includeTargetsOf(cfg, commonDir), ...(wt === null ? [] : includeTargetsOf(wt, gitDir))];
     const sig = sigOf([cfgPath, wtPath, ...targets]);
     view = { sig, cfg, wt, targets };
-    if (sigOf([cfgPath, wtPath, ...targets]) === sig) { evictOldest(CONFIG_VIEW_CACHE); CONFIG_VIEW_CACHE.set(ck, view); }
+    if (sigOf([cfgPath, wtPath, ...targets]) === sig) boundedSet(CONFIG_VIEW_CACHE, ck, view, 64);
   }
   h.update('CONFIG\0').update(view.cfg).update('\0');
   if (view.wt !== null) h.update('WT_CONFIG\0').update(view.wt).update('\0');
   // P0-2：用户/系统级 config 未进摘要时，改写 $HOME/.gitconfig 的 filter.*（LFS 仓已带 filter 属性）可在 rollback 的
   // checkout/reset 中执行任意命令。以 git 解析器 --includes 视图纳入摘要，按配置文件签名缓存，稳态零 spawn。
-  const gHome = process.env.HOME ?? '/', gPaths = [path.join(gHome, '.gitconfig'), path.join(process.env.XDG_CONFIG_HOME ?? path.join(gHome, '.config'), 'git', 'config'), '/etc/gitconfig'], gk = `global:${gHome}`;
+  const gHome = process.env.HOME ?? '/';
+  // W94-A1/A3/A6：`--global` 在 ~/.gitconfig 存在时静默漏掉 XDG config，系统路径也随安装前缀（/opt/homebrew 等）变化。
+  // 以 `git var` 解析 hardened 子进程真实可见的作用域文件（含 XDG/多前缀），逐文件取安全键视图并把解析路径并入缓存签名。
+  const varPaths = async (v: string): Promise<string[]> => { const r = await execHardenedGit(repoRoot, ['var', v], { timeoutMs: 300 }); return r.exitCode === 0 ? r.stdout.split('\n').map((x) => x.trim()).filter(Boolean) : []; };
+  const resolvedCfg = [...await varPaths('GIT_CONFIG_GLOBAL'), ...await varPaths('GIT_CONFIG_SYSTEM')];
+  const gPaths = [...new Set([...resolvedCfg, path.join(gHome, '.gitconfig'), path.join(gHome, '.config', 'git', 'config'), '/etc/gitconfig'])], gk = `global:${resolvedCfg.join('|') || gHome}`;
   let gview = GLOBAL_CONFIG_CACHE.get(gk);
   if (gview && gview.sig !== sigOf([...gPaths, ...gview.targets])) gview = undefined;
   if (!gview) {
-    const gl = await execHardenedGit(repoRoot, ['config', '--global', '--list', '--null', '--includes'], { timeoutMs: 300 });
-    const sy = await execHardenedGit(repoRoot, ['config', '--system', '--list', '--null', '--includes'], { timeoutMs: 300 });
-    const gtxt = gl.exitCode === 0 ? securityConfigFromGit(gl.stdout) : '', stxt = sy.exitCode === 0 ? securityConfigFromGit(sy.stdout) : '';
-    const targets = [...includeTargetsOf(gtxt, gHome), ...includeTargetsOf(stxt, '/')];
-    gview = { sig: sigOf([...gPaths, ...targets]), view: `${gtxt}\n--system--\n${stxt}`, targets };
-    evictOldest(GLOBAL_CONFIG_CACHE); GLOBAL_CONFIG_CACHE.set(gk, gview);
+    const all = await execHardenedGit(repoRoot, ['config', '--list', '--show-scope', '--show-origin', '--null', '--includes'], { timeoutMs: 300 });
+    const recs = all.exitCode === 0 ? all.stdout.split('\0') : [], byOrigin = new Map<string, string[]>(), views: string[] = [], targets: string[] = [];
+    // `--list --show-scope` 才是完整全局栈（含 XDG）；按原生 origin 分组以保持 include 相对路径解析与 git 一致。
+    for (let i = 0; i + 2 < recs.length; i += 3) { const scope = recs[i]; if (scope !== 'global' && scope !== 'system') continue; const fp = recs[i + 1]!.replace(/^file:/, ''), list = byOrigin.get(fp) ?? []; list.push(recs[i + 2]!); byOrigin.set(fp, list); }
+    if (all.exitCode === 0) for (const [fp, list] of byOrigin) { const sec = securityConfigFromGit(list.join('\0')); if (sec) { views.push(`${fp}\n${sec}`); targets.push(...includeTargetsOf(sec, path.dirname(fp))); } }
+    else for (const fp of gPaths) { let raw: Buffer; try { raw = fs.readFileSync(fp); } catch { continue; } const sec = canonicalSecurityConfig(raw); if (sec) { views.push(`${fp}\n${sec}`); targets.push(...includeTargetsOf(sec, path.dirname(fp))); } }
+    gview = { sig: sigOf([...gPaths, ...targets]), view: views.join('\n--file--\n'), targets };
+    boundedSet(GLOBAL_CONFIG_CACHE, gk, gview, 64);
   }
   h.update('GLOBAL_CONFIG\0').update(gview.view).update('\0');
   // W88-02 / W89-F2：include 目标原始字节递归入摘要，但按 W87-02 有界行走纪律约束：realpath 去重（环/菱形收敛）+
@@ -389,7 +389,7 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
   let health = CACHE_HEALTH_CACHE.get(hk);
   if (!health || health.sig !== hsig) {
     const ok = (!cgOn || (await execHardenedGit(repoRoot, ['commit-graph', 'verify'], { timeoutMs: 2_000 })).exitCode === 0) && (!mxOn || (await execHardenedGit(repoRoot, ['multi-pack-index', 'verify'], { timeoutMs: 2_000 })).exitCode === 0);
-    health = { sig: hsig, ok }; evictOldest(CACHE_HEALTH_CACHE); CACHE_HEALTH_CACHE.set(hk, health);
+    health = boundedSet(CACHE_HEALTH_CACHE, hk, { sig: hsig, ok }, 64);
   }
   h.update('CACHE_HEALTH\0').update(health.ok ? 'OK\0' : 'BAD\0');
   const walkHooks = (dir: string, pre: string): void => {
@@ -443,7 +443,7 @@ async function loadSubmoduleMeta(realRoot: string): Promise<{ readonly modRoot: 
   if (hit) return { modRoot, byPath: hit };
   const gm = await execHardenedGit(realRoot, ['config', '--blob', 'HEAD:.gitmodules', '--null', '--get-regexp', '^submodule\\..*\\.path$']), byPath = new Map<string, string>();
   if (gm.exitCode === 0) for (const rec of gm.stdout.split('\0')) { const nl = rec.indexOf('\n'); if (nl > 15) byPath.set(normalizePosixPath(rec.slice(nl + 1)), rec.slice(10, nl - 5)); }
-  if (key) { if (SUBMOD_PATH_CACHE.size >= 64) SUBMOD_PATH_CACHE.delete(SUBMOD_PATH_CACHE.keys().next().value!); SUBMOD_PATH_CACHE.set(key, byPath); }
+  if (key) boundedSet(SUBMOD_PATH_CACHE, key, byPath, 64);
   return { modRoot, byPath };
 }
 function inspectSubmodulePtr(realRoot: string, rel: string, modRoot: string, byPath: ReadonlyMap<string, string>): { readonly modDir: string; readonly inMods: boolean; readonly okPtr: boolean } {
@@ -462,7 +462,7 @@ async function resolveHeadGitlinks(realRoot: string): Promise<ReadonlyMap<string
   const lsHead = await execHardenedGit(realRoot, ['ls-tree', '-r', '-z', 'HEAD']), gitlinks = new Map<string, string>();
   if (lsHead.exitCode === 0) {
     for (const rec of lsHead.stdout.split('\0')) { const m = /^160000 commit ([0-9a-f]{40,64})\t(.+)$/i.exec(rec), sp = m ? normalizePosixPath(m[2]!) : ''; if (m && sp && sp !== '.' && !sp.startsWith('..') && !path.isAbsolute(sp) && !sp.split('/').includes('..')) gitlinks.set(sp, m[1]!); }
-    if (key) { if (HEAD_GITLINKS_CACHE.size >= 64) HEAD_GITLINKS_CACHE.delete(HEAD_GITLINKS_CACHE.keys().next().value!); HEAD_GITLINKS_CACHE.set(key, gitlinks); }
+    if (key) boundedSet(HEAD_GITLINKS_CACHE, key, gitlinks, 64);
   }
   return gitlinks;
 }
@@ -519,8 +519,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
   private snapFile(realRoot: string, rel: string, useCache: boolean, hashContent = true): FileSnap {
     const fullPath = path.join(realRoot, rel); let st: fs.Stats; try { st = fs.lstatSync(fullPath); } catch { return ABSENT; }
     const base = { existed: true, isFile: st.isFile(), dev: st.dev, ino: st.ino, nlink: st.nlink, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, mode: st.mode };
-    if (st.isSymbolicLink()) return { ...base, bytes: null, sha256: null, skippedTooLarge: false, linkTarget: fs.readlinkSync(fullPath) };
-    if (!st.isFile()) return { ...base, bytes: null, sha256: null, skippedTooLarge: false, linkTarget: null };
+    if (st.isSymbolicLink() || !st.isFile()) return { ...base, bytes: null, sha256: null, skippedTooLarge: false, linkTarget: st.isSymbolicLink() ? fs.readlinkSync(fullPath) : null };
     const key = `${realRoot}\0${rel}`, hit = useCache ? this.fileCache.get(key) : undefined;
     if (hit && hit.existed && hit.isFile && hit.dev === st.dev && hit.ino === st.ino && hit.ctimeMs === st.ctimeMs && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return { ...hit, nlink: st.nlink };
     const read = hashContent && st.size <= this.maxMirrorBytes, bytes = read ? fs.readFileSync(fullPath) : null, snap: FileSnap = { ...base, bytes, sha256: bytes ? sha256(bytes) : null, skippedTooLarge: !read, linkTarget: null };
@@ -541,8 +540,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     }
     const mirrorId = randomUUID(), headInfo = inspectGitHead(realRoot);
     scheduleHeadBlobSeed(realRoot, headInfo.ok ? headInfo.headOid : null);
-    this.mirrors.set(mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries, renames: preInfo.renames, ignoredTruncated, heavyDirs: preInfo.heavyDirs, markers: headInfo.ok ? markerBaseline(headInfo.gitDir) : new Map() });
-    if (this.mirrors.size > MAX_STORED_MIRRORS) { const first = this.mirrors.keys().next().value; if (first) this.mirrors.delete(first); }
+    boundedSet(this.mirrors, mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries, renames: preInfo.renames, ignoredTruncated, heavyDirs: preInfo.heavyDirs, markers: headInfo.ok ? markerBaseline(headInfo.gitDir) : new Map() }, MAX_STORED_MIRRORS);
     return { repoRoot: realRoot, capturedAt: Date.now(), controlPlaneDigest: cp.digest, dirtyPaths: [...dirty.keys()], protectedPaths: [...protectedStates.keys()], mirrorId };
   }
   async reconcilePostDispatch(input: PostDispatchReconcileInput): Promise<PostDispatchReconcileResult> {
@@ -607,7 +605,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const mergeState = mirror.markers.size > 0;
     // W92-P1-1：仅 sequencer 类基线（sequencer/rebase-merge/rebase-apply）能在捕获后合法产生「新」冲突（rebase 推进到下一提交）；
     // MERGE_HEAD/AUTO_MERGE/CHERRY_PICK_HEAD/REVERT_HEAD-only 基线的 UU 集只能缩小（解决），故「捕获时干净、派发后新出现」的 UU 必为 plumbing 伪造 → 照常回滚，杜绝洗白。
-    const sequencerBaseline = ['sequencer', 'rebase-merge', 'rebase-apply'].some((k) => mirror.markers.has(k));
+    const sequencerBaseline = MARKER_DIRS.some((k) => mirror.markers.has(k));
     const headMirror = HEAD_BLOB_MIRRORS.get(realRoot)?.entries;
     let idxLocked: boolean | null = null;
     const computeIdxLock = (): boolean => { try { const h = inspectGitHead(realRoot); if (h.ok && fs.existsSync(path.join(h.gitDir, 'index.lock'))) return true; } catch { /* fall through */ } try { return fs.existsSync(path.join(realRoot, '.git', 'index.lock')); } catch { return false; } };
@@ -620,13 +618,21 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       const [mI, hI] = preIdx.split(',');
       return (await execRetry(mI === '000000' ? ['--literal-pathspecs', 'rm', '--cached', '-f', '-q', '--ignore-unmatch', '--', rel] : ['update-index', '--add', '--cacheinfo', mI!, hI!, rel])).exitCode === 0;
     };
-    const readBlob = (oid: string): Promise<Buffer | null> => new Promise((res) => { execFile('git', [...HARDENED_PREFIX, 'cat-file', 'blob', oid], { cwd: realRoot, env: sanitizeChildEnv(), timeout: 15_000, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' }, (err, out) => res(err ? null : out)); });
+    const readBlob = (oid: string): Promise<Buffer | null> => new Promise((res) => { execFile('git', [...HARDENED_PREFIX, 'cat-file', 'blob', oid], { cwd: realRoot, env: { ...sanitizeChildEnv(), GIT_ATTR_NOSYSTEM: '1' }, timeout: 15_000, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' }, (err, out) => res(err ? null : out)); });
     const atomicWrite = (fp: string, bytes: Buffer, mode: number): void => {
       fs.mkdirSync(path.dirname(fp), { recursive: true }); try { if (fs.lstatSync(fp).isDirectory()) fs.rmSync(fp, { recursive: true, force: true }); } catch { /* absent */ }
       const tmp = path.join(path.dirname(fp), `.berry-rb-${process.pid}-${randomUUID().slice(0, 8)}`);
       try { fs.writeFileSync(tmp, bytes, { mode }); fs.renameSync(tmp, fp); } catch (err) { try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ } throw err; }
     };
     const clearSymAnc = (rel: string, unlink: boolean): boolean => { let cur = realRoot; for (const seg of rel.split('/').slice(0, -1)) { cur = path.join(cur, seg); try { if (!fs.lstatSync(cur).isDirectory()) { if (!unlink) return true; fs.unlinkSync(cur); } } catch { break; } } return false; };
+    // W94-A4：`git checkout` 会应用工作树里（含未跟踪）`.gitattributes` 的 filter/working-tree-encoding/eol/ident/crlf；
+    // 这些文件不在控制面摘要内（摘要只哈希 .git 内控制面）。若工作树属性视图与 HEAD 树视图不一致，回滚字节即被
+    // 未跟踪属性改写，必须失败关闭保留现场。两个视图一致时（含跟踪的 LFS/filter 属性）仍走 git checkout 保持 smudge 语义。
+    const attrsTrusted = async (rel: string): Promise<boolean> => {
+      const q = async (src?: string): Promise<string | null> => { const r = await execHardenedGit(realRoot, ['check-attr', '-z', ...(src ? [`--source=${src}`] : []), 'filter', 'working-tree-encoding', 'text', 'eol', 'ident', 'crlf', '--', rel]); return r.exitCode === 0 ? r.stdout : null; };
+      const [wt, head] = await Promise.all([q(), q('HEAD')]);
+      return wt !== null && head !== null && wt === head;
+    };
     const ordered = [...unauthorized].sort((a, b) => ((postDirty.get(a)?.untracked === true && !mirror.dirty.has(a) && !postIdx.has(a) ? 0 : 1) - (postDirty.get(b)?.untracked === true && !mirror.dirty.has(b) && !postIdx.has(b) ? 0 : 1)) || (a < b ? -1 : a > b ? 1 : 0));
     for (const rel of ordered) {
       if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
@@ -667,14 +673,16 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
                 const cached = hit && hit.oid === bm[2] ? hit.blob : null;
                 const blob = cached ?? (await readBlob(String(bm[2])));
                 if (blob !== null) { clearSymAnc(rel, true); atomicWrite(fullPath, blob, bm[1] === '100755' ? 0o755 : 0o644); }
-                else { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; }
+                else if (await attrsTrusted(rel)) { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; }
+                else ok = false;
               }
-              else { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; }
+              else if (await attrsTrusted(rel)) { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; }
+              else ok = false;
             }
           } else {
             if (preDirty?.existed || preProt?.existed) clearSymAnc(rel, true);
             if (!clearSymAnc(rel, false)) try { const st = fs.lstatSync(fullPath); if (st.isSymbolicLink() || st.isDirectory() || (st.isFile() && st.nlink > 1)) fs.rmSync(fullPath, { recursive: true, force: true }); } catch { /* ignore */ }
-            if ((await execRetry(['--literal-pathspecs', 'checkout', '--', rel])).exitCode !== 0) { if (!preDirty?.existed && !preProt?.existed && !clearSymAnc(rel, false)) fs.rmSync(fullPath, { recursive: true, force: true }); else ok = false; }
+            if (!(await attrsTrusted(rel)) || (await execRetry(['--literal-pathspecs', 'checkout', '--', rel])).exitCode !== 0) { if (!preDirty?.existed && !preProt?.existed && !clearSymAnc(rel, false)) fs.rmSync(fullPath, { recursive: true, force: true }); else ok = false; }
           }
         }
       } catch { ok = false; }

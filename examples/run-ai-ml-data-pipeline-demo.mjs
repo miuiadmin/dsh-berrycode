@@ -1704,7 +1704,7 @@ try {
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
   console.log(
-    `Summary        : PASS in ${elapsedSec}s | files=${trackedList.length} | pyUnittest(etl+cjk)+goTestJson+tsNodeV8+racyGitBin+redact+curia=verified | hostileTriggers=0 | zero repo pollution`,
+    `Summary        : PASS in ${elapsedSec}s | files=${trackedList.length} | pyUnittest(etl+cjk)+goTestJson+tsNodeV8+racyGitBin+redact+curia=verified | hostileTriggers=0 | zero repo pollution | proves=polyglot AI/ML pipeline verifies ETL, feature store, and redaction`,
   );
 } finally {
   try {

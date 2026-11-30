@@ -1407,7 +1407,7 @@ async function main() {
     assert.deepEqual(await listDirtyPaths(repoRoot), [], 'Repo must be clean after restoring a-substation/breaker-lock.hpp');
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 2800) | fast-import seed=${seedMs}ms | O(dirty) median=${medianDirtyMs.toFixed(1)}ms (< 1000ms) | cp=${cpMs.toFixed(1)}ms`,
+      `Scale verified : ${trackedCount} tracked files (>= 2800) | fast-import seed=${(seedMs).toFixed(1)}ms | O(dirty) median=${medianDirtyMs.toFixed(1)}ms (< 1000ms) | cp=${cpMs.toFixed(1)}ms`,
     );
     console.log(
       `W81-03 EACCES  : chmod 0555 on a-substation/ -> no crash | failed=a-substation/breaker-lock.hpp | z-substation/grid-policy.ts=RESTORED | 100755=PRESERVED | rogueUntracked=REMOVED | chmod 0755=RESTORED`,
@@ -1527,7 +1527,7 @@ async function main() {
     assert.equal(survivingPids.length, 0, `Expected 0 surviving PIDs after -pgid kill, still alive: ${survivingPids.join(', ')}`);
 
     console.log(
-      `Orphan -pgid   : SIGTERM=${sigtermMarker} (survived SIGTERM!) -> runOracleInPlace timeout(${orphanReceipt.durationMs}ms)=ENV_INFRA | -pgid SIGKILL=PASS | survivingPids=0`,
+      `Orphan -pgid   : SIGTERM=${sigtermMarker} (survived SIGTERM!) -> runOracleInPlace timeout(${(orphanReceipt.durationMs).toFixed(1)}ms)=ENV_INFRA | -pgid SIGKILL=PASS | survivingPids=0`,
     );
 
     // ========================================================================
@@ -2136,7 +2136,7 @@ async function main() {
     hr();
     const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | W81-03 EACCES=PASS | W81-01/02 sparse=PASS | -pgid SIGTERM-trap=0 survivors | SQLite v99+corrupt=FAIL_CLOSED | 5-Lang=PASS | Curia 0 warnings | zero repo pollution`,
+      `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | W81-03 EACCES=PASS | W81-01/02 sparse=PASS | -pgid SIGTERM-trap=0 survivors | SQLite v99+corrupt=FAIL_CLOSED | 5-Lang=PASS | Curia 0 warnings | zero repo pollution | proves=SCADA chaos suite fails closed under permissions and kills`,
     );
   } finally {
     process.env.PATH = savedPath;
