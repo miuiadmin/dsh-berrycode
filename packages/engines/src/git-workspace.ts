@@ -56,6 +56,8 @@ const MAX_IGNORED_WALK_FILES = 5_000;
 const MAX_IGNORED_WALK_BYTES = 32 * 1024 * 1024;
 const ABSENT: FileSnap = { existed: false, isFile: false, dev: 0, ino: 0, nlink: 0, mtimeMs: 0, ctimeMs: 0, size: 0, mode: 0, bytes: null, sha256: null, skippedTooLarge: false, linkTarget: null };
 const sha256 = (data: Buffer | string): string => createHash('sha256').update(data).digest('hex');
+/** 未合并（冲突）索引态：此类路径的人类冲突解决绝不能被回滚破坏，须失败关闭保留 rebase/merge 现场。 */
+const UNMERGED_STATUS_RE = /^(?:UU|AA|DD|AU|UA|DU|UD)$/;
 
 /** 白名单导向的子进程环境脱敏，并显式剥离凭据/Git 覆盖/动态链接注入变量。 */
 export function sanitizeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -205,7 +207,7 @@ export function inspectGitHead(repoRoot: string, h?: ReturnType<typeof createHas
  * `[branch]` / `[user]` 等噪声不应把只读派发判成 CONTROL_PLANE_TAMPERED；而 hooksPath/fsmonitor/filter/include/
  * credential/remote url 等可改变执行链或凭据流向的键仍然纳入摘要。
  */
-const SECURITY_CONFIG_KEY_RE = /^(?:core\.(?:hookspath|fsmonitor|excludesfile|attributesfile|worktree|sshcommand|gitproxy|askpass|splitindex|repositoryformatversion|bare)|extensions\.(?:worktreeconfig|preciousobjects|objectformat|refstorage|compatobjectformat)|filter\..*|credential\..*|include(?:if)?\..*|url\..*|http\..*|safe\.directory|protocol\..*|submodule\..*\.(?:url|update|path)|remote\..*\.(?:url|pushurl|proxy)|alias\..*|diff\..*\.command|diff\.external|pager\..*|sequence\.editor|gpg\..*|commit\.gpgsign|tag\.gpgsign)$/i;
+const SECURITY_CONFIG_KEY_RE = /^(?:core\.(?:hookspath|fsmonitor|excludesfile|attributesfile|worktree|sshcommand|gitproxy|askpass|splitindex|repositoryformatversion|bare)|extensions\.(?:worktreeconfig|preciousobjects|objectformat|refstorage|compatobjectformat)|filter\..*|credential\..*|include(?:if)?\..*|url\..*|http\..*|safe\.directory|protocol\..*|submodule\..*\.(?:url|update|path)|remote\..*\.(?:url|pushurl|proxy|promisor|partialclonefilter)|alias\..*|diff\..*\.command|diff\.external|pager\..*|sequence\.editor|gpg\..*|commit\.gpgsign|tag\.gpgsign)$/i;
 function canonicalSecurityConfig(raw: Buffer): string {
   const out: string[] = []; let section = '';
   for (const rawLine of raw.toString('utf8').split(/\r?\n/)) {
@@ -218,14 +220,28 @@ function canonicalSecurityConfig(raw: Buffer): string {
   }
   return out.sort().join('\n');
 }
-/** <3ms 计算 Git 控制面 SHA-256 摘要（.git/HEAD 链/安全相关 config/config.worktree/info/exclude/hooks/alternates/commit-graph/midx 对象库缓存）。 */
+/** W86-03：以 git 自身解析器（--local --list --null --includes）为准取安全配置视图，忠实涵盖 include/续行/转义/无值布尔；git 调用失败时回退原始字节解析（失败关闭）。 */
+function securityConfigFromGit(stdout: string): string {
+  const out: string[] = [];
+  for (const rec of stdout.split('\0')) { if (!rec) continue; const nl = rec.indexOf('\n'); const key = (nl < 0 ? rec : rec.slice(0, nl)).toLowerCase(); if (SECURITY_CONFIG_KEY_RE.test(key)) out.push(`${key}=${nl < 0 ? 'true' : rec.slice(nl + 1)}`); }
+  return out.sort().join('\n');
+}
+/** 计算 Git 控制面 SHA-256 摘要（.git/HEAD 链/安全相关 config（git 解析器视图）/config.worktree/info/exclude/hooks/alternates + 对象库缓存健康判定）。 */
 export async function verifyGitControlPlane(repoRoot: string): Promise<GitControlPlaneCheck> {
   const h = createHash('sha256'), info = inspectGitHead(repoRoot, h);
   if (!info.ok) return info;
   const { gitDir, commonDir, cf, configRaw } = info;
   const hashOpt = (tag: string, fp: string): void => { h.update(`${tag}\0`); try { const st = fs.lstatSync(fp); h.update(st.isSymbolicLink() ? `L:${fs.readlinkSync(fp)}\0` : st.isFile() ? `F:${sha256(fs.readFileSync(fp))}\0` : 'D\0'); } catch { h.update('<absent>\0'); } };
-  h.update('CONFIG\0').update(canonicalSecurityConfig(configRaw)).update('\0');
-  for (const [k, fp] of [['WORKTREE_CONFIG', path.join(gitDir, 'config.worktree')], ['COMMONDIR', cf], ['EXCLUDE', path.join(commonDir, 'info', 'exclude')], ['ATTRS', path.join(commonDir, 'info', 'attributes')], ['SPARSE_CHECKOUT', path.join(gitDir, 'info', 'sparse-checkout')], ...(gitDir !== commonDir ? [['COMMON_SPARSE_CHECKOUT', path.join(commonDir, 'info', 'sparse-checkout')] as const] : []), ['ALTERNATES', path.join(commonDir, 'objects', 'info', 'alternates')], ['COMMIT_GRAPH', path.join(commonDir, 'objects', 'info', 'commit-graph')], ['MIDX', path.join(commonDir, 'objects', 'pack', 'multi-pack-index')]] as const) hashOpt(k, fp);
+  const cfgList = await execHardenedGit(repoRoot, ['config', '--local', '--list', '--null', '--includes']);
+  h.update('CONFIG\0').update(cfgList.exitCode === 0 ? securityConfigFromGit(cfgList.stdout) : canonicalSecurityConfig(configRaw)).update('\0');
+  for (const [k, fp] of [['WORKTREE_CONFIG', path.join(gitDir, 'config.worktree')], ['COMMONDIR', cf], ['EXCLUDE', path.join(commonDir, 'info', 'exclude')], ['ATTRS', path.join(commonDir, 'info', 'attributes')], ['SPARSE_CHECKOUT', path.join(gitDir, 'info', 'sparse-checkout')], ...(gitDir !== commonDir ? [['COMMON_SPARSE_CHECKOUT', path.join(commonDir, 'info', 'sparse-checkout')] as const] : []), ['ALTERNATES', path.join(commonDir, 'objects', 'info', 'alternates')]] as const) hashOpt(k, fp);
+  // W86-01/02：对象库缓存（commit-graph/midx，含 split/incremental 链目录）不再做原始字节相等哈希——合法 gc/expire 重写会误报。
+  // 改为健康判定：git 2.54 `commit-graph verify`/`multi-pack-index verify` 校验 checksum + 结构 + 根树 OID↔对象一致性，
+  // 链 graft/损坏 → BAD（摘要变更，失败关闭）；合法重写保持 OK（摘要不变）。脏枚举另以 core.commitGraph=false 免疫 graft。
+  const cgOn = fs.existsSync(path.join(commonDir, 'objects', 'info', 'commit-graph')) || fs.existsSync(path.join(commonDir, 'objects', 'info', 'commit-graphs'));
+  const mxOn = fs.existsSync(path.join(commonDir, 'objects', 'pack', 'multi-pack-index')) || fs.existsSync(path.join(commonDir, 'objects', 'pack', 'multi-pack-index.d'));
+  const cacheOk = (!cgOn || (await execHardenedGit(repoRoot, ['commit-graph', 'verify'])).exitCode === 0) && (!mxOn || (await execHardenedGit(repoRoot, ['multi-pack-index', 'verify'])).exitCode === 0);
+  h.update('CACHE_HEALTH\0').update(cacheOk ? 'OK\0' : 'BAD\0');
   const walkHooks = (dir: string, pre: string): void => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       const hp = path.join(dir, e.name), rel = pre ? `${pre}/${e.name}` : e.name;
@@ -279,14 +295,14 @@ async function resolveHeadGitlinks(realRoot: string): Promise<ReadonlyMap<string
 /** 零写 .git/objects 枚举当前脏路径（status --porcelain=v2 -z --ignored=matching）。 */
 async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: readonly DirtyPathEntry[]; readonly gitlinks: ReadonlySet<string>; readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string> }> {
   const realRoot = realAbs(repoRoot);
-  let [res, gitlinks] = await Promise.all([execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none']), resolveHeadGitlinks(realRoot)]);
+  let [res, gitlinks] = await Promise.all([execHardenedGit(repoRoot, ['-c', 'core.commitGraph=false', '-c', 'core.multiPackIndex=false', '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none']), resolveHeadGitlinks(realRoot)]);
   const fallback = res.exitCode !== 0;
-  if (fallback) res = await execHardenedGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=dirty']);
+  if (fallback) res = await execHardenedGit(repoRoot, ['-c', 'core.commitGraph=false', '-c', 'core.multiPackIndex=false', '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=dirty']);
   if (res.exitCode !== 0) throw new Error(`git status failed (${res.exitCode}): ${res.stderr.trim()}`);
   const afterSpace = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p === -1) return null; } return s.slice(p + 1); };
   const tokens = res.stdout.split('\0'), out: DirtyPathEntry[] = [], indexEntries = new Map<string, string>(), renames = new Map<string, string>();
   const ignoredWalk = { files: 0 };
-  const walkIgnored = (relDir: string): void => { try { const entries = fs.readdirSync(path.join(repoRoot, relDir), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)); for (const e of entries) { if (HEAVY_IGNORED_DIRS.has(e.name)) continue; if (ignoredWalk.files >= MAX_IGNORED_WALK_FILES) return; const rel = `${relDir}${e.name}`; if (e.isDirectory()) walkIgnored(`${rel}/`); else { ignoredWalk.files += 1; out.push({ path: rel, untracked: true, status: '!' }); } } } catch { /* ignore */ } };
+  const walkIgnored = (relDir: string): void => { try { const entries = fs.readdirSync(path.join(repoRoot, relDir), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)); for (const e of entries) { if (HEAVY_IGNORED_DIRS.has(e.name)) continue; const rel = `${relDir}${e.name}`; if (e.isDirectory()) { walkIgnored(`${rel}/`); continue; } const sec = SECURITY_IGNORED_RE.test(rel); if (!sec && ignoredWalk.files >= MAX_IGNORED_WALK_FILES) continue; if (!sec) ignoredWalk.files += 1; out.push({ path: rel, untracked: true, status: '!' }); } } catch { /* ignore */ } };
   for (let i = 0; i < tokens.length; i += 1) {
     const rec = tokens[i]; if (!rec) continue;
     if (rec.startsWith('? ')) out.push({ path: rec.slice(2), untracked: true, status: '?' });
@@ -397,11 +413,11 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const changedPaths = [...changed].sort();
     if (unauthorized.size === 0) return { ok: true, changedPaths, rolledBackPaths: [], controlPlaneTampered: false };
     const rb = await this.rollbackUnauthorized(realRoot, unauthorized, postDirty, mirror, postIdx);
-    return { ok: false, changedPaths, rolledBackPaths: rb.rolledBack, controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: [...details, ...(rb.failed.length > 0 ? [`rollback failed: ${rb.failed.join(', ')}`] : [])].join('; ') };
+    return { ok: false, changedPaths, rolledBackPaths: rb.rolledBack, controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: [...details, ...(rb.preserved.length > 0 ? [`conflict-state preserved (fail-closed): ${rb.preserved.join(', ')}`] : []), ...(rb.failed.length > 0 ? [`rollback failed: ${rb.failed.join(', ')}`] : [])].join('; ') };
   }
 
-  private async rollbackUnauthorized(realRoot: string, unauthorized: ReadonlySet<string>, postDirty: ReadonlyMap<string, DirtyPathEntry>, mirror: SnapshotMirror, postIdx: ReadonlyMap<string, string>): Promise<{ readonly rolledBack: readonly string[]; readonly failed: readonly string[] }> {
-    const rolledBack: string[] = [], failed: string[] = [];
+  private async rollbackUnauthorized(realRoot: string, unauthorized: ReadonlySet<string>, postDirty: ReadonlyMap<string, DirtyPathEntry>, mirror: SnapshotMirror, postIdx: ReadonlyMap<string, string>): Promise<{ readonly rolledBack: readonly string[]; readonly failed: readonly string[]; readonly preserved: readonly string[] }> {
+    const rolledBack: string[] = [], failed: string[] = [], preserved: string[] = [];
     const execRetry = async (args: readonly string[]): Promise<ExecGitResult> => { let r = await execHardenedGit(realRoot, args); for (let i = 1; i <= 5 && r.exitCode !== 0 && /index\.lock/i.test(r.stderr); i += 1) { await new Promise((res) => setTimeout(res, i * 30)); r = await execHardenedGit(realRoot, args); } return r; };
     const restoreIdx = async (rel: string, preIdx: string | undefined, curIdx: string | undefined, staged: boolean): Promise<boolean> => {
       if (preIdx === curIdx && (!staged || preIdx !== undefined)) return true;
@@ -419,6 +435,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const ordered = [...unauthorized].sort((a, b) => ((postDirty.get(a)?.untracked === true && !mirror.dirty.has(a) && !postIdx.has(a) ? 0 : 1) - (postDirty.get(b)?.untracked === true && !mirror.dirty.has(b) && !postIdx.has(b) ? 0 : 1)) || (a < b ? -1 : a > b ? 1 : 0));
     for (const rel of ordered) {
       if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      const preSt = mirror.dirty.get(rel)?.entry.status ?? '', postSt = postDirty.get(rel)?.status ?? '';
+      if (UNMERGED_STATUS_RE.test(preSt) || UNMERGED_STATUS_RE.test(postSt)) { preserved.push(rel); continue; }
       let ok = true;
       try {
         const fullPath = path.join(realRoot, rel), post = postDirty.get(rel), preDirty = mirror.dirty.get(rel)?.snap, preProt = mirror.protectedStates.get(rel), staged = Boolean(post && !post.untracked && post.status[0] !== '.');
@@ -449,7 +467,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       } catch { ok = false; }
       (ok ? rolledBack : failed).push(rel);
     }
-    return { rolledBack: rolledBack.sort(), failed: failed.sort() };
+    return { rolledBack: rolledBack.sort(), failed: failed.sort(), preserved: preserved.sort() };
   }
 
   snapshotCrashAndRecover(repoRoot: string, runId: string): Promise<GitRecoveryPlan> {

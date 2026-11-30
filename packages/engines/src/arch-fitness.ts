@@ -138,7 +138,7 @@ const forbidTokens = (layers: readonly ArchLayerRule[]): string[] | null => {
 };
 function gitGrepCandidates(realRoot: string, forbidPats: readonly string[] | null, ownerSyms: readonly string[]): string[] | null {
   if (!existsSync(join(realRoot, '.git'))) return null;
-  const pats = [...(forbidPats ?? ['import', 'require', 'from']), ...ownerSyms]; if (pats.length === 0) return []; if (pats.length > 128) return null;
+  const pats = [...(forbidPats ?? ['import', 'require', 'from']), ...ownerSyms]; if (pats.length === 0) return []; if (pats.length > 1024) return null;
   const base = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotepath=false'];
   const opts = { cwd: realRoot, env: sanitizeChildEnv(), encoding: 'utf8' as const, maxBuffer: 16 * 1024 * 1024 }, patArgs = pats.flatMap((p) => ['-e', p]);
   const specs = ['--', ...RESOLVE_EXTS.map((e) => `:(icase)*${e}`), ':(exclude)node_modules', ':(exclude)dist', ':(exclude)lib', ':(exclude)*/node_modules/*', ':(exclude)*/dist/*', ':(exclude)*/lib/*'];

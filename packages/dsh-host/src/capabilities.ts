@@ -6,8 +6,7 @@ const TOOL_EVENT_TYPES = new Set(['tool/call', 'tool/result', 'tool/executed', '
 const ASK_USER_TOOLS = new Set(['ask_user_question', 'mcp__hapi__ask_user_question']);
 const NON_FINAL_STATUSES = new Set(['streaming', 'pending', 'in_progress']);
 const FAMILY_RULES: readonly (readonly [RegExp, string])[] = [
-  [/^claude/, 'claude'], [/^deepseek/, 'deepseek'], [/^(?:gpt|o[1-9]|chatgpt|codex)(?:[-._]|$)/, 'openai'], [/^gemini/, 'gemini'], [/^qwen/, 'qwen'], [/^llama/, 'llama'], [/^(?:mistral|mixtral|codestral)/, 'mistral'], [/^grok/, 'grok'], [/^(?:kimi|moonshot)/, 'kimi'], [/^glm/, 'glm'],
-];
+  [/^claude/, 'claude'], [/^deepseek/, 'deepseek'], [/^(?:gpt|o[1-9]|chatgpt|codex)(?:[-._]|$)/, 'openai'], [/^gemini/, 'gemini'], [/^qwen/, 'qwen'], [/^llama/, 'llama'], [/^(?:mistral|mixtral|codestral)/, 'mistral'], [/^grok/, 'grok'], [/^(?:kimi|moonshot)/, 'kimi'], [/^glm/, 'glm'], ];
 export const READ_ONLY_AUDIT_TOOLS: ReadonlySet<string> = new Set(['read', 'read_file', 'read_image', 'grep', 'glob', 'list_files', 'ls', 'find', 'search', 'stat', 'working_directory', 'list_agents', 'get_goal', 'job_list', 'job_output', 'git_status', 'git_diff', 'git_log']);
 export interface UsageBuckets { readonly uncachedInput: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number; }
 export interface RunUsageSnapshot extends UsageBuckets { readonly totalTokens: number; readonly costUsd: number | null; readonly pricingUnavailable: boolean; }
@@ -29,8 +28,7 @@ export function probeToolForAgent(ctx: DshContext, toolName: string, agent?: Dsh
 export function probeServiceForAgent<T = unknown>(ctx: DshContext, serviceName: string, agent?: DshAgent): T | undefined {
   const fromAgent = agent?.ctx?.get?.<T>(serviceName);
   if (fromAgent !== undefined) return fromAgent;
-  let fromPreset: T | undefined;
-  if (agent) { try { fromPreset = (ctx.get?.('agentPresets') ?? ctx.agentPresets)?.serviceFor?.<T>(agent, serviceName); } catch { /* real DSH requires agent.ctx */ } }
+  let fromPreset: T | undefined; if (agent) { try { fromPreset = (ctx.get?.('agentPresets') ?? ctx.agentPresets)?.serviceFor?.<T>(agent, serviceName); } catch { /* real DSH requires agent.ctx */ } }
   return fromPreset !== undefined ? fromPreset : ctx.get?.<T>(serviceName);
 }
 export const probeWorkflowEngine = (ctx: DshContext, agent?: DshAgent): DshWorkflowEngine | undefined => probeServiceForAgent<DshWorkflowEngine>(ctx, 'workflowEngine', agent);
@@ -41,8 +39,7 @@ export const probeTokenMeter = (ctx: DshContext, agent?: DshAgent): DshTokenMete
 export const probeLlmService = (ctx: DshContext, agent?: DshAgent): DshLlmService | undefined => probeServiceForAgent<DshLlmService>(ctx, 'llm', agent);
 export const probeSpillStore = (ctx: DshContext, agent?: DshAgent): unknown => probeServiceForAgent(ctx, 'spillStore', agent);
 export async function readContextPressure(ctx: DshContext, agent?: DshAgent, session?: unknown): Promise<unknown> {
-  const meter = probeTokenMeter(ctx, agent);
-  if (typeof meter?.contextPressure !== 'function') return null;
+  const meter = probeTokenMeter(ctx, agent); if (typeof meter?.contextPressure !== 'function') return null;
   try { return (await meter.contextPressure(session)) ?? null; } catch { return null; }
 }
 export function mountBundledSkills(ctx: DshContext, options: MountBundledSkillsOptions = {}): DshDisposable {
@@ -50,10 +47,8 @@ export function mountBundledSkills(ctx: DshContext, options: MountBundledSkillsO
   const bundledSkillDir = options.bundledSkillDir ?? fileURLToPath(new URL('../skills/', import.meta.url));
   const providerName = options.providerName ?? DEFAULT_PROVIDER_NAME, loader = options.loadSkillFilesystem ?? (() => import(String(DEFAULT_SKILL_FS_MODULE)));
   return ctx.inject(['skills'], async (skillCtx) => {
-    let skillFilesystem: unknown;
-    try { skillFilesystem = await loader(); } catch { return; }
-    if (!skillFilesystem || typeof skillCtx.plugin !== 'function') return;
-    skillCtx.plugin(skillFilesystem, { providerName, includeDefaultRoots: false, bundledSkillDir, watch: false });
+    let skillFilesystem: unknown; try { skillFilesystem = await loader(); } catch { return; }
+    if (!skillFilesystem || typeof skillCtx.plugin !== 'function') return; skillCtx.plugin(skillFilesystem, { providerName, includeDefaultRoots: false, bundledSkillDir, watch: false });
   });
 }
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -65,8 +60,7 @@ const isPendingOrErr = (r: Record<string, unknown>): boolean => r.isError === tr
 const extractTextBlocks = (v: unknown): string | null => Array.isArray(v) ? (v.filter((b): b is Record<string, unknown> => isRecord(b) && b.type === 'text' && typeof b.text === 'string').map((b) => String(b.text)).join('\n').trim() || null) : null;
 function extractBuckets(event: DshSessionEvent): UsageBuckets | null {
   const p = event.payload ?? event.data;
-  let raw: unknown = event.usage ?? (isRecord(p?.usage) ? p.usage : undefined);
-  if (!isRecord(raw) && Array.isArray(p?.stream)) for (let i = p.stream.length - 1; i >= 0; i -= 1) { const ch = p.stream[i], item = isRecord(ch) && ch.type === 'chunk' && isRecord(ch.chunk) ? ch.chunk : ch; if (isRecord(item) && (item.type === 'usage' || isRecord(item.usage))) { raw = isRecord(item.usage) ? item.usage : item; break; } }
+  let raw: unknown = event.usage ?? (isRecord(p?.usage) ? p.usage : undefined); if (!isRecord(raw) && Array.isArray(p?.stream)) for (let i = p.stream.length - 1; i >= 0; i -= 1) { const ch = p.stream[i], item = isRecord(ch) && ch.type === 'chunk' && isRecord(ch.chunk) ? ch.chunk : ch; if (isRecord(item) && (item.type === 'usage' || isRecord(item.usage))) { raw = isRecord(item.usage) ? item.usage : item; break; } }
   if (!isRecord(raw)) return null;
   // 仅累加 4 个互斥桶，严禁叠加 reasoningTokens
   return { uncachedInput: asCount(raw.uncachedInput ?? raw.inputTokens), output: asCount(raw.output ?? raw.outputTokens), cacheRead: asCount(raw.cacheRead ?? raw.cacheReadTokens), cacheWrite: asCount(raw.cacheWrite ?? raw.cacheWriteTokens) };
@@ -77,9 +71,7 @@ export function extractAskUserClarificationAnswers(result: unknown): readonly { 
     if (isPendingOrErr(cur)) return null;
     if (isRecord(cur.value)) { cur = cur.value; continue; }
     if (Array.isArray(cur.content)) { const txt = extractTextBlocks(cur.content); cur = txt ? parseObj(txt) : null; continue; }
-    const n = cur.content ?? cur.result;
-    if (n === undefined) break;
-    cur = parseObj(n);
+    const n = cur.content ?? cur.result; if (n === undefined) break; cur = parseObj(n);
   }
   if (!cur || isPendingOrErr(cur) || !Array.isArray(cur.answers)) return null;
   const out = cur.answers.filter(isRecord).map((a, i) => {
@@ -104,10 +96,8 @@ export function attachSessionEventMeter(ctx: DshContext, options: SessionEventMe
     return sumBuckets(next) - (prev ? sumBuckets(prev) : 0);
   };
   const emitClarification = (sid: string | undefined, raw: unknown): boolean => {
-    const runId = sid && options.onClarificationResolved ? options.resolveRunId(sid) : undefined;
-    const answers = runId ? extractAskUserClarificationAnswers(raw) : null;
-    if (runId && answers) { options.onClarificationResolved?.(runId, answers); return true; }
-    return false;
+    const runId = sid && options.onClarificationResolved ? options.resolveRunId(sid) : undefined, answers = runId ? extractAskUserClarificationAnswers(raw) : null;
+    if (runId && answers) { options.onClarificationResolved?.(runId, answers); return true; } return false;
   };
   const unsubscribe = ctx.on('session/event', (first: ExtendedSessionEvent, second?: DshSessionEvent) => {
     const isPair = second !== undefined, raw = (second ?? first) as ExtendedSessionEvent & { readonly data?: Record<string, unknown> };
@@ -150,11 +140,9 @@ export function attachSessionEventMeter(ctx: DshContext, options: SessionEventMe
     const sessionId = asStr(event.sessionId) ?? asStr(payload?.sessionId), runId = sessionId ? options.resolveRunId(sessionId) : undefined, buckets = runId ? extractBuckets(event) : null;
     if (!sessionId || !runId || !buckets) return;
     const rawCost = options.resolveCostUsd?.(buckets, event), nextCost = typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : null;
-    let totals = runTotals.get(runId);
-    if (!totals) { totals = { uncachedInput: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, pricingUnavailable: !options.resolveCostUsd }; runTotals.set(runId, totals); }
+    let totals = runTotals.get(runId); if (!totals) { totals = { uncachedInput: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, pricingUnavailable: !options.resolveCostUsd }; runTotals.set(runId, totals); }
     const msgId = isRecord(payload?.message) ? asStr(payload.message.id) : undefined, isMessage = event.type === 'assistant/message';
-    const dedupId = asStr(payload?.messageId) ?? msgId ?? asStr(event.messageId) ?? asStr(payload?.turnId) ?? asStr(payload?.id) ?? asStr(event.id) ?? asStr(payload?.attemptId) ?? asStr(event.attemptId);
-    let deltaTokens: number;
+    const dedupId = asStr(payload?.messageId) ?? msgId ?? asStr(event.messageId) ?? asStr(payload?.turnId) ?? asStr(payload?.id) ?? asStr(event.id) ?? asStr(payload?.attemptId) ?? asStr(event.attemptId); let deltaTokens: number;
     if (dedupId) {
       const key = `${sessionId}:${dedupId}`, existing = recordedByKey.get(key);
       if (existing?.finalized) return;
@@ -185,16 +173,14 @@ export function attachSessionEventMeter(ctx: DshContext, options: SessionEventMe
 }
 export function extractModelFamily(model: string | DshLlmModelInfo): string | null {
   const raw = typeof model === 'string' ? model : (asStr(model.family) ?? asStr(model.id) ?? asStr(model.name)), leaf = raw?.trim().toLowerCase().split(/[/:]/).pop() ?? '';
-  if (!leaf) return null;
-  for (const [re, family] of FAMILY_RULES) if (re.test(leaf)) return family;
+  if (!leaf) return null; for (const [re, family] of FAMILY_RULES) if (re.test(leaf)) return family;
   return /^([a-z][a-z0-9]*)/.exec(leaf)?.[1] ?? null;
 }
 export async function detectAvailableModelFamilies(ctx: DshContext, provider?: string, agent?: DshAgent): Promise<number> {
   const llm = probeLlmService(ctx, agent);
   if (!llm?.listModels) return 1;
   try {
-    let models: readonly (string | DshLlmModelInfo)[];
-    if (provider === undefined && typeof llm.listProviders === 'function') {
+    let models: readonly (string | DshLlmModelInfo)[]; if (provider === undefined && typeof llm.listProviders === 'function') {
       const providers = await llm.listProviders(), settled = await Promise.allSettled((Array.isArray(providers) ? providers : []).map((p) => llm.listModels!(typeof p === 'string' ? p : p.id)));
       models = settled.flatMap((r) => (r.status === 'fulfilled' && Array.isArray(r.value) ? r.value : []));
     } else models = await llm.listModels(provider);

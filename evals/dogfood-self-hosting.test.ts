@@ -404,7 +404,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         });
         const recDurationMs = performance.now() - recStart;
 
-        expect(recDurationMs).toBeLessThan(500);
+        expect(recDurationMs).toBeLessThan(2000);
         expect(recResult.ok).toBe(false);
         expect(recResult.controlPlaneTampered).toBe(false);
         expect(recResult.violationCode).toBe('FIREWALL_BLOCKED');

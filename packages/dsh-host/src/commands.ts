@@ -36,17 +36,14 @@ const pauseEventFor = (st: RunState, reason: PauseReason): RunEvent =>
 
 function parseUltracodeArgs(raw: string): ParsedBerryCommand {
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
-  let budgetUsd: number | null = null;
-  let hours: number | null = null;
+  let budgetUsd: number | null = null, hours: number | null = null;
   const rest: string[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
     if (tok === '--budget' || tok.startsWith('--budget=') || tok === '--hours' || tok.startsWith('--hours=')) {
       const isBudget = tok.startsWith('--budget');
       const flag = isBudget ? '--budget' : '--hours';
-      const val = tok === flag ? tokens[++i] : tok.slice(flag.length + 1);
-      const n = Number(val);
-      if (!val || !Number.isFinite(n) || n <= 0) return { kind: 'invalid', detail: `Invalid ${flag} value; expected positive number` };
+      const val = tok === flag ? tokens[++i] : tok.slice(flag.length + 1), n = Number(val); if (!val || !Number.isFinite(n) || n <= 0) return { kind: 'invalid', detail: `Invalid ${flag} value; expected positive number` };
       if (isBudget) budgetUsd = n; else hours = n;
     } else rest.push(tok);
   }
@@ -62,8 +59,7 @@ export function parseBerryCommand(input: string): ParsedBerryCommand {
   const body = (berry ? (berry[1] ?? '') : trimmed).trim();
   if (!body) return { kind: 'help' };
   const sp = body.search(/\s/);
-  const head = (sp === -1 ? body : body.slice(0, sp)).toLowerCase();
-  const tail = sp === -1 ? '' : body.slice(sp + 1).trim();
+  const head = (sp === -1 ? body : body.slice(0, sp)).toLowerCase(), tail = sp === -1 ? '' : body.slice(sp + 1).trim();
   switch (head) {
     case 'ultracode': case 'marathon': return parseUltracodeArgs(tail);
     case 'amend': return { kind: 'amend', note: tail };
@@ -72,17 +68,13 @@ export function parseBerryCommand(input: string): ParsedBerryCommand {
     case 'resume': return { kind: 'resume', mode: tail.toLowerCase().split(/\s+/)[0] === 'replan' ? 'replan' : 'exec' };
     case 'rollback': return { kind: 'rollback', ref: tail || null };
     case 'export': return { kind: 'export', format: tail.includes('--curia') ? 'curia' : tail.includes('--json') ? 'json' : 'md' };
-    case 'ablate': {
-      const arg = tail.toLowerCase();
-      return !arg ? { kind: 'ablate', mode: 'toggle' } : arg === 'on' || arg === 'off' ? { kind: 'ablate', mode: arg } : { kind: 'invalid', detail: 'Usage: /berry ablate [on|off]' };
-    }
+    case 'ablate': { const arg = tail.toLowerCase(); return !arg ? { kind: 'ablate', mode: 'toggle' } : arg === 'on' || arg === 'off' ? { kind: 'ablate', mode: arg } : { kind: 'invalid', detail: 'Usage: /berry ablate [on|off]' }; }
     default: return { kind: 'start', tier: 2, objective: body, budgetUsd: null, hours: null };
   }
 }
 
 async function getStore(ws: string, state: BerrycodeRuntimeState, config: DshPluginConfig | undefined, createIfMissing: boolean): Promise<SqliteStateStore | null> {
-  const existing = state.stores.get(ws);
-  if (existing) return existing;
+  const existing = state.stores.get(ws); if (existing) return existing;
   const gitRes = await execHardenedGit(ws, ['rev-parse', '--git-common-dir']);
   const gitCommonDir = gitRes.exitCode === 0 && gitRes.stdout.trim() ? resolve(ws, gitRes.stdout.trim()) : resolve(ws);
   const { dbPath } = resolveExternalDbPath(gitCommonDir, config?.dshHome);
@@ -107,14 +99,11 @@ function applyFsmTransition(store: SqliteStateStore, runId: string, ev: RunEvent
       requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId),
       invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: run.tier < 3 },
     };
-    const res = transitionRun(snap, ev);
-    if (res.ok) {
+    const res = transitionRun(snap, ev); if (res.ok) {
       tx.updateRunState(runId, res.to, res.outcome);
       tx.appendEvent(runId, 'transition', JSON.stringify({ event: res.event, from: res.from, to: res.to, ...(res.outcome ? { outcome: res.outcome } : {}), ...meta }));
     }
-    return res;
-  });
-}
+    return res; }); }
 
 const isPidDead = (p: number): boolean => { if (!Number.isSafeInteger(p) || p <= 0) return true; try { process.kill(p, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'EPERM'; } };
 const isFreshOracle = (o: { proofStatus: string; provenEpoch: number | null; dirtyEpoch: number }): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
@@ -125,13 +114,11 @@ function computeColdCoverage(store: SqliteStateStore, runId: string) {
   return { provenReqs, totalReqs: covs.length, staleOracles: live.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isFreshOracle(o))).length };
 }
 function readLatestRun(store: SqliteStateStore, ws: string): RunRecord | null {
-  if (!store.dbPath || store.dbPath === ':memory:') return null;
-  let ro: DatabaseSync | undefined; const c = canonWs(ws);
+  if (!store.dbPath || store.dbPath === ':memory:') return null; let ro: DatabaseSync | undefined; const c = canonWs(ws);
   try { ro = new DatabaseSync(store.dbPath, { readOnly: true }); const rows = ro.prepare('SELECT run_id, workspace_root FROM runs ORDER BY updated_at DESC').all() as { run_id?: string; workspace_root?: string }[]; const hit = rows.find((r) => r.workspace_root !== undefined && canonWs(String(r.workspace_root)) === c) ?? rows[0]; return hit?.run_id ? store.runInShortTx((tx) => tx.getRun(hit.run_id!)) : null; } catch { return null; } finally { ro?.close(); }
 }
 function mapStoreErr(err: unknown): CommandResult {
-  const code = (err as { code?: unknown } | null)?.code, msg = err instanceof Error ? err.message : String(err);
-  if (err instanceof RunLockedError || code === 'RUN_LOCKED_BY_OTHER_SESSION') return fail('RUN_LOCKED_BY_OTHER_SESSION', msg);
+  const code = (err as { code?: unknown } | null)?.code, msg = err instanceof Error ? err.message : String(err); if (err instanceof RunLockedError || code === 'RUN_LOCKED_BY_OTHER_SESSION') return fail('RUN_LOCKED_BY_OTHER_SESSION', msg);
   if (err instanceof ControlPlaneTamperedError || code === 'CONTROL_PLANE_TAMPERED') return fail('CONTROL_PLANE_TAMPERED', msg);
   return fail('INVALID_TRANSITION', msg);
 }
@@ -140,7 +127,6 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
   const parsed = parseBerryCommand(rawInput);
   if (parsed.kind === 'help') return { ok: true, text: USAGE_HELP };
   if (parsed.kind === 'invalid') return fail('GUARD_BLOCKED', parsed.detail);
-
   const rootSessionId = deps.state.resolveRootSession(ctx.sessionId), pid = ctx.pid ?? process.pid;
   const binding = deps.state.sessionToRun.get(rootSessionId), ws = binding?.workspaceRoot ?? ctx.workspaceRoot, agentOpt = ctx.agent ? { agent: ctx.agent } : {};
 
@@ -171,12 +157,9 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     if (binding) deps.state.clearSessionRun(rootSessionId);
     const store = await getStore(ctx.workspaceRoot, deps.state, deps.config, true);
     if (!store) return fail('INFRA_UNHEALTHY', 'Unable to open BerryCode state store.');
-    const sentinel = store.assertIntegritySentinel();
-    if (!sentinel.ok) return fail('CONTROL_PLANE_TAMPERED', sentinel.detail);
-    const head = await execHardenedGit(ctx.workspaceRoot, ['rev-parse', '--verify', 'HEAD']);
-    const baseCommitSha = head.exitCode === 0 && head.stdout.trim() ? head.stdout.trim() : '0'.repeat(40);
-    let run: RunRecord;
-    try {
+    const sentinel = store.assertIntegritySentinel(); if (!sentinel.ok) return fail('CONTROL_PLANE_TAMPERED', sentinel.detail);
+    const head = await execHardenedGit(ctx.workspaceRoot, ['rev-parse', '--verify', 'HEAD']), baseCommitSha = head.exitCode === 0 && head.stdout.trim() ? head.stdout.trim() : '0'.repeat(40);
+    let run: RunRecord; try {
       run = store.createRun({ runId: `run-${randomUUID().slice(0, 8)}`, workspaceRoot: ctx.workspaceRoot, ownerSessionId: rootSessionId, ownerPid: pid, leaseMs: DEFAULT_LEASE_MS, tier: parsed.tier, state: 'SCOPING', originalObjective: parsed.objective, baseCommitSha, maxBudgetUsd: parsed.budgetUsd, maxHours: parsed.hours });
       store.runInShortTx((tx) => { tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: 'start_run', from: 'IDLE', to: 'SCOPING', tier: parsed.tier })); });
     } catch (err) { return mapStoreErr(err); }
@@ -185,12 +168,10 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     const limits = [parsed.budgetUsd !== null ? `budget=$${parsed.budgetUsd}` : '', parsed.hours !== null ? `hours=${parsed.hours}h` : ''].filter(Boolean).join(' ');
     return { ok: true, text: `Started T${parsed.tier} run ${run.runId} (SCOPING) tools=[${latched.latchedTools.join(', ')}]${limits ? ` ${limits}` : ''}: ${parsed.objective}` };
   }
-
   const store = await getStore(ws, deps.state, deps.config, false);
   if (parsed.kind === 'status') {
     if (!store) return { ok: true, text: `BerryCode status: IDLE (no active run) | ablated=${deps.state.ablated ? 'on' : 'off'}` };
-    const sentinel = store.assertIntegritySentinel();
-    const summary = binding ? deps.service.getActiveRunSummary(rootSessionId) : null;
+    const sentinel = store.assertIntegritySentinel(), summary = binding ? deps.service.getActiveRunSummary(rootSessionId) : null;
     const run = sentinel.ok ? store.getActiveRun(ws) : null;
     const activeDebts = sentinel.ok ? store.listLedgerNotes(ws, 'debt').filter((n) => n.status !== 'retired').length : 0;
     if (!summary && !run) return { ok: true, text: `BerryCode status: IDLE (no active run) | debt=${activeDebts} | sentinel=${sentinel.ok ? 'OK' : 'TAMPERED'} | ablated=${deps.state.ablated ? 'on' : 'off'}` };
@@ -216,8 +197,7 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
 
   if (parsed.kind === 'resume') {
     const crashed = run.state !== 'PAUSED' && (run.ownerSessionId !== rootSessionId || run.leaseExpiresAt <= Date.now() || isPidDead(run.ownerPid));
-    let taken: RunRecord;
-    try { taken = store.takeoverRunLease(run.runId, rootSessionId, pid, DEFAULT_LEASE_MS); } catch (err) { return mapStoreErr(err); }
+    let taken: RunRecord; try { taken = store.takeoverRunLease(run.runId, rootSessionId, pid, DEFAULT_LEASE_MS); } catch (err) { return mapStoreErr(err); }
     if (crashed) { const s = applyFsmTransition(store, taken.runId, pauseEventFor(taken.state, 'HUMAN_PAUSE'), true, { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE', recovery: 'RECOVERY' }); if (!s.ok) return fail(s.code, s.reason); }
     const tr = applyFsmTransition(store, taken.runId, { type: parsed.mode === 'replan' ? 'resume_replan' : 'resume_exec' });
     if (!tr.ok) return fail(tr.code, tr.reason);
@@ -260,8 +240,7 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
 
 type CommandExecArg = Parameters<Parameters<DshCommandsService['register']>[0]['execute']>[0];
 export function registerBerryCommands(ctx: DshContext, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, config?: DshPluginConfig, hooks?: CommandHostHooks): () => void {
-  const disposers: (() => void)[] = [];
-  if (typeof ctx.inject === 'function') {
+  const disposers: (() => void)[] = []; if (typeof ctx.inject === 'function') {
     const uninject = ctx.inject(['commands'], (cmdCtx) => {
       const commands = cmdCtx.get?.('commands') ?? cmdCtx.commands;
       if (!commands?.register) return;
@@ -274,8 +253,7 @@ export function registerBerryCommands(ctx: DshContext, service: BerrycodeService
         return res.text;
       };
       const handlerFor = (prefix: string) => async (inv: Record<string, unknown>) => {
-        const session = inv.session as { id?: string; cwd?: string; header?: { cwd?: string } } | undefined;
-        const agent = (typeof inv.agent === 'object' && inv.agent !== null ? inv.agent : undefined) as DshAgent | undefined;
+        const session = inv.session as { id?: string; cwd?: string; header?: { cwd?: string } } | undefined, agent = (typeof inv.agent === 'object' && inv.agent !== null ? inv.agent : undefined) as DshAgent | undefined;
         const sessionId = (typeof inv.sessionId === 'string' ? inv.sessionId : session?.id ?? agent?.sessionId ?? agent?.session?.id) ?? 'default';
         const liveSess = agent?.session ?? session;
         const wdCwd = liveSess ? cmdCtx.get?.('workingDirectory')?.get?.(liveSess) : undefined;

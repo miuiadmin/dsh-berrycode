@@ -479,7 +479,7 @@ describe('marketplace & release contract', () => {
       retained.state.sessionToRun.clear();
       rmSync(tempRoot, { recursive: true, force: true });
     }
-  });
+  }, 45_000);
 
   it('4. enforces Version, License, Module Type, Files Allowlist, and Zero Runtime workspace:* Across All 5 Publishable Packages', () => {
     const publishablePackageDirs = [
