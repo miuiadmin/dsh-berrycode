@@ -479,7 +479,7 @@ describe('marketplace & release contract', () => {
       retained.state.sessionToRun.clear();
       rmSync(tempRoot, { recursive: true, force: true });
     }
-  }, 45_000);
+  });
 
   it('4. enforces Version, License, Module Type, Files Allowlist, and Zero Runtime workspace:* Across All 5 Publishable Packages', () => {
     const publishablePackageDirs = [
@@ -496,7 +496,7 @@ describe('marketplace & release contract', () => {
       const pkg = readPackageJson(pkgDir);
       const label = `${pkgDir}/package.json`;
 
-      expect(pkg.version, `${label} version`).toBe('0.1.9');
+      expect(pkg.version, `${label} version`).toBe('0.1.10');
       expect(pkg.license, `${label} license`).toBe('MIT');
       expect(pkg.type, `${label} type`).toBe('module');
 
