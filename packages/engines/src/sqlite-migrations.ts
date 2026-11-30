@@ -30,13 +30,8 @@ export interface RunSqliteMigrationsOptions { readonly dbPath?: string; readonly
 export interface MigrationReport { readonly fromVersion: number; readonly toVersion: number; readonly appliedVersions: readonly number[]; readonly backupPath: string | null; }
 
 export class SchemaVersionTooNewError extends Error {
-  readonly code: Extract<BerryErrorCode, 'SCHEMA_VERSION_TOO_NEW'> = 'SCHEMA_VERSION_TOO_NEW';
-  override readonly name = 'SchemaVersionTooNewError';
-  readonly diskVersion: number; readonly codeVersion: number;
-  constructor(diskVersion: number, codeVersion: number) {
-    super(`SQLite schema version ${diskVersion} is newer than supported version ${codeVersion}`);
-    this.diskVersion = diskVersion; this.codeVersion = codeVersion;
-  }
+  readonly code: Extract<BerryErrorCode, 'SCHEMA_VERSION_TOO_NEW'> = 'SCHEMA_VERSION_TOO_NEW'; override readonly name = 'SchemaVersionTooNewError'; readonly diskVersion: number; readonly codeVersion: number;
+  constructor(diskVersion: number, codeVersion: number) { super(`SQLite schema version ${diskVersion} is newer than supported version ${codeVersion}`); this.diskVersion = diskVersion; this.codeVersion = codeVersion; }
 }
 
 export const BUILTIN_MIGRATIONS: readonly SchemaMigration[] = [{ toVersion: 1, description: 'Initial v1.2.0 schema (6 core tables + ledger_notes FTS5)', up: (db) => db.exec(SCHEMA_V1_SQL) }];
@@ -49,19 +44,14 @@ function readUserVersion(db: DatabaseSync): number {
 }
 
 function assertForeignKeysClean(db: DatabaseSync, version: number): void {
-  const violations = db.prepare('PRAGMA foreign_key_check').all() as readonly Record<string, unknown>[];
-  if (violations.length > 0) {
-    const details = violations.map((v) => `${String(v.table)}#${String(v.rowid)}->${String(v.parent)}`).join(', ');
-    throw new Error(`PRAGMA foreign_key_check failed at schema v${version}: ${details}`);
-  }
+  const v = db.prepare('PRAGMA foreign_key_check').all() as readonly Record<string, unknown>[];
+  if (v.length > 0) throw new Error(`PRAGMA foreign_key_check failed at schema v${version}: ${v.map((r) => `${String(r.table)}#${String(r.rowid)}->${String(r.parent)}`).join(', ')}`);
 }
 
 function createAndPruneBackup(dbPath: string, fromVersion: number, maxBackups: number): string {
-  const dir = dirname(dbPath), base = basename(dbPath);
-  const stamp = `${String(Date.now()).padStart(15, '0')}-${String(++backupCounter).padStart(4, '0')}`;
+  const dir = dirname(dbPath), base = basename(dbPath), stamp = `${String(Date.now()).padStart(15, '0')}-${String(++backupCounter).padStart(4, '0')}`;
   const backupPath = join(dir, `${base}.${stamp}.v${fromVersion}.bak`);
-  copyFileSync(dbPath, backupPath);
-  chmodSync(backupPath, 0o600);
+  copyFileSync(dbPath, backupPath); chmodSync(backupPath, 0o600);
   const prefix = `${base}.`, backups = readdirSync(dir).filter((f) => f.startsWith(prefix) && f.endsWith('.bak')).sort();
   for (const oldFile of backups.slice(0, Math.max(0, backups.length - Math.max(0, maxBackups)))) unlinkSync(join(dir, oldFile));
   return backupPath;

@@ -261,22 +261,15 @@ export class SqliteStateStore implements StateStorePort {
     return out;
   }
 
-  upsertRequirements(runId: string, reqs: readonly UpsertRequirementInput[]): void {
-    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('requirements', 'req_id', REQ_COLS, ['run_id', 'created_at'], 'requirements.run_id=excluded.run_id')); for (const r of reqs) if (Number(s.run(r.reqId, runId, r.kind, r.statement, r.revisionIntroduced, JSON.stringify(r.forbiddenGlobs ?? []), r.status, r.supersededBy ?? null, now).changes) === 0) throw new Error(`Requirement ${r.reqId} belongs to another run`); });
-  }
-  upsertUnits(runId: string, units: readonly UpsertUnitInput[]): void {
-    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('work_units', 'unit_id', UNIT_COLS, ['run_id'], 'work_units.run_id=excluded.run_id')); for (const u of units) if (Number(s.run(u.unitId, runId, u.parentId, u.kind, u.seq, u.wave, u.isSketch ? 1 : 0, u.title, u.scopeSummary ?? '', JSON.stringify(u.reqIds), JSON.stringify(u.dependsOn), JSON.stringify(u.allowedWriteGlobs), u.revisionBound ?? 1, u.retryRung, u.lastFailureSig ?? null, u.lastBlockingCount ?? null, u.status, u.commitSha, now).changes) === 0) throw new Error(`Work unit ${u.unitId} belongs to another run`); });
-  }
-  upsertOracles(runId: string, oracles: readonly UpsertOracleInput[]): void {
-    this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('oracles', 'oracle_id', ORACLE_COLS, ['run_id'], 'oracles.run_id=excluded.run_id')); for (const o of oracles) if (Number(s.run(o.oracleId, runId, JSON.stringify(o.reqIds), o.kind, JSON.stringify(o.argv), JSON.stringify(o.lockedTestPaths ?? []), JSON.stringify(o.lockedClosureHashes ?? {}), o.timeoutTier ?? 'fast_30s', o.redReceiptSha ?? null, o.cwd ?? null, o.proofStatus, o.v8DiffCoverage ?? null, o.dirtyEpoch, o.provenEpoch, o.lastExitCode, o.lastSummary ?? null, now).changes) === 0) throw new Error(`Oracle ${o.oracleId} belongs to another run`); });
-  }
+  upsertRequirements(runId: string, reqs: readonly UpsertRequirementInput[]): void { this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('requirements', 'req_id', REQ_COLS, ['run_id', 'created_at'], 'requirements.run_id=excluded.run_id')); for (const r of reqs) if (Number(s.run(r.reqId, runId, r.kind, r.statement, r.revisionIntroduced, JSON.stringify(r.forbiddenGlobs ?? []), r.status, r.supersededBy ?? null, now).changes) === 0) throw new Error(`Requirement ${r.reqId} belongs to another run`); }); }
+  upsertUnits(runId: string, units: readonly UpsertUnitInput[]): void { this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('work_units', 'unit_id', UNIT_COLS, ['run_id'], 'work_units.run_id=excluded.run_id')); for (const u of units) if (Number(s.run(u.unitId, runId, u.parentId, u.kind, u.seq, u.wave, u.isSketch ? 1 : 0, u.title, u.scopeSummary ?? '', JSON.stringify(u.reqIds), JSON.stringify(u.dependsOn), JSON.stringify(u.allowedWriteGlobs), u.revisionBound ?? 1, u.retryRung, u.lastFailureSig ?? null, u.lastBlockingCount ?? null, u.status, u.commitSha, now).changes) === 0) throw new Error(`Work unit ${u.unitId} belongs to another run`); }); }
+  upsertOracles(runId: string, oracles: readonly UpsertOracleInput[]): void { this.runInShortTx(() => { const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('oracles', 'oracle_id', ORACLE_COLS, ['run_id'], 'oracles.run_id=excluded.run_id')); for (const o of oracles) if (Number(s.run(o.oracleId, runId, JSON.stringify(o.reqIds), o.kind, JSON.stringify(o.argv), JSON.stringify(o.lockedTestPaths ?? []), JSON.stringify(o.lockedClosureHashes ?? {}), o.timeoutTier ?? 'fast_30s', o.redReceiptSha ?? null, o.cwd ?? null, o.proofStatus, o.v8DiffCoverage ?? null, o.dirtyEpoch, o.provenEpoch, o.lastExitCode, o.lastSummary ?? null, now).changes) === 0) throw new Error(`Oracle ${o.oracleId} belongs to another run`); }); }
   getOracleMetaMap(runId: string): ReadonlyMap<string, StoredOracleMeta> {
     if (!this.#inTx) this.verifyBeforeWrite();
     const out = new Map<string, StoredOracleMeta>(); for (const r of this.#db.prepare('SELECT * FROM oracles WHERE run_id=?').all(runId) as Row[]) {
       const raw: unknown = JSON.parse(String(r.locked_closure_hashes_json ?? '{}'));
       const lockedClosureHashes: Record<string, string> = {};
-      if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const [k, v] of Object.entries(raw)) lockedClosureHashes[k] = String(v);
-      const cwd = optStr(r.cwd);
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const [k, v] of Object.entries(raw)) lockedClosureHashes[k] = String(v); const cwd = optStr(r.cwd);
       out.set(String(r.oracle_id), { lockedTestPaths: parseArr(r.locked_test_paths_json), lockedClosureHashes, timeoutTier: String(r.timeout_tier) as TimeoutTier, redReceiptSha: optStr(r.red_receipt_sha), ...(cwd ? { cwd } : {}) });
     }
     return out;
@@ -295,12 +288,9 @@ export class SqliteStateStore implements StateStorePort {
   }
   upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void { this.runInShortTx(() => { const ws = canonWs(workspaceRoot); this.#db.prepare(buildUpsertSql('ledger_notes', 'note_id', NOTE_COLS)).run(note.noteId, ws, note.kind, note.scopePath, note.title, note.summary, note.ceiling ?? null, note.dueAt ?? null, note.maxFileLoc ?? null, note.upgradePlan ?? null, note.status, this.#now()); this.#trackWs(ws); }); }
   deleteLedgerNote(noteId: string): boolean { return this.runInShortTx(() => Number(this.#db.prepare('DELETE FROM ledger_notes WHERE note_id=?').run(noteId).changes) > 0); }
-  listEvents(runId: string): readonly StoredEventRecord[] {
-    if (!this.#inTx) this.verifyBeforeWrite(); return (this.#db.prepare('SELECT * FROM events WHERE run_id=? ORDER BY seq ASC').all(runId) as Row[]).map((r) => ({ seq: Number(r.seq), runId: String(r.run_id), unitId: optStr(r.unit_id), kind: String(r.kind), eventHash: String(r.event_hash), payloadJson: String(r.payload_json), createdAt: Number(r.created_at) }));
-  }
+  listEvents(runId: string): readonly StoredEventRecord[] { if (!this.#inTx) this.verifyBeforeWrite(); return (this.#db.prepare('SELECT * FROM events WHERE run_id=? ORDER BY seq ASC').all(runId) as Row[]).map((r) => ({ seq: Number(r.seq), runId: String(r.run_id), unitId: optStr(r.unit_id), kind: String(r.kind), eventHash: String(r.event_hash), payloadJson: String(r.payload_json), createdAt: Number(r.created_at) })); }
   updateRunFields(runId: string, patch: RunFieldPatch): void {
-    const entries = Object.entries(patch).filter(([k, v]) => v !== undefined && PATCH_KEYS.has(k));
-    if (entries.length === 0) return;
+    const entries = Object.entries(patch).filter(([k, v]) => v !== undefined && PATCH_KEYS.has(k)); if (entries.length === 0) return;
     this.runInShortTx(() => {
       const sets = entries.map(([k]) => `${toSnake(k)}=?`), vals: SQLInputValue[] = entries.map(([, v]) => (typeof v === 'boolean' ? (v ? 1 : 0) : (v as SQLInputValue)));
       sets.push('updated_at=?'); vals.push(this.#now(), runId);

@@ -55,8 +55,7 @@ export function parseArchManifest(raw: string): ArchManifest {
   if (!trimmed) return empty;
   if (trimmed.startsWith('{')) {
     const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-    let o: unknown; try { o = JSON.parse(trimmed); } catch { return empty; }
-    if (!isObj(o)) return empty;
+    let o: unknown; try { o = JSON.parse(trimmed); } catch { return empty; } if (!isObj(o)) return empty;
     const rl = o.layers, co = o.canonicalOwners ?? o.canonical_owners, pa = o.publicApi ?? o.public_api;
     const toL = (name: string, x: Record<string, unknown>): ArchLayerRule => ({ name, globs: toStrs(x.globs), forbidImports: toStrs(x.forbidImports ?? x.forbid_imports) });
     const layers = Array.isArray(rl) ? rl.filter(isObj).map((r) => toL(String(r.name ?? ''), r))
@@ -76,10 +75,7 @@ export function parseArchManifest(raw: string): ArchManifest {
     const clean = stripYaml(line), t = clean.trim();
     if (!t) continue;
     const ind = clean.search(/\S/);
-    if (ind === 0) {
-      cur = null; field = ''; curApi = ''; const k = splitKV(t)?.[0] ?? '';
-      sec = k === 'layers' ? 'layers' : k === 'canonical_owners' || k === 'canonicalOwners' ? 'canonical' : k === 'public_api' || k === 'publicApi' ? 'public' : ''; continue;
-    }
+    if (ind === 0) { cur = null; field = ''; curApi = ''; const k = splitKV(t)?.[0] ?? ''; sec = k === 'layers' ? 'layers' : k === 'canonical_owners' || k === 'canonicalOwners' ? 'canonical' : k === 'public_api' || k === 'publicApi' ? 'public' : ''; continue; }
     if (sec === 'layers') {
       if (t.startsWith('- ')) {
         const item = t.slice(2).trim();
@@ -100,9 +96,7 @@ export function parseArchManifest(raw: string): ArchManifest {
   return { layers, canonicalOwners, publicApi };
 }
 function collectFiles(root: string, dir: string, out: string[]): void {
-  for (const e of readdirSync(dir, { withFileTypes: true })) { if (SKIP_DIRS.has(e.name)) continue;
-    const full = join(dir, e.name); if (e.isDirectory()) collectFiles(root, full, out); else if (e.isFile() && SRC_RE.test(e.name)) out.push(norm(relative(root, full)));
-  }
+  for (const e of readdirSync(dir, { withFileTypes: true })) { if (SKIP_DIRS.has(e.name)) continue; const full = join(dir, e.name); if (e.isDirectory()) collectFiles(root, full, out); else if (e.isFile() && SRC_RE.test(e.name)) out.push(norm(relative(root, full))); }
 }
 function collectExports(realRoot: string, absFile: string, visited: Set<string>): Set<string> {
   const syms = new Set<string>(); if (visited.has(absFile) || !existsSync(absFile)) return syms;
@@ -120,8 +114,7 @@ function collectExports(realRoot: string, absFile: string, visited: Set<string>)
 }
 const forbidTokens = (layers: readonly ArchLayerRule[]): string[] | null => {
   const toks = new Set<string>();
-  for (const l of layers) for (const pat of l.forbidImports) {
-    if (!pat) continue;
+  for (const l of layers) for (const pat of l.forbidImports) { if (!pat) continue;
     const lit = !pat.includes('*') && !pat.includes('?') ? pat : /^\*\*\/([^/*?]+)\/\*\*$/.exec(pat)?.[1]?.concat('/') ?? pat.replace(/\/\*\*$/, '').replace(/\*+/g, '**').replace(/\*\*\//g, '*').split(/[*?]+/).reduce((a, b) => (b.length > a.length ? b : a), '');
     if (lit.length < 2) return null; toks.add(lit);
   }

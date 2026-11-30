@@ -118,8 +118,7 @@ const MARKER_FILES = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'AUTO_MER
 const MARKER_DIRS = ['sequencer', 'rebase-merge', 'rebase-apply'] as const;
 function markerBaseline(gitDir: string): Map<string, string> { const m = new Map<string, string>();
   for (const f of MARKER_FILES) { const fp = path.join(gitDir, f); try { if (fs.lstatSync(fp).isFile()) m.set(f, sha256(fs.readFileSync(fp))); } catch { /* absent */ } }
-  for (const d of MARKER_DIRS) { try { if (fs.lstatSync(path.join(gitDir, d)).isDirectory()) m.set(d, 'D'); } catch { /* absent */ } }
-  return m; }
+  for (const d of MARKER_DIRS) { try { if (fs.lstatSync(path.join(gitDir, d)).isDirectory()) m.set(d, 'D'); } catch { /* absent */ } } return m; }
 
 /** 白名单导向的子进程环境脱敏，并显式剥离凭据/Git 覆盖/动态链接注入变量。 */
 export function sanitizeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -159,15 +158,11 @@ function realpathNearest(target: string, base = '/'): { readonly resolved: strin
     if (seg === '.') continue;
     if (seg === '..') { cur = path.dirname(cur); continue; }
     const next = cur === '/' ? `/${seg}` : `${cur}/${seg}`;
-    try {
-      if (fs.lstatSync(next).isSymbolicLink()) {
-        if (++hops > 40) return { resolved: normalizePosixPath(next), loop: true };
-        const link = fs.readlinkSync(next);
-        if (path.isAbsolute(link)) cur = '/';
-        q.unshift(...link.split('/').filter(Boolean));
-        continue;
-      }
-    } catch { /* 段不存在或不可遍历 */ }
+    try { if (fs.lstatSync(next).isSymbolicLink()) {
+      if (++hops > 40) return { resolved: normalizePosixPath(next), loop: true };
+      const link = fs.readlinkSync(next); if (path.isAbsolute(link)) cur = '/';
+      q.unshift(...link.split('/').filter(Boolean)); continue;
+    } } catch { /* 段不存在或不可遍历 */ }
     cur = next;
   }
   return { resolved: normalizePosixPath(cur), loop: false }; }
@@ -183,8 +178,7 @@ export function resolveSafePath(repoRoot: string, targetPath: string): SafePathR
   }
   return { resolvedPath, insideRepo, nestedSubmodule }; }
 function parseSparseCone(gitDir: string, configRaw: Buffer): ((rel: string) => boolean) | undefined {
-  const spPath = path.join(gitDir, 'info', 'sparse-checkout');
-  try { if (!fs.lstatSync(spPath).isFile()) return undefined; } catch { return undefined; }
+  const spPath = path.join(gitDir, 'info', 'sparse-checkout'); try { if (!fs.lstatSync(spPath).isFile()) return undefined; } catch { return undefined; }
   const cfg = new Map<string, string>(), readCfg = (txt: string): void => { let sec = ''; for (const raw of txt.split(/\r?\n/)) { const l = raw.replace(/[;#].*$/, '').trim(); if (!l) continue; const sm = /^\[([^\s\]]+)(?:\s+"([^"]*)")?\]$/.exec(l); if (sm) { sec = sm[2] !== undefined ? `${sm[1]!.toLowerCase()}.${sm[2]}` : sm[1]!.toLowerCase(); continue; } const kv = /^([a-z0-9-]+)\s*=\s*(.+)$/i.exec(l); if (kv && sec) cfg.set(`${sec}.${kv[1]!.toLowerCase()}`, kv[2]!.trim().toLowerCase()); } };
   readCfg(configRaw.toString('utf8'));
   if (cfg.get('extensions.worktreeconfig') === 'true') { try { readCfg(fs.readFileSync(path.join(gitDir, 'config.worktree'), 'utf8')); } catch { /* ignore */ } }

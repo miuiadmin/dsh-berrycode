@@ -34,7 +34,7 @@ Version: 1.2.0
 | **[Trellis](https://github.com/mindfold-ai/Trellis)** (v0.6+) | 简洁 Code-Spec 思路、DSH 会话标识优先意识 | 38.5KB 常驻指令、强制冷启动税、每步提交 Spec 阻断 | 零配置冷启动 + 零 LLM 上下文预热与 Living Reuse Catalog + FTS5 强类型活体债台账 |
 | **[GSD-2](https://github.com/gsd-build/gsd-2)** (v3.0.0) | Sketch-Then-Refine 渐进规划、崩溃取证、预算护栏 | 177K LOC 巨石、18 Phase × 29 规则、自造 Harness、核心多 Worktree 同步债 | ≤ 7,500 LOC（实测见 §8.1 现场计数）直插 DSH 进程内，复用 `ctx.goals`/`subagents`/`tokenMeter`/`dsh-spill` |
 | **[LoopX](https://github.com/loopx-project/loopx)** (2.0) | Owner-Pinned Oracle 思想、失败去重与长跑可观测性 | 990 文件 Py+TS 双语债、70+ 字段超级表、25s 硬超时、自造双层折叠 | 100% 纯 TS 仓外防篡改微内核 + 3 桶 Flaky 鉴伪 + 原子 `reconcileAmendment` |
-| **[Curia MD](https://github.com/miuiadmin/curia-md)** (v2.6) | 两根文档治理、`Superseded-by` 取代链、`--selftest`、反黑洞双戳、空集必红、机制冻结 | 纯静态文档范畴（无运行态执行控制） | 12 腿 `berrycode selftest` 防守卫变哑、机器报告 0 用例必红、原生识别取代链与 `check-docs.mjs` |
+| **[Curia MD](https://github.com/miuiadmin/curia-md)** (v2.7) | 两根文档治理、`Superseded-by` 取代链、`--health`/`--links-to` 只读诊断、反易变计数双写、空集必红、机制冻结 | 纯静态文档范畴（无运行态执行控制） | 12 腿 `berrycode selftest` 防守卫变哑、机器报告 0 用例必红、原生识别取代链与 `check-docs.mjs` |
 
 ---
 
@@ -485,7 +485,7 @@ dsh-berrycode/
 │   ├── core/                           # 【Layer 0】@berrycode/core (设计预算 ≤ 1,900 LOC, 0 Node/DSH 依赖)
 │   │   └── src/{index,types,fsm,coverage-graph,classifier,model-router,firewall,ports}.ts
 │   ├── engines/                        # 【Layer 1】@berrycode/engines (设计预算 ≤ 2,950 LOC, 0 DSH 依赖)
-│   │   └── src/{index,sqlite-store,sqlite-migrations,git-workspace,diff-guard,native-analyzers,judge-runner,arch-fitness,forensics,context-prewarmer,flight-exporter,selftest}.ts
+│   │   └── src/{index,sqlite-store,sqlite-migrations,git-workspace,diff-guard,native-analyzers,judge-runner,arch-fitness,forensics,context-prewarmer,flight-exporter,selftest}.ts + internal.ts（包内私有，不导出）
 │   ├── dsh-host/                       # 【Layer 2】唯一可安装 DSH Bundle (初版预算 ≤ 1,650 LOC, esbuild 内联 core/engines; 实测见现场计数)
 │   │   ├── package.json                #   dsh.bundle + dsh.client(对象) + exports['./client'] + 0 workspace:*
 │   │   ├── cordis.patch.yml

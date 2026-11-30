@@ -47,18 +47,14 @@ export function readTailRedacted(logPath: string, tailBytes = 4096): string {
   } catch { return ''; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 const resolveGitDir = (repoRoot: string): string | null => {
-  try {
-    const dotGit = path.join(repoRoot, '.git'), st = fs.lstatSync(dotGit);
+  try { const dotGit = path.join(repoRoot, '.git'), st = fs.lstatSync(dotGit);
     if (st.isDirectory()) return dotGit; const m = st.isFile() ? /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8')) : null;
     const t = m?.[1] ? path.resolve(repoRoot, m[1].trim()) : null; return t && fs.existsSync(t) ? t : null; } catch { return null; }
 };
 const toRepoRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
 const hasSymlinkAncestor = (realRoot: string, rel: string): boolean => {
-  for (let i = 0, cur = realRoot, parts = rel.split('/'); i < parts.length - 1; i += 1) {
-    try { if (fs.lstatSync((cur = path.join(cur, parts[i]!))).isSymbolicLink()) return true; } catch { return false; }
-  }
-  return false;
-};
+  for (let i = 0, cur = realRoot, parts = rel.split('/'); i < parts.length - 1; i += 1) try { if (fs.lstatSync((cur = path.join(cur, parts[i]!))).isSymbolicLink()) return true; } catch { return false; }
+  return false; };
 const parseLsTree = (out: string): [string, string][] => out.split('\0').filter(Boolean).map((r) => { const t = r.indexOf('\t'); return [t > 0 ? (r.slice(0, t).split(' ')[1] ?? '') : '', t > 0 ? r.slice(t + 1) : '']; });
 /** 清理 `.git/*.lock`（及 `.git/refs/**.lock`）中属主 PID 已死或无存活属主的陈旧锁文件。 */
 export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) => boolean): readonly string[] {

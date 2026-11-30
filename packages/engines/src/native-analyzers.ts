@@ -36,16 +36,11 @@ const TS_VFS_BUILD_SCRIPT = `const fs=require('node:fs'),p=require('node:path'),
 export const sanitizeEnv = sanitizeChildEnv;
 function filterSafePaths(repoRoot: string, paths: readonly string[]): { readonly rel: string; readonly abs: string }[] {
   const realRoot = resolveSafePath(repoRoot, '.').resolvedPath, out: { rel: string; abs: string }[] = [];
-  for (const raw of paths) { const res = resolveSafePath(repoRoot, raw); if (!res.insideRepo || res.nestedSubmodule || !existsSync(res.resolvedPath)) continue;
-    const rel = normPath(relative(realRoot, res.resolvedPath)); if (rel && !rel.startsWith('..')) out.push({ rel, abs: res.resolvedPath }); }
+  for (const raw of paths) { const res = resolveSafePath(repoRoot, raw); if (!res.insideRepo || res.nestedSubmodule || !existsSync(res.resolvedPath)) continue; const rel = normPath(relative(realRoot, res.resolvedPath)); if (rel && !rel.startsWith('..')) out.push({ rel, abs: res.resolvedPath }); }
   return out;
 }
-function isBinaryOnPath(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  for (const dir of (env.PATH ?? '').split(delimiter)) if (dir) try { accessSync(join(dir, name), constants.X_OK); return true; } catch { /* next */ }
-  return false;
-}
-function toRelPath(repoRoot: string, raw: string): string {
-  const t = raw.trim(); if (!t) return '.';
+function isBinaryOnPath(name: string, env: NodeJS.ProcessEnv = process.env): boolean { for (const dir of (env.PATH ?? '').split(delimiter)) if (dir) try { accessSync(join(dir, name), constants.X_OK); return true; } catch { /* next */ } return false; }
+function toRelPath(repoRoot: string, raw: string): string { const t = raw.trim(); if (!t) return '.';
   const abs = isAbsolute(t), root = abs ? resolveSafePath(repoRoot, '.').resolvedPath : resolve(repoRoot);
   return normPath(relative(root, abs ? resolveSafePath(repoRoot, t).resolvedPath : resolve(root, normPath(t))) || '.');
 }
@@ -214,9 +209,6 @@ export async function runNativeAnalyzers(repoRoot: string, changedPaths: readonl
     findings.push(...scanRetiredSymbols(repoRoot, changedPaths, activeRetired, signal));
     if (signal?.aborted) aborted = true;
   }
-  if (!aborted && !signal?.aborted && findArchManifestPath(repoRoot) !== null) {
-    analyzersRun.push('arch-manifest');
-    findings.push(...runArchFitnessCheck(repoRoot, changedPaths));
-  }
+  if (!aborted && !signal?.aborted && findArchManifestPath(repoRoot) !== null) { analyzersRun.push('arch-manifest'); findings.push(...runArchFitnessCheck(repoRoot, changedPaths)); }
   return { ok: !aborted && findings.every((f) => f.severity !== 'error'), analyzersRun, durationMs: Math.round(performance.now() - start), findings };
 }
