@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Curia docs (--strict)
+        run: pnpm run check:docs
+
+      - name: Typecheck workspace
+        run: pnpm run typecheck
+
+      - name: Check AST architecture boundaries
+        run: pnpm run test:boundaries
+
+      - name: Build self-contained DSH bundle and CLI
+        run: pnpm run build
+
+      - name: Run unit and integration tests
+        run: pnpm run test
+
+      - name: Run 16-task n=3 ablation suite (4 ship redlines)
+        run: pnpm run test:ablation
+
+      - name: Run 12-leg CLI selftest
+        run: node --no-warnings packages/cli/lib/bin.js selftest

@@ -1,0 +1,27 @@
+{
+  "name": "@berrycode/cli",
+  "version": "0.1.6",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "berrycode": "./lib/bin.js"
+  },
+  "files": [
+    "lib"
+  ],
+  "dependencies": {},
+  "devDependencies": {
+    "@berrycode/core": "workspace:*",
+    "@berrycode/engines": "workspace:*",
+    "esbuild": "^0.28.2"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "node ./scripts/build.mjs",
+    "prepack": "pnpm run build"
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "name": "dsh-berrycode-workspace",
+  "description": "In-process engineering autonomy control-plane microkernel for DeepSeek Harness (DSH); installable plugin bundle lives in packages/dsh-host",
+  "license": "MIT",
+  "author": "miuiadmin",
+  "homepage": "https://github.com/miuiadmin/dsh-berrycode#readme",
+  "bugs": {
+    "url": "https://github.com/miuiadmin/dsh-berrycode/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/miuiadmin/dsh-berrycode.git"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "coding-agent"
+  ],
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.4.0",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter dsh-berrycode run build && pnpm --filter @berrycode/cli run build",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "vitest run",
+    "test:boundaries": "vitest run evals/arch-boundaries.test.ts",
+    "test:ablation": "BERRY_INCLUDE_ABLATION=1 vitest run evals/ablation-suite/ablation.test.ts",
+    "check:docs": "node evals/fixtures/check-docs.mjs --strict README.md README.en.md docs/ARCHITECTURE.md docs/ULTRACODE_SPEC.md examples/README.md",
+    "demo:saas": "node examples/run-enterprise-saas-monorepo-demo.mjs",
+    "demo:microservices": "node examples/run-distributed-microservices-demo.mjs",
+    "demo:legacy": "node examples/run-legacy-migration-and-scale-demo.mjs",
+    "demo:nextjs": "node examples/run-nextjs-fullstack-platform-demo.mjs",
+    "demo:aiml": "node examples/run-ai-ml-data-pipeline-demo.mjs",
+    "demo:fincore": "node examples/run-financial-core-scale-demo.mjs",
+    "demo:compiler": "node examples/run-compiler-sdk-monorepo-demo.mjs",
+    "demo:k8s": "node examples/run-cloud-native-k8s-operator-demo.mjs",
+    "demo:ecommerce": "node examples/run-realtime-ecommerce-high-churn-demo.mjs",
+    "demo:game": "node examples/run-game-engine-monorepo-demo.mjs",
+    "demo:banking": "node examples/run-banking-compliance-multi-worktree-demo.mjs",
+    "demo:mega": "node examples/run-open-source-mega-workspace-demo.mjs",
+    "demo:iot": "node examples/run-iot-embedded-edge-fleet-demo.mjs",
+    "demo:media": "node examples/run-media-streaming-cdn-demo.mjs",
+    "demo:erp10k": "node examples/run-global-erp-10k-scale-demo.mjs",
+    "demo:hipaa": "node examples/run-healthcare-hipaa-zero-trust-demo.mjs",
+    "demo:fintech": "node examples/run-fintech-payments-chaos-failover-demo.mjs",
+    "demo:robotics12k": "node examples/run-autonomous-robotics-polyglot-12k-demo.mjs",
+    "demo:devtools": "node examples/run-devtools-ide-plugin-ecosystem-demo.mjs",
+    "demo:telecom": "node examples/run-telecom-5g-core-ha-demo.mjs",
+    "demo:cloud15k": "node examples/run-global-cloud-provider-15k-scale-demo.mjs",
+    "demo:biotech": "node examples/run-biotech-genomics-hpc-demo.mjs",
+    "demo:aerospace": "node examples/run-aerospace-avionics-cert-demo.mjs",
+    "demo:social20k": "node examples/run-global-social-graph-20k-scale-demo.mjs",
+    "demo:all": "node examples/run-demo.mjs && node examples/run-extensions-demo.mjs && node examples/run-crash-recovery-demo.mjs && node examples/run-monorepo-demo.mjs && node examples/run-security-gauntlet-demo.mjs && node examples/run-amend-flaky-demo.mjs && node examples/run-storage-resilience-demo.mjs && node examples/run-subagent-steering-demo.mjs && node examples/run-fuzz-and-dock-demo.mjs && node examples/run-full-lifecycle-t0-to-t3-demo.mjs && node examples/run-polyglot-monorepo-demo.mjs && node examples/run-ci-pipeline-and-budget-demo.mjs && node examples/run-enterprise-saas-monorepo-demo.mjs && node examples/run-distributed-microservices-demo.mjs && node examples/run-legacy-migration-and-scale-demo.mjs && node examples/run-nextjs-fullstack-platform-demo.mjs && node examples/run-ai-ml-data-pipeline-demo.mjs && node examples/run-financial-core-scale-demo.mjs && node examples/run-compiler-sdk-monorepo-demo.mjs && node examples/run-cloud-native-k8s-operator-demo.mjs && node examples/run-realtime-ecommerce-high-churn-demo.mjs && node examples/run-game-engine-monorepo-demo.mjs && node examples/run-banking-compliance-multi-worktree-demo.mjs && node examples/run-open-source-mega-workspace-demo.mjs && node examples/run-iot-embedded-edge-fleet-demo.mjs && node examples/run-media-streaming-cdn-demo.mjs && node examples/run-global-erp-10k-scale-demo.mjs && node examples/run-healthcare-hipaa-zero-trust-demo.mjs && node examples/run-fintech-payments-chaos-failover-demo.mjs && node examples/run-autonomous-robotics-polyglot-12k-demo.mjs && node examples/run-devtools-ide-plugin-ecosystem-demo.mjs && node examples/run-telecom-5g-core-ha-demo.mjs && node examples/run-global-cloud-provider-15k-scale-demo.mjs && node examples/run-biotech-genomics-hpc-demo.mjs && node examples/run-aerospace-avionics-cert-demo.mjs && node examples/run-global-social-graph-20k-scale-demo.mjs",
+    "release:pack": "node scripts/pack-release.mjs --out release-dist",
+    "verify": "pnpm run check:docs && pnpm run typecheck && pnpm run build && pnpm run test && pnpm run test:ablation"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

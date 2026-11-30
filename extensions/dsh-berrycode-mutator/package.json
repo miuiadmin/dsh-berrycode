@@ -1,0 +1,25 @@
+{
+  "name": "dsh-berrycode-mutator",
+  "version": "0.1.6",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Optional Rung 5 fast_30s guard micro-mutation verifier extension for dsh-berrycode",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "files": [
+    "src"
+  ],
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

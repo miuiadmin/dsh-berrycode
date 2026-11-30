@@ -1,0 +1,63 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const DEMO_SCRIPT = resolve(REPO_ROOT, 'examples/run-ci-pipeline-and-budget-demo.mjs');
+
+const isDemoTempDir = (name: string): boolean => name.startsWith('dsh-berrycode-breakers-demo-');
+
+describe('examples/run-ci-pipeline-and-budget-demo.mjs circuit breakers & CLI gate demo', () => {
+  it('runs end-to-end with exit code 0, verifies all 4 breaker & CLI stages, and leaves zero leftover temp dirs', () => {
+    const beforeTmp = new Set(readdirSync(tmpdir()).filter(isDemoTempDir));
+
+    const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+
+    expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
+
+    const out = res.stdout;
+    for (const marker of [
+      '[Stage 1] Debt-Ceiling & Overdue upgrade_due Gate',
+      'debt-bigfile (maxFileLoc=25, actual=35) -> status=upgrade_due | close=GUARD_BLOCKED',
+      '/berry retire-debt debt-bigfile -> status=retired',
+      '[Stage 2] Dollar & Wall-Clock Budget Circuit Breakers (BUDGET_EXCEEDED / HOURS_EXCEEDED)',
+      'spend=$0.06 > $0.05',
+      'PAUSED (BUDGET_EXCEEDED) -> /berry resume (EXECUTING)',
+      'HOURS_EXCEEDED',
+      '[Stage 3] Duplicate-Gap Remediation Breaker (REMEDIATION_LIMIT_REACHED) -> Human /berry amend Rescue',
+      'PAUSED (REMEDIATION_LIMIT_REACHED)',
+      'advisory=true, paused=false, rounds=0',
+      'P1-P4=READY_FOR_100PCT_CLOSEOUT (attested=true) | state=IDLE / completed',
+      '[Stage 4] Built CLI Production Gate (check + status + debt + export --curia + selftest)',
+      'CLI 1/5 check  : exit=0 | BerryCode check (git): PASS',
+      'CLI 2/5 status : exit=0 | BerryCode status: IDLE',
+      'CLI 3/5 debt   : exit=0 | No active debt ledger',
+      'CLI 4/5 export : exit=0 | eventChainValid=true',
+      '告警 0 条',
+      'CLI 5/5 self   : exit=0 | BerryCode selftest: PASS (12/12)',
+      'Summary        : PASS in ',
+      'debtGate=verified | budgetBreaker=verified | remRescue=verified | cliGate=5/5 | zero repo pollution',
+    ]) {
+      expect(out).toContain(marker);
+    }
+
+    const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
+    const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();
+    expect(tempRepo).toBeTruthy();
+    expect(tempDsh).toBeTruthy();
+    expect(existsSync(tempRepo!)).toBe(false);
+    expect(existsSync(tempDsh!)).toBe(false);
+
+    const leakedTmp = readdirSync(tmpdir()).filter(
+      (name) => isDemoTempDir(name) && !beforeTmp.has(name),
+    );
+    expect(leakedTmp).toEqual([]);
+  }, 30_000);
+});

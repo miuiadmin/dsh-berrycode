@@ -1,0 +1,116 @@
+import { execFileSync } from 'node:child_process';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import {
+  GitWorkspaceEngine,
+  runBerrySelftest,
+  runDiffGuard,
+  runNativeAnalyzers,
+  runOracleInPlace,
+  runSqliteMigrations,
+  SqliteStateStore,
+} from '../src/index.js';
+
+const LIVE_REPO_ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
+
+const EXPECTED_LEG_NAMES = [
+  'legal_commit_green',
+  'diff_guard_blocks_slop_and_backdoors',
+  'r1_control_plane_and_credentials',
+  'r2_symlink_escape_and_nested_submodule',
+  'r4_posix_hardlink_penetration',
+  'sqlite_ram_sentinel_external_tamper',
+  'hardened_git_ignores_diff_external',
+  'unconditional_reconcile_after_error',
+  'judge_blocks_zero_tests_and_tampered_helper',
+  'sqlite_constraints_and_v1_to_v2_migration',
+  'anti_shell_assessment_and_ghost_path',
+  'curia_export_passes_strict',
+] as const;
+
+function gitStatusPorcelain(): string {
+  return execFileSync('git', ['status', '--porcelain'], {
+    cwd: LIVE_REPO_ROOT,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+describe('packages/engines barrel exports & 12-leg selftest engine', () => {
+  it('re-exports all Layer 1 engine entrypoints from src/index.ts', () => {
+    expect(typeof runSqliteMigrations).toBe('function');
+    expect(typeof SqliteStateStore.open).toBe('function');
+    expect(typeof GitWorkspaceEngine).toBe('function');
+    expect(typeof runDiffGuard).toBe('function');
+    expect(typeof runNativeAnalyzers).toBe('function');
+    expect(typeof runOracleInPlace).toBe('function');
+    expect(typeof runBerrySelftest).toBe('function');
+  });
+
+  it('passes all 12/12 legs in isolated temp dirs with zero writes to live workspace', async () => {
+    const statusBefore = gitStatusPorcelain();
+    const report = await runBerrySelftest();
+    const statusAfter = gitStatusPorcelain();
+
+    expect(statusAfter).toBe(statusBefore);
+    expect(report.total).toBe(12);
+    expect(report.legs).toHaveLength(12);
+    expect(report.legs.map((l) => l.name)).toEqual([...EXPECTED_LEG_NAMES]);
+    expect(report.legs.map((l) => l.leg)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    for (const leg of report.legs) {
+      expect(leg.ok, `Leg ${leg.leg} (${leg.name}) failed: ${leg.detail}`).toBe(true);
+      expect(leg.durationMs).toBeGreaterThanOrEqual(0);
+    }
+    expect(report.passed).toBe(12);
+    expect(report.ok).toBe(true);
+  }, 30_000);
+
+  it('turns RED on leg 2 when a sabotaged mute diffGuardFn is injected', async () => {
+    const report = await runBerrySelftest({
+      diffGuardFn: () => ({ ok: true, durationMs: 0, findings: [] }),
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.total).toBe(12);
+    expect(report.passed).toBe(11);
+    const leg2 = report.legs.find((l) => l.leg === 2);
+    expect(leg2?.name).toBe('diff_guard_blocks_slop_and_backdoors');
+    expect(leg2?.ok).toBe(false);
+    expect(report.legs.filter((l) => !l.ok).map((l) => l.leg)).toEqual([2]);
+  }, 30_000);
+
+  it('turns RED on leg 11 when a sabotaged verifyAssessmentHook blindly trusts shell verdicts', async () => {
+    const report = await runBerrySelftest({
+      verifyAssessmentHook: (_repoRoot, _reqs, _oracles, assessment) => ({
+        verdict: assessment.verdict,
+        overridden: false,
+        blockingGaps: [],
+      }),
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.total).toBe(12);
+    expect(report.passed).toBe(11);
+    const leg11 = report.legs.find((l) => l.leg === 11);
+    expect(leg11?.name).toBe('anti_shell_assessment_and_ghost_path');
+    expect(leg11?.ok).toBe(false);
+    expect(report.legs.filter((l) => !l.ok).map((l) => l.leg)).toEqual([11]);
+  }, 30_000);
+
+  it('leg 12 invokes real exportFlightReport and validates both generated Curia files against check-docs --strict (ENG-22)', async () => {
+    let observedPaths: readonly string[] = [];
+    const report = await runBerrySelftest({
+      runNativeAnalyzersFn: async (repoRoot, changedPaths, opts) => {
+        observedPaths = [...changedPaths];
+        return runNativeAnalyzers(repoRoot, changedPaths, opts);
+      },
+    });
+
+    const leg12 = report.legs.find((l) => l.leg === 12);
+    expect(leg12?.ok, leg12?.detail).toBe(true);
+    expect(observedPaths).toHaveLength(2);
+    expect(observedPaths.some((p) => p.replace(/\\/g, '/').startsWith('.agents/research/'))).toBe(true);
+    expect(observedPaths.some((p) => p.replace(/\\/g, '/').startsWith('.agents/notes/implemented/'))).toBe(true);
+  }, 30_000);
+});

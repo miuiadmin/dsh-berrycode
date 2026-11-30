@@ -1,0 +1,40 @@
+{
+  "name": "@berrycode/engines",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./diff-guard": {
+      "types": "./src/diff-guard.ts",
+      "default": "./src/diff-guard.ts"
+    },
+    "./native-analyzers": {
+      "types": "./src/native-analyzers.ts",
+      "default": "./src/native-analyzers.ts"
+    },
+    "./git-workspace": {
+      "types": "./src/git-workspace.ts",
+      "default": "./src/git-workspace.ts"
+    },
+    "./forensics": {
+      "types": "./src/forensics.ts",
+      "default": "./src/forensics.ts"
+    }
+  },
+  "dependencies": {
+    "@berrycode/core": "workspace:*"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

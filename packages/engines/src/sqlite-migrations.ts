@@ -1,0 +1,129 @@
+/** @berrycode/engines 在线 SQLite 迁移器（Layer 1）：基于 Node 22+ 原生 node:sqlite。契约权威见 docs/ARCHITECTURE.md §5.1 与 .agents/plans/engines/design.md §1。 */
+import { chmodSync, copyFileSync, existsSync, readdirSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import type { BerryErrorCode } from '@berrycode/core';
+export const CODE_SCHEMA_VERSION = 1;
+
+export const SCHEMA_V1_SQL = `
+CREATE TABLE runs (run_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, owner_session_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, lease_expires_at INTEGER NOT NULL, active_unit_id TEXT, tier INTEGER NOT NULL CHECK (tier IN (2, 3)), state TEXT NOT NULL CHECK (state IN ('IDLE','SCOPING','EXECUTING','VERIFYING','PAUSED')), outcome TEXT CHECK (outcome IS NULL OR outcome IN ('completed','cancelled','aborted')), original_objective TEXT NOT NULL, current_objective TEXT NOT NULL, objective_revision INTEGER NOT NULL DEFAULT 1, base_commit_sha TEXT NOT NULL, active_checkpoint_ref TEXT, pending_integration_tree_sha TEXT, workspace_tree_epoch INTEGER NOT NULL DEFAULT 0, ultracode_clarified INTEGER NOT NULL DEFAULT 0, units_done_since_assess INTEGER NOT NULL DEFAULT 0, remediation_rounds INTEGER NOT NULL DEFAULT 0, last_assess_workflow_id TEXT, last_assess_epoch INTEGER NOT NULL DEFAULT 0, last_assess_verdict TEXT CHECK (last_assess_verdict IS NULL OR last_assess_verdict IN ('CONTINUE','REFINE_NEXT_SLICE','REMEDIATION_REQUIRED','READY_FOR_100PCT_CLOSEOUT','PAUSE_FOR_HUMAN')), max_budget_usd REAL, spent_usd REAL NOT NULL DEFAULT 0, spent_tokens INTEGER NOT NULL DEFAULT 0, max_hours REAL, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX idx_runs_workspace_state ON runs(workspace_root, state);
+CREATE TABLE requirements (req_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK (kind IN ('REQ','EDGE','NG','AMD','CLAR')), statement TEXT NOT NULL, revision_introduced INTEGER NOT NULL, forbidden_globs_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL CHECK (status IN ('active','superseded','waived')), superseded_by TEXT REFERENCES requirements(req_id), created_at INTEGER NOT NULL);
+CREATE INDEX idx_req_run_status ON requirements(run_id, status);
+CREATE TABLE work_units (unit_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, parent_id TEXT REFERENCES work_units(unit_id), kind TEXT NOT NULL CHECK (kind IN ('slice','task')), seq INTEGER NOT NULL, wave INTEGER NOT NULL DEFAULT 1, is_sketch INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, scope_summary TEXT NOT NULL, req_ids_json TEXT NOT NULL DEFAULT '[]', depends_on_json TEXT NOT NULL DEFAULT '[]', allowed_write_globs_json TEXT NOT NULL DEFAULT '[]', revision_bound INTEGER NOT NULL, retry_rung INTEGER NOT NULL DEFAULT 0 CHECK (retry_rung BETWEEN 0 AND 3), last_failure_sig TEXT, last_blocking_count INTEGER, status TEXT NOT NULL CHECK (status IN ('sketch','pending','in_progress','verifying','done','blocked_by_upstream','retired')), commit_sha TEXT, updated_at INTEGER NOT NULL);
+CREATE INDEX idx_units_run_status ON work_units(run_id, status, wave, seq);
+CREATE TABLE oracles (oracle_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, req_ids_json TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('unit','integration','static','nongoal_guard','cross_exam')), argv_json TEXT NOT NULL, locked_test_paths_json TEXT NOT NULL DEFAULT '[]', locked_closure_hashes_json TEXT NOT NULL DEFAULT '{}', timeout_tier TEXT NOT NULL CHECK (timeout_tier IN ('fast_30s','integration_300s','heavy_600s')), red_receipt_sha TEXT, cwd TEXT, proof_status TEXT NOT NULL CHECK (proof_status IN ('unverified','proven','stale_by_ripple','failed','retired')), v8_diff_coverage REAL, dirty_epoch INTEGER NOT NULL DEFAULT 0, proven_epoch INTEGER, last_exit_code INTEGER, last_summary TEXT, updated_at INTEGER NOT NULL);
+CREATE INDEX idx_oracles_run_status ON oracles(run_id, proof_status);
+CREATE TABLE dep_index (source_kind TEXT NOT NULL CHECK (source_kind IN ('oracle','spec')), source_id TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, repo_path TEXT NOT NULL, file_sha256 TEXT NOT NULL, PRIMARY KEY (source_kind, source_id, repo_path));
+CREATE INDEX idx_dep_index_lookup ON dep_index(run_id, repo_path);
+CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, unit_id TEXT, kind TEXT NOT NULL CHECK (kind IN ('transition','amendment','checkpoint','firewall_block','verification','assessment','ruling','cost','recovery')), event_hash TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX idx_events_run_seq ON events(run_id, seq);
+CREATE TABLE ledger_notes (note_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('decision','debt','ruling_precedent','shared_primitive')), scope_path TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL CHECK (length(summary) <= 400), ceiling TEXT, due_at INTEGER, max_file_loc INTEGER, upgrade_plan TEXT, status TEXT NOT NULL CHECK (status IN ('active','upgrade_due','retired')), updated_at INTEGER NOT NULL);
+CREATE VIRTUAL TABLE ledger_notes_fts USING fts5(title, scope_path, summary, content='ledger_notes', content_rowid='rowid');
+CREATE TRIGGER ledger_notes_ai AFTER INSERT ON ledger_notes BEGIN INSERT INTO ledger_notes_fts(rowid, title, scope_path, summary) VALUES (new.rowid, new.title, new.scope_path, new.summary); END;
+CREATE TRIGGER ledger_notes_ad AFTER DELETE ON ledger_notes BEGIN INSERT INTO ledger_notes_fts(ledger_notes_fts, rowid, title, scope_path, summary) VALUES ('delete', old.rowid, old.title, old.scope_path, old.summary); END;
+CREATE TRIGGER ledger_notes_au AFTER UPDATE ON ledger_notes BEGIN INSERT INTO ledger_notes_fts(ledger_notes_fts, rowid, title, scope_path, summary) VALUES ('delete', old.rowid, old.title, old.scope_path, old.summary); INSERT INTO ledger_notes_fts(rowid, title, scope_path, summary) VALUES (new.rowid, new.title, new.scope_path, new.summary); END;
+`;
+
+export interface SchemaMigration { readonly toVersion: number; readonly description: string; readonly up: (db: DatabaseSync) => void; }
+export interface RunSqliteMigrationsOptions { readonly dbPath?: string; readonly migrations?: readonly SchemaMigration[]; readonly targetVersion?: number; readonly maxBackups?: number; }
+export interface MigrationReport { readonly fromVersion: number; readonly toVersion: number; readonly appliedVersions: readonly number[]; readonly backupPath: string | null; }
+
+export class SchemaVersionTooNewError extends Error {
+  readonly code: Extract<BerryErrorCode, 'SCHEMA_VERSION_TOO_NEW'> = 'SCHEMA_VERSION_TOO_NEW';
+  override readonly name = 'SchemaVersionTooNewError';
+  readonly diskVersion: number; readonly codeVersion: number;
+  constructor(diskVersion: number, codeVersion: number) {
+    super(`SQLite schema version ${diskVersion} is newer than supported version ${codeVersion}`);
+    this.diskVersion = diskVersion; this.codeVersion = codeVersion;
+  }
+}
+
+export const BUILTIN_MIGRATIONS: readonly SchemaMigration[] = [{ toVersion: 1, description: 'Initial v1.2.0 schema (6 core tables + ledger_notes FTS5)', up: (db) => db.exec(SCHEMA_V1_SQL) }];
+
+let backupCounter = 0;
+
+function readUserVersion(db: DatabaseSync): number {
+  const row = db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined;
+  return typeof row?.user_version === 'number' ? row.user_version : Number(row?.user_version ?? 0);
+}
+
+function assertForeignKeysClean(db: DatabaseSync, version: number): void {
+  const violations = db.prepare('PRAGMA foreign_key_check').all() as readonly Record<string, unknown>[];
+  if (violations.length > 0) {
+    const details = violations.map((v) => `${String(v.table)}#${String(v.rowid)}->${String(v.parent)}`).join(', ');
+    throw new Error(`PRAGMA foreign_key_check failed at schema v${version}: ${details}`);
+  }
+}
+
+function createAndPruneBackup(dbPath: string, fromVersion: number, maxBackups: number): string {
+  const dir = dirname(dbPath), base = basename(dbPath);
+  const stamp = `${String(Date.now()).padStart(15, '0')}-${String(++backupCounter).padStart(4, '0')}`;
+  const backupPath = join(dir, `${base}.${stamp}.v${fromVersion}.bak`);
+  copyFileSync(dbPath, backupPath);
+  chmodSync(backupPath, 0o600);
+  const prefix = `${base}.`, backups = readdirSync(dir).filter((f) => f.startsWith(prefix) && f.endsWith('.bak')).sort();
+  for (const oldFile of backups.slice(0, Math.max(0, backups.length - Math.max(0, maxBackups)))) unlinkSync(join(dir, oldFile));
+  return backupPath;
+}
+
+function resolvePending(diskVersion: number, targetVersion: number, custom?: readonly SchemaMigration[]): readonly SchemaMigration[] {
+  const byVersion = new Map<number, SchemaMigration>(BUILTIN_MIGRATIONS.map((m) => [m.toVersion, m])), seen = new Set<number>();
+  for (const m of custom ?? []) {
+    if (!Number.isSafeInteger(m.toVersion) || m.toVersion < 1) throw new Error(`Invalid migration toVersion: ${String(m.toVersion)}`);
+    if (seen.has(m.toVersion)) throw new Error(`Duplicate migration for version ${m.toVersion}`);
+    seen.add(m.toVersion);
+    byVersion.set(m.toVersion, m);
+  }
+  const pending = [...byVersion.values()].filter((m) => m.toVersion > diskVersion && m.toVersion <= targetVersion).sort((a, b) => a.toVersion - b.toVersion);
+  if (pending.at(-1)?.toVersion !== targetVersion) throw new Error(`No migration path from v${diskVersion} to v${targetVersion}`);
+  return pending;
+}
+
+function safeRollback(db: DatabaseSync): void { try { db.exec('ROLLBACK;'); } catch (err) { if (!(err instanceof Error) || !err.message.includes('no transaction is active')) throw err; } }
+
+export function runSqliteMigrations(db: DatabaseSync, options?: RunSqliteMigrationsOptions): MigrationReport {
+  const targetVersion = options?.targetVersion ?? CODE_SCHEMA_VERSION, maxBackups = options?.maxBackups ?? 3, dbPath = options?.dbPath;
+  db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  const diskVersion = readUserVersion(db);
+  if (diskVersion > targetVersion) throw new SchemaVersionTooNewError(diskVersion, targetVersion);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  const missingCwd = (): boolean => { const cols = db.prepare('PRAGMA table_info(oracles)').all() as { name?: string }[]; return cols.length > 0 && !cols.some((c) => c.name === 'cwd'); };
+  const needsCwd = diskVersion >= 1 && missingCwd();
+  if (diskVersion === targetVersion && !needsCwd) return { fromVersion: diskVersion, toVersion: diskVersion, appliedVersions: [], backupPath: null };
+  const pending = diskVersion < targetVersion ? resolvePending(diskVersion, targetVersion, options?.migrations) : [];
+  let backupPath: string | null = null;
+  if (diskVersion > 0 && dbPath && dbPath !== ':memory:' && existsSync(dbPath)) {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    backupPath = createAndPruneBackup(dbPath, diskVersion, maxBackups);
+  }
+  if (needsCwd) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      const cur = readUserVersion(db);
+      if (cur > targetVersion) throw new SchemaVersionTooNewError(cur, targetVersion);
+      if (missingCwd()) db.exec('ALTER TABLE oracles ADD COLUMN cwd TEXT;');
+      db.exec('COMMIT;');
+    } catch (err) { safeRollback(db); throw err; }
+  }
+  if (pending.length === 0) return { fromVersion: diskVersion, toVersion: readUserVersion(db), appliedVersions: [], backupPath };
+  const appliedVersions: number[] = [];
+  for (const migration of pending) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        const current = readUserVersion(db);
+        if (current > targetVersion) throw new SchemaVersionTooNewError(current, targetVersion);
+        if (current >= migration.toVersion) { safeRollback(db); continue; }
+        migration.up(db);
+        assertForeignKeysClean(db, migration.toVersion);
+        db.exec(`PRAGMA user_version = ${migration.toVersion};`);
+        db.exec('COMMIT;');
+      } catch (err) { safeRollback(db); throw err; }
+      appliedVersions.push(migration.toVersion);
+    } finally { db.exec('PRAGMA foreign_keys = ON;'); }
+  }
+  assertForeignKeysClean(db, targetVersion);
+  return { fromVersion: diskVersion, toVersion: readUserVersion(db), appliedVersions, backupPath };
+}

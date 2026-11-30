@@ -1,0 +1,100 @@
+# dsh-berrycode
+
+简体中文 | [English](./README.en.md)
+
+给 **DeepSeek Harness（DSH）** 用的长程编程插件。
+
+平时问答、解释代码、顺手改两三个文件时，它完全隐身，不注入任何额外提示词，也不增加工具开销；当你要做一个跨多文件的大功能、大型重构，或者让 Agent 自己稳稳跑完一整块项目时，用 `/berry` 或 `/ultracode` 唤醒它——它会先帮你理清需求和边界、把测试护住、按步骤实现并真跑验收，避免模型做到一半忘需求、改歪范围，或者为了“过测试”偷偷删断言。
+
+## 它解决什么问题
+
+用 AI 写长任务时，最常见的翻车基本就这三类：
+
+- **做到一半忘需求、越改越偏**：开启 `/berry` 后，任务会被拆成清晰的需求和工作单元，每次只动当前单元允许改的文件，所有需求都有真实测试兜底，没全跑通不能草草结案。
+- **为了过关“糊弄测试”**：已有测试一旦锁定就改不了；新增测试在首次跑通后同样锁定。同时自动拦截 `as any`、空 `catch`、跳过测试、泄露密钥等常见注水写法，也禁止用 0 条测试用例的空跑蒙混过关。
+- **装完插件把日常聊天拖慢**：你不主动触发时，它不会往对话里塞提示词，也不会挂载额外工具或建数据库，平时该怎么聊还怎么聊。
+
+## 四种使用方式
+
+| 场景 | 怎么触发 | 它会做什么 |
+| --- | --- | --- |
+| 日常问答、读代码 | 正常对话 | 完全隐身（零提示词注入、零工具） |
+| 局部小修（1–3 个文件） | 正常对话 | 静默守护敏感文件与误删操作，零额外打扰 |
+| 中大型功能与重构 | `/berry <目标>` | 立项拆解、逐单元编码、真跑测试与代码检查，适合 15 分钟到数小时的研发任务 |
+| 超大型全自动交付 | `/berry ultracode <目标>` 或 `/ultracode <目标>` | 先只读调研代码库并一次性确认关键分歧，再分阶段推进、多代理交叉验收直至收口 |
+
+## 安装插件（DSH）
+
+要求 **DeepSeek Harness `0.2.x`** 与 **Node.js `>= 22.19.0`**。直接从 GitHub Release 安装预构建包即可，无需 npm 账号，也不用本地编译：
+
+```bash
+# Web 版（带输入框上方单行进度条）
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.6/dsh-berrycode-0.1.6.tgz
+
+# Headless 或 TUI 版
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.6/dsh-berrycode-0.1.6.tgz
+```
+
+装完重启对应 DSH 实例（例如 `dsh web`），就能在对话里直接使用以下命令：
+
+- **开始任务**：`/berry <目标>`、`/berry ultracode <目标>`（别名 `/ultracode`）
+- **查看与复盘**：`/berry status`（看当前进度）、`/berry review`（看审查与待办）、`/berry export`（导出完整交付报告）
+- **过程控制**：`/berry assess`（立即验收）、`/berry pause`（暂停）、`/berry resume`（断点继续）、`/berry amend`（中途改需求）
+- **环境自检**：`/berry selftest`（几秒内跑完 12 项核心防护自检）
+
+需要卸载时：
+
+```bash
+dsh plugin --profile web remove dsh-berrycode
+dsh plugin --profile headless remove dsh-berrycode
+```
+
+**隐私与本地运行**：插件 100% 在本机 DSH 进程内运行，不发任何遥测数据，不需要额外 API Key（直接复用 DSH 当前模型）。运行状态存放在仓库之外的 `$DSH_HOME/berrycode/` 目录中，不会往你的代码仓库里塞杂物。
+
+## 日常上手示例
+
+比如你要给订单服务加上幂等重试和完整测试，直接在 DSH 对话框输入：
+
+```text
+/berry 给订单服务加上幂等重试、超时取消和完整的单元测试，不要改动现有对外导出签名
+```
+
+接下来会发生这些事：
+
+1. 它会先整理出需求清单、待改文件范围和验收测试，再开始动代码。
+2. 每完成一个模块就自动跑真实测试和反注水检查；如果写挂了，会先定位原因修复，而不是硬往下糊。
+3. 中途你想加需求或改方案，发一句 `/berry amend <新要求>` 即可；临时要停下来，发 `/berry pause`，下次 `/berry resume` 从断点无缝接着干。
+4. 全部通过并收口后，你可以用 `/berry export` 拿到一份带改动清单、测试结果和审计链的交付报告。
+
+## 本地开发与命令行
+
+如果你想从源码运行测试，或给仓库提 PR：
+
+```bash
+pnpm install
+pnpm run build
+pnpm run verify
+node packages/cli/lib/bin.js selftest
+```
+
+仓库自带独立命令行工具（`packages/cli`），提供 `check / status / debt / rollback / selftest / export` 六个子命令，方便在终端或 CI 里直接查看状态、跑检查和导出报告。
+
+如果你想看它在真实多语言项目、大仓库、崩溃恢复或红队攻防里的运行效果，仓库准备了完整的可运行示例集，说明见 [`examples/README.md`](./examples/README.md)，也可以一键全跑：
+
+```bash
+pnpm run demo:all
+```
+
+本机联调开发插件时，可用隔离 Profile 挂载本地构建目录：
+
+```bash
+dsh --profile berry-dev --from-default-profile headless --dump-default-config > /dev/null
+dsh plugin --profile berry-dev add link:"$(pwd)/packages/dsh-host"
+```
+
+## 延伸阅读
+
+- [架构设计文档](./docs/ARCHITECTURE.md)——想深入了解状态机、隔离防火墙、校验引擎和可选扩展机制看这篇。
+- [UltraCode 模式规范](./docs/ULTRACODE_SPEC.md)——想了解前置调研、分阶段推进和独立验收流程看这篇。
+- [示例目录](./examples/README.md)——各类真实场景的端到端演示脚本。
+- [开源协议（MIT）](./LICENSE)

@@ -1,0 +1,238 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  DOCK_SLOT_NAME,
+  PROJECTION_KEY,
+  apply,
+  buildDockViewModel,
+  formatDockStatusText,
+  inject,
+  name,
+  shouldRenderBerryDock,
+  type BerryDockProjection,
+  type BerryDockSlotRegistration,
+  type ClientPluginContext,
+} from '../src/index.js';
+
+function makeProjection(overrides: Partial<BerryDockProjection> = {}): BerryDockProjection {
+  return {
+    runId: 'run-01',
+    tier: 2,
+    state: 'EXECUTING',
+    outcome: null,
+    objectiveRevision: 1,
+    workspaceTreeEpoch: 3,
+    activeUnitId: 'U2',
+    provenReqs: 4,
+    totalReqs: 7,
+    staleOracles: 0,
+    pauseReason: null,
+    assessDue: false,
+    ...overrides,
+  };
+}
+
+describe('BerryDock zero-render gate (T0/T1/IDLE/null)', () => {
+  it('strictly returns false and null for null, undefined, T0, T1, and IDLE projections', () => {
+    const hiddenCases: Array<BerryDockProjection | null | undefined> = [
+      null,
+      undefined,
+      makeProjection({ tier: 0, state: 'EXECUTING' }),
+      makeProjection({ tier: 1, state: 'SCOPING' }),
+      makeProjection({ tier: 1, state: 'VERIFYING' }),
+      makeProjection({ tier: 2, state: 'IDLE', outcome: 'completed' }),
+      makeProjection({ tier: 3, state: 'IDLE', outcome: 'cancelled' }),
+    ];
+
+    for (const proj of hiddenCases) {
+      expect(shouldRenderBerryDock(proj)).toBe(false);
+      expect(buildDockViewModel(proj)).toBeNull();
+    }
+  });
+});
+
+describe('BerryDock view model and single-line formatting (T2/T3)', () => {
+  it('renders SCOPING, EXECUTING, VERIFYING, and PAUSED with accurate tone, text, and quick actions', () => {
+    const scoping = buildDockViewModel(
+      makeProjection({ tier: 2, state: 'SCOPING', activeUnitId: null, provenReqs: 0, totalReqs: 5 }),
+    );
+    expect(scoping).not.toBeNull();
+    expect(scoping?.visible).toBe(true);
+    expect(scoping?.tone).toBe('scoping');
+    expect(scoping?.badge).toBe('Berry T2');
+    expect(scoping?.text).toBe('T2 · SCOPING · r1/e3 · req 0/5 · unit -');
+    expect(scoping?.actions.map((a) => [a.id, a.command])).toEqual([
+      ['pause', '/berry pause'],
+      ['status', '/berry status'],
+    ]);
+
+    const executing = buildDockViewModel(
+      makeProjection({
+        tier: 3,
+        state: 'EXECUTING',
+        objectiveRevision: 2,
+        workspaceTreeEpoch: 9,
+        activeUnitId: 'U4',
+        provenReqs: 6,
+        totalReqs: 10,
+        staleOracles: 2,
+        assessDue: true,
+      }),
+    );
+    expect(executing?.tone).toBe('running');
+    expect(executing?.badge).toBe('Berry T3');
+    expect(executing?.text).toBe('T3 · EXECUTING · r2/e9 · req 6/10 · unit U4 · stale 2 · assess due');
+    expect(executing?.actions.map((a) => [a.id, a.command])).toEqual([
+      ['pause', '/berry pause'],
+      ['assess', '/berry assess'],
+      ['status', '/berry status'],
+    ]);
+
+    const verifying = buildDockViewModel(
+      makeProjection({ tier: 2, state: 'VERIFYING', activeUnitId: 'U3', staleOracles: 1 }),
+    );
+    expect(verifying?.tone).toBe('verifying');
+    expect(verifying?.text).toBe('T2 · VERIFYING · r1/e3 · req 4/7 · unit U3 · stale 1');
+    expect(verifying?.actions.map((a) => a.command)).toEqual(['/berry pause', '/berry status']);
+
+    const paused = buildDockViewModel(
+      makeProjection({
+        tier: 3,
+        state: 'PAUSED',
+        activeUnitId: 'U5',
+        staleOracles: 0,
+        pauseReason: 'CONTROL_PLANE_TAMPERED\ndetails',
+        assessDue: true,
+      }),
+    );
+    expect(paused?.tone).toBe('paused');
+    expect(paused?.text).toBe('T3 · PAUSED · r1/e3 · req 4/7 · unit U5 · paused: CONTROL_PLANE_TAMPERED details · assess due');
+    expect(paused?.text.includes('\n')).toBe(false);
+    expect(paused?.actions.map((a) => [a.id, a.command])).toEqual([
+      ['resume', '/berry resume'],
+      ['status', '/berry status'],
+    ]);
+  });
+
+  it('defaults pause reason to manual when omitted on PAUSED state', () => {
+    const text = formatDockStatusText(makeProjection({ tier: 2, state: 'PAUSED', pauseReason: null }));
+    expect(text).toContain(' · paused: manual');
+    expect(text.includes('\n')).toBe(false);
+  });
+
+  it('sanitizes XSS tags, ANSI escapes, control chars, and Unicode line breaks while handling malformed fields', () => {
+    const dirty = formatDockStatusText({
+      runId: 'run-dirty',
+      tier: 2,
+      state: 'PAUSED',
+      objectiveRevision: Number.NaN,
+      workspaceTreeEpoch: -5,
+      activeUnitId: 'U2\r\n<script>alert(1)</script>\u2028\x1b[31mred\x1b[0m\x00\u202e',
+      provenReqs: undefined as unknown as number,
+      totalReqs: null as unknown as number,
+      staleOracles: Number.POSITIVE_INFINITY,
+      pauseReason: '<img src=x onerror=alert(1)>\r\nline1\u2029\x07line2<tag>',
+      assessDue: false,
+    });
+    expect(dirty).toBe('T2 · PAUSED · r0/e0 · req 0/0 · unit U2 alert(1) red · paused: line1 line2');
+    expect(dirty).not.toMatch(/[\r\n\u2028\u2029\x00-\x1f\x7f-\x9f<>]/);
+
+    // Whitespace/tag-only pauseReason and activeUnitId fall back cleanly
+    const fallback = formatDockStatusText(
+      makeProjection({ tier: 2, state: 'PAUSED', activeUnitId: '  \n\t  ', pauseReason: '<script></script>\n' }),
+    );
+    expect(fallback).toContain('unit -');
+    expect(fallback).toContain('paused: manual');
+
+    // Malformed state/tier/prototype keys are strictly rejected
+    const invalidCases = [
+      makeProjection({ tier: 99 as unknown as 2 }),
+      makeProjection({ tier: Number.NaN as unknown as 2 }),
+      makeProjection({ state: 'UNKNOWN' as unknown as 'EXECUTING' }),
+      makeProjection({ state: 'toString' as unknown as 'EXECUTING' }),
+    ];
+    for (const bad of invalidCases) {
+      expect(shouldRenderBerryDock(bad)).toBe(false);
+      expect(buildDockViewModel(bad)).toBeNull();
+    }
+  });
+});
+
+describe('Cordis browser client plugin apply()', () => {
+  it('exports Cordis client plugin metadata and registers conversation.input.dock via conversation.registerInputDock', () => {
+    expect(name).toBe('dsh-berrycode-client');
+    expect(inject).toEqual(['slots']);
+
+    let captured: BerryDockSlotRegistration | undefined;
+    const dispatched: string[] = [];
+    const registerInputDock = vi.fn((reg: BerryDockSlotRegistration) => {
+      captured = reg;
+    });
+
+    const ctx: ClientPluginContext = {
+      conversation: {
+        registerInputDock,
+        submitCommand: (cmd) => dispatched.push(cmd),
+      },
+    };
+
+    apply(ctx);
+    expect(registerInputDock).toHaveBeenCalledTimes(1);
+    expect(captured?.slot).toBe(DOCK_SLOT_NAME);
+
+    // T0, T1, IDLE, malformed, and missing projection strictly render null
+    expect(captured?.render({ projections: {} })).toBeNull();
+    expect(captured?.render({ projections: { [PROJECTION_KEY]: makeProjection({ tier: 0 }) } })).toBeNull();
+    expect(captured?.render({ projections: { [PROJECTION_KEY]: makeProjection({ tier: 1 }) } })).toBeNull();
+    expect(captured?.render({ projections: { [PROJECTION_KEY]: makeProjection({ tier: 2, state: 'IDLE' }) } })).toBeNull();
+    expect(captured?.render({ projections: { [PROJECTION_KEY]: { runId: '   ', tier: 2, state: 'EXECUTING' } } })).toBeNull();
+    expect(captured?.render({ projections: { [PROJECTION_KEY]: { runId: 'r1', tier: 2, state: 'BOGUS' } } })).toBeNull();
+
+    // Active T2 renders single-line descriptor and dispatches /berry pause via callback
+    const activeT2 = captured?.render({
+      projections: { [PROJECTION_KEY]: makeProjection({ tier: 2, state: 'EXECUTING', activeUnitId: 'U1' }) },
+    });
+    expect(activeT2).not.toBeNull();
+    expect(activeT2?.slot).toBe(DOCK_SLOT_NAME);
+    expect(activeT2?.singleLine).toBe(true);
+    expect(activeT2?.runId).toBe('run-01');
+    expect(activeT2?.viewModel.tone).toBe('running');
+
+    activeT2?.onAction('pause');
+    activeT2?.onAction('status');
+    expect(dispatched).toEqual(['/berry pause', '/berry status']);
+  });
+
+  it('falls back cleanly to ui.registerSlot and resolves SessionProjection from connection service', () => {
+    let capturedSlot: string | undefined;
+    let capturedReg: BerryDockSlotRegistration | undefined;
+    const sent: Array<{ sessionId: string | undefined; command: string }> = [];
+
+    const ctx: ClientPluginContext = {
+      connection: {
+        getSessionProjection: (sessionId, key) =>
+          sessionId === 'sess-t3' && key === PROJECTION_KEY
+            ? makeProjection({ runId: 'run-t3', tier: 3, state: 'PAUSED', pauseReason: 'BUDGET_EXCEEDED' })
+            : null,
+        sendCommand: (sessionId, command) => sent.push({ sessionId, command }),
+      },
+      ui: {
+        registerSlot: (slot, reg) => {
+          capturedSlot = slot;
+          capturedReg = reg;
+        },
+      },
+    };
+
+    apply(ctx);
+    expect(capturedSlot).toBe('conversation.input.dock');
+    expect(capturedReg?.render({ sessionId: 'sess-none' })).toBeNull();
+
+    const descriptor = capturedReg?.render({ sessionId: 'sess-t3' });
+    expect(descriptor).not.toBeNull();
+    expect(descriptor?.viewModel.tone).toBe('paused');
+    expect(descriptor?.viewModel.text).toContain('paused: BUDGET_EXCEEDED');
+
+    descriptor?.onAction('resume');
+    expect(sent).toEqual([{ sessionId: 'sess-t3', command: '/berry resume' }]);
+  });
+});

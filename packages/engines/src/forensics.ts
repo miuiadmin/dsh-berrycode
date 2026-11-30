@@ -1,0 +1,176 @@
+/** 无损崩溃恢复、环形日志与凭据脱敏取证引擎（Layer 1，零 DSH 依赖）。契约权威见 docs/ARCHITECTURE.md §4.5 与 .agents/plans/engines/design.md §2。 */
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { normalizePosixPath, type GitRecoveryPlan, type RecoveryBriefing, type RunState } from '@berrycode/core';
+import { execHardenedGit, listDirtyPaths } from './git-workspace.js';
+export const RECOVERY_BRIEFING_MAX_BYTES = 1536, RING_LOG_HEAD_BYTES = 16 * 1024, RING_LOG_TAIL_BYTES = 64 * 1024, LOG_DIR_MAX_BYTES = 50 * 1024 * 1024;
+export interface CrashRecoveryOptions {
+  readonly repoRoot: string; readonly runId: string; readonly state: RunState; readonly activeUnitId: string | null;
+  readonly managedPaths: readonly string[]; readonly preRunWipPaths?: readonly string[];
+  readonly pendingIntegrationTreeSha?: string | null; readonly logPath?: string;
+  readonly lastEventsSummary?: readonly string[]; readonly isPidAlive?: (pid: number) => boolean;
+}
+const RING_MARKER = Buffer.from('\n...[RING_TRUNCATED]...\n', 'utf8'), STALE_LOCK_AGE_MS = 60_000, HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
+const REDACT_RULES: readonly (readonly [RegExp, string])[] = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, '[REDACTED]'],
+  [/\bsk-[A-Za-z0-9_-]{12,}/g, '[REDACTED]'], [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, '[REDACTED]'],
+  [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'], [/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, 'Bearer [REDACTED]'],
+  [/\b([A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"`}]+)/gi, '$1[REDACTED]'],
+];
+/** 强制脱敏 PEM 私钥、API Key/Token、Bearer 凭据与 KEY/TOKEN/SECRET/PASSWORD 赋值。 */
+export const redactSensitiveText = (text: string): string => REDACT_RULES.reduce((s, [re, r]) => s.replace(re, r), text);
+/** 环形落盘日志（超 16KB+64KB 保留首 16KB + 截断标记 + 尾 64KB），并按 mtime 淘汰超额 `.log`。 */
+export function writeRingLog(logPath: string, content: string, logDirMaxBytes = LOG_DIR_MAX_BYTES): void {
+  const absPath = path.resolve(logPath), dir = path.dirname(absPath), raw = Buffer.from(content, 'utf8');
+  const out = raw.length > RING_LOG_HEAD_BYTES + RING_LOG_TAIL_BYTES
+    ? Buffer.concat([raw.subarray(0, RING_LOG_HEAD_BYTES), RING_MARKER, raw.subarray(raw.length - RING_LOG_TAIL_BYTES)]) : raw;
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(absPath, out);
+  const logs: { full: string; mtimeMs: number; size: number }[] = [];
+  let total = 0;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!e.isFile() || !e.name.endsWith('.log')) continue;
+    try { const full = path.join(dir, e.name), st = fs.statSync(full); total += st.size; logs.push({ full, mtimeMs: st.mtimeMs, size: st.size }); } catch { /* ignore */ }
+  }
+  for (const item of total > logDirMaxBytes ? logs.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.full < b.full ? -1 : 1)) : []) {
+    if (total <= logDirMaxBytes) break;
+    if (item.full !== absPath) { try { fs.unlinkSync(item.full); total -= item.size; } catch { /* ignore */ } }
+  }
+}
+/** 仅 seek 读取日志末尾 4KB（带 4KB 前视脱敏窗口防跨界泄漏）并经凭据脱敏返回，避免全量载入大日志。 */
+export function readTailRedacted(logPath: string, tailBytes = 4096): string {
+  if (tailBytes <= 0) return '';
+  let fd: number | undefined;
+  try {
+    const { size } = fs.fstatSync((fd = fs.openSync(logPath, 'r')));
+    if (size <= 0) return '';
+    const start = Math.max(0, size - tailBytes), readStart = start > 0 ? Math.max(0, start - 4096) : 0, buf = Buffer.allocUnsafe(size - readStart);
+    let off = 0, skip = 0;
+    for (let n = 0; off < buf.length && (n = fs.readSync(fd, buf, off, buf.length - off, readStart + off)) > 0; off += n) { /* read */ }
+    if (readStart > 0) while (skip < off && (buf[skip]! & 0xc0) === 0x80) skip += 1;
+    let text = buf.subarray(skip, off).toString('utf8');
+    if (readStart > 0) { const nl = text.indexOf('\n'); text = nl >= 0 ? text.slice(nl + 1) : ''; }
+    text = redactSensitiveText(text).replace(/^[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED]');
+    const out = Buffer.from(text, 'utf8');
+    if (out.length <= tailBytes) return text;
+    let cut = out.length - tailBytes;
+    while (cut < out.length && (out[cut]! & 0xc0) === 0x80) cut += 1;
+    const trimmed = out.subarray(cut).toString('utf8'), nl = out[cut - 1] === 0x0a ? -1 : trimmed.indexOf('\n');
+    return nl >= 0 && nl < trimmed.length - 1 ? trimmed.slice(nl + 1) : trimmed;
+  } catch { return ''; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+const resolveGitDir = (repoRoot: string): string | null => {
+  try {
+    const dotGit = path.join(repoRoot, '.git'), st = fs.lstatSync(dotGit);
+    if (st.isDirectory()) return dotGit;
+    const m = st.isFile() ? /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8')) : null;
+    const t = m?.[1] ? path.resolve(repoRoot, m[1].trim()) : null;
+    return t && fs.existsSync(t) ? t : null;
+  } catch { return null; }
+};
+const defaultIsPidAlive = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
+};
+const toRepoRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
+const hasSymlinkAncestor = (realRoot: string, rel: string): boolean => {
+  for (let i = 0, cur = realRoot, parts = rel.split('/'); i < parts.length - 1; i += 1) {
+    try { if (fs.lstatSync((cur = path.join(cur, parts[i]!))).isSymbolicLink()) return true; } catch { return false; }
+  }
+  return false;
+};
+const parseLsTree = (out: string): [string, string][] => out.split('\0').filter(Boolean).map((r) => { const t = r.indexOf('\t'); return [t > 0 ? (r.slice(0, t).split(' ')[1] ?? '') : '', t > 0 ? r.slice(t + 1) : '']; });
+/** 清理 `.git/*.lock`（及 `.git/refs/**.lock`）中属主 PID 已死或无存活属主的陈旧锁文件。 */
+export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) => boolean): readonly string[] {
+  const realRoot = fs.existsSync(repoRoot) ? fs.realpathSync(path.resolve(repoRoot)) : path.resolve(repoRoot);
+  const gitDir = resolveGitDir(realRoot);
+  if (!gitDir) return [];
+  const checkPid = isPidAlive ?? defaultIsPidAlive, locks: string[] = [], cleared: string[] = [];
+  const scan = (dir: string, rec: boolean): void => {
+    try { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const f = path.join(dir, e.name); if (e.isFile() && e.name.endsWith('.lock')) locks.push(f); else if (rec && e.isDirectory()) scan(f, true); } } catch { /* ignore */ }
+  };
+  scan(gitDir, false); scan(path.join(gitDir, 'refs'), true);
+  for (const full of locks) {
+    try {
+      const st = fs.lstatSync(full);
+      if (!st.isFile()) continue;
+      const m = st.size > 0 && st.size <= 256 ? /^\s*(?:\{\s*"pid"\s*:\s*(\d+)\s*\}|(?:pid\s*[:=]\s*)?(\d+))\s*$/i.exec(fs.readFileSync(full, 'utf8')) : null;
+      const pid = Number(m?.[1] ?? m?.[2]), stale = pid > 0 ? !checkPid(pid) : Date.now() - st.mtimeMs >= STALE_LOCK_AGE_MS;
+      if (stale) { fs.rmSync(full, { force: true }); cleared.push(normalizePosixPath(path.relative(realRoot, full))); }
+    } catch { /* ignore */ }
+  }
+  return cleared.sort();
+}
+function fitRecoveryBriefing(input: RecoveryBriefing): RecoveryBriefing {
+  const bytesOf = (b: RecoveryBriefing): number => Buffer.byteLength(JSON.stringify(b), 'utf8');
+  if (bytesOf(input) <= RECOVERY_BRIEFING_MAX_BYTES) return input;
+  const restoredPaths = [...input.restoredPaths], preservedWipPaths = [...input.preservedWipPaths], lastEventsSummary = [...input.lastEventsSummary];
+  const make = (redactedLogTail: string): RecoveryBriefing => ({ ...input, restoredPaths, preservedWipPaths, lastEventsSummary, redactedLogTail });
+  while (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES) {
+    if (lastEventsSummary.length > 0) lastEventsSummary.shift(); else if (preservedWipPaths.length > 0) preservedWipPaths.pop(); else if (restoredPaths.length > 0) restoredPaths.pop(); else break;
+  }
+  const tail = input.redactedLogTail, sliceTail = (n: number): string => { const s = tail.length - n; return tail.slice(s > 0 && tail.charCodeAt(s) >= 0xdc00 && tail.charCodeAt(s) <= 0xdfff ? s + 1 : s); };
+  let lo = 0, hi = tail.length;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (bytesOf(make(sliceTail(mid))) <= RECOVERY_BRIEFING_MAX_BYTES) lo = mid; else hi = mid - 1; }
+  return make(sliceTail(lo));
+}
+/** 无损崩溃恢复：清陈旧锁 -> 零损快照脏树 -> 校验待合入树哈希 -> 仅还原受管路径并保留 WIP -> 生成 ≤1536B 脱敏简报。 */
+export async function recoverCrashNonDestructively(options: CrashRecoveryOptions): Promise<GitRecoveryPlan> {
+  const realRoot = fs.realpathSync(path.resolve(options.repoRoot)), clearedLocks = clearStaleGitLocks(realRoot, options.isPidAlive);
+  const gitDir = resolveGitDir(realRoot), headRes = await execHardenedGit(realRoot, ['rev-parse', '--verify', 'HEAD']);
+  const headSha = headRes.exitCode === 0 && HEX_OID_RE.test(headRes.stdout.trim()) ? headRes.stdout.trim() : null;
+  let restoreTarget = 'HEAD', crashRef: string | null = null;
+  const pendingSha = options.pendingIntegrationTreeSha?.trim().toLowerCase() ?? null;
+  if (pendingSha && HEX_OID_RE.test(pendingSha)) {
+    const logRes = await execHardenedGit(realRoot, ['log', '--all', '-n', '64', '--format=%H %T']);
+    const hit = logRes.exitCode === 0 ? logRes.stdout.split('\n').map((l) => l.trim().split(' ')).find(([c, t]) => c && HEX_OID_RE.test(c) && t?.toLowerCase() === pendingSha) : undefined;
+    if (hit?.[0]) restoreTarget = hit[0];
+  }
+  const dirtyEntries = await listDirtyPaths(realRoot), activeDirty = dirtyEntries.filter((d) => d.status !== '!');
+  const dirtyPaths = [...new Set(dirtyEntries.map((d) => toRepoRel(realRoot, d.path)).filter(Boolean))].sort();
+  const stagePaths = [...new Set(activeDirty.filter((d) => d.status !== 'R_ORIG' && d.status !== 'D.').map((d) => toRepoRel(realRoot, d.path)).filter((p) => Boolean(p) && !hasSymlinkAncestor(realRoot, p)))].sort();
+  if (activeDirty.length > 0 && gitDir) {
+    const indexPath = path.join(gitDir, 'index'), origIndex = fs.existsSync(indexPath) ? fs.readFileSync(indexPath) : null;
+    const origStat = origIndex ? fs.statSync(indexPath) : null;
+    try {
+      const addRes = stagePaths.length > 0 ? await execHardenedGit(realRoot, ['--literal-pathspecs', 'add', '-A', '--', ...stagePaths]) : { exitCode: 0 };
+      const treeSha = addRes.exitCode === 0 ? (await execHardenedGit(realRoot, ['write-tree'])).stdout.trim() : '';
+      if (HEX_OID_RE.test(treeSha)) {
+        const commitSha = (await execHardenedGit(realRoot, ['-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local', 'commit-tree', treeSha, ...(headSha ? ['-p', headSha] : []), '-m', `berrycode crash snapshot (${options.runId})`])).stdout.trim();
+        const refName = `refs/berrycode/crash/${options.runId.replace(/[^A-Za-z0-9._-]/g, '_')}/${Date.now()}`;
+        if (HEX_OID_RE.test(commitSha) && (await execHardenedGit(realRoot, ['update-ref', refName, commitSha])).exitCode === 0) crashRef = refName;
+      }
+    } finally {
+      if (origIndex) { fs.writeFileSync(indexPath, origIndex); if (origStat) fs.utimesSync(indexPath, origStat.atime, origStat.mtime); }
+      else fs.rmSync(indexPath, { force: true });
+    }
+  }
+  const preRunWipSet = new Set((options.preRunWipPaths ?? []).map((p) => toRepoRel(realRoot, p)).filter(Boolean)), restored: string[] = [];
+  const isWip = (p: string): boolean => preRunWipSet.has(p) || [...preRunWipSet].some((w) => p.startsWith(`${w}/`));
+  const snapshotOk = activeDirty.length === 0 || !gitDir || crashRef !== null;
+  for (const rel of snapshotOk ? new Set(options.managedPaths.map((p) => toRepoRel(realRoot, p))) : []) {
+    if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel) || isWip(rel)) continue;
+    const full = path.join(realRoot, rel);
+    if (restoreTarget !== 'HEAD' || headSha !== null) {
+      const ls = await execHardenedGit(realRoot, ['--literal-pathspecs', 'ls-tree', '-r', '--full-tree', '-z', restoreTarget, '--', rel]);
+      const tracked = ls.exitCode === 0 ? parseLsTree(ls.stdout).filter(([, p]) => p === rel || p.startsWith(`${rel}/`)) : [];
+      if (tracked.length > 0) {
+        const targets = tracked.filter(([, p]) => !isWip(p));
+        for (const [tp, p] of targets) if (tp === 'blob' && !hasSymlinkAncestor(realRoot, p)) { try { const f = path.join(realRoot, p); if (!fs.lstatSync(f).isDirectory()) fs.rmSync(f, { force: true }); } catch { /* ignore */ } }
+        const paths = targets.map(([, p]) => p);
+        if (paths.length > 0 && (await execHardenedGit(realRoot, ['--literal-pathspecs', 'checkout', restoreTarget, '--', ...paths])).exitCode === 0) restored.push(...paths);
+        continue;
+      }
+    }
+    if (headSha) await execHardenedGit(realRoot, ['--literal-pathspecs', 'reset', 'HEAD', '--', rel]);
+    if (hasSymlinkAncestor(realRoot, rel) || [...preRunWipSet].some((w) => w.startsWith(`${rel}/`))) continue;
+    try { fs.lstatSync(full); fs.rmSync(full, { recursive: true, force: true }); restored.push(rel); } catch { /* ignore */ }
+  }
+  const restoredPaths = [...new Set(restored)].sort(), restoredSet = new Set(restoredPaths);
+  const preservedWipPaths = [...new Set([...preRunWipSet, ...dirtyPaths.filter((p) => !restoredSet.has(p))])].sort();
+  const briefing = fitRecoveryBriefing({
+    runId: options.runId, state: options.state, activeUnitId: options.activeUnitId, crashRef, restoredPaths, preservedWipPaths,
+    lastEventsSummary: (options.lastEventsSummary ?? []).map(redactSensitiveText), redactedLogTail: options.logPath ? readTailRedacted(options.logPath) : '',
+  });
+  return { runId: options.runId, crashRef, clearedLocks, restoredPaths, preservedWipPaths, briefing };
+}
