@@ -1195,7 +1195,7 @@ try {
   assert.equal(cp.ok, true, `verifyGitControlPlane failed on shallow detached-HEAD: ${cp.detail}`);
   assert.equal(/^[0-9a-f]{64}$/i.test(cp.digest), true, 'Expected 64-char SHA-256 control plane digest');
 
-  // 1b. GitWorkspaceEngine O(dirty) benchmark (< ${machineBudget(600)}ms)
+  // 1b. GitWorkspaceEngine O(dirty) benchmark (< 600ms)
   const benchGitEngine = new GitWorkspaceEngine({ dshHome });
   const benchSamples = [];
   const scratchPath = join(repoRoot, 'cli/ops-ts/src/formatter.ts');
@@ -1277,7 +1277,7 @@ try {
   );
   console.log(`Control plane  : verifyGitControlPlane=PASS | digest=${cp.digest.slice(0, 16)} | zero branch crashes`);
   console.log(
-    `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(600)}ms) | samples=[${benchSamples.map((v) => v.toFixed(1)).join(', ')}]ms`,
+    `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< 600ms) | samples=[${benchSamples.map((v) => v.toFixed(1)).join(', ')}]ms`,
   );
   console.log(
     `Prewarmer 4-way: ${prewarmMs.toFixed(1)}ms | bytes=${prewarmPack.totalBytes}/2200 | specs=[${prewarmPack.curiaActivePointers.join(', ')}] | notes=${prewarmPack.relevantNotes.length}`,

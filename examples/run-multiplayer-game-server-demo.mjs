@@ -1284,7 +1284,7 @@ async function main() {
     );
     console.log(`Control plane  : verifyGitControlPlane=PASS | digest=${cpBoot.digest.slice(0, 16)} | shallow=true`);
     console.log(
-      `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(2500)}ms) | samples=[${benchSamples.map((v) => v.toFixed(1)).join(', ')}]ms`,
+      `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< 2500ms) | samples=[${benchSamples.map((v) => v.toFixed(1)).join(', ')}]ms`,
     );
 
     // Mount the compiled host and start the T3 UltraCode run (stays active through stages 1-4)

@@ -1317,7 +1317,7 @@ try {
   assert.equal(normalSafe.insideRepo, true);
   assert.equal(normalSafe.nestedSubmodule, false);
 
-  // 1c. O(dirty) capture + reconcile benchmark across 2,000 tracked files + submodule (< ${machineBudget(400)}ms)
+  // 1c. O(dirty) capture + reconcile benchmark across 2,000 tracked files + submodule (< 400ms)
   const gitEngine = new GitWorkspaceEngine({ dshHome });
   const benchRel = 'modules/01-ledger/src/domain/rule-001.mjs';
   const benchOrig = readFileSync(join(repoRoot, benchRel), 'utf8');

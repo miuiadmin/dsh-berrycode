@@ -1161,7 +1161,7 @@ try {
   assert.ok(ignoredGitEntries.length >= 1, 'Expected .cache/ ignored in git status');
   assert.equal(specialAssetCount, 48, 'Expected 48 CJK/spaces/brackets/binary assets across 12 domains');
 
-  // Verify git control plane & O(dirty) capture+reconcile median latency on 3,000 tracked files (< ${machineBudget(450)}ms)
+  // Verify git control plane & O(dirty) capture+reconcile median latency on 3,000 tracked files (< 450ms)
   const cpCheck = await verifyGitControlPlane(repoRoot);
   assert.equal(cpCheck.ok, true, `verifyGitControlPlane failed: ${cpCheck.detail}`);
 

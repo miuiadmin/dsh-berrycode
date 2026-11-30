@@ -2313,7 +2313,7 @@ async function main() {
     assert.equal(queryOracleRow(dbPath, runId, 'orc-prover-rs')?.cwd, 'prover/zk-rs');
 
     console.log(
-      `FTS5 100-notes : 100 seeded (${totalNotes.length} total: ${noteKindCounts.decision} decision + ${noteKindCounts.ruling_precedent} ruling_precedent + ${noteKindCounts.debt} debt) | recall median=${medianRecallMs.toFixed(2)}ms | max=${maxRecallMs.toFixed(2)}ms (< ${machineBudget(20)}ms) | caps(99999->1536B, 512B)=STRICT`,
+      `FTS5 100-notes : 100 seeded (${totalNotes.length} total: ${noteKindCounts.decision} decision + ${noteKindCounts.ruling_precedent} ruling_precedent + ${noteKindCounts.debt} debt) | recall median=${medianRecallMs.toFixed(2)}ms | max=${maxRecallMs.toFixed(2)}ms (< 20ms) | caps(99999->1536B, 512B)=STRICT`,
     );
     console.log(
       `Adversarial FTS: ${adversarialQueries.length}/${adversarialQueries.length} safe (NEAR/0, ((, OR *, SQLi, NUL, 12KB bomb) | max=${Math.max(...advLatenciesMs).toFixed(2)}ms | notesIntact=${totalNotes.length}`,

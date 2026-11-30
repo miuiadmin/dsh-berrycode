@@ -1386,7 +1386,7 @@ try {
     `Loaded bundles : dsh-host/lib/index.js (${hostMod.name}) + dsh-host/lib/client.js (${clientMod.name}) + cli/lib/bin.js`,
   );
   console.log(
-    `Special routes : O(dirty) median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(250)}ms) | legal edits + unauthorized rollback PASS on [tenantId]/[[...slug]], (marketing), @modal/(.)confirm, [provider]`,
+    `Special routes : O(dirty) median=${medianDirtyMs.toFixed(1)}ms (< 250ms) | legal edits + unauthorized rollback PASS on [tenantId]/[[...slug]], (marketing), @modal/(.)confirm, [provider]`,
   );
   console.log(`Browser Dock   : T0=null -> T3 active!=null | runId=${runId} | u-routes Vitest PASS (${subRoutes.receipts[0].passedCount} passed)`);
 

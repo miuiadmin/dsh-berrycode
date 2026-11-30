@@ -1343,7 +1343,7 @@ async function main() {
       `Scale verified : ${trackedCount} tracked files (>= 1700) | ${tsCount} .ts | 5 scripts + 4-byte emoji | core.quotepath=true (raw octal=CONFIRMED) | seeded in ${seedMs}ms`,
     );
     console.log(
-      `O(dirty) bench : cp=${cpMs.toFixed(1)}ms | median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(1000)}ms) | max=${maxDirtyMs.toFixed(1)}ms over 6 i18n+emoji files`,
+      `O(dirty) bench : cp=${cpMs.toFixed(1)}ms | median=${medianDirtyMs.toFixed(1)}ms (< 1000ms) | max=${maxDirtyMs.toFixed(1)}ms over 6 i18n+emoji files`,
     );
     console.log(
       `5-Script Git   : legalEdit=6/6(unescaped UTF-8) | unauthRollback=6/6(byte-exact)+rogueEmojiDeleted=true | diffGuardSecret=CAUGHT(${PATH_ZH})`,

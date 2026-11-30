@@ -1191,7 +1191,7 @@ try {
   console.log(`Shared state.db: repoHash=${resolvedDbs[0].repoHash} | all3Identical=true | .dshInCheckouts=0`);
   console.log(`Control plane  : verifyGitControlPlane=PASS on all 3 | digests=[${cpDigests.join(', ')}]`);
   console.log(
-    `O(dirty) bench : median=${oDirtyMedianMs.toFixed(1)}ms (< ${machineBudget(450)}ms) | samples=[${oDirtySamples.map((n) => n.toFixed(1)).join(', ')}]ms`,
+    `O(dirty) bench : median=${oDirtyMedianMs.toFixed(1)}ms (< 450ms) | samples=[${oDirtySamples.map((n) => n.toFixed(1)).join(', ')}]ms`,
   );
 
   // ==========================================================================

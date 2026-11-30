@@ -1141,7 +1141,7 @@ try {
   const medianDirtyMs = median(dirtyLatencies);
   assert.ok(medianDirtyMs < perfBudget(250), `Expected O(dirty) median < 250ms over 500+ files, got ${medianDirtyMs.toFixed(1)}ms`);
   console.log(
-    `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(250)}ms) across 5 edits over ${fileCount} tracked files | samples=[${dirtyLatencies.map((n) => n.toFixed(1)).join(', ')}]ms`,
+    `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< 250ms) across 5 edits over ${fileCount} tracked files | samples=[${dirtyLatencies.map((n) => n.toFixed(1)).join(', ')}]ms`,
   );
 
   // Live HTTP GET /api/berrycode.v1/status against dsh-berrycode-cockpit

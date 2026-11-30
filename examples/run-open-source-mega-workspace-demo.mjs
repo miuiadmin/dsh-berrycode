@@ -1019,7 +1019,7 @@ try {
   assert.equal(safeB.insideRepo && safeB.nestedSubmodule, true, 'vendor/spec-b must resolve as nestedSubmodule');
   assert.equal(safePkg20.insideRepo && !safePkg20.nestedSubmodule, true, 'packages/pkg-20/src/index.ts must be normal repo file');
 
-  // 1b. O(dirty) capture + reconcile benchmark across 5,000 tracked files + 2 submodules (< ${machineBudget(600)}ms)
+  // 1b. O(dirty) capture + reconcile benchmark across 5,000 tracked files + 2 submodules (< 600ms)
   const gitEngine = new GitWorkspaceEngine({ dshHome });
   const benchRel = 'packages/pkg-01/src/modules/mod-001.ts';
   const benchOrig = readFileSync(join(repoRoot, benchRel), 'utf8');

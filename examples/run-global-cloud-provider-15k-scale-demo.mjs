@@ -1555,7 +1555,7 @@ try {
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | .dshInCheckouts=0`,
   );
   console.log(
-    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< ${machineBudget(30)}ms) | ENOBUFS=0`,
+    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< 30ms) | ENOBUFS=0`,
   );
   console.log(
     `W77-3 Submodule: main(initialized)=CLEAN | wt-canary(uninitialized)=CLEAN (0 false .M) | forgedGitdirRollback=PASS (mainSubmodule=UNTOUCHED)`,

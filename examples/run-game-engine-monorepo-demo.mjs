@@ -1489,7 +1489,7 @@ try {
   const medianDirtyMs = median(dirtyLatencies);
   assert.ok(medianDirtyMs < perfBudget(400), `Expected O(dirty) median < 400ms over 600+ files, got ${medianDirtyMs.toFixed(1)}ms`);
   console.log(
-    `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(400)}ms) across 5 edits over ${fileCount} files | samples=[${dirtyLatencies.map((n) => n.toFixed(1)).join(', ')}]ms`,
+    `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< 400ms) across 5 edits over ${fileCount} files | samples=[${dirtyLatencies.map((n) => n.toFixed(1)).join(', ')}]ms`,
   );
 
   // ==========================================================================

@@ -921,7 +921,7 @@ try {
     );
   }
 
-  // 1b. O(dirty) capture + reconcile benchmark across 10,000 real tracked files (< ${machineBudget(900)}ms) + zero ENOBUFS
+  // 1b. O(dirty) capture + reconcile benchmark across 10,000 real tracked files (< 900ms) + zero ENOBUFS
   const gitEngine = new GitWorkspaceEngine({ dshHome });
   const benchRel = 'erp/mod-01/src/entities/entity-001.ts';
   const benchOrig = readFileSync(join(repoRoot, benchRel), 'utf8');
