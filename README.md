@@ -2,7 +2,7 @@
 
 > 面向 **DeepSeek Harness（DSH）** 的原生进程内工程自治控制面微内核——专供**精准编程、超长全自动稳定执行、大型项目深度开发、规范开发与反屎山架构治理**。
 >
-> **English Summary**: `dsh-berrycode` (package `v0.1.4`, architecture spec `v1.2.0`, MIT License) is an in-process engineering autonomy control plane for **DeepSeek Harness (DSH `0.2.x`)**.
+> **English Summary**: `dsh-berrycode` (package `v0.1.5`, architecture spec `v1.2.0`, MIT License) is an in-process engineering autonomy control plane for **DeepSeek Harness (DSH `0.2.x`)**.
 > Everyday Q&A and small edits stay zero-overhead (T0/T1: 0 B prompt injection, 0 tools, no DB).
 > `/berry <objective>` (T2 Deep-Track) and `/ultracode <objective>` (T3 UltraCode) activate a 5-state out-of-repo SQLite FSM, R1–R4 guardrails, Diff-Guard, and native analyzers.
 > They latch up to 3 on-demand tools (`berry_plan`, `berry_step`, `berry_recall`), 4 bundled skills, and a single-line Web `conversation.input.dock` capsule.
@@ -61,10 +61,10 @@
 
 ```bash
 # Web Profile（包含单行 conversation.input.dock 胶囊）
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.4/dsh-berrycode-0.1.4.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.5/dsh-berrycode-0.1.5.tgz
 
 # Headless 或 TUI Profile
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.4/dsh-berrycode-0.1.4.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.5/dsh-berrycode-0.1.5.tgz
 ```
 
 安装完成后重启对应 DSH 实例（如 `dsh web`），即可在对话中使用以下斜杠命令：

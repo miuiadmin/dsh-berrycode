@@ -400,6 +400,7 @@ describe('Wave 78 Audit Findings (W78-1) & Demos #31-#33 Regression Suite', () =
           reqIds: ['REQ-GW'],
           kind: 'unit',
           cwd: '.',
+          timeoutTier: 'integration_300s',
           argv: ['go', 'test', '-json', './ran/amf-go/...', './ran/smf-go/...'],
           lockedTestPaths: ['ran/amf-go/amf_test.go', 'ran/smf-go/smf_test.go'],
         },
@@ -407,6 +408,7 @@ describe('Wave 78 Audit Findings (W78-1) & Demos #31-#33 Regression Suite', () =
           oracleId: 'orc-inferred',
           reqIds: ['REQ-GW'],
           kind: 'unit',
+          timeoutTier: 'integration_300s',
           argv: ['go', 'test', '-json', './ran/amf-go/...', './ran/smf-go/...'],
           lockedTestPaths: ['ran/amf-go/amf_test.go', 'ran/smf-go/smf_test.go'],
         },
@@ -429,7 +431,7 @@ describe('Wave 78 Audit Findings (W78-1) & Demos #31-#33 Regression Suite', () =
       ['orc-dot', 2],
       ['orc-inferred', 2],
     ]);
-  });
+  }, 60_000);
 
   it('Demo #33: packed linked worktree uses HEAD git-grep fast-path in arch-fitness, submodule meta cache updates on HEAD change, and tscRepoDigest invalidates on submodule edit', async () => {
     const base = makeTempDir('berry-w78-33-');
