@@ -84,7 +84,7 @@ describe('examples/run-cloud-native-k8s-operator-demo.mjs Large-Project Demo #20
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(65));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(65));
 
     const originRepo = /Origin Git repo:\s+(.+)/.exec(out)?.[1]?.trim();
     const shallowClone = /Shallow clone\s+:\s+(.+)/.exec(out)?.[1]?.trim();

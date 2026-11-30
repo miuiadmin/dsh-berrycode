@@ -92,7 +92,7 @@ describe('examples/run-enterprise-mono-sparse-worktree-demo.mjs Large-Project De
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(135));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(135));
 
     for (const re of [
       /Temp Origin\s+:\s+(.+)/,

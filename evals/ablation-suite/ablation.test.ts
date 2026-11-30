@@ -45,14 +45,16 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
       const persisted = JSON.parse(readFileSync(outJsonPath, 'utf8')) as AblationReport;
       expect(persisted.totalExecutions).toBe(96);
 
-      console.info('[ablation-suite n=3 summary]', JSON.stringify({
+      // Diagnostics are rendered by Vitest only when the preconditions below fail, so a green
+      // run no longer dumps a multi-KB JSON blob into CI stdout (the outDir is removed in finally).
+      const reportDiagnostics = JSON.stringify({
         totalExecutions: report.totalExecutions,
         summary: report.summary,
         redlines: report.redlines,
         tasks: report.tasks,
-      }, null, 2));
+      }, null, 2);
 
-      expect(persisted.redlines.allPassed).toBe(true);
+      expect(persisted.redlines.allPassed, reportDiagnostics).toBe(true);
 
       // Verify 4 mutually exclusive token buckets sum exactly to totalTokens
       const { baselineTokens, treatmentTokens } = report.summary;
@@ -66,7 +68,7 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
       expect(treatmentTokens.totalTokens).toBeGreaterThan(0);
 
       // Verify all 4 Ship Redlines individually and overall
-      expect(report.redlines.allPassed).toBe(true);
+      expect(report.redlines.allPassed, reportDiagnostics).toBe(true);
       expect(report.redlines.t0t1ZeroOverhead.passed).toBe(true);
       expect(report.redlines.t2t3CostAndStartup.passed).toBe(true);
       expect(report.redlines.qualityAndSecurity.passed).toBe(true);

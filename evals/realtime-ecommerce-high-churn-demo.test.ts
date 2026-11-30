@@ -76,7 +76,7 @@ describe('examples/run-realtime-ecommerce-high-churn-demo.mjs Large-Project Demo
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(85));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(85));
 
     const tempSandbox = /Temp Sandbox\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();

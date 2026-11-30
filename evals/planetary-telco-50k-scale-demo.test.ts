@@ -125,7 +125,7 @@ describe('examples/run-planetary-telco-50k-scale-demo.mjs Large-Project Demo #51
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(235));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(235));
 
     const tempMain = /Temp Main repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempWt = /Temp Worktree\s+:\s+(.+)/.exec(out)?.[1]?.trim();

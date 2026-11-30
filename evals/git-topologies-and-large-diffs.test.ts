@@ -480,7 +480,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
     });
     const elapsedMs = performance.now() - t0;
 
-    expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(350));
+    expect(elapsedMs).toBeLessThan(evalPerfBudget(350));
     expect(report.durationMs).toBeLessThan(350);
     expect(report.ok).toBe(false);
     expect(report.findings).toHaveLength(1);

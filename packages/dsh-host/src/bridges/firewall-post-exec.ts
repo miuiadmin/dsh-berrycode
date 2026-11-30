@@ -15,7 +15,7 @@ import {
 import { ControlPlaneTamperedError, resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
 import { isWeakSandbox } from '../capabilities.js';
 import { dshAgentParentId, dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshDisposable, type DshPreExecuteDecision, type DshToolExecution, type DshToolGuardDecision, type DshToolResult } from '../dsh-types.js';
-import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from '../service.js';
+import { pauseRunInStore, type BerrycodeRuntimeState, type BerrycodeServiceImpl, type SessionRunBinding } from '../service.js';
 
 export const READ_ONLY_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
   'read', 'read_image', 'glob', 'grep', 'list_agents', 'get_goal', 'job_list', 'job_output',
@@ -67,7 +67,6 @@ function resolveRootRealpath(raw: string): string {
   if (ROOT_REALPATH_CACHE.size >= 64) ROOT_REALPATH_CACHE.delete(ROOT_REALPATH_CACHE.keys().next().value!);
   return ROOT_REALPATH_CACHE.set(abs, resolved), resolved;
 }
-
 export interface LockedPathsOverride { readonly lockedTestPaths?: readonly string[]; readonly lockedClosurePaths?: readonly string[]; }
 export interface FirewallReconcileNotice {
   readonly runId: string; readonly tool: string; readonly token: string;
@@ -164,29 +163,8 @@ function readOracleLocks(store: SqliteStateStore | undefined, runId: string, dep
   }
   return { lockedTestPaths: [...tests], lockedClosurePaths: [...closure], draftTestPaths: [...draftTestPaths] };
 }
-function pauseRunWithReason(state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, reason: PauseReason, detail: string): boolean {
-  if (!store) return reason === 'CONTROL_PLANE_TAMPERED' || !state.pauseReasons.has(runId) ? (state.pauseReasons.set(runId, reason), true) : false;
-  let transitioned = false;
-  try {
-    store.runInShortTx((tx) => {
-      const prev = tx.getRun(runId);
-      if (!prev || prev.state === 'IDLE' || (reason !== 'CONTROL_PLANE_TAMPERED' && prev.state === 'PAUSED')) return;
-      state.pauseReasons.set(runId, reason);
-      if (prev.state === 'PAUSED') return;
-      const event = prev.state === 'SCOPING' ? 'pause_scoping' : prev.state === 'VERIFYING' ? 'breaker_or_redline' : 'pause_or_stop';
-      tx.updateRunState(runId, 'PAUSED', null);
-      tx.appendEvent(runId, 'transition', JSON.stringify({ event, from: prev.state, to: 'PAUSED', reason, pauseReason: reason, detail }));
-      transitioned = true;
-    });
-  } catch (err) {
-    if (err instanceof ControlPlaneTamperedError || (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED') {
-      state.pauseReasons.set(runId, reason);
-      if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); db.prepare("UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=? AND state!='IDLE'").run(Date.now(), runId); } catch { /* latched */ } finally { db?.close(); } }
-      return true;
-    }
-  }
-  return transitioned;
-}
+// berry-allow: SECURITY_GUARD_REGRESSION moved to service.pauseRunInStore (shared by stop-gate) — same guards, one home.
+const pauseRunWithReason = (state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, reason: PauseReason, detail: string): boolean => pauseRunInStore(state, store, runId, reason, { detail });
 function recordFirewallBlock(blocks: Map<string, number> | undefined, state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, detail: string): string | null {
   if (!blocks) return null;
   const n = (blocks.get(runId) ?? 0) + 1; blocks.set(runId, n);

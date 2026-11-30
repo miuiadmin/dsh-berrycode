@@ -1,6 +1,7 @@
 /** Layer 2 宿主运行时状态与 Cordis `berrycode` 服务实现（packages/dsh-host）。契约依据：.agents/plans/dsh-host/design.md §2 & §4、docs/ARCHITECTURE.md §3.3。 */
 import { randomUUID } from 'node:crypto';
-import { computeRequirementCoverage, type BerrycodeAnalyzerExt, type BerrycodeGuardExt, type BerrycodeService, type BerrycodeVerifierExt, type OracleRecord, type PauseReason, type RequirementRecord, type RunProjectionSummary, type RunRecord, type RunState, type RunTier, type WorkUnitRecord, type WorkspaceSlotPort } from '@berrycode/core';
+import { DatabaseSync } from 'node:sqlite';
+import { computeRequirementCoverage, isOracleProvenAndFresh, transitionRun, type BerrycodeAnalyzerExt, type BerrycodeGuardExt, type BerrycodeService, type BerrycodeVerifierExt, type BudgetSnapshot, type InvariantEvidence, type OracleRecord, type PauseReason, type RequirementRecord, type RunEvent, type RunProjectionSummary, type RunRecord, type RunSnapshot, type RunState, type RunTier, type WorkUnitRecord, type WorkspaceSlotPort } from '@berrycode/core';
 import { ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/engines';
 
 export type ChildGuardPolicy = 'readonly' | 'r1_r4';
@@ -17,11 +18,57 @@ const PAUSE_REASONS: ReadonlySet<string> = new Set<PauseReason>([
   'BUDGET_EXCEEDED', 'CONTROL_PLANE_TAMPERED', 'UNCLOSED_RUN_STALL', 'FLAKY_STORM_EXCEEDED', 'INFRA_UNHEALTHY', 'REMEDIATION_LIMIT_REACHED', 'R3_BREAKER', 'C5_DEADLOCK',
   'PHYSICAL_REDLINE', 'PREFLIGHT_FAILED', 'CLARIFICATION_TIMEOUT', 'HUMAN_PAUSE', ]);
 const isPauseReason = (v: unknown): v is PauseReason => typeof v === 'string' && PAUSE_REASONS.has(v);
-const isOracleFresh = (o: OracleRecord): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
 
 /** 按 Run 档位计算单向锁存工具清单：T0/T1=[]、T2=2 工具、T3=3 工具。 */
 export function latchedToolsForTier(tier: RunTier): readonly string[] { return tier === 2 ? T2_TOOLS : tier === 3 ? T3_TOOLS : EMPTY_TOOLS; }
 
+export interface RunSnapshotOptions {
+  readonly cleanWorkspace?: boolean; readonly activeUnitHasDiff?: boolean; readonly humanAmendAuthorized?: boolean;
+  readonly backgroundWriters?: number; readonly remediationRounds?: number; readonly maxRemediationRounds?: number;
+  readonly duplicateGapDetected?: boolean; readonly lastAssessEpoch?: number | null;
+  readonly budget?: BudgetSnapshot; readonly invariantEvidence?: Partial<InvariantEvidence>;
+}
+/** 由 Run 与记录集构造 FSM 纯输入快照；调用方仅覆盖自身语义相关字段。 */
+export function buildRunSnapshot(run: RunRecord, requirements: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], overrides: RunSnapshotOptions = {}): RunSnapshot {
+  return {
+    runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch,
+    objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: overrides.humanAmendAuthorized ?? false,
+    activeUnitId: run.activeUnitId, activeUnitHasDiff: overrides.activeUnitHasDiff ?? false, cleanWorkspace: overrides.cleanWorkspace ?? true,
+    backgroundWriters: overrides.backgroundWriters ?? 0, pendingFirewallRollbacks: 0, pendingAmendments: 0,
+    unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds: overrides.remediationRounds ?? run.remediationRounds, maxRemediationRounds: overrides.maxRemediationRounds ?? 3,
+    lastAssessEpoch: overrides.lastAssessEpoch === undefined ? run.lastAssessEpoch : overrides.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict,
+    ...(overrides.duplicateGapDetected === undefined ? {} : { duplicateGapDetected: overrides.duplicateGapDetected }),
+    budget: overrides.budget ?? { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: Math.max(0, (Date.now() - run.startedAt) / 3_600_000) },
+    requirements, units, oracles,
+    invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: run.tier < 3, ...overrides.invariantEvidence },
+  };
+}
+/** 幂等将活跃 Run 置为 PAUSED 并落 transition 事件；`bestEffort` 为停机兜底模式（任意错误直写状态库）。 */
+export function pauseRunInStore(state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, reason: PauseReason, meta: Record<string, unknown> = {}, bestEffort = false): boolean {
+  if (!store) { if (reason !== 'CONTROL_PLANE_TAMPERED' && state.pauseReasons.has(runId)) return false; state.pauseReasons.set(runId, reason); return true; }
+  if (bestEffort) state.pauseReasons.set(runId, reason);
+  let transitioned = false;
+  try {
+    store.runInShortTx((tx) => {
+      const run = tx.getRun(runId);
+      if (!run || run.state === 'IDLE' || (run.state === 'PAUSED' && reason !== 'CONTROL_PLANE_TAMPERED')) return;
+      state.pauseReasons.set(runId, reason);
+      if (run.state === 'PAUSED') return;
+      const ev: RunEvent = run.state === 'SCOPING' ? { type: 'pause_scoping', reason } : run.state === 'VERIFYING' ? { type: 'breaker_or_redline', reason } : { type: 'pause_or_stop', reason };
+      const tr = transitionRun(buildRunSnapshot(run, tx.listRequirements(runId), tx.listUnits(runId), tx.listOracles(runId), { invariantEvidence: { attestationOk: false } }), ev);
+      if (!tr.ok) return;
+      tx.updateRunState(runId, tr.to, tr.outcome);
+      tx.appendEvent(runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason, pauseReason: reason, ...meta }));
+      transitioned = true;
+    });
+  } catch (err) {
+    if (!bestEffort && !(err instanceof ControlPlaneTamperedError) && (err as { code?: unknown } | null)?.code !== 'CONTROL_PLANE_TAMPERED') return false;
+    state.pauseReasons.set(runId, reason);
+    if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); db.prepare(`UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=?${bestEffort ? '' : " AND state!='IDLE'"}`).run(Date.now(), runId); } catch { /* latched */ } finally { db?.close(); } }
+    return true;
+  }
+  return transitioned;
+}
 /** HMR `'replacement'` 可保活的宿主内存状态容器；仅 `'removal'` 释放底层 SQLite 句柄。 */
 export class BerrycodeRuntimeState {
   readonly sessionToRun = new Map<string, SessionRunBinding>(); readonly childToRootSession = new Map<string, string>();
@@ -87,7 +134,6 @@ export class BerrycodeRuntimeState {
   /** 关闭并清空所有已打开的仓外 SQLite 句柄。 */
   disposeAllStores(): void { for (const s of new Set(this.stores.values())) { try { s.close(); } catch { /* closed */ } } this.stores.clear(); }
 }
-
 function registerById<T extends { readonly id: string }>(map: Map<string, T>, ext: T): () => void { map.set(ext.id, ext); return () => { if (map.get(ext.id) === ext) map.delete(ext.id); }; }
 
 /** Cordis `provide = ['berrycode']` 服务实现。 */
@@ -149,10 +195,10 @@ export class BerrycodeServiceImpl implements BerrycodeService {
     let provenReqs = 0;
     for (const cov of coverages) {
       const bound = liveOracles.filter((o) => o.reqIds.includes(cov.reqId));
-      const hasProvenBeh = bound.some((o) => (o.kind === 'unit' || o.kind === 'integration') && isOracleFresh(o));
-      if (cov.satisfied && doneUnits.some((u) => u.reqIds.includes(cov.reqId)) && bound.every(isOracleFresh) && (cov.pureDocOrConfig || hasProvenBeh)) provenReqs += 1;
+      const hasProvenBeh = bound.some((o) => (o.kind === 'unit' || o.kind === 'integration') && isOracleProvenAndFresh(o));
+      if (cov.satisfied && doneUnits.some((u) => u.reqIds.includes(cov.reqId)) && bound.every(isOracleProvenAndFresh) && (cov.pureDocOrConfig || hasProvenBeh)) provenReqs += 1;
     }
-    const staleOracles = liveOracles.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleFresh(o))).length;
+    const staleOracles = liveOracles.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleProvenAndFresh(o))).length;
     const assessDue = (run.tier >= 3 && run.unitsDoneSinceAssess >= 4) || staleOracles > 0;
     return Object.freeze({
       runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome,

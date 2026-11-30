@@ -100,7 +100,7 @@ describe('examples/run-open-source-mega-workspace-demo.mjs Large-Project Demo #2
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(90));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(90));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const subA = /Submodule A\s+:\s+(.+)/.exec(out)?.[1]?.trim();

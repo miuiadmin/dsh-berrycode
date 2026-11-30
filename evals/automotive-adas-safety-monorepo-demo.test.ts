@@ -74,7 +74,7 @@ describe('examples/run-automotive-adas-safety-monorepo-demo.mjs Large-Project De
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(125));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(125));
 
     const tempOrigin = /Temp Origin\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempSparse = /Temp Sparse\s+:\s+(.+)/.exec(out)?.[1]?.trim();

@@ -832,9 +832,15 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     fs.writeFileSync(subLib, 'TAMPERED\n', 'utf8');
     const res2 = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap2, forbiddenGlobs: [], allowedWriteGlobs: ['src/**'], lockedPaths: [] });
     expect(res2.ok).toBe(false);
+    // Wave 93 P0-1: 子模块控制面（.git/modules/<name>/config）现属摘要键——校验不过即在任何 reset 前失败关闭，
+    // 绝不把敌意 config 交给子模块 reset 执行；受害目录与子模块现场均保持不变。
+    expect(res2.controlPlaneTampered).toBe(true);
     expect(fs.readFileSync(victimSecret, 'utf8')).toBe('DO_NOT_DELETE');
-    expect(fs.readFileSync(subLib, 'utf8')).toBe('export const SUB = "v1";\n');
+    expect(fs.readFileSync(subLib, 'utf8')).toBe('TAMPERED\n');
+    // 手工复原测试现场（fail-closed 不再自动回滚），供 Case 3+ 继续验证常规回滚路径。
     gitSync(repo, ['config', '-f', path.join(modDir, 'config'), 'core.worktree', origWorktree]);
+    fs.writeFileSync(path.join(subPath, '.git'), `gitdir: ${modDir}\n`, 'utf8');
+    gitSync(subPath, ['reset', '--hard']);
 
     // Case 3 (W74-4): delete submodule dir completely (rm -rf vendor/sub) -> full restore
     const snap3 = await engine.capturePreDispatchSnapshot(repo, []);

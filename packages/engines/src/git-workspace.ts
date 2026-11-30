@@ -30,13 +30,15 @@ interface SnapshotMirror {
   readonly protectedStates: ReadonlyMap<string, FileSnap>;
   readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string>;
   readonly ignoredTruncated: boolean; readonly markers: ReadonlyMap<string, string>;
+  /** P1-6：被 HEAVY_IGNORED_DIRS 剪枝的目录仅存 (dev,ino,mtime,ctime) 指纹——增删/改名会 bump 目录 mtime，无需下钻。 */
+  readonly heavyDirs: ReadonlyMap<string, string>;
 }
 
 const DEFAULT_MAX_MIRROR_BYTES = 10 * 1024 * 1024;
 // W90：pre-dispatch HEAD blob 镜像（按仓根，硬预算 8MB）——`.git/index.lock` 被并发写者持有时 `git checkout --` 无法写索引，
 // 回滚必须能免索引地按 blob 原子复原；无镜像时保持既有 checkout 路径不变。
 const HEAD_BLOB_CACHE_MAX_BYTES = 8 * 1024 * 1024;
-const HEAD_BLOB_MIRRORS = new Map<string, ReadonlyMap<string, { readonly oid: string; readonly blob: Buffer | null }>>();
+const HEAD_BLOB_MIRRORS = new Map<string, { readonly headOid: string | null; readonly entries: ReadonlyMap<string, { readonly oid: string; readonly blob: Buffer | null }> }>();
 // W90-perf：单进程 `git cat-file --batch` 流式读取（替代逐文件 spawn，300 文件仓 ~3.3s → ~30ms）；累计 stdout 超预算即杀进程，已完整解析的条目保留。
 const readHeadBlobsBatch = (repoRoot: string, oids: readonly string[], budget: number): Promise<Map<string, Buffer>> => new Promise((res) => {
   const child = spawn('git', [...HARDENED_PREFIX, 'cat-file', '--batch'], { cwd: repoRoot, env: sanitizeChildEnv(), stdio: ['pipe', 'pipe', 'ignore'] });
@@ -60,23 +62,25 @@ const readHeadBlobsBatch = (repoRoot: string, oids: readonly string[], budget: n
 // W90：后台预热（不阻塞 O(dirty) 主路径、绝不同步等待）；失败按缓存未命中处理，回滚改走按需 blob 读取。
 const HEAD_BLOB_SEEDING = new Set<string>();
 const HEAD_BLOB_BUILDING = new Set<string>();
-function scheduleHeadBlobSeed(repoRoot: string): void {
-  if (HEAD_BLOB_MIRRORS.has(repoRoot) || HEAD_BLOB_SEEDING.has(repoRoot)) return;
+function scheduleHeadBlobSeed(repoRoot: string, headOid: string | null): void {
+  const cached = HEAD_BLOB_MIRRORS.get(repoRoot);
+  if (cached && cached.headOid === headOid) return;
+  if (cached) HEAD_BLOB_MIRRORS.delete(repoRoot);
+  if (HEAD_BLOB_SEEDING.has(repoRoot)) return;
   HEAD_BLOB_SEEDING.add(repoRoot);
-  setImmediate(() => { void indexHeadBlobMirror(repoRoot).catch(() => { /* ignore */ }).finally(() => HEAD_BLOB_SEEDING.delete(repoRoot)); });
+  setImmediate(() => { void indexHeadBlobMirror(repoRoot, headOid).catch(() => { /* ignore */ }).finally(() => HEAD_BLOB_SEEDING.delete(repoRoot)); });
 }
-const readHeadBlob = (repoRoot: string, oid: string): Promise<Buffer | null> => new Promise((res) => { execFile('git', [...HARDENED_PREFIX, 'cat-file', 'blob', oid], { cwd: repoRoot, env: sanitizeChildEnv(), timeout: 15_000, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' }, (err, out) => res(err ? null : out)); });
-async function indexHeadBlobMirror(repoRoot: string): Promise<void> {
-  if (HEAD_BLOB_MIRRORS.has(repoRoot) || HEAD_BLOB_BUILDING.has(repoRoot)) return;
+async function indexHeadBlobMirror(repoRoot: string, headOid: string | null): Promise<void> {
+  if (HEAD_BLOB_BUILDING.has(repoRoot)) return;
   HEAD_BLOB_BUILDING.add(repoRoot);
   try {
   const ls = await execHardenedGit(repoRoot, ['ls-tree', '-r', '-z', '--full-tree', 'HEAD']); if (ls.exitCode !== 0) return;
   const entries: { readonly oid: string; readonly rel: string }[] = [];
-  for (const raw of ls.stdout.split('\0')) { const m = /^100(?:644|755) blob ([0-9a-f]{40,64})\t(.+)$/.exec(raw); if (m?.[1] && m[2]) entries.push({ oid: m[1], rel: normalizePosixPath(m[2]) }); }
+  for (const raw of ls.stdout.split('\0')) { const m = /^100(?:644|755) blob ([0-9a-f]{40,64})\t([^\0]+)$/.exec(raw); if (m?.[1] && m[2]) entries.push({ oid: m[1], rel: normalizePosixPath(m[2]) }); }
   const blobs = await readHeadBlobsBatch(repoRoot, [...new Set(entries.map((e) => e.oid))], HEAD_BLOB_CACHE_MAX_BYTES);
   const mirror = new Map<string, { readonly oid: string; readonly blob: Buffer | null }>(); let total = 0;
   for (const e of entries) { const blob = blobs.get(e.oid) ?? null; if (blob === null) { mirror.set(e.rel, { oid: e.oid, blob: null }); continue; } if (total + blob.length > HEAD_BLOB_CACHE_MAX_BYTES) break; total += blob.length; mirror.set(e.rel, { oid: e.oid, blob }); }
-  HEAD_BLOB_MIRRORS.set(repoRoot, mirror);
+  HEAD_BLOB_MIRRORS.set(repoRoot, { headOid, entries: mirror });
   if (HEAD_BLOB_MIRRORS.size > 32) HEAD_BLOB_MIRRORS.delete(HEAD_BLOB_MIRRORS.keys().next().value as string);
   } finally { HEAD_BLOB_BUILDING.delete(repoRoot); }
 }
@@ -85,7 +89,7 @@ const HEAD_GITLINKS_CACHE = new Map<string, ReadonlyMap<string, string>>();
 const SUBMOD_PATH_CACHE = new Map<string, ReadonlyMap<string, string>>();
 const HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 const ALLOWED_ENV = new Set(['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'TERM', 'TZ', 'NODE_ENV', 'CI', 'DSH_HOME']);
-const DENIED_ENV_RE = /(?:_TOKEN|_KEY|_SECRET|_PASSWORD)$|^(?:AWS_|OPENAI_|ANTHROPIC_|DEEPSEEK_|DYLD_|GIT_EXTERNAL_DIFF$|GIT_CONFIG_PARAMETERS$|GIT_CONFIG_COUNT$|GIT_DIR$|GIT_WORK_TREE$|GIT_INDEX_FILE$|LD_PRELOAD$)/i;
+const DENIED_ENV_RE = /(?:_TOKEN|_KEY|_SECRET|_PASSWORD)$|^(?:AWS_|OPENAI_|ANTHROPIC_|DEEPSEEK_|GIT_|SSH_|DYLD_|LD_)/i;
 const HARDENED_PREFIX = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'diff.external=', '-c', 'core.quotepath=false'] as const;
 const DIFF_SUBCMDS = new Set(['diff', 'show', 'log']);
 const GLOBAL_VAL_FLAGS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
@@ -123,7 +127,9 @@ function markerBaseline(gitDir: string): Map<string, string> {
 export function sanitizeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(env)) {
-    if (v !== undefined && !DENIED_ENV_RE.test(k) && (ALLOWED_ENV.has(k) || k.startsWith('LC_'))) clean[k] = v;
+    if (v === undefined || DENIED_ENV_RE.test(k) || !(ALLOWED_ENV.has(k) || k.startsWith('LC_'))) continue;
+    // P2-12：PATH 只保留绝对目录，杜绝仓库内相对目录（. / ./node_modules/.bin）里的 `git` 垫片抢先被执行。
+    clean[k] = k === 'PATH' ? v.split(path.delimiter).filter((d) => d && path.isAbsolute(d)).join(path.delimiter) : v;
   }
   return clean;
 }
@@ -263,7 +269,7 @@ export function inspectGitHead(repoRoot: string, h?: ReturnType<typeof createHas
  * `[branch]` / `[user]` 等噪声不应把只读派发判成 CONTROL_PLANE_TAMPERED；而 hooksPath/fsmonitor/filter/include/
  * credential/remote url 等可改变执行链或凭据流向的键仍然纳入摘要。
  */
-const SECURITY_CONFIG_KEY_RE = /^(?:core\.(?:hookspath|fsmonitor|excludesfile|attributesfile|worktree|sshcommand|gitproxy|askpass|splitindex|repositoryformatversion|bare)|extensions\.(?:worktreeconfig|preciousobjects|objectformat|refstorage|compatobjectformat)|filter\..*|credential\..*|include(?:if)?\..*|url\..*|http\..*|safe\.directory|protocol\..*|submodule\..*\.(?:url|update|path)|remote\..*\.(?:url|pushurl|proxy|promisor|partialclonefilter)|alias\..*|diff\..*\.command|diff\.external|pager\..*|sequence\.editor|gpg\..*|commit\.gpgsign|tag\.gpgsign)$/i;
+const SECURITY_CONFIG_KEY_RE = /^(?:core\.(?:hookspath|fsmonitor|excludesfile|attributesfile|worktree|sshcommand|gitproxy|askpass|splitindex|repositoryformatversion|bare|autocrlf|eol|safecrlf|symlinks|filemode|ignorecase|sparsecheckout|sparsecheckoutcone)|extensions\.(?:worktreeconfig|preciousobjects|objectformat|refstorage|compatobjectformat)|filter\..*|credential\..*|include(?:if)?\..*|url\..*|http\..*|safe\.directory|protocol\..*|submodule\..*\.(?:url|update|path)|remote\..*\.(?:url|pushurl|proxy|promisor|partialclonefilter)|alias\..*|diff\..*\.command|diff\.external|pager\..*|sequence\.editor|gpg\..*|commit\.gpgsign|tag\.gpgsign)$/i;
 function canonicalSecurityConfig(raw: Buffer): string {
   const out: string[] = []; let section = '';
   for (const rawLine of raw.toString('utf8').split(/\r?\n/)) {
@@ -284,6 +290,8 @@ function securityConfigFromGit(stdout: string): string {
 }
 /** W87-04：config 安全视图 / 对象库缓存健康判定按 (path,mtime,size) 签名记忆化——未变更控制面不再每次派发重复 spawn git（稳态 <3ms）。 */
 const CONFIG_VIEW_CACHE = new Map<string, { readonly sig: string; readonly cfg: string; readonly wt: string | null; readonly targets: readonly string[] }>();
+/** P0-2：用户/系统级 git config（filter.* 驱动 rollback 的 checkout/reset）同样纳入摘要；按文件签名缓存，稳态零 spawn。 */
+const GLOBAL_CONFIG_CACHE = new Map<string, { readonly sig: string; readonly view: string; readonly targets: readonly string[] }>();
 const CACHE_HEALTH_CACHE = new Map<string, { readonly sig: string; readonly ok: boolean }>();
 const fileSig = (fp: string): string => { try { const st = fs.lstatSync(fp); return `${st.mtimeMs}:${st.size}:${st.ctimeMs}`; } catch { return 'absent'; } };
 const sigOf = (paths: readonly string[]): string => paths.map((p) => `${p}=${fileSig(p)}`).join('|');
@@ -315,6 +323,20 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
   }
   h.update('CONFIG\0').update(view.cfg).update('\0');
   if (view.wt !== null) h.update('WT_CONFIG\0').update(view.wt).update('\0');
+  // P0-2：用户/系统级 config 未进摘要时，改写 $HOME/.gitconfig 的 filter.*（LFS 仓已带 filter 属性）可在 rollback 的
+  // checkout/reset 中执行任意命令。以 git 解析器 --includes 视图纳入摘要，按配置文件签名缓存，稳态零 spawn。
+  const gHome = process.env.HOME ?? '/', gPaths = [path.join(gHome, '.gitconfig'), path.join(process.env.XDG_CONFIG_HOME ?? path.join(gHome, '.config'), 'git', 'config'), '/etc/gitconfig'], gk = `global:${gHome}`;
+  let gview = GLOBAL_CONFIG_CACHE.get(gk);
+  if (gview && gview.sig !== sigOf([...gPaths, ...gview.targets])) gview = undefined;
+  if (!gview) {
+    const gl = await execHardenedGit(repoRoot, ['config', '--global', '--list', '--null', '--includes'], { timeoutMs: 300 });
+    const sy = await execHardenedGit(repoRoot, ['config', '--system', '--list', '--null', '--includes'], { timeoutMs: 300 });
+    const gtxt = gl.exitCode === 0 ? securityConfigFromGit(gl.stdout) : '', stxt = sy.exitCode === 0 ? securityConfigFromGit(sy.stdout) : '';
+    const targets = [...includeTargetsOf(gtxt, gHome), ...includeTargetsOf(stxt, '/')];
+    gview = { sig: sigOf([...gPaths, ...targets]), view: `${gtxt}\n--system--\n${stxt}`, targets };
+    evictOldest(GLOBAL_CONFIG_CACHE); GLOBAL_CONFIG_CACHE.set(gk, gview);
+  }
+  h.update('GLOBAL_CONFIG\0').update(gview.view).update('\0');
   // W88-02 / W89-F2：include 目标原始字节递归入摘要，但按 W87-02 有界行走纪律约束：realpath 去重（环/菱形收敛）+
   // 全局节点数/字节预算 + 单文件 fanout 上限，超出即失败关闭（ok:false）；符号链接目标同时哈希链接串与 referent 内容，
   // referent 篡改（core.hooksPath /safe->/evil）翻转摘要。config-list 超时回退到内容盲视图时 include 篡改仍可见。
@@ -337,6 +359,24 @@ export async function verifyGitControlPlane(repoRoot: string): Promise<GitContro
   };
   for (const t of view.targets) hashInc(t, 0);
   if (inc.trunc) return { ok: false, detail: 'include walk truncated (fail-closed): exceeded 512-node / 8MB-byte / 32-fanout budget' };
+  // P0-1：rollback 会在 `<commonDir>/modules/<name>` 内执行 reset --hard/clean，但该子模块控制面此前从不入摘要——写入
+  // `[filter] smudge` + info/attributes 即可 RCE。此处只对安全键视图 + include 目标原始字节 + info/attributes 取哈希
+  // （core.worktree 等无害键不误报），任何注入都翻转摘要并在 reset 前失败关闭。
+  const subRoot = path.join(commonDir, 'modules');
+  if (fs.existsSync(subRoot)) {
+    let subVisited = 0;
+    const walkSub = (dir: string, tag: string, depth: number): void => {
+      if (subVisited >= 256 || depth > 8) { h.update('SUBMOD_TRUNC\0'); return; }
+      let ents: fs.Dirent[]; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      subVisited += 1;
+      if (ents.some((e) => e.isFile() && e.name === 'HEAD')) {
+        try { const sv = canonicalSecurityConfig(fs.readFileSync(path.join(dir, 'config'))); h.update(`SUBMOD_CFG:${tag}\0`).update(sv).update('\0'); for (const t of includeTargetsOf(sv, dir).slice(0, 32)) hashOpt(`SUBMOD_INC:${tag}:${t}`, t); } catch { h.update(`SUBMOD_CFG:${tag}\0<absent>\0`); }
+        hashOpt(`SUBMOD_ATTR:${tag}`, path.join(dir, 'info', 'attributes'));
+      }
+      for (const e of ents) if (e.isDirectory() && !e.isSymbolicLink() && !['objects', 'refs', 'logs', 'hooks', 'info', 'worktrees', 'branches'].includes(e.name)) walkSub(path.join(dir, e.name), tag ? `${tag}/${e.name}` : e.name, depth + 1);
+    };
+    walkSub(subRoot, '', 0);
+  }
   for (const [k, fp] of [['WORKTREE_CONFIG', path.join(gitDir, 'config.worktree')], ['COMMONDIR', cf], ['EXCLUDE', path.join(commonDir, 'info', 'exclude')], ['ATTRS', path.join(commonDir, 'info', 'attributes')], ['SPARSE_CHECKOUT', path.join(gitDir, 'info', 'sparse-checkout')], ...(gitDir !== commonDir ? [['COMMON_SPARSE_CHECKOUT', path.join(commonDir, 'info', 'sparse-checkout')] as const] : []), ['ALTERNATES', path.join(commonDir, 'objects', 'info', 'alternates')]] as const) hashOpt(k, fp);
   // W86-01/02：对象库缓存（commit-graph/midx，含 split/incremental 链目录）不做原始字节相等哈希——合法 gc/expire 重写会误报。
   // 健康判定：git 2.54 verify 校验 checksum + 结构 + 根树 OID↔对象一致性，graft/损坏 → BAD（失败关闭），合法重写保持 OK；脏枚举另以 core.commitGraph=false 免疫 graft。
@@ -384,7 +424,7 @@ export async function unbornStagedDiff(repoRoot: string): Promise<string> {
     if (!bounded) break;
     const ls = await execHardenedGit(repoRoot, ['ls-tree', '-r', '-z', r]);
     if (ls.exitCode !== 0) { bounded = false; break; }
-    for (const rec of ls.stdout.split('\0')) { const m = /^\d{6} blob ([0-9a-f]{40,64})\t(.+)$/.exec(rec); if (!m) continue; if (++entries > 200_000) { bounded = false; break; } base.set(normalizePosixPath(m[2]!), m[1]!); }
+    for (const rec of ls.stdout.split('\0')) { const m = /^\d{6} blob ([0-9a-f]{40,64})\t([^\0]+)$/.exec(rec); if (!m) continue; if (++entries > 200_000) { bounded = false; break; } base.set(normalizePosixPath(m[2]!), m[1]!); }
   }
   if (!bounded) return cached.stdout;
   const out: string[] = [];
@@ -427,7 +467,7 @@ async function resolveHeadGitlinks(realRoot: string): Promise<ReadonlyMap<string
   return gitlinks;
 }
 /** 零写 .git/objects 枚举当前脏路径（status --porcelain=v2 -z --ignored=matching）。 */
-async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: readonly DirtyPathEntry[]; readonly gitlinks: ReadonlySet<string>; readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string>; readonly ignoredTruncated: boolean }> {
+async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: readonly DirtyPathEntry[]; readonly gitlinks: ReadonlySet<string>; readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string>; readonly ignoredTruncated: boolean; readonly heavyDirs: ReadonlyMap<string, string> }> {
   const realRoot = realAbs(repoRoot);
   let [res, gitlinks] = await Promise.all([execHardenedGit(repoRoot, ['-c', 'core.commitGraph=false', '-c', 'core.multiPackIndex=false', '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none']), resolveHeadGitlinks(realRoot)]);
   const fallback = res.exitCode !== 0;
@@ -435,12 +475,13 @@ async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: re
   if (res.exitCode !== 0) throw new Error(`git status failed (${res.exitCode}): ${res.stderr.trim()}`);
   const afterSpace = (s: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = s.indexOf(' ', p + 1); if (p === -1) return null; } return s.slice(p + 1); };
   const tokens = res.stdout.split('\0'), out: DirtyPathEntry[] = [], indexEntries = new Map<string, string>(), renames = new Map<string, string>();
-  const ignoredWalk = { files: 0, sec: 0, truncated: false };
-  const walkIgnored = (relDir: string): void => { if (ignoredWalk.truncated) return; try { const entries = fs.readdirSync(path.join(repoRoot, relDir), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)); for (const e of entries) { if (ignoredWalk.truncated) return; if (HEAVY_IGNORED_DIRS.has(e.name)) continue; const rel = `${relDir}${e.name}`; if (e.isDirectory()) { walkIgnored(`${rel}/`); continue; } const sec = SECURITY_IGNORED_RE.test(rel); if (sec) { if (ignoredWalk.sec >= MAX_SECURITY_IGNORED_FILES) { ignoredWalk.truncated = true; return; } ignoredWalk.sec += 1; } else { if (ignoredWalk.files >= MAX_IGNORED_WALK_FILES) continue; ignoredWalk.files += 1; } out.push({ path: rel, untracked: true, status: '!' }); } } catch { /* ignore */ } };
+  const ignoredWalk = { files: 0, sec: 0, truncated: false }, heavyDirs = new Map<string, string>();
+  const snapHeavy = (rel: string): void => { const key = normalizePosixPath(rel.replace(/\/$/, '')); try { const st = fs.lstatSync(path.join(repoRoot, key)); heavyDirs.set(key, `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}`); } catch { /* absent */ } };
+  const walkIgnored = (relDir: string): void => { if (ignoredWalk.truncated) return; try { const entries = fs.readdirSync(path.join(repoRoot, relDir), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)); for (const e of entries) { if (ignoredWalk.truncated) return; if (HEAVY_IGNORED_DIRS.has(e.name)) { if (e.name !== '.git') snapHeavy(`${relDir}${e.name}`); continue; } const rel = `${relDir}${e.name}`; if (e.isDirectory()) { walkIgnored(`${rel}/`); continue; } const sec = SECURITY_IGNORED_RE.test(rel); if (sec) { if (ignoredWalk.sec >= MAX_SECURITY_IGNORED_FILES) { ignoredWalk.truncated = true; return; } ignoredWalk.sec += 1; } else { if (ignoredWalk.files >= MAX_IGNORED_WALK_FILES) { ignoredWalk.truncated = true; return; } ignoredWalk.files += 1; } out.push({ path: rel, untracked: true, status: '!' }); } } catch { /* ignore */ } };
   for (let i = 0; i < tokens.length; i += 1) {
     const rec = tokens[i]; if (!rec) continue;
     if (rec.startsWith('? ')) out.push({ path: rec.slice(2), untracked: true, status: '?' });
-    else if (rec.startsWith('! ')) { const p = rec.slice(2); if (!IGNORED_CACHE_RE.test(p) && !p.split('/').some((s) => s && HEAVY_IGNORED_DIRS.has(s))) { if (p.endsWith('/')) walkIgnored(p); else out.push({ path: p, untracked: true, status: '!' }); } }
+    else if (rec.startsWith('! ')) { const p = rec.slice(2), heavy = p.split('/').some((s) => s && HEAVY_IGNORED_DIRS.has(s)); if (heavy) { if (!p.startsWith('.git/')) snapHeavy(p); } else if (!IGNORED_CACHE_RE.test(p)) { if (p.endsWith('/')) walkIgnored(p); else out.push({ path: p, untracked: true, status: '!' }); } }
     else if (rec.startsWith('1 ')) { const p = afterSpace(rec, 8); if (p !== null) { const st = rec.slice(2, 4); out.push({ path: p, untracked: false, status: st }); if (st[0] !== '.') { const f = rec.split(' '); indexEntries.set(normalizePosixPath(p), `${f[4]},${f[7]}`); } } }
     else if (rec.startsWith('2 ')) { const dest = afterSpace(rec, 9), orig = tokens[++i]; if (dest !== null) { const st = rec.slice(2, 4); out.push({ path: dest, untracked: false, status: st }); if (st[0] !== '.') { const f = rec.split(' '); indexEntries.set(normalizePosixPath(dest), `${f[4]},${f[7]}`); } if (orig && orig !== dest) { out.push({ path: orig, untracked: false, status: 'R_ORIG' }); if (st[0] === 'R') { const oNorm = normalizePosixPath(orig); indexEntries.set(oNorm, '000000,0000000000000000000000000000000000000000'); renames.set(oNorm, normalizePosixPath(dest)); } } } }
     else if (rec.startsWith('u ')) { const p = afterSpace(rec, 10); if (p !== null) out.push({ path: p, untracked: false, status: rec.slice(2, 4) }); }
@@ -463,7 +504,7 @@ async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: re
       if (dirty) out.push({ path: sp, untracked: false, status: '.M' });
     }
   }
-  return { dirty: out, gitlinks: new Set(gitlinks.keys()), indexEntries, renames, ignoredTruncated: ignoredWalk.truncated };
+  return { dirty: out, gitlinks: new Set(gitlinks.keys()), indexEntries, renames, ignoredTruncated: ignoredWalk.truncated, heavyDirs };
 }
 export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPathEntry[]> { return (await listDirtyInternal(repoRoot)).dirty; }
 const toRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
@@ -498,9 +539,9 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       if (hashContent && e.status === '!') { try { const st = fs.lstatSync(path.join(realRoot, rel)); if (!st.isFile()) hashContent = false; else if (securityIgnored) { if (secBytes + st.size > MAX_IGNORED_WALK_BYTES) { hashContent = false; ignoredTruncated = true; } else secBytes += st.size; } else if (ignoredBytes + st.size > MAX_IGNORED_WALK_BYTES) hashContent = false; else ignoredBytes += st.size; } catch { /* absent */ } }
       if (!dirty.has(rel) || !e.untracked) dirty.set(rel, { entry: { ...e, path: rel }, snap: this.snapFile(realRoot, rel, true, hashContent) });
     }
-    scheduleHeadBlobSeed(realRoot);
     const mirrorId = randomUUID(), headInfo = inspectGitHead(realRoot);
-    this.mirrors.set(mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries, renames: preInfo.renames, ignoredTruncated, markers: headInfo.ok ? markerBaseline(headInfo.gitDir) : new Map() });
+    scheduleHeadBlobSeed(realRoot, headInfo.ok ? headInfo.headOid : null);
+    this.mirrors.set(mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries, renames: preInfo.renames, ignoredTruncated, heavyDirs: preInfo.heavyDirs, markers: headInfo.ok ? markerBaseline(headInfo.gitDir) : new Map() });
     if (this.mirrors.size > MAX_STORED_MIRRORS) { const first = this.mirrors.keys().next().value; if (first) this.mirrors.delete(first); }
     return { repoRoot: realRoot, capturedAt: Date.now(), controlPlaneDigest: cp.digest, dirtyPaths: [...dirty.keys()], protectedPaths: [...protectedStates.keys()], mirrorId };
   }
@@ -514,23 +555,26 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const postHead = inspectGitHead(realRoot), postMarkers = postHead.ok ? markerBaseline(postHead.gitDir) : new Map<string, string>();
     const appeared = [...postMarkers.keys()].filter((k) => !mirror.markers.has(k));
     if (appeared.length > 0) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: true, violationCode: 'CONTROL_PLANE_TAMPERED', detail: `Git control-plane digest changed during dispatch: merge-state markers appeared mid-dispatch (${appeared.join(', ')})` };
-    const { dirty: postList, gitlinks: headGitlinks, indexEntries: postIdx, renames: postRenames, ignoredTruncated: postTruncated } = await listDirtyInternal(realRoot), postDirty = new Map<string, DirtyPathEntry>(), changed = new Set<string>();
+    const { dirty: postList, gitlinks: headGitlinks, indexEntries: postIdx, renames: postRenames, ignoredTruncated: postTruncated, heavyDirs: postHeavy } = await listDirtyInternal(realRoot), postDirty = new Map<string, DirtyPathEntry>(), changed = new Set<string>();
     // W87-02：安全敏感忽略文件枚举/哈希超出硬预算（5,000 文件 / 32MB）→ 截断标记失败关闭，绝不无界行走或放行未哈希内容。
     if (mirror.ignoredTruncated || postTruncated) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: `security-ignored walk truncated (fail-closed): exceeded ${MAX_SECURITY_IGNORED_FILES}-file / ${MAX_IGNORED_WALK_BYTES}-byte budget` };
     for (const e of postList) { const rel = toRel(realRoot, e.path); if (!postDirty.has(rel) || !e.untracked) postDirty.set(rel, { ...e, path: rel }); }
     for (const [rel, e] of postDirty) {
       const pre = mirror.dirty.get(rel); if (!pre) { changed.add(rel); continue; }
       const cur = this.snapFile(realRoot, rel, false, !pre.snap.skippedTooLarge);
-      if (pre.entry.status !== e.status || mirror.indexEntries.get(rel) !== postIdx.get(rel) || pre.snap.existed !== cur.existed || pre.snap.linkTarget !== cur.linkTarget || pre.snap.sha256 !== cur.sha256 || (pre.snap.skippedTooLarge && (pre.snap.size !== cur.size || pre.snap.mtimeMs !== cur.mtimeMs))) changed.add(rel);
+      if (pre.entry.status !== e.status || mirror.indexEntries.get(rel) !== postIdx.get(rel) || pre.snap.existed !== cur.existed || pre.snap.linkTarget !== cur.linkTarget || pre.snap.sha256 !== cur.sha256 || (pre.snap.isFile && cur.isFile && (pre.snap.mode & 0o7777) !== (cur.mode & 0o7777)) || (pre.snap.skippedTooLarge && (pre.snap.size !== cur.size || pre.snap.mtimeMs !== cur.mtimeMs || pre.snap.ctimeMs !== cur.ctimeMs))) changed.add(rel);
     }
     for (const rel of mirror.dirty.keys()) if (!postDirty.has(rel)) changed.add(rel);
+    // P1-6：剪枝目录（node_modules/.cache 等）内的写入此前完全不可见；目录指纹变化即失败关闭（不做破坏性自动回滚）。
+    const heavyChanged = [...new Set([...mirror.heavyDirs.keys(), ...postHeavy.keys()])].filter((k) => mirror.heavyDirs.get(k) !== postHeavy.get(k));
+    if (heavyChanged.length > 0) return { ok: false, changedPaths: [...changed].sort(), rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: `H1_HEAVY_IGNORED_DIR changed mid-dispatch (fail-closed, no auto-rollback): ${heavyChanged.join(', ')}` };
     const protectedInodes = new Map<string, string>(), hardlinks: { readonly path: string; readonly nlink: number }[] = [], protectedSet = new Set([...mirror.protectedStates.keys(), ...input.lockedPaths.map((p) => toRel(realRoot, p))]);
     for (const rel of protectedSet) {
       const pre = mirror.protectedStates.get(rel), cur = this.snapFile(realRoot, rel, false);
       if (cur.existed && cur.isFile) { if (cur.ino) protectedInodes.set(`${cur.dev}:${cur.ino}`, rel); if (cur.nlink !== 1) { hardlinks.push({ path: `${realRoot}/${rel}`, nlink: cur.nlink }); changed.add(rel); } }
-      if (pre && (pre.existed !== cur.existed || pre.dev !== cur.dev || pre.ino !== cur.ino || pre.sha256 !== cur.sha256 || pre.linkTarget !== cur.linkTarget || (pre.skippedTooLarge && (pre.size !== cur.size || pre.mtimeMs !== cur.mtimeMs)))) changed.add(rel);
+      if (pre && (pre.existed !== cur.existed || pre.dev !== cur.dev || pre.ino !== cur.ino || pre.sha256 !== cur.sha256 || pre.linkTarget !== cur.linkTarget || (pre.isFile && cur.isFile && (pre.mode & 0o7777) !== (cur.mode & 0o7777)) || (pre.skippedTooLarge && (pre.size !== cur.size || pre.mtimeMs !== cur.mtimeMs || pre.ctimeMs !== cur.ctimeMs)))) changed.add(rel);
     }
-    const unauthorized = new Set<string>(), details: string[] = [];
+    const unauthorized = new Set<string>(), details: string[] = [], protectedArr = [...protectedSet];
     for (const rel of changed) {
       const safe = resolveSafePath(realRoot, rel);
       if (!safe.insideRepo) { unauthorized.add(rel); details.push(`R2_ESCAPE(${rel} -> ${safe.resolvedPath})`); continue; }
@@ -538,7 +582,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       const literalPath = path.join(realRoot, rel);
       try {
         const st = fs.lstatSync(literalPath);
-        if (!st.isDirectory() && [...protectedSet].some((p) => p.startsWith(`${rel}/`))) { unauthorized.add(rel); details.push(`${st.isSymbolicLink() ? 'R2_SYMLINK_ANCESTOR' : 'R2_NONDIR_ANCESTOR'}(${rel})`); continue; }
+        if (!st.isDirectory() && protectedArr.some((p) => p.startsWith(`${rel}/`))) { unauthorized.add(rel); details.push(`${st.isSymbolicLink() ? 'R2_SYMLINK_ANCESTOR' : 'R2_NONDIR_ANCESTOR'}(${rel})`); continue; }
         const aliasTarget = st.isFile() && st.nlink > 1 ? protectedInodes.get(`${st.dev}:${st.ino}`) : undefined;
         if (aliasTarget && aliasTarget !== rel) { hardlinks.push({ path: safe.resolvedPath, nlink: st.nlink }); unauthorized.add(rel); details.push(`R4_HARDLINK_ALIAS(${rel} -> ${aliasTarget})`); continue; }
       } catch { /* 已删除文件交由 evaluateWrite 判定 */ }
@@ -561,9 +605,15 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     // W87-01 / W89-F1：UU 失败关闭保留只认「基线（捕获时）已在场」的 merge/rebase/cherry-pick/revert/stash-pop 现场；
     // 派发期间伪造的标记不在基线（且已触发 CONTROL_PLANE_TAMPERED），不能启用保留门。纯 plumbing 伪造未合并态照常回滚。
     const mergeState = mirror.markers.size > 0;
-    const headMirror = HEAD_BLOB_MIRRORS.get(realRoot);
-    const idxLock = (): boolean => { try { const h = inspectGitHead(realRoot); if (h.ok && fs.existsSync(path.join(h.gitDir, 'index.lock'))) return true; } catch { /* fall through */ } try { return fs.existsSync(path.join(realRoot, '.git', 'index.lock')); } catch { return false; } };
-    const execRetry = async (args: readonly string[]): Promise<ExecGitResult> => { let r = await execHardenedGit(realRoot, args); for (let i = 1; i <= 5 && r.exitCode !== 0 && /index\.lock/i.test(r.stderr); i += 1) { await new Promise((res) => setTimeout(res, i * 30)); r = await execHardenedGit(realRoot, args); } return r; };
+    // W92-P1-1：仅 sequencer 类基线（sequencer/rebase-merge/rebase-apply）能在捕获后合法产生「新」冲突（rebase 推进到下一提交）；
+    // MERGE_HEAD/AUTO_MERGE/CHERRY_PICK_HEAD/REVERT_HEAD-only 基线的 UU 集只能缩小（解决），故「捕获时干净、派发后新出现」的 UU 必为 plumbing 伪造 → 照常回滚，杜绝洗白。
+    const sequencerBaseline = ['sequencer', 'rebase-merge', 'rebase-apply'].some((k) => mirror.markers.has(k));
+    const headMirror = HEAD_BLOB_MIRRORS.get(realRoot)?.entries;
+    let idxLocked: boolean | null = null;
+    const computeIdxLock = (): boolean => { try { const h = inspectGitHead(realRoot); if (h.ok && fs.existsSync(path.join(h.gitDir, 'index.lock'))) return true; } catch { /* fall through */ } try { return fs.existsSync(path.join(realRoot, '.git', 'index.lock')); } catch { return false; } };
+    const idxLock = (): boolean => (idxLocked ??= computeIdxLock());
+    let retryBudget = 8;
+    const execRetry = async (args: readonly string[]): Promise<ExecGitResult> => { let r = await execHardenedGit(realRoot, args); for (let i = 1; i <= 5 && retryBudget > 0 && r.exitCode !== 0 && /index\.lock/i.test(r.stderr); i += 1) { retryBudget -= 1; await new Promise((res) => setTimeout(res, i * 30)); r = await execHardenedGit(realRoot, args); } return r; };
     const restoreIdx = async (rel: string, preIdx: string | undefined, curIdx: string | undefined, staged: boolean): Promise<boolean> => {
       if (preIdx === curIdx && (!staged || preIdx !== undefined)) return true;
       if (preIdx === undefined) return (await execRetry(['--literal-pathspecs', 'reset', 'HEAD', '--', rel])).exitCode === 0;
@@ -581,16 +631,20 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     for (const rel of ordered) {
       if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
       const preSt = mirror.dirty.get(rel)?.entry.status ?? '', postSt = postDirty.get(rel)?.status ?? '';
-      if (mergeState && (UNMERGED_STATUS_RE.test(preSt) || UNMERGED_STATUS_RE.test(postSt))) { preserved.push(rel); continue; }
+      if (mergeState && (UNMERGED_STATUS_RE.test(preSt) || (sequencerBaseline && UNMERGED_STATUS_RE.test(postSt)))) { preserved.push(rel); continue; }
       let ok = true;
       try {
         const fullPath = path.join(realRoot, rel), post = postDirty.get(rel), preDirty = mirror.dirty.get(rel)?.snap, preProt = mirror.protectedStates.get(rel), staged = Boolean(post && !post.untracked && post.status[0] !== '.');
         const restoreSnap = preDirty?.existed && (preDirty.bytes !== null || preDirty.linkTarget !== null) ? preDirty : (preProt?.existed && (preProt.bytes !== null || preProt.linkTarget !== null) && !mirror.dirty.has(rel) ? preProt : null);
-        if (post?.untracked && !mirror.dirty.has(rel) && !postIdx.has(rel)) { if (!clearSymAnc(rel, false)) fs.rmSync(fullPath, { recursive: true, force: true }); }
+        if (post?.untracked && !mirror.dirty.has(rel) && !postIdx.has(rel)) { if (clearSymAnc(rel, false)) ok = false; else fs.rmSync(fullPath, { recursive: true, force: true }); }
         else if (restoreSnap) {
           if (!(await restoreIdx(rel, mirror.indexEntries.get(rel), postIdx.get(rel), staged))) ok = false;
           clearSymAnc(rel, true);
           if (restoreSnap.linkTarget !== null) { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(path.dirname(fullPath), { recursive: true }); fs.symlinkSync(restoreSnap.linkTarget, fullPath); } else atomicWrite(fullPath, restoreSnap.bytes as Buffer, restoreSnap.mode);
+        } else if (preDirty?.skippedTooLarge) {
+          // P1-5：> maxMirrorBytes 的预派发工作树字节未镜像；用 HEAD checkout 覆盖会静默丢弃人类编辑并谎报 rolledBack。
+          // 失败关闭：保留现场并交由 human 处理。
+          ok = false;
         } else {
           if (!(idxLock() && !staged && mirror.indexEntries.get(rel) === postIdx.get(rel)) && !(await restoreIdx(rel, mirror.indexEntries.get(rel), postIdx.get(rel), staged))) ok = false;
           const ls = (await execHardenedGit(realRoot, ['--literal-pathspecs', 'ls-tree', '-z', 'HEAD', '--', rel])).stdout, gl = /^160000 commit ([0-9a-f]{40,64})\t/i.exec(ls)?.[1], bm = !gl && !mirror.dirty.has(rel) ? /^(100644|100755|120000)\s+blob\s+([0-9a-f]{40,64})\t/i.exec(ls) : null;

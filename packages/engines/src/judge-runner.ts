@@ -363,7 +363,8 @@ export function collectV8Coverage(v8Dir: string, repoRoot: string): CoverageSumm
   }
   return { coveredPaths: [...covered].sort(), lineRate: totalBytes > 0 ? coveredBytes / totalBytes : null };
 }
-async function defaultComputeTreeDigest(repoRoot: string, skipIgnored = false): Promise<string> {
+/** 统一工作树摘要：HEAD + 排序后的 dirty 状态/路径/内容 SHA；`throwOnError` 供调用方自行降级。 */
+export async function computeWorktreeDigest(repoRoot: string, skipIgnored = false, throwOnError = false): Promise<string> {
   const absRoot = safeReal(repoRoot);
   const hashDir = (): string => {
     const h = createHash('sha256');
@@ -376,7 +377,7 @@ async function defaultComputeTreeDigest(repoRoot: string, skipIgnored = false): 
     const h = createHash('sha256').update(head.exitCode === 0 ? head.stdout.trim() : '<unborn>').update('\0');
     for (const d of [...dirty].sort((a, b) => a.path.localeCompare(b.path) || a.status.localeCompare(b.status))) if (!skipIgnored || d.status !== '!') h.update(d.status).update('\0').update(d.path).update('\0').update(hashEntry(resolve(absRoot, d.path))).update('\n');
     return h.digest('hex');
-  } catch { return hashDir(); }
+  } catch (err) { if (throwOnError) throw err; return hashDir(); }
 }
 function resolveBuildArgv(repoRoot: string): readonly string[] | null {
   const p = join(repoRoot, 'package.json'); if (!isFile(p)) return null;
@@ -404,20 +405,20 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
   }
   const closure = verifyTestClosureHashes(input.repoRoot, input.lockedClosureHashes, opts.knownShadowCheckDirs);
   if (!closure.ok) return mk(false, closure.detail ?? 'Closure tampered', null, undefined, undefined, 'FIREWALL_BLOCKED');
-  const digestFn = opts.computeTreeDigest ?? defaultComputeTreeDigest;
+  const digestFn = opts.computeTreeDigest ?? computeWorktreeDigest;
   let beforeDigest = await digestFn(input.repoRoot);
   if (input.candidateTreeDigest && beforeDigest !== input.candidateTreeDigest) return mk(false, 'Candidate tree digest mismatch before verification', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_TIER_MS[input.timeoutTier];
   const buildArgv = opts.runBuildBeforeTest ? resolveBuildArgv(runCwd) : null;
   let buildVerified = false;
   if (buildArgv) {
-    const preSrc = !opts.computeTreeDigest && existsSync(join(absRoot, '.git')) ? await defaultComputeTreeDigest(input.repoRoot, true) : null;
+    const preSrc = !opts.computeTreeDigest && existsSync(join(absRoot, '.git')) ? await computeWorktreeDigest(input.repoRoot, true) : null;
     const b = await spawnWithGroupKill(buildArgv, { cwd: runCwd, env: sanitizeEnv(opts.env ?? process.env), timeoutMs, signal: opts.signal });
     if (b.exitCode !== 0 || b.timedOut || b.aborted) return mk(false, `Build-before-test failed: ${(b.stderr || b.stdout).trim().slice(-300)}`, b.exitCode, undefined, undefined, 'ORACLE_FAILED', classifyFailure({ exitCode: b.exitCode, stderrTail: b.stderr.slice(-4096), infraTimeout: b.timedOut }));
     const c2 = verifyTestClosureHashes(input.repoRoot, input.lockedClosureHashes, opts.knownShadowCheckDirs);
     if (!c2.ok) return mk(false, c2.detail ?? 'Closure tampered', null, undefined, undefined, 'FIREWALL_BLOCKED');
     if (preSrc !== null) {
-      if ((await defaultComputeTreeDigest(input.repoRoot, true)) !== preSrc) return mk(false, 'Workspace mutated during build-before-test', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
+      if ((await computeWorktreeDigest(input.repoRoot, true)) !== preSrc) return mk(false, 'Workspace mutated during build-before-test', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
       buildVerified = true; beforeDigest = await digestFn(input.repoRoot);
     } else if ((await digestFn(input.repoRoot)) !== beforeDigest) return mk(false, 'Workspace mutated during build-before-test', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
   }

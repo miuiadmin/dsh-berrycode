@@ -2,10 +2,9 @@
  * 零 LLM 上下文预热与 Living Reuse Catalog 引擎（Layer 1，零 DSH 依赖，< 80ms）。
  * 契约权威见 docs/ARCHITECTURE.md §3.3、§4.4 与 .agents/plans/engines/design.md §4。
  */
-import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { capsuleBytes, normalizePosixPath, truncateUtf8, type ContextPrewarmerPort, type LedgerNote, type PrewarmContextPack, type PrewarmInput } from '@berrycode/core';
+import { capsuleBytes, normalizePosixPath, sha256Hex, truncateUtf8, type ContextPrewarmerPort, type LedgerNote, type PrewarmContextPack, type PrewarmInput } from '@berrycode/core';
 import { execHardenedGit } from './git-workspace.js';
 import type { SqliteStateStore } from './sqlite-store.js';
 
@@ -111,7 +110,7 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
       const rel = toRepoRel(root, raw), content = rel && CODE_EXT_RE.test(rel) && !TEST_PATH_RE.test(rel) ? safeRead(path.join(root, rel)) : null;
       if (!rel || !content) continue;
       for (const entry of extractExportEntries(content)) {
-        const note: LedgerNote = { noteId: `sp:${createHash('sha256').update(`${rel}\0${entry.name}`).digest('hex').slice(0, 16)}`, kind: 'shared_primitive', scopePath: rel, title: entry.name.slice(0, 80), summary: truncateUtf8(entry.sig, 380), status: 'active' };
+        const note: LedgerNote = { noteId: `sp:${sha256Hex(`${rel}\0${entry.name}`).slice(0, 16)}`, kind: 'shared_primitive', scopePath: rel, title: entry.name.slice(0, 80), summary: truncateUtf8(entry.sig, 380), status: 'active' };
         this.#store.upsertLedgerNote(this.#workspaceRoot, note); recorded.push(entry.sig);
       }
     }

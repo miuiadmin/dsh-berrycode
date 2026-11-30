@@ -135,7 +135,7 @@ describe('examples/run-planetary-energy-grid-80k-scale-demo.mjs Large-Project De
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(415));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(415));
 
     const tempMain = /Temp Main repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempWt = /Temp Worktree\s+:\s+(.+)/.exec(out)?.[1]?.trim();

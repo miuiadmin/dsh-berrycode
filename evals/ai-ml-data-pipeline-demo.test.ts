@@ -63,7 +63,7 @@ describe('examples/run-ai-ml-data-pipeline-demo.mjs Large-Project Demo #17', () 
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(45));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(45));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();

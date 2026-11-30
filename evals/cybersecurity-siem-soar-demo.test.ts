@@ -90,7 +90,7 @@ describe('examples/run-cybersecurity-siem-soar-demo.mjs Large-Project Demo #47 (
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(135));
+      expect(elapsedSec).toBeLessThan(evalPerfBudget(135));
 
       const tempBase = /Temp Base Dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
       const tempRepo = /Temp Repo Root\s+:\s+(.+)/.exec(out)?.[1]?.trim();

@@ -35,7 +35,8 @@ describe('examples/run-global-erp-10k-scale-demo.mjs Large-Project Demo #27 (10,
     for (const marker of [
       'Large-Project Demo #27: 10,000-File 25-Package Global Enterprise ERP Monorepo',
       '[Stage 1] 10,000-File O(dirty) & Control-Plane Benchmark (Zero ENOBUFS)',
-      'Scale verified : 25 packages x 400 = 10000 ERP files (10006 tracked) | tsconfigs=25 (no root) | layers=25 (250000 pairs)',
+      'Scale verified : 25 packages x 400 = 10000 ERP files (10006 tracked) | git fast-import=',
+      '| tsconfigs=25 (no root) | layers=25 (250000 pairs)',
       'Control plane  : verifyGitControlPlane=PASS (',
       '| ENOBUFS=0',
       '(< 900ms across 5 cycles on 10,000 files) | firewallRollback=PASS',
@@ -104,7 +105,7 @@ describe('examples/run-global-erp-10k-scale-demo.mjs Large-Project Demo #27 (10,
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(115));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(115));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();

@@ -22,7 +22,7 @@ import { attachSessionEventMeter, mountBundledSkills, probeAskUserTool, probeSub
 import { executeBerryCommand, parseBerryCommand, registerBerryCommands } from './commands.js';
 import { disposeDsh, dshAgentSessionId, type DshAgent, type DshContext, type DshDisposable, type DshPluginConfig } from './dsh-types.js';
 import { attachSessionProjection, emitProjectionUpdate } from './projection.js';
-import { BerrycodeServiceImpl } from './service.js';
+import { BerrycodeServiceImpl, buildRunSnapshot } from './service.js';
 import { buildHostGitDiff, registerBerryTools } from './tools.js';
 
 export const name = 'dsh-berrycode';
@@ -93,12 +93,11 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
           const elapsedHours = Math.max(0, (Date.now() - run.startedAt) / 3_600_000);
           if (!((run.maxBudgetUsd !== null && spentUsd >= run.maxBudgetUsd) || (run.maxHours !== null && elapsedHours >= run.maxHours))) return false;
           const ev = run.state === 'SCOPING' ? ({ type: 'pause_scoping', reason: 'BUDGET_EXCEEDED' } as const) : run.state === 'VERIFYING' ? ({ type: 'breaker_or_redline', reason: 'BUDGET_EXCEEDED' } as const) : ({ type: 'pause_or_stop', reason: 'BUDGET_EXCEEDED' } as const);
-          const tr = transitionRun({
-            runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false, activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true, backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds: run.remediationRounds, maxRemediationRounds: config.maxRemediationRounds ?? 3, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict,
+          const tr = transitionRun(buildRunSnapshot(run, tx.listRequirements(runId), tx.listUnits(runId), tx.listOracles(runId), {
+            maxRemediationRounds: config.maxRemediationRounds ?? 3,
             budget: { maxUsd: run.maxBudgetUsd, spentUsd, maxTokens: null, spentTokens, maxHours: run.maxHours, elapsedHours },
-            requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId),
-            invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: false },
-          }, ev);
+            invariantEvidence: { attestationOk: false },
+          }), ev);
           if (!tr.ok) return false;
           state.pauseReasons.set(runId, 'BUDGET_EXCEEDED');
           tx.updateRunState(runId, tr.to, tr.outcome);

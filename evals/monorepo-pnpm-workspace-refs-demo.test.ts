@@ -90,7 +90,7 @@ describe('examples/run-monorepo-pnpm-workspace-refs-demo.mjs Large-Project Demo 
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(115));
+      expect(elapsedSec).toBeLessThan(evalPerfBudget(115));
 
       const tempBase = /Temp Base Dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
       const tempRepo = /Temp Repo Root\s+:\s+(.+)/.exec(out)?.[1]?.trim();

@@ -99,7 +99,7 @@ describe('examples/run-insurance-actuarial-platform-demo.mjs Large-Project Demo 
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(145));
+      expect(elapsedSec).toBeLessThan(evalPerfBudget(145));
 
       const tempBase = /Temp Base Dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
       const tempBaseRepo = /Temp Base Repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();

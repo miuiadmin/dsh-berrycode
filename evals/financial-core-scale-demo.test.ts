@@ -78,7 +78,7 @@ describe('examples/run-financial-core-scale-demo.mjs Large-Project Demo #18 (2,0
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(65));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(65));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempSub = /Submodule repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();

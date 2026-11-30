@@ -1,13 +1,10 @@
 /** UltraCode 宿主权威 Workflow 模板（Layer 2：模型不可覆盖脚本；docs/ULTRACODE_SPEC.md §3.1–§3.2）。 */
-import type { AssessmentAuditReport, AssessVerdict } from '@berrycode/core';
-
 export type AssessCheckpoint = 'slice_closeout' | 'periodic' | 'amendment' | 'recovery' | 'manual' | 'final_100pct';
 export interface PreflightCandidateReq { readonly id: string; readonly kind: 'REQ' | 'EDGE' | 'NG'; readonly statement: string; readonly source: string; }
 export interface PreflightAutoDecision { readonly topic: string; readonly decision: string; readonly evidence: string; }
 export interface BlockingQuestionOption { readonly label: string; readonly description: string; }
 export interface BlockingQuestion { readonly id: string; readonly header: string; readonly question: string; readonly multi_select: boolean; readonly options: readonly BlockingQuestionOption[]; }
 export interface PreflightReport { readonly codebaseSummary: string; readonly candidateRequirements: readonly PreflightCandidateReq[]; readonly autoResolvedDecisions: readonly PreflightAutoDecision[]; readonly blockingQuestions: readonly BlockingQuestion[]; }
-export interface FullAssessmentReport extends AssessmentAuditReport { readonly checkpoint: AssessCheckpoint; readonly evaluatedTreeEpoch: number; readonly completionPct: number; readonly verdict: AssessVerdict; readonly evidenceAudit: { readonly allOraclesProvenAndFresh: boolean; readonly antiSlopClean: boolean; readonly blockingFindings: readonly string[] }; readonly architectureHealth: { readonly status: 'CLEAN' | 'WATCH' | 'DEGRADED'; readonly entropyRisks: readonly string[]; readonly duplicatePrimitives: readonly string[] }; readonly planMandatedDefects: readonly string[]; readonly remediationTasks: readonly { readonly title: string; readonly reason: string; readonly reqIds: readonly string[]; readonly priority: 'P0' | 'P1' }[]; }
 
 export const PREFLIGHT_WORKFLOW_META = Object.freeze({ name: 'ultracode-preflight-discovery', description: 'Host-owned 3-way read-only preflight discovery + single-shot clarification synthesizer.' });
 export const PREFLIGHT_WORKFLOW_SCRIPT = `

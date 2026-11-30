@@ -40,7 +40,7 @@ describe('examples/run-global-logistics-30k-scale-demo.mjs Large-Project Demo #4
     for (const marker of [
       'Large-Project Demo #42: 30,000-File 60-Service Global Logistics & Supply-Chain Monorepo (1,800,000 Layer-File Pairs + Real git gc Packed Objects + Linked git worktree wt-routing)',
       '[Stage 1] 30,000-File git gc Packed Repo + Linked Worktree Scale Benchmark',
-      'Scale verified : 60 services x 500 = 30000 logistics files (30012 tracked) | git gc packed=',
+      'Scale verified : 60 services x 500 = 30000 logistics files (30012 tracked) | git fast-import=',
       '| 2 worktrees (main, wt-routing) | tsconfigs=60 (no root) | layers=60 (1800000 pairs)',
       'Shared state.db: repoHash=',
       '| dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0',
@@ -125,7 +125,7 @@ describe('examples/run-global-logistics-30k-scale-demo.mjs Large-Project Demo #4
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(235));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(235));
 
     const tempMain = /Temp Main repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempWt = /Temp Worktree\s+:\s+(.+)/.exec(out)?.[1]?.trim();

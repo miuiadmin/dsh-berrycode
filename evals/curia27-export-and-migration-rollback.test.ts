@@ -700,7 +700,7 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     });
     const elapsedMs = performance.now() - t0;
 
-    expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(2000));
+    expect(elapsedMs).toBeLessThan(evalPerfBudget(2000));
     expect(pack.curiaActivePointers).toEqual(['docs/ACTIVE.md (standard v2.0.0)']);
     for (const bad of ['docs/A.md', 'docs/B.md', 'DONE_ARCHIVED', 'completed-migration', 'HISTORICAL', 'ARCHIVED.md']) {
       expect(pack.curiaActivePointers.some((p) => p.includes(bad))).toBe(false);

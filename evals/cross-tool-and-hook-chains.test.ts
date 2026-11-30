@@ -913,7 +913,7 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     });
     const elapsedMs = performance.now() - t0;
 
-    expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(200));
+    expect(elapsedMs).toBeLessThan(evalPerfBudget(200));
     expect(pack.totalBytes).toBeLessThanOrEqual(PREWARM_PACK_MAX_BYTES);
     expect(pack.totalBytes).toBe(Buffer.byteLength(JSON.stringify(pack), 'utf8'));
 

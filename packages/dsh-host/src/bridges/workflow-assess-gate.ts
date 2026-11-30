@@ -1,11 +1,11 @@
 /** UltraCode 宿主直调 Workflow 门禁、四重物理证明（P1–P4）与跨轮返工熔断（Layer 2；docs/ULTRACODE_SPEC.md §3–§4）。 */
 import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { auditTargets, computeGapSignature, transitionRun, verifyAssessmentTruth, type AssessmentAuditReport, type AssessVerdict, type BerryErrorCode, type OracleRecord, type PauseReason, type RequirementAuditItem, type RequirementRecord, type RunEvent, type RunRecord, type RunSnapshot, type TruthVerification, type WorkUnitRecord } from '@berrycode/core';
+import { auditTargets, computeGapSignature, transitionRun, verifyAssessmentTruth, type AssessmentAuditReport, type AssessVerdict, type BerryErrorCode, type OracleRecord, type PauseReason, type RequirementAuditItem, type RequirementRecord, type RunEvent, type RunRecord, type TruthVerification, type WorkUnitRecord } from '@berrycode/core';
 import { resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
-import { probeSubagentsService, probeWorkflowEngine, READ_ONLY_AUDIT_TOOLS, type SessionEventMeter } from '../capabilities.js';
+import { probeSubagentsService, probeWorkflowEngine, READ_ONLY_AUDIT_TOOLS, TOOL_EVENT_TYPES, type SessionEventMeter } from '../capabilities.js';
 import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshAgentEventArg, type DshContext, type DshSessionEvent } from '../dsh-types.js';
-import type { BerrycodeRuntimeState } from '../service.js';
+import { buildRunSnapshot, type BerrycodeRuntimeState } from '../service.js';
 import { ASSESSMENT_WORKFLOW_META, ASSESSMENT_WORKFLOW_SCRIPT, PREFLIGHT_WORKFLOW_META, PREFLIGHT_WORKFLOW_SCRIPT, type AssessCheckpoint, type BlockingQuestion, type PreflightReport } from './workflow-templates.js';
 
 export type WorkflowExecMode = 'workflow' | 'subagent_fallback' | 'deterministic_fast_path';
@@ -22,7 +22,6 @@ export type AssessGateOutcome = { readonly ok: true; readonly checkpoint: Assess
 interface HostGateMem { readonly attestedIds: Map<string, Set<string>>; readonly lastGapSigs: Map<string, string>; }
 const HOST_MEM = new WeakMap<BerrycodeRuntimeState, HostGateMem>();
 const FAST_CHECKPOINTS = new Set<AssessCheckpoint>(['periodic', 'amendment', 'recovery']);
-const TOOL_EVENTS = new Set(['tool/call', 'tool/result', 'tool/executed', 'tool/completed', 'tools/post-execute']);
 const CLEAN_VERDICTS = new Set<AssessVerdict>(['CONTINUE', 'REFINE_NEXT_SLICE', 'READY_FOR_100PCT_CLOSEOUT']);
 const VALID_VERDICTS = new Set<string>(['CONTINUE', 'REFINE_NEXT_SLICE', 'REMEDIATION_REQUIRED', 'READY_FOR_100PCT_CLOSEOUT', 'PAUSE_FOR_HUMAN']);
 const VALID_STATUSES = new Set<string>(['VERIFIED_100', 'PARTIAL', 'MISSING', 'DRIFTED']);
@@ -97,7 +96,7 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: {
     const rawEv = (second ?? first) as DshSessionEvent & { readonly data?: Record<string, unknown> };
     const data = rawEv.data ?? rawEv.payload;
     if (rawEv.type === 'firewall/violation') { readOnlyViolations += 1; return; }
-    if (!TOOL_EVENTS.has(rawEv.type)) return;
+    if (!TOOL_EVENT_TYPES.has(rawEv.type)) return;
     const aid = (isPair ? asStr((first as unknown as { readonly id?: unknown })?.id) : '') || asStr(rawEv.agentId) || asStr(data?.agentId);
     if (aid && ((spec.agent?.id && aid === spec.agent.id) || (specSid && aid === specSid))) return;
     if (rawEv.type === 'tool/call') {
@@ -170,13 +169,13 @@ function normalizeAuditReport(raw: Record<string, unknown>): NormalizedAuditRepo
     ...(Array.isArray(raw.planMandatedDefects) ? { planMandatedDefects: raw.planMandatedDefects.map(String) } : {}), ...(remediationTasks ? { remediationTasks } : {}),
   };
 }
-const makeSnap = (run: RunRecord, reqs: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], remediationRounds: number, maxRemediationRounds: number, duplicateGapDetected: boolean): RunSnapshot => ({ runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false, activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true, backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds, maxRemediationRounds, duplicateGapDetected, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict, budget: { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: 0 }, requirements: reqs, units, oracles, invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: false } });
+
 
 function pauseRun(store: SqliteStateStore, state: BerrycodeRuntimeState, run: RunRecord, reqs: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], reason: PauseReason, nextRounds: number, maxRounds: number, duplicateGap: boolean, extra: Record<string, unknown> = {}): void {
   const ev: RunEvent | null = run.state === 'VERIFYING' ? { type: 'breaker_or_redline', reason } : run.state === 'EXECUTING' ? { type: 'pause_or_stop', reason } : run.state === 'SCOPING' ? { type: 'pause_scoping', reason } : null;
   state.pauseReasons.set(run.runId, reason);
   if (!ev) return;
-  const tr = transitionRun(makeSnap(run, reqs, units, oracles, nextRounds, maxRounds, duplicateGap), ev);
+  const tr = transitionRun(buildRunSnapshot(run, reqs, units, oracles, { remediationRounds: nextRounds, maxRemediationRounds: maxRounds, duplicateGapDetected: duplicateGap, invariantEvidence: { attestationOk: false } }), ev);
   if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason, pauseReason: reason, ...extra })); });
 }
 function getLastGapSignature(state: BerrycodeRuntimeState, store: SqliteStateStore, runId: string): string | null {
@@ -277,7 +276,7 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
         store.upsertUnits(run.runId, remUnits);
         remUnitIds = remUnits.map((u) => u.unitId);
         if (run.state === 'VERIFYING') {
-          const tr = transitionRun(makeSnap(run, reqs, [...units, ...remUnits], oracles, nextRounds, maxRounds, false), { type: 'retry_or_advance', mode: 'advance' });
+          const tr = transitionRun(buildRunSnapshot(run, reqs, [...units, ...remUnits], oracles, { remediationRounds: nextRounds, maxRemediationRounds: maxRounds, duplicateGapDetected: false, invariantEvidence: { attestationOk: false } }), { type: 'retry_or_advance', mode: 'advance' });
           if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'REMEDIATION_REQUIRED', remediationRounds: nextRounds, remediationUnits: remUnitIds })); });
         }
       }

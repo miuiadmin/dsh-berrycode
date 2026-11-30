@@ -4,7 +4,6 @@
  */
 import { performance } from 'node:perf_hooks';
 import { globMatches, type DiffGuardFinding, type DiffGuardInput, type DiffGuardReport } from '@berrycode/core';
-
 /** W88：解码未跟踪差分字节——UTF-16LE/BE（BOM 或 NUL 交错）还原为文本，真二进制返回 null（跳过）。修复 buildHostGitDiff/CLI 对未跟踪 UTF-16 的 NUL 盲跳过。 */
 export function decodeDiffBytes(buf: Buffer): string | null {
   if (buf.length === 0) return '';
@@ -14,19 +13,15 @@ export function decodeDiffBytes(buf: Buffer): string | null {
   let odd = 0; for (let i = 1; i < buf.length; i += 2) if (buf[i] === 0) odd += 1;
   return odd >= buf.length / 4 ? buf.toString('utf16le') : null;
 }
-
 export type DiffGuardRuleId = | 'EMPTY_CATCH' | 'UNJUSTIFIED_TYPE_SUPPRESSION' | 'TEST_SNIFF_BACKDOOR' | 'SECURITY_GUARD_REGRESSION' | 'TEST_SKIP_OR_TAUTOLOGY' | 'SECRET_EXPOSURE';
-
 interface DiffLine { readonly line: number; readonly text: string; }
 interface StrippedLine extends DiffLine { readonly code: string; readonly comments: readonly string[]; }
 interface ParsedFileDiff { path: string; oldPath?: string; readonly added: DiffLine[]; readonly removed: DiffLine[]; }
 interface PatternRule { readonly re: RegExp; readonly label: string; }
-
 const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests)\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|rs|py)$/i;
 const DEFAULT_SECURITY_PATH_RE = /(?:^|[/._-])(auth[nz]?|oauth2?|authentication|authorization|crypto(?:graphy)?|payments?|migrations?|firewalls?|fsm|guards?|permissions?|polic(?:y|ies))(?:[/._-]|$)/i;
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const DIFF_GIT_RE = /^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/;
-
 const SINGLE_EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{[\s;]*\}|^\s*except(?:\s*|\s+[^\s:#][^:#]*):\s*(?:pass|\.\.\.)\s*$/;
 const CATCH_WITH_COMMENT_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\/\*[\s*]*[^\s*/](?:[^*]|\*(?!\/))*\*\/\s*\}/;
 const OPEN_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*$/;
@@ -245,11 +240,12 @@ const isSecurityCriticalPath = (p: string, globs: readonly string[] | undefined)
 function checkSecurityGuardRegression(path: string, oldPath: string | undefined, added: readonly StrippedLine[], removed: readonly StrippedLine[], globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
   if (!isSecurityCriticalPath(path, globs) && !(oldPath && isSecurityCriticalPath(oldPath, globs))) return;
   const removedGuards = removed.filter((e) => isGuardCode(e.code));
-  if (removedGuards.length && !added.some((e) => isGuardCode(e.code))) {
+  // 跨文件搬移是唯一合法的「本文件守卫减少」：新增行上 `// berry-allow: SECURITY_GUARD_REGRESSION moved to <module>` 显式说明去向，其余照常报错。
+  const movedJustified = added.some((e) => e.comments.some((c) => /SECURITY_GUARD_REGRESSION/i.test(c) && COMMENT_JUST_RE.test(cleanComment(c))));
+  if (removedGuards.length && !movedJustified && !added.some((e) => isGuardCode(e.code))) {
     pushError(findings, 'SECURITY_GUARD_REGRESSION', path, `Security-critical path removed ${removedGuards.length} guard/validation check(s) with 0 added.`, removedGuards.find((e) => e.line > 0)?.line);
   }
 }
-
 /** Rung 1 同步 Diff-Hunk 守卫：检测反绕过、空 catch、测试嗅探、安全校验退化、跳测永真与凭据泄露。 */
 export function runDiffGuard(input: DiffGuardInput): DiffGuardReport {
   const started = performance.now(); const findings: DiffGuardFinding[] = [];

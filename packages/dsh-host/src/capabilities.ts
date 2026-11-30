@@ -2,7 +2,7 @@
 import { fileURLToPath } from 'node:url';
 import { disposeDsh, dshAgentSessionId, type DshAgent, type DshContext, type DshDisposable, type DshGoalsService, type DshLlmModelInfo, type DshLlmService, type DshSessionEvent, type DshSubagentsService, type DshTokenMeterService, type DshWorkflowEngine } from './dsh-types.js';
 const DEFAULT_SKILL_FS_MODULE = '@deepseek-ai/dsh-skill-filesystem', DEFAULT_PROVIDER_NAME = 'dsh-berrycode';
-const TOOL_EVENT_TYPES = new Set(['tool/call', 'tool/result', 'tool/executed', 'tool/completed', 'tools/post-execute']);
+export const TOOL_EVENT_TYPES: ReadonlySet<string> = new Set(['tool/call', 'tool/result', 'tool/executed', 'tool/completed', 'tools/post-execute']);
 const ASK_USER_TOOLS = new Set(['ask_user_question', 'mcp__hapi__ask_user_question']);
 const NON_FINAL_STATUSES = new Set(['streaming', 'pending', 'in_progress']);
 const FAMILY_RULES: readonly (readonly [RegExp, string])[] = [

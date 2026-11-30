@@ -122,7 +122,7 @@ describe('examples/run-bundle-partial-clone-demo.mjs Large-Project Demo #56 (5,5
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(145));
+      expect(elapsedSec).toBeLessThan(evalPerfBudget(145));
 
       const tempBase = /Temp Base Dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
       const tempOrigin = /Temp Origin\s+:\s+(.+)/.exec(out)?.[1]?.trim();

@@ -108,7 +108,7 @@ describe('examples/run-multiplayer-game-server-demo.mjs Large-Project Demo #52 (
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(125));
+      expect(elapsedSec).toBeLessThan(evalPerfBudget(125));
 
       const exposedBugCount = Number(/Frontier audit\s+:.*exposedBugs=(\d+)/.exec(out)?.[1]);
       expect(Number.isFinite(exposedBugCount)).toBe(true);

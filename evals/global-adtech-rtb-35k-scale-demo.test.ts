@@ -40,7 +40,7 @@ describe('examples/run-global-adtech-rtb-35k-scale-demo.mjs Large-Project Demo #
     for (const marker of [
       'Large-Project Demo #45: 35,000-File 70-Service Global AdTech RTB Bidding Monorepo (2,450,000 Layer-File Pairs + Real git gc Packed Objects + Linked git worktree wt-bidder)',
       '[Stage 1] 35,000-File git gc Packed Repo + Linked Worktree Scale Benchmark',
-      'Scale verified : 70 services x 500 = 35000 adtech files (35012 tracked) | git gc packed=',
+      'Scale verified : 70 services x 500 = 35000 adtech files (35012 tracked) | git fast-import=',
       '| 2 worktrees (main, wt-bidder) | tsconfigs=70 (no root) | layers=70 (2450000 pairs)',
       'Shared state.db: repoHash=',
       '| dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0',
@@ -125,7 +125,7 @@ describe('examples/run-global-adtech-rtb-35k-scale-demo.mjs Large-Project Demo #
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(295));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(295));
 
     const tempMain = /Temp Main repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempWt = /Temp Worktree\s+:\s+(.+)/.exec(out)?.[1]?.trim();

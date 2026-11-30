@@ -87,7 +87,7 @@ describe('examples/run-nextjs-fullstack-platform-demo.mjs Large-Project Demo #16
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([0-9.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(65));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(65));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();

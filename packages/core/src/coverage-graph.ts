@@ -125,7 +125,7 @@ export interface InvariantReport {
   readonly allClosed: boolean; readonly uncoveredReqIds: readonly string[];
 }
 
-const isOracleProvenAndFresh = (o: OracleRecord): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
+export const isOracleProvenAndFresh = (o: OracleRecord): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
 
 export function computeInvariants(snapshot: RunSnapshot): InvariantReport {
   const coverages = computeRequirementCoverage(snapshot);

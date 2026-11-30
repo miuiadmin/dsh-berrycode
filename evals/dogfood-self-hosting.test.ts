@@ -338,7 +338,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
           });
           const elapsedMs = performance.now() - started;
 
-          expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(2000));
+          expect(elapsedMs).toBeLessThan(evalPerfBudget(2000));
           expect(pack.totalBytes).toBeLessThanOrEqual(2_200);
           expect(Buffer.byteLength(JSON.stringify(pack), 'utf8')).toBeLessThanOrEqual(2_200);
 

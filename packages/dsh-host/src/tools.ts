@@ -3,20 +3,20 @@
  * 契约依据：.agents/plans/dsh-host/design.md §2、docs/ARCHITECTURE.md §4–§5 & §7.1。
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   computeDownstreamBlocked, computeInvariants, globMatches, lockPlanGaps, normalizePosixPath, reduceFailureRung, sha256Hex, shouldRecordRedReceipt, transitionRun, truncateUtf8,
   type AssessVerdict, type BerryErrorCode, type FailureCategory, type InPlaceOracleInput, type InvariantEvidence, type LedgerNote, type OracleExecutionReceipt, type OracleKind, type OracleRecord, type PauseReason, type ReqKind, type RequirementRecord, type RunRecord, type RunSnapshot, type TimeoutTier, type TransitionResult, type UnitKind, type WorkUnitRecord,
 } from '@berrycode/core';
 import {
-  computeTestClosureHashes, ControlPlaneTamperedError, decodeDiffBytes, execHardenedGit, listDirtyPaths, resolveSafePath, runArchFitnessCheck, runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, unbornStagedDiff, verifyGitControlPlane,
+  computeTestClosureHashes, computeWorktreeDigest, ControlPlaneTamperedError, decodeDiffBytes, execHardenedGit, listDirtyPaths, resolveSafePath, runArchFitnessCheck, runDiffGuard, runFlakyProbes, runNativeAnalyzers, runOracleInPlace, unbornStagedDiff, verifyGitControlPlane,
   type SqliteStateStore, type UpsertOracleInput, type UpsertRequirementInput, type UpsertUnitInput,
 } from '@berrycode/engines';
 import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-post-exec.js';
 import { clearRunGapSignature, isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshToolDefinition, type DshToolExecution, type DshToolResult } from './dsh-types.js';
-import type { BerrycodeRuntimeState, BerrycodeServiceImpl, SessionRunBinding } from './service.js';
+import { buildRunSnapshot, type BerrycodeRuntimeState, type BerrycodeServiceImpl, type SessionRunBinding } from './service.js';
 
 export interface ToolHostHooks {
   readonly runPreflightWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<{ readonly ok?: boolean; readonly workflowId: string; readonly blockingQuestions?: readonly unknown[]; readonly codebaseSummary?: string; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
@@ -44,19 +44,7 @@ const okRes = (d: Record<string, unknown>): DshToolResult => ({ isError: false, 
 const errRes = (code: BerryErrorCode, detail: string, extra?: Record<string, unknown>): DshToolResult => ({ isError: true, content: JSON.stringify({ ok: false, code, detail, ...(extra ?? {}) }) });
 const mergeBy = <T>(a: readonly T[], b: readonly T[], k: (x: T) => string): T[] => { const m = new Map<string, T>(); for (const x of a) m.set(k(x), x); for (const x of b) m.set(k(x), x); return [...m.values()]; };
 const shaFile = (root: string, rel: string): string => { const p = join(root, rel); if (existsSync(p)) { try { return createHash('sha256').update(readFileSync(p)).digest('hex'); } catch { /* fallback */ } } return sha256Hex(rel); };
-async function computeGitTreeDigest(repoRoot: string): Promise<string> {
-  try {
-    const absRoot = realpathSync(repoRoot);
-    const [head, dirty] = await Promise.all([execHardenedGit(absRoot, ['rev-parse', '--verify', 'HEAD']), listDirtyPaths(absRoot)]);
-    const h = createHash('sha256').update(head.exitCode === 0 ? head.stdout.trim() : '<unborn>').update('\0');
-    for (const d of [...dirty].sort((a, b) => a.path.localeCompare(b.path) || a.status.localeCompare(b.status))) {
-      let entry = '';
-      try { const p = resolve(absRoot, d.path); const st = lstatSync(p); entry = st.isSymbolicLink() ? `L:${readlinkSync(p)}` : st.isFile() ? createHash('sha256').update(readFileSync(p)).digest('hex') : ''; } catch { /* deleted */ }
-      h.update(d.status).update('\0').update(d.path).update('\0').update(entry).update('\n');
-    }
-    return h.digest('hex');
-  } catch { return ''; }
-}
+const computeGitTreeDigest = (repoRoot: string): Promise<string> => computeWorktreeDigest(repoRoot, false, true).catch(() => '');
 export async function buildHostGitDiff(root: string, preDirty?: readonly { readonly path: string; readonly untracked: boolean; readonly status: string }[]): Promise<string> {
   const [gd, dirty] = await Promise.all([execHardenedGit(root, ['diff', 'HEAD']), preDirty ?? listDirtyPaths(root)]);
   const parts: string[] = gd.exitCode === 0 && gd.stdout.trim() ? [gd.stdout] : [];
@@ -113,17 +101,13 @@ function buildSnapshot(d: RunData, state: BerrycodeRuntimeState, mem: HostMem, o
   const closeoutOk = run.lastAssessVerdict === 'READY_FOR_100PCT_CLOSEOUT' && wfId.length > 0 && !wfId.startsWith('deterministic-') && !wfId.startsWith('local-deterministic-');
   const attestationOk = run.tier < 3 ? true : closeoutOk && (isHostAttestedWorkflowId(state, run.runId, wfId) || Boolean(att?.ok && att.epoch >= run.workspaceTreeEpoch && att.workflowId === wfId && att.verdict === 'READY_FOR_100PCT_CLOSEOUT'));
   const hasAssess = run.lastAssessWorkflowId !== null || run.lastAssessVerdict !== null;
-  return {
-    runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch,
-    objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: ov.humanAmendAuthorized ?? false,
-    activeUnitId: run.activeUnitId, activeUnitHasDiff: ov.activeUnitHasDiff ?? true, cleanWorkspace: true,
-    backgroundWriters: state.activeBackgroundWriters.get(run.runId)?.size ?? 0, pendingFirewallRollbacks: 0, pendingAmendments: 0,
-    unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds: run.remediationRounds, maxRemediationRounds: 3,
-    lastAssessEpoch: hasAssess ? run.lastAssessEpoch : null, lastAssessVerdict: run.lastAssessVerdict,
-    budget: { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: Math.max(0, (Date.now() - run.startedAt) / 3_600_000) },
-    requirements: ov.requirements ?? d.requirements, units, oracles: ov.oracles ?? d.oracles,
-    invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk, ...ov.invariantEvidence },
-  };
+  return buildRunSnapshot(run, ov.requirements ?? d.requirements, units, ov.oracles ?? d.oracles, {
+    ...(ov.humanAmendAuthorized === undefined ? {} : { humanAmendAuthorized: ov.humanAmendAuthorized }),
+    activeUnitHasDiff: ov.activeUnitHasDiff ?? true,
+    backgroundWriters: state.activeBackgroundWriters.get(run.runId)?.size ?? 0,
+    lastAssessEpoch: hasAssess ? run.lastAssessEpoch : null,
+    invariantEvidence: { ...ov.invariantEvidence, attestationOk },
+  });
 }
 function resolveRun(exec: DshToolExecution, state: BerrycodeRuntimeState): { readonly ok: true; readonly rc: RunContext } | { readonly ok: false; readonly res: DshToolResult } {
   const raw = exec.sessionId ?? dshAgentSessionId(exec.agent) ?? exec.agent?.id ?? '';

@@ -108,7 +108,7 @@ describe('examples/run-rebase-rerere-recovery-demo.mjs Large-Project Demo #55 (3
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(128));
+      expect(elapsedSec).toBeLessThan(evalPerfBudget(128));
 
       const tempRoot = /Temp Root Dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
       const tempWorkRepo = /Temp Work Repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();

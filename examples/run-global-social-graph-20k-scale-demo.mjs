@@ -2,8 +2,9 @@
 /**
  * Large-Project Demo #36:
  * 20,000-File 40-Service Global Social Graph & Feed Monorepo
- * (800,000 Layer-File Pairs + Real `git gc` Packed Objects + Real Linked `git worktree` (`wt-feed`)
- * at 20,000-File Scale Sharing ONE External `state.db` + Dual-Worktree Polyglot Execution:
+ * (800,000 Layer-File Pairs + Real `git fast-import` Seeding + Real `git gc` Packed Objects +
+ * Real Linked `git worktree` (`wt-feed`) at 20,000-File Scale Sharing ONE External `state.db` +
+ * Dual-Worktree Polyglot Execution:
  * Main T3 `node --test` V8 100% + `wt-feed` T2 Go `go test -json` + Python `unittest` +
  * 20k Non-Destructive Crash Recovery + Deep Nested CLI + Curia Strict).
  *
@@ -15,7 +16,7 @@
  */
 import assert from 'node:assert/strict';
 import { perfBudget, machineBudget } from './perf-budget.mjs';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
@@ -30,7 +31,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -56,7 +56,7 @@ const LAYER_FILE_PAIRS = TOTAL_GRAPH_FILES * SERVICE_COUNT; // 800,000 layer-fil
 const DIRTY_TSC_SERVICES = ['svc-01', 'svc-20', 'svc-40'];
 const REUSE_CATALOG_MAX_BYTES = 1200;
 const RECOVERY_BRIEFING_MAX_BYTES = 1536;
-const WRITE_BATCH_SIZE = 256;
+const FAST_IMPORT_FLUSH_BYTES = 512 * 1024;
 
 // Dynamically assembled synthetic secret so Dogfood Diff Guard stays 100% clean
 const SYNTH_GRAPH_FEED_SECRET = ['sk', 'proj', 'SocialGraphFeedKey9482716350'].join('-');
@@ -515,14 +515,86 @@ const PY_POLICY_TEST = [
 ].join('\n');
 
 // ============================================================================
-// Fast Parallel-Batch 20,000-File Seeding + Linked Worktree + Real `git gc`
+// ULTRA-FAST `git fast-import` 20,000-File Seeding + `git checkout -f HEAD` +
+// `git gc --quiet` + Linked Worktree (`wt-feed`)
 // ============================================================================
 
-async function writeFilesInBatches(baseDir, entries) {
-  for (let i = 0; i < entries.length; i += WRITE_BATCH_SIZE) {
-    const chunk = entries.slice(i, i + WRITE_BATCH_SIZE);
-    await Promise.all(chunk.map(([rel, content]) => writeFile(join(baseDir, rel), content, 'utf8')));
+async function seedViaGitFastImport(mainRepo, entries, sharedTsconfig) {
+  const proc = spawn('git', ['-c', 'gc.auto=0', 'fast-import', '--quiet'], {
+    cwd: mainRepo,
+    env: process.env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stderr = '';
+  proc.stderr.on('data', (chunk) => {
+    stderr += chunk.toString('utf8');
+  });
+
+  const exitPromise = new Promise((resolveExit, rejectExit) => {
+    proc.on('error', rejectExit);
+    proc.on('close', (code) => {
+      if (code === 0) resolveExit();
+      else rejectExit(new Error(`git fast-import failed (exit ${code}): ${stderr.trim()}`));
+    });
+  });
+
+  let bufParts = [];
+  let bufBytes = 0;
+
+  const flush = async () => {
+    if (bufParts.length === 0) return;
+    const payload = bufParts.join('');
+    bufParts = [];
+    bufBytes = 0;
+    if (!proc.stdin.write(payload, 'utf8')) {
+      await new Promise((r) => proc.stdin.once('drain', r));
+    }
+  };
+
+  const pushStr = async (str) => {
+    bufParts.push(str);
+    bufBytes += Buffer.byteLength(str, 'utf8');
+    if (bufBytes >= FAST_IMPORT_FLUSH_BYTES) {
+      await flush();
+    }
+  };
+
+  const pushInlineFile = async (relPath, content) => {
+    const byteLen = Buffer.byteLength(content, 'utf8');
+    await pushStr(`M 100644 inline ${relPath}\ndata ${byteLen}\n${content}\n`);
+  };
+
+  // Mark :1 = shared tsconfig.json blob reused across all 40 services!
+  const tsconfigBytes = Buffer.byteLength(sharedTsconfig, 'utf8');
+  await pushStr(`blob\nmark :1\ndata ${tsconfigBytes}\n${sharedTsconfig}\n`);
+
+  const commitMsg = 'feat(graph): seed 20,000-file 40-service global social graph & feed monorepo';
+  const commitMsgBytes = Buffer.byteLength(commitMsg, 'utf8');
+  await pushStr(
+    [
+      'commit refs/heads/main',
+      'mark :2',
+      'author Social Graph Release <release@social-graph.local> 1764500000 +0000',
+      'committer Social Graph Release <release@social-graph.local> 1764500000 +0000',
+      `data ${commitMsgBytes}`,
+      commitMsg,
+      '',
+    ].join('\n'),
+  );
+
+  for (const [relPath, content] of entries) {
+    if (content === sharedTsconfig) {
+      await pushStr(`M 100644 :1 ${relPath}\n`);
+    } else {
+      await pushInlineFile(relPath, content);
+    }
   }
+
+  await pushStr('\ndone\n');
+  await flush();
+  proc.stdin.end();
+  await exitPromise;
 }
 
 async function createSocialGraph20kSandbox() {
@@ -536,20 +608,7 @@ async function createSocialGraph20kSandbox() {
     mkdirSync(mainRepo, { recursive: true });
     mkdirSync(dshHome, { recursive: true });
 
-    for (const d of [
-      'docs',
-      '.berrycode/specs',
-      'services/feed-ranker-go/ranker',
-      'services/social-policy-py/tests',
-    ]) {
-      mkdirSync(join(mainRepo, d), { recursive: true });
-    }
-    for (const svc of GRAPH_SERVICES) {
-      mkdirSync(join(mainRepo, `graph/${svc}/src/handlers`), { recursive: true });
-      mkdirSync(join(mainRepo, `graph/${svc}/tests`), { recursive: true });
-    }
-
-    const filesToWrite = [
+    const seedEntries = [
       ['.gitignore', ['node_modules/', 'dist/', 'graph/*/dist/', '__pycache__/', '*.pyc', '.env.local', ''].join('\n')],
       [
         'package.json',
@@ -633,29 +692,23 @@ async function createSocialGraph20kSandbox() {
       }
 
       assert.equal(svcEntries.length, FILES_PER_SERVICE, `Expected ${FILES_PER_SERVICE} files in graph/${svc}`);
-      for (const entry of svcEntries) filesToWrite.push(entry);
+      for (const entry of svcEntries) seedEntries.push(entry);
     }
 
-    const tWrite0 = performance.now();
-    await writeFilesInBatches(mainRepo, filesToWrite);
-    const writeMs = Math.round(performance.now() - tWrite0);
-
-    // Fast batch git init + add + commit (20,000+ real distinct files!)
-    const tGit0 = performance.now();
     gitSync(mainRepo, ['init', '-b', 'main']);
     gitSync(mainRepo, ['config', 'user.name', 'Social Graph Release']);
     gitSync(mainRepo, ['config', 'user.email', 'release@social-graph.local']);
     gitSync(mainRepo, ['config', 'gc.auto', '0']);
-    gitSync(mainRepo, ['-c', 'core.looseCompression=0', '-c', 'core.preloadIndex=true', 'add', '.']);
-    gitSync(mainRepo, [
-      '-c',
-      'core.looseCompression=0',
-      'commit',
-      '-q',
-      '-m',
-      'feat(graph): seed 20,000-file 40-service global social graph & feed monorepo',
-    ]);
-    const gitCommitMs = Math.round(performance.now() - tGit0);
+
+    // CRITICAL SPEED TECHNIQUE: Stream ALL 20,012 real tracked files via a single `git fast-import`!
+    const tFastImport0 = performance.now();
+    await seedViaGitFastImport(mainRepo, seedEntries, sharedTsconfig);
+    const fastImportMs = Math.round(performance.now() - tFastImport0);
+
+    // Materialize all 20,012 files into working tree + index via `git checkout -f HEAD`
+    const tCheckout0 = performance.now();
+    gitSync(mainRepo, ['-c', 'core.preloadIndex=true', 'checkout', '-f', '-q', 'HEAD'], {}, 120_000);
+    const checkoutMs = Math.round(performance.now() - tCheckout0);
 
     // Pack ALL 20,000+ objects AND refs via REAL `git gc --quiet`!
     const tGc0 = performance.now();
@@ -683,8 +736,8 @@ async function createSocialGraph20kSandbox() {
       wtFeed,
       dshHome,
       seedMs,
-      writeMs,
-      gitCommitMs,
+      fastImportMs,
+      checkoutMs,
       wtMs,
       gitGcMs,
     };
@@ -1041,7 +1094,7 @@ let worktreeRemoved = false;
 
 try {
   sandbox = await createSocialGraph20kSandbox();
-  const { mainRepo, wtFeed, dshHome, seedMs, writeMs, gitCommitMs, wtMs, gitGcMs } = sandbox;
+  const { mainRepo, wtFeed, dshHome, seedMs, fastImportMs, checkoutMs, wtMs, gitGcMs } = sandbox;
 
   console.log(
     'Large-Project Demo #36: 20,000-File 40-Service Global Social Graph & Feed Monorepo (800,000 Layer-File Pairs + Real git gc Packed Objects + Linked git worktree wt-feed)',
@@ -1064,7 +1117,7 @@ try {
 
   // Verify real `git gc --quiet` packed objects + packed-refs!
   const packDir = join(mainRepo, '.git', 'objects', 'pack');
-  assert.equal(existsSync(packDir), true, 'Expected .git/objects/pack directory after git gc');
+  assert.equal(existsSync(packDir), true, 'Expected .git/objects/pack directory after git fast-import + git gc');
   const packEntries = readdirSync(packDir);
   const packFiles = packEntries.filter((f) => f.endsWith('.pack'));
   const idxFiles = packEntries.filter((f) => f.endsWith('.idx'));
@@ -1209,7 +1262,7 @@ try {
   assert.equal(readFileSync(join(mainRepo, strayRel), 'utf8'), strayOrig);
 
   console.log(
-    `Scale verified : 40 services x 500 = ${trackedGraphFiles.length} graph files (${trackedTotal} tracked) | git gc packed=${packFiles.length} pack (${Math.round(packBytes / 1024)}KB, packed-refs=${packedRefsExists}) | 2 worktrees (main, wt-feed) | tsconfigs=40 (no root) | layers=40 (${LAYER_FILE_PAIRS} pairs) | seed=${seedMs}ms (write=${writeMs}ms, git=${gitCommitMs}ms, wt=${wtMs}ms, gc=${gitGcMs}ms)`,
+    `Scale verified : 40 services x 500 = ${trackedGraphFiles.length} graph files (${trackedTotal} tracked) | git fast-import=${fastImportMs}ms, checkout=${checkoutMs}ms, gc=${gitGcMs}ms, wt=${wtMs}ms (totalSeed=${seedMs}ms) | packed=${packFiles.length} pack (${Math.round(packBytes / 1024)}KB, packed-refs=${packedRefsExists}) | 2 worktrees (main, wt-feed) | tsconfigs=40 (no root) | layers=40 (${LAYER_FILE_PAIRS} pairs)`,
   );
   console.log(
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`,

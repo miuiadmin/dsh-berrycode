@@ -92,7 +92,7 @@ describe('examples/run-telecom-5g-core-ha-demo.mjs Large-Project Demo #32 (1,800
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(105));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(105));
 
     const baseTmp = /Base temp dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const dshHome = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();

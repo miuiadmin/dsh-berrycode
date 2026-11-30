@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   e2ePerfScale,
@@ -6,6 +9,8 @@ import {
   machineScale,
   perfBudget,
 } from '../examples/perf-budget.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 // 机器自适应性能预算的契约：本地严苛、CI 按系数放大、只放大不缩小。
 // 这组断言是 W90 的回归锁 —— 一旦有人把预算做成"永远放宽"，本地口径会立刻变红。
@@ -41,5 +46,17 @@ describe('examples/perf-budget.mjs — machine-adaptive E2E perf budget contract
   it('5. machineScale falls back to the E2E factor when only BERRY_E2E_PERF_BUDGET is set', () => {
     expect(machineScale({ BERRY_E2E_PERF_BUDGET: '5' })).toBe(5);
     expect(machineScale({ BERRY_E2E_PERF_BUDGET: '5', BERRY_E2E_MACHINE_BUDGET: '10' })).toBe(10);
+  });
+
+  it('6. Call-site shape: never wrap the measured value in a budget helper (the scale factor cancels and CI stays strict)', () => {
+    const offenders: string[] = [];
+    for (const f of readdirSync(join(REPO_ROOT, 'evals')).filter((n) => n.endsWith('.test.ts'))) {
+      const src = readFileSync(join(REPO_ROOT, 'evals', f), 'utf8');
+      // 逐行判定，并跳过本文件（本文件用字面量喂 helper，从不包裹实测值）。
+      if (f === 'perf-budget-contract.test.ts') continue;
+      const re = /expect\((?:evalPerfBudget|perfBudget|machineBudget)\(/;
+      if (src.split('\n').some((line) => re.test(line))) offenders.push(f);
+    }
+    expect(offenders, `measured value must be unwrapped; found: ${offenders.join(', ')}`).toEqual([]);
   });
 });

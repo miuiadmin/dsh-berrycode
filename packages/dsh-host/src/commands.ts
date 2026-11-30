@@ -3,10 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { computeRequirementCoverage, transitionRun, type BerryErrorCode, type PauseReason, type RunEvent, type RunRecord, type RunSnapshot, type RunState, type TransitionResult } from '@berrycode/core';
+import { computeRequirementCoverage, isOracleProvenAndFresh, transitionRun, type BerryErrorCode, type PauseReason, type RunEvent, type RunRecord, type RunState, type TransitionResult } from '@berrycode/core';
 import { canonWs, ControlPlaneTamperedError, execHardenedGit, GitWorkspaceEngine, listDirtyPaths, resolveExternalDbPath, runBerrySelftest, RunLockedError, SqliteStateStore } from '@berrycode/engines';
 import { disposeDsh, type DshAgent, type DshCommandsService, type DshContext, type DshPluginConfig } from './dsh-types.js';
-import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from './service.js';
+import { buildRunSnapshot, type BerrycodeRuntimeState, type BerrycodeServiceImpl } from './service.js';
 
 export interface CommandHostHooks {
   readonly onAssess?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly sessionId: string; readonly agent?: DshAgent }) => Promise<string>;
@@ -49,7 +49,6 @@ function parseUltracodeArgs(raw: string): ParsedBerryCommand {
   }
   return { kind: 'start', tier: 3, objective: rest.join(' ').trim(), budgetUsd, hours };
 }
-
 export function parseBerryCommand(input: string): ParsedBerryCommand {
   const trimmed = input.trim();
   if (!trimmed) return { kind: 'help' };
@@ -84,21 +83,11 @@ async function getStore(ws: string, state: BerrycodeRuntimeState, config: DshPlu
   state.stores.set(ws, store);
   return store;
 }
-
 function applyFsmTransition(store: SqliteStateStore, runId: string, ev: RunEvent, cleanWorkspace = true, meta: Record<string, unknown> = {}): TransitionResult {
   return store.runInShortTx((tx) => {
     const run = tx.getRun(runId);
     if (!run) return { ok: false, code: 'INVALID_TRANSITION', reason: `Run ${runId} not found` };
-    const snap: RunSnapshot = {
-      runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch,
-      objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false,
-      activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace, backgroundWriters: 0,
-      pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess,
-      remediationRounds: run.remediationRounds, maxRemediationRounds: 3, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict,
-      budget: { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: Math.max(0, (Date.now() - run.startedAt) / 3_600_000) },
-      requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId),
-      invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: run.tier < 3 },
-    };
+    const snap = buildRunSnapshot(run, tx.listRequirements(runId), tx.listUnits(runId), tx.listOracles(runId), { cleanWorkspace, invariantEvidence: { attestationOk: run.tier < 3 } });
     const res = transitionRun(snap, ev); if (res.ok) {
       tx.updateRunState(runId, res.to, res.outcome);
       tx.appendEvent(runId, 'transition', JSON.stringify({ event: res.event, from: res.from, to: res.to, ...(res.outcome ? { outcome: res.outcome } : {}), ...meta }));
@@ -106,12 +95,11 @@ function applyFsmTransition(store: SqliteStateStore, runId: string, ev: RunEvent
     return res; }); }
 
 const isPidDead = (p: number): boolean => { if (!Number.isSafeInteger(p) || p <= 0) return true; try { process.kill(p, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'EPERM'; } };
-const isFreshOracle = (o: { proofStatus: string; provenEpoch: number | null; dirtyEpoch: number }): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
 function computeColdCoverage(store: SqliteStateStore, runId: string) {
   const snap = store.runInShortTx((tx) => ({ requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId) }));
   const covs = computeRequirementCoverage(snap), done = snap.units.filter((u) => u.status === 'done'), live = snap.oracles.filter((o) => o.proofStatus !== 'retired');
-  const provenReqs = covs.filter((c) => { const b = live.filter((o) => o.reqIds.includes(c.reqId)); return c.satisfied && done.some((u) => u.reqIds.includes(c.reqId)) && b.every(isFreshOracle) && (c.pureDocOrConfig || b.some((o) => (o.kind === 'unit' || o.kind === 'integration') && isFreshOracle(o))); }).length;
-  return { provenReqs, totalReqs: covs.length, staleOracles: live.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isFreshOracle(o))).length };
+  const provenReqs = covs.filter((c) => { const b = live.filter((o) => o.reqIds.includes(c.reqId)); return c.satisfied && done.some((u) => u.reqIds.includes(c.reqId)) && b.every(isOracleProvenAndFresh) && (c.pureDocOrConfig || b.some((o) => (o.kind === 'unit' || o.kind === 'integration') && isOracleProvenAndFresh(o))); }).length;
+  return { provenReqs, totalReqs: covs.length, staleOracles: live.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleProvenAndFresh(o))).length };
 }
 function readLatestRun(store: SqliteStateStore, ws: string): RunRecord | null {
   if (!store.dbPath || store.dbPath === ':memory:') return null; let ro: DatabaseSync | undefined; const c = canonWs(ws);
@@ -122,7 +110,6 @@ function mapStoreErr(err: unknown): CommandResult {
   if (err instanceof ControlPlaneTamperedError || code === 'CONTROL_PLANE_TAMPERED') return fail('CONTROL_PLANE_TAMPERED', msg);
   return fail('INVALID_TRANSITION', msg);
 }
-
 export async function executeBerryCommand(rawInput: string, ctx: CommandExecContext, deps: CommandDeps): Promise<CommandResult> {
   const parsed = parseBerryCommand(rawInput);
   if (parsed.kind === 'help') return { ok: true, text: USAGE_HELP };

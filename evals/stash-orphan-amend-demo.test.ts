@@ -93,7 +93,7 @@ describe('examples/run-stash-orphan-amend-demo.mjs Large-Project Demo #61 (4,000
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(150));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(150));
 
     const tempMain = /Temp Main repo\s*:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempRelease = /Temp Release wt\s*:\s+(.+)/.exec(out)?.[1]?.trim();

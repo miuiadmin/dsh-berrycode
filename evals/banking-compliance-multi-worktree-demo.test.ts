@@ -73,7 +73,7 @@ describe('examples/run-banking-compliance-multi-worktree-demo.mjs Large-Project 
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(65));
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(65));
 
     const mainCheckout = /Main checkout\s+:\s+(\S+)/.exec(out)?.[1]?.trim();
     const wtAudit = /Linked wt-audit:\s+(\S+)/.exec(out)?.[1]?.trim();
