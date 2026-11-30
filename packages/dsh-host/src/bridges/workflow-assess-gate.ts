@@ -1,7 +1,4 @@
-/**
- * UltraCode 宿主直调 Workflow 门禁、四重物理证明（P1–P4）与跨轮返工熔断（Layer 2）。
- * 契约依据：docs/ULTRACODE_SPEC.md §3–§4 与 .agents/plans/dsh-host/design.md §4。
- */
+/** UltraCode 宿主直调 Workflow 门禁、四重物理证明（P1–P4）与跨轮返工熔断（Layer 2；docs/ULTRACODE_SPEC.md §3–§4）。 */
 import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { auditTargets, computeGapSignature, transitionRun, verifyAssessmentTruth, type AssessmentAuditReport, type AssessVerdict, type BerryErrorCode, type OracleRecord, type PauseReason, type RequirementAuditItem, type RequirementRecord, type RunEvent, type RunRecord, type RunSnapshot, type TruthVerification, type WorkUnitRecord } from '@berrycode/core';
@@ -22,7 +19,6 @@ export interface AssessmentWorkflowInput { readonly runId: string; readonly work
 export type PreflightGateOutcome = { readonly ok: true; readonly workflowId: string; readonly mode: 'workflow' | 'subagent_fallback'; readonly report: PreflightReport; readonly codebaseSummary: string; readonly blockingQuestions: readonly BlockingQuestion[]; readonly agentsStarted: number } | { readonly ok: false; readonly errorCode: 'SHELL_WORKFLOW_REJECTED'; readonly detail: string; readonly workflowId: string; readonly agentsStarted: number };
 export interface RemediationTaskItem { readonly title: string; readonly reason?: string; readonly reqIds: readonly string[]; readonly priority?: 'P0' | 'P1'; }
 export type AssessGateOutcome = { readonly ok: true; readonly checkpoint: AssessCheckpoint; readonly mode: WorkflowExecMode; readonly escalated: boolean; readonly workflowId: string; readonly verdict: AssessVerdict; readonly paused: boolean; readonly pauseReason?: PauseReason; readonly remediationRounds: number; readonly gapSignature?: string; readonly remediationTasks?: readonly RemediationTaskItem[]; readonly remediationUnitIds?: readonly string[]; readonly report?: AssessmentAuditReport; readonly truth?: TruthVerification; readonly envelope: AttestationEnvelope } | { readonly ok: false; readonly checkpoint: AssessCheckpoint; readonly mode: WorkflowExecMode; readonly escalated: boolean; readonly workflowId: string; readonly verdict: 'REMEDIATION_REQUIRED'; readonly errorCode: BerryErrorCode; readonly detail: string; readonly envelope?: AttestationEnvelope };
-
 interface HostGateMem { readonly attestedIds: Map<string, Set<string>>; readonly lastGapSigs: Map<string, string>; }
 const HOST_MEM = new WeakMap<BerrycodeRuntimeState, HostGateMem>();
 const FAST_CHECKPOINTS = new Set<AssessCheckpoint>(['periodic', 'amendment', 'recovery']);
@@ -31,21 +27,15 @@ const CLEAN_VERDICTS = new Set<AssessVerdict>(['CONTINUE', 'REFINE_NEXT_SLICE', 
 const VALID_VERDICTS = new Set<string>(['CONTINUE', 'REFINE_NEXT_SLICE', 'REMEDIATION_REQUIRED', 'READY_FOR_100PCT_CLOSEOUT', 'PAUSE_FOR_HUMAN']);
 const VALID_STATUSES = new Set<string>(['VERIFIED_100', 'PARTIAL', 'MISSING', 'DRIFTED']);
 const EVIDENCE_REF_RE = /^(.+):(\d+)$/;
-
 const getHostMem = (s: BerrycodeRuntimeState): HostGateMem => { let m = HOST_MEM.get(s); if (!m) { m = { attestedIds: new Map(), lastGapSigs: new Map() }; HOST_MEM.set(s, m); s.onRunCleared((id) => { m!.attestedIds.delete(id); m!.lastGapSigs.delete(id); }); } return m; };
 const asRec = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {});
 const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const logAssess = (store: SqliteStateStore, runId: string, payload: Record<string, unknown>): void => { store.runInShortTx((tx) => { tx.appendEvent(runId, 'assessment', JSON.stringify(payload)); }); };
 const parseStructured = (raw: unknown): Record<string, unknown> => {
   if (typeof raw === 'string') { try { return asRec(JSON.parse(raw)); } catch { return { summary: raw }; } }
-  if (Array.isArray(raw)) {
-    const txt = raw.filter((b): b is { type?: unknown; text?: unknown } => typeof b === 'object' && b !== null && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string').map((b) => b.text as string).join('\n').trim();
-    return txt ? parseStructured(txt) : {};
-  }
-  const r = asRec(raw);
-  return r.structured !== undefined ? parseStructured(r.structured) : r.value !== undefined ? parseStructured(r.value) : r.result !== undefined ? parseStructured(r.result) : r.output !== undefined ? parseStructured(r.output) : r;
+  if (Array.isArray(raw)) { const txt = raw.filter((b): b is { type?: unknown; text?: unknown } => typeof b === 'object' && b !== null && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string').map((b) => b.text as string).join('\n').trim(); return txt ? parseStructured(txt) : {}; }
+  const r = asRec(raw); return r.structured !== undefined ? parseStructured(r.structured) : r.value !== undefined ? parseStructured(r.value) : r.result !== undefined ? parseStructured(r.result) : r.output !== undefined ? parseStructured(r.output) : r;
 };
-
 const recordAttestedWorkflowId = (state: BerrycodeRuntimeState, runId: string, workflowId: string): void => { if (!workflowId || workflowId.startsWith('deterministic-')) return; const mem = getHostMem(state); const ids = mem.attestedIds.get(runId) ?? new Set<string>(); ids.add(workflowId); mem.attestedIds.set(runId, ids); };
 /** 通用 workflow 工具隔离：仅由宿主直调 runHostAssessmentWorkflow 且通过证明的 workflowId 返回 true。 */
 export const isHostAttestedWorkflowId = (state: BerrycodeRuntimeState, runId: string, workflowId: string): boolean => Boolean(workflowId) && !workflowId.startsWith('deterministic-') && (HOST_MEM.get(state)?.attestedIds.get(runId)?.has(workflowId) ?? false);
@@ -177,14 +167,10 @@ function normalizeAuditReport(raw: Record<string, unknown>): NormalizedAuditRepo
     verdict: (VALID_VERDICTS.has(v) ? v : 'REMEDIATION_REQUIRED') as AssessVerdict, requirementAudit,
     ...(Object.keys(ev).length > 0 ? { evidenceAudit: { ...(typeof ev.allOraclesProvenAndFresh === 'boolean' ? { allOraclesProvenAndFresh: ev.allOraclesProvenAndFresh } : {}), ...(typeof ev.antiSlopClean === 'boolean' ? { antiSlopClean: ev.antiSlopClean } : {}), ...(Array.isArray(ev.blockingFindings) ? { blockingFindings: ev.blockingFindings.map(String) } : {}) } } : {}),
     ...(Object.keys(ah).length > 0 ? { architectureHealth: { ...(ahSt === 'CLEAN' || ahSt === 'WATCH' || ahSt === 'DEGRADED' ? { status: ahSt } : {}), ...(Array.isArray(ah.entropyRisks) ? { entropyRisks: ah.entropyRisks.map(String) } : {}), ...(Array.isArray(ah.duplicatePrimitives) ? { duplicatePrimitives: ah.duplicatePrimitives.map(String) } : {}) } } : {}),
-    ...(Array.isArray(raw.planMandatedDefects) ? { planMandatedDefects: raw.planMandatedDefects.map(String) } : {}),
-    ...(remediationTasks ? { remediationTasks } : {}),
+    ...(Array.isArray(raw.planMandatedDefects) ? { planMandatedDefects: raw.planMandatedDefects.map(String) } : {}), ...(remediationTasks ? { remediationTasks } : {}),
   };
 }
-
-const makeSnap = (run: RunRecord, reqs: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], remediationRounds: number, maxRemediationRounds: number, duplicateGapDetected: boolean): RunSnapshot => ({
-  runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false, activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true, backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds, maxRemediationRounds, duplicateGapDetected, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict, budget: { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: 0 }, requirements: reqs, units, oracles, invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: false },
-});
+const makeSnap = (run: RunRecord, reqs: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], remediationRounds: number, maxRemediationRounds: number, duplicateGapDetected: boolean): RunSnapshot => ({ runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch, objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: false, activeUnitId: run.activeUnitId, activeUnitHasDiff: false, cleanWorkspace: true, backgroundWriters: 0, pendingFirewallRollbacks: 0, pendingAmendments: 0, unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds, maxRemediationRounds, duplicateGapDetected, lastAssessEpoch: run.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict, budget: { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: 0 }, requirements: reqs, units, oracles, invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: false } });
 
 function pauseRun(store: SqliteStateStore, state: BerrycodeRuntimeState, run: RunRecord, reqs: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], reason: PauseReason, nextRounds: number, maxRounds: number, duplicateGap: boolean, extra: Record<string, unknown> = {}): void {
   const ev: RunEvent | null = run.state === 'VERIFYING' ? { type: 'breaker_or_redline', reason } : run.state === 'EXECUTING' ? { type: 'pause_or_stop', reason } : run.state === 'SCOPING' ? { type: 'pause_scoping', reason } : null;
@@ -193,7 +179,6 @@ function pauseRun(store: SqliteStateStore, state: BerrycodeRuntimeState, run: Ru
   const tr = transitionRun(makeSnap(run, reqs, units, oracles, nextRounds, maxRounds, duplicateGap), ev);
   if (tr.ok) store.runInShortTx((tx) => { tx.updateRunState(run.runId, tr.to, tr.outcome); tx.appendEvent(run.runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason, pauseReason: reason, ...extra })); });
 }
-
 function getLastGapSignature(state: BerrycodeRuntimeState, store: SqliteStateStore, runId: string): string | null {
   const cached = HOST_MEM.get(state)?.lastGapSigs.get(runId); if (cached) return cached;
   for (const ev of [...store.listEvents(runId)].reverse()) {

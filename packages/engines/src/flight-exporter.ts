@@ -1,7 +1,4 @@
-/**
- * @berrycode/engines 仓外黑匣子战报与 Curia 2.7 合规导出器（Layer 1，零 DSH 依赖，0 LLM，< 50ms）。
- * 契约权威见 docs/ARCHITECTURE.md §4.5 与 .agents/plans/engines/design.md §4。
- */
+/** @berrycode/engines 仓外黑匣子战报与 Curia 2.7 合规导出器（Layer 1，零 DSH 依赖，0 LLM，< 50ms；docs/ARCHITECTURE.md §4.5）。 */
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -9,22 +6,10 @@ import { verifyEventHashChain, type EventChainCheck, type LedgerNote, type Oracl
 import { redactSensitiveText } from './forensics.js';
 import type { SqliteStateStore, StoredEventRecord } from './sqlite-store.js';
 
-export interface FlightExportOptions {
-  readonly store: SqliteStateStore; readonly runId: string; readonly exportDir: string;
-  readonly writeCuriaDir?: string; readonly date?: string; // YYYY-MM-DD, defaults to today
-}
-export interface FlightExportResult {
-  readonly mdPath: string; readonly jsonPath: string; readonly curiaReportPath: string | null;
-  readonly curiaNotePath: string | null; readonly durationMs: number; readonly eventChainValid: boolean;
-}
-interface ReqMatrixRow {
-  readonly reqId: string; readonly kind: RequirementRecord['kind']; readonly status: RequirementRecord['status']; readonly statement: string; readonly proven: boolean;
-  readonly oracles: readonly { readonly oracleId: string; readonly proofStatus: OracleRecord['proofStatus']; readonly lastExitCode: number | null }[];
-}
-interface RunSnapshotData {
-  readonly run: RunRecord; readonly requirements: readonly RequirementRecord[]; readonly units: readonly WorkUnitRecord[];
-  readonly oracles: readonly OracleRecord[]; readonly events: readonly StoredEventRecord[]; readonly ledgerNotes: readonly LedgerNote[];
-}
+export interface FlightExportOptions { readonly store: SqliteStateStore; readonly runId: string; readonly exportDir: string; readonly writeCuriaDir?: string; readonly date?: string; }
+export interface FlightExportResult { readonly mdPath: string; readonly jsonPath: string; readonly curiaReportPath: string | null; readonly curiaNotePath: string | null; readonly durationMs: number; readonly eventChainValid: boolean; }
+interface ReqMatrixRow { readonly reqId: string; readonly kind: RequirementRecord['kind']; readonly status: RequirementRecord['status']; readonly statement: string; readonly proven: boolean; readonly oracles: readonly { readonly oracleId: string; readonly proofStatus: OracleRecord['proofStatus']; readonly lastExitCode: number | null }[]; }
+interface RunSnapshotData { readonly run: RunRecord; readonly requirements: readonly RequirementRecord[]; readonly units: readonly WorkUnitRecord[]; readonly oracles: readonly OracleRecord[]; readonly events: readonly StoredEventRecord[]; readonly ledgerNotes: readonly LedgerNote[]; }
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const roundMs = (ms: number): number => Math.round(ms * 100) / 100;
@@ -36,16 +21,11 @@ const writePrivate = (path: string, text: string): void => { writeFileSync(path,
 
 function resolveDate(date?: string): string {
   if (date !== undefined) { if (!DATE_RE.test(date)) throw new Error(`Invalid date (expected YYYY-MM-DD): ${date}`); return date; }
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
-
 function buildReqMatrix(reqs: readonly RequirementRecord[], oracles: readonly OracleRecord[]): readonly ReqMatrixRow[] {
   const active = oracles.filter((o) => o.proofStatus !== 'retired');
-  return reqs.map((req) => {
-    const bound = active.filter((o) => o.reqIds.includes(req.reqId));
-    return { reqId: req.reqId, kind: req.kind, status: req.status, statement: req.statement, proven: bound.length > 0 && bound.every((o) => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch), oracles: bound.map((o) => ({ oracleId: o.oracleId, proofStatus: o.proofStatus, lastExitCode: o.lastExitCode })) };
-  });
+  return reqs.map((req) => { const bound = active.filter((o) => o.reqIds.includes(req.reqId)); return { reqId: req.reqId, kind: req.kind, status: req.status, statement: req.statement, proven: bound.length > 0 && bound.every((o) => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch), oracles: bound.map((o) => ({ oracleId: o.oracleId, proofStatus: o.proofStatus, lastExitCode: o.lastExitCode })) }; });
 }
 
 function renderMarkdownDocs(data: RunSnapshotData, matrix: readonly ReqMatrixRow[], chain: EventChainCheck, date: string, curiaFile: string): { externalMd: string; report: string; note: string } {
@@ -87,22 +67,13 @@ function renderMarkdownDocs(data: RunSnapshotData, matrix: readonly ReqMatrixRow
 
 export function exportFlightReport(options: FlightExportOptions): FlightExportResult {
   const started = performance.now(), date = resolveDate(options.date);
-  const data = options.store.runInShortTx<RunSnapshotData>((tx) => {
-    const run = tx.getRun(options.runId);
-    if (!run) throw new Error(`Run not found: ${options.runId}`);
-    return { run, requirements: tx.listRequirements(options.runId), units: tx.listUnits(options.runId), oracles: tx.listOracles(options.runId), events: options.store.listEvents(options.runId), ledgerNotes: options.store.listLedgerNotes(run.workspaceRoot) };
-  });
+  const data = options.store.runInShortTx<RunSnapshotData>((tx) => { const run = tx.getRun(options.runId); if (!run) throw new Error(`Run not found: ${options.runId}`); return { run, requirements: tx.listRequirements(options.runId), units: tx.listUnits(options.runId), oracles: tx.listOracles(options.runId), events: options.store.listEvents(options.runId), ledgerNotes: options.store.listLedgerNotes(run.workspaceRoot) }; });
   const chain = verifyEventHashChain(data.events), matrix = buildReqMatrix(data.requirements, data.oracles);
   const stem = safeStem(options.runId), curiaFile = `${date}-berrycode-run-${safeSlug(options.runId)}.md`;
   const jsonPath = join(options.exportDir, `${stem}.json`), mdPath = join(options.exportDir, `${stem}.md`);
   const { externalMd, report, note } = renderMarkdownDocs(data, matrix, chain, date, curiaFile);
   mkdirSync(options.exportDir, { recursive: true, mode: 0o700 }); chmodSync(options.exportDir, 0o700);
-  const payload = {
-    exportedAt: new Date().toISOString(), date, run: data.run,
-    eventChain: { valid: chain.ok, count: data.events.length, headHash: chain.ok ? chain.headHash : null, brokenAtIndex: chain.ok ? null : chain.brokenAtIndex },
-    budget: { maxBudgetUsd: data.run.maxBudgetUsd, spentUsd: data.run.spentUsd, spentTokens: data.run.spentTokens, maxHours: data.run.maxHours, elapsedHours: Math.round(Math.max(0, (data.run.updatedAt - data.run.startedAt) / 3_600_000) * 1000) / 1000 },
-    requirementMatrix: matrix, units: data.units, oracles: data.oracles, events: data.events, ledgerNotes: data.ledgerNotes,
-  };
+  const payload = { exportedAt: new Date().toISOString(), date, run: data.run, eventChain: { valid: chain.ok, count: data.events.length, headHash: chain.ok ? chain.headHash : null, brokenAtIndex: chain.ok ? null : chain.brokenAtIndex }, budget: { maxBudgetUsd: data.run.maxBudgetUsd, spentUsd: data.run.spentUsd, spentTokens: data.run.spentTokens, maxHours: data.run.maxHours, elapsedHours: Math.round(Math.max(0, (data.run.updatedAt - data.run.startedAt) / 3_600_000) * 1000) / 1000 }, requirementMatrix: matrix, units: data.units, oracles: data.oracles, events: data.events, ledgerNotes: data.ledgerNotes };
   const safeJson = JSON.stringify(payload, (_k, v) => (typeof v === 'string' ? redactSensitiveText(v) : v), 2);
   writePrivate(jsonPath, `${safeJson}\n`); writePrivate(mdPath, redactSensitiveText(externalMd));
   let curiaReportPath: string | null = null, curiaNotePath: string | null = null;
