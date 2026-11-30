@@ -33,6 +33,23 @@ interface SnapshotMirror {
 }
 
 const DEFAULT_MAX_MIRROR_BYTES = 10 * 1024 * 1024;
+// W90：pre-dispatch HEAD blob 镜像（按仓根，硬预算 8MB）——`.git/index.lock` 被并发写者持有时 `git checkout --` 无法写索引，
+// 回滚必须能免索引地按 blob 原子复原；无镜像时保持既有 checkout 路径不变。
+const HEAD_BLOB_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const HEAD_BLOB_MIRRORS = new Map<string, ReadonlyMap<string, { readonly oid: string; readonly blob: Buffer | null }>>();
+const readHeadBlob = (repoRoot: string, oid: string): Promise<Buffer | null> => new Promise((res) => { execFile('git', [...HARDENED_PREFIX, 'cat-file', 'blob', oid], { cwd: repoRoot, env: sanitizeChildEnv(), timeout: 15_000, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' }, (err, out) => res(err ? null : out)); });
+async function indexHeadBlobMirror(repoRoot: string): Promise<void> {
+  if (HEAD_BLOB_MIRRORS.has(repoRoot)) return;
+  const ls = await execHardenedGit(repoRoot, ['ls-tree', '-r', '-z', '--full-tree', 'HEAD']);
+  if (ls.exitCode !== 0) return;
+  const entries: { readonly oid: string; readonly rel: string }[] = [];
+  for (const raw of ls.stdout.split('\0')) { const m = /^100(?:644|755) blob ([0-9a-f]{40,64})\t(.+)$/.exec(raw); if (m?.[1] && m[2]) entries.push({ oid: m[1], rel: normalizePosixPath(m[2]) }); }
+  const mirror = new Map<string, { readonly oid: string; readonly blob: Buffer | null }>();
+  let total = 0;
+  for (const e of entries) { const blob = await readHeadBlob(repoRoot, e.oid); if (blob === null) { mirror.set(e.rel, { oid: e.oid, blob: null }); continue; } if (total + blob.length > HEAD_BLOB_CACHE_MAX_BYTES) break; total += blob.length; mirror.set(e.rel, { oid: e.oid, blob }); }
+  HEAD_BLOB_MIRRORS.set(repoRoot, mirror);
+  if (HEAD_BLOB_MIRRORS.size > 32) HEAD_BLOB_MIRRORS.delete(HEAD_BLOB_MIRRORS.keys().next().value as string);
+}
 const MAX_STORED_MIRRORS = 32;
 const HEAD_GITLINKS_CACHE = new Map<string, ReadonlyMap<string, string>>();
 const SUBMOD_PATH_CACHE = new Map<string, ReadonlyMap<string, string>>();
@@ -407,6 +424,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       if (hashContent && e.status === '!') { try { const st = fs.lstatSync(path.join(realRoot, rel)); if (!st.isFile()) hashContent = false; else if (securityIgnored) { if (secBytes + st.size > MAX_IGNORED_WALK_BYTES) { hashContent = false; ignoredTruncated = true; } else secBytes += st.size; } else if (ignoredBytes + st.size > MAX_IGNORED_WALK_BYTES) hashContent = false; else ignoredBytes += st.size; } catch { /* absent */ } }
       if (!dirty.has(rel) || !e.untracked) dirty.set(rel, { entry: { ...e, path: rel }, snap: this.snapFile(realRoot, rel, true, hashContent) });
     }
+    if (!HEAD_BLOB_MIRRORS.has(realRoot)) await indexHeadBlobMirror(realRoot);
     const mirrorId = randomUUID(); this.mirrors.set(mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries, renames: preInfo.renames, ignoredTruncated });
     if (this.mirrors.size > MAX_STORED_MIRRORS) { const first = this.mirrors.keys().next().value; if (first) this.mirrors.delete(first); }
     return { repoRoot: realRoot, capturedAt: Date.now(), controlPlaneDigest: cp.digest, dirtyPaths: [...dirty.keys()], protectedPaths: [...protectedStates.keys()], mirrorId };
@@ -464,6 +482,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     // W87-01：UU 失败关闭保留仅认真实进行中的 merge/rebase/cherry-pick/revert/stash-pop 现场；纯 plumbing（read-tree -m 等）伪造的未合并态照常回滚。W88：AUTO_MERGE 覆盖 git stash pop 冲突（写 AUTO_MERGE 但无 MERGE_HEAD）。
     const headInfo = inspectGitHead(realRoot), mergeGitDir = headInfo.ok ? headInfo.gitDir : '';
     const mergeState = mergeGitDir !== '' && ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'AUTO_MERGE', 'rebase-merge', 'rebase-apply', 'sequencer'].some((f) => fs.existsSync(path.join(mergeGitDir, f)));
+    const headMirror = HEAD_BLOB_MIRRORS.get(realRoot);
+    const idxLock = (): boolean => { try { const h = inspectGitHead(realRoot); if (h.ok && fs.existsSync(path.join(h.gitDir, 'index.lock'))) return true; } catch { /* fall through */ } try { return fs.existsSync(path.join(realRoot, '.git', 'index.lock')); } catch { return false; } };
     const execRetry = async (args: readonly string[]): Promise<ExecGitResult> => { let r = await execHardenedGit(realRoot, args); for (let i = 1; i <= 5 && r.exitCode !== 0 && /index\.lock/i.test(r.stderr); i += 1) { await new Promise((res) => setTimeout(res, i * 30)); r = await execHardenedGit(realRoot, args); } return r; };
     const restoreIdx = async (rel: string, preIdx: string | undefined, curIdx: string | undefined, staged: boolean): Promise<boolean> => {
       if (preIdx === curIdx && (!staged || preIdx !== undefined)) return true;
@@ -493,7 +513,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
           clearSymAnc(rel, true);
           if (restoreSnap.linkTarget !== null) { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(path.dirname(fullPath), { recursive: true }); fs.symlinkSync(restoreSnap.linkTarget, fullPath); } else atomicWrite(fullPath, restoreSnap.bytes as Buffer, restoreSnap.mode);
         } else {
-          if (!(await restoreIdx(rel, mirror.indexEntries.get(rel), postIdx.get(rel), staged))) ok = false;
+          if (!(idxLock() && !staged && mirror.indexEntries.get(rel) === postIdx.get(rel)) && !(await restoreIdx(rel, mirror.indexEntries.get(rel), postIdx.get(rel), staged))) ok = false;
           const ls = (await execHardenedGit(realRoot, ['--literal-pathspecs', 'ls-tree', '-z', 'HEAD', '--', rel])).stdout, gl = /^160000 commit ([0-9a-f]{40,64})\t/i.exec(ls)?.[1], bm = !gl && !mirror.dirty.has(rel) ? /^(100644|100755|120000)\s+blob\s+([0-9a-f]{40,64})\t/i.exec(ls) : null;
           if (gl) {
             clearSymAnc(rel, true); const { modRoot, byPath } = await loadSubmoduleMeta(realRoot), { modDir, inMods, okPtr } = inspectSubmodulePtr(realRoot, rel, modRoot, byPath);
@@ -504,7 +524,12 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
             // W88：非符号链接经 `git checkout HEAD --` 复原（应用 smudge/working-tree-encoding/eol，字节精确，partial clone 仍触发 promisor 懒 fetch）；filter.* 属控制面摘要键，派发期间无法植入敌意 filter，既有仓配置 filter 与 git checkout 同权执行。
             clearSymAnc(rel, true);
             if (bm[1] === '120000') { const blob = await readBlob(bm[2]!); if (blob !== null) { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(path.dirname(fullPath), { recursive: true }); fs.symlinkSync(blob.toString('utf8'), fullPath); } else { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; } }
-            else { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; }
+            else {
+              // W90：index.lock 被持有 → 免索引原子复原（HEAD blob 镜像存在则严格匹配 blob 后写盘并回补权限位；否则失败关闭）。
+              const locked = idxLock();
+              if (locked) { const hit = headMirror?.get(rel); if (hit && hit.oid === bm[2] && hit.blob !== null) { clearSymAnc(rel, true); atomicWrite(fullPath, hit.blob, bm[1] === '100755' ? 0o755 : 0o644); } else ok = false; }
+              else { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; }
+            }
           } else {
             if (preDirty?.existed || preProt?.existed) clearSymAnc(rel, true);
             if (!clearSymAnc(rel, false)) try { const st = fs.lstatSync(fullPath); if (st.isSymbolicLink() || st.isDirectory() || (st.isFile() && st.nlink > 1)) fs.rmSync(fullPath, { recursive: true, force: true }); } catch { /* ignore */ }

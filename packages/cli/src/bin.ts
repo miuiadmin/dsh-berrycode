@@ -68,11 +68,12 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
   let diffText = '', stagedDiff = '', dirtyPaths: string[] = [], untrackedBytes = 0;
   if (isGit) {
     const [headDiff, cachedDiff, rawDirty] = await Promise.all([execHardenedGit(repoRoot, ['diff', 'HEAD', '--']), execHardenedGit(repoRoot, ['diff', '--cached', '--']), listDirtyPaths(repoRoot)]);
-    // W88：unborn HEAD（orphan 未提交）时 `git diff HEAD` 失败、`git diff --cached` 却会把整份暂存索引对隐式空树成功差分——二者都不能把既有工具（如 check-docs.mjs 的空 catch）重判为新增代码。unborn 时仅取工作树↔索引差分（`git diff --`）并抑制 staged 全索引重判，与引擎 buildHostGitDiff 对齐。
+    // W88：unborn HEAD（orphan 未提交）时 `git diff HEAD` 失败——退化为工作树↔索引差分（`git diff --`）以免把整份暂存索引对隐式空树重判为新增代码。
+    // W90：但 `git diff --cached`（索引 vs 空树）必须照常参与，否则 `git add` 过的空 catch 等注水代码会被 CLI 判 PASS（staged slop 必须拦）。已有提交时二者等价合并，无回归。
     const unborn = headDiff.exitCode !== 0;
     const fallback = unborn ? await execHardenedGit(repoRoot, ['diff', '--']) : headDiff;
     diffText = fallback.exitCode === 0 ? fallback.stdout : '';
-    stagedDiff = !unborn && cachedDiff.exitCode === 0 ? cachedDiff.stdout : '';
+    stagedDiff = cachedDiff.exitCode === 0 ? cachedDiff.stdout : '';
     const dirty = rawDirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG'); dirtyPaths = dirty.map((d) => d.path);
     for (const d of dirty) if (d.untracked && !/[\r\n]/.test(d.path)) {
       const s = resolveSafePath(repoRoot, d.path); if (!s.insideRepo || s.nestedSubmodule) continue;
