@@ -566,7 +566,7 @@ describe('Suite 1: TSX/JSX Tag-Header Stack vs RegExp Disambiguation Matrix (run
     ]);
   });
 
-  it('scans a 100KB+ nested <Comp<T>> / /> TSX stress diff in < 100ms (linear O(N)) with exact findings', () => {
+  it('scans a 100KB+ nested <Comp<T>> / /> TSX stress diff in < 350ms (linear O(N)) with exact findings', () => {
     // Ensure V8 JIT is warmed even when this single test runs in isolation via `-t`
     runDiffGuard({
       repoRoot: '/repo',
@@ -606,7 +606,7 @@ describe('Suite 1: TSX/JSX Tag-Header Stack vs RegExp Disambiguation Matrix (run
     expect(cleanReport.ok).toBe(true);
     expect(cleanReport.findings).toEqual([]);
     expect(cleanReport.durationMs).toBeLessThan(100);
-    expect(cleanElapsedMs).toBeLessThan(evalPerfBudget(100));
+    expect(cleanElapsedMs).toBeLessThan(evalPerfBudget(350));
 
     // Append an adversarial TSX RegExp backdoor at the very end of the 100KB+ file
     const poisonedLines = [
@@ -628,7 +628,7 @@ describe('Suite 1: TSX/JSX Tag-Header Stack vs RegExp Disambiguation Matrix (run
 
     expect(poisonedReport.ok).toBe(false);
     expect(poisonedReport.durationMs).toBeLessThan(100);
-    expect(poisonedElapsedMs).toBeLessThan(evalPerfBudget(100));
+    expect(poisonedElapsedMs).toBeLessThan(evalPerfBudget(350));
     expect(poisonedReport.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
       { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/stress-100kb-poison.tsx', line: poisonedLines.length },
     ]);

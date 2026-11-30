@@ -4,8 +4,7 @@ import { disposeDsh, dshAgentParentId, dshAgentSessionId, unwrapDshAgent, type D
 import { resolveAssessDue } from '../projection.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../service.js';
 function buildActionHint(summary: Readonly<RunProjectionSummary>, assessDue: boolean): string {
-  if (summary.state === 'SCOPING') return '调用 berry_plan 完成规划锁盘';
-  if (summary.state === 'PAUSED') return summary.pauseReason ? `已暂停(${summary.pauseReason})，等待人工裁决` : '已暂停，等待人工裁决';
+  if (summary.state === 'SCOPING') return '调用 berry_plan 完成规划锁盘'; if (summary.state === 'PAUSED') return summary.pauseReason ? `已暂停(${summary.pauseReason})，等待人工裁决` : '已暂停，等待人工裁决';
   return assessDue ? '调用 berry_step(assess) 执行评估' : '调用 berry_step 推进';
 }
 export function attachPromptContextBridge(ctx: DshContext, service: BerrycodeServiceImpl, state: BerrycodeRuntimeState, config: DshPluginConfig): DshDisposable {
@@ -26,8 +25,7 @@ export function attachPromptContextBridge(ctx: DshContext, service: BerrycodeSer
         if (!summary || summary.tier <= 1 || summary.state === 'IDLE') return '';
         const assessDue = resolveAssessDue(state, binding.workspaceRoot, summary, config.periodicAssessInterval), verbose = config.verboseCapsule === true;
         return compileCapsule({
-          tier: summary.tier, state: summary.state, objectiveRevision: summary.objectiveRevision, workspaceTreeEpoch: summary.workspaceTreeEpoch, activeUnitId: summary.activeUnitId,
-          provenReqs: summary.provenReqs, totalReqs: summary.totalReqs, staleOracles: summary.staleOracles, assessDue, ...(verbose ? { actionHint: buildActionHint(summary, assessDue) } : {}),
+          tier: summary.tier, state: summary.state, objectiveRevision: summary.objectiveRevision, workspaceTreeEpoch: summary.workspaceTreeEpoch, activeUnitId: summary.activeUnitId, provenReqs: summary.provenReqs, totalReqs: summary.totalReqs, staleOracles: summary.staleOracles, assessDue, ...(verbose ? { actionHint: buildActionHint(summary, assessDue) } : {}),
         }, { verbose });
       },
     });

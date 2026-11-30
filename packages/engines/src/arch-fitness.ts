@@ -38,12 +38,9 @@ function stripComments(src: string): string {
       else { out += ch; i += 1; }
     } else if (ch === '/' && nx === '/') { while (i < src.length && src[i] !== '\n') { out += ' '; i += 1; } }
     else if (ch === '/' && nx === '*') {
-      out += '  '; i += 2;
-      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) { out += src[i] === '\n' ? '\n' : ' '; i += 1; }
-      if (i < src.length) { out += '  '; i += 2; }
+      out += '  '; i += 2; while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) { out += src[i] === '\n' ? '\n' : ' '; i += 1; } if (i < src.length) { out += '  '; i += 2; }
     } else if (ch === "'" || ch === '"') {
-      const q = ch; out += ch; i += 1;
-      while (i < src.length) { const c = src[i]!; out += c; i += 1; if (c === '\\' && i < src.length) { out += src[i]!; i += 1; } else if (c === q || c === '\n') break; }
+      const q = ch; out += ch; i += 1; while (i < src.length) { const c = src[i]!; out += c; i += 1; if (c === '\\' && i < src.length) { out += src[i]!; i += 1; } else if (c === q || c === '\n') break; }
     } else if (ch === '`') { out += ch; i += 1; tpl = true; }
     else if (depths.length > 0 && ch === '{') { depths[depths.length - 1]! += 1; out += ch; i += 1; }
     else if (depths.length > 0 && ch === '}') { const top = depths[depths.length - 1]!; out += ch; i += 1; if (top === 0) { depths.pop(); tpl = true; } else depths[depths.length - 1] = top - 1; }
@@ -112,8 +109,7 @@ function collectFiles(root: string, dir: string, out: string[]): void {
   }
 }
 function collectExports(realRoot: string, absFile: string, visited: Set<string>): Set<string> {
-  const syms = new Set<string>();
-  if (visited.has(absFile) || !existsSync(absFile)) return syms;
+  const syms = new Set<string>(); if (visited.has(absFile) || !existsSync(absFile)) return syms;
   visited.add(absFile);
   let text: string; try { text = stripComments(readFileSync(absFile, 'utf8')); } catch { return syms; }
   for (const m of text.matchAll(EXPORT_SYM_RE)) { const s = m[1] ?? m[2]; if (s) syms.add(s); }
@@ -131,8 +127,7 @@ const forbidTokens = (layers: readonly ArchLayerRule[]): string[] | null => {
   for (const l of layers) for (const pat of l.forbidImports) {
     if (!pat) continue;
     const lit = !pat.includes('*') && !pat.includes('?') ? pat : /^\*\*\/([^/*?]+)\/\*\*$/.exec(pat)?.[1]?.concat('/') ?? pat.replace(/\/\*\*$/, '').replace(/\*+/g, '**').replace(/\*\*\//g, '*').split(/[*?]+/).reduce((a, b) => (b.length > a.length ? b : a), '');
-    if (lit.length < 2) return null;
-    toks.add(lit);
+    if (lit.length < 2) return null; toks.add(lit);
   }
   return [...toks];
 };
@@ -186,8 +181,7 @@ export function runArchFitnessCheck(repoRoot: string, changedPaths?: readonly st
     if (!wantImp && !wantOwn) continue;
     const clean = raw.includes('//') || raw.includes('/*') ? stripComments(raw) : raw;
     for (const m of wantImp ? clean.matchAll(IMPORT_RE) : []) {
-      const spec = m[1] ?? m[2] ?? m[3] ?? m[4]; if (!spec) continue;
-      const line = lineOf(clean, m.index ?? 0);
+      const spec = m[1] ?? m[2] ?? m[3] ?? m[4]; if (!spec) continue; const line = lineOf(clean, m.index ?? 0);
       for (const l of matched) if (l.forbids.some((fn) => fn(spec))) add(relPath, `Layer ${l.name} forbids import "${spec}"`, line);
     }
     if (wantOwn) {

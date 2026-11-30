@@ -15,9 +15,7 @@ export function decodeDiffBytes(buf: Buffer): string | null {
   return odd >= buf.length / 4 ? buf.toString('utf16le') : null;
 }
 
-export type DiffGuardRuleId =
-  | 'EMPTY_CATCH' | 'UNJUSTIFIED_TYPE_SUPPRESSION' | 'TEST_SNIFF_BACKDOOR'
-  | 'SECURITY_GUARD_REGRESSION' | 'TEST_SKIP_OR_TAUTOLOGY' | 'SECRET_EXPOSURE';
+export type DiffGuardRuleId = | 'EMPTY_CATCH' | 'UNJUSTIFIED_TYPE_SUPPRESSION' | 'TEST_SNIFF_BACKDOOR' | 'SECURITY_GUARD_REGRESSION' | 'TEST_SKIP_OR_TAUTOLOGY' | 'SECRET_EXPOSURE';
 
 interface DiffLine { readonly line: number; readonly text: string; }
 interface StrippedLine extends DiffLine { readonly code: string; readonly comments: readonly string[]; }
@@ -161,10 +159,8 @@ function stripDiffLines(lines: readonly DiffLine[], filePath: string): StrippedL
 function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
   const byPath = new Map<string, ParsedFileDiff>();
   const getOrCreate = (raw: string): ParsedFileDiff => {
-    const path = cleanDiffPath(raw);
-    let entry = byPath.get(path);
-    if (!entry) { entry = { path, added: [], removed: [] }; byPath.set(path, entry); }
-    return entry;
+    const path = cleanDiffPath(raw); let entry = byPath.get(path);
+    if (!entry) { entry = { path, added: [], removed: [] }; byPath.set(path, entry); } return entry;
   };
   let current: ParsedFileDiff | null = null, pendingOld: string | undefined, inHunk = false, hasDiffGit = false, oldLine = 0, newLine = 0, oldRemaining = 0, newRemaining = 0;
   for (const line of diffText.split(/\r?\n/)) {
@@ -200,12 +196,10 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
 function nextContiguousNonBlank(added: readonly StrippedLine[], fromIdx: number): { readonly idx: number; readonly entry: StrippedLine } | null {
   let j = fromIdx + 1;
   while (j < added.length && added[j]!.line === added[j - 1]!.line + 1 && !added[j]!.code.replace(/;/g, '').trim() && !hasCommentText(added[j]!)) j += 1;
-  const entry = added[j];
-  return entry && entry.line === added[j - 1]!.line + 1 ? { idx: j, entry } : null;
+  const entry = added[j]; return entry && entry.line === added[j - 1]!.line + 1 ? { idx: j, entry } : null;
 }
 
-const hasPrevJustification = (prev: StrippedLine | undefined, line: number): boolean =>
-  Boolean(prev && prev.line === line - 1 && !prev.code.trim() && !SUPPRESS_ANY_RE.test(prev.text) && prev.comments.some((c) => COMMENT_JUST_RE.test(cleanComment(c))));
+const hasPrevJustification = (prev: StrippedLine | undefined, line: number): boolean => Boolean(prev && prev.line === line - 1 && !prev.code.trim() && !SUPPRESS_ANY_RE.test(prev.text) && prev.comments.some((c) => COMMENT_JUST_RE.test(cleanComment(c))));
 
 function checkEmptyCatch(path: string, added: readonly StrippedLine[], findings: DiffGuardFinding[]): void {
   const isHash = HASH_COMMENT_FILE_RE.test(path);
@@ -246,8 +240,7 @@ function checkTypeSuppression(path: string, added: readonly StrippedLine[], find
 }
 
 const isSecurityCriticalPath = (p: string, globs: readonly string[] | undefined): boolean => {
-  const camel = p.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2');
-  return globs?.length ? globs.some((g) => globMatches(g, p)) : !isTestFile(p) && (DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(camel.replace(/([A-Z])((?:OAuth|OAUTH)2?(?=[/._-]|$)|[A-Z][a-z])/g, '$1/$2').replace(/([A-Z])(OAUTH)(?=[/._-]|$)/g, '$1/$2')));
+  const camel = p.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2'); return globs?.length ? globs.some((g) => globMatches(g, p)) : !isTestFile(p) && (DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(camel.replace(/([A-Z])((?:OAuth|OAUTH)2?(?=[/._-]|$)|[A-Z][a-z])/g, '$1/$2').replace(/([A-Z])(OAUTH)(?=[/._-]|$)/g, '$1/$2')));
 };
 function checkSecurityGuardRegression(path: string, oldPath: string | undefined, added: readonly StrippedLine[], removed: readonly StrippedLine[], globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
   if (!isSecurityCriticalPath(path, globs) && !(oldPath && isSecurityCriticalPath(oldPath, globs))) return;
@@ -259,13 +252,10 @@ function checkSecurityGuardRegression(path: string, oldPath: string | undefined,
 
 /** Rung 1 同步 Diff-Hunk 守卫：检测反绕过、空 catch、测试嗅探、安全校验退化、跳测永真与凭据泄露。 */
 export function runDiffGuard(input: DiffGuardInput): DiffGuardReport {
-  const started = performance.now();
-  const findings: DiffGuardFinding[] = [];
+  const started = performance.now(); const findings: DiffGuardFinding[] = [];
   for (const file of parseUnifiedDiff(input.diffText.includes('\0') ? input.diffText.replace(/\0/g, '') : input.diffText)) {
     const testFile = isTestFile(file.path), added = stripDiffLines(file.added, file.path), removed = stripDiffLines(file.removed, file.path);
-    checkEmptyCatch(file.path, added, findings);
-    checkTypeSuppression(file.path, added, findings);
-    checkSecurityGuardRegression(file.path, file.oldPath, added, removed, input.securityCriticalGlobs, findings);
+    checkEmptyCatch(file.path, added, findings); checkTypeSuppression(file.path, added, findings); checkSecurityGuardRegression(file.path, file.oldPath, added, removed, input.securityCriticalGlobs, findings);
     for (const entry of added) {
       const secret = matchRule(entry.text, SECRET_RULES);
       if (secret) pushError(findings, 'SECRET_EXPOSURE', file.path, `Detected added ${secret.label}.`, entry.line);

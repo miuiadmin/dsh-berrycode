@@ -57,23 +57,24 @@ async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn
       if (qc !== 'ok' || uv < 1) return { status: 'tampered', detail: qc !== 'ok' ? `quick_check=${qc ?? 'failed'}` : 'uninitialized schema (user_version=0)' };
     } finally { probe.close(); }
     store = engines.SqliteStateStore.open({ dbPath, readOnly: true });
+    await store.bridgeMovedWorktreeRun(repoRoot);
     return { status: 'ok', value: fn({ engines, repoRoot, store }) };
   } catch (err) { return { status: 'tampered', detail: err instanceof Error ? err.message : String(err) }; }
   finally { store?.close(); }
 }
 
 async function cmdCheck(cwd: string): Promise<CliResult> {
-  const [{ runDiffGuard, decodeDiffBytes }, { runNativeAnalyzers }, { execHardenedGit, listDirtyPaths, resolveSafePath }] = await Promise.all([import('@berrycode/engines/diff-guard'), import('@berrycode/engines/native-analyzers'), import('@berrycode/engines/git-workspace')]);
+  const [{ runDiffGuard, decodeDiffBytes }, { runNativeAnalyzers }, { execHardenedGit, listDirtyPaths, resolveSafePath, unbornStagedDiff }] = await Promise.all([import('@berrycode/engines/diff-guard'), import('@berrycode/engines/native-analyzers'), import('@berrycode/engines/git-workspace')]);
   const { isGit, repoRoot } = await resolveGitInfo(cwd);
   let diffText = '', stagedDiff = '', dirtyPaths: string[] = [], untrackedBytes = 0;
   if (isGit) {
     const [headDiff, cachedDiff, rawDirty] = await Promise.all([execHardenedGit(repoRoot, ['diff', 'HEAD', '--']), execHardenedGit(repoRoot, ['diff', '--cached', '--']), listDirtyPaths(repoRoot)]);
-    // W88：unborn HEAD（orphan 未提交）时 `git diff HEAD` 失败——退化为工作树↔索引差分（`git diff --`）以免把整份暂存索引对隐式空树重判为新增代码。
-    // W90：但 `git diff --cached`（索引 vs 空树）必须照常参与，否则 `git add` 过的空 catch 等注水代码会被 CLI 判 PASS（staged slop 必须拦）。已有提交时二者等价合并，无回归。
+    // W88 / W89-F3：unborn HEAD（orphan 未提交）时 `git diff HEAD` 失败。工作树↔索引差分照取；staged 不再整体抑制
+    // （新增暂存 slop 漏判），改经 unbornStagedDiff 以既有本地 ref 树为基线只判新增/改后重暂存内容，既有类文件不重判，与引擎 buildHostGitDiff 对齐。
     const unborn = headDiff.exitCode !== 0;
     const fallback = unborn ? await execHardenedGit(repoRoot, ['diff', '--']) : headDiff;
     diffText = fallback.exitCode === 0 ? fallback.stdout : '';
-    stagedDiff = cachedDiff.exitCode === 0 ? cachedDiff.stdout : '';
+    stagedDiff = unborn ? await unbornStagedDiff(repoRoot) : (cachedDiff.exitCode === 0 ? cachedDiff.stdout : '');
     const dirty = rawDirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG'); dirtyPaths = dirty.map((d) => d.path);
     for (const d of dirty) if (d.untracked && !/[\r\n]/.test(d.path)) {
       const s = resolveSafePath(repoRoot, d.path); if (!s.insideRepo || s.nestedSubmodule) continue;

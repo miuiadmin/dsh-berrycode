@@ -5,10 +5,8 @@ import { normalizePosixPath, truncateUtf8, type GitRecoveryPlan, type RecoveryBr
 import { execHardenedGit, listDirtyPaths } from './git-workspace.js';
 export const RECOVERY_BRIEFING_MAX_BYTES = 1536, RING_LOG_HEAD_BYTES = 16 * 1024, RING_LOG_TAIL_BYTES = 64 * 1024, LOG_DIR_MAX_BYTES = 50 * 1024 * 1024;
 export interface CrashRecoveryOptions {
-  readonly repoRoot: string; readonly runId: string; readonly state: RunState; readonly activeUnitId: string | null;
-  readonly managedPaths: readonly string[]; readonly preRunWipPaths?: readonly string[];
-  readonly pendingIntegrationTreeSha?: string | null; readonly logPath?: string;
-  readonly lastEventsSummary?: readonly string[]; readonly isPidAlive?: (pid: number) => boolean;
+  readonly repoRoot: string; readonly runId: string; readonly state: RunState; readonly activeUnitId: string | null; readonly managedPaths: readonly string[]; readonly preRunWipPaths?: readonly string[];
+  readonly pendingIntegrationTreeSha?: string | null; readonly logPath?: string; readonly lastEventsSummary?: readonly string[]; readonly isPidAlive?: (pid: number) => boolean;
 }
 const RING_MARKER = Buffer.from('\n...[RING_TRUNCATED]...\n', 'utf8'), STALE_LOCK_AGE_MS = 60_000, HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 const REDACT_RULES: readonly (readonly [RegExp, string])[] = [
@@ -22,12 +20,9 @@ export const redactSensitiveText = (text: string): string => REDACT_RULES.reduce
 /** 环形落盘日志（超 16KB+64KB 保留首 16KB + 截断标记 + 尾 64KB），并按 mtime 淘汰超额 `.log`。 */
 export function writeRingLog(logPath: string, content: string, logDirMaxBytes = LOG_DIR_MAX_BYTES): void {
   const absPath = path.resolve(logPath), dir = path.dirname(absPath), raw = Buffer.from(content, 'utf8');
-  const out = raw.length > RING_LOG_HEAD_BYTES + RING_LOG_TAIL_BYTES
-    ? Buffer.concat([raw.subarray(0, RING_LOG_HEAD_BYTES), RING_MARKER, raw.subarray(raw.length - RING_LOG_TAIL_BYTES)]) : raw;
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(absPath, out);
-  const logs: { full: string; mtimeMs: number; size: number }[] = [];
-  let total = 0;
+  const out = raw.length > RING_LOG_HEAD_BYTES + RING_LOG_TAIL_BYTES ? Buffer.concat([raw.subarray(0, RING_LOG_HEAD_BYTES), RING_MARKER, raw.subarray(raw.length - RING_LOG_TAIL_BYTES)]) : raw;
+  fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(absPath, out);
+  const logs: { full: string; mtimeMs: number; size: number }[] = []; let total = 0;
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!e.isFile() || !e.name.endsWith('.log')) continue;
     try { const full = path.join(dir, e.name), st = fs.statSync(full); total += st.size; logs.push({ full, mtimeMs: st.mtimeMs, size: st.size }); } catch { /* ignore */ }
@@ -42,18 +37,13 @@ export function readTailRedacted(logPath: string, tailBytes = 4096): string {
   if (tailBytes <= 0) return '';
   let fd: number | undefined;
   try {
-    const { size } = fs.fstatSync((fd = fs.openSync(logPath, 'r')));
-    if (size <= 0) return '';
-    const start = Math.max(0, size - tailBytes), readStart = start > 0 ? Math.max(0, start - 4096) : 0, buf = Buffer.allocUnsafe(size - readStart);
-    let off = 0, skip = 0;
+    const { size } = fs.fstatSync((fd = fs.openSync(logPath, 'r'))); if (size <= 0) return '';
+    const start = Math.max(0, size - tailBytes), readStart = start > 0 ? Math.max(0, start - 4096) : 0, buf = Buffer.allocUnsafe(size - readStart); let off = 0, skip = 0;
     for (let n = 0; off < buf.length && (n = fs.readSync(fd, buf, off, buf.length - off, readStart + off)) > 0; off += n) { /* read */ }
     if (readStart > 0) while (skip < off && (buf[skip]! & 0xc0) === 0x80) skip += 1;
-    let text = buf.subarray(skip, off).toString('utf8');
-    if (readStart > 0) { const nl = text.indexOf('\n'); text = nl >= 0 ? text.slice(nl + 1) : ''; }
-    text = redactSensitiveText(text).replace(/^[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED]');
-    const out = Buffer.from(text, 'utf8');
-    if (out.length <= tailBytes) return text;
-    let cut = out.length - tailBytes;
+    let text = buf.subarray(skip, off).toString('utf8'); if (readStart > 0) { const nl = text.indexOf('\n'); text = nl >= 0 ? text.slice(nl + 1) : ''; }
+    text = redactSensitiveText(text).replace(/^[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED]'); const out = Buffer.from(text, 'utf8');
+    if (out.length <= tailBytes) return text; let cut = out.length - tailBytes;
     while (cut < out.length && (out[cut]! & 0xc0) === 0x80) cut += 1;
     const trimmed = out.subarray(cut).toString('utf8'), nl = out[cut - 1] === 0x0a ? -1 : trimmed.indexOf('\n');
     return nl >= 0 && nl < trimmed.length - 1 ? trimmed.slice(nl + 1) : trimmed;
@@ -62,10 +52,8 @@ export function readTailRedacted(logPath: string, tailBytes = 4096): string {
 const resolveGitDir = (repoRoot: string): string | null => {
   try {
     const dotGit = path.join(repoRoot, '.git'), st = fs.lstatSync(dotGit);
-    if (st.isDirectory()) return dotGit;
-    const m = st.isFile() ? /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8')) : null;
-    const t = m?.[1] ? path.resolve(repoRoot, m[1].trim()) : null;
-    return t && fs.existsSync(t) ? t : null;
+    if (st.isDirectory()) return dotGit; const m = st.isFile() ? /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8')) : null;
+    const t = m?.[1] ? path.resolve(repoRoot, m[1].trim()) : null; return t && fs.existsSync(t) ? t : null;
   } catch { return null; }
 };
 const defaultIsPidAlive = (pid: number): boolean => {
@@ -92,29 +80,23 @@ export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) 
   scan(gitDir, false); scan(path.join(gitDir, 'refs'), true);
   for (const full of locks) {
     try {
-      const st = fs.lstatSync(full);
-      if (!st.isFile()) continue;
-      const m = st.size > 0 && st.size <= 256 ? /^\s*(?:\{\s*"pid"\s*:\s*(\d+)\s*\}|(?:pid\s*[:=]\s*)?(\d+))\s*$/i.exec(fs.readFileSync(full, 'utf8')) : null;
-      const pid = Number(m?.[1] ?? m?.[2]), stale = pid > 0 ? !checkPid(pid) : Date.now() - st.mtimeMs >= STALE_LOCK_AGE_MS;
+      const st = fs.lstatSync(full); if (!st.isFile()) continue;
+      const m = st.size > 0 && st.size <= 256 ? /^\s*(?:\{\s*"pid"\s*:\s*(\d+)\s*\}|(?:pid\s*[:=]\s*)?(\d+))\s*$/i.exec(fs.readFileSync(full, 'utf8')) : null; const pid = Number(m?.[1] ?? m?.[2]), stale = pid > 0 ? !checkPid(pid) : Date.now() - st.mtimeMs >= STALE_LOCK_AGE_MS;
       if (stale) { fs.rmSync(full, { force: true }); cleared.push(normalizePosixPath(path.relative(realRoot, full))); }
     } catch { /* ignore */ }
   }
   return cleared.sort();
 }
 function fitRecoveryBriefing(input: RecoveryBriefing): RecoveryBriefing {
-  const bytesOf = (b: RecoveryBriefing): number => Buffer.byteLength(JSON.stringify(b), 'utf8');
-  if (bytesOf(input) <= RECOVERY_BRIEFING_MAX_BYTES) return input;
-  let { runId, activeUnitId, crashRef } = input;
-  const restoredPaths = [...input.restoredPaths], preservedWipPaths = [...input.preservedWipPaths], lastEventsSummary = [...input.lastEventsSummary];
+  const bytesOf = (b: RecoveryBriefing): number => Buffer.byteLength(JSON.stringify(b), 'utf8'); if (bytesOf(input) <= RECOVERY_BRIEFING_MAX_BYTES) return input;
+  let { runId, activeUnitId, crashRef } = input; const restoredPaths = [...input.restoredPaths], preservedWipPaths = [...input.preservedWipPaths], lastEventsSummary = [...input.lastEventsSummary];
   const make = (redactedLogTail: string): RecoveryBriefing => ({ ...input, runId, activeUnitId, crashRef, restoredPaths, preservedWipPaths, lastEventsSummary, redactedLogTail });
   const trim = (val: string, set: (v: string) => void): void => { let lo = 0, hi = Buffer.byteLength(val, 'utf8'); while (lo < hi) { const mid = (lo + hi + 1) >> 1; set(truncateUtf8(val, mid)); if (bytesOf(make('')) <= RECOVERY_BRIEFING_MAX_BYTES) lo = mid; else hi = mid - 1; } set(truncateUtf8(val, lo)); };
   while (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES) {
     if (lastEventsSummary.length > 0) lastEventsSummary.shift(); else if (preservedWipPaths.length > 0) preservedWipPaths.pop(); else if (restoredPaths.length > 0) restoredPaths.pop(); else break;
   }
-  if (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES && activeUnitId) trim(activeUnitId, (v) => { activeUnitId = v; });
-  if (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES && crashRef) trim(crashRef, (v) => { crashRef = v; });
-  if (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES && runId) trim(runId, (v) => { runId = v; });
-  const tail = input.redactedLogTail, sliceTail = (n: number): string => { const s = tail.length - n; return tail.slice(s > 0 && tail.charCodeAt(s) >= 0xdc00 && tail.charCodeAt(s) <= 0xdfff ? s + 1 : s); };
+  if (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES && activeUnitId) trim(activeUnitId, (v) => { activeUnitId = v; }); if (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES && crashRef) trim(crashRef, (v) => { crashRef = v; });
+  if (bytesOf(make('')) > RECOVERY_BRIEFING_MAX_BYTES && runId) trim(runId, (v) => { runId = v; }); const tail = input.redactedLogTail, sliceTail = (n: number): string => { const s = tail.length - n; return tail.slice(s > 0 && tail.charCodeAt(s) >= 0xdc00 && tail.charCodeAt(s) <= 0xdfff ? s + 1 : s); };
   let lo = 0, hi = tail.length;
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (bytesOf(make(sliceTail(mid))) <= RECOVERY_BRIEFING_MAX_BYTES) lo = mid; else hi = mid - 1; }
   return make(sliceTail(lo));

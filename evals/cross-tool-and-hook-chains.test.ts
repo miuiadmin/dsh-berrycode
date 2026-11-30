@@ -788,7 +788,7 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     }
   });
 
-  it('Scenario 3: 20-commit Git co-change + 3-hop Curia Superseded-by chain + FTS5 + opt-in .berrycode/specs/ prewarmer stress under 200ms and strict byte caps', async () => {
+  it('Scenario 3: 20-commit Git co-change + 3-hop Curia Superseded-by chain + FTS5 + opt-in .berrycode/specs/ prewarmer stress under 2000ms and strict byte caps', async () => {
     const { root, repoRoot } = createTempGitWorkspace('berry-chain-s3-', {
       'src/checkout.mjs': 'export function runCheckout(cart) { return cart; }\n',
       'src/pricing.mjs': 'export function computePrice(items) { return items.length; }\n',

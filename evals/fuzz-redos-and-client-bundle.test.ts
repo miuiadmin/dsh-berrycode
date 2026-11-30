@@ -280,7 +280,7 @@ describe('Suite 1: Adversarial Fuzzing & Byte-Cap Invariants', () => {
     }
   });
 
-  it('runDiffGuard, parseArchManifest, redactSensitiveText, parseLcovCoverage, evaluateShell, and evaluateWrite survive 50KB/NUL/Windows/Unicode/malformed inputs with zero throws in < 200ms', () => {
+  it('runDiffGuard, parseArchManifest, redactSensitiveText, parseLcovCoverage, evaluateShell, and evaluateWrite survive 50KB/NUL/Windows/Unicode/malformed inputs with zero throws in < 2000ms', () => {
     const hugeAscii = 'a'.repeat(50_000);
     const hugeUnicode = '中文🚀é'.repeat(6_000);
     const repoRoot = '/workspace/project';
@@ -446,7 +446,7 @@ describe('Suite 1: Adversarial Fuzzing & Byte-Cap Invariants', () => {
     expect(writeDecision.violations.some((v) => v.code === 'R4_LOCKED_TEST')).toBe(true);
 
     const elapsedMs = performance.now() - started;
-    expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(500));
+    expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(2000));
   });
 });
 

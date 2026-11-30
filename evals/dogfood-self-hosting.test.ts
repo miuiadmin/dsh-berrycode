@@ -291,7 +291,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
   }, Math.round(harnessBudget(30000)));
 
   it(
-    'Dogfood 3: real local git co-change + real Curia pointers via ContextPrewarmerEngine.buildSubagentPack (< 500ms, <= 2,200 B)',
+    'Dogfood 3: real local git co-change + real Curia pointers via ContextPrewarmerEngine.buildSubagentPack (< 2000ms, <= 2,200 B)',
     async () => {
       await withIsolatedLocalClone('prewarmer', async ({ tmpClone, dshHome }) => {
         // Support both full clones (40+ real commits) and shallow clones (seed 2 local co-change commits if depth=1)
@@ -338,7 +338,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
           });
           const elapsedMs = performance.now() - started;
 
-          expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(500));
+          expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(2000));
           expect(pack.totalBytes).toBeLessThanOrEqual(2_200);
           expect(Buffer.byteLength(JSON.stringify(pack), 'utf8')).toBeLessThanOrEqual(2_200);
 

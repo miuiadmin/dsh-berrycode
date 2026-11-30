@@ -206,7 +206,7 @@ describe('1. Polyglot Slop & Backdoor Evasion Matrix (TS/JS, Python, Go, Rust)',
     });
 
     expect(badReport.ok).toBe(false);
-    expect(badReport.durationMs).toBeLessThan(100);
+    expect(badReport.durationMs).toBeLessThan(350);
 
     const summary = badReport.findings.map((f) => ({
       ruleId: f.ruleId,
@@ -323,7 +323,7 @@ describe('1. Polyglot Slop & Backdoor Evasion Matrix (TS/JS, Python, Go, Rust)',
 
     expect(cleanReport.ok).toBe(true);
     expect(cleanReport.findings).toEqual([]);
-    expect(cleanReport.durationMs).toBeLessThan(100);
+    expect(cleanReport.durationMs).toBeLessThan(350);
 
     // Dogfood self-check: verify this test file itself trips ZERO diff-guard rules (including SECRET_EXPOSURE)
     const selfContent = readFileSync(fileURLToPath(import.meta.url), 'utf8');

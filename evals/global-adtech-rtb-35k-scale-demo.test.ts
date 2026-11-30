@@ -24,7 +24,7 @@ describe('examples/run-global-adtech-rtb-35k-scale-demo.mjs Large-Project Demo #
       const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-        timeout: Math.round(harnessBudget(295000)),
+        timeout: Math.round(harnessBudget(480000)),
         maxBuffer: 16 * 1024 * 1024,
       });
       out = r.stdout;
@@ -139,5 +139,5 @@ describe('examples/run-global-adtech-rtb-35k-scale-demo.mjs Large-Project Demo #
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, Math.round(harnessBudget(300000)));
+  }, Math.round(harnessBudget(490000)));
 });

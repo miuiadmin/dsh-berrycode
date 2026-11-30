@@ -318,7 +318,7 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     expect(ms).toBeLessThan(5000);
   }, Math.round(harnessBudget(30000)));
 
-  it('W87-5 demos #58/#59/#60 wiring: root scripts + demo:all (63 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
+  it('W87-5 demos #58/#59/#60 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:nestedwt', 'examples/run-nested-worktree-bisect-demo.mjs', 'evals/nested-worktree-bisect-demo.test.ts'],
@@ -331,15 +331,15 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
       expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
     }
     const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(63);
-    expect(steps.slice(-6, -3)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
-    expect(new Set(steps).size).toBe(63);
+    expect(steps).toHaveLength(66);
+    expect(steps.slice(-9, -6)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
+    expect(new Set(steps).size).toBe(66);
 
     const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 63 个示例索引');
-    expect(examplesReadme).toContain('全部 63 个');
-    expect(examplesReadme).toContain('所有 63 个示例脚本');
-    expect(examplesReadme).toContain('五十一大规模化');
+    expect(examplesReadme).toContain('## 66 个示例索引');
+    expect(examplesReadme).toContain('全部 66 个');
+    expect(examplesReadme).toContain('所有 66 个示例脚本');
+    expect(examplesReadme).toContain('五十四大规模化');
     for (const [script, demo, evalFile] of newDemos) {
       expect(examplesReadme).toContain(`pnpm run ${script}`);
       expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);

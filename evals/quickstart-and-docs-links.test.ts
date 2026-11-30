@@ -211,7 +211,7 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
     expect(discoveredByDoc.get('examples/README.md')).toEqual(expect.arrayContaining(['build', 'demo:all']));
   });
 
-  it('3. Documented examples/run-*.mjs Catalog Parity: README.md and examples/README.md cover 100% of all 63 disk scripts with zero omissions or stale names', () => {
+  it('3. Documented examples/run-*.mjs Catalog Parity: README.md and examples/README.md cover 100% of all 66 disk scripts with zero omissions or stale names', () => {
     const examplesDir = join(REPO_ROOT, 'examples');
     const diskDemos = readdirSync(examplesDir)
       .filter((entry) => /^run-.*\.mjs$/.test(entry))
@@ -233,10 +233,10 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
     expect(readmeEnText).toContain('examples/README.md');
     for (const ref of readmeAllDemos) expect(diskDemos).toContain(ref);
 
-    // Every mention in examples/README.md must match the 63 files on disk with zero omissions or stale names
+    // README.md 与 examples/README.md 的并集必须覆盖磁盘上全部演示脚本，零遗漏、零过期名称
     expect([...new Set([...examplesReadmeDemos, ...readmeAllDemos])].sort()).toEqual(diskDemos);
 
-    // Cross-check root package.json scripts["demo:all"] parity with the same 63 files
+    // Cross-check root package.json scripts["demo:all"] parity with the same 66 files
     const pkgJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>;
     };

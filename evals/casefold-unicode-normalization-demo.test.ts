@@ -65,6 +65,11 @@ describe('examples/run-casefold-unicode-normalization-demo.mjs Large-Project Dem
     // FS sensitivity is probed at runtime; both branches are valid by-design characterizations.
     const probeMatch = /caseInsensitive=(true|false) \| normInsensitive=(true|false)/.exec(out);
     expect(probeMatch).toBeTruthy();
+    // Platform-agnostic: assert the branch-specific characterization that matches the probed FS.
+    const caseInsensitive = probeMatch![1] === 'true';
+    const normInsensitive = probeMatch![2] === 'true';
+    expect(out).toContain(caseInsensitive ? 'sameFile=ROLLED_BACK(tracked case preserved)' : 'distinctFile=REMOVED');
+    expect(out).toContain(normInsensitive ? 'canonicalEquivalent=ROLLED_BACK(NFC byte-exact)' : 'distinctNFD=REMOVED');
 
     const redMatch = /RED\(fail=(\d+)\) -> GREEN\(passed=(\d+)\)/.exec(out);
     expect(redMatch).toBeTruthy();

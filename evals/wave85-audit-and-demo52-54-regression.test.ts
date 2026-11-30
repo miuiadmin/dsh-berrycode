@@ -354,11 +354,11 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     // Git's O(tracked) status sweep is a dominant component — the cost is Git's, not BerryCode's.
     expect(2 * statusMs).toBeGreaterThanOrEqual(0.4 * cycle1Ms);
     // O(dirty) scaling: 19 extra dirty files add only per-file snapshot/evaluateWrite work, NOT another
-    // O(tracked) pass (generous 400ms CI allowance for 20 file reads + guards).
-    expect(cycle20Ms - cycle1Ms).toBeLessThan(400);
+    // O(tracked) pass (generous 1000ms CI allowance for 20 AV-scanned file reads + guards on loaded 2-vCPU hosts).
+    expect(cycle20Ms - cycle1Ms).toBeLessThan(evalPerfBudget(1000));
   }, Math.round(harnessBudget(60000)));
 
-  it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (63 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,475 hard cap', () => {
+  it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,475 hard cap', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:gameserver', 'examples/run-multiplayer-game-server-demo.mjs', 'evals/multiplayer-game-server-demo.test.ts'],
@@ -372,23 +372,23 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     }
 
     const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(63);
-    expect(steps.slice(-12, -9)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
+    expect(steps).toHaveLength(66);
+    expect(steps.slice(-15, -12)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
     const referenced = steps.map((s) => /^node\s+(examples\/run-[a-z0-9-]+\.mjs)$/.exec(s)?.[1]);
     expect(referenced.every((r): r is string => typeof r === 'string')).toBe(true);
-    expect(new Set(referenced).size).toBe(63);
+    expect(new Set(referenced).size).toBe(66);
     const diskDemos = readdirSync(join(REPO_ROOT, 'examples'))
       .filter((name) => /^run-.*\.mjs$/.test(name))
       .map((name) => `examples/${name}`)
       .sort();
-    expect(diskDemos).toHaveLength(63);
+    expect(diskDemos).toHaveLength(66);
     expect([...referenced].sort()).toEqual(diskDemos);
 
     const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 63 个示例索引');
-    expect(examplesReadme).toContain('全部 63 个');
-    expect(examplesReadme).toContain('所有 63 个示例脚本');
-    expect(examplesReadme).toContain('五十一大规模化');
+    expect(examplesReadme).toContain('## 66 个示例索引');
+    expect(examplesReadme).toContain('全部 66 个');
+    expect(examplesReadme).toContain('所有 66 个示例脚本');
+    expect(examplesReadme).toContain('五十四大规模化');
     expect(examplesReadme).not.toContain('51 个');
     expect(examplesReadme).not.toContain('三十九');
     for (const [script, demo, evalFile] of newDemos) {

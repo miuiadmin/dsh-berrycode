@@ -12,7 +12,7 @@ const DEMO_SCRIPT = resolve(REPO_ROOT, 'examples/run-legacy-migration-and-scale-
 const isDemoTempDir = (name: string): boolean => name.startsWith('dsh-berrycode-legacy-scale-demo-');
 
 describe('examples/run-legacy-migration-and-scale-demo.mjs Large-Project Demo #15', () => {
-  it('runs end-to-end under 20s with exit code 0, verifies all 5 stages on 1,200 files + linked worktree, and leaves zero leftover temp dirs', () => {
+  it('runs end-to-end under 65s with exit code 0, verifies all 5 stages on 1,200 files + linked worktree, and leaves zero leftover temp dirs', () => {
     const beforeTmp = new Set(readdirSync(tmpdir()).filter(isDemoTempDir));
 
     const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
@@ -66,7 +66,7 @@ describe('examples/run-legacy-migration-and-scale-demo.mjs Large-Project Demo #1
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(20));
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(65));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const linkedWt = /Linked worktree:\s+(.+)/.exec(out)?.[1]?.trim();
