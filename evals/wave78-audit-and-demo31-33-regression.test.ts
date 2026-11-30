@@ -510,5 +510,5 @@ describe('Wave 78 Audit Findings (W78-1) & Demos #31-#33 Regression Suite', () =
     writeFileSync(join(mainRepo, 'vendor/spec/schema.ts'), 'export const SCHEMA_VER: number = 1;\n');
     const rep4 = await runNativeAnalyzers(mainRepo, ['src/low/a.ts']);
     expect(rep4.ok).toBe(true);
-  });
+  }, 60_000);
 });

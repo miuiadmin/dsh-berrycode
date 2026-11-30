@@ -274,12 +274,16 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   return out(undefined, activePolicy, resolvedPaths);
 }
 
-const GUARD_EVAL_CACHE = new Map<string | symbol, { readonly args: unknown; readonly results: Map<object, FirewallDecision | Promise<FirewallDecision>> }>();
+const GUARD_EVAL_CACHE = new Map<string | symbol, { readonly runId: string; readonly tool: string; readonly pathsKey: string; readonly args: unknown; readonly argsSnap: string; readonly results: Map<object, FirewallDecision | Promise<FirewallDecision>> }>();
+const isCacheToken = (t: unknown): t is string | symbol => typeof t === 'symbol' || (typeof t === 'string' && t.length > 0);
+const snapArgs = (a: unknown): string | null => { try { return a === undefined ? '' : (JSON.stringify(a) ?? ''); } catch { return null; } };
 const buildWriteIntent = (exec: DshToolExecution, paths: readonly string[]): WriteIntent => {
   const args = exec.arguments, content = args ? (['content', 'new_string', 'new_str', 'file_text', 'patch', 'input'] as const).map((k) => args[k]).find((v): v is string => typeof v === 'string') : undefined;
   return { paths, tool: exec.name, ...(content !== undefined ? { content } : {}), ...(args ? { arguments: args } : {}) };
 };
 export function evaluateToolGuard(exec: DshToolExecution, deps: FirewallBridgeDeps): DshToolGuardDecision {
+  const tok = isCacheToken(exec.token) ? exec.token : null;
+  if (tok !== null) GUARD_EVAL_CACHE.delete(tok);
   const { decision, activePolicy, resolvedPaths } = evaluateCoreSync(exec, deps);
   if (decision || !activePolicy || READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return decision;
   const strict = isRealDshExec(exec), intent = buildWriteIntent(exec, resolvedPaths), results = new Map<object, FirewallDecision | Promise<FirewallDecision>>();
@@ -290,15 +294,17 @@ export function evaluateToolGuard(exec: DshToolExecution, deps: FirewallBridgeDe
     const ext = decisionFromExt(guard.id, exec.name, res, strict);
     if (ext) return ext;
   }
-  if (results.size > 0) { if (GUARD_EVAL_CACHE.size >= 64) GUARD_EVAL_CACHE.delete(GUARD_EVAL_CACHE.keys().next().value!); GUARD_EVAL_CACHE.set(exec.token, { args: exec.arguments, results }); }
+  const argsSnap = tok !== null && results.size > 0 ? snapArgs(exec.arguments) : null;
+  if (tok !== null && argsSnap !== null) { if (GUARD_EVAL_CACHE.size >= 64) GUARD_EVAL_CACHE.delete(GUARD_EVAL_CACHE.keys().next().value!); GUARD_EVAL_CACHE.set(tok, { runId: activePolicy.runId, tool: exec.name, pathsKey: resolvedPaths.join('\0'), args: exec.arguments, argsSnap, results }); }
   return undefined;
 }
 export async function evaluateToolPreExecute(exec: DshToolExecution, deps: FirewallBridgeDeps): Promise<DshPreExecuteDecision> {
-  const cached = GUARD_EVAL_CACHE.get(exec.token); if (cached) GUARD_EVAL_CACHE.delete(exec.token);
+  const tok = isCacheToken(exec.token) ? exec.token : null, cached = tok !== null ? GUARD_EVAL_CACHE.get(tok) : undefined; if (cached && tok !== null) GUARD_EVAL_CACHE.delete(tok);
   const { decision, activePolicy, resolvedPaths } = evaluateCoreSync(exec, deps);
   if (decision) return { kind: 'deny', ...decision };
   if (!activePolicy || READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return undefined;
-  const strict = isRealDshExec(exec), intent = buildWriteIntent(exec, resolvedPaths), prior = cached && cached.args === exec.arguments ? cached.results : undefined;
+  const strict = isRealDshExec(exec), intent = buildWriteIntent(exec, resolvedPaths), argsSnap = cached ? snapArgs(exec.arguments) : null;
+  const prior = cached && argsSnap !== null && cached.runId === activePolicy.runId && cached.tool === exec.name && cached.pathsKey === resolvedPaths.join('\0') && cached.args === exec.arguments && cached.argsSnap === argsSnap ? cached.results : undefined;
   for (const guard of deps.service?.getGuards() ?? []) {
     const ext = decisionFromExt(guard.id, exec.name, await (prior?.has(guard) ? prior.get(guard)! : guard.evaluate(intent)), strict);
     if (ext) return { kind: 'deny', ...ext };

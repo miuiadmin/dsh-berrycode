@@ -54,7 +54,7 @@ function stripComments(src: string): string {
 export const findArchManifestPath = (repoRoot: string): string | null => ['arch-manifest.yaml', 'arch-manifest.yml'].map((f) => join(repoRoot, '.berrycode', f)).find(existsSync) ?? null;
 
 export function parseArchManifest(raw: string): ArchManifest {
-  const trimmed = raw.trim(), empty: ArchManifest = { layers: [], canonicalOwners: {}, publicApi: {} };
+  const src = raw.replace(/^\uFEFF/, ''), trimmed = src.trim(), empty: ArchManifest = { layers: [], canonicalOwners: {}, publicApi: {} };
   if (!trimmed) return empty;
   if (trimmed.startsWith('{')) {
     const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -75,7 +75,7 @@ export function parseArchManifest(raw: string): ArchManifest {
     else if (k === 'globs') { field = 'globs'; fieldInd = ind; if (v) l.globs.push(...parseList(v)); }
     else if (k === 'forbid_imports' || k === 'forbidImports') { field = 'forbid'; fieldInd = ind; if (v) l.forbidImports.push(...parseList(v)); }
   };
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of src.split(/\r?\n/)) {
     const clean = stripYaml(line), t = clean.trim();
     if (!t) continue;
     const ind = clean.search(/\S/);
@@ -142,7 +142,7 @@ function gitGrepCandidates(realRoot: string, forbidPats: readonly string[] | nul
   const base = ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotepath=false'];
   const opts = { cwd: realRoot, env: sanitizeChildEnv(), encoding: 'utf8' as const, maxBuffer: 16 * 1024 * 1024 }, patArgs = pats.flatMap((p) => ['-e', p]);
   const specs = ['--', ...RESOLVE_EXTS.map((e) => `:(icase)*${e}`), ':(exclude)node_modules', ':(exclude)dist', ':(exclude)lib', ':(exclude)*/node_modules/*', ':(exclude)*/dist/*', ':(exclude)*/lib/*'];
-  const s = spawnSync('git', [...base, '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching'], opts);
+  const s = spawnSync('git', [...base, 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching'], opts);
   if (s.error || s.status !== 0) return null;
   const mergeStatus = (out: Set<string>, includeDirty: boolean): void => {
     const toks = s.stdout.split('\0'), afterSp = (x: string, n: number): string | null => { let p = -1; for (let k = 0; k < n; k += 1) { p = x.indexOf(' ', p + 1); if (p < 0) return null; } return x.slice(p + 1); };

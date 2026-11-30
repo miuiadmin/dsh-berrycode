@@ -55,7 +55,7 @@ const EXPORT_RULES: readonly (readonly [RegExp, (m: RegExpExecArray) => ExportEn
 function extractExportEntries(fileContent: string): readonly ExportEntry[] {
   const seen = new Set<string>(), out: ExportEntry[] = [];
   let inBlock = false;
-  for (const line of fileContent.split(/\r?\n/)) {
+  for (const line of fileContent.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const t = line.trim();
     if (inBlock) { if (t.includes('*/')) inBlock = false; continue; }
     if (t.startsWith('/*')) { if (!t.includes('*/')) inBlock = true; continue; }

@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { computeEventHash, GENESIS_HASH, type AmendmentReconcileInput, type AmendmentReconcileResult, type AssessVerdict, type BerryErrorCode, type IntegritySentinelResult, type LedgerNote, type LedgerNoteKind, type OracleKind, type OracleProofStatus, type OracleRecord, type ReqKind, type ReqStatus, type RequirementRecord, type RunOutcome, type RunRecord, type RunState, type RunTier, type StateStorePort, type StateTx, type TimeoutTier, type UnitKind, type UnitStatus, type WorkUnitRecord } from '@berrycode/core';
 import { CODE_SCHEMA_VERSION, runSqliteMigrations, SchemaVersionTooNewError } from './sqlite-migrations.js';
@@ -19,13 +19,11 @@ export interface StoredEventRecord { readonly seq: number; readonly runId: strin
 export type RunFieldPatch = Partial<Pick<RunRecord, 'activeUnitId' | 'state' | 'outcome' | 'currentObjective' | 'objectiveRevision' | 'activeCheckpointRef' | 'pendingIntegrationTreeSha' | 'workspaceTreeEpoch' | 'ultracodeClarified' | 'unitsDoneSinceAssess' | 'remediationRounds' | 'lastAssessWorkflowId' | 'lastAssessEpoch' | 'lastAssessVerdict' | 'maxBudgetUsd' | 'spentUsd' | 'spentTokens' | 'maxHours' | 'leaseExpiresAt'>>;
 
 export class ControlPlaneTamperedError extends Error {
-  readonly code: Extract<BerryErrorCode, 'CONTROL_PLANE_TAMPERED'> = 'CONTROL_PLANE_TAMPERED';
-  override readonly name = 'ControlPlaneTamperedError';
+  readonly code: Extract<BerryErrorCode, 'CONTROL_PLANE_TAMPERED'> = 'CONTROL_PLANE_TAMPERED'; override readonly name = 'ControlPlaneTamperedError';
   constructor(detail: string) { super(detail); }
 }
 export class RunLockedError extends Error {
-  readonly code: Extract<BerryErrorCode, 'RUN_LOCKED_BY_OTHER_SESSION'> = 'RUN_LOCKED_BY_OTHER_SESSION';
-  override readonly name = 'RunLockedError';
+  readonly code: Extract<BerryErrorCode, 'RUN_LOCKED_BY_OTHER_SESSION'> = 'RUN_LOCKED_BY_OTHER_SESSION'; override readonly name = 'RunLockedError';
   readonly activeRunId: string; readonly ownerSessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number;
   constructor(run: RunRecord) { super(`Workspace locked by session ${run.ownerSessionId} (pid=${run.ownerPid}, run=${run.runId})`); this.activeRunId = run.runId; this.ownerSessionId = run.ownerSessionId; this.ownerPid = run.ownerPid; this.leaseExpiresAt = run.leaseExpiresAt; }
 }
@@ -49,7 +47,10 @@ const parseArr = (raw: unknown): readonly string[] => { const p: unknown = JSON.
 const toSnake = (key: string): string => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 const sanitizeFtsQuery = (query: string): string | null => { const toks = [...new Set(query.slice(0, 4096).replace(/[\x00-\x1f"'`]/g, ' ').split(/\s+/).map((t) => t.slice(0, 64)).filter((t) => t.length > 0 && /[\p{L}\p{N}]/u.test(t)))].slice(0, 32); return toks.length === 0 ? null : toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(' '); };
 const matchesScopePrefix = (noteScope: string, scopePath: string): boolean => { const norm = scopePath.replace(/\/+$/, ''); return norm === '' || (scopePath.endsWith('/') ? noteScope.startsWith(scopePath) : noteScope === norm || noteScope.startsWith(`${norm}/`)); };
-const canonWs = (ws: string): string => { try { return realpathSync(ws); } catch { return ws; } };
+export const canonWs = (ws: string): string => {
+  if (!ws) return ws;
+  try { return realpathSync(ws); } catch { for (let cur = resolve(ws), tail: string[] = [], p = dirname(cur); p !== cur; cur = p, p = dirname(cur)) { tail.unshift(basename(cur)); try { return join(realpathSync(p), ...tail); } catch { /* keep walking */ } } return ws; }
+};
 const wsMatch = (ws: string): readonly string[] => { const c = canonWs(ws); return c === ws ? [ws] : [c, ws]; };
 
 const mapRunRow = (r: Row): RunRecord => ({ runId: String(r.run_id), workspaceRoot: String(r.workspace_root), ownerSessionId: String(r.owner_session_id), ownerPid: Number(r.owner_pid), leaseExpiresAt: Number(r.lease_expires_at), activeUnitId: optStr(r.active_unit_id), tier: Number(r.tier) as RunTier, state: String(r.state) as RunState, outcome: optStr(r.outcome) as RunOutcome, originalObjective: String(r.original_objective), currentObjective: String(r.current_objective), objectiveRevision: Number(r.objective_revision), baseCommitSha: String(r.base_commit_sha), activeCheckpointRef: optStr(r.active_checkpoint_ref), pendingIntegrationTreeSha: optStr(r.pending_integration_tree_sha), workspaceTreeEpoch: Number(r.workspace_tree_epoch), ultracodeClarified: Number(r.ultracode_clarified) !== 0, unitsDoneSinceAssess: Number(r.units_done_since_assess), remediationRounds: Number(r.remediation_rounds), lastAssessWorkflowId: optStr(r.last_assess_workflow_id), lastAssessEpoch: Number(r.last_assess_epoch), lastAssessVerdict: optStr(r.last_assess_verdict) as AssessVerdict | null, maxBudgetUsd: optNum(r.max_budget_usd), spentUsd: Number(r.spent_usd), spentTokens: Number(r.spent_tokens), maxHours: optNum(r.max_hours), startedAt: Number(r.started_at), updatedAt: Number(r.updated_at) });
@@ -59,18 +60,11 @@ const mapOracleRow = (r: Row): OracleRecord => ({ oracleId: String(r.oracle_id),
 const mapNoteRow = (r: Row): LedgerNote => ({ noteId: String(r.note_id), kind: String(r.kind) as LedgerNoteKind, scopePath: String(r.scope_path), title: String(r.title), summary: String(r.summary), ceiling: optStr(r.ceiling), dueAt: optNum(r.due_at), maxFileLoc: optNum(r.max_file_loc), upgradePlan: optStr(r.upgrade_plan), status: String(r.status) as LedgerNote['status'] });
 
 export class SqliteStateStore implements StateStorePort {
-  readonly dbPath: string;
-  readonly #db: DatabaseSync;
-  readonly #isPidAlive: (pid: number) => boolean;
-  readonly #now: () => number;
-  readonly #readOnly: boolean;
-  readonly #workspaces: Set<string>;
-  #sentinel: SentinelTriple;
-  #inTx = false;
+  readonly dbPath: string; readonly #db: DatabaseSync; readonly #isPidAlive: (pid: number) => boolean; readonly #now: () => number; readonly #readOnly: boolean; readonly #workspaces: Set<string>; #sentinel: SentinelTriple; #inTx = false;
 
   private constructor(db: DatabaseSync, dbPath: string, isPidAlive: (pid: number) => boolean, now: () => number, readOnly = false, workspaceRoot?: string) {
     this.#db = db; this.dbPath = dbPath; this.#isPidAlive = isPidAlive; this.#now = now; this.#readOnly = readOnly;
-    this.#workspaces = new Set(workspaceRoot ? wsMatch(workspaceRoot) : []);
+    this.#workspaces = new Set(workspaceRoot ? this.#expandWs(workspaceRoot) : []);
     this.#sentinel = this.#captureSentinel();
   }
 
@@ -99,8 +93,10 @@ export class SqliteStateStore implements StateStorePort {
       return new SqliteStateStore(db, dbPath, options.isPidAlive ?? defaultIsPidAlive, options.now ?? (() => Date.now()), false, options.workspaceRoot);
     } catch (err) { db.close(); throw err; }
   }
+  #expandWs(ws: string): string[] { const ks = new Set(wsMatch(ws)), c = canonWs(ws); for (const r of this.#db.prepare('SELECT DISTINCT workspace_root FROM runs UNION SELECT DISTINCT workspace_root FROM ledger_notes').all() as { workspace_root?: unknown }[]) { const rw = String(r.workspace_root ?? ''); if (rw && canonWs(rw) === c) ks.add(rw); } return [...ks]; }
+  #trackWs(ws: string): void { if (this.#workspaces.size > 0 && !this.#workspaces.has(ws) && [...this.#workspaces].some((m) => canonWs(m) === ws)) this.#workspaces.add(ws); }
   close(): void { if (this.#readOnly) { try { this.#db.exec('ROLLBACK;'); } catch { /* ignore */ } } try { this.#db.close(); } catch { /* already closed */ } }
-  addWorkspaceScope(workspaceRoot: string): void { const ks = workspaceRoot ? wsMatch(workspaceRoot).filter((k) => !this.#workspaces.has(k)) : []; if (this.#workspaces.size > 0 && ks.length > 0) { this.verifyBeforeWrite(); for (const k of ks) this.#workspaces.add(k); this.#sentinel = this.#captureSentinel(); } }
+  addWorkspaceScope(workspaceRoot: string): void { const ks = this.#workspaces.size > 0 && workspaceRoot ? this.#expandWs(workspaceRoot).filter((k) => !this.#workspaces.has(k)) : []; if (ks.length > 0) { this.verifyBeforeWrite(); for (const k of ks) this.#workspaces.add(k); this.#sentinel = this.#captureSentinel(); } }
 
   #captureSentinel(): SentinelTriple {
     const ws = [...this.#workspaces].sort(), sc = ws.length > 0, ph = ws.map(() => '?').join(','), rs = `WHERE run_id IN (SELECT run_id FROM runs WHERE workspace_root IN (${ph}))`;
@@ -168,8 +164,7 @@ export class SqliteStateStore implements StateStorePort {
 
   getActiveRun(workspaceRoot: string): RunRecord | null {
     if (!this.#inTx) this.verifyBeforeWrite();
-    const ks = wsMatch(workspaceRoot), c = ks[0]!;
-    const row = (this.#db.prepare(`SELECT * FROM runs WHERE workspace_root IN (${ks.map(() => '?').join(',')}) AND state!='IDLE' ORDER BY updated_at DESC LIMIT 1`).get(...ks) as Row | undefined) ?? (this.#db.prepare("SELECT * FROM runs WHERE state!='IDLE' ORDER BY updated_at DESC").all() as Row[]).find((r) => canonWs(String(r.workspace_root)) === c);
+    const ks = this.#expandWs(workspaceRoot), row = this.#db.prepare(`SELECT * FROM runs WHERE workspace_root IN (${ks.map(() => '?').join(',')}) AND state!='IDLE' ORDER BY updated_at DESC LIMIT 1`).get(...ks) as Row | undefined;
     return row ? mapRunRow(row) : null;
   }
   listRuns(activeOnly = false): readonly RunRecord[] { if (!this.#inTx) this.verifyBeforeWrite(); return (this.#db.prepare(`SELECT * FROM runs${activeOnly ? " WHERE state!='IDLE'" : ''} ORDER BY updated_at DESC`).all() as Row[]).map(mapRunRow); }
@@ -198,6 +193,7 @@ export class SqliteStateStore implements StateStorePort {
       const now = this.#now();
       this.#db.prepare('INSERT INTO runs (run_id,workspace_root,owner_session_id,owner_pid,lease_expires_at,tier,state,outcome,original_objective,current_objective,base_commit_sha,max_budget_usd,max_hours,started_at,updated_at) VALUES (?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)')
         .run(input.runId, ws, input.ownerSessionId, input.ownerPid, now + input.leaseMs, input.tier, input.state ?? 'SCOPING', input.originalObjective, input.currentObjective ?? input.originalObjective, input.baseCommitSha, input.maxBudgetUsd ?? null, input.maxHours ?? null, now, now);
+      this.#trackWs(ws);
       return tx.getRun(input.runId)!;
     });
   }
@@ -255,7 +251,7 @@ export class SqliteStateStore implements StateStorePort {
     if (!this.#inTx) this.verifyBeforeWrite();
     const safeQuery = limitBytes > 0 ? sanitizeFtsQuery(query) : null;
     if (!safeQuery) return [];
-    const ks = workspaceRoot !== undefined ? wsMatch(workspaceRoot) : null;
+    const ks = workspaceRoot !== undefined ? this.#expandWs(workspaceRoot) : null;
     const sql = `SELECT n.* FROM ledger_notes_fts f INNER JOIN ledger_notes n ON n.rowid=f.rowid WHERE ledger_notes_fts MATCH ?${ks ? ` AND n.workspace_root IN (${ks.map(() => '?').join(',')})` : ''} ORDER BY bm25(ledger_notes_fts),n.updated_at DESC,n.note_id ASC`;
     const rows = (ks ? this.#db.prepare(sql).all(safeQuery, ...ks) : this.#db.prepare(sql).all(safeQuery)) as Row[];
     const out: LedgerNote[] = [];
@@ -294,10 +290,8 @@ export class SqliteStateStore implements StateStorePort {
   }
   listLedgerNotes(workspaceRoot?: string, kind?: LedgerNoteKind): readonly LedgerNote[] {
     if (!this.#inTx) this.verifyBeforeWrite();
-    const ks = workspaceRoot !== undefined ? wsMatch(workspaceRoot) : null;
-    const conds = [...(ks ? [`workspace_root IN (${ks.map(() => '?').join(',')})`] : []), ...(kind ? ['kind=?'] : [])];
-    const params: SQLInputValue[] = [...(ks ?? []), ...(kind ? [kind] : [])];
-    return (this.#db.prepare(`SELECT * FROM ledger_notes${conds.length ? ` WHERE ${conds.join(' AND ')}` : ''} ORDER BY updated_at DESC,note_id ASC`).all(...params) as Row[]).map(mapNoteRow);
+    const ks = workspaceRoot !== undefined ? this.#expandWs(workspaceRoot) : null, conds = [...(ks ? [`workspace_root IN (${ks.map(() => '?').join(',')})`] : []), ...(kind ? ['kind=?'] : [])];
+    return (this.#db.prepare(`SELECT * FROM ledger_notes${conds.length ? ` WHERE ${conds.join(' AND ')}` : ''} ORDER BY updated_at DESC,note_id ASC`).all(...(ks ?? []), ...(kind ? [kind] : [])) as Row[]).map(mapNoteRow);
   }
   replaceOracleDepIndex(runId: string, oracleId: string, entries: readonly DepIndexEntry[]): void {
     this.runInShortTx(() => {
@@ -306,7 +300,7 @@ export class SqliteStateStore implements StateStorePort {
       for (const e of entries) s.run(oracleId, runId, e.repoPath, e.fileSha256);
     });
   }
-  upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void { this.runInShortTx(() => { this.#db.prepare(buildUpsertSql('ledger_notes', 'note_id', NOTE_COLS)).run(note.noteId, canonWs(workspaceRoot), note.kind, note.scopePath, note.title, note.summary, note.ceiling ?? null, note.dueAt ?? null, note.maxFileLoc ?? null, note.upgradePlan ?? null, note.status, this.#now()); }); }
+  upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void { this.runInShortTx(() => { const ws = canonWs(workspaceRoot); this.#db.prepare(buildUpsertSql('ledger_notes', 'note_id', NOTE_COLS)).run(note.noteId, ws, note.kind, note.scopePath, note.title, note.summary, note.ceiling ?? null, note.dueAt ?? null, note.maxFileLoc ?? null, note.upgradePlan ?? null, note.status, this.#now()); this.#trackWs(ws); }); }
   deleteLedgerNote(noteId: string): boolean { return this.runInShortTx(() => Number(this.#db.prepare('DELETE FROM ledger_notes WHERE note_id=?').run(noteId).changes) > 0); }
   listEvents(runId: string): readonly StoredEventRecord[] {
     if (!this.#inTx) this.verifyBeforeWrite();

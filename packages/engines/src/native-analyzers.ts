@@ -79,7 +79,7 @@ async function tscRepoDigest(realRoot: string, depth = 0): Promise<string | null
   if (hi.ok && hi.headOid) {
     const isSubDir = (p: string): boolean => { try { return lstatSync(p).isDirectory() && existsSync(join(p, '.git')); } catch { return false; } };
     const cachedSp = TSC_HEAD_SPECIAL_CACHE.get(`${realNative(hi.commonDir)}\0${hi.headOid}`);
-    const stP = execHardenedGit(realRoot, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none']);
+    const stP = execHardenedGit(realRoot, ['status', '--porcelain=v2', '-z', '-uall', '--ignored=matching', '--ignore-submodules=none']);
     const spP = cachedSp ? Promise.resolve(cachedSp) : loadHeadSpecials(realRoot, hi.commonDir, hi.headOid);
     const subP = cachedSp ? Promise.all(cachedSp.subs.map(async (rel) => [rel, depth < 4 && isSubDir(join(realRoot, rel)) ? await tscRepoDigest(join(realRoot, rel), depth + 1) : undefined] as const)) : null;
     const [st, special] = await Promise.all([stP, spP]);

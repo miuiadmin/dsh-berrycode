@@ -84,7 +84,7 @@ function stripDiffLines(lines: readonly DiffLine[], filePath: string): StrippedL
   const isHash = HASH_COMMENT_FILE_RE.test(filePath), isGo = GO_FILE_RE.test(filePath), isJsx = /\.[jt]sx$/i.test(filePath), out: StrippedLine[] = [], tpl: number[] = [], parenCtrl: boolean[] = [], jsx: { braces: number; generics: number }[] = [];
   let inBlock = false, inTpl = false, lastWord = '', canRegex = true, canJsx = false, canSelfClose = false;
   for (let idx = 0; idx < lines.length; idx += 1) {
-    const entry = lines[idx]!, src = entry.text, n = src.length, comments: string[] = [], strs = new Map<string, number>();
+    const entry = lines[idx]!, src = entry.line === 1 && entry.text.startsWith('\uFEFF') ? entry.text.slice(1) : entry.text, n = src.length, comments: string[] = [], strs = new Map<string, number>();
     if (idx === 0 || entry.line !== lines[idx - 1]!.line + 1) { inBlock = inTpl = canJsx = canSelfClose = false; tpl.length = 0; parenCtrl.length = 0; jsx.length = 0; lastWord = ''; canRegex = true; }
     const maskStr = (q: string, raw: string, full = true): string => { const m = `${q}${raw}${q}`; if (full && KEEP_STR_RE.test(m)) return m; const id = strs.get(m) ?? strs.size, tok = ARGV_TOK_RE.exec(raw)?.[0]; strs.set(m, id); return `${q}S${id}${tok ? `_${tok}` : ''}${q}`; };
     let code = '', i = 0, deadQ = 0, deadRe: Uint8Array | null = null;
@@ -106,7 +106,7 @@ function stripDiffLines(lines: readonly DiffLine[], filePath: string): StrippedL
       const c = src[i]!;
       if ((isHash && c === '#') || (!isHash && c === '/' && src[i + 1] === '/')) { comments.push(src.slice(i + (isHash ? 1 : 2))); code += ' '; break; }
       if (!isHash && c === '/' && src[i + 1] === '*') { const end = src.indexOf('*/', i + 2); if (end < 0) { comments.push(src.slice(i + 2)); code += ' '; inBlock = true; break; } comments.push(src.slice(i + 2, end)); code += ' '; i = end + 2; continue; }
-      if (c === ' ' || c === '\t') { code += c; i += 1; continue; }
+      if (c === ' ' || c === '\t' || c === '\uFEFF') { code += c === '\uFEFF' ? ' ' : c; i += 1; continue; }
       const topJsx = jsx[jsx.length - 1], inTag = topJsx !== undefined && topJsx.braces === 0;
       if (isJsx && inTag && topJsx.generics === 0 && canSelfClose && c === '/' && src[i + 1] === '>') { jsx.pop(); code += '/>'; canRegex = canSelfClose = false; canJsx = true; lastWord = ''; i += 2; continue; }
       if (c === "'" || c === '"' || (isHash && c === '`')) {
