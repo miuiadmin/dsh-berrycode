@@ -13,6 +13,7 @@
  * 10. Headless record_clarification with whitespace-only statement or [{}] rejected fail-closed (ultracodeClarified stays false)
  */
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -224,7 +225,7 @@ function gitSync(cwd: string, args: readonly string[]): string {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 15_000,
+    timeout: Math.round(harnessBudget(15000)),
   }).trim();
 }
 

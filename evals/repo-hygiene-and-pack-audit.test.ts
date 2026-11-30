@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,7 +39,7 @@ function listTrackedGitFiles(): string[] {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 15_000,
+    timeout: Math.round(harnessBudget(15000)),
   });
   return raw.split('\0').filter((p) => p.length > 0);
 }
@@ -63,7 +64,7 @@ function runNpmPackDryRun(pkgDir: string): {
   const proc = spawnSync('npm', ['pack', '--json', '--dry-run'], {
     cwd: pkgDir,
     encoding: 'utf8',
-    timeout: 30_000,
+    timeout: Math.round(harnessBudget(30000)),
   });
 
   expect(proc.error, `npm pack failed to spawn in ${pkgDir}: ${String(proc.error)}`).toBeUndefined();
@@ -488,9 +489,7 @@ describe('Repository Hygiene, Dual Tarball Publishability & Secret Audit', () =>
 
       const unexpectedCliPaths = cliPaths.filter((p) => p !== 'package.json' && !p.startsWith('lib/'));
       expect(unexpectedCliPaths, `@berrycode/cli tarball contains non-allowlisted paths: ${unexpectedCliPaths.join(', ')}`).toEqual([]);
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it('3. Cordis Patch & 4-Skill Tarball Parity: valid cordis.patch.yml registration and 4 SKILL.md frontmatter/line budgets', () => {
     const patchPath = join(DSH_HOST_DIR, 'cordis.patch.yml');

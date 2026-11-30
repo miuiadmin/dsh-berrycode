@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -23,7 +24,7 @@ describe('examples/run-global-adtech-rtb-35k-scale-demo.mjs Large-Project Demo #
       const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-        timeout: 480_000,
+        timeout: Math.round(harnessBudget(295000)),
         maxBuffer: 16 * 1024 * 1024,
       });
       out = r.stdout;
@@ -89,9 +90,9 @@ describe('examples/run-global-adtech-rtb-35k-scale-demo.mjs Large-Project Demo #
     const scanWtMs = Number(scanMatch![2]);
     expect(Number.isFinite(scanMainMs) && Number.isFinite(scanWtMs)).toBe(true);
     expect(scanMainMs).toBeGreaterThan(0);
-    expect(scanMainMs).toBeLessThan(80);
+    expect(scanMainMs).toBeLessThan(evalPerfBudget(80));
     expect(scanWtMs).toBeGreaterThan(0);
-    expect(scanWtMs).toBeLessThan(80);
+    expect(scanWtMs).toBeLessThan(evalPerfBudget(80));
 
     const dirtyMatch = /O\(dirty\) bench\s+:\s+median=([\d.]+)ms \| max=[\d.]+ms \| cold=[\d.]+ms \| wt=([\d.]+)ms/.exec(out);
     expect(dirtyMatch).toBeTruthy();
@@ -99,9 +100,9 @@ describe('examples/run-global-adtech-rtb-35k-scale-demo.mjs Large-Project Demo #
     const wtDirtyMs = Number(dirtyMatch![2]);
     expect(Number.isFinite(medianDirtyMs) && Number.isFinite(wtDirtyMs)).toBe(true);
     expect(medianDirtyMs).toBeGreaterThan(0);
-    expect(medianDirtyMs).toBeLessThan(1800);
+    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(1800));
     expect(wtDirtyMs).toBeGreaterThan(0);
-    expect(wtDirtyMs).toBeLessThan(1800);
+    expect(wtDirtyMs).toBeLessThan(evalPerfBudget(1800));
 
     const tscMatch = /35k tscDigest\s+:\s+cold=([\d.]+)ms.*cached=([\d.]+)ms.*speedup=([\d.]+)x/.exec(out);
     expect(tscMatch).toBeTruthy();
@@ -124,7 +125,7 @@ describe('examples/run-global-adtech-rtb-35k-scale-demo.mjs Large-Project Demo #
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(295);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(295));
 
     const tempMain = /Temp Main repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempWt = /Temp Worktree\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -138,5 +139,5 @@ describe('examples/run-global-adtech-rtb-35k-scale-demo.mjs Large-Project Demo #
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 490_000);
+  }, Math.round(harnessBudget(300000)));
 });

@@ -1,6 +1,6 @@
 /** @berrycode/engines 仓外防篡改 SQLite 状态存储（Layer 1，零 DSH 依赖）；契约见 docs/ARCHITECTURE.md §3.3、§5.1。 */
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
@@ -152,30 +152,6 @@ export class SqliteStateStore implements StateStorePort {
     if (!this.#inTx) this.verifyBeforeWrite();
     const ks = this.#expandWs(workspaceRoot), row = this.#db.prepare(`SELECT * FROM runs WHERE workspace_root IN (${ks.map(() => '?').join(',')}) AND state!='IDLE' ORDER BY updated_at DESC LIMIT 1`).get(...ks) as Row | undefined; return row ? mapRunRow(row) : null;
   }
-  /** Demo #64：`git worktree move` 后旧 workspace_root 消失——仅当旧根 (a) 磁盘不存在 (b) 不在 worktree list (c) 经保留 admin 目录+gitdir 回指解析到同一 git common-dir 时重键到当前规范路径；绝不合并存活兄弟工作树；git 出错失败安全回退精确/canonWs 匹配。 */
-  async bridgeMovedWorktreeRun(workspaceRoot: string): Promise<RunRecord | null> {
-    const direct = this.getActiveRun(workspaceRoot); if (direct) return direct;
-    const gone = (this.#db.prepare("SELECT DISTINCT workspace_root FROM runs WHERE state!='IDLE'").all() as { workspace_root?: unknown }[]).map((r) => String(r.workspace_root ?? '')).filter((w) => w && !existsSync(w)).slice(0, 32);
-    const ws = canonWs(workspaceRoot); if (gone.length === 0) return null;
-    try {
-      const { execHardenedGit } = await import('./git-workspace.js');
-      const [wl, cd] = await Promise.all([execHardenedGit(ws, ['worktree', 'list', '--porcelain'], { timeoutMs: 3_000 }), execHardenedGit(ws, ['rev-parse', '--git-common-dir'], { timeoutMs: 3_000 })]);
-      if (wl.exitCode !== 0 || cd.exitCode !== 0) return null;
-      const live = new Set(wl.stdout.split(/\r?\n/).filter((l) => l.startsWith('worktree ')).map((l) => canonWs(l.slice(9)))), common = canonWs(resolve(ws, cd.stdout.trim()));
-      for (const old of gone) {
-        if (live.has(canonWs(old))) continue;
-        const admin = join(common, 'worktrees', basename(old)); let back = ''; try { back = readFileSync(join(admin, 'gitdir'), 'utf8').trim(); } catch { continue; }
-        if (canonWs(dirname(back)) !== ws) continue;
-        const ac = await execHardenedGit(ws, ['--git-dir', admin, 'rev-parse', '--git-common-dir'], { timeoutMs: 3_000 });
-        if (ac.exitCode !== 0 || canonWs(resolve(ws, ac.stdout.trim())) !== common) continue;
-        if (this.#readOnly) { const w = SqliteStateStore.open({ dbPath: this.dbPath }); try { w.#rekeyWs(old, ws); } finally { w.close(); } this.#db.exec('ROLLBACK; BEGIN;'); this.#sentinel = this.#captureSentinel(); }
-        else { this.#rekeyWs(old, ws); this.addWorkspaceScope(ws); }
-        return this.getActiveRun(ws);
-      }
-    } catch { /* fail-safe: keep existing exact/canonWs matching */ }
-    return null;
-  }
-  #rekeyWs(fromWs: string, toWs: string): void { this.runInShortTx(() => { this.#db.prepare('UPDATE runs SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs); this.#db.prepare('UPDATE ledger_notes SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs); }); }
   listRuns(activeOnly = false): readonly RunRecord[] { if (!this.#inTx) this.verifyBeforeWrite(); return (this.#db.prepare(`SELECT * FROM runs${activeOnly ? " WHERE state!='IDLE'" : ''} ORDER BY updated_at DESC`).all() as Row[]).map(mapRunRow); }
   #assertLeaseFree(run: RunRecord, sessionId: string, isPidAlive?: (pid: number) => boolean): void { if (run.state !== 'IDLE' && run.ownerSessionId !== sessionId && run.leaseExpiresAt > this.#now() && (isPidAlive ?? this.#isPidAlive)(run.ownerPid)) throw new RunLockedError(run); }
   #claimLease(runId: string, sessionId: string, pid: number, leaseMs: number, checkWs: boolean, requireActive: boolean, isPidAlive?: (pid: number) => boolean): RunRecord {

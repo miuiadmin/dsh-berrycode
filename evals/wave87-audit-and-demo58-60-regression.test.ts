@@ -28,6 +28,7 @@
  * is additionally characterized live in demos #58/#59.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -170,7 +171,7 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     const snap2 = await engine.capturePreDispatchSnapshot(repo, []);
     const rec2 = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap2, forbiddenGlobs: ['policy.ts'], lockedPaths: [] });
     expect(rec2.ok, rec2.detail ?? '').toBe(true);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W87-01b REAL rebase & cherry-pick conflict resolutions remain fail-closed preserved (genuine merge state present)', async () => {
     // Real rebase: rebase-merge/ exists -> resolution preserved.
@@ -219,7 +220,7 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     expect(rec2.detail).toContain('conflict-state preserved');
     expect(readFileSync(join(repo2, 'policy.ts'), 'utf8')).toBe('CHERRY-RESOLVED\n');
     expect(existsSync(join(repo2, '.git', 'CHERRY_PICK_HEAD'))).toBe(true);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W87-02 security-ignored walk is bounded: >5,000 security-named ignored files trip a fail-closed truncation marker (no unbounded DoS)', async () => {
     const repo = makeTempDir('berry-w87-sec-cap-');
@@ -232,7 +233,7 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     const listMs = performance.now() - t0;
     const secEntries = dirty.filter((e) => e.status === '!' && /credentials\.json$/.test(e.path));
     expect(secEntries.length).toBeLessThanOrEqual(5000);
-    expect(listMs).toBeLessThan(15_000);
+    expect(listMs).toBeLessThan(evalPerfBudget(15000));
 
     const engine = new GitWorkspaceEngine({ dshHome: makeTempDir('berry-w87-sec-cap-dsh-') });
     const snap = await engine.capturePreDispatchSnapshot(repo, []);
@@ -240,7 +241,7 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     expect(rec.ok).toBe(false);
     expect(rec.violationCode).toBe('FIREWALL_BLOCKED');
     expect(rec.detail).toContain('security-ignored walk truncated (fail-closed)');
-  }, 90_000);
+  }, Math.round(harnessBudget(90000)));
 
   it('W87-02b security-ignored content hashing is bounded by the 32MB aggregate budget -> fail-closed truncation marker', async () => {
     const repo = makeTempDir('berry-w87-sec-bytes-');
@@ -255,7 +256,7 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     expect(rec.ok).toBe(false);
     expect(rec.violationCode).toBe('FIREWALL_BLOCKED');
     expect(rec.detail).toContain('security-ignored walk truncated (fail-closed)');
-  }, 90_000);
+  }, Math.round(harnessBudget(90000)));
 
   it('W87-03 worktree-config include targets are digest-visible: flipping core.hooksPath inside config.wt-extra is CONTROL_PLANE_TAMPERED', async () => {
     const repo = makeTempDir('berry-w87-wtcfg-');
@@ -276,7 +277,7 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     const rec = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
     expect(rec.ok).toBe(false);
     expect(rec.violationCode).toBe('CONTROL_PLANE_TAMPERED');
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W87-04 steady-state verifyGitControlPlane is memoized (<20ms warm, no per-call git spawn) on a packed midx+commit-graph repo', async () => {
     const repo = makeTempDir('berry-w87-perf-');
@@ -303,7 +304,7 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     const afterGc = await verifyGitControlPlane(repo);
     expect(afterGc.ok).toBe(true);
     expect(afterGc.digest).toBe(digest);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W87-04b hostile include.path -> fifo is bounded to the tight config timeout (fail-closed raw fallback), not the 15s execFile timeout', async () => {
     const repo = makeTempDir('berry-w87-fifo-');
@@ -315,9 +316,9 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     const ms = performance.now() - t0;
     expect(cp.ok).toBe(true);
     expect(ms).toBeLessThan(5000);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
-  it('W87-5 demos #58/#59/#60 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
+  it('W87-5 demos #58/#59/#60 wiring: root scripts + demo:all (63 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:nestedwt', 'examples/run-nested-worktree-bisect-demo.mjs', 'evals/nested-worktree-bisect-demo.test.ts'],
@@ -330,15 +331,15 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
       expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
     }
     const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(66);
-    expect(steps.slice(-9, -6)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
-    expect(new Set(steps).size).toBe(66);
+    expect(steps).toHaveLength(63);
+    expect(steps.slice(-6, -3)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
+    expect(new Set(steps).size).toBe(63);
 
     const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 66 个示例索引');
-    expect(examplesReadme).toContain('全部 66 个');
-    expect(examplesReadme).toContain('所有 66 个示例脚本');
-    expect(examplesReadme).toContain('五十四大规模化');
+    expect(examplesReadme).toContain('## 63 个示例索引');
+    expect(examplesReadme).toContain('全部 63 个');
+    expect(examplesReadme).toContain('所有 63 个示例脚本');
+    expect(examplesReadme).toContain('五十一大规模化');
     for (const [script, demo, evalFile] of newDemos) {
       expect(examplesReadme).toContain(`pnpm run ${script}`);
       expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);

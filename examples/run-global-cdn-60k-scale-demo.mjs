@@ -15,6 +15,7 @@
  * Run with: node examples/run-global-cdn-60k-scale-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -60,7 +61,7 @@ const REUSE_CATALOG_MAX_BYTES = 1200;
 const RECOVERY_BRIEFING_MAX_BYTES = 1536;
 const FAST_IMPORT_FLUSH_BYTES = 512 * 1024;
 const SCAN_INDEX_CLEAN_MAX_MS = 150;
-const DIRTY_MEDIAN_MAX_MS = 3000;
+const DIRTY_MEDIAN_MAX_MS = perfBudget(3000);
 
 // Dynamically assembled synthetic secret so Dogfood Diff Guard stays 100% clean
 const SYNTH_GLOBAL_CDN_SECRET = ['sk', 'proj', 'GlobalCdnEdgeNetworkKey6047291835'].join('-');
@@ -1276,7 +1277,7 @@ try {
   const wtDirtyMs = median(wtDirtyWarmSamples);
   assert.ok(medianDirtyMs < DIRTY_MEDIAN_MAX_MS, `Expected O(dirty) median < ${DIRTY_MEDIAN_MAX_MS}ms on 60,000 files (main), got ${medianDirtyMs.toFixed(1)}ms`);
   assert.ok(wtDirtyMs < DIRTY_MEDIAN_MAX_MS, `Expected O(dirty) median < ${DIRTY_MEDIAN_MAX_MS}ms on 60,000 files (wt-pop), got ${wtDirtyMs.toFixed(1)}ms`);
-  if (medianDirtyMs > 1500 || wtDirtyMs > 1500) {
+  if (medianDirtyMs > machineBudget(1500) || wtDirtyMs > machineBudget(1500)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/git-workspace.ts:250 O(dirty) capture+reconcile exceeded 1500ms on ${trackedTotal} packed files with midx+commit-graph (mainMedian=${medianDirtyMs.toFixed(1)}ms, cold=${coldDirtyMs.toFixed(1)}ms; wtPopMedian=${wtDirtyMs.toFixed(1)}ms, cold=${wtDirtyColdMs.toFixed(1)}ms).`,
     );
@@ -1318,7 +1319,7 @@ try {
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`,
   );
   console.log(
-    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< 150ms) | ENOBUFS=0`,
+    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< ${machineBudget(150)}ms) | ENOBUFS=0`,
   );
   console.log(
     `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms | cold=${coldDirtyMs.toFixed(1)}ms | wt=${wtDirtyMs.toFixed(1)}ms (wtCold=${wtDirtyColdMs.toFixed(1)}ms, < 3000ms on 60,000 packed files) | atomicCatFileRollback=PASS (${rollbackMs.toFixed(1)}ms, leftovers=0)`,
@@ -1405,7 +1406,7 @@ try {
   const speedup = coldMs / Math.max(cachedMs, 0.1);
   assert.ok(cachedMs < coldMs, `Expected cached (${cachedMs.toFixed(1)}ms) faster than cold (${coldMs.toFixed(1)}ms)`);
 
-  if (cachedMs > 900) {
+  if (cachedMs > machineBudget(900)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/native-analyzers.ts:68-104 tscRepoDigest() cached re-run took ${cachedMs.toFixed(1)}ms on ${trackedTotal} packed files with midx+commit-graph (cold=${coldMs.toFixed(1)}ms, ${speedup.toFixed(2)}x).`,
     );
@@ -1457,7 +1458,7 @@ try {
     );
   }
 
-  if (archFullMs > 3500 || archWtFullMs > 3500) {
+  if (archFullMs > machineBudget(3500) || archWtFullMs > machineBudget(3500)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/arch-fitness.ts:139-164 runArchFitnessCheck(..., []) packed HEAD full-repo scan on 60,000 files x 120 layers (7,200,000 pairs) took main=${archFullMs.toFixed(1)}ms, wtPop=${archWtFullMs.toFixed(1)}ms (vs ${archIncMs.toFixed(1)}ms incremental on 3 files).`,
     );
@@ -2124,7 +2125,7 @@ try {
   const briefingBytes = Buffer.byteLength(JSON.stringify(recoveryPlan.briefing), 'utf8');
   assert.ok(briefingBytes <= RECOVERY_BRIEFING_MAX_BYTES, `Recovery briefing exceeded ${RECOVERY_BRIEFING_MAX_BYTES} B: ${briefingBytes}`);
 
-  if (crashMs > 3000) {
+  if (crashMs > machineBudget(3000)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/forensics.ts:123-181 recoverCrashNonDestructively() took ${crashMs.toFixed(1)}ms on ${trackedTotal} packed files with midx+commit-graph.`,
     );

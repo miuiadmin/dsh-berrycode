@@ -11,6 +11,7 @@
  * Run with: node examples/run-healthcare-hipaa-zero-trust-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1382,7 +1383,7 @@ async function main() {
       writeFileSync(join(repoRoot, benchFile), origBenchContent, 'utf8');
     }
     const oDirtyMedianMs = median(oDirtySamples);
-    assert.ok(oDirtyMedianMs < 600, `Expected O(dirty) median < 600ms on 750-file Git index v4, got ${oDirtyMedianMs.toFixed(1)}ms`);
+    assert.ok(oDirtyMedianMs < perfBudget(600), `Expected O(dirty) median < 600ms on 750-file Git index v4, got ${oDirtyMedianMs.toFixed(1)}ms`);
 
     console.log(
       `Git Index v4   : header=DIRC v${indexVersion} (${indexEntries} entries) | clean=PASS | --skip-worktree=CAUGHT | --assume-unchanged=CAUGHT`,

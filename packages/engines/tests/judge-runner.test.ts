@@ -743,7 +743,7 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
     expect(r).toMatchObject({ ok: false, errorCode: 'FIREWALL_BLOCKED' });
   });
 
-  it('CRASH-03: ignores malformed/adversarial V8 coverage JSON payloads in < 500ms without throwing', () => {
+  it('CRASH-03: ignores malformed/adversarial V8 coverage JSON payloads in < 20ms without throwing', () => {
     const repo = makeTempDir('berry-crash03-repo-');
     const v8Dir = makeTempDir('berry-crash03-v8-');
     writeFiles(repo, { 'x.js': 'export const x = 1;\n' });
@@ -759,7 +759,7 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
 
     const start = performance.now();
     const cov = collectV8Coverage(v8Dir, repo);
-    expect(performance.now() - start).toBeLessThan(500);
+    expect(performance.now() - start).toBeLessThan(20);
     expect(cov).toEqual({ coveredPaths: [], lineRate: null });
   });
 

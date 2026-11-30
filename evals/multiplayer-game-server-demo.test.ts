@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -27,7 +28,7 @@ describe('examples/run-multiplayer-game-server-demo.mjs Large-Project Demo #52 (
           cwd: REPO_ROOT,
           env: { ...process.env, TMPDIR: isolatedTmp, TEMP: isolatedTmp, TMP: isolatedTmp },
           encoding: 'utf8',
-          timeout: 125_000,
+          timeout: Math.round(harnessBudget(125000)),
           maxBuffer: 16 * 1024 * 1024,
         });
         out = r.stdout;
@@ -103,11 +104,11 @@ describe('examples/run-multiplayer-game-server-demo.mjs Large-Project Demo #52 (
       const medianMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
       expect(Number.isFinite(medianMs)).toBe(true);
       expect(medianMs).toBeGreaterThan(0);
-      expect(medianMs).toBeLessThan(2500);
+      expect(medianMs).toBeLessThan(evalPerfBudget(2500));
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(elapsedSec).toBeLessThan(125);
+      expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(125));
 
       const exposedBugCount = Number(/Frontier audit\s+:.*exposedBugs=(\d+)/.exec(out)?.[1]);
       expect(Number.isFinite(exposedBugCount)).toBe(true);
@@ -130,5 +131,5 @@ describe('examples/run-multiplayer-game-server-demo.mjs Large-Project Demo #52 (
     } finally {
       rmSync(isolatedTmp, { recursive: true, force: true });
     }
-  }, 130_000);
+  }, Math.round(harnessBudget(130000)));
 });

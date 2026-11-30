@@ -13,6 +13,7 @@
  * Run with: node examples/run-energy-grid-scada-chaos-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -1406,7 +1407,7 @@ async function main() {
     assert.deepEqual(await listDirtyPaths(repoRoot), [], 'Repo must be clean after restoring a-substation/breaker-lock.hpp');
 
     console.log(
-      `Scale verified : ${trackedCount} tracked files (>= 2800) | fast-import seed=${seedMs}ms | O(dirty) median=${medianDirtyMs.toFixed(1)}ms (< 1000ms) | cp=${cpMs.toFixed(1)}ms`,
+      `Scale verified : ${trackedCount} tracked files (>= 2800) | fast-import seed=${seedMs}ms | O(dirty) median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(1000)}ms) | cp=${cpMs.toFixed(1)}ms`,
     );
     console.log(
       `W81-03 EACCES  : chmod 0555 on a-substation/ -> no crash | failed=a-substation/breaker-lock.hpp | z-substation/grid-policy.ts=RESTORED | 100755=PRESERVED | rogueUntracked=REMOVED | chmod 0755=RESTORED`,

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -166,7 +167,7 @@ describe('Real Vitest Oracle E2E (closure lock, JSON report, V8 coverage, dep_in
       store.close();
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('2. blocks real Vitest setupFiles tampering pre-exec with FIREWALL_BLOCKED', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'berry-vitest-e2e-tamper-'));
@@ -214,7 +215,7 @@ describe('Real Vitest Oracle E2E (closure lock, JSON report, V8 coverage, dep_in
       rmSync(sentinel, { force: true });
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('3. rejects real Vitest skipped test (it.skip) and 0-test suite (never false-green)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'berry-vitest-e2e-skip-zero-'));
@@ -274,7 +275,7 @@ describe('Real Vitest Oracle E2E (closure lock, JSON report, V8 coverage, dep_in
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('4. rejects Vitest escape flags (--passWithNoTests, --config, --reporter) pre-exec with FIREWALL_BLOCKED', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'berry-vitest-e2e-flags-'));
@@ -306,5 +307,5 @@ describe('Real Vitest Oracle E2E (closure lock, JSON report, V8 coverage, dep_in
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 });

@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -211,7 +212,7 @@ describe('Wave 75 Audit Findings (W75-1..W75-4) & Large-Project Demo #22-#24 Reg
     expect(legit.ok, legit.summary).toBe(true);
     expect(legit.passedCount).toBe(1);
     expect(legit.skippedCount).toBe(0);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('W75-3 & W75-4: broken submodule .git fallback, deleted .gitmodules + stripped .git, and .gitmodules path traversal are all closed', async () => {
     const parent = makeTempDir('w75-34-root-');
@@ -305,7 +306,7 @@ describe('Wave 75 Audit Findings (W75-1..W75-4) & Large-Project Demo #22-#24 Reg
     expect(dirtyTraversal).toContain('.gitmodules');
     expect(dirtyTraversal).not.toContain('../outside');
     expect(dirtyTraversal).not.toContain('/etc');
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('Demo #24 Bug 1 & Bug 3: detectNativeAnalyzers allMode discovers per-package tsconfigs and async Git O(dirty) tscRepoDigest invalidates cleanly', async () => {
     const parent = makeTempDir('w75-demo24-tsc-');
@@ -350,7 +351,7 @@ describe('Wave 75 Audit Findings (W75-1..W75-4) & Large-Project Demo #22-#24 Reg
     const broken = await runNativeAnalyzers(repo, ['packages/a/src/index.ts']);
     expect(broken.ok).toBe(false);
     expect(broken.findings.some((f) => f.message.includes('TS2322'))).toBe(true);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('Demo #24 Bug 2: arch-fitness git-grep fast path matches full-repo findings (imports, canonical owners, comments)', () => {
     const repo = initGitRepo('w75-demo24-arch-', {

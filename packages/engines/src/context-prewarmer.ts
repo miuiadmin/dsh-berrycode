@@ -23,18 +23,26 @@ const realRootOf = (root: string): string => { try { return fs.realpathSync(path
 const realInside = (rr: string, target: string): string | null => { try { const r = fs.realpathSync(target); return r === rr || r.startsWith(`${rr}${path.sep}`) ? r : null; } catch { return null; } };
 const toRepoRel = (root: string, raw: string): string | null => {
   const rr = realRootOf(root), abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(rr, raw), real = realInside(rr, abs);
-  if (real) return normalizePosixPath(path.relative(rr, real)); try { fs.lstatSync(abs); return null; } catch { /* not on disk */ }
-  const parent = realInside(rr, path.dirname(abs)); return parent ? normalizePosixPath(path.relative(rr, path.join(parent, path.basename(abs)))) : null;
+  if (real) return normalizePosixPath(path.relative(rr, real));
+  try { fs.lstatSync(abs); return null; } catch { /* not on disk */ }
+  const parent = realInside(rr, path.dirname(abs));
+  return parent ? normalizePosixPath(path.relative(rr, path.join(parent, path.basename(abs)))) : null;
 };
 const listDir = (dir: string): readonly fs.Dirent[] => { try { return fs.statSync(dir).isDirectory() ? fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)) : []; } catch { return []; } };
 const fitLines = (lines: readonly string[], maxBytes: number): string => {
-  const kept: string[] = []; for (let i = 0, bytes = 0; i < lines.length; i += 1) {
+  const kept: string[] = [];
+  for (let i = 0, bytes = 0; i < lines.length; i += 1) {
     const line = lines[i]!, add = (kept.length > 0 ? 1 : 0) + capsuleBytes(line);
-    if (bytes + add > maxBytes) { if (kept.length === 0 && maxBytes > 0) kept.push(truncateUtf8(line, maxBytes)); break; } kept.push(line); bytes += add;
-  } return kept.join('\n'); };
+    if (bytes + add > maxBytes) { if (kept.length === 0 && maxBytes > 0) kept.push(truncateUtf8(line, maxBytes)); break; }
+    kept.push(line); bytes += add;
+  }
+  return kept.join('\n');
+};
 const packBytes = (p: Omit<PrewarmContextPack, 'totalBytes'>): number => {
-  let n = capsuleBytes(JSON.stringify({ ...p, totalBytes: 0 })); for (let i = 0; i < 3; i += 1) { const next = capsuleBytes(JSON.stringify({ ...p, totalBytes: n })); if (next === n) return n; n = next; }
-  return n; };
+  let n = capsuleBytes(JSON.stringify({ ...p, totalBytes: 0 }));
+  for (let i = 0; i < 3; i += 1) { const next = capsuleBytes(JSON.stringify({ ...p, totalBytes: n })); if (next === n) return n; n = next; }
+  return n;
+};
 const EXPORT_RULES: readonly (readonly [RegExp, (m: RegExpExecArray) => ExportEntry])[] = [
   [/^export\s+(?:default\s+)?(?:declare\s+)?(async\s+)?function\s+([A-Za-z_$][\w$]*)(\s*<[^>\n]+>)?(?:\s*(\([^)\n]*\))(?:\s*:\s*([^{\n;=]+))?)?/, (m) => ({ name: m[2]!, sig: `export ${m[1] ? 'async ' : ''}function ${m[2]}${m[3] ?? ''}${m[4] ?? '(...)'}${m[5] ? `: ${cleanWs(m[5])}` : ''}` })],
   [/^export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(class|interface|type)\s+([A-Za-z_$][\w$]*)(\s*<[^>\n]+>)?/, (m) => ({ name: m[2]!, sig: `export ${m[1]} ${m[2]}${m[3] ?? ''}` })],
@@ -45,39 +53,51 @@ const EXPORT_RULES: readonly (readonly [RegExp, (m: RegExpExecArray) => ExportEn
 ];
 
 function extractExportEntries(fileContent: string): readonly ExportEntry[] {
-  const seen = new Set<string>(), out: ExportEntry[] = []; let inBlock = false;
+  const seen = new Set<string>(), out: ExportEntry[] = [];
+  let inBlock = false;
   for (const line of fileContent.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const t = line.trim();
     if (inBlock) { if (t.includes('*/')) inBlock = false; continue; }
     if (t.startsWith('/*')) { if (!t.includes('*/')) inBlock = true; continue; }
     if (!t || t.startsWith('//') || t.startsWith('#')) continue;
     for (const [re, build] of EXPORT_RULES) {
-      const m = re.exec(line); if (!m) continue;
+      const m = re.exec(line);
+      if (!m) continue;
       const e = build(m), raw = cleanWs(e.sig).replace(/[\s{=;:,]+$/, ''), cps = [...raw], sig = cps.length <= 96 ? raw : `${cps.slice(0, 95).join('')}…`;
       if (sig && !seen.has(sig)) { seen.add(sig); out.push({ name: e.name, sig }); }
       break;
     }
-  } return out; }
+  }
+  return out;
+}
 
 /** 轻量正则提取 TS/JS/Python/Go 公开导出签名，零 AST 膨胀。 */
 export function extractPublicExports(fileContent: string): readonly string[] { return extractExportEntries(fileContent).map((e) => e.sig); }
 
 function resolveCuriaEndpoint(root: string, startAbs: string): { readonly abs: string; readonly type: string; readonly version: string | null } | null {
-  const realRoot = realRootOf(root), seen = new Set<string>(); let cur = startAbs;
+  const realRoot = realRootOf(root), seen = new Set<string>();
+  let cur = startAbs;
   for (let hop = 0; hop < 16; hop += 1) {
     const abs = realInside(realRoot, path.resolve(cur));
     if (!abs || seen.has(abs)) return null;
     seen.add(abs);
-    const raw = safeRead(abs); if (!raw) return null;
-    const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/); let i = lines.findIndex((l) => /^#{1,6}\s/.test(l)); if (i === -1) return null;
+    const raw = safeRead(abs);
+    if (!raw) return null;
+    const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/);
+    let i = lines.findIndex((l) => /^#{1,6}\s/.test(l));
+    if (i === -1) return null;
     for (i += 1; i < lines.length && lines[i]!.trim() === ''; i += 1) { /* skip blanks */ }
     const f = new Map<string, string>();
     for (let m: RegExpExecArray | null; i < lines.length && (m = /^([A-Za-z][A-Za-z-]*):\s*(.*)$/.exec(lines[i]!)); i += 1) f.set(m[1]!.toLowerCase(), m[2]!.trim());
-    const type = f.get('type') || null, status = f.get('status')?.toLowerCase() || null; if (!type || f.has('archived')) return null;
+    const type = f.get('type') || null, status = f.get('status')?.toLowerCase() || null;
+    if (!type || f.has('archived')) return null;
     if (status !== 'superseded') return status && (INACTIVE_STATUSES.has(status) || (status === 'done' && type.toLowerCase() !== 'spec')) ? null : { abs, type, version: f.get('version') || null };
-    const sup = f.get('superseded-by'), target = sup ? (/\[[^\]]*\]\(([^)]+)\)/.exec(sup)?.[1] ?? sup).split('#')[0]?.trim() ?? '' : ''; if (!target) return null;
+    const sup = f.get('superseded-by'), target = sup ? (/\[[^\]]*\]\(([^)]+)\)/.exec(sup)?.[1] ?? sup).split('#')[0]?.trim() ?? '' : '';
+    if (!target) return null;
     cur = fs.existsSync(path.resolve(path.dirname(abs), target)) ? path.resolve(path.dirname(abs), target) : path.resolve(realRoot, target);
-  } return null; }
+  }
+  return null;
+}
 
 /** 扫描 docs/*.md 与 .agents/plans/<mod>/design.md，解析 Curia 头块并沿 Superseded-by 链定位现行文档。 */
 export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): readonly string[] {

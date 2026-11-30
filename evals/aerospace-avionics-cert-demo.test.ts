@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -27,7 +28,7 @@ describe('examples/run-aerospace-avionics-cert-demo.mjs Large-Project Demo #35 (
           cwd: REPO_ROOT,
           env: { ...process.env, TMPDIR: isolatedTmp, TEMP: isolatedTmp, TMP: isolatedTmp },
           encoding: 'utf8',
-          timeout: 115_000,
+          timeout: Math.round(harnessBudget(115000)),
           maxBuffer: 16 * 1024 * 1024,
         });
         out = r.stdout;
@@ -96,7 +97,7 @@ describe('examples/run-aerospace-avionics-cert-demo.mjs Large-Project Demo #35 (
     const medianDirtyMs = Number(dirtyMatch![1]);
     expect(Number.isFinite(medianDirtyMs)).toBe(true);
     expect(medianDirtyMs).toBeGreaterThan(0);
-    expect(medianDirtyMs).toBeLessThan(1000);
+    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(1000));
 
     const t0MedianMs = Number(/T0\(median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(t0MedianMs)).toBe(true);
@@ -111,7 +112,7 @@ describe('examples/run-aerospace-avionics-cert-demo.mjs Large-Project Demo #35 (
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(115);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(115));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -124,5 +125,5 @@ describe('examples/run-aerospace-avionics-cert-demo.mjs Large-Project Demo #35 (
     } finally {
       rmSync(isolatedTmp, { recursive: true, force: true });
     }
-  }, 120_000);
+  }, Math.round(harnessBudget(120000)));
 });

@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -431,7 +432,7 @@ describe('Wave 78 Audit Findings (W78-1) & Demos #31-#33 Regression Suite', () =
       ['orc-dot', 2],
       ['orc-inferred', 2],
     ]);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('Demo #33: packed linked worktree uses HEAD git-grep fast-path in arch-fitness, submodule meta cache updates on HEAD change, and tscRepoDigest invalidates on submodule edit', async () => {
     const base = makeTempDir('berry-w78-33-');
@@ -510,5 +511,5 @@ describe('Wave 78 Audit Findings (W78-1) & Demos #31-#33 Regression Suite', () =
     writeFileSync(join(mainRepo, 'vendor/spec/schema.ts'), 'export const SCHEMA_VER: number = 1;\n');
     const rep4 = await runNativeAnalyzers(mainRepo, ['src/low/a.ts']);
     expect(rep4.ok).toBe(true);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 });

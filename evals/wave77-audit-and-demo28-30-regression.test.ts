@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -124,7 +125,7 @@ describe('Wave 77 Audit Findings (W77-1..W77-3) & Demos #28-#30 Regression Suite
     expect(legit.ok, `Expected genuine camelCase :line run to pass (${legit.summary})`).toBe(true);
     expect(legit.passedCount).toBe(1);
     expect(legit.skippedCount).toBe(0);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W77-2: verifyGitControlPlane blocks BEFORE spawning git status so tampered filter.clean drivers never execute', async () => {
     const base = makeTempDir('berry-w77-2-');

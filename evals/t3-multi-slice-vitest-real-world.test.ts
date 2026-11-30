@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -176,7 +177,7 @@ function gitSync(cwd: string, args: readonly string[]): string {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 15_000,
+    timeout: Math.round(harnessBudget(15000)),
   }).trim();
 }
 
@@ -1364,7 +1365,7 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
           cwd: repoRoot,
           env: { ...process.env, DSH_HOME: dshHome },
           encoding: 'utf8',
-          timeout: 15_000,
+          timeout: Math.round(harnessBudget(15000)),
         });
         expect(
           cliExport.status,
@@ -1401,7 +1402,5 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
         resetRetainedBucket(hostMod);
         rmSync(tempRoot, { recursive: true, force: true });
       }
-    },
-    60_000,
-  );
+  }, Math.round(harnessBudget(60000)));
 });

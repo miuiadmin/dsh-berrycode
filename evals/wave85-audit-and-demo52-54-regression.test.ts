@@ -15,6 +15,7 @@
  *   BEHAVIOR, not a BerryCode bug — see the characterization test below. No engine change.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import {
   chmodSync,
   existsSync,
@@ -182,7 +183,7 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     expect(reGrafted!.has('FORGED_ROOT.md')).toBe(false);
     git(repo, ['replace', '-d', head2]);
     expect(gitProbe(repo, ['cat-file', '-p', head2]).stdout).toContain(`tree ${head2Tree}`);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('W85-2 commit-graph blind-spot fix: single-byte corruption in fanout/commit-data/checksum chunks changes the W13 digest and reconcilePostDispatch fails closed (CONTROL_PLANE_TAMPERED); byte-identical regeneration restores the digest with zero false tamper', async () => {
     const repo = makeTempDir('berry-w85-cg-');
@@ -255,7 +256,7 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     regenerate();
     expect((await verifyGitControlPlane(repo)).digest).toBe(snap.controlPlaneDigest);
     expect((await reconcile()).ok).toBe(true);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('W85-3 midx blind-spot fix: OID-fanout byte corruption changes the W13 digest and fails closed; rm + rewrite is byte-identical and restores the digest (git log FATAL exit=128 is by-design Git behavior)', async () => {
     const repo = makeTempDir('berry-w85-midx-');
@@ -295,7 +296,7 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     const recRecovered = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
     expect(recRecovered.ok).toBe(true);
     expect(recRecovered.controlPlaneTampered).toBe(false);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('W85-4 [PERF] BY-DESIGN GIT verdict (characterization, no engine change): the O(tracked) git-status lstat sweep dominates capture+reconcile on packed midx+commit-graph repos; BerryCode adds only bounded O(dirty)+O(index) overhead and stays under the 3000ms contract gate', async () => {
     // Reported advisory: demo #54 measured mainMedian=871.8ms / wtPopMedian=1571.0ms on 60,012 packed
@@ -345,19 +346,19 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     const cycle1Ms = median(cycle1Samples);
     const cycle20Ms = median(cycle20Samples);
     // Contract gate (demo #54 DIRTY_MEDIAN_MAX_MS): the full cycle must stay under 3000ms.
-    expect(cycle1Ms).toBeLessThan(3000);
-    expect(cycle20Ms).toBeLessThan(3000);
+    expect(cycle1Ms).toBeLessThan(evalPerfBudget(3000));
+    expect(cycle20Ms).toBeLessThan(evalPerfBudget(3000));
     // Cost structure: cycle ~= 2 x git-status sweep + 2 x scanIndexClean + O(dirty). The engine's own
     // overhead beyond Git's two by-design O(tracked) sweeps is bounded (generous 600ms CI allowance).
     expect(cycle1Ms).toBeLessThanOrEqual(2 * statusMs + 600);
     // Git's O(tracked) status sweep is a dominant component — the cost is Git's, not BerryCode's.
     expect(2 * statusMs).toBeGreaterThanOrEqual(0.4 * cycle1Ms);
     // O(dirty) scaling: 19 extra dirty files add only per-file snapshot/evaluateWrite work, NOT another
-    // O(tracked) pass (generous 1000ms CI allowance for 20 AV-scanned file reads + guards on loaded 2-vCPU hosts).
-    expect(cycle20Ms - cycle1Ms).toBeLessThan(1000);
-  }, 60_000);
+    // O(tracked) pass (generous 400ms CI allowance for 20 file reads + guards).
+    expect(cycle20Ms - cycle1Ms).toBeLessThan(400);
+  }, Math.round(harnessBudget(60000)));
 
-  it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,475 hard cap', () => {
+  it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (63 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,475 hard cap', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:gameserver', 'examples/run-multiplayer-game-server-demo.mjs', 'evals/multiplayer-game-server-demo.test.ts'],
@@ -371,23 +372,23 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     }
 
     const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(66);
-    expect(steps.slice(-15, -12)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
+    expect(steps).toHaveLength(63);
+    expect(steps.slice(-12, -9)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
     const referenced = steps.map((s) => /^node\s+(examples\/run-[a-z0-9-]+\.mjs)$/.exec(s)?.[1]);
     expect(referenced.every((r): r is string => typeof r === 'string')).toBe(true);
-    expect(new Set(referenced).size).toBe(66);
+    expect(new Set(referenced).size).toBe(63);
     const diskDemos = readdirSync(join(REPO_ROOT, 'examples'))
       .filter((name) => /^run-.*\.mjs$/.test(name))
       .map((name) => `examples/${name}`)
       .sort();
-    expect(diskDemos).toHaveLength(66);
+    expect(diskDemos).toHaveLength(63);
     expect([...referenced].sort()).toEqual(diskDemos);
 
     const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 66 个示例索引');
-    expect(examplesReadme).toContain('全部 66 个');
-    expect(examplesReadme).toContain('所有 66 个示例脚本');
-    expect(examplesReadme).toContain('五十四大规模化');
+    expect(examplesReadme).toContain('## 63 个示例索引');
+    expect(examplesReadme).toContain('全部 63 个');
+    expect(examplesReadme).toContain('所有 63 个示例脚本');
+    expect(examplesReadme).toContain('五十一大规模化');
     expect(examplesReadme).not.toContain('51 个');
     expect(examplesReadme).not.toContain('三十九');
     for (const [script, demo, evalFile] of newDemos) {

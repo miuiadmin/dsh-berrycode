@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +13,7 @@ describe('examples/run-demo.mjs developer demo', () => {
     const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout: Math.round(harnessBudget(20000)),
     });
 
     expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
@@ -45,5 +46,5 @@ describe('examples/run-demo.mjs developer demo', () => {
     expect(tempDsh).toBeTruthy();
     expect(existsSync(tempRepo!)).toBe(false);
     expect(existsSync(tempDsh!)).toBe(false);
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 });

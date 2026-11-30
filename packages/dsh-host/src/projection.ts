@@ -21,17 +21,21 @@ async function loadAppendPluginRecord(): Promise<AppendPluginRecordFn | null> {
 }
 interface SessionProjectionsRuntime {
   readonly register?: (spec: {
-    readonly id: string; readonly name?: string; readonly key?: string; readonly stateVersion?: number; readonly stateSchema?: ProjectionSchema; readonly init?: () => Readonly<RunProjectionSummary> | null;
+    readonly id: string; readonly name?: string; readonly key?: string; readonly stateVersion?: number; readonly stateSchema?: ProjectionSchema;
+    readonly init?: () => Readonly<RunProjectionSummary> | null;
     readonly apply?: (prev: Readonly<RunProjectionSummary> | null, ev: { readonly type?: string; readonly data?: Readonly<RunProjectionSummary> | null }) => Readonly<RunProjectionSummary> | null;
-    readonly wire?: { readonly view: (s: Readonly<RunProjectionSummary> | null) => Readonly<RunProjectionSummary> | null; readonly viewSchema?: ProjectionSchema; readonly summary?: boolean }; readonly project: (session: unknown) => Readonly<RunProjectionSummary> | null;
+    readonly wire?: { readonly view: (s: Readonly<RunProjectionSummary> | null) => Readonly<RunProjectionSummary> | null; readonly viewSchema?: ProjectionSchema; readonly summary?: boolean };
+    readonly project: (session: unknown) => Readonly<RunProjectionSummary> | null;
   }) => Promise<DshDisposable | { readonly dispose?: () => void | Promise<void> }> | DshDisposable | { readonly dispose?: () => void | Promise<void> };
   readonly appendPluginRecord?: (session: unknown, kind: string, payload: Readonly<RunProjectionSummary> | null) => Promise<void> | void;
 }
 const getProjectionsService = (ctx: DshContext): SessionProjectionsRuntime | undefined => (typeof ctx.get === 'function' ? ctx.get<SessionProjectionsRuntime>('sessionProjections') : (ctx.sessionProjections as unknown as SessionProjectionsRuntime | undefined));
 const visibleProjection = (s: Readonly<RunProjectionSummary> | null | undefined): Readonly<RunProjectionSummary> | null => (!s || s.tier <= 1 || s.state === 'IDLE' ? null : s);
 function resolveSessionId(session: unknown): string | null {
-  if (typeof session === 'string' && session.length > 0) return session; if (typeof session !== 'object' || session === null) return null;
-  const rec = session as { readonly id?: unknown; readonly sessionId?: unknown }; return typeof rec.id === 'string' && rec.id.length > 0 ? rec.id : typeof rec.sessionId === 'string' && rec.sessionId.length > 0 ? rec.sessionId : null;
+  if (typeof session === 'string' && session.length > 0) return session;
+  if (typeof session !== 'object' || session === null) return null;
+  const rec = session as { readonly id?: unknown; readonly sessionId?: unknown };
+  return typeof rec.id === 'string' && rec.id.length > 0 ? rec.id : typeof rec.sessionId === 'string' && rec.sessionId.length > 0 ? rec.sessionId : null;
 }
 /** 统一计算 assessDue（供 prompt-context 与 sessionProjections 共享，保证同口径）。 */
 export function resolveAssessDue(state: BerrycodeRuntimeState, workspaceRoot: string, summary: Readonly<RunProjectionSummary>, interval?: number): boolean {

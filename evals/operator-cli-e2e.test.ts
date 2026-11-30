@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   copyFileSync,
   existsSync,
@@ -62,7 +63,7 @@ function spawnCompiledCli(
       DSH_HOME: dshHome,
     },
     encoding: 'utf8',
-    timeout: 25_000,
+    timeout: Math.round(harnessBudget(25000)),
   });
   if (proc.error) {
     throw proc.error;
@@ -424,7 +425,7 @@ describe('Operator CLI Zero-Mock Subprocess E2E Workflow', () => {
         const checkDocsRes = spawnSync(process.execPath, ['.agents/tools/check-docs.mjs', '--strict'], {
           cwd: repoDir,
           encoding: 'utf8',
-          timeout: 15_000,
+          timeout: Math.round(harnessBudget(15000)),
         });
         expect(
           checkDocsRes.status,
@@ -448,7 +449,5 @@ describe('Operator CLI Zero-Mock Subprocess E2E Workflow', () => {
           rmSync(tempRoot, { recursive: true, force: true });
         }
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 });

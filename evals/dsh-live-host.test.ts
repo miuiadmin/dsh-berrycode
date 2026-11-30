@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -75,7 +76,7 @@ function detectDshVersion(): string | null {
     const out = execFileSync('dsh', ['--version'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 10_000,
+      timeout: Math.round(harnessBudget(10000)),
     }).trim();
     return out.length > 0 ? out : null;
   } catch {
@@ -411,7 +412,7 @@ describe.runIf(DSH_VERSION !== null)(`Real DSH live-host integration (dsh ${DSH_
           cwd: DSH_HOST_DIR,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: 20_000,
+          timeout: Math.round(harnessBudget(20000)),
         });
         const tgzName = readdirSync(packDir).find((f) => f.endsWith('.tgz'));
         expect(tgzName, 'npm pack must produce a .tgz archive').toBeDefined();
@@ -509,7 +510,5 @@ describe.runIf(DSH_VERSION !== null)(`Real DSH live-host integration (dsh ${DSH_
           }
         }
       }
-    },
-    45_000,
-  );
+  }, Math.round(harnessBudget(45000)));
 });

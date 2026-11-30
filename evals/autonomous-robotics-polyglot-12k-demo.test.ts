@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -20,7 +21,7 @@ describe('examples/run-autonomous-robotics-polyglot-12k-demo.mjs Large-Project D
     let out = '';
     let err = '';
     try {
-      const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], { cwd: REPO_ROOT, encoding: 'utf8', timeout: 125_000, maxBuffer: 16 * 1024 * 1024 });
+      const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], { cwd: REPO_ROOT, encoding: 'utf8', timeout: Math.round(harnessBudget(125000)), maxBuffer: 16 * 1024 * 1024 });
       out = r.stdout;
       err = r.stderr;
     } catch (e: unknown) {
@@ -81,12 +82,12 @@ describe('examples/run-autonomous-robotics-polyglot-12k-demo.mjs Large-Project D
     const scanIndexMs = Number(/scanIndexClean median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(scanIndexMs)).toBe(true);
     expect(scanIndexMs).toBeGreaterThan(0);
-    expect(scanIndexMs).toBeLessThan(20);
+    expect(scanIndexMs).toBeLessThan(evalPerfBudget(20));
 
     const medianDirtyMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(medianDirtyMs)).toBe(true);
     expect(medianDirtyMs).toBeGreaterThan(0);
-    expect(medianDirtyMs).toBeLessThan(1000);
+    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(1000));
 
     const tscMatch = /12k tscDigest\s+:\s+cold=([\d.]+)ms.*cached=([\d.]+)ms.*speedup=([\d.]+)x/.exec(out);
     expect(tscMatch).toBeTruthy();
@@ -112,7 +113,7 @@ describe('examples/run-autonomous-robotics-polyglot-12k-demo.mjs Large-Project D
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(125);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(125));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -123,5 +124,5 @@ describe('examples/run-autonomous-robotics-polyglot-12k-demo.mjs Large-Project D
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 130_000);
+  }, Math.round(harnessBudget(130000)));
 });

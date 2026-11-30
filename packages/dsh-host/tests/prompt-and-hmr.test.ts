@@ -181,7 +181,7 @@ afterEach(() => {
 });
 
 describe('prompt-context bridge', () => {
-  it('guarantees 0 B output, zero SQLite access, and P99 < 5.0ms over 1,000 T0/T1 calls', () => {
+  it('guarantees 0 B output, zero SQLite access, and P99 < 1.0ms over 1,000 T0/T1 calls', () => {
     const state = new BerrycodeRuntimeState();
     cleanupStates.push(state);
     const service = new BerrycodeServiceImpl(state);
@@ -207,7 +207,7 @@ describe('prompt-context bridge', () => {
 
     samplesMs.sort((a, b) => a - b);
     const p99 = samplesMs[Math.floor(samplesMs.length * 0.99)] ?? 0;
-    expect(p99).toBeLessThan(5.0);
+    expect(p99).toBeLessThan(1.0);
     expect(summarySpy).not.toHaveBeenCalled();
   });
 

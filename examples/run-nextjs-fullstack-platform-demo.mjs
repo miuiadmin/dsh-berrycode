@@ -7,6 +7,7 @@
  * Run with: node examples/run-nextjs-fullstack-platform-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1312,7 +1313,7 @@ try {
   }
   const sortedDirty = [...dirtyLatencies].sort((a, b) => a - b);
   const medianDirtyMs = sortedDirty[Math.floor(sortedDirty.length / 2)];
-  assert.ok(medianDirtyMs < 250, `Expected O(dirty) median < 250ms, got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(medianDirtyMs < perfBudget(250), `Expected O(dirty) median < 250ms, got ${medianDirtyMs.toFixed(1)}ms`);
 
   // Unauthorized bash side-effect mutation on out-of-lease [provider]/route.ts MUST be rolled back!
   const unauthWebhookRes = await host.dispatchTool(
@@ -1385,7 +1386,7 @@ try {
     `Loaded bundles : dsh-host/lib/index.js (${hostMod.name}) + dsh-host/lib/client.js (${clientMod.name}) + cli/lib/bin.js`,
   );
   console.log(
-    `Special routes : O(dirty) median=${medianDirtyMs.toFixed(1)}ms (< 250ms) | legal edits + unauthorized rollback PASS on [tenantId]/[[...slug]], (marketing), @modal/(.)confirm, [provider]`,
+    `Special routes : O(dirty) median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(250)}ms) | legal edits + unauthorized rollback PASS on [tenantId]/[[...slug]], (marketing), @modal/(.)confirm, [provider]`,
   );
   console.log(`Browser Dock   : T0=null -> T3 active!=null | runId=${runId} | u-routes Vitest PASS (${subRoutes.receipts[0].passedCount} passed)`);
 

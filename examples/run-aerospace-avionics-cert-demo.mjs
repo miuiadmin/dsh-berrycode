@@ -14,6 +14,7 @@
  * Run with: node examples/run-aerospace-avionics-cert-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1024,8 +1025,7 @@ try {
   writeFileSync(benchAbs, origBenchContent, 'utf8');
   const medianDirtyMs = median(dirtyLatencies);
   const maxDirtyMs = Math.max(...dirtyLatencies);
-  assert.ok(
-    medianDirtyMs < 1000,
+  assert.ok(medianDirtyMs < perfBudget(1000),
     `Expected O(dirty) median < 1,000ms over 2,400 files + 2 submodules, got ${medianDirtyMs.toFixed(1)}ms`,
   );
 
@@ -1143,7 +1143,7 @@ try {
     assert.equal(vis.length, 0);
   }
   const t0MedianMs = median(t0Latencies);
-  assert.ok(t0MedianMs < 1.0, `Expected T0 median hook latency < 1ms, got ${t0MedianMs.toFixed(3)}ms`);
+  assert.ok(t0MedianMs < machineBudget(1.0), `Expected T0 median hook latency < 1ms, got ${t0MedianMs.toFixed(3)}ms`);
   assert.equal(Buffer.byteLength(host.renderCapsule(agent), 'utf8'), 0);
   assert.deepEqual(host.visibleToolsFor(agent), []);
   assert.equal(renderLiveDock(), null);

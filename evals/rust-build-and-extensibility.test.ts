@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -608,7 +609,7 @@ describe('Rust/Cargo Ecosystem, Build-Before-Test Pipeline & 4-Hook BerrycodeSer
     );
     expect(skipFindings).toHaveLength(2);
     expect(skipFindings.map((f) => f.line)).toEqual([4, 10]);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('Scenario 2: Real Build-Before-Test Pipeline (package.json scripts.build -> node --test + NODE_V8_COVERAGE)', async () => {
     const projectDir = makeTempDir('berry-build-pipeline-');
@@ -786,7 +787,7 @@ describe('Rust/Cargo Ecosystem, Build-Before-Test Pipeline & 4-Hook BerrycodeSer
     expect(buildPassReceipt.v8DiffCoverage).not.toBeNull();
     expect(buildPassReceipt.v8DiffCoverage!).toBeGreaterThan(0);
     expect(buildPassReceipt.v8DiffCoverage!).toBeLessThanOrEqual(1);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('Scenario 3: Full 4-Hook BerrycodeService Extensibility End-to-End (Guard, Analyzer, Verifier, WorkspaceSlot + Clean Disposal)', async () => {
     resetRetainedPluginBucket();
@@ -1146,5 +1147,5 @@ describe('Rust/Cargo Ecosystem, Build-Before-Test Pipeline & 4-Hook BerrycodeSer
     expect(postDisposeBody.unitStatus).toBe('done');
     expect(analyzerCalls).toBe(analyzerCallsBefore);
     expect(verifierInvocations.length).toBe(verifierCallsBefore);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 });

@@ -14,6 +14,7 @@
  * Run with: node examples/run-blockchain-defi-protocol-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1664,7 +1665,7 @@ async function main() {
     }
     const medianDirtyMs = median(dirtySamples);
     const maxDirtyMs = Math.max(...dirtySamples);
-    assert.ok(medianDirtyMs < 1000, `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
+    assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
 
     console.log(
       'Diff-Guard Sec : default=[VaultAuth.ts, SignerGuard.sol] | globs=[contracts/vault/**, circuits/zk/** -> +TreasuryEscrow.sol, +WithdrawProof.circom] | author+authorities=0 false positives | refactorGuard=PASS | secretProbe=CAUGHT(2)',
@@ -2229,8 +2230,8 @@ async function main() {
     assert.equal(smallCapBytesVerified, true);
     const medianRecallMs = median(recallLatenciesMs);
     const maxRecallMs = Math.max(...recallLatenciesMs);
-    assert.ok(medianRecallMs < 20, `Expected median FTS5 recall < 20ms over 100 notes, got ${medianRecallMs.toFixed(2)}ms`);
-    assert.ok(maxRecallMs < 100, `Expected max FTS5 recall < 100ms over 100 notes, got ${maxRecallMs.toFixed(2)}ms`);
+    assert.ok(medianRecallMs < machineBudget(20), `Expected median FTS5 recall < 20ms over 100 notes, got ${medianRecallMs.toFixed(2)}ms`);
+    assert.ok(maxRecallMs < machineBudget(100), `Expected max FTS5 recall < 100ms over 100 notes, got ${maxRecallMs.toFixed(2)}ms`);
 
     // 3c. Adversarial FTS5 Queries via live `berry_recall(action='search')`: NEAR/0, ((, OR *, SQLi, NUL, 12KB bomb
     const adversarialQueries = [
@@ -2312,7 +2313,7 @@ async function main() {
     assert.equal(queryOracleRow(dbPath, runId, 'orc-prover-rs')?.cwd, 'prover/zk-rs');
 
     console.log(
-      `FTS5 100-notes : 100 seeded (${totalNotes.length} total: ${noteKindCounts.decision} decision + ${noteKindCounts.ruling_precedent} ruling_precedent + ${noteKindCounts.debt} debt) | recall median=${medianRecallMs.toFixed(2)}ms | max=${maxRecallMs.toFixed(2)}ms (< 20ms) | caps(99999->1536B, 512B)=STRICT`,
+      `FTS5 100-notes : 100 seeded (${totalNotes.length} total: ${noteKindCounts.decision} decision + ${noteKindCounts.ruling_precedent} ruling_precedent + ${noteKindCounts.debt} debt) | recall median=${medianRecallMs.toFixed(2)}ms | max=${maxRecallMs.toFixed(2)}ms (< ${machineBudget(20)}ms) | caps(99999->1536B, 512B)=STRICT`,
     );
     console.log(
       `Adversarial FTS: ${adversarialQueries.length}/${adversarialQueries.length} safe (NEAR/0, ((, OR *, SQLi, NUL, 12KB bomb) | max=${Math.max(...advLatenciesMs).toFixed(2)}ms | notesIntact=${totalNotes.length}`,

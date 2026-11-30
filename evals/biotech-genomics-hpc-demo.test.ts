@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -27,7 +28,7 @@ describe('examples/run-biotech-genomics-hpc-demo.mjs Large-Project Demo #34 (1,1
       const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-        timeout: 105_000,
+        timeout: Math.round(harnessBudget(105000)),
         maxBuffer: 16 * 1024 * 1024,
       });
       out = r.stdout;
@@ -87,11 +88,11 @@ describe('examples/run-biotech-genomics-hpc-demo.mjs Large-Project Demo #34 (1,1
     const medianDirtyMs = Number(/O\(dirty\) bench\s+:\s+cp=[\d.]+ms \| median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(medianDirtyMs)).toBe(true);
     expect(medianDirtyMs).toBeGreaterThan(0);
-    expect(medianDirtyMs).toBeLessThan(1000);
+    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(1000));
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(105);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(105));
 
     const tempBase = /Temp Base Dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempRepo = /Temp Repo Root\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -108,5 +109,5 @@ describe('examples/run-biotech-genomics-hpc-demo.mjs Large-Project Demo #34 (1,1
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 110_000);
+  }, Math.round(harnessBudget(110000)));
 });

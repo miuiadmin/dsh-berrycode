@@ -1,4 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   copyFileSync,
   existsSync,
@@ -182,7 +183,7 @@ function gitSync(cwd: string, args: readonly string[]): string {
       GIT_COMMITTER_EMAIL: 'berry-e2e@test.local',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 15_000,
+    timeout: Math.round(harnessBudget(15000)),
   }).trim();
 }
 
@@ -866,7 +867,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
           cwd: repoRoot,
           env: { ...process.env, DSH_HOME: dshHome },
           encoding: 'utf8',
-          timeout: 20_000,
+          timeout: Math.round(harnessBudget(20000)),
         },
       );
       expect(
@@ -903,7 +904,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
       const checkDocsProc = spawnSync(process.execPath, ['.agents/tools/check-docs.mjs', '--strict'], {
         cwd: repoRoot,
         encoding: 'utf8',
-        timeout: 15_000,
+        timeout: Math.round(harnessBudget(15000)),
       });
       expect(
         checkDocsProc.status,
@@ -911,9 +912,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
       ).toBe(0);
       expect(checkDocsProc.stdout).toMatch(/告警 0 条/);
       expect(checkDocsProc.stderr.trim()).toBe('');
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     '2. Relative berrycode/repos R1 shell & write path hardening matrix blocks 100% pre-execute with R1_CONTROL_PLANE across T0, T1, T2, and T3',
@@ -1076,9 +1075,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
       expect(leafExecutions).toBe(0);
       // T0 and T1 never created any SQLite store for repoT01
       expect(state.stores.has(repoT01)).toBe(false);
-    },
-    25_000,
-  );
+  }, Math.round(harnessBudget(25000)));
 
   it(
     '3. Concurrent multi-process WAL stress: active host writes (requirements/units/events/ledger notes) + 6 parallel compiled CLI readers (status/debt/check x2) exit 0 with zero SQLITE_BUSY/SQLITE_CORRUPT and intact hash chain',
@@ -1357,7 +1354,5 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
       } finally {
         finalCheck.close();
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 });

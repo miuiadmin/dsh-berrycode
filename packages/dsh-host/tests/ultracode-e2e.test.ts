@@ -549,7 +549,7 @@ describe('UltraCode M2 End-to-End Integration', () => {
       expect(submitRes.isError).toBe(false);
       expect(parseToolBody(submitRes)).toMatchObject({ ok: true, unitId, unitStatus: 'done' });
 
-      // Periodic A2 assessment after tasks 5 and 10 must take 0-Token deterministic fast-path (< 500ms)
+      // Periodic A2 assessment after tasks 5 and 10 must take 0-Token deterministic fast-path (< 50ms)
       if (i === 5 || i === 10) {
         const wfCountBefore = host.workflowStartSpy.mock.calls.length;
         const t0 = performance.now();
@@ -564,7 +564,7 @@ describe('UltraCode M2 End-to-End Integration', () => {
         expect(a2Body.verdict).toBe('CONTINUE');
         expect(String(a2Body.workflowId)).toMatch(/^deterministic-periodic-/);
         expect(host.workflowStartSpy.mock.calls.length).toBe(wfCountBefore);
-        expect(elapsedMs).toBeLessThan(500);
+        expect(elapsedMs).toBeLessThan(200);
         fastPathChecks += 1;
       }
 

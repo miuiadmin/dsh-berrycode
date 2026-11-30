@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   lstatSync,
@@ -479,7 +480,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
     });
     const elapsedMs = performance.now() - t0;
 
-    expect(elapsedMs).toBeLessThan(350);
+    expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(350));
     expect(report.durationMs).toBeLessThan(350);
     expect(report.ok).toBe(false);
     expect(report.findings).toHaveLength(1);
@@ -623,7 +624,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
         cwd: repoDir,
         env: { ...process.env, DSH_HOME: dshHome },
         encoding: 'utf8',
-        timeout: 20_000,
+        timeout: Math.round(harnessBudget(20000)),
       });
       if (statusProc.error) throw statusProc.error;
       expect(statusProc.status, `stderr:\n${statusProc.stderr}\nstdout:\n${statusProc.stdout}`).toBe(0);

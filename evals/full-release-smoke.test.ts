@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   lstatSync,
@@ -317,7 +318,7 @@ describe('Full Release-Readiness Smoke Suite', () => {
           cwd: DSH_HOST_DIR,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: 20_000,
+          timeout: Math.round(harnessBudget(20000)),
         });
 
         const tgzFiles = readdirSync(tmpPackDir).filter((name) => name.endsWith('.tgz'));
@@ -329,7 +330,7 @@ describe('Full Release-Readiness Smoke Suite', () => {
         execFileSync('tar', ['-xzf', tgzPath, '-C', tmpUnpackDir], {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: 15_000,
+          timeout: Math.round(harnessBudget(15000)),
         });
 
         const unpackedPkgDir = join(tmpUnpackDir, 'package');
@@ -614,9 +615,7 @@ describe('Full Release-Readiness Smoke Suite', () => {
           }
         }
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it('Scenario 2: Multi-Branch & Hidden Ref Isolation (refs/berrycode/crash/* never pollutes git branch --list or .git/info/exclude)', async () => {
     const repoRoot = realpathSync(mkdtempSync(join(tmpdir(), 'berry-smoke-multibranch-')));
@@ -745,7 +744,7 @@ describe('Full Release-Readiness Smoke Suite', () => {
     const strictRes = spawnSync(process.execPath, strictArgs, {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout: Math.round(harnessBudget(20000)),
     });
     expect(strictRes.status, `--strict stderr:\n${strictRes.stderr}\nstdout:\n${strictRes.stdout}`).toBe(0);
     expect(strictRes.stderr.trim()).toBe('');
@@ -756,7 +755,7 @@ describe('Full Release-Readiness Smoke Suite', () => {
     const healthRes = spawnSync(process.execPath, [CHECK_DOCS_SCRIPT, '--health'], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout: Math.round(harnessBudget(20000)),
     });
     expect(healthRes.status, `--health stderr:\n${healthRes.stderr}\nstdout:\n${healthRes.stdout}`).toBe(0);
     expect(healthRes.stderr.trim()).toBe('');
@@ -770,7 +769,7 @@ describe('Full Release-Readiness Smoke Suite', () => {
     const linksToRes = spawnSync(process.execPath, [CHECK_DOCS_SCRIPT, '--links-to', 'docs/ARCHITECTURE.md'], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout: Math.round(harnessBudget(20000)),
     });
     expect(linksToRes.status, `--links-to stderr:\n${linksToRes.stderr}\nstdout:\n${linksToRes.stdout}`).toBe(0);
     expect(linksToRes.stderr.trim()).toBe('');

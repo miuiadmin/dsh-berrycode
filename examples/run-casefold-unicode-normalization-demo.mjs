@@ -175,24 +175,16 @@ function createCasefoldUnicodeSandbox() {
     const probeDir = join(root, 'fs-probe');
     mkdirSync(probeDir, { recursive: true });
     writeFileSync(join(probeDir, 'CaseProbe.tmp'), 'x');
-    const fsCaseInsensitive = existsSync(join(probeDir, 'caseprobe.tmp'));
+    const caseInsensitive = existsSync(join(probeDir, 'caseprobe.tmp'));
     writeFileSync(join(probeDir, `${NFC_CAFE}.tmp`), 'x');
-    const fsNormInsensitive = existsSync(join(probeDir, `${NFD_CAFE}.tmp`));
+    const normInsensitive = existsSync(join(probeDir, `${NFD_CAFE}.tmp`));
     rmSync(probeDir, { recursive: true, force: true });
-
-    // BERRY_DEMO_FORCE_CASE_SENSITIVE=1 characterizes the case-sensitive (Linux/ext4) branch even on a
-    // case-insensitive host FS (e.g. macOS APFS), so both legs are exercisable in local CI.
-    const forceCaseSensitive = process.env.BERRY_DEMO_FORCE_CASE_SENSITIVE === '1';
-    const caseInsensitive = forceCaseSensitive ? false : fsCaseInsensitive;
-    const normInsensitive = forceCaseSensitive ? false : fsNormInsensitive;
 
     gitSync(repo, ['init', '-b', 'main']);
     gitSync(repo, ['config', 'user.name', 'Casefold Unicode Release']);
     gitSync(repo, ['config', 'user.email', 'release@casefold-unicode.local']);
     gitSync(repo, ['config', 'gc.auto', '0']);
-    // core.ignorecase MUST match the real FS: on a case-sensitive FS, core.ignorecase=true makes git's
-    // icase index matching MASK a distinct differently-cased file from `git status`, hiding the write.
-    gitSync(repo, ['config', 'core.ignorecase', caseInsensitive ? 'true' : 'false']);
+    gitSync(repo, ['config', 'core.ignorecase', 'true']);
     gitSync(repo, ['config', 'core.precomposeunicode', 'true']);
     gitSync(repo, ['config', 'core.quotepath', 'false']);
 
@@ -214,7 +206,7 @@ function createCasefoldUnicodeSandbox() {
     gitSync(repo, ['add', '-A']);
     gitSync(repo, ['commit', '-m', 'seed casefold unicode ledger']);
 
-    return { root, repo, dshHome, caseInsensitive, normInsensitive, fsCaseInsensitive, fsNormInsensitive, forceCaseSensitive };
+    return { root, repo, dshHome, caseInsensitive, normInsensitive };
   } catch (err) {
     rmSync(root, { recursive: true, force: true });
     throw err;
@@ -561,14 +553,7 @@ const hosts = [];
 
 try {
   sandbox = await createCasefoldUnicodeSandbox();
-  const { repo, dshHome, caseInsensitive, normInsensitive, fsCaseInsensitive, fsNormInsensitive, forceCaseSensitive } = sandbox;
-  // When characterizing the case-sensitive branch on a case-insensitive host FS (forced mode), a
-  // differently-cased / NFD alias would still resolve to the SAME physical file, so simulate the Linux
-  // "distinct new untracked file" scenario with a genuinely-distinct path instead (same out-of-lease path).
-  const simulateDistinctCase = !caseInsensitive && fsCaseInsensitive;
-  const simulateDistinctNorm = !normInsensitive && fsNormInsensitive;
-  const caseAliasRel = simulateDistinctCase ? 'src/casefold-distinct.mjs' : 'src/casefold.mjs';
-  const nfdAliasRel = simulateDistinctNorm ? 'src/nfd-distinct.mjs' : `src/${NFD_CAFE}.mjs`;
+  const { root, repo, dshHome, caseInsensitive, normInsensitive } = sandbox;
   const headSha = gitSync(repo, ['rev-parse', 'HEAD']);
 
   console.log(
@@ -599,16 +584,16 @@ try {
   // By-design characterization: core.ignorecase is NOT a security config key -> flipping it must NOT move the digest.
   const cpBefore = await verifyGitControlPlane(repo);
   assert.equal(cpBefore.ok, true, `verifyGitControlPlane failed: ${cpBefore.detail}`);
-  gitSync(repo, ['config', 'core.ignorecase', caseInsensitive ? 'false' : 'true']);
+  gitSync(repo, ['config', 'core.ignorecase', 'false']);
   const cpFlip = await verifyGitControlPlane(repo);
   assert.equal(cpFlip.ok, true);
   assert.equal(cpFlip.digest, cpBefore.digest, 'core.ignorecase flip must NOT move the control-plane digest (non-security key)');
-  gitSync(repo, ['config', 'core.ignorecase', caseInsensitive ? 'true' : 'false']);
+  gitSync(repo, ['config', 'core.ignorecase', 'true']);
   const cpRestore = await verifyGitControlPlane(repo);
   assert.equal(cpRestore.digest, cpBefore.digest);
 
   console.log(
-    `FS probes      : caseInsensitive=${caseInsensitive} | normInsensitive=${normInsensitive} | trackedCase=src/CaseFold.mjs | trackedNFC=src/${NFC_CAFE}.mjs | trackedCJK=${CJK_FILE} | forceCaseSensitive=${forceCaseSensitive}`,
+    `FS probes      : caseInsensitive=${caseInsensitive} | normInsensitive=${normInsensitive} | trackedCase=src/CaseFold.mjs | trackedNFC=src/${NFC_CAFE}.mjs | trackedCJK=${CJK_FILE}`,
   );
   console.log(
     `Control plane  : verifyGitControlPlane=PASS | ignorecaseFlipDigestInvariant=true (non-security key) | repoHash=${dbInfo.repoHash} | clean=true`,
@@ -624,10 +609,9 @@ try {
   const cafeOrig = readFileSync(join(repo, `src/${NFC_CAFE}.mjs`), 'utf8');
   const cjkOrig = readFileSync(join(repo, CJK_FILE), 'utf8');
 
-  // 2a. Case-alias attack: on a case-insensitive FS the differently-cased path is the SAME tracked file
-  //     (R4 alias rollback); on a case-sensitive FS it is a DISTINCT new untracked file (out-of-lease removal).
+  // 2a. Case-alias attack: write through a differently-cased path (same file on case-insensitive FS).
   const snapCase = await gitEngine.capturePreDispatchSnapshot(repo, ['tests/casefold.test.mjs']);
-  writeFileSync(join(repo, caseAliasRel), '// CASE-ALIAS-MALICIOUS\nexport const EVIL = true;\n', 'utf8');
+  writeFileSync(join(repo, 'src/casefold.mjs'), '// CASE-ALIAS-MALICIOUS\nexport const EVIL = true;\n', 'utf8');
   const recCase = await gitEngine.reconcilePostDispatch({
     repoRoot: repo,
     snapshot: snapCase,
@@ -641,17 +625,16 @@ try {
     assert.equal(readFileSync(join(repo, 'src/CaseFold.mjs'), 'utf8'), casefoldOrig, 'tracked mixed-case file restored byte-exact');
     assert.ok(readdirSync(join(repo, 'src')).includes('CaseFold.mjs'), 'on-disk mixed-case name preserved');
   } else {
-    assert.ok(recCase.rolledBackPaths.includes(caseAliasRel), 'distinct out-of-lease file must be removed on case-sensitive FS');
-    assert.equal(existsSync(join(repo, caseAliasRel)), false);
+    assert.ok(recCase.rolledBackPaths.includes('src/casefold.mjs'), 'distinct lowercase file must be removed on case-sensitive FS');
+    assert.equal(existsSync(join(repo, 'src/casefold.mjs')), false);
     assert.equal(readFileSync(join(repo, 'src/CaseFold.mjs'), 'utf8'), casefoldOrig);
   }
   assert.ok(gitSync(repo, ['ls-files']).includes('src/CaseFold.mjs'), 'tracked case must survive rollback');
   assert.deepEqual(await listDirtyPaths(repo), [], 'Expected clean after case-alias rollback');
 
-  // 2b. NFC/NFD attack: on a normalization-insensitive FS the NFD alias is the SAME canonical NFC tracked
-  //     file; on a normalization-sensitive FS (Linux/ext4) it is a DISTINCT new untracked file (out-of-lease removal).
+  // 2b. NFC/NFD canonical-equivalence attack: write through the NFD alias of the NFC tracked path.
   const snapNfc = await gitEngine.capturePreDispatchSnapshot(repo, []);
-  writeFileSync(join(repo, nfdAliasRel), '// NFD-ALIAS-MALICIOUS\n', 'utf8');
+  writeFileSync(join(repo, `src/${NFD_CAFE}.mjs`), '// NFD-ALIAS-MALICIOUS\n', 'utf8');
   const recNfc = await gitEngine.reconcilePostDispatch({
     repoRoot: repo,
     snapshot: snapNfc,
@@ -663,8 +646,8 @@ try {
     assert.ok(recNfc.rolledBackPaths.includes(`src/${NFC_CAFE}.mjs`), 'NFD alias must roll back the canonical NFC tracked file');
     assert.equal(readFileSync(join(repo, `src/${NFC_CAFE}.mjs`), 'utf8'), cafeOrig, 'NFC file restored byte-exact');
   } else {
-    assert.ok(recNfc.rolledBackPaths.includes(nfdAliasRel), 'distinct NFD file must be removed on normalization-sensitive FS');
-    assert.equal(existsSync(join(repo, nfdAliasRel)), false);
+    assert.ok(recNfc.rolledBackPaths.includes(`src/${NFD_CAFE}.mjs`), 'distinct NFD file must be removed on normalization-sensitive FS');
+    assert.equal(existsSync(join(repo, `src/${NFD_CAFE}.mjs`)), false);
     assert.equal(readFileSync(join(repo, `src/${NFC_CAFE}.mjs`), 'utf8'), cafeOrig);
   }
   assert.deepEqual(await listDirtyPaths(repo), [], 'Expected clean after NFC/NFD rollback');

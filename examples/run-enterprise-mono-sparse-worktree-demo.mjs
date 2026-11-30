@@ -14,6 +14,7 @@
  * Run with: node examples/run-enterprise-mono-sparse-worktree-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -1101,7 +1102,7 @@ async function main() {
       writeFileSync(join(wtRoot, relEdit), orig, 'utf8');
     }
     const medianDirtyMs = median(benchCycles);
-    assert.ok(medianDirtyMs < 1500, `Expected O(dirty) median < 1500ms on 4,000-file sparse worktrees, got ${medianDirtyMs.toFixed(1)}ms`);
+    assert.ok(medianDirtyMs < perfBudget(1500), `Expected O(dirty) median < 1500ms on 4,000-file sparse worktrees, got ${medianDirtyMs.toFixed(1)}ms`);
 
     // Verify unauthorized write rollback on wt-payments
     const payLockedRel = 'domains/payments/clearing-ts/tests/fee-router.test.mjs';

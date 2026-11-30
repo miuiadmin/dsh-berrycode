@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -16,7 +17,7 @@ describe('examples/run-extensions-demo.mjs optional extensions demo', () => {
         cwd: REPO_ROOT,
         env: { ...process.env, TMPDIR: isolatedTmp },
         encoding: 'utf8',
-        timeout: 30_000,
+        timeout: Math.round(harnessBudget(30000)),
       });
 
       expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
@@ -58,5 +59,5 @@ describe('examples/run-extensions-demo.mjs optional extensions demo', () => {
     } finally {
       rmSync(isolatedTmp, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 });

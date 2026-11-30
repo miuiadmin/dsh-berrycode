@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -278,7 +279,7 @@ describe('release workflow security & checksum pack contract', () => {
           {
             cwd: REPO_ROOT,
             encoding: 'utf8',
-            timeout: 60_000,
+            timeout: Math.round(harnessBudget(60000)),
           },
         );
 
@@ -366,9 +367,7 @@ describe('release workflow security & checksum pack contract', () => {
       } finally {
         rmSync(tmpRoot, { recursive: true, force: true });
       }
-    },
-    60_000,
-  );
+  }, Math.round(harnessBudget(60000)));
 
   it(
     '3. fails closed on tag / version drift (--tag v9.9.9 and bare version without v prefix) with zero tarballs created',
@@ -389,7 +388,7 @@ describe('release workflow security & checksum pack contract', () => {
             {
               cwd: REPO_ROOT,
               encoding: 'utf8',
-              timeout: 30_000,
+              timeout: Math.round(harnessBudget(30000)),
             },
           );
 
@@ -410,9 +409,7 @@ describe('release workflow security & checksum pack contract', () => {
           rmSync(tmpRoot, { recursive: true, force: true });
         }
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     '4. refuses unsafe --out targets (/, REPO_ROOT, ancestor, $HOME, tmpdir, .git, symlink to REPO_ROOT) fail-closed',
@@ -444,7 +441,7 @@ describe('release workflow security & checksum pack contract', () => {
             {
               cwd: REPO_ROOT,
               encoding: 'utf8',
-              timeout: 30_000,
+              timeout: Math.round(harnessBudget(30000)),
             },
           );
 
@@ -464,7 +461,5 @@ describe('release workflow security & checksum pack contract', () => {
       } finally {
         rmSync(tmpRoot, { recursive: true, force: true });
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 });

@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -131,7 +132,7 @@ function gitSync(cwd: string, args: readonly string[]): string {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 15_000,
+    timeout: Math.round(harnessBudget(15000)),
   }).trim();
 }
 
@@ -889,7 +890,7 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
         const checkDocsProc = spawnSync(process.execPath, [CHECK_DOCS_PATH, '--strict'], {
           cwd: repoRoot,
           encoding: 'utf8',
-          timeout: 15_000,
+          timeout: Math.round(harnessBudget(15000)),
         });
         expect(checkDocsProc.error).toBeUndefined();
         expect(checkDocsProc.signal).toBeNull();
@@ -908,9 +909,7 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
           rmSync(tmpRoot, { recursive: true, force: true });
         }
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Scenario 2: Symmetric fail-closed tamper detection across both compiled Host and compiled CLI',
@@ -1113,7 +1112,5 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
           rmSync(tmpRoot, { recursive: true, force: true });
         }
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 });

@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -215,7 +216,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
     const failAfterCache = await runNativeAnalyzers(repo, dirtyTs);
     expect(failAfterCache.ok).toBe(false);
     expect(failAfterCache.findings.some((f) => f.path === 'packages/kernel/src/index.ts' && f.message.includes('TS2322'))).toBe(true);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('Bug 4 & 5: chains Rung-5 mutator after runOracleInPlace (preserving V8 coverage & closure hashes), merges receipts, and skips out-of-scope polyglot/TS units', async () => {
     const repo = initGitRepo('berry-bug45-', {
@@ -312,7 +313,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
       const pyReceipt = (pyRes.receipts as Record<string, unknown>[])[0]!;
       expect(pyReceipt.passedCount).toBe(1);
     }
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 
   it('Bug 6: mid-execution T3 A4 recovery does not bump remediationRounds or trip duplicateGap on consecutive crashes', async () => {
     const repo = initGitRepo('berry-bug6-', { 'src/app.ts': 'export const ok = 1;\n' });

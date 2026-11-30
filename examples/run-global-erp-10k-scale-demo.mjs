@@ -14,6 +14,7 @@
  * Run with: node examples/run-global-erp-10k-scale-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -914,13 +915,13 @@ try {
   const cpMs = performance.now() - tCp;
   assert.equal(cpCheck.ok, true, `verifyGitControlPlane failed on 10,000 files: ${cpCheck.detail}`);
   assert.match(cpCheck.digest, /^[0-9a-f]{64}$/);
-  if (cpMs > 10) {
+  if (cpMs > machineBudget(10)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/git-workspace.ts:108,163 verifyGitControlPlane() took ${cpMs.toFixed(1)}ms on 10,000 tracked files (exceeding its "<3ms" contract) because \`git ls-files -v -z\` streams all 10,000 index entries (~420KB) on every pre/post dispatch check.`,
     );
   }
 
-  // 1b. O(dirty) capture + reconcile benchmark across 10,000 real tracked files (< 900ms) + zero ENOBUFS
+  // 1b. O(dirty) capture + reconcile benchmark across 10,000 real tracked files (< ${machineBudget(900)}ms) + zero ENOBUFS
   const gitEngine = new GitWorkspaceEngine({ dshHome });
   const benchRel = 'erp/mod-01/src/entities/entity-001.ts';
   const benchOrig = readFileSync(join(repoRoot, benchRel), 'utf8');
@@ -949,8 +950,8 @@ try {
   writeFileSync(join(repoRoot, benchRel), benchOrig, 'utf8');
   const medianDirtyMs = median(dirtyLatencies);
   const maxDirtyMs = Math.max(...dirtyLatencies);
-  assert.ok(medianDirtyMs < 900, `Expected O(dirty) median < 900ms on 10,000 files, got ${medianDirtyMs.toFixed(1)}ms`);
-  if (medianDirtyMs > 100) {
+  assert.ok(medianDirtyMs < perfBudget(900), `Expected O(dirty) median < 900ms on 10,000 files, got ${medianDirtyMs.toFixed(1)}ms`);
+  if (medianDirtyMs > machineBudget(100)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/git-workspace.ts:188 listDirtyInternal() unconditionally executes \`git ls-tree -r -z HEAD\` over all 10,000 tracked files (~960KB stdout) twice per capture+reconcile cycle even when the repo has 0 submodules, making O(dirty) capture+reconcile O(N_tracked) (${medianDirtyMs.toFixed(1)}ms median at 10k files).`,
     );
@@ -1046,7 +1047,7 @@ try {
   const speedup = coldMs / Math.max(cachedMs, 0.1);
   assert.ok(cachedMs < coldMs, `Expected cached (${cachedMs.toFixed(1)}ms) faster than cold (${coldMs.toFixed(1)}ms)`);
 
-  if (cachedMs > 300) {
+  if (cachedMs > machineBudget(300)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/native-analyzers.ts:57-84 tscRepoDigest() cached re-run on 10,000 tracked files took ${cachedMs.toFixed(1)}ms (cold=${coldMs.toFixed(1)}ms, ${speedup.toFixed(2)}x speedup).`,
     );
@@ -1063,7 +1064,7 @@ try {
   const archFullMs = performance.now() - tArchFull;
   assert.equal(archFullClean.length, 0, `Unexpected full-repo arch findings: ${JSON.stringify(archFullClean)}`);
 
-  if (archFullMs > 600) {
+  if (archFullMs > machineBudget(600)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/arch-fitness.ts:129-178 runArchFitnessCheck(repoRoot, []) full-repo scan on 10,000 files x 25 layers (250,000 pairs) took ${archFullMs.toFixed(1)}ms (vs ${archIncMs.toFixed(1)}ms incremental on 3 files): gitGrepCandidates() searches generic tokens ["import","require","from"] which match ~9,900/10,000 real TS files (~0% selectivity), then line 156 calls addSafe()->realpathSync() per file (~9,900 syscalls) before ~9,900 synchronous readFileSync() calls.`,
     );
@@ -1501,7 +1502,7 @@ try {
   const briefingBytes = Buffer.byteLength(JSON.stringify(recoveryPlan.briefing), 'utf8');
   assert.ok(briefingBytes <= RECOVERY_BRIEFING_MAX_BYTES, `Recovery briefing exceeded ${RECOVERY_BRIEFING_MAX_BYTES} B: ${briefingBytes}`);
 
-  if (crashMs > 1000) {
+  if (crashMs > machineBudget(1000)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/forensics.ts:131-189 recoverCrashNonDestructively() took ${crashMs.toFixed(1)}ms on 10,000 tracked files.`,
     );

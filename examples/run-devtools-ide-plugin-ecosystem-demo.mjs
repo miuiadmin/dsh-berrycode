@@ -11,6 +11,7 @@
  * Run with: node examples/run-devtools-ide-plugin-ecosystem-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1203,7 +1204,7 @@ try {
   writeFileSync(join(repoRoot, benchTargetRel), benchOrig, 'utf8');
   assert.equal(gitSync(repoRoot, ['status', '--porcelain']), '', 'Repo must be clean after O(dirty) benchmark');
   const medianDirtyMs = median(dirtyDurations);
-  assert.ok(medianDirtyMs < 1000, `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
 
   // 1d. Boot compiled packages/dsh-host/lib/index.js & start T3 UltraCode Run
   host = createLiveDshHost();

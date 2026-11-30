@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -23,7 +24,7 @@ describe('examples/run-automotive-adas-safety-monorepo-demo.mjs Large-Project De
       const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-        timeout: 125_000,
+        timeout: Math.round(harnessBudget(125000)),
         maxBuffer: 16 * 1024 * 1024,
       });
       out = r.stdout;
@@ -73,7 +74,7 @@ describe('examples/run-automotive-adas-safety-monorepo-demo.mjs Large-Project De
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(125);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(125));
 
     const tempOrigin = /Temp Origin\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempSparse = /Temp Sparse\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -87,5 +88,5 @@ describe('examples/run-automotive-adas-safety-monorepo-demo.mjs Large-Project De
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 130_000);
+  }, Math.round(harnessBudget(130000)));
 });

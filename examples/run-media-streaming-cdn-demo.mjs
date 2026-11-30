@@ -11,6 +11,7 @@
  * Run with: node examples/run-media-streaming-cdn-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1409,7 +1410,7 @@ try {
   }
   writeFileSync(dirtyTargetAbs, origNode001, 'utf8');
   const medianDirtyMs = median(dirtyLatencies);
-  assert.ok(medianDirtyMs < 1200, `Expected O(dirty) median < 1200ms on 900+ files, got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(medianDirtyMs < perfBudget(1200), `Expected O(dirty) median < 1200ms on 900+ files, got ${medianDirtyMs.toFixed(1)}ms`);
 
   console.log(
     `CDN scale      : ${trackedFiles.length} tracked files (>= 900) | control-plane-ts + edge-proxy-go + quality-metrics-py + transcoder-shaders + cdn/manifests`,

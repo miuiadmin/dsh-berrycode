@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -576,7 +577,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     const cliFail = spawnSync(process.execPath, [CLI_BIN_PATH, 'check'], {
       cwd: repoRoot,
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout: Math.round(harnessBudget(20000)),
     });
     expect(cliFail.status, `stderr:\n${cliFail.stderr}\nstdout:\n${cliFail.stdout}`).toBe(1);
     expect(cliFail.stdout).toContain('BerryCode check (git): FAIL');
@@ -638,13 +639,13 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     const cliPass = spawnSync(process.execPath, [CLI_BIN_PATH, 'check'], {
       cwd: repoRoot,
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout: Math.round(harnessBudget(20000)),
     });
     expect(cliPass.status, `stderr:\n${cliPass.stderr}\nstdout:\n${cliPass.stdout}`).toBe(0);
     expect(cliPass.stdout).toContain('BerryCode check (git): PASS');
     expect(cliPass.stdout).toContain('arch-manifest');
     expect(cliPass.stdout).toContain('0 findings');
-  }, 25_000);
+  }, Math.round(harnessBudget(25000)));
 
   it('Scenario 2: Complete Credential Boundary & Child-Env Sanitization Matrix', async () => {
     // Part A: sanitizeChildEnv strips all 11 secret/injection vars while preserving all 5 safe vars
@@ -1355,7 +1356,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
         expect.objectContaining({ reqId: 'CLAR-R4-1', proven: true }),
       ]),
     );
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('Scenario 4: Bundled Skills (packages/dsh-host/skills/*/SKILL.md) Frontmatter & Live-Contract Alignment', () => {
     const skillDirs = readdirSync(SKILLS_ROOT, { withFileTypes: true })

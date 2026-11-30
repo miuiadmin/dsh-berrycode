@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -17,7 +18,7 @@ describe('examples/run-ai-ml-data-pipeline-demo.mjs Large-Project Demo #17', () 
     const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 60_000,
+      timeout: Math.round(harnessBudget(60000)),
     });
 
     expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
@@ -62,7 +63,7 @@ describe('examples/run-ai-ml-data-pipeline-demo.mjs Large-Project Demo #17', () 
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(45);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(45));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -73,5 +74,5 @@ describe('examples/run-ai-ml-data-pipeline-demo.mjs Large-Project Demo #17', () 
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 65_000);
+  }, Math.round(harnessBudget(65000)));
 });

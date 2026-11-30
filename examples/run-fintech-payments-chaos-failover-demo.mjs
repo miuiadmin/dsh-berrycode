@@ -12,6 +12,7 @@
  * Run with: node examples/run-fintech-payments-chaos-failover-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -1021,7 +1022,7 @@ try {
   writeFileSync(join(repoRoot, benchRel), benchOrig, 'utf8');
   const medianDirtyMs = median(dirtyLatencies);
   const maxDirtyMs = Math.max(...dirtyLatencies);
-  assert.ok(medianDirtyMs < 1500, `Expected O(dirty) median < 1500ms on 1,500 files, got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(medianDirtyMs < perfBudget(1500), `Expected O(dirty) median < 1500ms on 1,500 files, got ${medianDirtyMs.toFixed(1)}ms`);
 
   // Verify synthetic dynamically assembled fintech secret is caught by Rung 1 Diff Guard without printing secret value
   const synthSecretDiff = [

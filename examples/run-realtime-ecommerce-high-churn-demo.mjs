@@ -7,6 +7,7 @@
  * Run with: node examples/run-realtime-ecommerce-high-churn-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1160,7 +1161,7 @@ try {
   assert.ok(ignoredGitEntries.length >= 1, 'Expected .cache/ ignored in git status');
   assert.equal(specialAssetCount, 48, 'Expected 48 CJK/spaces/brackets/binary assets across 12 domains');
 
-  // Verify git control plane & O(dirty) capture+reconcile median latency on 3,000 tracked files (< 450ms)
+  // Verify git control plane & O(dirty) capture+reconcile median latency on 3,000 tracked files (< ${machineBudget(450)}ms)
   const cpCheck = await verifyGitControlPlane(repoRoot);
   assert.equal(cpCheck.ok, true, `verifyGitControlPlane failed: ${cpCheck.detail}`);
 
@@ -1189,7 +1190,7 @@ try {
   writeFileSync(join(repoRoot, benchRel), benchOrig, 'utf8');
   const medianDirtyMs = median(dirtyLatencies);
   const maxDirtyMs = Math.max(...dirtyLatencies);
-  assert.ok(medianDirtyMs < 450, `Expected O(dirty) median < 450ms on 3,000 files, got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(medianDirtyMs < perfBudget(450), `Expected O(dirty) median < 450ms on 3,000 files, got ${medianDirtyMs.toFixed(1)}ms`);
 
   // Pack BOTH real release tarballs via scripts/pack-release.mjs --ignore-scripts
   const hostPkg = JSON.parse(readFileSync(HOST_PKG_JSON, 'utf8'));

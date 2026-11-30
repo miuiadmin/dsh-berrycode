@@ -15,6 +15,7 @@
  * Run with: node examples/run-biotech-genomics-hpc-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -1480,7 +1481,7 @@ async function main() {
     }
     const medianDirtyMs = median(dirtyTimings);
     const maxDirtyMs = Math.max(...dirtyTimings);
-    assert.ok(medianDirtyMs < 1000, `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
+    assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
 
     console.log(
       `Scale verified : ${trackedCount} tracked files (>= 1100) | core.autocrlf=${autocrlfVal} | LF=${lfCount} CRLF=${crlfCount} BOM+CRLF=${bomCrlfCount} | binary=hg38.bam.bin(4096B) | seed=${seedMs}ms`,

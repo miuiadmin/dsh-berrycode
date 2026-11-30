@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   lstatSync,
@@ -1359,9 +1360,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
         pauseReasons: 0,
         reuseCatalogs: 0,
       });
-    },
-    60_000,
-  );
+  }, Math.round(harnessBudget(60000)));
 
   it('Scenario 2 — 20 Consecutive Live Cordis HMR replacement Reloads Under Active T3 Run', async () => {
     const { repoRoot, dshHome } = createTempGitWorkspace({

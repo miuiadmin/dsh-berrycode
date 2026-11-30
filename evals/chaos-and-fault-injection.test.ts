@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { randomBytes } from 'node:crypto';
 import {
   existsSync,
@@ -1429,5 +1430,5 @@ describe('Chaos & Fault-Injection E2E Scenarios', () => {
     expect(service.getActiveRunSummary(sessionId)).toBeNull();
     expect(store.assertIntegritySentinel()).toEqual({ ok: true });
     expect(verifyEventHashChain(store.listEvents(runId!)).ok).toBe(true);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 });

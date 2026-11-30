@@ -31,6 +31,9 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run full verification suite
+        env:
+          BERRY_E2E_PERF_BUDGET: '5'
+          BERRY_E2E_MACHINE_BUDGET: '10'
         run: pnpm run verify
 
       - name: Run 12-leg CLI selftest

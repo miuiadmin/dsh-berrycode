@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -211,7 +212,7 @@ function gitSync(cwd: string, args: readonly string[]): string {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 15_000,
+    timeout: Math.round(harnessBudget(15000)),
   }).trim();
 }
 
@@ -818,9 +819,7 @@ describe('Cross-Unit Deferred Integration Oracles & P4 Bare evidenceRef (Built p
 
       const finalRun = store!.runInShortTx((tx) => tx.getRun(runId));
       expect(finalRun).toMatchObject({ state: 'IDLE', outcome: 'completed' });
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Scenario 2: supports out-of-order execution (u-2 before u-1), fails u-1 with ORACLE_FAILED on broken integration contract, blocks close until fixed and re-proven',
@@ -956,9 +955,7 @@ describe('Cross-Unit Deferred Integration Oracles & P4 Bare evidenceRef (Built p
         state: 'IDLE',
         outcome: 'completed',
       });
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Scenario 3: enforces P4 bare path:line evidenceRef — accepts src/auth.mjs:1 and rejects hallucinated/out-of-range/non-bare refs with SHELL_WORKFLOW_REJECTED',
@@ -1218,7 +1215,5 @@ describe('Cross-Unit Deferred Integration Oracles & P4 Bare evidenceRef (Built p
         state: 'IDLE',
         outcome: 'completed',
       });
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 });

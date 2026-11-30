@@ -14,6 +14,7 @@
  * Run with: node examples/run-edtech-lms-monorepo-i18n-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1260,7 +1261,7 @@ async function main() {
     }
     const medianDirtyMs = median(benchSamples);
     const maxDirtyMs = Math.max(...benchSamples);
-    assert.ok(medianDirtyMs < 1000, `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
+    assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
 
     // 1b. Legal edit reconciliation across ALL 6 paths (中文 + 日本語 + 한국어 + العربية + Кириллица + 4-byte emoji)
     const gitEngine = new GitWorkspaceEngine({ dshHome, homeDir: root });
@@ -1342,7 +1343,7 @@ async function main() {
       `Scale verified : ${trackedCount} tracked files (>= 1700) | ${tsCount} .ts | 5 scripts + 4-byte emoji | core.quotepath=true (raw octal=CONFIRMED) | seeded in ${seedMs}ms`,
     );
     console.log(
-      `O(dirty) bench : cp=${cpMs.toFixed(1)}ms | median=${medianDirtyMs.toFixed(1)}ms (< 1000ms) | max=${maxDirtyMs.toFixed(1)}ms over 6 i18n+emoji files`,
+      `O(dirty) bench : cp=${cpMs.toFixed(1)}ms | median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(1000)}ms) | max=${maxDirtyMs.toFixed(1)}ms over 6 i18n+emoji files`,
     );
     console.log(
       `5-Script Git   : legalEdit=6/6(unescaped UTF-8) | unauthRollback=6/6(byte-exact)+rogueEmojiDeleted=true | diffGuardSecret=CAUGHT(${PATH_ZH})`,

@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -87,7 +88,7 @@ function initFreshGitRepo(repoDir: string): void {
       cwd: repoDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 15_000,
+      timeout: Math.round(harnessBudget(15000)),
     });
   };
   git(['init', '-b', 'main']);
@@ -107,7 +108,7 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
         cwd: REPO_ROOT,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 30_000,
+        timeout: Math.round(harnessBudget(30000)),
       });
     }
     expect(existsSync(builtBinPath)).toBe(true);
@@ -129,7 +130,7 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
         cwd: CLI_PKG_DIR,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 30_000,
+        timeout: Math.round(harnessBudget(30000)),
       });
 
       const tarballs = readdirSync(tmpPackDir).filter((name) => name.endsWith('.tgz'));
@@ -140,7 +141,7 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
       execFileSync('tar', ['-xzf', tgzPath, '-C', tmpExtractDir], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 30_000,
+        timeout: Math.round(harnessBudget(30000)),
       });
 
       const unpackedPkgDir = join(tmpExtractDir, 'package');
@@ -216,7 +217,7 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
         cwd: tmpExtractDir,
         env: isolatedEnv,
         encoding: 'utf8',
-        timeout: 15_000,
+        timeout: Math.round(harnessBudget(15000)),
       });
       expect(helpProc.status, helpProc.stderr).toBe(0);
       expect(helpProc.stdout).toContain('Usage: berrycode');
@@ -229,7 +230,7 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
         cwd: tmpRepoDir,
         env: isolatedEnv,
         encoding: 'utf8',
-        timeout: 15_000,
+        timeout: Math.round(harnessBudget(15000)),
       });
       expect(statusProc.status, statusProc.stderr).toBe(0);
       expect(statusProc.stdout).toContain('IDLE');
@@ -239,7 +240,7 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
         cwd: tmpRepoDir,
         env: isolatedEnv,
         encoding: 'utf8',
-        timeout: 15_000,
+        timeout: Math.round(harnessBudget(15000)),
       });
       expect(checkProc.status, checkProc.stderr).toBe(0);
       expect(checkProc.stdout).toContain('PASS');
@@ -256,7 +257,7 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
         cwd: tmpCuriaCwd,
         env: isolatedEnv,
         encoding: 'utf8',
-        timeout: 25_000,
+        timeout: Math.round(harnessBudget(25000)),
       });
       expect(selftestProc.status, `${selftestProc.stdout}\n${selftestProc.stderr}`).toBe(0);
       expect(selftestProc.stdout).toContain('PASS (12/12)');
@@ -265,5 +266,5 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
         rmSync(tmpRoot, { recursive: true, force: true });
       }
     }
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 });

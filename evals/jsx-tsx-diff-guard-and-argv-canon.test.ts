@@ -15,6 +15,7 @@
  *     - Verify `toCanonicalBaseRelPath` directory rejection, symlink/escape handling, `..dotfile`, and Win32 backslash normalization
  */
 import { execFileSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   lstatSync,
@@ -154,7 +155,7 @@ function gitSync(cwd: string, args: readonly string[]): string {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 15_000,
+    timeout: Math.round(harnessBudget(15000)),
   }).trim();
 }
 
@@ -565,7 +566,7 @@ describe('Suite 1: TSX/JSX Tag-Header Stack vs RegExp Disambiguation Matrix (run
     ]);
   });
 
-  it('scans a 100KB+ nested <Comp<T>> / /> TSX stress diff in < 350ms (linear O(N)) with exact findings', () => {
+  it('scans a 100KB+ nested <Comp<T>> / /> TSX stress diff in < 100ms (linear O(N)) with exact findings', () => {
     // Ensure V8 JIT is warmed even when this single test runs in isolation via `-t`
     runDiffGuard({
       repoRoot: '/repo',
@@ -604,8 +605,8 @@ describe('Suite 1: TSX/JSX Tag-Header Stack vs RegExp Disambiguation Matrix (run
 
     expect(cleanReport.ok).toBe(true);
     expect(cleanReport.findings).toEqual([]);
-    expect(cleanReport.durationMs).toBeLessThan(350);
-    expect(cleanElapsedMs).toBeLessThan(350);
+    expect(cleanReport.durationMs).toBeLessThan(100);
+    expect(cleanElapsedMs).toBeLessThan(evalPerfBudget(100));
 
     // Append an adversarial TSX RegExp backdoor at the very end of the 100KB+ file
     const poisonedLines = [
@@ -626,8 +627,8 @@ describe('Suite 1: TSX/JSX Tag-Header Stack vs RegExp Disambiguation Matrix (run
     const poisonedElapsedMs = performance.now() - t1;
 
     expect(poisonedReport.ok).toBe(false);
-    expect(poisonedReport.durationMs).toBeLessThan(350);
-    expect(poisonedElapsedMs).toBeLessThan(350);
+    expect(poisonedReport.durationMs).toBeLessThan(100);
+    expect(poisonedElapsedMs).toBeLessThan(evalPerfBudget(100));
     expect(poisonedReport.findings.map((f) => ({ ruleId: f.ruleId, path: f.path, line: f.line }))).toEqual([
       { ruleId: 'TEST_SNIFF_BACKDOOR', path: 'src/stress-100kb-poison.tsx', line: poisonedLines.length },
     ]);

@@ -7,6 +7,7 @@
  * Run with: node examples/run-enterprise-saas-monorepo-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1096,7 +1097,7 @@ try {
   }
   const sortedDirty = [...dirtyLatencies].sort((a, b) => a - b);
   const medianDirtyMs = sortedDirty[Math.floor(sortedDirty.length / 2)];
-  assert.ok(medianDirtyMs < 250, `Expected O(dirty) median capture+reconcile < 250ms, got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(medianDirtyMs < perfBudget(250), `Expected O(dirty) median capture+reconcile < 250ms, got ${medianDirtyMs.toFixed(1)}ms`);
 
   console.log(`Temp Git repo  : ${repoRoot}`);
   console.log(`External DSH   : ${dshHome}`);

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -164,9 +165,7 @@ describe('Concurrent Build Atomic Publish & Stale-Lock Resilience', () => {
       expect(existsSync(DSH_HOST_INDEX_JS)).toBe(true);
       expect(existsSync(DSH_HOST_CLIENT_JS)).toBe(true);
       expect(listLeftoverBuildArtifacts(DSH_HOST_DIR, buildResults.map((r) => r.pid))).toEqual([]);
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     '2: runs 4 concurrent packages/cli/scripts/build.mjs processes alongside 6 bin.js --help subprocess reads with zero static node:sqlite and zero leftover temp artifacts',
@@ -220,9 +219,7 @@ describe('Concurrent Build Atomic Publish & Stale-Lock Resilience', () => {
       } finally {
         rmSync(tmpDshHome, { recursive: true, force: true });
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     '3: automatically reclaims and removes stale 60s-old .lib-publish.lock in both packages/dsh-host and packages/cli',
@@ -280,7 +277,5 @@ describe('Concurrent Build Atomic Publish & Stale-Lock Resilience', () => {
         rmSync(cliLockDir, { recursive: true, force: true });
         rmSync(tmpDshHome, { recursive: true, force: true });
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 });

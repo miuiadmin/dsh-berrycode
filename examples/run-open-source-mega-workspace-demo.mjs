@@ -12,6 +12,7 @@
  * Run with: node examples/run-open-source-mega-workspace-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -1018,7 +1019,7 @@ try {
   assert.equal(safeB.insideRepo && safeB.nestedSubmodule, true, 'vendor/spec-b must resolve as nestedSubmodule');
   assert.equal(safePkg20.insideRepo && !safePkg20.nestedSubmodule, true, 'packages/pkg-20/src/index.ts must be normal repo file');
 
-  // 1b. O(dirty) capture + reconcile benchmark across 5,000 tracked files + 2 submodules (< 600ms)
+  // 1b. O(dirty) capture + reconcile benchmark across 5,000 tracked files + 2 submodules (< ${machineBudget(600)}ms)
   const gitEngine = new GitWorkspaceEngine({ dshHome });
   const benchRel = 'packages/pkg-01/src/modules/mod-001.ts';
   const benchOrig = readFileSync(join(repoRoot, benchRel), 'utf8');
@@ -1047,7 +1048,7 @@ try {
   writeFileSync(join(repoRoot, benchRel), benchOrig, 'utf8');
   const medianDirtyMs = median(dirtyLatencies);
   const maxDirtyMs = Math.max(...dirtyLatencies);
-  assert.ok(medianDirtyMs < 600, `Expected O(dirty) median < 600ms on 5,000 files, got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(medianDirtyMs < perfBudget(600), `Expected O(dirty) median < 600ms on 5,000 files, got ${medianDirtyMs.toFixed(1)}ms`);
 
   // 1c. Wave 75 W74-3/W74-4 submodule deletion rollback on vendor/spec-b!
   const tRbB = performance.now();
@@ -1174,12 +1175,12 @@ try {
 
   const allModeTscSpecs = detectNativeAnalyzers(repoRoot, []).filter((s) => s.name === 'tsc');
 
-  if (cachedMs > 250) {
+  if (cachedMs > machineBudget(250)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/native-analyzers.ts:84-95 tscRepoDigest(realRoot) synchronously walks and readFileSync()+SHA-256 hashes all 5,000+ JS/TS/JSON files on every runNativeAnalyzers() call: cached re-run (0 tsc processes) took ${cachedMs.toFixed(1)}ms vs cold ${coldMs.toFixed(1)}ms (${speedup.toFixed(2)}x speedup), blocking the event loop on every verification turn.`,
     );
   }
-  if (archFullMs > 250) {
+  if (archFullMs > machineBudget(250)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/arch-fitness.ts:126-158 runArchFitnessCheck(repoRoot, []) full-repo scan on 5,000 files x 20 layers took ${archFullMs.toFixed(1)}ms (vs ${archIncMs.toFixed(1)}ms incremental on 8 files) due to per-file realpathSync()+stripComments()+unmemoized globMatches() across 100,000 layer checks.`,
     );

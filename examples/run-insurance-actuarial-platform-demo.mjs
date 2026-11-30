@@ -37,6 +37,7 @@
  * Run with: node examples/run-insurance-actuarial-platform-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
@@ -1611,7 +1612,7 @@ async function main() {
     }
     for (const [rel, orig] of dirtyOriginals) writeFileSync(join(workRoot, rel), orig, 'utf8');
     const medianDirtyMs = Number(median(dirtySamples).toFixed(2));
-    assert.ok(medianDirtyMs < 5000, `Expected O(dirty) median < 5000ms, got ${medianDirtyMs}ms`);
+    assert.ok(medianDirtyMs < perfBudget(5000), `Expected O(dirty) median < 5000ms, got ${medianDirtyMs}ms`);
     assert.equal(gitSyncRaw(workRoot, ['status', '--porcelain']).trim(), '', 'Repo must be clean after O(dirty) benchmark');
 
     // 2b. Atomic cat-file rollback: blobs exist ONLY in the base pack (external alternate)

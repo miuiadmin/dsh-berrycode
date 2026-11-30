@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -24,7 +25,7 @@ describe('examples/run-enterprise-mono-sparse-worktree-demo.mjs Large-Project De
       const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-        timeout: 135_000,
+        timeout: Math.round(harnessBudget(135000)),
         maxBuffer: 16 * 1024 * 1024,
       });
       out = r.stdout;
@@ -91,7 +92,7 @@ describe('examples/run-enterprise-mono-sparse-worktree-demo.mjs Large-Project De
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(135);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(135));
 
     for (const re of [
       /Temp Origin\s+:\s+(.+)/,
@@ -107,5 +108,5 @@ describe('examples/run-enterprise-mono-sparse-worktree-demo.mjs Large-Project De
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 140_000);
+  }, Math.round(harnessBudget(140000)));
 });

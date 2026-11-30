@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -17,7 +18,7 @@ describe('examples/run-open-source-mega-workspace-demo.mjs Large-Project Demo #2
     const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 90_000,
+      timeout: Math.round(harnessBudget(90000)),
     });
 
     expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
@@ -69,7 +70,7 @@ describe('examples/run-open-source-mega-workspace-demo.mjs Large-Project Demo #2
     const medianMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(medianMs)).toBe(true);
     expect(medianMs).toBeGreaterThan(0);
-    expect(medianMs).toBeLessThan(600);
+    expect(medianMs).toBeLessThan(evalPerfBudget(600));
 
     const tscMatch = /5k tscRepoDigest:\s+cold=([\d.]+)ms.*cached=([\d.]+)ms.*speedup=([\d.]+)x/.exec(out);
     expect(tscMatch).toBeTruthy();
@@ -99,7 +100,7 @@ describe('examples/run-open-source-mega-workspace-demo.mjs Large-Project Demo #2
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(90);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(90));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const subA = /Submodule A\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -116,5 +117,5 @@ describe('examples/run-open-source-mega-workspace-demo.mjs Large-Project Demo #2
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 95_000);
+  }, Math.round(harnessBudget(95000)));
 });

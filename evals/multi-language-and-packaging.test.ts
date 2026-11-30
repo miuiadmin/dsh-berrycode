@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -45,7 +46,7 @@ function detectBinary(bin: string, args: readonly string[]): string | null {
     return execFileSync(bin, [...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 10_000,
+      timeout: Math.round(harnessBudget(10000)),
     }).trim();
   } catch {
     return null;
@@ -286,7 +287,7 @@ describe('Multi-language Toolchains & Packaging E2E Verification', () => {
     expect(zeroReceipt.passedCount).toBe(0);
     expect(zeroReceipt.failedCount).toBe(0);
     expect(zeroReceipt.skippedCount).toBe(0);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('Scenario 3: Real Python multi-file closure (ancestor conftest.py), Diff Guard, LCOV coverage & SQLite dep_index ripple invalidation', () => {
     const pyRepo = makeTempDir('berry-py-repo-');
@@ -537,7 +538,7 @@ describe('Multi-language Toolchains & Packaging E2E Verification', () => {
       expect(directOut).toContain('Ran 2 tests');
       expect(directOut).toContain('OK');
     }
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 
   it('Scenario 4: Self-contained packages/dsh-host tarball (npm pack --json --dry-run) integrity verification', () => {
     const pkgJsonPath = join(DSH_HOST_DIR, 'package.json');
@@ -551,7 +552,7 @@ describe('Multi-language Toolchains & Packaging E2E Verification', () => {
         cwd: DSH_HOST_DIR,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 30_000,
+        timeout: Math.round(harnessBudget(30000)),
       });
     }
     expect(existsSync(libIndexPath)).toBe(true);
@@ -576,7 +577,7 @@ describe('Multi-language Toolchains & Packaging E2E Verification', () => {
       cwd: DSH_HOST_DIR,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 30_000,
+      timeout: Math.round(harnessBudget(30000)),
     });
 
     const parsed = JSON.parse(rawPackJson) as NpmPackDryRunEntry[];
@@ -608,5 +609,5 @@ describe('Multi-language Toolchains & Packaging E2E Verification', () => {
     expect(tarball.files.length).toBeLessThanOrEqual(15);
     expect(tarball.entryCount).toBeLessThanOrEqual(15);
     expect(packedPaths.some((p) => p.startsWith('src/') || p.startsWith('tests/'))).toBe(false);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 });

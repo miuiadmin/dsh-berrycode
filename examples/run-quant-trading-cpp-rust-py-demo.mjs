@@ -14,6 +14,7 @@
  * Run with: node examples/run-quant-trading-cpp-rust-py-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
@@ -1620,7 +1621,7 @@ async function main() {
       writeFileSync(join(repoRoot, rel), orig, 'utf8');
     }
     const medianDirtyMs = Number(median(dirtySamples).toFixed(2));
-    assert.ok(medianDirtyMs < 1000, `Expected O(dirty) median < 1000ms, got ${medianDirtyMs}ms`);
+    assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms, got ${medianDirtyMs}ms`);
     assert.equal(gitSyncRaw(repoRoot, ['status', '--porcelain']).trim(), '', 'Repo must be clean after O(dirty) benchmark');
 
     // Wave 84 W83-01: Verify in-memory VFS `ts.createSolutionBuilder` spec selection

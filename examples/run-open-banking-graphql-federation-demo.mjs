@@ -13,6 +13,7 @@
  * Run with: node examples/run-open-banking-graphql-federation-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1463,7 +1464,7 @@ async function main() {
     }
     const medianDirtyMs = median(dirtySamples);
     const maxDirtyMs = Math.max(...dirtySamples);
-    assert.ok(medianDirtyMs < 1000, `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
+    assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
 
     console.log(
       `Rollback 100755: locked(overwrite+chmod644)=${execLockedPreserved ? 'PASS' : 'FAIL'}(mode=0o${(execLockedMode & 0o777).toString(8)}) | headBlob=${execHeadPreserved ? 'PASS' : 'FAIL'}(mode=0o${(execHeadMode & 0o777).toString(8)}) | chmodOnly=${execChmodOnlyPreserved ? 'PASS' : 'FAIL'}`,

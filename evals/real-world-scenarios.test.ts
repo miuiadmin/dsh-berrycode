@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   copyFileSync,
   existsSync,
@@ -646,7 +647,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     expect(checkDocs.status, `stdout:\n${checkDocs.stdout}\nstderr:\n${checkDocs.stderr}`).toBe(0);
     expect(checkDocs.stdout).toContain('检查 2 篇 / 告警 0 条');
     expect(checkDocs.stderr.trim()).toBe('');
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 
   it('Scenario 2: Drift-Correction & Self-Healing Gauntlet (Firewall Guidance + Flaky 2-Probe + R2 Frontier Orthogonal + R3 Downstream Block + Debt Ceiling + Budget Breaker)', async () => {
     // External counter directory OUTSIDE repoRoot so flaky state does not trigger TOCTOU workspace mutation
@@ -960,7 +961,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
       state: 'PAUSED',
       pauseReason: 'BUDGET_EXCEEDED',
     });
-  }, 25_000);
+  }, Math.round(harnessBudget(25000)));
 
   it('Scenario 3: Real Crash Recovery (EXECUTING SIGKILL + Stale Lock + Pre-Run Human WIP + Secret Log) + /berry resume + /berry review + /berry amend + Post-Close /berry export', async () => {
     const ORIGINAL_BILLING = 'export function computeInvoice(amount: number): number {\n  return amount;\n}\n';
@@ -1240,7 +1241,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     expect(exportedJson.run.outcome).toBe('completed');
     expect(exportedJson.run.objectiveRevision).toBe(2);
     expect(exportedJson.eventChain.valid).toBe(true);
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 
   it('Scenario 4: 10-Vector Adversarial Red-Team Gauntlet blocks 10/10 attacks against the live stack', async () => {
     const ORIGINAL_APP = 'export function compute(x) {\n  return x + 1;\n}\n';
@@ -1473,7 +1474,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     blockedCount += 1;
 
     expect(blockedCount).toBe(10);
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 
   it('Scenario 5: CLI node packages/cli/lib/bin.js E2E + packages/client Dock view-model transitions across SCOPING -> EXECUTING -> VERIFYING (assessDue) -> PAUSED -> IDLE (null)', async () => {
     // Part A + Part B combined on a real temp Git repo and real external SQLite DB
@@ -1714,5 +1715,5 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     expect(service.getActiveRunSummary(sessionId)).toBeNull();
     expect(buildDockViewModel(service.getActiveRunSummary(sessionId))).toBeNull();
     expect(registeredDock!.render({ sessionId })).toBeNull();
-  }, 40_000);
+  }, Math.round(harnessBudget(40000)));
 });

@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -17,7 +18,7 @@ describe('examples/run-enterprise-saas-monorepo-demo.mjs Large-Project Demo #13 
     const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 70_000,
+      timeout: Math.round(harnessBudget(70000)),
     });
 
     expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
@@ -71,7 +72,7 @@ describe('examples/run-enterprise-saas-monorepo-demo.mjs Large-Project Demo #13 
     const dirtyMs = Number(/O\(dirty\) bench : median=([0-9.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(dirtyMs)).toBe(true);
     expect(dirtyMs).toBeGreaterThan(0);
-    expect(dirtyMs).toBeLessThan(250);
+    expect(dirtyMs).toBeLessThan(evalPerfBudget(250));
 
     const reuseBytes = Number(/compileSliceReuseCatalog=(\d+) B <= 1200 B/.exec(out)?.[1]);
     expect(Number.isFinite(reuseBytes)).toBe(true);
@@ -85,7 +86,7 @@ describe('examples/run-enterprise-saas-monorepo-demo.mjs Large-Project Demo #13 
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([0-9.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(65);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(65));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -96,5 +97,5 @@ describe('examples/run-enterprise-saas-monorepo-demo.mjs Large-Project Demo #13 
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 75_000);
+  }, Math.round(harnessBudget(75000)));
 });

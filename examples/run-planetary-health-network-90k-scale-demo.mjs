@@ -15,6 +15,7 @@
  * Run with: node examples/run-planetary-health-network-90k-scale-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -60,7 +61,7 @@ const REUSE_CATALOG_MAX_BYTES = 1200;
 const RECOVERY_BRIEFING_MAX_BYTES = 1536;
 const FAST_IMPORT_FLUSH_BYTES = 512 * 1024;
 const SCAN_INDEX_CLEAN_MAX_MS = 250;
-const DIRTY_MEDIAN_MAX_MS = 4500;
+const DIRTY_MEDIAN_MAX_MS = perfBudget(4500);
 const GIT_SYNC_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const ENGINES_LS_TREE_MAX_BUFFER_BYTES = 16 * 1024 * 1024; // execHardenedGit default maxBuffer (git-workspace.ts)
 
@@ -1232,8 +1233,7 @@ try {
 
   // 1a. Pure-Node scanIndexClean inside verifyGitControlPlane on 90,000 tracked files (< 250ms, 0 ENOBUFS!)
   //     + W87-04 memoization MUST hold: unchanged config-view / cache-health signatures skip git re-spawns,
-  //     so warm-call median must stay below the cold first call on BOTH checkouts
-  //     (with a 25%+25ms scheduler-noise allowance for loaded CI hosts, see below).
+  //     so warm-call median must stay strictly below the cold first call on BOTH checkouts.
   const cpMainSamples = [];
   const cpWtSamples = [];
   const cpMainDigests = new Set();
@@ -1274,25 +1274,18 @@ try {
     cpWtMedianMs < SCAN_INDEX_CLEAN_MAX_MS,
     `Expected pure-Node scanIndexClean verifyGitControlPlane < ${SCAN_INDEX_CLEAN_MAX_MS}ms on 90,000 files (wt-health), got median=${cpWtMedianMs.toFixed(1)}ms`,
   );
-  // W87-04 warm-vs-cold with scheduler-noise allowance (25% + 25ms): on loaded 2-vCPU
-  // CI hosts the pure-Node warm path can be preempted, and the wt "cold" first call
-  // already inherits the shared common-dir cache-health memo + OS caches warmed by the
-  // main call, so a strict warm < first comparison is a coin flip there. The absolute
-  // steady-state budget (< 250ms median) above still holds, and the deterministic
-  // no-respawn memoization guard lives in evals/wave87-audit-and-demo58-60-regression.test.ts.
-  const warmCeilingMs = (first) => first * 1.25 + 25;
-  if (cpMainWarmMs >= warmCeilingMs(cpMainFirstMs) || cpWtWarmMs >= warmCeilingMs(cpWtFirstMs)) {
+  if (cpMainWarmMs >= cpMainFirstMs || cpWtWarmMs >= cpWtFirstMs) {
     exposedBugs.push(
-      `[PERF] packages/engines/src/git-workspace.ts:233-278 W87-04 config-view/cache-health memoization did NOT hold at ${trackedTotal} packed files (mainWarm=${cpMainWarmMs.toFixed(1)}ms vs first=${cpMainFirstMs.toFixed(1)}ms; wtWarm=${cpWtWarmMs.toFixed(1)}ms vs first=${cpWtFirstMs.toFixed(1)}ms; allowance=25%+25ms) — unchanged control plane re-spawns git config/verify.`,
+      `[PERF] packages/engines/src/git-workspace.ts:233-278 W87-04 config-view/cache-health memoization did NOT hold at ${trackedTotal} packed files (mainWarm=${cpMainWarmMs.toFixed(1)}ms vs first=${cpMainFirstMs.toFixed(1)}ms; wtWarm=${cpWtWarmMs.toFixed(1)}ms vs first=${cpWtFirstMs.toFixed(1)}ms) — unchanged control plane re-spawns git config/verify.`,
     );
   }
   assert.ok(
-    cpMainWarmMs < warmCeilingMs(cpMainFirstMs),
-    `W87-04 memoization must hold on main-repo: warm median ${cpMainWarmMs.toFixed(1)}ms must stay below cold first ${cpMainFirstMs.toFixed(1)}ms (+25%+25ms scheduler-noise allowance)`,
+    cpMainWarmMs < cpMainFirstMs,
+    `W87-04 memoization must hold on main-repo: warm median ${cpMainWarmMs.toFixed(1)}ms must stay below cold first ${cpMainFirstMs.toFixed(1)}ms`,
   );
   assert.ok(
-    cpWtWarmMs < warmCeilingMs(cpWtFirstMs),
-    `W87-04 memoization must hold on wt-health: warm median ${cpWtWarmMs.toFixed(1)}ms must stay below cold first ${cpWtFirstMs.toFixed(1)}ms (+25%+25ms scheduler-noise allowance)`,
+    cpWtWarmMs < cpWtFirstMs,
+    `W87-04 memoization must hold on wt-health: warm median ${cpWtWarmMs.toFixed(1)}ms must stay below cold first ${cpWtFirstMs.toFixed(1)}ms`,
   );
 
   // 1b. Clean initial status on BOTH 90k packed worktrees (midx + commit-graph active)
@@ -1339,7 +1332,7 @@ try {
   const wtDirtyMs = median(wtDirtyWarmSamples);
   assert.ok(medianDirtyMs < DIRTY_MEDIAN_MAX_MS, `Expected O(dirty) median < ${DIRTY_MEDIAN_MAX_MS}ms on 90,000 files (main), got ${medianDirtyMs.toFixed(1)}ms`);
   assert.ok(wtDirtyMs < DIRTY_MEDIAN_MAX_MS, `Expected O(dirty) median < ${DIRTY_MEDIAN_MAX_MS}ms on 90,000 files (wt-health), got ${wtDirtyMs.toFixed(1)}ms`);
-  if (medianDirtyMs > 2500 || wtDirtyMs > 2500) {
+  if (medianDirtyMs > machineBudget(2500) || wtDirtyMs > machineBudget(2500)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/git-workspace.ts:391,408 O(dirty) capture+reconcile exceeded 2500ms on ${trackedTotal} packed files with midx+commit-graph (mainMedian=${medianDirtyMs.toFixed(1)}ms, cold=${coldDirtyMs.toFixed(1)}ms; wtHealthMedian=${wtDirtyMs.toFixed(1)}ms, cold=${wtDirtyColdMs.toFixed(1)}ms).`,
     );
@@ -1389,7 +1382,7 @@ try {
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`,
   );
   console.log(
-    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< 250ms) | memoization=HOLD(warmMain=${cpMainWarmMs.toFixed(1)}ms/first=${cpMainFirstMs.toFixed(1)}ms, warmWt=${cpWtWarmMs.toFixed(1)}ms/first=${cpWtFirstMs.toFixed(1)}ms, allowance=25%+25ms) | ENOBUFS=0`,
+    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< ${machineBudget(250)}ms) | memoization=HOLD(warmMain=${cpMainWarmMs.toFixed(1)}ms<first=${cpMainFirstMs.toFixed(1)}ms, warmWt=${cpWtWarmMs.toFixed(1)}ms<first=${cpWtFirstMs.toFixed(1)}ms) | ENOBUFS=0`,
   );
   console.log(
     `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms | cold=${coldDirtyMs.toFixed(1)}ms | wt=${wtDirtyMs.toFixed(1)}ms (wtCold=${wtDirtyColdMs.toFixed(1)}ms, < 4500ms on 90,000 packed files) | atomicCatFileRollback=PASS (${rollbackMs.toFixed(1)}ms, leftovers=0)`,
@@ -1476,7 +1469,7 @@ try {
   const speedup = coldMs / Math.max(cachedMs, 0.1);
   assert.ok(cachedMs < coldMs, `Expected cached (${cachedMs.toFixed(1)}ms) faster than cold (${coldMs.toFixed(1)}ms)`);
 
-  if (cachedMs > 1000) {
+  if (cachedMs > machineBudget(1000)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/native-analyzers.ts:68-104 tscRepoDigest() cached re-run took ${cachedMs.toFixed(1)}ms on ${trackedTotal} packed files with midx+commit-graph (cold=${coldMs.toFixed(1)}ms, ${speedup.toFixed(2)}x).`,
     );
@@ -1539,7 +1532,7 @@ try {
     );
   }
 
-  if (archFullMs > 4500 || archWtFullMs > 4500) {
+  if (archFullMs > machineBudget(4500) || archWtFullMs > machineBudget(4500)) {
     if (!archFastPathEligible) {
       exposedBugs.push(
         `[BUG] packages/engines/src/arch-fitness.ts:141 gitGrepCandidates() hard-caps grep patterns at 1024 (pats.length > 1024 -> return null). The 180-layer manifest yields ${forbidTokenSet.size} forbid tokens + ${ownerSymCount} canonical owner = ${archGrepPatternCount} patterns > 1024, so the packed HEAD git-grep fast-path is silently DISABLED and runArchFitnessCheck(..., []) falls back to a full working-tree walk + per-file read on 90,000 files x 180 layers (16,200,000 pairs): main=${archFullMs.toFixed(1)}ms, wtHealth=${archWtFullMs.toFixed(1)}ms (vs ${archIncMs.toFixed(1)}ms incremental). Repos with <= 1024 patterns keep the fast-path; >= 1025-layer DAGs silently lose packed-HEAD acceleration.`,
@@ -2215,7 +2208,7 @@ try {
   const briefingBytes = Buffer.byteLength(JSON.stringify(recoveryPlan.briefing), 'utf8');
   assert.ok(briefingBytes <= RECOVERY_BRIEFING_MAX_BYTES, `Recovery briefing exceeded ${RECOVERY_BRIEFING_MAX_BYTES} B: ${briefingBytes}`);
 
-  if (crashMs > 3000) {
+  if (crashMs > machineBudget(3000)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/forensics.ts:123-181 recoverCrashNonDestructively() took ${crashMs.toFixed(1)}ms on ${trackedTotal} packed files with midx+commit-graph.`,
     );

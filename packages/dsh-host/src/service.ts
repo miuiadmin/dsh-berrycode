@@ -14,8 +14,10 @@ const EMPTY_TOOLS: readonly string[] = Object.freeze([]);
 const T2_TOOLS: readonly string[] = Object.freeze(['berry_plan', 'berry_step']);
 const T3_TOOLS: readonly string[] = Object.freeze(['berry_plan', 'berry_step', 'berry_recall']);
 const PAUSE_REASONS: ReadonlySet<string> = new Set<PauseReason>([
-  'BUDGET_EXCEEDED', 'CONTROL_PLANE_TAMPERED', 'UNCLOSED_RUN_STALL', 'FLAKY_STORM_EXCEEDED', 'INFRA_UNHEALTHY', 'REMEDIATION_LIMIT_REACHED', 'R3_BREAKER', 'C5_DEADLOCK',
-  'PHYSICAL_REDLINE', 'PREFLIGHT_FAILED', 'CLARIFICATION_TIMEOUT', 'HUMAN_PAUSE', ]);
+  'BUDGET_EXCEEDED', 'CONTROL_PLANE_TAMPERED', 'UNCLOSED_RUN_STALL', 'FLAKY_STORM_EXCEEDED',
+  'INFRA_UNHEALTHY', 'REMEDIATION_LIMIT_REACHED', 'R3_BREAKER', 'C5_DEADLOCK',
+  'PHYSICAL_REDLINE', 'PREFLIGHT_FAILED', 'CLARIFICATION_TIMEOUT', 'HUMAN_PAUSE',
+]);
 const isPauseReason = (v: unknown): v is PauseReason => typeof v === 'string' && PAUSE_REASONS.has(v);
 const isOracleFresh = (o: OracleRecord): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
 
@@ -24,22 +26,31 @@ export function latchedToolsForTier(tier: RunTier): readonly string[] { return t
 
 /** HMR `'replacement'` 可保活的宿主内存状态容器；仅 `'removal'` 释放底层 SQLite 句柄。 */
 export class BerrycodeRuntimeState {
-  readonly sessionToRun = new Map<string, SessionRunBinding>(); readonly childToRootSession = new Map<string, string>();
-  readonly childAgentToSession = new Map<string, string>(); readonly childPolicies = new Map<string, ChildGuardPolicy>();
-  readonly pendingHumanAmendTokens = new Map<string, HumanAmendToken>(); readonly pendingHumanDebtTokens = new Map<string, Set<string>>();
-  readonly preflightReceipts = new Map<string, PreflightReceipt>(); readonly clarificationAnswers = new Map<string, readonly ClarificationAnswer[]>();
-  readonly activeBackgroundWriters = new Map<string, Set<string>>(); readonly turnStopInterventions = new Map<string, number>();
-  readonly stores = new Map<string, SqliteStateStore>(); readonly pauseReasons = new Map<string, PauseReason>();
+  readonly sessionToRun = new Map<string, SessionRunBinding>();
+  readonly childToRootSession = new Map<string, string>();
+  readonly childAgentToSession = new Map<string, string>();
+  readonly childPolicies = new Map<string, ChildGuardPolicy>();
+  readonly pendingHumanAmendTokens = new Map<string, HumanAmendToken>();
+  readonly pendingHumanDebtTokens = new Map<string, Set<string>>();
+  readonly preflightReceipts = new Map<string, PreflightReceipt>();
+  readonly clarificationAnswers = new Map<string, readonly ClarificationAnswer[]>();
+  readonly activeBackgroundWriters = new Map<string, Set<string>>();
+  readonly turnStopInterventions = new Map<string, number>();
+  readonly stores = new Map<string, SqliteStateStore>();
+  readonly pauseReasons = new Map<string, PauseReason>();
   readonly reuseCatalogs = new Map<string, string>();
   readonly #runClearedListeners = new Set<(runId: string) => void>();
-  ablated: boolean; readonly #now: () => number;
+  ablated: boolean;
+  readonly #now: () => number;
 
   constructor(options: BerrycodeRuntimeStateOptions = {}) { this.ablated = options.ablated ?? false; this.#now = options.now ?? (() => Date.now()); }
 
   /** 仅允许由 `/berry amend` 命令签发一次性人类修订令牌。 */
   issueHumanAmendToken(runId: string, note: string): HumanAmendToken {
-    const entry: HumanAmendToken = Object.freeze({ token: randomUUID(), issuedAt: this.#now(), note }); this.pendingHumanAmendTokens.set(runId, entry);
-    return entry; }
+    const entry: HumanAmendToken = Object.freeze({ token: randomUUID(), issuedAt: this.#now(), note });
+    this.pendingHumanAmendTokens.set(runId, entry);
+    return entry;
+  }
 
   /** 单次消费人类修订令牌：存在则删除并返回 true，否则返回 false。 */
   consumeHumanAmendToken(runId: string): boolean { return this.pendingHumanAmendTokens.delete(runId); }
@@ -49,9 +60,12 @@ export class BerrycodeRuntimeState {
 
   /** 为会话单向锁存 Run 与工具面：显式清除前不可中途改写已锁存工具集。 */
   latchSessionRun(sessionId: string, runId: string, workspaceRoot: string, tier: RunTier): SessionRunBinding {
-    const existing = this.sessionToRun.get(sessionId); if (existing) return existing;
-    const binding: SessionRunBinding = Object.freeze({ runId, workspaceRoot, tier, latchedTools: latchedToolsForTier(tier) }); this.sessionToRun.set(sessionId, binding);
-    return binding; }
+    const existing = this.sessionToRun.get(sessionId);
+    if (existing) return existing;
+    const binding: SessionRunBinding = Object.freeze({ runId, workspaceRoot, tier, latchedTools: latchedToolsForTier(tier) });
+    this.sessionToRun.set(sessionId, binding);
+    return binding;
+  }
 
   onRunCleared(cb: (runId: string) => void): () => void { this.#runClearedListeners.add(cb); return () => { this.#runClearedListeners.delete(cb); }; }
 
@@ -63,8 +77,10 @@ export class BerrycodeRuntimeState {
 
   /** Run 完结/取消/中止后清除会话锁存并回收该 Run 的无引用瞬态表项。 */
   clearSessionRun(sessionId: string): boolean {
-    const existing = this.sessionToRun.get(sessionId); if (!existing) return false;
-    this.sessionToRun.delete(sessionId); const activeSids = new Set<string>(), desc = new Set<string>();
+    const existing = this.sessionToRun.get(sessionId);
+    if (!existing) return false;
+    this.sessionToRun.delete(sessionId);
+    const activeSids = new Set<string>(), desc = new Set<string>();
     for (const [aid, sid] of this.childAgentToSession) if (this.sessionToRun.has(this.#walkRoot(aid, true))) activeSids.add(sid);
     for (const k of this.childToRootSession.keys()) if (this.#walkRoot(k, true) === sessionId) desc.add(k);
     for (const [aid, sid] of this.childAgentToSession) {

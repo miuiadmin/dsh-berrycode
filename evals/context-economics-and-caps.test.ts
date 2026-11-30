@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1286,7 +1287,7 @@ describe('Suite 3: All-Artifact Hard Byte-Cap Enforcement Matrix', () => {
     } finally {
       rawDb.close();
     }
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 });
 
 // =============================================================================

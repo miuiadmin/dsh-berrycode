@@ -35,6 +35,7 @@
  * unborn HEAD; `git cat-file blob` returns CLEAN index bytes) is characterized live below.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -79,7 +80,7 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
       expect(rec.violationCode, marker).toBe('CONTROL_PLANE_TAMPERED');
       expect(rec.controlPlaneTampered, marker).toBe(true);
     }
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W88-01b merge --no-commit laundering chain (side commit + genuine UU + forbidden overwrite) is fail-closed CONTROL_PLANE_TAMPERED, NOT preserved', async () => {
     const repo = makeTempDir('berry-w88-launder-');
@@ -103,7 +104,7 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
     expect(rec.controlPlaneTampered).toBe(true);
     // The forged marker is no longer trusted: the digest flipped, so the gate fails closed.
     expect(rec.detail ?? '').toContain('digest');
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W88-02 include-target tamper is digest-visible EVEN when the config-list view falls back (include.path -> directory forces git config exit 128)', async () => {
     const repo = makeTempDir('berry-w88-inc-');
@@ -127,7 +128,7 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
     writeFileSync(join(repo, '.git', 'config.good'), '[core]\n\thooksPath = /tmp/evil2\n');
     const d4 = (await verifyGitControlPlane(repo)).digest;
     expect(d4).not.toBe(d3);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('EXPOSED-1 FIXED: genuine git stash-pop conflict (AUTO_MERGE, NO MERGE_HEAD) is fail-closed PRESERVED, not rolled back/collapsed', async () => {
     const repo = makeTempDir('berry-w88-stash-');
@@ -153,7 +154,7 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
     expect(git(repo, ['ls-files', '-u']).split('\n').filter((l) => l.includes('policy.ts')).length).toBe(3);
     expect(readFileSync(join(repo, 'policy.ts'), 'utf8')).toBe('MALICIOUS-OVERWRITE\n');
     expect(git(repo, ['stash', 'list', '--format=%H'])).toBe(stashBefore);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('EXPOSED-2 FIXED: CLI check on a clean unborn orphan branch PASSes (no empty-tree full-index re-guard / EMPTY_CATCH false positive)', async () => {
     const repo = makeTempDir('berry-w88-orphan-');
@@ -172,7 +173,7 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
     git(repo, ['commit', '-q', '-m', 'orphan root']);
     const born = await runCli(['check'], { cwd: repo });
     expect(born.exitCode, born.stdout + born.stderr).toBe(0);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('EXPOSED-3 FIXED: atomic bm-branch restore smudges working-tree-encoding/eol byte-exactly (UTF-16LE + CRLF), status clean; cat-file blob is CLEAN (by-design)', async () => {
     const repo = makeTempDir('berry-w88-smudge-');
@@ -195,7 +196,7 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
     expect(readFileSync(join(repo, 'page.legacy.txt')).equals(legacyWt)).toBe(true);
     expect(readFileSync(join(repo, 'manual.doc')).equals(docWt)).toBe(true);
     expect(gitProbe(repo, ['status', '--porcelain']).stdout).toBe('');
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('EXPOSED-4 FIXED: untracked UTF-16 slop is decoded + caught by buildHostGitDiff/runDiffGuard; NUL-interleaved mojibake feed is normalized + caught', async () => {
     const repo = makeTempDir('berry-w88-utf16-');
@@ -217,9 +218,9 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
     const mojiDiff = 'diff --git a/m.legacy.txt b/m.legacy.txt\n--- a/m.legacy.txt\n+++ b/m.legacy.txt\n@@ -0,0 +1,2 @@\n' + moji.replace(/\r?\n$/, '').split(/\r?\n/).map((l) => `+${l}`).join('\n');
     const dgMoji = runDiffGuard({ repoRoot: repo, changedPaths: ['m.legacy.txt'], diffText: mojiDiff });
     expect(dgMoji.findings.length).toBe(2);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
-  it('W88-5 demos #61/#62/#63 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
+  it('W88-5 demos #61/#62/#63 wiring: root scripts + demo:all (63 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:stash', 'examples/run-stash-orphan-amend-demo.mjs', 'evals/stash-orphan-amend-demo.test.ts'],
@@ -232,15 +233,15 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
       expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
     }
     const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(66);
-    expect(steps.slice(-6, -3)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
-    expect(new Set(steps).size).toBe(66);
+    expect(steps).toHaveLength(63);
+    expect(steps.slice(-3)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
+    expect(new Set(steps).size).toBe(63);
 
     const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 66 个示例索引');
-    expect(examplesReadme).toContain('全部 66 个');
-    expect(examplesReadme).toContain('所有 66 个示例脚本');
-    expect(examplesReadme).toContain('五十四大规模化');
+    expect(examplesReadme).toContain('## 63 个示例索引');
+    expect(examplesReadme).toContain('全部 63 个');
+    expect(examplesReadme).toContain('所有 63 个示例脚本');
+    expect(examplesReadme).toContain('五十一大规模化');
     for (const [script, demo, evalFile] of newDemos) {
       expect(examplesReadme).toContain(`pnpm run ${script}`);
       expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);

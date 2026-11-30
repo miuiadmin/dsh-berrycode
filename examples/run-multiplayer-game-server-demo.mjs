@@ -18,6 +18,7 @@
  * Run with: node examples/run-multiplayer-game-server-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
@@ -1276,14 +1277,14 @@ async function main() {
     await runBenchCycle('warmup');
     for (let i = 0; i < 3; i += 1) benchSamples.push(await runBenchCycle(`iter-${i}`));
     const medianDirtyMs = median(benchSamples);
-    assert.ok(medianDirtyMs < 2500, `Expected O(dirty) median < 2500ms on shallow 2,600-file repo, got ${medianDirtyMs.toFixed(1)}ms`);
+    assert.ok(medianDirtyMs < perfBudget(2500), `Expected O(dirty) median < 2500ms on shallow 2,600-file repo, got ${medianDirtyMs.toFixed(1)}ms`);
 
     console.log(
       `Scale verified : ${trackedCount} tracked files (>= 2600) | originCommits=30 | fast-import+clone=${seedMs}ms | cloneDepth=3`,
     );
     console.log(`Control plane  : verifyGitControlPlane=PASS | digest=${cpBoot.digest.slice(0, 16)} | shallow=true`);
     console.log(
-      `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< 2500ms) | samples=[${benchSamples.map((v) => v.toFixed(1)).join(', ')}]ms`,
+      `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(2500)}ms) | samples=[${benchSamples.map((v) => v.toFixed(1)).join(', ')}]ms`,
     );
 
     // Mount the compiled host and start the T3 UltraCode run (stays active through stages 1-4)

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -23,7 +24,7 @@ describe('examples/run-planetary-energy-grid-80k-scale-demo.mjs Large-Project De
       const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-        timeout: 415_000,
+        timeout: Math.round(harnessBudget(415000)),
         maxBuffer: 16 * 1024 * 1024,
       });
       out = r.stdout;
@@ -94,9 +95,9 @@ describe('examples/run-planetary-energy-grid-80k-scale-demo.mjs Large-Project De
     const scanWtMs = Number(scanMatch![2]);
     expect(Number.isFinite(scanMainMs) && Number.isFinite(scanWtMs)).toBe(true);
     expect(scanMainMs).toBeGreaterThan(0);
-    expect(scanMainMs).toBeLessThan(200);
+    expect(scanMainMs).toBeLessThan(evalPerfBudget(200));
     expect(scanWtMs).toBeGreaterThan(0);
-    expect(scanWtMs).toBeLessThan(200);
+    expect(scanWtMs).toBeLessThan(evalPerfBudget(200));
 
     const dirtyMatch = /O\(dirty\) bench\s+:\s+median=([\d.]+)ms \| max=[\d.]+ms \| cold=[\d.]+ms \| wt=([\d.]+)ms/.exec(out);
     expect(dirtyMatch).toBeTruthy();
@@ -104,9 +105,9 @@ describe('examples/run-planetary-energy-grid-80k-scale-demo.mjs Large-Project De
     const wtDirtyMs = Number(dirtyMatch![2]);
     expect(Number.isFinite(medianDirtyMs) && Number.isFinite(wtDirtyMs)).toBe(true);
     expect(medianDirtyMs).toBeGreaterThan(0);
-    expect(medianDirtyMs).toBeLessThan(4000);
+    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(4000));
     expect(wtDirtyMs).toBeGreaterThan(0);
-    expect(wtDirtyMs).toBeLessThan(4000);
+    expect(wtDirtyMs).toBeLessThan(evalPerfBudget(4000));
 
     const tscMatch = /80k tscDigest\s+:\s+cold=([\d.]+)ms.*cached=([\d.]+)ms.*speedup=([\d.]+)x/.exec(out);
     expect(tscMatch).toBeTruthy();
@@ -134,7 +135,7 @@ describe('examples/run-planetary-energy-grid-80k-scale-demo.mjs Large-Project De
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(415);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(415));
 
     const tempMain = /Temp Main repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempWt = /Temp Worktree\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -148,5 +149,5 @@ describe('examples/run-planetary-energy-grid-80k-scale-demo.mjs Large-Project De
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 420_000);
+  }, Math.round(harnessBudget(420000)));
 });

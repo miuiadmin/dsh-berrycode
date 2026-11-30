@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   lstatSync,
@@ -1293,7 +1294,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
     expect(host.getRetainedBucket().state.sessionToRun.has(observer.sessionId)).toBe(false);
     expect(snapshotSqliteReadOnly(store.dbPath, runAId)).toEqual(dbSnapBeforeObserver);
     expect(store.assertIntegritySentinel()).toEqual({ ok: true });
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 
   it('Scenario 2 — Live Mid-Run HMR replacement Reload Under Active Contention', async () => {
     const { repoRoot, dshHome } = createSharedTempGitRepo();
@@ -1400,7 +1401,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
     expect(closedRunA).toMatchObject({ runId: runAId, state: 'IDLE', outcome: 'completed' });
     expect(storeAfter.getActiveRun(repoRoot)).toBeNull();
     expect(storeAfter.assertIntegritySentinel()).toEqual({ ok: true });
-  }, 25_000);
+  }, Math.round(harnessBudget(25000)));
 
   it('Scenario 3 — Lawful Handoff to Session B After Session A Closes (Full Unbroken Lifecycle, Dual Valid Hash Chains, Zero Repo Pollution)', async () => {
     const { repoRoot, dshHome, headSha } = createSharedTempGitRepo();
@@ -1652,5 +1653,5 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
       .filter(Boolean)
       .sort();
     expect(porcelainLines).toEqual(['M src/calculator.mjs', 'M src/formatter.mjs']);
-  }, 25_000);
+  }, Math.round(harnessBudget(25000)));
 });

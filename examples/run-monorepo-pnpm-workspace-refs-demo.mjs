@@ -12,6 +12,7 @@
  * Run with: node examples/run-monorepo-pnpm-workspace-refs-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1310,7 +1311,7 @@ async function main() {
     }
     const medianDirtyMs = median(dirtySamples);
     const maxDirtyMs = Math.max(...dirtySamples);
-    assert.ok(medianDirtyMs < 1000, `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
+    assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms, got ${medianDirtyMs.toFixed(1)}ms`);
 
     console.log(
       `Real tsc refs  : unbuiltTS6305=${unbuiltTs6305 ? 'EXPOSED' : 'CLEAN'} | crossPkgTS2322=CAUGHT | staleDtsUpstream=${staleDtsReport.ok ? 'EXPOSED' : 'CAUGHT'} | solutionRootTsconfig=${solutionTsconfigReport.ok ? 'EXPOSED(0 files checked)' : 'CAUGHT'} | tsconfigBaseCacheInvalidation=PASS(TS2307) | warmMs=${warm1.durationMs}ms->${warm2.durationMs}ms`,

@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -21,7 +22,7 @@ describe('examples/run-fintech-payments-chaos-failover-demo.mjs Large-Project De
       const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-        timeout: 95_000,
+        timeout: Math.round(harnessBudget(95000)),
         env: { ...process.env, TMPDIR: isoTmp, TEMP: isoTmp, TMP: isoTmp },
       });
 
@@ -81,7 +82,7 @@ describe('examples/run-fintech-payments-chaos-failover-demo.mjs Large-Project De
     const medianMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(medianMs)).toBe(true);
     expect(medianMs).toBeGreaterThan(0);
-    expect(medianMs).toBeLessThan(1500);
+    expect(medianMs).toBeLessThan(evalPerfBudget(1500));
 
     const hiddenCrashRefs = Number(/hiddenCrashRefs=(\d+)/.exec(out)?.[1]);
     expect(Number.isFinite(hiddenCrashRefs)).toBe(true);
@@ -89,7 +90,7 @@ describe('examples/run-fintech-payments-chaos-failover-demo.mjs Large-Project De
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(95);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(95));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -108,5 +109,5 @@ describe('examples/run-fintech-payments-chaos-failover-demo.mjs Large-Project De
     } finally {
       rmSync(isoTmp, { recursive: true, force: true });
     }
-  }, 105_000);
+  }, Math.round(harnessBudget(105000)));
 });

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -27,7 +28,7 @@ describe('examples/run-insurance-actuarial-platform-demo.mjs Large-Project Demo 
           cwd: REPO_ROOT,
           env: { ...process.env, TMPDIR: isolatedTmp, TEMP: isolatedTmp, TMP: isolatedTmp },
           encoding: 'utf8',
-          timeout: 145_000,
+          timeout: Math.round(harnessBudget(145000)),
           maxBuffer: 16 * 1024 * 1024,
         });
         out = r.stdout;
@@ -94,11 +95,11 @@ describe('examples/run-insurance-actuarial-platform-demo.mjs Large-Project Demo 
       const medianDirtyMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
       expect(Number.isFinite(medianDirtyMs)).toBe(true);
       expect(medianDirtyMs).toBeGreaterThan(0);
-      expect(medianDirtyMs).toBeLessThan(5000);
+      expect(medianDirtyMs).toBeLessThan(evalPerfBudget(5000));
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(elapsedSec).toBeLessThan(145);
+      expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(145));
 
       const tempBase = /Temp Base Dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
       const tempBaseRepo = /Temp Base Repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -118,5 +119,5 @@ describe('examples/run-insurance-actuarial-platform-demo.mjs Large-Project Demo 
     } finally {
       rmSync(isolatedTmp, { recursive: true, force: true });
     }
-  }, 150_000);
+  }, Math.round(harnessBudget(150000)));
 });

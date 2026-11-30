@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -183,7 +184,7 @@ function gitSync(cwd: string, args: readonly string[]): string {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 15_000,
+    timeout: Math.round(harnessBudget(15000)),
   }).trim();
 }
 
@@ -519,7 +520,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
         const proc = spawnSync('npm', ['pack', '--json', '--dry-run'], {
           cwd: ext.dir,
           encoding: 'utf8',
-          timeout: 25_000,
+          timeout: Math.round(harnessBudget(25000)),
         });
         expect(proc.error, `npm pack failed to spawn in ${ext.dir}: ${String(proc.error)}`).toBeUndefined();
         expect(proc.signal, `npm pack terminated by signal in ${ext.dir}`).toBeNull();
@@ -549,9 +550,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
           expect(fileEntry.size, `${ext.name} packed file ${fileEntry.path} must be non-empty`).toBeGreaterThan(0);
         }
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Test 2 — All 4 Unpacked Tarballs (dsh-berrycode + mutator + cockpit + parallel) Loaded & Collaborating Outside Monorepo (Zero node_modules)',
@@ -563,7 +562,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
           cwd: REPO_ROOT,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: 25_000,
+          timeout: Math.round(harnessBudget(25000)),
         });
       }
       expect(existsSync(builtHostIndex)).toBe(true);
@@ -600,7 +599,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
           const proc = spawnSync('npm', ['pack', '--json', ...extraArgs, '--pack-destination', tmpPack], {
             cwd: pkgDir,
             encoding: 'utf8',
-            timeout: 25_000,
+            timeout: Math.round(harnessBudget(25000)),
           });
           expect(proc.error, `npm pack failed in ${pkgDir}: ${String(proc.error)}`).toBeUndefined();
           expect(proc.status, `npm pack failed in ${pkgDir}:\n${proc.stdout}\n${proc.stderr}`).toBe(0);
@@ -623,7 +622,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
           execFileSync('tar', ['-xzf', tgzPath, '-C', destDir], {
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],
-            timeout: 15_000,
+            timeout: Math.round(harnessBudget(15000)),
           });
           return destDir;
         };
@@ -1023,7 +1022,5 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
           }
         }
       }
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 });

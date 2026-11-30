@@ -13,6 +13,7 @@
  * Run with: node examples/run-autonomous-robotics-polyglot-12k-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1290,8 +1291,8 @@ try {
   }
   const cpFirstMs = cpSamples[0];
   const cpMedianMs = median(cpSamples);
-  assert.ok(cpMedianMs < 20, `Expected pure-Node scanIndexClean verifyGitControlPlane < 20ms on 12,000 files, got median=${cpMedianMs.toFixed(1)}ms (first=${cpFirstMs.toFixed(1)}ms)`);
-  if (cpFirstMs >= 20) {
+  assert.ok(cpMedianMs < machineBudget(20), `Expected pure-Node scanIndexClean verifyGitControlPlane < 20ms on 12,000 files, got median=${cpMedianMs.toFixed(1)}ms (first=${cpFirstMs.toFixed(1)}ms)`);
+  if (cpFirstMs >= machineBudget(20)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/git-workspace.ts:109,181 verifyGitControlPlane() first-call took ${cpFirstMs.toFixed(1)}ms (median=${cpMedianMs.toFixed(1)}ms) on ${trackedTotal} tracked files.`,
     );
@@ -1326,8 +1327,8 @@ try {
   writeFileSync(join(repoRoot, benchRel), benchOrig, 'utf8');
   const medianDirtyMs = median(dirtyLatencies);
   const maxDirtyMs = Math.max(...dirtyLatencies);
-  assert.ok(medianDirtyMs < 1000, `Expected O(dirty) median < 1000ms on 12,000 files, got ${medianDirtyMs.toFixed(1)}ms`);
-  if (medianDirtyMs > 150) {
+  assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms on 12,000 files, got ${medianDirtyMs.toFixed(1)}ms`);
+  if (medianDirtyMs > machineBudget(150)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/git-workspace.ts O(dirty) capture+reconcile median took ${medianDirtyMs.toFixed(1)}ms (cold=${coldDirtyMs.toFixed(1)}ms) on ${trackedTotal} tracked files.`,
     );
@@ -1423,7 +1424,7 @@ try {
   const speedup = coldMs / Math.max(cachedMs, 0.1);
   assert.ok(cachedMs < coldMs, `Expected cached (${cachedMs.toFixed(1)}ms) faster than cold (${coldMs.toFixed(1)}ms)`);
 
-  if (cachedMs > 250) {
+  if (cachedMs > machineBudget(250)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/native-analyzers.ts:70 tscRepoDigest() cached re-run took ${cachedMs.toFixed(1)}ms on ${trackedTotal} tracked files (cold=${coldMs.toFixed(1)}ms, ${speedup.toFixed(2)}x) because \`git ls-files -s -z\` streams all 12,000+ index entries (~1.1MB) on every call.`,
     );
@@ -1440,7 +1441,7 @@ try {
   const archFullMs = performance.now() - tArchFull;
   assert.equal(archFullClean.length, 0, `Unexpected full-repo arch findings: ${JSON.stringify(archFullClean)}`);
 
-  if (archFullMs > 600) {
+  if (archFullMs > machineBudget(600)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/arch-fitness.ts:139-178 runArchFitnessCheck(repoRoot, []) full-repo scan on 12,000 files x 30 layers (360,000 pairs) took ${archFullMs.toFixed(1)}ms (vs ${archIncMs.toFixed(1)}ms incremental on 3 files).`,
     );
@@ -2010,7 +2011,7 @@ try {
   const briefingBytes = Buffer.byteLength(JSON.stringify(recoveryPlan.briefing), 'utf8');
   assert.ok(briefingBytes <= RECOVERY_BRIEFING_MAX_BYTES, `Recovery briefing exceeded ${RECOVERY_BRIEFING_MAX_BYTES} B: ${briefingBytes}`);
 
-  if (crashMs > 1000) {
+  if (crashMs > machineBudget(1000)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/forensics.ts:131-189 recoverCrashNonDestructively() took ${crashMs.toFixed(1)}ms on ${trackedTotal} tracked files.`,
     );

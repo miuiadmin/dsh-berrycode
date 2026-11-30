@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -27,7 +28,7 @@ describe('examples/run-bundle-partial-clone-demo.mjs Large-Project Demo #56 (5,5
           cwd: REPO_ROOT,
           env: { ...process.env, TMPDIR: isolatedTmp, TEMP: isolatedTmp, TMP: isolatedTmp },
           encoding: 'utf8',
-          timeout: 145_000,
+          timeout: Math.round(harnessBudget(145000)),
           maxBuffer: 16 * 1024 * 1024,
         });
         out = r.stdout;
@@ -98,7 +99,7 @@ describe('examples/run-bundle-partial-clone-demo.mjs Large-Project Demo #56 (5,5
       const medianDirtyMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
       expect(Number.isFinite(medianDirtyMs)).toBe(true);
       expect(medianDirtyMs).toBeGreaterThan(0);
-      expect(medianDirtyMs).toBeLessThan(5000);
+      expect(medianDirtyMs).toBeLessThan(evalPerfBudget(5000));
 
       // Atomic cat-file rollback on the partial clone MUST trigger promisor lazy fetches
       const rbMatch = /AtomicCatFileRB: promisor\(lazyFetch\) -> FIREWALL_BLOCKED\+ROLLBACK=2\/2 \| bytesRestored=2\/2 \| newPromisorPacks=(\d+) \| latency=([\d.]+)ms/.exec(out);
@@ -106,7 +107,7 @@ describe('examples/run-bundle-partial-clone-demo.mjs Large-Project Demo #56 (5,5
       expect(Number(rbMatch![1])).toBeGreaterThanOrEqual(1);
       const rbLatencyMs = Number(rbMatch![2]);
       expect(rbLatencyMs).toBeGreaterThan(0);
-      expect(rbLatencyMs).toBeLessThan(30_000);
+      expect(rbLatencyMs).toBeLessThan(evalPerfBudget(30000));
 
       // fsmonitor positive control: raw git DID execute the benign hook at least once
       const rawCanary = Number(/rawGitStatus canary=(\d+)/.exec(out)?.[1]);
@@ -121,7 +122,7 @@ describe('examples/run-bundle-partial-clone-demo.mjs Large-Project Demo #56 (5,5
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(elapsedSec).toBeLessThan(145);
+      expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(145));
 
       const tempBase = /Temp Base Dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
       const tempOrigin = /Temp Origin\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -147,5 +148,5 @@ describe('examples/run-bundle-partial-clone-demo.mjs Large-Project Demo #56 (5,5
     } finally {
       rmSync(isolatedTmp, { recursive: true, force: true });
     }
-  }, 150_000);
+  }, Math.round(harnessBudget(150000)));
 });

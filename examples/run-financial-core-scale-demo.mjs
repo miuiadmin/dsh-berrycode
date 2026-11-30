@@ -7,6 +7,7 @@
  * Run with: node examples/run-financial-core-scale-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1316,7 +1317,7 @@ try {
   assert.equal(normalSafe.insideRepo, true);
   assert.equal(normalSafe.nestedSubmodule, false);
 
-  // 1c. O(dirty) capture + reconcile benchmark across 2,000 tracked files + submodule (< 400ms)
+  // 1c. O(dirty) capture + reconcile benchmark across 2,000 tracked files + submodule (< ${machineBudget(400)}ms)
   const gitEngine = new GitWorkspaceEngine({ dshHome });
   const benchRel = 'modules/01-ledger/src/domain/rule-001.mjs';
   const benchOrig = readFileSync(join(repoRoot, benchRel), 'utf8');
@@ -1346,7 +1347,7 @@ try {
   writeFileSync(join(repoRoot, benchRel), benchOrig, 'utf8');
   const medianDirtyMs = median(dirtyLatencies);
   const maxDirtyMs = Math.max(...dirtyLatencies);
-  assert.ok(medianDirtyMs < 400, `Expected O(dirty) median < 400ms on 2,000 files, got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(medianDirtyMs < perfBudget(400), `Expected O(dirty) median < 400ms on 2,000 files, got ${medianDirtyMs.toFixed(1)}ms`);
 
   // 1d. Crash-recovery rollback preserves 160000 submodule intact while restoring managed file
   const headBeforeRollback = gitSync(repoRoot, ['rev-parse', 'HEAD']);

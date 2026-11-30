@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -53,7 +54,7 @@ function detectInstalledDshVersion(): string | null {
       cwd: REPO_ROOT,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 10_000,
+      timeout: Math.round(harnessBudget(10000)),
     }).trim();
     return out.length > 0 ? out : null;
   } catch {
@@ -283,9 +284,7 @@ describe('DSH Live Slash-Command, Curia Health Gate, and Browser Zero-Node-Globa
           rmSync(leakedProfile, { recursive: true, force: true });
         }
       }
-    },
-    45_000,
-  );
+  }, Math.round(harnessBudget(45000)));
 
   it('Test 2: enforces Curia 2.7.0 zero-health-warning gate (check-docs.mjs --health and --strict)', () => {
     expect(existsSync(CHECK_DOCS_SCRIPT), 'check-docs.mjs must exist').toBe(true);

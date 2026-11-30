@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -787,7 +788,7 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     }
   });
 
-  it('Scenario 3: 20-commit Git co-change + 3-hop Curia Superseded-by chain + FTS5 + opt-in .berrycode/specs/ prewarmer stress under 2000ms and strict byte caps', async () => {
+  it('Scenario 3: 20-commit Git co-change + 3-hop Curia Superseded-by chain + FTS5 + opt-in .berrycode/specs/ prewarmer stress under 200ms and strict byte caps', async () => {
     const { root, repoRoot } = createTempGitWorkspace('berry-chain-s3-', {
       'src/checkout.mjs': 'export function runCheckout(cart) { return cart; }\n',
       'src/pricing.mjs': 'export function computePrice(items) { return items.length; }\n',
@@ -912,7 +913,7 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     });
     const elapsedMs = performance.now() - t0;
 
-    expect(elapsedMs).toBeLessThan(2000);
+    expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(200));
     expect(pack.totalBytes).toBeLessThanOrEqual(PREWARM_PACK_MAX_BYTES);
     expect(pack.totalBytes).toBe(Buffer.byteLength(JSON.stringify(pack), 'utf8'));
 
@@ -1209,5 +1210,5 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     expect(check.status, `stdout:\n${check.stdout}\nstderr:\n${check.stderr}`).toBe(0);
     expect(check.stdout).toContain('检查 2 篇 / 告警 0 条');
     expect(check.stderr.trim()).toBe('');
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 });

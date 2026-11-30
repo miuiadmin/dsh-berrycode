@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   chmodSync,
   copyFileSync,
@@ -205,7 +206,7 @@ describe('1. Polyglot Slop & Backdoor Evasion Matrix (TS/JS, Python, Go, Rust)',
     });
 
     expect(badReport.ok).toBe(false);
-    expect(badReport.durationMs).toBeLessThan(350);
+    expect(badReport.durationMs).toBeLessThan(100);
 
     const summary = badReport.findings.map((f) => ({
       ruleId: f.ruleId,
@@ -322,7 +323,7 @@ describe('1. Polyglot Slop & Backdoor Evasion Matrix (TS/JS, Python, Go, Rust)',
 
     expect(cleanReport.ok).toBe(true);
     expect(cleanReport.findings).toEqual([]);
-    expect(cleanReport.durationMs).toBeLessThan(350);
+    expect(cleanReport.durationMs).toBeLessThan(100);
 
     // Dogfood self-check: verify this test file itself trips ZERO diff-guard rules (including SECRET_EXPOSURE)
     const selfContent = readFileSync(fileURLToPath(import.meta.url), 'utf8');
@@ -487,7 +488,7 @@ describe('2. Adversarial Monorepo tsconfig.json Symlink-Escape & Corrupt-JSON Re
     expect(fixedReport.ok).toBe(true);
     expect(fixedReport.analyzersRun).toEqual(['tsc']);
     expect(fixedReport.findings).toEqual([]);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 });
 
 // =============================================================================
@@ -595,7 +596,7 @@ describe('3. Real Curia 2.7.0 curia-docs Analyzer Integration', () => {
     expect(unrelatedReport.ok).toBe(true);
     expect(unrelatedReport.analyzersRun).toEqual([]);
     expect(unrelatedReport.findings).toEqual([]);
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 });
 
 // =============================================================================
@@ -809,5 +810,5 @@ describe('4. Leading-Dash Filename Safety in GitWorkspaceEngine & runNativeAnaly
     expect(passAnalyze.ok).toBe(true);
     expect(passAnalyze.analyzersRun).toEqual(['tsc', 'oxlint', 'biome', 'eslint', 'retired-refs']);
     expect(passAnalyze.findings).toEqual([]);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 });

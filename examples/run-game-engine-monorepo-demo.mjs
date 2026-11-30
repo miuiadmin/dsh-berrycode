@@ -11,6 +11,7 @@
  * Run with: node examples/run-game-engine-monorepo-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -1486,9 +1487,9 @@ try {
     writeFileSync(join(repoRoot, rel), orig, 'utf8');
   }
   const medianDirtyMs = median(dirtyLatencies);
-  assert.ok(medianDirtyMs < 400, `Expected O(dirty) median < 400ms over 600+ files, got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(medianDirtyMs < perfBudget(400), `Expected O(dirty) median < 400ms over 600+ files, got ${medianDirtyMs.toFixed(1)}ms`);
   console.log(
-    `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< 400ms) across 5 edits over ${fileCount} files | samples=[${dirtyLatencies.map((n) => n.toFixed(1)).join(', ')}]ms`,
+    `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(400)}ms) across 5 edits over ${fileCount} files | samples=[${dirtyLatencies.map((n) => n.toFixed(1)).join(', ')}]ms`,
   );
 
   // ==========================================================================

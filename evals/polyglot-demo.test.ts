@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -17,7 +18,7 @@ describe('examples/run-polyglot-monorepo-demo.mjs 4-language polyglot monorepo d
     const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 60_000,
+      timeout: Math.round(harnessBudget(60000)),
     });
 
     expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
@@ -57,5 +58,5 @@ describe('examples/run-polyglot-monorepo-demo.mjs 4-language polyglot monorepo d
       (name) => isDemoTempDir(name) && !beforeTmp.has(name),
     );
     expect(leakedTmp).toEqual([]);
-  }, 65_000);
+  }, Math.round(harnessBudget(65000)));
 });

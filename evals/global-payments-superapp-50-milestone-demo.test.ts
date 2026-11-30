@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -28,7 +29,7 @@ const git = (cwd: string, args: string[]): string =>
       GIT_COMMITTER_EMAIL: 'superapp50@berrycode.local',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 30_000,
+    timeout: Math.round(harnessBudget(30000)),
   }).trim();
 
 describe('examples/run-global-payments-superapp-50-milestone-demo.mjs Large-Project Demo #50 (50th-Demo Grand Milestone: 4,500-File Global Payments SuperApp + T0->T1->T2->T3 + Dual Sparse Worktrees + 2x 160000 Submodules + All 4 Plugins + All 5 Circuit Breakers + SIGKILL Crash Recovery + Unpacked .tgz Interop)', () => {
@@ -44,7 +45,7 @@ describe('examples/run-global-payments-superapp-50-milestone-demo.mjs Large-Proj
           cwd: REPO_ROOT,
           env: { ...process.env, TMPDIR: isolatedTmp, TEMP: isolatedTmp, TMP: isolatedTmp },
           encoding: 'utf8',
-          timeout: 175_000,
+          timeout: Math.round(harnessBudget(175000)),
           maxBuffer: 16 * 1024 * 1024,
         });
         out = r.stdout;
@@ -131,7 +132,7 @@ describe('examples/run-global-payments-superapp-50-milestone-demo.mjs Large-Proj
     } finally {
       rmSync(isolatedTmp, { recursive: true, force: true });
     }
-  }, 180_000);
+  }, Math.round(harnessBudget(180000)));
 
   it('regression(demo #50 exposed bug): crash snapshot + managed restore survive out-of-cone human WIP on a sparse linked worktree (git add --sparse)', async () => {
     // Before the fix, recoverCrashNonDestructively staged ALL dirty paths (incl. untracked WIP outside
@@ -186,5 +187,5 @@ describe('examples/run-global-payments-superapp-50-milestone-demo.mjs Large-Proj
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 });

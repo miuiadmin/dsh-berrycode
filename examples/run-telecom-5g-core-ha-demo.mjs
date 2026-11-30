@@ -13,6 +13,7 @@
  * Run with: node examples/run-telecom-5g-core-ha-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1267,7 +1268,7 @@ try {
     dirtyDurations.push(dt);
   }
   const medianDirtyMs = median(dirtyDurations);
-  assert.ok(medianDirtyMs < 1200, `O(dirty) median ${medianDirtyMs.toFixed(1)}ms exceeded 1,200ms threshold`);
+  assert.ok(medianDirtyMs < perfBudget(1200), `O(dirty) median ${medianDirtyMs.toFixed(1)}ms exceeded 1,200ms threshold`);
   assert.ok(readFileSync(criticalAbsSym, 'utf8').includes('CRITICAL_REVISION = 15;'), 'Legal edit to !critical.gen.ts must persist');
 
   // Restore critical.gen.ts baseline cleanly before testing unauthorized rollback

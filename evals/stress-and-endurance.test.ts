@@ -1,4 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -882,7 +883,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     expect(events.length).toBeGreaterThanOrEqual(50);
     const chainCheck = verifyEventHashChain(events);
     expect(chainCheck.ok).toBe(true);
-  }, 45_000);
+  }, Math.round(harnessBudget(45000)));
 
   it('Scenario 2: Multi-Session Contention & Dead-PID Atomic Takeover', async () => {
     const { repoRoot, dshHome, headSha } = createTempGitWorkspace({
@@ -1055,7 +1056,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     expect(closeRes.isError, String(closeRes.content)).toBe(false);
     expect(parseToolBody(closeRes)).toMatchObject({ ok: true, runId, state: 'IDLE', outcome: 'completed' });
     expect(service.getActiveRunSummary(sessionB)).toBeNull();
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 
   it('Scenario 3: Live HMR replacement Mid-Run State Preservation vs removal Teardown', async () => {
     const { repoRoot, dshHome } = createTempGitWorkspace({
@@ -1317,7 +1318,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     expect(freshBucket).not.toBe(bucketBefore);
     expect(freshBucket.state).not.toBe(stateBefore);
     expect(freshBucket.state.reuseCatalogs.size).toBe(0);
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 
   it('Scenario 4: Full Debt Lifecycle (record_debt -> maxFileLoc Breach -> upgrade_due Blocks close -> Refactor Under Limit -> retire_debt -> close Succeeds)', async () => {
     const initialFiveLineSource = [
@@ -1571,5 +1572,5 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
       outcome: 'completed',
     });
     expect(service.getActiveRunSummary(sessionId)).toBeNull();
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 });

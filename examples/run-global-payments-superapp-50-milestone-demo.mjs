@@ -22,6 +22,7 @@
  * Run with: node examples/run-global-payments-superapp-50-milestone-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1263,7 +1264,7 @@ async function main() {
       writeFileSync(join(wtRoot, relEdit), orig, 'utf8');
     }
     const medianDirtyMs = median(benchCycles);
-    assert.ok(medianDirtyMs < 1500, `Expected O(dirty) median < 1500ms on 4,500-file sparse worktrees, got ${medianDirtyMs.toFixed(1)}ms`);
+    assert.ok(medianDirtyMs < perfBudget(1500), `Expected O(dirty) median < 1500ms on 4,500-file sparse worktrees, got ${medianDirtyMs.toFixed(1)}ms`);
 
     const walletLockedRel = 'domains/wallet/clearing-ts/tests/fee-router.test.mjs';
     const walletLockedOrig = readFileSync(join(wtWallet, walletLockedRel), 'utf8');
@@ -1461,7 +1462,7 @@ async function main() {
       assert.equal(vis.length, 0);
     }
     const t0MedianMs = median(t0Latencies);
-    assert.ok(t0MedianMs < 1.0, `Expected T0 median hook latency < 1ms, got ${t0MedianMs.toFixed(3)}ms`);
+    assert.ok(t0MedianMs < machineBudget(1.0), `Expected T0 median hook latency < 1ms, got ${t0MedianMs.toFixed(3)}ms`);
     assert.equal(Buffer.byteLength(hostWallet.renderCapsule(agentMain), 'utf8'), 0);
     assert.deepEqual(hostWallet.visibleToolsFor(agentMain), []);
     assert.equal(hostWallet.renderBrowserDock(sessionMain), null);

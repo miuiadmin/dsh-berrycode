@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -204,7 +205,7 @@ describe('Wave 73 Audit Findings (W73-1..W73-7) & Large-Project Demo #16-#18 Bug
     const failSym = await runNativeAnalyzers(repo, appFile);
     expect(failSym.ok).toBe(false);
     expect(failSym.findings.some((f) => f.message.includes('TS2322'))).toBe(true);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('W73-4: chain verifier failure after runOracleInPlace pass never runs flaky probes or misclassifies as FLAKY_REGRESSION', async () => {
     const repo = initGitRepo('w73-4-chain-', {

@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -17,7 +18,7 @@ describe('examples/run-crash-recovery-demo.mjs crash-recovery demo', () => {
     const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout: Math.round(harnessBudget(20000)),
     });
 
     expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
@@ -78,5 +79,5 @@ describe('examples/run-crash-recovery-demo.mjs crash-recovery demo', () => {
       (name) => name.startsWith('dsh-berrycode-crash-demo-') && !beforeTmp.has(name),
     );
     expect(leakedTmp).toEqual([]);
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 });

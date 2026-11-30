@@ -11,6 +11,7 @@
  * Run with: node examples/run-iot-embedded-edge-fleet-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -1430,9 +1431,9 @@ try {
     dirtySamples.push(performance.now() - t0);
   }
   const medianDirtyMs = median(dirtySamples);
-  assert.ok(medianDirtyMs < 450, `Expected O(dirty) median < 450ms across ${fileCount} files, got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(medianDirtyMs < perfBudget(450), `Expected O(dirty) median < 450ms across ${fileCount} files, got ${medianDirtyMs.toFixed(1)}ms`);
   console.log(
-    `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< 450ms) across ${fileCount} tracked files [samples: ${dirtySamples.map((n) => n.toFixed(1)).join(', ')}ms]`,
+    `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms (< ${machineBudget(450)}ms) across ${fileCount} tracked files [samples: ${dirtySamples.map((n) => n.toFixed(1)).join(', ')}ms]`,
   );
 
   // 1b. Legal edits on weird POSIX/CJK/binary filenames under `u-weird-files`

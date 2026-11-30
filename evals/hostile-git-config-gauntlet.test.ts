@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   chmodSync,
   existsSync,
@@ -363,9 +364,7 @@ describe('Hostile Third-Party Git Repository Gauntlet (All 6 Traps Simultaneousl
         assertNoTrapTriggered(canaryPath, 'stage1:execHardenedGit:env-probe');
       });
       expect(existsSync(observedTmp)).toBe(false);
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Stage 2: GitWorkspaceEngine O(dirty) snapshot passes legal CJK edit, rolls back unauthorized locked test edit, triggers 0 traps, and leaves .git/hooks untouched byte-for-byte',
@@ -425,9 +424,7 @@ describe('Hostile Third-Party Git Repository Gauntlet (All 6 Traps Simultaneousl
         assertNoTrapTriggered(canaryPath, 'stage2:reconcile-unauthorized-rollback');
       });
       expect(existsSync(observedTmp)).toBe(false);
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Stage 3: recoverCrashNonDestructively creates refs/berrycode/crash/... despite commit.gpgsign=true, restores managed CJK file, preserves WIP, never moves HEAD, and triggers 0 traps',
@@ -482,9 +479,7 @@ describe('Hostile Third-Party Git Repository Gauntlet (All 6 Traps Simultaneousl
         assertNoTrapTriggered(canaryPath, 'stage3:post-verify');
       });
       expect(existsSync(observedTmp)).toBe(false);
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Stage 4: ContextPrewarmerEngine.buildSubagentPack reads git co-change history & exports cleanly under core.quotepath=true without triggering any trap',
@@ -528,9 +523,7 @@ describe('Hostile Third-Party Git Repository Gauntlet (All 6 Traps Simultaneousl
         }
       });
       expect(existsSync(observedTmp)).toBe(false);
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Stage 5: dsh-berrycode-parallel acquireSlot -> edit -> integrateSlot -> releaseSlot succeeds despite post-checkout/pre-commit/post-commit hooks, commit.gpgsign=true, and core.quotepath=true',
@@ -572,9 +565,7 @@ describe('Hostile Third-Party Git Repository Gauntlet (All 6 Traps Simultaneousl
         }
       });
       expect(existsSync(observedTmp)).toBe(false);
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Stage 6: Compiled CLI `node --no-warnings packages/cli/lib/bin.js` (check, status, rollback, export --json) succeeds with 0 traps triggered and .git/hooks untouched',
@@ -652,7 +643,7 @@ describe('Hostile Third-Party Git Repository Gauntlet (All 6 Traps Simultaneousl
             cwd: repoRoot,
             env: hostileEnv,
             encoding: 'utf8',
-            timeout: 20_000,
+            timeout: Math.round(harnessBudget(20000)),
           });
           if (proc.error) throw proc.error;
           return { status: proc.status, stdout: proc.stdout ?? '', stderr: proc.stderr ?? '' };
@@ -700,7 +691,5 @@ describe('Hostile Third-Party Git Repository Gauntlet (All 6 Traps Simultaneousl
         assertNoTrapTriggered(canaryPath, 'stage6:final');
       });
       expect(existsSync(observedTmp)).toBe(false);
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 });

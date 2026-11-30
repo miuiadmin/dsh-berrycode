@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -17,7 +18,7 @@ describe('examples/run-fuzz-and-dock-demo.mjs adversarial fuzz & compiled browse
     const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 30_000,
+      timeout: Math.round(harnessBudget(30000)),
     });
 
     expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
@@ -67,5 +68,5 @@ describe('examples/run-fuzz-and-dock-demo.mjs adversarial fuzz & compiled browse
       (name) => isDemoTempDir(name) && !beforeTmp.has(name),
     );
     expect(leakedTmp).toEqual([]);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 });

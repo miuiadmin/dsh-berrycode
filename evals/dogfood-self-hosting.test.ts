@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -60,7 +61,7 @@ function runCompiledCli(args: readonly string[], cwd: string, dshHome: string): 
       DSH_HOME: dshHome,
     },
     encoding: 'utf8',
-    timeout: 25_000,
+    timeout: Math.round(harnessBudget(25000)),
   });
   if (proc.error) {
     throw proc.error;
@@ -125,7 +126,7 @@ async function withIsolatedLocalClone<T>(
     execFileSync('git', ['clone', '--local', '--no-hardlinks', REPO_ROOT, tmpClone], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 20_000,
+      timeout: Math.round(harnessBudget(20000)),
     });
     return await fn({ baseDir, tmpClone, dshHome });
   } finally {
@@ -242,9 +243,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
       } finally {
         rmSync(dshHome, { recursive: true, force: true });
       }
-    },
-    60_000,
-  );
+  }, Math.round(harnessBudget(60000)));
 
   it(
     'Dogfood 2: real 4-layer .berrycode/arch-manifest.yaml passes across all real packages/*/src/**/*.ts files and fails closed on injected upward import in packages/core/src/fsm.ts',
@@ -289,12 +288,10 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         // Prove live workspace file was never touched
         expect(readFileSync(join(REPO_ROOT, 'packages/core/src/fsm.ts'), 'utf8')).toBe(liveFsmBefore);
       });
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
-    'Dogfood 3: real local git co-change + real Curia pointers via ContextPrewarmerEngine.buildSubagentPack (< 2000ms, <= 2,200 B)',
+    'Dogfood 3: real local git co-change + real Curia pointers via ContextPrewarmerEngine.buildSubagentPack (< 500ms, <= 2,200 B)',
     async () => {
       await withIsolatedLocalClone('prewarmer', async ({ tmpClone, dshHome }) => {
         // Support both full clones (40+ real commits) and shallow clones (seed 2 local co-change commits if depth=1)
@@ -341,7 +338,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
           });
           const elapsedMs = performance.now() - started;
 
-          expect(elapsedMs).toBeLessThan(2000);
+          expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(500));
           expect(pack.totalBytes).toBeLessThanOrEqual(2_200);
           expect(Buffer.byteLength(JSON.stringify(pack), 'utf8')).toBeLessThanOrEqual(2_200);
 
@@ -373,9 +370,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
           store.close();
         }
       });
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Dogfood 4: GitWorkspaceEngine O(dirty) locked-test rollback (< 500ms) + recoverCrashNonDestructively (< 2s, HEAD unchanged, briefing <= 1,536 B)',
@@ -404,7 +399,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         });
         const recDurationMs = performance.now() - recStart;
 
-        expect(recDurationMs).toBeLessThan(2000);
+        expect(recDurationMs).toBeLessThan(evalPerfBudget(2000));
         expect(recResult.ok).toBe(false);
         expect(recResult.controlPlaneTampered).toBe(false);
         expect(recResult.violationCode).toBe('FIREWALL_BLOCKED');
@@ -444,7 +439,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         });
         const crashDurationMs = performance.now() - crashStart;
 
-        expect(crashDurationMs).toBeLessThan(2_000);
+        expect(crashDurationMs).toBeLessThan(evalPerfBudget(2000));
         expect(gitSync(tmpClone, ['rev-parse', 'HEAD']).trim()).toBe(headBefore);
         expect(existsSync(indexLockPath)).toBe(false);
         expect(plan.clearedLocks).toContain('.git/index.lock');
@@ -466,9 +461,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         expect(briefingBytes).toBeLessThanOrEqual(RECOVERY_BRIEFING_MAX_BYTES);
         expect(briefingBytes).toBeLessThanOrEqual(1_536);
       });
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 
   it(
     'Dogfood 5: runDiffGuard across real HEAD~1..HEAD, recent production packages/*/src commits, and live fsm.ts diffs',
@@ -561,7 +554,5 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
           true,
         );
       });
-    },
-    30_000,
-  );
+  }, Math.round(harnessBudget(30000)));
 });

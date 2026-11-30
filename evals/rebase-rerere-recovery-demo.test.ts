@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -27,7 +28,7 @@ describe('examples/run-rebase-rerere-recovery-demo.mjs Large-Project Demo #55 (3
           cwd: REPO_ROOT,
           env: { ...process.env, TMPDIR: isolatedTmp, TEMP: isolatedTmp, TMP: isolatedTmp },
           encoding: 'utf8',
-          timeout: 128_000,
+          timeout: Math.round(harnessBudget(128000)),
           maxBuffer: 16 * 1024 * 1024,
         });
         out = r.stdout;
@@ -107,7 +108,7 @@ describe('examples/run-rebase-rerere-recovery-demo.mjs Large-Project Demo #55 (3
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(elapsedSec).toBeLessThan(128);
+      expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(128));
 
       const tempRoot = /Temp Root Dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
       const tempWorkRepo = /Temp Work Repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -124,5 +125,5 @@ describe('examples/run-rebase-rerere-recovery-demo.mjs Large-Project Demo #55 (3
     } finally {
       rmSync(isolatedTmp, { recursive: true, force: true });
     }
-  }, 130_000);
+  }, Math.round(harnessBudget(130000)));
 });

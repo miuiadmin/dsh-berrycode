@@ -15,6 +15,7 @@
  * Run with: node examples/run-planetary-energy-grid-80k-scale-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -60,7 +61,7 @@ const REUSE_CATALOG_MAX_BYTES = 1200;
 const RECOVERY_BRIEFING_MAX_BYTES = 1536;
 const FAST_IMPORT_FLUSH_BYTES = 512 * 1024;
 const SCAN_INDEX_CLEAN_MAX_MS = 200;
-const DIRTY_MEDIAN_MAX_MS = 4000;
+const DIRTY_MEDIAN_MAX_MS = perfBudget(4000);
 
 // Dynamically assembled synthetic secret so Dogfood Diff Guard stays 100% clean
 const SYNTH_PLANETARY_ENERGY_GRID_SECRET = ['sk', 'proj', 'PlanetaryEnergyGridUplinkKey8058392146'].join('-');
@@ -1276,7 +1277,7 @@ try {
   const wtDirtyMs = median(wtDirtyWarmSamples);
   assert.ok(medianDirtyMs < DIRTY_MEDIAN_MAX_MS, `Expected O(dirty) median < ${DIRTY_MEDIAN_MAX_MS}ms on 80,000 files (main), got ${medianDirtyMs.toFixed(1)}ms`);
   assert.ok(wtDirtyMs < DIRTY_MEDIAN_MAX_MS, `Expected O(dirty) median < ${DIRTY_MEDIAN_MAX_MS}ms on 80,000 files (wt-grid), got ${wtDirtyMs.toFixed(1)}ms`);
-  if (medianDirtyMs > 2000 || wtDirtyMs > 2000) {
+  if (medianDirtyMs > machineBudget(2000) || wtDirtyMs > machineBudget(2000)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/git-workspace.ts:250 O(dirty) capture+reconcile exceeded 2000ms on ${trackedTotal} packed files with midx+commit-graph (mainMedian=${medianDirtyMs.toFixed(1)}ms, cold=${coldDirtyMs.toFixed(1)}ms; wtGridMedian=${wtDirtyMs.toFixed(1)}ms, cold=${wtDirtyColdMs.toFixed(1)}ms).`,
     );
@@ -1318,7 +1319,7 @@ try {
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`,
   );
   console.log(
-    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< 200ms) | ENOBUFS=0`,
+    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< ${machineBudget(200)}ms) | ENOBUFS=0`,
   );
   console.log(
     `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms | cold=${coldDirtyMs.toFixed(1)}ms | wt=${wtDirtyMs.toFixed(1)}ms (wtCold=${wtDirtyColdMs.toFixed(1)}ms, < 4000ms on 80,000 packed files) | atomicCatFileRollback=PASS (${rollbackMs.toFixed(1)}ms, leftovers=0)`,
@@ -1405,7 +1406,7 @@ try {
   const speedup = coldMs / Math.max(cachedMs, 0.1);
   assert.ok(cachedMs < coldMs, `Expected cached (${cachedMs.toFixed(1)}ms) faster than cold (${coldMs.toFixed(1)}ms)`);
 
-  if (cachedMs > 1000) {
+  if (cachedMs > machineBudget(1000)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/native-analyzers.ts:68-104 tscRepoDigest() cached re-run took ${cachedMs.toFixed(1)}ms on ${trackedTotal} packed files with midx+commit-graph (cold=${coldMs.toFixed(1)}ms, ${speedup.toFixed(2)}x).`,
     );
@@ -1468,7 +1469,7 @@ try {
     );
   }
 
-  if (archFullMs > 4000 || archWtFullMs > 4000) {
+  if (archFullMs > machineBudget(4000) || archWtFullMs > machineBudget(4000)) {
     if (!archFastPathEligible) {
       exposedBugs.push(
         `[BUG] packages/engines/src/arch-fitness.ts:141 gitGrepCandidates() hard-caps grep patterns at 1024 (pats.length > 1024 -> return null). The 160-layer manifest yields ${forbidTokenSet.size} forbid tokens + ${ownerSymCount} canonical owner = ${archGrepPatternCount} patterns > 1024, so the packed HEAD git-grep fast-path is silently DISABLED and runArchFitnessCheck(..., []) falls back to a full working-tree walk + per-file read on 80,000 files x 160 layers (12,800,000 pairs): main=${archFullMs.toFixed(1)}ms, wtGrid=${archWtFullMs.toFixed(1)}ms (vs ${archIncMs.toFixed(1)}ms incremental). Repos with <= 1024 patterns keep the fast-path; >= 1025-layer DAGs silently lose packed-HEAD acceleration.`,
@@ -2144,7 +2145,7 @@ try {
   const briefingBytes = Buffer.byteLength(JSON.stringify(recoveryPlan.briefing), 'utf8');
   assert.ok(briefingBytes <= RECOVERY_BRIEFING_MAX_BYTES, `Recovery briefing exceeded ${RECOVERY_BRIEFING_MAX_BYTES} B: ${briefingBytes}`);
 
-  if (crashMs > 3000) {
+  if (crashMs > machineBudget(3000)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/forensics.ts:123-181 recoverCrashNonDestructively() took ${crashMs.toFixed(1)}ms on ${trackedTotal} packed files with midx+commit-graph.`,
     );

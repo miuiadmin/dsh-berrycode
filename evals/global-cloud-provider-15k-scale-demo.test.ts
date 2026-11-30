@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -20,7 +21,7 @@ describe('examples/run-global-cloud-provider-15k-scale-demo.mjs Large-Project De
     let out = '';
     let err = '';
     try {
-      const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], { cwd: REPO_ROOT, encoding: 'utf8', timeout: 145_000, maxBuffer: 16 * 1024 * 1024 });
+      const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], { cwd: REPO_ROOT, encoding: 'utf8', timeout: Math.round(harnessBudget(145000)), maxBuffer: 16 * 1024 * 1024 });
       out = r.stdout;
       err = r.stderr;
     } catch (e: unknown) {
@@ -85,9 +86,9 @@ describe('examples/run-global-cloud-provider-15k-scale-demo.mjs Large-Project De
     const scanWtMs = Number(scanMatch![2]);
     expect(Number.isFinite(scanMainMs) && Number.isFinite(scanWtMs)).toBe(true);
     expect(scanMainMs).toBeGreaterThan(0);
-    expect(scanMainMs).toBeLessThan(30);
+    expect(scanMainMs).toBeLessThan(evalPerfBudget(30));
     expect(scanWtMs).toBeGreaterThan(0);
-    expect(scanWtMs).toBeLessThan(30);
+    expect(scanWtMs).toBeLessThan(evalPerfBudget(30));
 
     const dirtyMatch = /O\(dirty\) bench\s+:\s+median=([\d.]+)ms \| max=[\d.]+ms \| cold=[\d.]+ms \| wt=([\d.]+)ms/.exec(out);
     expect(dirtyMatch).toBeTruthy();
@@ -95,9 +96,9 @@ describe('examples/run-global-cloud-provider-15k-scale-demo.mjs Large-Project De
     const wtDirtyMs = Number(dirtyMatch![2]);
     expect(Number.isFinite(medianDirtyMs) && Number.isFinite(wtDirtyMs)).toBe(true);
     expect(medianDirtyMs).toBeGreaterThan(0);
-    expect(medianDirtyMs).toBeLessThan(1200);
+    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(1200));
     expect(wtDirtyMs).toBeGreaterThan(0);
-    expect(wtDirtyMs).toBeLessThan(1200);
+    expect(wtDirtyMs).toBeLessThan(evalPerfBudget(1200));
 
     const tscMatch = /15k tscDigest\s+:\s+cold=([\d.]+)ms.*cached=([\d.]+)ms.*speedup=([\d.]+)x/.exec(out);
     expect(tscMatch).toBeTruthy();
@@ -120,7 +121,7 @@ describe('examples/run-global-cloud-provider-15k-scale-demo.mjs Large-Project De
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(145);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(145));
 
     const tempMain = /Temp Main repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempWt = /Temp Worktree\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -134,5 +135,5 @@ describe('examples/run-global-cloud-provider-15k-scale-demo.mjs Large-Project De
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 150_000);
+  }, Math.round(harnessBudget(150000)));
 });

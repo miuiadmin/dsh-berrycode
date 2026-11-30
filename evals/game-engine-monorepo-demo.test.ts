@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -22,7 +23,7 @@ describe('examples/run-game-engine-monorepo-demo.mjs Large-Project Demo #22 (600
     const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 70_000,
+      timeout: Math.round(harnessBudget(70000)),
     });
 
     expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
@@ -70,11 +71,11 @@ describe('examples/run-game-engine-monorepo-demo.mjs Large-Project Demo #22 (600
     const medianMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(medianMs)).toBe(true);
     expect(medianMs).toBeGreaterThan(0);
-    expect(medianMs).toBeLessThan(400);
+    expect(medianMs).toBeLessThan(evalPerfBudget(400));
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(65);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(65));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -87,5 +88,5 @@ describe('examples/run-game-engine-monorepo-demo.mjs Large-Project Demo #22 (600
     const leakedAuxTmp = readdirSync(tmpdir()).filter((name) => isAuxTempDir(name) && !beforeAux.has(name));
     expect(leakedDemoTmp).toEqual([]);
     expect(leakedAuxTmp).toEqual([]);
-  }, 75_000);
+  }, Math.round(harnessBudget(75000)));
 });

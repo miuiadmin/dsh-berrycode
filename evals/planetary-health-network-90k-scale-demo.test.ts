@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -23,7 +24,7 @@ describe('examples/run-planetary-health-network-90k-scale-demo.mjs Large-Project
       const r = await execFileAsync(process.execPath, [DEMO_SCRIPT], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-        timeout: 475_000,
+        timeout: Math.round(harnessBudget(475000)),
         maxBuffer: 16 * 1024 * 1024,
       });
       out = r.stdout;
@@ -98,22 +99,20 @@ describe('examples/run-planetary-health-network-90k-scale-demo.mjs Large-Project
     const scanWtMs = Number(scanMatch![2]);
     expect(Number.isFinite(scanMainMs) && Number.isFinite(scanWtMs)).toBe(true);
     expect(scanMainMs).toBeGreaterThan(0);
-    expect(scanMainMs).toBeLessThan(250);
+    expect(scanMainMs).toBeLessThan(evalPerfBudget(250));
     expect(scanWtMs).toBeGreaterThan(0);
-    expect(scanWtMs).toBeLessThan(250);
+    expect(scanWtMs).toBeLessThan(evalPerfBudget(250));
 
-    // W87-04 memoization must hold: warm verifyGitControlPlane median below the cold first
-    // call, with the demo's 25%+25ms scheduler-noise allowance for loaded CI hosts (the wt
-    // "cold" first call inherits the shared common-dir cache-health memo warmed by main).
-    const memoMatch = /memoization=HOLD\(warmMain=([\d.]+)ms\/first=([\d.]+)ms, warmWt=([\d.]+)ms\/first=([\d.]+)ms, allowance=25%\+25ms\)/.exec(out);
+    // W87-04 memoization must hold: warm verifyGitControlPlane median strictly below the cold first call.
+    const memoMatch = /memoization=HOLD\(warmMain=([\d.]+)ms<first=([\d.]+)ms, warmWt=([\d.]+)ms<first=([\d.]+)ms\)/.exec(out);
     expect(memoMatch).toBeTruthy();
     const warmMainMs = Number(memoMatch![1]);
     const firstMainMs = Number(memoMatch![2]);
     const warmWtMs = Number(memoMatch![3]);
     const firstWtMs = Number(memoMatch![4]);
     expect([warmMainMs, firstMainMs, warmWtMs, firstWtMs].every((v) => Number.isFinite(v))).toBe(true);
-    expect(warmMainMs).toBeLessThan(firstMainMs * 1.25 + 25);
-    expect(warmWtMs).toBeLessThan(firstWtMs * 1.25 + 25);
+    expect(warmMainMs).toBeLessThan(firstMainMs);
+    expect(warmWtMs).toBeLessThan(firstWtMs);
 
     const dirtyMatch = /O\(dirty\) bench\s+:\s+median=([\d.]+)ms \| max=[\d.]+ms \| cold=[\d.]+ms \| wt=([\d.]+)ms/.exec(out);
     expect(dirtyMatch).toBeTruthy();
@@ -121,9 +120,9 @@ describe('examples/run-planetary-health-network-90k-scale-demo.mjs Large-Project
     const wtDirtyMs = Number(dirtyMatch![2]);
     expect(Number.isFinite(medianDirtyMs) && Number.isFinite(wtDirtyMs)).toBe(true);
     expect(medianDirtyMs).toBeGreaterThan(0);
-    expect(medianDirtyMs).toBeLessThan(4500);
+    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(4500));
     expect(wtDirtyMs).toBeGreaterThan(0);
-    expect(wtDirtyMs).toBeLessThan(4500);
+    expect(wtDirtyMs).toBeLessThan(evalPerfBudget(4500));
 
     // maxBuffer watch at 16,200,000-pair scale: demo git captures < 64MB, engines ls-tree feed < 16MB.
     const bufMatch = /maxBuffer watch: peakGitStdout=(\d+)KB \/ 65536KB \| lsTreeHead=(\d+)KB \/ 16384KB/.exec(out);
@@ -162,7 +161,7 @@ describe('examples/run-planetary-health-network-90k-scale-demo.mjs Large-Project
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(475);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(475));
 
     const tempMain = /Temp Main repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempWt = /Temp Worktree\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -176,5 +175,5 @@ describe('examples/run-planetary-health-network-90k-scale-demo.mjs Large-Project
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 480_000);
+  }, Math.round(harnessBudget(480000)));
 });

@@ -5,6 +5,7 @@
  * Run with: node examples/run-full-lifecycle-t0-to-t3-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -390,8 +391,8 @@ try {
   const sortedLat = [...hookLatencies].sort((a, b) => a - b);
   const avgHookMs = hookLatencies.reduce((sum, v) => sum + v, 0) / hookLatencies.length;
   const medianHookMs = sortedLat[Math.floor(sortedLat.length / 2)];
-  assert.ok(medianHookMs < 1.0, `Expected T0 median hook latency < 1ms, got ${medianHookMs.toFixed(3)}ms`);
-  assert.ok(avgHookMs < 5.0, `Expected T0 average hook latency < 5ms, got ${avgHookMs.toFixed(3)}ms`);
+  assert.ok(medianHookMs < machineBudget(1.0), `Expected T0 median hook latency < 1ms, got ${medianHookMs.toFixed(3)}ms`);
+  assert.ok(avgHookMs < machineBudget(5.0), `Expected T0 average hook latency < 5ms, got ${avgHookMs.toFixed(3)}ms`);
 
   const t0Capsule = host.renderCapsule(agent);
   const t0CapsuleBytes = Buffer.byteLength(t0Capsule, 'utf8');

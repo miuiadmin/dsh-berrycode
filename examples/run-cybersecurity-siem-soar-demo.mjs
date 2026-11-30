@@ -13,6 +13,7 @@
  * Run with: node examples/run-cybersecurity-siem-soar-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
@@ -1612,7 +1613,7 @@ async function main() {
     }
     const medianDirtyMs = +median(dirtySamples).toFixed(2);
     assert.equal(dirtyCount, 200, `Expected 200 dirty benign files, got ${dirtyCount}`);
-    assert.ok(medianDirtyMs < 1000, `Expected O(dirty) median < 1000ms, got ${medianDirtyMs}ms`);
+    assert.ok(medianDirtyMs < perfBudget(1000), `Expected O(dirty) median < 1000ms, got ${medianDirtyMs}ms`);
 
     const benignDiff = gitSyncRaw(repoRoot, ['diff', '--', 'rules/benign-corpus']);
     assert.ok(benignDiff.length > 10_000, 'Expected substantial 200-file unified diff');

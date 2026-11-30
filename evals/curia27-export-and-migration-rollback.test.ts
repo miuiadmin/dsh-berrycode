@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget } from '../examples/perf-budget.mjs';
 import {
   copyFileSync,
   existsSync,
@@ -502,7 +503,7 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     }
   });
 
-  it('3. ContextPrewarmerEngine terminates in <2000ms on circular Superseded-by (A<->B) + Status: done|historical + Archived, surfaces ONLY docs/ACTIVE.md, and enforces strict <=2,200 B pack & <=1,200 B reuseCatalog under pure-CJK payloads', async () => {
+  it('3. ContextPrewarmerEngine terminates in <200ms on circular Superseded-by (A<->B) + Status: done|historical + Archived, surfaces ONLY docs/ACTIVE.md, and enforces strict <=2,200 B pack & <=1,200 B reuseCatalog under pure-CJK payloads', async () => {
     const repo = makeTempDir('berry-prewarm-cycle-cjk-');
     const dbDir = makeTempDir('berry-prewarm-cycle-db-');
 
@@ -679,7 +680,7 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     // Verify direct resolveCuriaActivePointers & compileSliceReuseCatalog first
     const tPointers0 = performance.now();
     const pointers = resolveCuriaActivePointers(repo);
-    expect(performance.now() - tPointers0).toBeLessThan(500);
+    expect(performance.now() - tPointers0).toBeLessThan(100);
     expect(pointers).toEqual(['docs/ACTIVE.md (standard v2.0.0)']);
 
     const rawCatalog = engine.compileSliceReuseCatalog('run-cjk-stress');
@@ -689,7 +690,7 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     expect(rawCatalog).not.toContain('\uFFFD');
     expect(hasLoneSurrogate(rawCatalog)).toBe(false);
 
-    // Run full buildSubagentPack under pure-CJK pressure and assert < 2000ms + strict byte caps
+    // Run full buildSubagentPack under pure-CJK pressure and assert < 200ms + strict byte caps
     const t0 = performance.now();
     const pack = await engine.buildSubagentPack({
       repoRoot: repo,
@@ -699,7 +700,7 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     });
     const elapsedMs = performance.now() - t0;
 
-    expect(elapsedMs).toBeLessThan(2000);
+    expect(evalPerfBudget(elapsedMs)).toBeLessThan(evalPerfBudget(200));
     expect(pack.curiaActivePointers).toEqual(['docs/ACTIVE.md (standard v2.0.0)']);
     for (const bad of ['docs/A.md', 'docs/B.md', 'DONE_ARCHIVED', 'completed-migration', 'HISTORICAL', 'ARCHIVED.md']) {
       expect(pack.curiaActivePointers.some((p) => p.includes(bad))).toBe(false);
@@ -731,7 +732,7 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     expect(store.assertIntegritySentinel()).toEqual({ ok: true });
   });
 
-  it('4. runArchFitnessCheck terminates in <500ms with zero stack overflow on circular export * from barrels (a.ts <-> b.ts) and accurately verifies public_api', () => {
+  it('4. runArchFitnessCheck terminates in <50ms with zero stack overflow on circular export * from barrels (a.ts <-> b.ts) and accurately verifies public_api', () => {
     const repo = makeTempDir('berry-arch-cycle-');
 
     writeRel(
@@ -752,11 +753,11 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     writeRel(repo, 'packages/core/src/a.ts', 'export * from "./b.js";\n');
     writeRel(repo, 'packages/core/src/b.ts', 'export * from "./a.js";\nexport const ok = 1;\n');
 
-    // 2-node circular barrel satisfies public_api in <500ms with zero stack overflow
+    // 2-node circular barrel satisfies public_api in <50ms with zero stack overflow
     const t0 = performance.now();
     const passFindings = runArchFitnessCheck(repo);
     const passElapsedMs = performance.now() - t0;
-    expect(passElapsedMs).toBeLessThan(500);
+    expect(passElapsedMs).toBeLessThan(evalPerfBudget(50));
     expect(passFindings).toEqual([]);
 
     // Expand to 3-node circular barrel (a -> b -> c -> a) and require one present + one missing symbol
@@ -781,7 +782,7 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     const t1 = performance.now();
     const regressionFindings = runArchFitnessCheck(repo);
     const regressionElapsedMs = performance.now() - t1;
-    expect(regressionElapsedMs).toBeLessThan(500);
+    expect(regressionElapsedMs).toBeLessThan(evalPerfBudget(50));
     expect(regressionFindings).toEqual([
       {
         analyzer: 'arch-manifest',

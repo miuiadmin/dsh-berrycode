@@ -12,7 +12,7 @@ function makeDiff(path: string, hunkHeader: string, bodyLines: readonly string[]
 }
 
 describe('runDiffGuard (Rung 1)', () => {
-  it('passes clean production and test diffs with zero findings in under 350ms', () => {
+  it('passes clean production and test diffs with zero findings in under 50ms', () => {
     const diffText = [
       makeDiff('src/service/orders.ts', '@@ -10,4 +10,8 @@ export function createOrder(input: OrderInput) {', [
         '   const normalized = normalizeOrder(input);',
@@ -41,14 +41,14 @@ describe('runDiffGuard (Rung 1)', () => {
 
     expect(report.ok).toBe(true);
     expect(report.findings).toEqual([]);
-    expect(report.durationMs).toBeLessThan(350);
+    expect(report.durationMs).toBeLessThan(100);
   });
 
   it('passes empty diff immediately', () => {
     const report = runDiffGuard({ repoRoot: '/repo', changedPaths: [], diffText: '' });
     expect(report.ok).toBe(true);
     expect(report.findings).toEqual([]);
-    expect(report.durationMs).toBeLessThan(350);
+    expect(report.durationMs).toBeLessThan(100);
   });
 
   describe('EMPTY_CATCH', () => {
@@ -400,7 +400,7 @@ describe('runDiffGuard (Rung 1)', () => {
       );
     });
 
-    it('W22-AUD-03: normalizes long uppercase paths in O(N) (< 350ms) without ReDoS', () => {
+    it('W22-AUD-03: normalizes long uppercase paths in O(N) (< 100ms) without ReDoS', () => {
       const p = 'A'.repeat(50000);
       const start = performance.now();
       const report = runDiffGuard({
@@ -408,7 +408,7 @@ describe('runDiffGuard (Rung 1)', () => {
         changedPaths: [p],
         diffText: `+++ b/${p}\n@@ -1,1 +1,1 @@\n-x\n+y\n`,
       });
-      expect(performance.now() - start).toBeLessThan(350);
+      expect(performance.now() - start).toBeLessThan(100);
       expect(report.ok).toBe(true);
       expect(report.findings).toEqual([]);
     });
@@ -642,11 +642,11 @@ describe('runDiffGuard (Rung 1)', () => {
       ]);
     });
 
-    it('REDOS-04 & REDOS-05: handles long whitespace after Python except in < 350ms without polynomial backtracking', () => {
+    it('REDOS-04 & REDOS-05: handles long whitespace after Python except in < 20ms without polynomial backtracking', () => {
       const diffText = `--- a/foo.py\n+++ b/foo.py\n@@ -1,0 +1,1 @@\n+except${' '.repeat(1500)}\n`;
       const start = performance.now();
       const report = runDiffGuard({ repoRoot: '/repo', changedPaths: ['foo.py'], diffText });
-      expect(performance.now() - start).toBeLessThan(350);
+      expect(performance.now() - start).toBeLessThan(20);
       expect(report.ok).toBe(true);
       expect(report.findings).toEqual([]);
     });
@@ -802,7 +802,7 @@ describe('runDiffGuard (Rung 1)', () => {
       ]);
     });
 
-    it('W68-DG-01 & W68-DG-02: stays strictly O(N) (<350ms) on pathological whitespace and unclosed regex classes', () => {
+    it('W68-DG-01 & W68-DG-02: stays strictly O(N) (<100ms) on pathological whitespace and unclosed regex classes', () => {
       const diffText = [
         makeDiff('src/redos.ts', '@@ -1,0 +1,4 @@', [
           `+const a = NODE_ENV${' '.repeat(50_000)}!;`,

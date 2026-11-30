@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -21,7 +22,7 @@ describe('examples/run-devtools-ide-plugin-ecosystem-demo.mjs Large-Project Demo
       const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-        timeout: 100_000,
+        timeout: Math.round(harnessBudget(100000)),
         env: { ...process.env, TMPDIR: isoTmp, TEMP: isoTmp, TMP: isoTmp },
       });
 
@@ -71,11 +72,11 @@ describe('examples/run-devtools-ide-plugin-ecosystem-demo.mjs Large-Project Demo
     const medianMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(medianMs)).toBe(true);
     expect(medianMs).toBeGreaterThan(0);
-    expect(medianMs).toBeLessThan(1000);
+    expect(medianMs).toBeLessThan(evalPerfBudget(1000));
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(100);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(100));
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -94,5 +95,5 @@ describe('examples/run-devtools-ide-plugin-ecosystem-demo.mjs Large-Project Demo
     } finally {
       rmSync(isoTmp, { recursive: true, force: true });
     }
-  }, 110_000);
+  }, Math.round(harnessBudget(110000)));
 });

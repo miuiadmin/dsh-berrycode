@@ -26,6 +26,7 @@
  *   the packed HEAD fast-path (live 70k-file perf proof in demo #57).
  */
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -239,7 +240,7 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
     expect((await reconcile()).controlPlaneTampered).toBe(true);
     writeFileSync(graphFile, orig);
     expect((await reconcile()).ok).toBe(true);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W86-01b immune dirty enumeration: a pre-existing chain graft + forged index/worktree reports CLEAN to raw git status but the engine still detects the poisoned tracked file', async () => {
     const repo = makeTempDir('berry-w86-immune-');
@@ -256,7 +257,7 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
     expect(dirty.some((e) => e.path === 'tip.txt')).toBe(true);
     const immune = await execHardenedGit(repo, ['-c', 'core.commitGraph=false', '-c', 'core.multiPackIndex=false', 'status', '--porcelain']);
     expect(immune.stdout).toContain('tip.txt');
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W86-02 legitimate git gc / midx rewrite between capture and reconcile is NOT a false CONTROL_PLANE_TAMPERED', async () => {
     const repo = makeTempDir('berry-w86-gc-');
@@ -280,7 +281,7 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
     expect(recMidx.ok, recMidx.detail ?? '').toBe(true);
     expect(recMidx.controlPlaneTampered).toBe(false);
     expect((await verifyGitControlPlane(repo)).digest).toBe(snap.controlPlaneDigest);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W86-03 security config view honors git parser: continuations, escaped-quote subsections, valueless booleans, and include targets are all digest-visible', async () => {
     const repo = makeTempDir('berry-w86-cfg-');
@@ -322,7 +323,7 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
     const rec = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
     expect(rec.ok).toBe(false);
     expect(rec.violationCode).toBe('CONTROL_PLANE_TAMPERED');
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('W86-04 security-sensitive ignored file beyond MAX_IGNORED_WALK_FILES is still enumerated, content-hashed, and its mutation detected', async () => {
     const repo = makeTempDir('berry-w86-ignored-');
@@ -339,7 +340,7 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
     expect(rec.ok).toBe(false);
     expect(rec.changedPaths).toContain('vault/credentials.json');
     expect(readFileSync(join(vault, 'credentials.json'), 'utf8')).toBe('ORIGINAL-SECRET\n');
-  }, 90_000);
+  }, Math.round(harnessBudget(90000)));
 
   it('Exposed BUG-PROMISOR-SEMANTICS-UNCOVERED fixed: remote.origin.promisor / partialclonefilter flips move the control-plane digest', async () => {
     const repo = makeTempDir('berry-w86-promisor-');
@@ -353,7 +354,7 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
     git(repo, ['config', 'remote.origin.promisor', 'true']);
     git(repo, ['config', '--unset', 'remote.origin.partialclonefilter']);
     expect((await verifyGitControlPlane(repo)).digest).not.toBe(base);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('Exposed REBASE_UU_ROLLBACK_DESTROYS_RESOLUTION fixed: out-of-lease UU resolution fails closed WITHOUT destroying the resolution or rebase state', async () => {
     const repo = makeTempDir('berry-w86-uu-');
@@ -382,7 +383,7 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
     expect(readFileSync(join(repo, 'policy.ts'), 'utf8')).toBe('RESOLVED\n');
     expect(git(repo, ['ls-files', '-s', '--', 'policy.ts'])).toBe(stageBefore);
     expect(existsSync(join(repo, '.git', 'rebase-merge'))).toBe(true);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 
   it('Exposed arch-fitness 128-pattern cap fixed: a 140-layer (>128 patterns) manifest keeps correct packed-HEAD arch enforcement', async () => {
     const repo = makeTempDir('berry-w86-arch-');
@@ -423,9 +424,9 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
     const ms = performance.now() - t0;
     expect(clean).toEqual([]);
     expect(ms).toBeLessThan(1500);
-  }, 90_000);
+  }, Math.round(harnessBudget(90000)));
 
-  it('W86-5 demos #55/#56/#57 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
+  it('W86-5 demos #55/#56/#57 wiring: root scripts + demo:all (63 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:rebase', 'examples/run-rebase-rerere-recovery-demo.mjs', 'evals/rebase-rerere-recovery-demo.test.ts'],
@@ -438,15 +439,15 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
       expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
     }
     const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(66);
-    expect(steps.slice(-12, -9)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
-    expect(new Set(steps).size).toBe(66);
+    expect(steps).toHaveLength(63);
+    expect(steps.slice(-9, -6)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
+    expect(new Set(steps).size).toBe(63);
 
     const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 66 个示例索引');
-    expect(examplesReadme).toContain('全部 66 个');
-    expect(examplesReadme).toContain('所有 66 个示例脚本');
-    expect(examplesReadme).toContain('五十四大规模化');
+    expect(examplesReadme).toContain('## 63 个示例索引');
+    expect(examplesReadme).toContain('全部 63 个');
+    expect(examplesReadme).toContain('所有 63 个示例脚本');
+    expect(examplesReadme).toContain('五十一大规模化');
     for (const [script, demo, evalFile] of newDemos) {
       expect(examplesReadme).toContain(`pnpm run ${script}`);
       expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);

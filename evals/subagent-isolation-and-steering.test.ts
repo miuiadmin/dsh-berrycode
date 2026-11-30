@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -880,7 +881,7 @@ describe('Subagent Isolation, Human Steering vs /berry amend, and Subprocess/TOC
     expect(survivingNonGoalBlock.isError).toBe(true);
     expect(String(survivingNonGoalBlock.content)).toContain('R2_NON_GOAL');
     expect(existsSync(join(repoRoot, 'src/forbidden/secret.mjs'))).toBe(false);
-  }, 25_000);
+  }, Math.round(harnessBudget(25000)));
 
   it('Scenario 2: Human Lightweight steering vs Structural /berry amend Contract (ARCHITECTURE.md §1.1 & §4.1)', async () => {
     const INITIAL_FORMATTER = 'export function formatMessage(msg) {\n  return String(msg);\n}\n';
@@ -1164,7 +1165,7 @@ describe('Subagent Isolation, Human Steering vs /berry amend, and Subprocess/TOC
     );
     expect(closeRes.isError).toBe(false);
     expect(parseToolBody(closeRes)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 
   it('Scenario 3: Mid-Verify Subprocess Hang (-pgid Orphan Kill) & Concurrent Workspace Mutation (WORKSPACE_MUTATED_DURING_VERIFY)', async () => {
     // Part A: Mid-verify subprocess hang spawning a long-lived `sleep 60` child with short timeoutMs: 900
@@ -1284,5 +1285,5 @@ describe('Subagent Isolation, Human Steering vs /berry amend, and Subprocess/TOC
     expect(staleDigestReceipt.ok).toBe(false);
     expect(staleDigestReceipt.exitCode).toBeNull();
     expect(staleDigestReceipt.errorCode).toBe('WORKSPACE_MUTATED_DURING_VERIFY');
-  }, 20_000);
+  }, Math.round(harnessBudget(20000)));
 });

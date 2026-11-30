@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   copyFileSync,
   existsSync,
@@ -169,7 +170,7 @@ function gitSync(cwd: string, args: readonly string[]): string {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 15_000,
+    timeout: Math.round(harnessBudget(15000)),
   }).trim();
 }
 
@@ -498,7 +499,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
           {
             cwd: REPO_ROOT,
             encoding: 'utf8',
-            timeout: 25_000,
+            timeout: Math.round(harnessBudget(25000)),
           },
         );
         expect(packProc.error, `pack-release.mjs spawn error: ${String(packProc.error)}`).toBeUndefined();
@@ -530,7 +531,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
         const checksumProc = spawnSync(checksumCmd, checksumArgs, {
           cwd: tmpRelease,
           encoding: 'utf8',
-          timeout: 15_000,
+          timeout: Math.round(harnessBudget(15000)),
         });
         expect(checksumProc.error, `OS checksum verifier spawn error: ${String(checksumProc.error)}`).toBeUndefined();
         expect(checksumProc.signal).toBeNull();
@@ -548,12 +549,12 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
         execFileSync('tar', ['-xzf', hostTgzPath, '-C', tmpHostUnpack], {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: 15_000,
+          timeout: Math.round(harnessBudget(15000)),
         });
         execFileSync('tar', ['-xzf', cliTgzPath, '-C', tmpCliUnpack], {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: 15_000,
+          timeout: Math.round(harnessBudget(15000)),
         });
 
         const unpackTree = collectTreeEntries(tmpUnpack);
@@ -1041,7 +1042,5 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
           rmSync(tmpRoot, { recursive: true, force: true });
         }
       }
-    },
-    45_000,
-  );
+  }, Math.round(harnessBudget(45000)));
 });

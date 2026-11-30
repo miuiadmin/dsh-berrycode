@@ -7,6 +7,7 @@
  * Run with: node examples/run-legacy-migration-and-scale-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -794,7 +795,7 @@ try {
     `Scale verified : files=${trackedFiles.length} | commits=${commitCount} | godFile=${godPath} (60 LOC) | sharedDb=${mainExtDb.repoHash}`,
   );
   console.log(
-    `O(dirty) bench : median=${medianMs.toFixed(1)}ms (< 350ms) | max=${maxMs.toFixed(1)}ms | samples=[${benchSamplesMs.map((n) => `${n.toFixed(1)}ms`).join(', ')}]`,
+    `O(dirty) bench : median=${medianMs.toFixed(1)}ms (< ${machineBudget(350)}ms) | max=${maxMs.toFixed(1)}ms | samples=[${benchSamplesMs.map((n) => `${n.toFixed(1)}ms`).join(', ')}]`,
   );
   console.log(
     `Human WIP safe : tracked(${wipDocPath})=preserved | untracked(${wipNotePath})=preserved`,

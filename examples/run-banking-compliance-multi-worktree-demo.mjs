@@ -11,6 +11,7 @@
  * Run with: node examples/run-banking-compliance-multi-worktree-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1182,8 +1183,7 @@ try {
     writeFileSync(join(targetWt, benchProbePath), origBenchContent, 'utf8');
   }
   const oDirtyMedianMs = median(oDirtySamples);
-  assert.ok(
-    oDirtyMedianMs < 450,
+  assert.ok(oDirtyMedianMs < perfBudget(450),
     `Expected O(dirty) median < 450ms across 800-file worktrees, got ${oDirtyMedianMs.toFixed(1)}ms`,
   );
 
@@ -1191,7 +1191,7 @@ try {
   console.log(`Shared state.db: repoHash=${resolvedDbs[0].repoHash} | all3Identical=true | .dshInCheckouts=0`);
   console.log(`Control plane  : verifyGitControlPlane=PASS on all 3 | digests=[${cpDigests.join(', ')}]`);
   console.log(
-    `O(dirty) bench : median=${oDirtyMedianMs.toFixed(1)}ms (< 450ms) | samples=[${oDirtySamples.map((n) => n.toFixed(1)).join(', ')}]ms`,
+    `O(dirty) bench : median=${oDirtyMedianMs.toFixed(1)}ms (< ${machineBudget(450)}ms) | samples=[${oDirtySamples.map((n) => n.toFixed(1)).join(', ')}]ms`,
   );
 
   // ==========================================================================

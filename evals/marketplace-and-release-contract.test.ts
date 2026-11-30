@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -324,7 +325,7 @@ describe('marketplace & release contract', () => {
     const proc = spawnSync('npm', ['pack', '--json', '--dry-run', '--ignore-scripts'], {
       cwd: DSH_HOST_DIR,
       encoding: 'utf8',
-      timeout: 30_000,
+      timeout: Math.round(harnessBudget(30000)),
     });
     expect(proc.error, `npm pack failed to spawn: ${String(proc.error)}`).toBeUndefined();
     expect(proc.signal).toBeNull();

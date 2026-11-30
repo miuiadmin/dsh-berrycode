@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -336,7 +337,7 @@ describe('Judge Runner & Selftest Real-World Edge-Case Stress Suite', () => {
     expect(crashReceipt.passedCount).toBe(1);
     expect(crashReceipt.exitCode).toBe(1);
     expect(crashReceipt.errorCode).toBe('ORACLE_FAILED');
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('2. Real Oracle Subprocess Env Sanitization & Dynamic Port Isolation', async () => {
     const repo = makeTempDir('berry-env-port-repo-');
@@ -443,7 +444,7 @@ describe('Judge Runner & Selftest Real-World Edge-Case Stress Suite', () => {
     expect(obsA.port).toBeGreaterThan(0);
     expect(obsB.port).toBeGreaterThan(0);
     expect(obsA.v8Dir).not.toBe(obsB.v8Dir);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('3. 3-Hop Transitive Test Closure Lock (test -> helperA -> helperB -> data.mjs + vitest.config.mjs) blocks pre-exec with sentinel verification', async () => {
     const repo = makeTempDir('berry-3hop-closure-');
@@ -552,7 +553,7 @@ describe('Judge Runner & Selftest Real-World Edge-Case Stress Suite', () => {
     expect(blocked.summary).toContain('tests/data.mjs');
     // Sentinel MUST NOT exist: child process was blocked BEFORE spawn
     expect(existsSync(sentinelFile)).toBe(false);
-  }, 30_000);
+  }, Math.round(harnessBudget(30000)));
 
   it('4. 12-Leg Selftest Anti-Tamper Sabotage Matrix (12/12 green, zero writes to REPO_ROOT, leg 2 & leg 11 sabotage -> exact RED leg)', async () => {
     const statusBefore = gitStatusPorcelain(REPO_ROOT);
@@ -615,5 +616,5 @@ describe('Judge Runner & Selftest Real-World Edge-Case Stress Suite', () => {
 
     // Zero writes to REPO_ROOT across entire baseline + sabotage matrix
     expect(gitStatusPorcelain(REPO_ROOT)).toBe(statusBefore);
-  }, 60_000);
+  }, Math.round(harnessBudget(60000)));
 });

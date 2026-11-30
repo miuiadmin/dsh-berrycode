@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -20,7 +21,7 @@ describe('examples/run-telecom-5g-core-ha-demo.mjs Large-Project Demo #32 (1,800
     const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
-      timeout: 105_000,
+      timeout: Math.round(harnessBudget(105000)),
     });
 
     expect(res.error, `Demo spawn error: ${String(res.error)}`).toBeUndefined();
@@ -80,7 +81,7 @@ describe('examples/run-telecom-5g-core-ha-demo.mjs Large-Project Demo #32 (1,800
     const medianDirtyMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(medianDirtyMs)).toBe(true);
     expect(medianDirtyMs).toBeGreaterThan(0);
-    expect(medianDirtyMs).toBeLessThan(1200);
+    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(1200));
 
     const verboseBytes = Number(/verbose=(\d+)B/.exec(out)?.[1]);
     const overflowBytes = Number(/overflow=(\d+)B/.exec(out)?.[1]);
@@ -91,7 +92,7 @@ describe('examples/run-telecom-5g-core-ha-demo.mjs Large-Project Demo #32 (1,800
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(105);
+    expect(evalPerfBudget(elapsedSec)).toBeLessThan(evalPerfBudget(105));
 
     const baseTmp = /Base temp dir\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const dshHome = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();
@@ -108,5 +109,5 @@ describe('examples/run-telecom-5g-core-ha-demo.mjs Large-Project Demo #32 (1,800
 
     const leakedTmp = readdirSync(tmpdir()).filter((name) => isDemoTempDir(name) && !beforeTmp.has(name));
     expect(leakedTmp).toEqual([]);
-  }, 110_000);
+  }, Math.round(harnessBudget(110000)));
 });

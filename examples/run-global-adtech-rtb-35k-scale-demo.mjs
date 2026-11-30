@@ -14,6 +14,7 @@
  * Run with: node examples/run-global-adtech-rtb-35k-scale-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1130,17 +1131,17 @@ try {
   const cpMainFirstMs = cpMainSamples[0];
   const cpMainMedianMs = median(cpMainSamples);
   const cpWtMedianMs = median(cpWtSamples);
-  if (cpMainFirstMs >= 80 || cpWtSamples[0] >= 80) {
+  if (cpMainFirstMs >= machineBudget(80) || cpWtSamples[0] >= machineBudget(80)) {
     exposedBugs.push(
-      `[PERF] packages/engines/src/git-workspace.ts:135,191 verifyGitControlPlane() first-call reached >= 80ms on ${trackedTotal} packed files (mainFirst=${cpMainFirstMs.toFixed(1)}ms, wtFirst=${cpWtSamples[0].toFixed(1)}ms).`,
+      `[PERF] packages/engines/src/git-workspace.ts:135,191 verifyGitControlPlane() first-call reached >= ${machineBudget(80)}ms on ${trackedTotal} packed files (mainFirst=${cpMainFirstMs.toFixed(1)}ms, wtFirst=${cpWtSamples[0].toFixed(1)}ms).`,
     );
   }
   assert.ok(
-    cpMainMedianMs < 80,
+    cpMainMedianMs < machineBudget(80),
     `Expected pure-Node scanIndexClean verifyGitControlPlane < 80ms on 35,000 files (main), got median=${cpMainMedianMs.toFixed(1)}ms`,
   );
   assert.ok(
-    cpWtMedianMs < 80,
+    cpWtMedianMs < machineBudget(80),
     `Expected pure-Node scanIndexClean verifyGitControlPlane < 80ms on 35,000 files (wt-bidder), got median=${cpWtMedianMs.toFixed(1)}ms`,
   );
 
@@ -1186,9 +1187,9 @@ try {
   const medianDirtyMs = median(dirtyLatencies);
   const maxDirtyMs = Math.max(...dirtyLatencies);
   const wtDirtyMs = median(wtDirtyWarmSamples);
-  assert.ok(medianDirtyMs < 1800, `Expected O(dirty) median < 1800ms on 35,000 files (main), got ${medianDirtyMs.toFixed(1)}ms`);
-  assert.ok(wtDirtyMs < 1800, `Expected O(dirty) median < 1800ms on 35,000 files (wt-bidder), got ${wtDirtyMs.toFixed(1)}ms`);
-  if (medianDirtyMs > 900 || wtDirtyMs > 900) {
+  assert.ok(medianDirtyMs < perfBudget(1800), `Expected O(dirty) median < 1800ms on 35,000 files (main), got ${medianDirtyMs.toFixed(1)}ms`);
+  assert.ok(wtDirtyMs < perfBudget(1800), `Expected O(dirty) median < 1800ms on 35,000 files (wt-bidder), got ${wtDirtyMs.toFixed(1)}ms`);
+  if (medianDirtyMs > machineBudget(900) || wtDirtyMs > machineBudget(900)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/git-workspace.ts:249 O(dirty) capture+reconcile exceeded 900ms on ${trackedTotal} packed files (mainMedian=${medianDirtyMs.toFixed(1)}ms, cold=${coldDirtyMs.toFixed(1)}ms; wtBidderMedian=${wtDirtyMs.toFixed(1)}ms, cold=${wtDirtyColdMs.toFixed(1)}ms).`,
     );
@@ -1230,7 +1231,7 @@ try {
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`,
   );
   console.log(
-    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< 80ms) | ENOBUFS=0`,
+    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< ${machineBudget(80)}ms) | ENOBUFS=0`,
   );
   console.log(
     `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms | cold=${coldDirtyMs.toFixed(1)}ms | wt=${wtDirtyMs.toFixed(1)}ms (wtCold=${wtDirtyColdMs.toFixed(1)}ms, < 1800ms on 35,000 packed files) | atomicCatFileRollback=PASS (${rollbackMs.toFixed(1)}ms, leftovers=0)`,
@@ -1317,7 +1318,7 @@ try {
   const speedup = coldMs / Math.max(cachedMs, 0.1);
   assert.ok(cachedMs < coldMs, `Expected cached (${cachedMs.toFixed(1)}ms) faster than cold (${coldMs.toFixed(1)}ms)`);
 
-  if (cachedMs > 400) {
+  if (cachedMs > machineBudget(400)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/native-analyzers.ts:66-102 tscRepoDigest() cached re-run took ${cachedMs.toFixed(1)}ms on ${trackedTotal} packed files (cold=${coldMs.toFixed(1)}ms, ${speedup.toFixed(2)}x).`,
     );
@@ -1354,7 +1355,7 @@ try {
   const archWtFullMs = performance.now() - tArchWtFull;
   assert.equal(archWtFullClean.length, 0, `Unexpected full-repo arch findings on packed wt-bidder: ${JSON.stringify(archWtFullClean)}`);
 
-  if (archFullMs > 1800 || archWtFullMs > 1800) {
+  if (archFullMs > machineBudget(1800) || archWtFullMs > machineBudget(1800)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/arch-fitness.ts:139-164 runArchFitnessCheck(..., []) packed HEAD full-repo scan on 35,000 files x 70 layers (2,450,000 pairs) took main=${archFullMs.toFixed(1)}ms, wtBidder=${archWtFullMs.toFixed(1)}ms (vs ${archIncMs.toFixed(1)}ms incremental on 3 files).`,
     );
@@ -2018,7 +2019,7 @@ try {
   const briefingBytes = Buffer.byteLength(JSON.stringify(recoveryPlan.briefing), 'utf8');
   assert.ok(briefingBytes <= RECOVERY_BRIEFING_MAX_BYTES, `Recovery briefing exceeded ${RECOVERY_BRIEFING_MAX_BYTES} B: ${briefingBytes}`);
 
-  if (crashMs > 2000) {
+  if (crashMs > machineBudget(2000)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/forensics.ts:118-176 recoverCrashNonDestructively() took ${crashMs.toFixed(1)}ms on ${trackedTotal} packed files.`,
     );

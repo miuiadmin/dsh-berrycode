@@ -2,7 +2,7 @@
 
 Type: standard
 Status: current
-Updated: 2026-11-30
+Updated: 2026-11-29
 Version: 1.2.0
 
 > **所属体系**：`dsh-berrycode` 旗舰自治档位（**T3: UltraCode Mode**）  
@@ -289,4 +289,4 @@ Version: 1.2.0
 
 ## 五、预算归属
 
-UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill、核心总生产源码严守 ≤ 7,500 LOC 硬红线，实测见 [ARCHITECTURE.md](./ARCHITECTURE.md) §8.1 现场计数）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。
+UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill、核心总生产源码严守 ≤ 7,500 LOC 硬红线，实测 7,397 LOC / 纯运行态 7,298 LOC）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。
