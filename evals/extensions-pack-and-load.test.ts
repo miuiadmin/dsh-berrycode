@@ -945,7 +945,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
           state: 'IDLE',
           outcome: 'completed',
         });
-        expect(host.visibleToolsFor(leadAgent)).toEqual([]);
+        expect(host.visibleToolsFor(leadAgent)).toEqual(['berry_plan']);
 
         const postCloseRes = await fetch(
           `${host.baseUrl}${cockpitMod.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,

@@ -1177,7 +1177,7 @@ describe('Suite 5: Real DSH 0.2.2-rc.5 Strict Contract Regressions (Tools/Host/H
     // DSH-TOOLS-01: when receives ToolActivationContext { agent, modelSelection, signal } where agent has ONLY id + session.id
     for (const { def, opts } of registeredTools) {
       expect(await opts!.when!({ agent: realAgent, modelSelection: {}, signal: new AbortController().signal })).toBe(true);
-      expect(await opts!.when!({ agent: { id: 'unbound', session: { id: 'unbound' } } })).toBe(false);
+      expect(await opts!.when!({ agent: { id: 'unbound', session: { id: 'unbound' } } })).toBe(def.name === 'berry_plan');
       // DSH-TOOLS-03: render returns ContentBlock[] (has .some)
       const rendered = (def.output as { render: (a: Record<string, unknown>, v: unknown) => unknown }).render({}, { content: 'tool-ok' });
       expect(Array.isArray(rendered)).toBe(true);

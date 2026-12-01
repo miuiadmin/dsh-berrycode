@@ -652,7 +652,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
           mountedDock!.render({ projection: service.getActiveRunSummary(sessionId) });
 
         // T0 baseline: zero latched tools and hidden Dock
-        expect(host.visibleToolsFor(leadAgent)).toEqual([]);
+        expect(host.visibleToolsFor(leadAgent)).toEqual(['berry_plan']);
         expect(renderDock()).toBeNull();
 
         // Start real T3 UltraCode run via /berry ultracode
@@ -967,7 +967,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
 
         expect(renderDock()).toBeNull();
         expect(clientMod.buildDockViewModel(service.getActiveRunSummary(sessionId))).toBeNull();
-        expect(host.visibleToolsFor(leadAgent)).toEqual([]);
+        expect(host.visibleToolsFor(leadAgent)).toEqual(['berry_plan']);
 
         // 5c. Post-close state binary-to-binary interop: check, status, export --json, selftest
         const checkCli = invokeUnpackedCli(unpackedCliBin, ['check'], repoRoot, dshHome);

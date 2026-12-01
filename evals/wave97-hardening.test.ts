@@ -278,9 +278,12 @@ describe('Wave 97 — advisory prompt framing (F4/F13)', () => {
     expect(src).not.toContain('\\\\nTruth: ');
   });
   it('fences R2 failure summaries as untrusted build output (F13)', () => {
+    // 5628c44 把内联隔离抽成 untrusted-fence.ts：断言调用点仍包住失败摘要，且隔离本身带 nonce 分隔符与"不可信数据"前导语
     const src = readFileSync(join(REPO_ROOT, 'packages/dsh-host/src/index.ts'), 'utf8');
-    expect(src).toContain('UNTRUSTED test/build output');
-    expect(src).toContain('<<<UNTRUSTED_TEST_OUTPUT>>>');
+    expect(src).toContain("fenceUntrusted('test-build-output', failureSummary)");
+    const fence = readFileSync(join(REPO_ROOT, 'packages/dsh-host/src/untrusted-fence.ts'), 'utf8');
+    expect(fence).toContain('UNTRUSTED DATA');
+    expect(fence).toContain('<<<UNTRUSTED:${label}:${nonce}>>>');
   });
 });
 

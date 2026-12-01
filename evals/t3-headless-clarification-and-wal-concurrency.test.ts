@@ -950,7 +950,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
       // Setup T0 (Ghost Chat: no run, no DB, no edits)
       const t0Agent: MockAgent = { id: 'agent-t0', sessionId: 'sess-t0', workspaceRoot: repoT01, cwd: repoT01 };
       const t0Ctx: MockExecCtx = { sessionId: 'sess-t0', workspaceRoot: repoT01, agent: t0Agent };
-      expect(harness.visibleToolsFor(t0Agent)).toEqual([]);
+      expect(harness.visibleToolsFor(t0Agent)).toEqual(['berry_plan']);
 
       // Setup T1 (Silent Fast-Path: no Berry run, normal coding allowed, zero DB)
       const t1Agent: MockAgent = { id: 'agent-t1', sessionId: 'sess-t1', workspaceRoot: repoT01, cwd: repoT01 };
