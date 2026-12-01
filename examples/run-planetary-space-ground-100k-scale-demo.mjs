@@ -15,6 +15,7 @@
  * Run with: node examples/run-planetary-space-ground-100k-scale-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { machineBudget } from './perf-budget.mjs';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -32,7 +33,7 @@ import {
 } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -157,6 +158,62 @@ function median(values) {
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
+
+// W87-04 structural memoization probe: a temporary PATH shim (created OUTSIDE the repo, removed
+// in a finally) logs every real `git` invocation. A cold verify may spawn config/cache-health
+// commands; warm verify on an unchanged control plane must spawn ZERO of the memoized commands.
+const MEMOIZED_GIT_SUBCOMMANDS = new Set(['config', 'show-index', 'verify-pack', 'multi-pack-index', 'commit-graph']);
+const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+
+function createGitSpawnShim() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-berrycode-git-spawn-shim-')));
+  try {
+    const logPath = join(dir, 'spawn.log');
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    assert.match(realGit, /^\//, `Expected absolute git binary path for spawn shim, got: ${realGit}`);
+    writeFileSync(logPath, '');
+    writeFileSync(
+      join(dir, 'git'),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> ${shellQuote(logPath)}\nexec ${shellQuote(realGit)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    return { dir, logPath };
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+function readGitSpawnLog(logPath) {
+  let text;
+  try {
+    text = readFileSync(logPath, 'utf8');
+  } catch {
+    return [];
+  }
+  const invocations = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    const argv = line.trim().split(/\s+/);
+    let i = 0;
+    while (i < argv.length) {
+      const token = argv[i];
+      if (['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'].includes(token)) {
+        i += 2;
+        continue;
+      }
+      if (token.startsWith('-')) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    invocations.push({ argv, subcommand: argv[i] ?? '' });
+  }
+  return invocations;
+}
+
+const describeGitSpawns = (spawns) => spawns.map((s) => `git ${s.argv.join(' ')}`).join(' | ');
 
 function parseJson(res) {
   assert.ok(res && typeof res.content === 'string', `Expected tool result string, got: ${JSON.stringify(res)}`);
@@ -1231,26 +1288,62 @@ try {
   assert.ok(sharedDbPath.startsWith(dshHome), `Expected shared state.db under DSH_HOME, got ${sharedDbPath}`);
 
   // 1a. Pure-Node scanIndexClean inside verifyGitControlPlane on 100,000 tracked files (< 300ms, 0 ENOBUFS!)
-  //     + W87-04 memoization MUST hold: unchanged config-view / cache-health signatures skip git re-spawns,
-  //     so warm-call median must stay strictly below the cold first call on BOTH checkouts.
+  //     + W87-04 memoization is proven STRUCTURALLY, not by racing two wall-clock samples: with a
+  //     temporary PATH shim logging every git invocation, one cold verify plus N warm verify calls
+  //     must show ZERO warm `git config`/`show-index`/`verify-pack`/`multi-pack-index`/`commit-graph`
+  //     spawns on BOTH checkouts. Latency is reported (and guarded only by an absolute machine budget).
   const cpMainSamples = [];
   const cpWtSamples = [];
   const cpMainDigests = new Set();
   const cpWtDigests = new Set();
-  for (let i = 0; i < 5; i += 1) {
-    const tM = performance.now();
-    const cpM = await verifyGitControlPlane(mainRepo);
-    cpMainSamples.push(performance.now() - tM);
-    assert.equal(cpM.ok, true, `verifyGitControlPlane failed on main-repo (100k): ${cpM.detail}`);
-    assert.match(cpM.digest, /^[0-9a-f]{64}$/);
-    cpMainDigests.add(cpM.digest);
+  const gitSpawnShim = createGitSpawnShim();
+  let cpMainColdGitSpawns = [];
+  let cpMainWarmGitSpawns = [];
+  let cpWtColdGitSpawns = [];
+  let cpWtWarmGitSpawns = [];
+  try {
+    const measureControlPlane = async (repoRoot, label, samples, digests) => {
+      const originalPath = process.env.PATH ?? '';
+      process.env.PATH = `${gitSpawnShim.dir}${delimiter}${originalPath}`;
+      try {
+        writeFileSync(gitSpawnShim.logPath, '');
+        const tCold = performance.now();
+        const cold = await verifyGitControlPlane(repoRoot);
+        samples.push(performance.now() - tCold);
+        assert.equal(cold.ok, true, `verifyGitControlPlane failed on ${label}: ${cold.detail}`);
+        assert.match(cold.digest, /^[0-9a-f]{64}$/);
+        digests.add(cold.digest);
+        const coldSpawns = readGitSpawnLog(gitSpawnShim.logPath);
 
-    const tW = performance.now();
-    const cpW = await verifyGitControlPlane(wtGround);
-    cpWtSamples.push(performance.now() - tW);
-    assert.equal(cpW.ok, true, `verifyGitControlPlane failed on wt-ground (100k): ${cpW.detail}`);
-    assert.match(cpW.digest, /^[0-9a-f]{64}$/);
-    cpWtDigests.add(cpW.digest);
+        writeFileSync(gitSpawnShim.logPath, '');
+        for (let i = 1; i < 5; i += 1) {
+          const tWarm = performance.now();
+          const warm = await verifyGitControlPlane(repoRoot);
+          samples.push(performance.now() - tWarm);
+          assert.equal(warm.ok, true, `verifyGitControlPlane failed on ${label}: ${warm.detail}`);
+          assert.match(warm.digest, /^[0-9a-f]{64}$/);
+          digests.add(warm.digest);
+        }
+        return { coldSpawns, warmSpawns: readGitSpawnLog(gitSpawnShim.logPath) };
+      } finally {
+        process.env.PATH = originalPath;
+      }
+    };
+
+    ({ coldSpawns: cpMainColdGitSpawns, warmSpawns: cpMainWarmGitSpawns } = await measureControlPlane(
+      mainRepo,
+      'main-repo (100k)',
+      cpMainSamples,
+      cpMainDigests,
+    ));
+    ({ coldSpawns: cpWtColdGitSpawns, warmSpawns: cpWtWarmGitSpawns } = await measureControlPlane(
+      wtGround,
+      'wt-ground (100k)',
+      cpWtSamples,
+      cpWtDigests,
+    ));
+  } finally {
+    rmSync(gitSpawnShim.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   assert.equal(cpMainDigests.size, 1, 'verifyGitControlPlane digest must stay stable across an unchanged main-repo control plane');
   assert.equal(cpWtDigests.size, 1, 'verifyGitControlPlane digest must stay stable across an unchanged wt-ground control plane');
@@ -1260,31 +1353,37 @@ try {
   const cpWtFirstMs = cpWtSamples[0];
   const cpWtMedianMs = median(cpWtSamples);
   const cpWtWarmMs = median(cpWtSamples.slice(1));
-  if (cpMainFirstMs >= SCAN_INDEX_CLEAN_MAX_MS || cpWtFirstMs >= SCAN_INDEX_CLEAN_MAX_MS) {
-    exposedBugs.push(
-      `[PERF] packages/engines/src/git-workspace.ts:153,240 verifyGitControlPlane() first-call reached >= ${SCAN_INDEX_CLEAN_MAX_MS}ms on ${trackedTotal} packed files with midx+commit-graph (mainFirst=${cpMainFirstMs.toFixed(1)}ms, wtFirst=${cpWtFirstMs.toFixed(1)}ms).`,
-    );
-  }
+  const scanIndexCleanBudgetMs = machineBudget(SCAN_INDEX_CLEAN_MAX_MS);
   assert.ok(
-    cpMainMedianMs < SCAN_INDEX_CLEAN_MAX_MS,
-    `Expected pure-Node scanIndexClean verifyGitControlPlane < ${SCAN_INDEX_CLEAN_MAX_MS}ms on 100,000 files (main), got median=${cpMainMedianMs.toFixed(1)}ms`,
+    cpMainMedianMs < scanIndexCleanBudgetMs,
+    `Expected pure-Node scanIndexClean verifyGitControlPlane < ${scanIndexCleanBudgetMs}ms on 100,000 files (main), got median=${cpMainMedianMs.toFixed(1)}ms`,
   );
   assert.ok(
-    cpWtMedianMs < SCAN_INDEX_CLEAN_MAX_MS,
-    `Expected pure-Node scanIndexClean verifyGitControlPlane < ${SCAN_INDEX_CLEAN_MAX_MS}ms on 100,000 files (wt-ground), got median=${cpWtMedianMs.toFixed(1)}ms`,
+    cpWtMedianMs < scanIndexCleanBudgetMs,
+    `Expected pure-Node scanIndexClean verifyGitControlPlane < ${scanIndexCleanBudgetMs}ms on 100,000 files (wt-ground), got median=${cpWtMedianMs.toFixed(1)}ms`,
   );
-  if (cpMainWarmMs >= cpMainFirstMs || cpWtWarmMs >= cpWtFirstMs) {
-    exposedBugs.push(
-      `[PERF] packages/engines/src/git-workspace.ts:233-281 W87-04 config-view/cache-health memoization did NOT hold at ${trackedTotal} packed files (mainWarm=${cpMainWarmMs.toFixed(1)}ms vs first=${cpMainFirstMs.toFixed(1)}ms; wtWarm=${cpWtWarmMs.toFixed(1)}ms vs first=${cpWtFirstMs.toFixed(1)}ms) — unchanged control plane re-spawns git config/verify.`,
-    );
-  }
+  const memoizedGitSpawns = (spawns) => spawns.filter((s) => MEMOIZED_GIT_SUBCOMMANDS.has(s.subcommand));
+  const cpMainColdMemoSpawns = memoizedGitSpawns(cpMainColdGitSpawns);
+  const cpMainWarmMemoSpawns = memoizedGitSpawns(cpMainWarmGitSpawns);
+  const cpWtColdMemoSpawns = memoizedGitSpawns(cpWtColdGitSpawns);
+  const cpWtWarmMemoSpawns = memoizedGitSpawns(cpWtWarmGitSpawns);
   assert.ok(
-    cpMainWarmMs < cpMainFirstMs,
-    `W87-04 memoization must hold on main-repo: warm median ${cpMainWarmMs.toFixed(1)}ms must stay below cold first ${cpMainFirstMs.toFixed(1)}ms`,
+    cpMainColdMemoSpawns.length > 0,
+    'Git spawn shim self-check failed on main-repo: cold verify spawned no memoized git command (shim not on PATH?)',
   );
   assert.ok(
-    cpWtWarmMs < cpWtFirstMs,
-    `W87-04 memoization must hold on wt-ground: warm median ${cpWtWarmMs.toFixed(1)}ms must stay below cold first ${cpWtFirstMs.toFixed(1)}ms`,
+    cpWtColdMemoSpawns.length > 0,
+    'Git spawn shim self-check failed on wt-ground: cold verify spawned no memoized git command (shim not on PATH?)',
+  );
+  assert.equal(
+    cpMainWarmMemoSpawns.length,
+    0,
+    `W87-04 memoization must hold on main-repo: warm verifyGitControlPlane must spawn ZERO git config/show-index/verify-pack/multi-pack-index/commit-graph subprocesses, got ${cpMainWarmMemoSpawns.length}: ${describeGitSpawns(cpMainWarmMemoSpawns)}`,
+  );
+  assert.equal(
+    cpWtWarmMemoSpawns.length,
+    0,
+    `W87-04 memoization must hold on wt-ground: warm verifyGitControlPlane must spawn ZERO git config/show-index/verify-pack/multi-pack-index/commit-graph subprocesses, got ${cpWtWarmMemoSpawns.length}: ${describeGitSpawns(cpWtWarmMemoSpawns)}`,
   );
 
   // 1b. Clean initial status on BOTH 100k packed worktrees (midx + commit-graph active)
@@ -1381,7 +1480,7 @@ try {
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`,
   );
   console.log(
-    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< 300ms) | memoization=HOLD(warmMain=${cpMainWarmMs.toFixed(1)}ms<first=${cpMainFirstMs.toFixed(1)}ms, warmWt=${cpWtWarmMs.toFixed(1)}ms<first=${cpWtFirstMs.toFixed(1)}ms) | ENOBUFS=0`,
+    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< ${scanIndexCleanBudgetMs}ms) | memoization=HOLD(warmTrackedGitSpawns=main:${cpMainWarmMemoSpawns.length},wt:${cpWtWarmMemoSpawns.length}, coldTrackedGitSpawns=main:${cpMainColdMemoSpawns.length},wt:${cpWtColdMemoSpawns.length}, warmMain=${cpMainWarmMs.toFixed(1)}ms/first=${cpMainFirstMs.toFixed(1)}ms, warmWt=${cpWtWarmMs.toFixed(1)}ms/first=${cpWtFirstMs.toFixed(1)}ms) | ENOBUFS=0`,
   );
   console.log(
     `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms | cold=${coldDirtyMs.toFixed(1)}ms | wt=${wtDirtyMs.toFixed(1)}ms (wtCold=${wtDirtyColdMs.toFixed(1)}ms, < 5000ms on 100,000 packed files) | atomicCatFileRollback=PASS (${rollbackMs.toFixed(1)}ms, leftovers=0)`,
@@ -1466,12 +1565,15 @@ try {
   assert.equal(cachedReport.ok, true, `Expected clean cached pass, got: ${JSON.stringify(cachedReport.findings)}`);
   assert.equal(cachedReport.findings.length, 0);
   const speedup = coldMs / Math.max(cachedMs, 0.1);
-  assert.ok(cachedMs < coldMs, `Expected cached (${cachedMs.toFixed(1)}ms) faster than cold (${coldMs.toFixed(1)}ms)`);
-  if (cachedMs > 1000) {
-    exposedBugs.push(
-      `[PERF] packages/engines/src/native-analyzers.ts:60-93 tscRepoDigest() cached re-run took ${cachedMs.toFixed(1)}ms on ${trackedTotal} packed files with midx+commit-graph (cold=${coldMs.toFixed(1)}ms, ${speedup.toFixed(2)}x).`,
-    );
-  }
+  // Structural cache proof: the cold pass must actually run the tsc analyzer, and the cached
+  // pass must skip it entirely (digest cache hit). Latency is a reported metric, guarded only
+  // by a machine-adaptive absolute bound — never a sample-vs-sample comparison.
+  const coldTscCacheHits = (coldReport.cachedAnalyzers ?? []).filter((name) => name === 'tsc').length;
+  const cachedTscCacheHits = (cachedReport.cachedAnalyzers ?? []).filter((name) => name === 'tsc').length;
+  const cachedBudgetMs = machineBudget(1000);
+  assert.equal(coldTscCacheHits, 0, `Expected cold tsc pass to MISS the digest cache, got ${JSON.stringify(coldReport.cachedAnalyzers)}`);
+  assert.ok(cachedTscCacheHits > 0, `Expected cached tsc pass to HIT the digest cache, got ${JSON.stringify(cachedReport.cachedAnalyzers)}`);
+  assert.ok(cachedMs < cachedBudgetMs, `Expected cached tsc pass < ${cachedBudgetMs}ms, got ${cachedMs.toFixed(1)}ms`);
 
   // 2d. 20,000,000-pair arch-fitness: verify Packed `HEAD` `git grep` fast-path on BOTH packed main & packed wt-ground!
   const mainPackActive =
@@ -1615,7 +1717,7 @@ try {
     `allMode 200-pkg: detectNativeAnalyzers(mainRepo, []) discovered ${allModeTscSpecs.length}/200 tsconfigs (wt=${wtAllModeTscSpecs.length}/200, ${allModeMs.toFixed(1)}ms) | dirty=3/3 [svc-001, svc-100, svc-200] | caught TS2322 in space/svc-200/src/index.ts (${failMs.toFixed(1)}ms)`,
   );
   console.log(
-    `100k tscDigest  : cold=${coldMs.toFixed(1)}ms (3x tsc parallel) -> cached=${cachedMs.toFixed(1)}ms (0x tsc, 100,000-file packed digest) | speedup=${speedup.toFixed(2)}x`,
+    `100k tscDigest  : cold=${coldMs.toFixed(1)}ms (3x tsc parallel) -> cached=${cachedMs.toFixed(1)}ms (0x tsc, 100,000-file packed digest) | speedup=${speedup.toFixed(2)}x | tscCacheHits=cold:${coldTscCacheHits}/cached:${cachedTscCacheHits}`,
   );
   console.log(
     `Arch-fitness100k: packedHeadGrepProbe(main&wt)=VERIFIED | incremental(3 files) main=${archIncMs.toFixed(1)}ms wt=${archIncWtMs.toFixed(1)}ms | full-repo(100,000 files x 200 layers = 20,000,000 pairs) main=${archFullMs.toFixed(1)}ms wt=${archWtFullMs.toFixed(1)}ms | multi-line import=CAUGHT(inc+full+wt) | dynamic-multiline=CAUGHT`,

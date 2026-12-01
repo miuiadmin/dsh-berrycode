@@ -179,29 +179,29 @@ export async function runNativeAnalyzers(repoRoot: string, changedPaths: readonl
   const start = performance.now(), opts: NativeAnalyzerOptions = isCancelSignal(optionsOrSignal) ? { signal: optionsOrSignal } : (optionsOrSignal ?? {});
   const { signal, retiredSymbols, timeoutMs = DEFAULT_TIMEOUT_MS, execCommand = defaultExecCommand, hasBinary } = opts;
   if (signal?.aborted) return { ok: false, analyzersRun: [], durationMs: Math.round(performance.now() - start), findings: [] };
-  const specs = detectNativeAnalyzers(repoRoot, changedPaths, { hasBinary }), env = sanitizeEnv(), analyzersRun: string[] = [], findings: AnalyzerFinding[] = [];
+  const specs = detectNativeAnalyzers(repoRoot, changedPaths, { hasBinary }), env = sanitizeEnv(), analyzersRun: string[] = [], cachedAnalyzers: string[] = [], findings: AnalyzerFinding[] = [];
   let aborted = false;
   const useCache = opts.execCommand === undefined, realRoot = realNative(repoRoot);
   const repoDigest = useCache && specs.some((s) => s.name === 'tsc') ? await tscRepoDigest(realRoot) : null;
-  const runSpec = async (spec: AnalyzerCommandSpec): Promise<readonly [string, readonly AnalyzerFinding[], boolean]> => {
+  const runSpec = async (spec: AnalyzerCommandSpec): Promise<readonly [string, readonly AnalyzerFinding[], boolean, boolean]> => {
     const cfg = spec.name === 'tsc' ? spec.args.join('\0') : '', cacheKey = useCache && spec.name === 'tsc' ? `${realRoot}\0${cfg}` : null, digest = cacheKey && repoDigest ? `${repoDigest}\0${cfg}` : null;
-    if (cacheKey && digest && TSC_CLEAN_CACHE.get(cacheKey) === digest) return [spec.name, [], false];
+    if (cacheKey && digest && TSC_CLEAN_CACHE.get(cacheKey) === digest) return [spec.name, [], false, true];
     const res = await execCommand({ command: spec.command, args: spec.args, cwd: repoRoot, env, timeoutMs, signal });
-    if (res.aborted || signal?.aborted) { aborted = true; return [spec.name, [], true]; }
+    if (res.aborted || signal?.aborted) { aborted = true; return [spec.name, [], true, false]; }
     const combined = [res.stdout, res.stderr].filter(Boolean).join('\n'), parsed = parseAnalyzerOutput(spec.name, combined, repoRoot);
     if (res.exitCode !== 0 && !parsed.some((f) => f.severity === 'error')) parsed.push({ analyzer: spec.name, severity: 'error', path: '.', message: combined.replace(ANSI_RE, '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || `${spec.name} exited with code ${res.exitCode}` });
     if (cacheKey && digest && res.exitCode === 0 && parsed.length === 0) boundedSet(TSC_CLEAN_CACHE, cacheKey, digest, 64); else if (cacheKey) TSC_CLEAN_CACHE.delete(cacheKey);
-    return [spec.name, parsed, false];
+    return [spec.name, parsed, false, false];
   };
   for (let i = 0; i < specs.length && !aborted && !signal?.aborted; ) {
     if (specs[i]!.name === 'tsc') {
       let j = i; while (j < specs.length && specs[j]!.name === 'tsc') j += 1;
-      const batch = specs.slice(i, j), out: (readonly [string, readonly AnalyzerFinding[], boolean] | undefined)[] = new Array(batch.length); let k = 0;
+      const batch = specs.slice(i, j), out: (readonly [string, readonly AnalyzerFinding[], boolean, boolean] | undefined)[] = new Array(batch.length); let k = 0;
       await Promise.all(Array.from({ length: Math.min(4, batch.length) }, async () => { while (k < batch.length && !aborted && !signal?.aborted) { const idx = k++; out[idx] = await runSpec(batch[idx]!); } }));
-      for (const r of out) { if (!r || r[2]) continue; if (!analyzersRun.includes(r[0])) analyzersRun.push(r[0]); findings.push(...r[1]); }
+      for (const r of out) { if (!r || r[2]) continue; if (!analyzersRun.includes(r[0])) analyzersRun.push(r[0]); if (r[3] && !cachedAnalyzers.includes(r[0])) cachedAnalyzers.push(r[0]); findings.push(...r[1]); }
       i = j; continue;
     }
-    const r = await runSpec(specs[i++]!); if (!r[2]) { if (!analyzersRun.includes(r[0])) analyzersRun.push(r[0]); findings.push(...r[1]); }
+    const r = await runSpec(specs[i++]!); if (!r[2]) { if (!analyzersRun.includes(r[0])) analyzersRun.push(r[0]); if (r[3] && !cachedAnalyzers.includes(r[0])) cachedAnalyzers.push(r[0]); findings.push(...r[1]); }
   }
   const activeRetired = retiredSymbols?.map((s) => s.trim()).filter(Boolean) ?? [];
   if (!aborted && !signal?.aborted && activeRetired.length > 0) {
@@ -210,5 +210,5 @@ export async function runNativeAnalyzers(repoRoot: string, changedPaths: readonl
     if (signal?.aborted) aborted = true;
   }
   if (!aborted && !signal?.aborted && findArchManifestPath(repoRoot) !== null) { analyzersRun.push('arch-manifest'); findings.push(...runArchFitnessCheck(repoRoot, changedPaths)); }
-  return { ok: !aborted && findings.every((f) => f.severity !== 'error'), analyzersRun, durationMs: Math.round(performance.now() - start), findings };
+  return { ok: !aborted && findings.every((f) => f.severity !== 'error'), analyzersRun, cachedAnalyzers, durationMs: Math.round(performance.now() - start), findings };
 }

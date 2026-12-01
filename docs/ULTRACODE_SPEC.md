@@ -2,7 +2,7 @@
 
 Type: standard
 Status: current
-Updated: 2026-11-30
+Updated: 2026-12-01
 Version: 1.2.0
 
 > **所属体系**：`dsh-berrycode` 旗舰自治档位（**T3: UltraCode Mode**）  
@@ -69,6 +69,8 @@ Version: 1.2.0
          [自动注入补救任务并计 remediation_rounds]     [物理放行 outcome = 'completed']
          [达上限或重复指纹 → PAUSED 交人类裁决]       [导出仓外黑匣子战报]
 ```
+
+> R1 的宿主侧执行细则（shell 词法展开后再匹配、argv 提取失败失败关闭、只读工具不得命名 R1 祖先目录、审计载荷按不可信围栏注入）以 [ARCHITECTURE.md](./ARCHITECTURE.md) §4.2 为唯一权威，本节不重复。
 
 ---
 
@@ -153,7 +155,7 @@ Version: 1.2.0
 3. **一次性澄清防绕过锁盘**：
    - `berry_plan(action='record_clarification')` 硬验宿主已记录真实的 `preflight` 执行回执；
    - 若 `blockingQuestions.length === 0`：自动将 `autoResolvedDecisions` 写入 `ledger_notes(kind='ruling_precedent')`，置 `ultracode_clarified = 1` 直通开工；
-   - 若 `blockingQuestions.length > 0`：硬验宿主已捕获真实的 `ask_user_question` 完整答复（兼容 `mode: 'timed'` pending 态等待收敛）或人类明确回复，随后将每条答复（或默认推荐）原子写入 `requirements(kind='CLAR')` 并置 `ultracode_clarified = 1`。
+   - 若 `blockingQuestions.length > 0`：硬验宿主已捕获真实的 `ask_user_question` 完整答复（兼容 `mode: 'timed'` pending 态等待收敛）或人类明确回复，且每个 preflight blocking question id 均已被回答（缺一即 `GUARD_BLOCKED`）；随后将每条答复（或默认推荐）原子写入 `requirements(kind='CLAR')` 并置 `ultracode_clarified = 1`。
 
 ---
 

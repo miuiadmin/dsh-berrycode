@@ -175,13 +175,14 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 
 1. **仓外防篡改控制面**：状态库驻留仓外 `$DSH_HOME/berrycode/repos/<hash>/state.db`（`0700/0600`），每次非只读工具后与状态跃迁前核验宿主 RAM `(ino, PRAGMA data_version, criticalTableSha256)` 哨兵，失配即 fail-closed 切 `PAUSED(CONTROL_PLANE_TAMPERED)`。
 2. **写前 4 条零误报硬红线（R1–R4）**：
-   - **R1 控制面与敏感凭据物理禁区**：阻断读写 `$DSH_HOME/berrycode/**`、`~/.ssh/**`、`~/.aws/**`、`~/.oppo-agent/**`、`*USER-TOKEN.txt`、`**/.env*`，子进程环境变量白名单脱敏；
+   - **R1 控制面与敏感凭据物理禁区**：阻断读写 `$DSH_HOME/berrycode/**`、`~/.ssh/**`、`~/.aws/**`、`~/.oppo-agent/**`、`*USER-TOKEN.txt`、`**/.env*`，子进程环境变量白名单脱敏；R1 判定先做 shell 词法展开（变量、`~`、glob 与 `cd`/`pushd` 有效 cwd）再匹配，argv 提取失败即失败关闭，只读工具不得命名任一 R1 根的祖先目录；
    - **R2 Non-Goal 与租约边界**：按「上溯最近存在祖先再 `realpath` + Git 仓边界」拦截越界写域、symlink 逃逸与嵌套子模块写入；
    - **R3 不可逆数据销毁与高危混淆红线**：拦截破坏性 DB/FS 命令、高信噪比混淆管道与本地新建危险脚本，无 OS 沙箱时收紧确认；
    - **R4 传递式测试底座闭包与硬链接禁区**：未经人类授权豁免，禁改锁定测试及其传递闭包（配置/helper/conftest/runner），并验证受保护路径 `(dev, ino)` 与 `stat.nlink === 1`。
+> **Wave 97/98 治理补强**：审计提示词中的需求/单元/`argv` 载荷以唯一围栏与「不可信数据」前言注入并剥控制字符；Run 启动即把启动前已存在的持久 PTY/shell 会话登记为后台写者，使其仍可写时 `unit_ready` 无法通过；T3 澄清闸门要求 preflight 的每个 blocking question id 均被回答。
 > **性能阈值口径（v1.2 追加）**：I2 的 O(dirty) 与各演示耗时红线以开发机实测为准；E2E 侧统一经 `examples/perf-budget.mjs` 按机器系数放大（CI 设 `BERRY_E2E_PERF_BUDGET`/`BERRY_E2E_MACHINE_BUDGET`），只放大不缩小，本地保持严苛。
 
-3. **全非只读工具 O(dirty) 对账与加固 Git**：在 `tools/execute` around-dispatch 登记 `exec.token`（覆盖 `bash`/`pwsh`/`apply_patch`/`mcp__*` 等只读白名单外全量工具，禁 `!result.isError` 跳过），管控持久化 PTY；写后用 `git --no-optional-locks status --porcelain=v2 -z` + 选择性预镜像对账回滚（引擎自身开销 O(dirty)+O(index)，中小仓毫秒级；大仓总延迟由 Git status 的 O(tracked) lstat 扫描主导，分级延迟门禁见 `evals/` 规模化回归套件），全部 Git 经 `execHardenedGit()` + 签名记忆化 Control-Plane Digest（W87-04：warm 稳态 ~1–6ms、cold 首次 ~50ms 量级，控制面变更即重新核验，非恒定 `<3ms`）。**回滚信任边界含属性面（W94）**：配置作用域一律由 git 自身解析（`config --list --show-scope --show-origin`；system/global 路径取 `git var GIT_CONFIG_SYSTEM`/`GIT_CONFIG_GLOBAL`），`extensions.worktreeConfig` 按 git 布尔语义解析；加固子进程强制 `GIT_ATTR_NOSYSTEM=1`，回滚前以 `attrsTrusted` 比对工作树与 `HEAD` 树属性视图（`git check-attr --source=HEAD`），不一致即失败关闭保留现场、绝不谎报 `rolledBack`。**`git status` 不可用**（如上游 git 索引缺陷导致非零退出）同样受控失败关闭：`reconcile` 返回 `FIREWALL_BLOCKED` 结果、`capture` 抛出携带 `FIREWALL_BLOCKED` 错误码的错误，绝不裸 `throw` 逃逸。
+3. **全非只读工具 O(dirty) 对账与加固 Git**：在 `tools/execute` around-dispatch 登记 `exec.token`（覆盖 `bash`/`pwsh`/`apply_patch`/`mcp__*` 等只读白名单外全量工具，禁 `!result.isError` 跳过），管控持久化 PTY；写后用 `git --no-optional-locks status --porcelain=v2 -z` + 选择性预镜像对账回滚（引擎自身开销 O(dirty)+O(index)，中小仓毫秒级；大仓总延迟由 Git status 的 O(tracked) lstat 扫描主导，分级延迟门禁见 `evals/` 规模化回归套件），全部 Git 经 `execHardenedGit()` + 签名记忆化 Control-Plane Digest（W87-04：warm 稳态 ~1–6ms、cold 首次 ~50ms 量级，控制面变更即重新核验，非恒定 `<3ms`）。该记忆化不变量的正确性由结构验证保证（warm 复验零记忆化 git 子进程），延迟仅作指标报告，不以单样本对比断言。**回滚信任边界含属性面（W94）**：配置作用域一律由 git 自身解析（`config --list --show-scope --show-origin`；system/global 路径取 `git var GIT_CONFIG_SYSTEM`/`GIT_CONFIG_GLOBAL`），`extensions.worktreeConfig` 按 git 布尔语义解析；加固子进程强制 `GIT_ATTR_NOSYSTEM=1`，回滚前以 `attrsTrusted` 比对工作树与 `HEAD` 树属性视图（`git check-attr --source=HEAD`），不一致即失败关闭保留现场、绝不谎报 `rolledBack`。**`git status` 不可用**（如上游 git 索引缺陷导致非零退出）同样受控失败关闭：`reconcile` 返回 `FIREWALL_BLOCKED` 结果、`capture` 抛出携带 `FIREWALL_BLOCKED` 错误码的错误，绝不裸 `throw` 逃逸。
 
 ### 4.3 I3. 100% 不屎山（5-Rung 逐级证伪 + 3 桶 Flaky 鉴伪）
 

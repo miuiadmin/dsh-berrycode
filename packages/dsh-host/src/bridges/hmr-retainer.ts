@@ -29,7 +29,7 @@ function disposeRetainedBucket(bucket: HmrRetainedBucket, pluginKey: string): vo
   bucket.abortControllers.clear(); bucket.state.disposeAllStores();
   const s = bucket.state;
   for (const b of s.sessionToRun.values()) clearRunGoalRef(b.runId);
-  for (const map of [s.sessionToRun, s.childToRootSession, s.childAgentToSession, s.childPolicies, s.pendingHumanAmendTokens, s.pendingHumanDebtTokens, s.preflightReceipts, s.clarificationAnswers, s.activeBackgroundWriters, s.turnStopInterventions, s.pauseReasons, s.reuseCatalogs]) map.clear();
+  for (const map of [s.sessionToRun, s.childToRootSession, s.childAgentToSession, s.childPolicies, s.pendingHumanAmendTokens, s.pendingHumanDebtTokens, s.preflightReceipts, s.clarificationAnswers, s.activeBackgroundWriters, s.liveWorkspaceWriters, s.seededWriters, s.turnStopInterventions, s.pauseReasons, s.reuseCatalogs]) map.clear();
   const retainer = getRetainerMap();
   if (retainer.get(pluginKey) === bucket) retainer.delete(pluginKey);
 }

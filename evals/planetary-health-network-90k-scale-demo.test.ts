@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
+import { perfBudget as evalPerfBudget, machineBudget as evalMachineBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -50,7 +50,7 @@ describe('examples/run-planetary-health-network-90k-scale-demo.mjs Large-Project
       'Shared state.db: repoHash=',
       '| dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0',
       'Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=',
-      '(< 250ms) | memoization=HOLD(',
+      'ms) | memoization=HOLD(warmTrackedGitSpawns=main:0,wt:0, coldTrackedGitSpawns=main:',
       ') | ENOBUFS=0',
       '< 4500ms on 90,000 packed files) | atomicCatFileRollback=PASS (',
       ', leftovers=0)',
@@ -60,6 +60,7 @@ describe('examples/run-planetary-health-network-90k-scale-demo.mjs Large-Project
       '90k tscDigest  : cold=',
       '(3x tsc parallel) -> cached=',
       '(0x tsc, 90,000-file packed digest) | speedup=',
+      '| tscCacheHits=cold:',
       'Arch-fitness90k: packedHeadGrepProbe(main&wt)=VERIFIED | incremental(3 files) main=',
       '| full-repo(90,000 files x 180 layers = 16,200,000 pairs) main=',
       '| multi-line import=CAUGHT(inc+full+wt) | dynamic-multiline=CAUGHT',
@@ -99,22 +100,34 @@ describe('examples/run-planetary-health-network-90k-scale-demo.mjs Large-Project
     const scanWtMs = Number(scanMatch![2]);
     expect(Number.isFinite(scanMainMs) && Number.isFinite(scanWtMs)).toBe(true);
     expect(scanMainMs).toBeGreaterThan(0);
-    expect(scanMainMs).toBeLessThan(evalPerfBudget(250));
+    expect(scanMainMs).toBeLessThan(evalMachineBudget(250));
     expect(scanWtMs).toBeGreaterThan(0);
-    expect(scanWtMs).toBeLessThan(evalPerfBudget(250));
+    expect(scanWtMs).toBeLessThan(evalMachineBudget(250));
 
-    // W87-04 memoization must hold: warm verifyGitControlPlane median below the cold first
-    // call, with the demo's 25%+25ms scheduler-noise allowance for loaded CI hosts (the wt
-    // "cold" first call inherits the shared common-dir cache-health memo warmed by main).
-    const memoMatch = /memoization=HOLD\(warmMain=([\d.]+)ms\/first=([\d.]+)ms, warmWt=([\d.]+)ms\/first=([\d.]+)ms, allowance=25%\+25ms\)/.exec(out);
+    // W87-04 memoization is proven structurally: the demo runs a temporary PATH git shim and
+    // requires ZERO warm `git config`/`show-index`/`verify-pack`/`multi-pack-index`/`commit-graph`
+    // spawns on BOTH checkouts, while the cold call must actually hit the shim (self-check).
+    // Latency numbers are reported only, never compared sample-vs-sample.
+    const memoMatch =
+      /memoization=HOLD\(warmTrackedGitSpawns=main:(\d+),wt:(\d+), coldTrackedGitSpawns=main:(\d+),wt:(\d+), warmMain=([\d.]+)ms\/first=([\d.]+)ms, warmWt=([\d.]+)ms\/first=([\d.]+)ms\)/.exec(
+        out,
+      );
     expect(memoMatch).toBeTruthy();
-    const warmMainMs = Number(memoMatch![1]);
-    const firstMainMs = Number(memoMatch![2]);
-    const warmWtMs = Number(memoMatch![3]);
-    const firstWtMs = Number(memoMatch![4]);
+    const warmMainSpawns = Number(memoMatch![1]);
+    const warmWtSpawns = Number(memoMatch![2]);
+    const coldMainSpawns = Number(memoMatch![3]);
+    const coldWtSpawns = Number(memoMatch![4]);
+    const warmMainMs = Number(memoMatch![5]);
+    const firstMainMs = Number(memoMatch![6]);
+    const warmWtMs = Number(memoMatch![7]);
+    const firstWtMs = Number(memoMatch![8]);
     expect([warmMainMs, firstMainMs, warmWtMs, firstWtMs].every((v) => Number.isFinite(v))).toBe(true);
-    expect(warmMainMs).toBeLessThan(firstMainMs * 1.25 + 25);
-    expect(warmWtMs).toBeLessThan(firstWtMs * 1.25 + 25);
+    expect(warmMainMs).toBeGreaterThan(0);
+    expect(warmWtMs).toBeGreaterThan(0);
+    expect(coldMainSpawns).toBeGreaterThan(0);
+    expect(coldWtSpawns).toBeGreaterThan(0);
+    expect(warmMainSpawns).toBe(0);
+    expect(warmWtSpawns).toBe(0);
 
     const dirtyMatch = /O\(dirty\) bench\s+:\s+median=([\d.]+)ms \| max=[\d.]+ms \| cold=[\d.]+ms \| wt=([\d.]+)ms/.exec(out);
     expect(dirtyMatch).toBeTruthy();
@@ -143,8 +156,15 @@ describe('examples/run-planetary-health-network-90k-scale-demo.mjs Large-Project
     const cachedMs = Number(tscMatch![2]);
     const speedup = Number(tscMatch![3]);
     expect(Number.isFinite(coldMs) && Number.isFinite(cachedMs) && Number.isFinite(speedup)).toBe(true);
-    expect(cachedMs).toBeLessThan(coldMs);
-    expect(speedup).toBeGreaterThan(1);
+    expect(cachedMs).toBeGreaterThan(0);
+    expect(cachedMs).toBeLessThan(evalMachineBudget(1000));
+    expect(speedup).toBeGreaterThan(0);
+
+    // Structural cache-hit proof: cold must miss the digest cache, cached must hit it.
+    const tscCacheMatch = /tscCacheHits=cold:(\d+)\/cached:(\d+)/.exec(out);
+    expect(tscCacheMatch).toBeTruthy();
+    expect(Number(tscCacheMatch![1])).toBe(0);
+    expect(Number(tscCacheMatch![2])).toBeGreaterThan(0);
 
     const archIncMatch = /incremental\(3 files\) main=([\d.]+)ms wt=([\d.]+)ms/.exec(out);
     expect(archIncMatch).toBeTruthy();

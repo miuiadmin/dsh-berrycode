@@ -87,7 +87,6 @@ interface ActiveRunPolicy {
   readonly forbiddenGlobs: readonly string[]; readonly allowedWriteGlobs: readonly string[];
   readonly lockedTestPaths: readonly string[]; readonly lockedClosurePaths: readonly string[]; readonly tampered?: string;
 }
-
 const isThenable = (v: unknown): v is PromiseLike<unknown> => (typeof v === 'object' || typeof v === 'function') && v !== null && typeof (v as { then?: unknown }).then === 'function';
 const nonEmpty = (v: unknown): string | null => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : null);
 const isRealDshExec = (exec: DshToolExecution): boolean => typeof exec.token === 'symbol' || Boolean(exec.agent?.session);
@@ -110,7 +109,6 @@ const expandEnvPath = (raw: string, homeDir: string, dshHome: string): string =>
 };
 const decisionFromExt = (extId: string, tool: string, res: FirewallDecision, strict = false): DshToolGuardDecision =>
   res.ok ? undefined : block(res.violations.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; ') || `Blocked by guard "${extId}"`, 'FIREWALL_BLOCKED', { tool, guardId: extId, violations: res.violations }, strict);
-
 export function extractTargetPaths(exec: DshToolExecution): readonly string[] {
   const args = exec.arguments ?? {}, found = new Set<string>();
   const add = (v: unknown) => { const s = nonEmpty(v); if (s) found.add(s); };
@@ -124,6 +122,17 @@ export function extractTargetPaths(exec: DshToolExecution): readonly string[] {
   return [...found];
 }
 const trackBgWriter = (state: BerrycodeRuntimeState, runId: string, id: string): void => { const s = state.activeBackgroundWriters.get(runId) ?? new Set<string>(); s.add(id); state.activeBackgroundWriters.set(runId, s); };
+const ptyWriterKey = (exec: DshToolExecution): string => {
+  const args = exec.arguments ?? {};
+  return nonEmpty(args.terminal_id) ?? nonEmpty(args.sessionId) ?? nonEmpty(args.session_id) ?? nonEmpty(args.pty_id) ?? nonEmpty(args.id) ?? execIdStr(exec);
+};
+/** Run 启动前也要登记写者：工作区键取自已绑定 Run 或 agent 根目录，未知则 ''（fail-closed 播入所有 Run）。 */
+const noteLiveWriter = (state: BerrycodeRuntimeState, exec: DshToolExecution): void => {
+  const id = PERSISTENT_PTY_TOOLS.has(exec.name) ? `pty:${ptyWriterKey(exec)}` : exec.arguments?.run_in_background === true ? `bg:${execIdStr(exec)}` : null;
+  if (!id) return;
+  for (const sid of [exec.sessionId, dshAgentSessionId(exec.agent)]) if (sid) { const b = state.sessionToRun.get(state.resolveRootSession(sid)); if (b) { state.noteWorkspaceWriter(b.workspaceRoot, id); return; } }
+  state.noteWorkspaceWriter(exec.agent?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? exec.agent?.cwd ?? exec.cwd, id);
+};
 const normShell = (s: string): string => s.replace(/\\+/g, '/').replace(/\/{2,}/g, '/').replace(/\/(?:\.\/)+/g, '/');
 function shellWords(script: string): string[] {
   const words: string[] = []; let cur = '', quote = '';
@@ -205,7 +214,6 @@ function recordFirewallBlock(blocks: Map<string, number> | undefined, state: Ber
   return pauseRunWithReason(state, store, runId, 'C5_DEADLOCK', `Paused after ${n} consecutive firewall blocks (last: ${detail})`) ? `[C5_DEADLOCK] Run ${runId} paused after ${n} consecutive firewall blocks. Stop retrying blocked actions and wait for human /berry status, /berry amend, or /berry resume.` : null;
 }
 const pauseRunTampered = (state: BerrycodeRuntimeState, store: SqliteStateStore | undefined, runId: string, detail: string): void => { pauseRunWithReason(state, store, runId, 'CONTROL_PLANE_TAMPERED', detail); };
-
 function loadActiveRunPolicy(deps: FirewallBridgeDeps, exec: DshToolExecution): ActiveRunPolicy | null {
   const binding = resolveBinding(deps.state, exec);
   if (!binding || binding.tier < 2) return null;
@@ -242,9 +250,7 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
     if (deps.listPersistentPtyIds && deps.ptyScanned && !deps.ptyScanned.has(activePolicy.runId)) { deps.ptyScanned.add(activePolicy.runId); for (const id of deps.listPersistentPtyIds()) trackBgWriter(deps.state, activePolicy.runId, `pty:${id}`); }
     if (PERSISTENT_PTY_TOOLS.has(exec.name)) {
       if (!deps.allowPersistentPtyAsWriter) return out(mkBlock(`Persistent PTY tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
-      const args = exec.arguments ?? {};
-      const writerKey = nonEmpty(args.terminal_id) ?? nonEmpty(args.sessionId) ?? nonEmpty(args.session_id) ?? nonEmpty(args.pty_id) ?? nonEmpty(args.id) ?? execIdStr(exec);
-      trackBgWriter(deps.state, activePolicy.runId, `pty:${writerKey}`);
+      trackBgWriter(deps.state, activePolicy.runId, `pty:${ptyWriterKey(exec)}`);
     }
     if (/(?:^|__)update_goal$/.test(exec.name) && exec.arguments?.action === 'complete') return out(mkBlock('Cannot mark goal complete while a Berrycode Run is active; use berry_step(close)', 'GUARD_BLOCKED', { tool: exec.name }), activePolicy);
   }
@@ -341,6 +347,7 @@ export async function evaluateToolPreExecute(exec: DshToolExecution, deps: Firew
 }
 export async function wrapToolExecution(exec: DshToolExecution, next: () => Promise<DshToolResult>, deps: FirewallBridgeDeps): Promise<DshToolResult> {
   if (deps.state.ablated || READ_ONLY_TOOL_ALLOWLIST.has(exec.name) || HOST_INTERNAL_TOOLS.has(exec.name)) return next();
+  noteLiveWriter(deps.state, exec);
   const policy = loadActiveRunPolicy(deps, exec);
   if (!policy) return next();
   if (policy.tampered) return makeToolFailure(`[CONTROL_PLANE_TAMPERED] ${policy.tampered}`, 'CONTROL_PLANE_TAMPERED', isRealDshExec(exec));

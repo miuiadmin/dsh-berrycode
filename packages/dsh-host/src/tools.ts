@@ -198,9 +198,10 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     }
     const blockingQuestions = res.blockingQuestions ?? [];
     const blockingQuestionIds = blockingQuestions.map((q) => asStr((q as Record<string, unknown>)?.id)).filter((id): id is string => id.length > 0);
+    const blockingQuestionOptions = Object.fromEntries(blockingQuestions.map((q) => { const r = q as Record<string, unknown>; return [asStr(r?.id), Array.isArray(r?.options) ? r.options.map((o) => asStr((o as Record<string, unknown>)?.label)).filter(Boolean) : []] as const; }).filter(([id]) => id.length > 0));
     const prev = state.preflightReceipts.get(run.runId);
     const autoResolvedDecisions = res.autoResolvedDecisions ?? (prev?.workflowId === res.workflowId ? prev.autoResolvedDecisions : undefined);
-    state.preflightReceipts.set(run.runId, { runId: run.runId, workflowId: res.workflowId, blockingQuestionCount: blockingQuestions.length, ...(blockingQuestionIds.length > 0 ? { blockingQuestionIds } : {}), ...(autoResolvedDecisions ? { autoResolvedDecisions } : {}), completedAt: Date.now() });
+    state.preflightReceipts.set(run.runId, { runId: run.runId, workflowId: res.workflowId, blockingQuestionCount: blockingQuestions.length, ...(blockingQuestionIds.length > 0 ? { blockingQuestionIds } : {}), ...(Object.keys(blockingQuestionOptions).length > 0 ? { blockingQuestionOptions } : {}), ...(autoResolvedDecisions ? { autoResolvedDecisions } : {}), completedAt: Date.now() });
     logEv(store, run.runId, 'assessment', { phase: 'preflight', workflowId: res.workflowId, blockingQuestionCount: blockingQuestions.length });
     const headlessNoAskUserTool = blockingQuestions.length > 0 && hooks?.canAskUser ? !hooks.canAskUser(exec.agent) : false;
     return okRes({ action, runId: run.runId, workflowId: res.workflowId, blockingQuestions, ...(headlessNoAskUserTool ? { headlessNoAskUserTool: true } : {}), ...(res.codebaseSummary !== undefined ? { codebaseSummary: res.codebaseSummary } : {}) });
@@ -211,13 +212,13 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     const rawItems = Array.isArray(args.items) ? args.items.map(asRec) : [];
     const clars: UpsertRequirementInput[] = rawItems.map((i, idx) => { const id = asStr(i.reqId) || `CLAR-${idx + 1}`; return { reqId: id.startsWith('CLAR-') ? id : `CLAR-${id}`, kind: 'CLAR' as const, status: 'active' as const, statement: asStr(i.statement), revisionIntroduced: run.objectiveRevision }; }).filter((c) => c.statement.length > 0);
     const interactiveAsk = hooks?.canAskUser ? hooks.canAskUser(exec.agent) : true;
-    const answers = state.clarificationAnswers.get(run.runId) ?? [];
-    const answeredIds = new Set(answers.map((a) => a.questionId));
-    const blockingIds = receipt.blockingQuestionIds?.length ? receipt.blockingQuestionIds : Array.from({ length: receipt.blockingQuestionCount }, (_, i) => `Q${i + 1}`);
-    const unanswered = blockingIds.filter((id) => !answeredIds.has(id));
+    const answers = state.clarificationAnswers.get(run.runId) ?? [], answeredIds = new Set(answers.map((a) => a.questionId));
+    const legacy = receipt.blockingQuestionCount > 0 && new Set(receipt.blockingQuestionIds ?? []).size !== receipt.blockingQuestionCount;
+    const missing = legacy ? [] : (receipt.blockingQuestionIds ?? []).filter((id) => !answeredIds.has(id));
     const headlessDefaultClar = !interactiveAsk && receipt.blockingQuestionCount > 0 && answers.length === 0;
-    if (receipt.blockingQuestionCount > 0 && (interactiveAsk ? unanswered.length > 0 || clars.length === 0 : answers.length === 0 && clars.length === 0)) {
-      return errRes('GUARD_BLOCKED', interactiveAsk ? `Blocking preflight questions require host-recorded human clarification answers (unanswered: ${unanswered.join(', ') || 'all'})` : 'No ask_user_question tool in headless profile; pass explicit Recommended default CLAR-* items in record_clarification(items)');
+    const blocked = interactiveAsk ? (legacy ? answers.length === 0 : missing.length > 0) || clars.length === 0 : clars.length === 0;
+    if (receipt.blockingQuestionCount > 0 && blocked) {
+      return errRes('GUARD_BLOCKED', interactiveAsk ? `Blocking preflight questions require host-recorded human clarification answers (unanswered: ${legacy ? 'any one human answer; legacy receipt' : missing.join(', ') || 'all'})` : 'No ask_user_question tool in headless profile; pass explicit Recommended default CLAR-* items in record_clarification(items)');
     }
     if (clars.length > 0) store.upsertRequirements(run.runId, clars);
     let autoResolvedCount = 0;
@@ -230,8 +231,8 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
       }
     }
     store.updateRunFields(run.runId, { ultracodeClarified: true });
-    logEv(store, run.runId, 'assessment', { phase: 'clarification', clarifiedCount: clars.length, autoResolvedCount, ...(headlessDefaultClar ? { mode: 'headless_recommended_defaults' } : {}) });
-    return okRes({ action, runId: run.runId, clarifiedCount: clars.length, autoResolvedCount, ultracodeClarified: true, ...(headlessDefaultClar ? { mode: 'headless_recommended_defaults' } : {}) });
+    logEv(store, run.runId, 'assessment', { phase: 'clarification', clarifiedCount: clars.length, autoResolvedCount, ...(legacy ? { legacyReceipt: true } : {}), ...(headlessDefaultClar ? { mode: 'headless_recommended_defaults' } : {}) });
+    return okRes({ action, runId: run.runId, clarifiedCount: clars.length, autoResolvedCount, ultracodeClarified: true, ...(legacy ? { legacyReceipt: true } : {}), ...(headlessDefaultClar ? { mode: 'headless_recommended_defaults' } : {}) });
   }
   if (action === 'lock_plan') {
     const reqs = parseReqs(args.reqs, run.objectiveRevision); const units = parseUnits(args.units, run.objectiveRevision);

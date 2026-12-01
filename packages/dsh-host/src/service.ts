@@ -2,11 +2,11 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { computeRequirementCoverage, isOracleProvenAndFresh, transitionRun, type BerrycodeAnalyzerExt, type BerrycodeGuardExt, type BerrycodeService, type BerrycodeVerifierExt, type BudgetSnapshot, type InvariantEvidence, type OracleRecord, type PauseReason, type RequirementRecord, type RunEvent, type RunProjectionSummary, type RunRecord, type RunSnapshot, type RunState, type RunTier, type WorkUnitRecord, type WorkspaceSlotPort } from '@berrycode/core';
-import { ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/engines';
+import { canonWs, ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/engines';
 export type ChildGuardPolicy = 'readonly' | 'r1_r4';
 export interface SessionRunBinding { readonly runId: string; readonly workspaceRoot: string; readonly tier: RunTier; readonly latchedTools: readonly string[]; }
 export interface HumanAmendToken { readonly token: string; readonly issuedAt: number; readonly note: string; }
-export interface PreflightReceipt { readonly runId: string; readonly workflowId: string; readonly blockingQuestionCount: number; readonly blockingQuestionIds?: readonly string[]; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly completedAt: number; }
+export interface PreflightReceipt { readonly runId: string; readonly workflowId: string; readonly blockingQuestionCount: number; readonly blockingQuestionIds?: readonly string[]; readonly blockingQuestionOptions?: Readonly<Record<string, readonly string[]>>; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly completedAt: number; }
 export interface ClarificationAnswer { readonly questionId: string; readonly answer: string; }
 export interface BerrycodeRuntimeStateOptions { readonly ablated?: boolean; readonly now?: () => number; }
 const EMPTY_TOOLS: readonly string[] = Object.freeze([]);
@@ -70,7 +70,7 @@ export class BerrycodeRuntimeState {
   readonly childAgentToSession = new Map<string, string>(); readonly childPolicies = new Map<string, ChildGuardPolicy>();
   readonly pendingHumanAmendTokens = new Map<string, HumanAmendToken>(); readonly pendingHumanDebtTokens = new Map<string, Set<string>>();
   readonly preflightReceipts = new Map<string, PreflightReceipt>(); readonly clarificationAnswers = new Map<string, readonly ClarificationAnswer[]>();
-  readonly activeBackgroundWriters = new Map<string, Set<string>>(); readonly turnStopInterventions = new Map<string, number>();
+  readonly activeBackgroundWriters = new Map<string, Set<string>>(); readonly turnStopInterventions = new Map<string, number>(); readonly liveWorkspaceWriters = new Map<string, Set<string>>(); readonly seededWriters = new Map<string, Set<string>>();
   readonly stores = new Map<string, SqliteStateStore>(); readonly pauseReasons = new Map<string, PauseReason>();
   readonly reuseCatalogs = new Map<string, string>(); readonly runWipBaselines = new Map<string, readonly string[]>();
   readonly #runClearedListeners = new Set<(runId: string) => void>();
@@ -80,19 +80,25 @@ export class BerrycodeRuntimeState {
   issueHumanAmendToken(runId: string, note: string): HumanAmendToken {
     const entry: HumanAmendToken = Object.freeze({ token: randomUUID(), issuedAt: this.#now(), note }); this.pendingHumanAmendTokens.set(runId, entry);
     return entry; }
-
   /** 单次消费人类修订令牌：存在则删除并返回 true，否则返回 false。 */
   consumeHumanAmendToken(runId: string): boolean { return this.pendingHumanAmendTokens.delete(runId); }
   hasHumanAmendToken(runId: string): boolean { return this.pendingHumanAmendTokens.has(runId); }
   issueHumanDebtRetireToken(runId: string, noteId: string): void { const s = this.pendingHumanDebtTokens.get(runId) ?? new Set<string>(); s.add(noteId); this.pendingHumanDebtTokens.set(runId, s); }
   consumeHumanDebtRetireToken(runId: string, noteId: string): boolean { return this.pendingHumanDebtTokens.get(runId)?.delete(noteId) ?? false; }
-
-  /** 为会话单向锁存 Run 与工具面：显式清除前不可中途改写已锁存工具集。 */
+  /** 为会话单向锁存 Run 与工具面：显式清除前不可中途改写已锁存工具集；启动即播入工作区已有 PTY/后台写者（Run 前启动的壳也计入）。 */
   latchSessionRun(sessionId: string, runId: string, workspaceRoot: string, tier: RunTier): SessionRunBinding {
     const existing = this.sessionToRun.get(sessionId); if (existing) return existing;
     const binding: SessionRunBinding = Object.freeze({ runId, workspaceRoot, tier, latchedTools: latchedToolsForTier(tier) }); this.sessionToRun.set(sessionId, binding);
+    const seed = [...(this.liveWorkspaceWriters.get(canonWs(workspaceRoot)) ?? []), ...(this.liveWorkspaceWriters.get('') ?? [])];
+    if (seed.length > 0) { const writers = this.activeBackgroundWriters.get(runId) ?? new Set<string>(); for (const id of seed) writers.add(id); this.activeBackgroundWriters.set(runId, writers); this.seededWriters.set(runId, new Set(seed)); }
     return binding; }
-
+  /** 记录宿主已观测到的工作区 PTY/后台作业 id；工作区未知时归入 '' 并按 fail-closed 播入所有 Run。 */
+  noteWorkspaceWriter(workspaceRoot: string | undefined, id: string): void { const k = canonWs(workspaceRoot ?? ''), s = this.liveWorkspaceWriters.get(k) ?? new Set<string>(); s.add(id); this.liveWorkspaceWriters.set(k, s); }
+  /** job/settled 以同一身份键从全部 Run 与工作区活跃写者集移除；结算后不再阻塞后续 Run。 */
+  settleWriters(keys: readonly string[]): void {
+    for (const writers of this.activeBackgroundWriters.values()) for (const k of keys) writers.delete(k);
+    for (const [ws, writers] of this.liveWorkspaceWriters) { for (const k of keys) writers.delete(k); if (writers.size === 0) this.liveWorkspaceWriters.delete(ws); }
+  }
   onRunCleared(cb: (runId: string) => void): () => void { this.#runClearedListeners.add(cb); return () => { this.#runClearedListeners.delete(cb); }; }
 
   #walkRoot(id: string, stopAtActive: boolean): string {
@@ -114,7 +120,9 @@ export class BerrycodeRuntimeState {
     }
     for (const k of desc) { this.childToRootSession.delete(k); this.childAgentToSession.delete(k); this.childPolicies.delete(k); }
     if (![...this.sessionToRun.values()].some((b) => b.runId === existing.runId)) {
-      for (const m of [this.pendingHumanAmendTokens, this.pendingHumanDebtTokens, this.preflightReceipts, this.clarificationAnswers, this.activeBackgroundWriters, this.turnStopInterventions, this.pauseReasons, this.reuseCatalogs, this.runWipBaselines]) m.delete(existing.runId);
+      const writers = this.activeBackgroundWriters.get(existing.runId), seeded = this.seededWriters.get(existing.runId);
+      if (writers) for (const id of writers) if (!seeded?.has(id)) for (const live of this.liveWorkspaceWriters.values()) live.delete(id);
+      for (const m of [this.pendingHumanAmendTokens, this.pendingHumanDebtTokens, this.preflightReceipts, this.clarificationAnswers, this.activeBackgroundWriters, this.turnStopInterventions, this.pauseReasons, this.reuseCatalogs, this.runWipBaselines, this.seededWriters]) m.delete(existing.runId);
       for (const cb of [...this.#runClearedListeners]) { try { cb(existing.runId); } catch { /* ignore */ } }
     }
     return true;

@@ -83,7 +83,7 @@ export interface DiffGuardInput {
 export interface DiffGuardFinding { readonly ruleId: string; readonly severity: 'error' | 'warn'; readonly path: string; readonly line?: number; readonly message: string; }
 export interface DiffGuardReport { readonly ok: boolean; readonly durationMs: number; readonly findings: readonly DiffGuardFinding[]; }
 export interface AnalyzerFinding { readonly analyzer: string; readonly severity: 'error' | 'warn'; readonly path: string; readonly line?: number; readonly message: string; }
-export interface AnalyzerReport { readonly ok: boolean; readonly analyzersRun: readonly string[]; readonly durationMs: number; readonly findings: readonly AnalyzerFinding[]; }
+export interface AnalyzerReport { readonly ok: boolean; readonly analyzersRun: readonly string[]; readonly cachedAnalyzers?: readonly string[]; readonly durationMs: number; readonly findings: readonly AnalyzerFinding[]; }
 export interface InPlaceOracleInput {
   readonly repoRoot: string; readonly cwd?: string; readonly oracleId: string; readonly kind: OracleKind; readonly argv: readonly string[];
   readonly timeoutTier: TimeoutTier; readonly lockedClosureHashes: Readonly<Record<string, string>>; readonly candidateTreeDigest: string;
