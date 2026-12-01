@@ -411,7 +411,7 @@ describe('stop-gate bridge (update_goal pre-execute & agent/turn-stopping)', () 
     expect(inject.mock.calls[0]?.[0]).toContain('[BERRYCODE CONTROL_PLANE_TAMPERED]');
   });
 
-  it('DC-09: durably forces SQLite state=PAUSED and outcome=NULL via fallback DatabaseSync write before injecting PAUSED notice', async () => {
+  it('DC-09: durably forces SQLite state=PAUSED (including forged IDLE rows) before injecting PAUSED notice', async () => {
     const dir = makeTempDir();
     const dbPath = join(dir, 'state.db');
     const state = createState();
@@ -444,15 +444,16 @@ describe('stop-gate bridge (update_goal pre-execute & agent/turn-stopping)', () 
       }
     };
 
-    // F-12：IDLE 守卫在兜底模式同样生效 —— 被伪造为 IDLE 的行不得被改写；仅内存标记 tamper 并通知
+    // W99：伪造的 IDLE+completed 必须被**修复**为 PAUSED——否则伪造完成会原地保留，用户看到 run 已结束。
+    // （原 F-12「IDLE 守卫同样生效」与此目标冲突，按安全目标让位于修复语义。）
     let rowAtInject: { state: string; outcome: string | null } | undefined;
     const inject = vi.fn(async () => { rowAtInject = readRow(); });
     await host.fireTurnStopping({ id: 'root-dc09', sessionId: 'sess-dc09', inject });
 
     expect(inject).toHaveBeenCalledTimes(1);
     expect(inject.mock.calls[0]?.[0]).toContain('[BERRYCODE CONTROL_PLANE_TAMPERED]');
-    expect(rowAtInject).toEqual({ state: 'IDLE', outcome: 'completed' });
-    expect(readRow()).toEqual({ state: 'IDLE', outcome: 'completed' });
+    expect(rowAtInject).toEqual({ state: 'PAUSED', outcome: null });
+    expect(readRow()).toEqual({ state: 'PAUSED', outcome: null });
     expect(() => store.getActiveRun(dir)).toThrow(ControlPlaneTamperedError);
     expect(state.pauseReasons.get('run-dc09')).toBe('CONTROL_PLANE_TAMPERED');
   });

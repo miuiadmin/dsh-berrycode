@@ -190,7 +190,7 @@ describe('writeRingLog & readTailRedacted', () => {
 });
 
 describe('clearStaleGitLocks', () => {
-  it('removes dead-PID and expired ownerless locks while preserving live-PID locks', () => {
+  it('removes dead-PID locks and numeric-PID locks while preserving live-PID and ownerless locks', () => {
     const repo = initRepo({ 'src/a.ts': 'export const a = 1;\n' });
     const indexLock = path.join(repo, '.git', 'index.lock');
     const headLock = path.join(repo, '.git', 'HEAD.lock');
@@ -206,14 +206,15 @@ describe('clearStaleGitLocks', () => {
 
     const cleared = clearStaleGitLocks(repo, (pid) => pid === process.pid);
 
-    expect(cleared).toEqual(['.git/HEAD.lock', '.git/index.lock', '.git/refs/heads/main.lock']);
-    expect(fs.existsSync(indexLock)).toBe(false);
+    // W99：无主锁（0 字节、无 pid）永不按年龄清除；带数字 pid 的锁按 PID 存活判定回收。
+    expect(cleared).toEqual(['.git/HEAD.lock', '.git/refs/heads/main.lock']);
+    expect(fs.existsSync(indexLock)).toBe(true);
     expect(fs.existsSync(headLock)).toBe(false);
     expect(fs.existsSync(refLock)).toBe(false);
     expect(fs.existsSync(liveLock)).toBe(true);
   });
 
-  it('preserves a fresh millisecond-old PID-less .git/index.lock without calling isPidAlive(0) and clears it once expired', () => {
+  it('preserves a PID-less .git/index.lock forever without calling isPidAlive(0)', () => {
     const repo = initRepo({ 'src/a.ts': 'export const a = 1;\n' });
     const indexLock = path.join(repo, '.git', 'index.lock');
     fs.writeFileSync(indexLock, '', 'utf8');
@@ -230,13 +231,12 @@ describe('clearStaleGitLocks', () => {
     expect(seenPids).toEqual([]);
     expect(fs.existsSync(indexLock)).toBe(true);
 
-    // 过期（>= STALE_LOCK_AGE_MS）后无主锁被清理，且从不调用 probe(0)（无 PID 不能探测）。
-    // F-10 的顾虑（活着的 git 进程持有无主锁）由 F-07 结构性收窄：崩溃快照改走临时索引后不再写真实 index。
+    // W99 契约：无主锁**永不清除**（不论多老）——age 无法证明持有者已死；也从不调用 probe(0)。
     const expiredSec = Date.now() / 1000 - 120;
     fs.utimesSync(indexLock, expiredSec, expiredSec);
-    expect(clearStaleGitLocks(repo, probe)).toEqual(['.git/index.lock']);
+    expect(clearStaleGitLocks(repo, probe)).toEqual([]);
     expect(seenPids).toEqual([]);
-    expect(fs.existsSync(indexLock)).toBe(false);
+    expect(fs.existsSync(indexLock)).toBe(true);
   });
 });
 
