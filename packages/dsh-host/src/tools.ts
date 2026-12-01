@@ -124,10 +124,8 @@ function buildSnapshot(d: RunData, state: BerrycodeRuntimeState, mem: HostMem, o
   });
 }
 function resolveRun(exec: DshToolExecution, state: BerrycodeRuntimeState): { readonly ok: true; readonly rc: RunContext } | { readonly ok: false; readonly res: DshToolResult } {
-  const raw = exec.sessionId ?? dshAgentSessionId(exec.agent) ?? exec.agent?.id ?? '';
-  const rootSessionId = raw ? state.resolveRootSession(raw) : '';
-  const binding = rootSessionId ? state.sessionToRun.get(rootSessionId) : undefined;
-  const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
+  const raw = exec.sessionId ?? dshAgentSessionId(exec.agent) ?? exec.agent?.id ?? '', rootSessionId = raw ? state.resolveRootSession(raw) : '';
+  const binding = rootSessionId ? state.sessionToRun.get(rootSessionId) : undefined, store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
   if (!binding || !store) return { ok: false, res: errRes('GUARD_BLOCKED', 'No active BerryCode run bound to this session') };
   const sentinel = store.assertIntegritySentinel();
   if (!sentinel.ok) { state.pauseReasons.set(binding.runId, 'CONTROL_PLANE_TAMPERED'); return { ok: false, res: errRes('CONTROL_PLANE_TAMPERED', sentinel.detail) }; }
@@ -207,8 +205,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
       ? await hooks.runPreflightWorkflow({ runId: run.runId, workspaceRoot: binding.workspaceRoot, ...(exec.agent ? { agent: exec.agent } : {}) })
       : { ok: true as const, workflowId: 'local-preflight', blockingQuestions: [] as readonly unknown[] };
     if (res.ok === false) {
-      const code = res.errorCode ?? 'SHELL_WORKFLOW_REJECTED';
-      logEv(store, run.runId, 'assessment', { phase: 'preflight', ok: false, workflowId: res.workflowId, errorCode: code, detail: res.detail ?? '' });
+      const code = res.errorCode ?? 'SHELL_WORKFLOW_REJECTED'; logEv(store, run.runId, 'assessment', { phase: 'preflight', ok: false, workflowId: res.workflowId, errorCode: code, detail: res.detail ?? '' });
       return errRes(code, res.detail ?? 'Preflight workflow rejected', { workflowId: res.workflowId });
     }
     const blockingQuestions = res.blockingQuestions ?? [];
@@ -331,7 +328,7 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
   }
   const verifiers = service.getVerifiers(), baseVerifiers = verifiers.filter((v) => v.mode !== 'chain'), chainVerifiers = verifiers.filter((v) => v.mode === 'chain');
   const dbMeta = store.getOracleMetaMap(run.runId);
-  const candidateTreeDigest = asStr(args.candidateTreeDigest) || (isGitRepo ? await computeGitTreeDigest(binding.workspaceRoot) : '');
+  const explicitTreeDigest = asStr(args.candidateTreeDigest); // W106：摘要按 oracle 重算（Go/Rust 构建产物会让起点摘要误判 MUTATED）；显式传入优先
   const minCov = typeof args.minCoverage === 'number' && Number.isFinite(args.minCoverage) ? args.minCoverage : args.enforceCoverage === true ? 0.8 : null;
   const inactiveReqs = new Set(rc.requirements.filter((r) => r.status !== 'active').map((r) => r.reqId));
   const pendingReqs = new Set(rc.units.filter((u) => u.unitId !== unit.unitId && u.status !== 'done' && u.status !== 'retired' && (u.kind === 'task' || u.isSketch)).flatMap((u) => u.reqIds).filter((id) => !inactiveReqs.has(id)));
@@ -351,7 +348,7 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
     const activeClosureHashes = draftSet ? { ...filterClosureForProd(computeTestClosureHashes(binding.workspaceRoot, [...draftSet]), [...draftSet], prodGlobs), ...Object.fromEntries(Object.entries(meta.lockedClosureHashes).filter(([k]) => !draftSet.has(normalizePosixPath(k)))) } : meta.lockedClosureHashes;
     mem.oracleMeta.set(key, meta);
     const oracleCwd = meta.cwd ?? (baseVerifiers.length === 0 ? inferOracleCwd(binding.workspaceRoot, o.argv, meta.lockedTestPaths) : undefined);
-    const input: InPlaceOracleInput = { repoRoot: binding.workspaceRoot, ...(oracleCwd ? { cwd: oracleCwd } : {}), oracleId: o.oracleId, kind: o.kind, argv: o.argv, timeoutTier: meta.timeoutTier, lockedClosureHashes: activeClosureHashes, candidateTreeDigest };
+    const input: InPlaceOracleInput = { repoRoot: binding.workspaceRoot, ...(oracleCwd ? { cwd: oracleCwd } : {}), oracleId: o.oracleId, kind: o.kind, argv: o.argv, timeoutTier: meta.timeoutTier, lockedClosureHashes: activeClosureHashes, candidateTreeDigest: explicitTreeDigest || (isGitRepo ? await computeGitTreeDigest(binding.workspaceRoot) : '') };
     let receipt = baseVerifiers.length > 0 ? await baseVerifiers[0]!.verify(input) : await runOracleInPlace(input), chainFailed = false;
     for (let i = 1; i < baseVerifiers.length && receipt.ok; i += 1) receipt = mergeReceipts(receipt, await baseVerifiers[i]!.verify(input));
     for (let i = 0; i < chainVerifiers.length && receipt.ok; i += 1) { receipt = mergeReceipts(receipt, await chainVerifiers[i]!.verify(input)); if (!receipt.ok) chainFailed = true; }

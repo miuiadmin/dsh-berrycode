@@ -74,12 +74,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
       if (!entry || !store) return;
       try {
         let base = usageBaselines.get(runId);
-        if (!base) {
-          const cur = store.runInShortTx((tx) => tx.getRun(runId));
-          if (!cur) return;
-          base = { tokens: cur.spentTokens, usd: cur.spentUsd };
-          usageBaselines.set(runId, base);
-        }
+        if (!base) { const cur = store.runInShortTx((tx) => tx.getRun(runId)); if (!cur) return; base = { tokens: cur.spentTokens, usd: cur.spentUsd }; usageBaselines.set(runId, base); }
         const spentTokens = base.tokens + totals.totalTokens;
         const spentUsd = base.usd + (totals.costUsd ?? 0);
         store.updateRunFields(runId, { spentTokens, spentUsd });
@@ -135,8 +130,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
       },
       dispatchR2Subagent: async ({ runId, unitId, touchedPaths, failureSummary, agent }) => {
         const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
-        const binding = entry?.[1];
-        const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
+        const binding = entry?.[1], store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
         const prewarmer = binding && store ? new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot }) : undefined;
         const parentAgent = agent ?? (entry ? resolveAgent(undefined, entry[0]) : undefined);
         const safeUnit = unitId.replace(/[^\w.:-]/g, '').slice(0, 120);
@@ -144,14 +138,12 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         return { dispatched: res.activation !== undefined, selection: res.route.selection };
       },
       onSliceRefined: (runId) => {
-        const binding = [...state.sessionToRun.values()].find((b) => b.runId === runId);
-        const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
+        const binding = [...state.sessionToRun.values()].find((b) => b.runId === runId), store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
         if (binding && store) state.reuseCatalogs.set(runId, new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot }).compileSliceReuseCatalog(runId));
       },
       onAmended: async ({ runId, workspaceRoot, affectedSlices, agent }) => {
         const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
-        const agentSid = dshAgentSessionId(agent);
-        const rootSession = entry?.[0] ?? (agentSid ? state.resolveRootSession(agentSid) : undefined);
+        const agentSid = dshAgentSessionId(agent), rootSession = entry?.[0] ?? (agentSid ? state.resolveRootSession(agentSid) : undefined);
         const resolved = agent ?? (rootSession ? resolveAgent(undefined, rootSession) : undefined);
         const sub = probeSubagentsService(ctx, resolved);
         let cancelledSubagents = 0;
@@ -179,8 +171,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
           for (const k of descKeys) if (state.childToRootSession.has(k) && state.resolveRootSession(k) !== rootSession) state.childToRootSession.set(k, rootSession);
         }
         const catalog = state.reuseCatalogs.get(runId);
-        const a3 = (entry?.[1].tier ?? 0) >= 3
-          ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'amendment', affectedSlices, ...(resolved ? { agent: resolved } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
+        const a3 = (entry?.[1].tier ?? 0) >= 3 ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'amendment', affectedSlices, ...(resolved ? { agent: resolved } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
           : undefined;
         if (rootSession) emitProj(rootSession);
         if (a3 && !a3.ok) return { ok: false, cancelledSubagents, a3Verdict: a3.verdict, errorCode: a3.errorCode, detail: a3.detail };
@@ -210,12 +201,10 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         return res.ok ? `评估完成 (${res.verdict})` : `评估未通过 (${res.errorCode ?? 'FAILED'}): ${res.detail ?? ''}`;
       },
       onReview: async ({ runId, workspaceRoot }) => {
-        const isGit = existsSync(join(workspaceRoot, '.git'));
-        const dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
+        const isGit = existsSync(join(workspaceRoot, '.git')), dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
         const diffText = isGit ? await buildHostGitDiff(workspaceRoot, dirty) : '';
         const changedPaths = dirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG').map((d) => d.path);
-        const dg = runDiffGuard({ repoRoot: workspaceRoot, changedPaths, diffText });
-        const na = await runNativeAnalyzers(workspaceRoot, changedPaths);
+        const dg = runDiffGuard({ repoRoot: workspaceRoot, changedPaths, diffText }), na = await runNativeAnalyzers(workspaceRoot, changedPaths);
         const findings = [
           ...dg.findings.map((f) => ({ source: 'diff-guard', ruleId: f.ruleId, severity: f.severity, path: f.path, ...(f.line !== undefined ? { line: f.line } : {}), message: f.message })),
           ...na.findings.map((f) => ({ source: f.analyzer, severity: f.severity, path: f.path, ...(f.line !== undefined ? { line: f.line } : {}), message: f.message })),
@@ -239,8 +228,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
         if (plan?.degraded) return JSON.stringify({ degraded: true, error: 'INFRA_UNHEALTHY: crash snapshot failed; refusing to resume with unrecovered dirty state. Retry after clearing the git lock or opt into manual recovery.', briefing: plan.briefing });
         if (!state.reuseCatalogs.has(runId) && store) { const c = new ContextPrewarmerEngine({ store, workspaceRoot }).compileSliceReuseCatalog(runId); if (c) state.reuseCatalogs.set(runId, c); }
         const resolved = resolveAgent(agent, sessionId), catalog = state.reuseCatalogs.get(runId);
-        const a4 = snap?.run && snap.run.tier >= 3
-          ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'recovery', ...(resolved ? { agent: resolved } : {}), ...(plan ? { recoveryDrift: plan.restoredPaths.length > 0 } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
+        const a4 = snap?.run && snap.run.tier >= 3 ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'recovery', ...(resolved ? { agent: resolved } : {}), ...(plan ? { recoveryDrift: plan.restoredPaths.length > 0 } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
           : null;
         emitProj(sessionId);
         return JSON.stringify({ briefing: plan?.briefing ?? null, ...(plan?.deletedPaths ? { deletedPaths: plan.deletedPaths } : {}), ...(a4 ? { assessment: { ok: a4.ok, verdict: a4.verdict, mode: a4.mode, ...(a4.ok ? {} : { errorCode: a4.errorCode }) } } : {}) });
@@ -254,8 +242,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
       onExport: async ({ runId, workspaceRoot, format }) => {
         const store = state.stores.get(workspaceRoot);
         if (!store) return '无活跃存储实例';
-        const dshHome = config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
-        const out = exportFlightReport({ store, runId, exportDir: join(dshHome, 'berrycode', 'exports'), ...(format === 'curia' ? { writeCuriaDir: join(workspaceRoot, '.agents') } : {}) });
+        const dshHome = config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh'), out = exportFlightReport({ store, runId, exportDir: join(dshHome, 'berrycode', 'exports'), ...(format === 'curia' ? { writeCuriaDir: join(workspaceRoot, '.agents') } : {}) });
         return format === 'curia' ? (out.curiaReportPath ?? out.mdPath) : format === 'json' ? out.jsonPath : out.mdPath;
       },
     }),

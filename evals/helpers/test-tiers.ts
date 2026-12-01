@@ -15,10 +15,16 @@
  * "full suite" baseline (measured as all test files on disk minus the single
  * ablation file).
  *
- * `HEAVY_TEST_FILES` is measured, not guessed: each entry was measured at
- * roughly 10 seconds or more of test time in the Wave 104 full-suite run with
- * 2 forks. The trailing `~Ns` comments are the measurement, not a budget;
- * re-measure and update both list and comments when a file moves.
+ * `HEAVY_TEST_FILES` is measured, not guessed. Two classes belong here:
+ * 1. measured slow files (Wave 105 baseline, re-measured in Wave 106 with
+ *    2 forks on the reference host);
+ * 2. real end-to-end demos, long scenario/integration suites and
+ *    release-readiness suites whose runtime belongs on the release loop, not
+ *    the edit loop.
+ * The trailing `~Ns` comments are the fast-tier measurement, not a budget;
+ * re-measure and update both list and comments when a file moves. A suite is
+ * only eligible for class 2 when it carries no security invariant, or when
+ * that invariant has a named fast-tier owner left behind (see comments).
  *
  * Curia rule 1: the count is derived from this list and from disk, never
  * hand-copied into a second place. `evals/test-tier-integrity.test.ts` guards
@@ -41,8 +47,10 @@ export const ABLATION_TEST_DIR = 'evals/ablation-suite';
 /**
  * Slow test files, repo-relative, ordered by measured descending cost.
  *
- * Baseline: Wave 104 full-suite measurement with 2 forks. Anything at roughly
- * 10s or more of test time belongs here; everything else stays in fast.
+ * Wave 106 re-measurement (2 forks, quiet host): the 22 Wave-105 entries plus
+ * the non-security E2E/demo/release suites below. Security-critical suites stay
+ * in fast; where an E2E suite also touches a security boundary, the comment
+ * names the surviving fast-tier owner of that invariant.
  */
 export const HEAVY_TEST_FILES: readonly string[] = [
   'evals/planetary-space-ground-100k-scale-demo.test.ts', // ~160s
@@ -68,6 +76,40 @@ export const HEAVY_TEST_FILES: readonly string[] = [
   'evals/edtech-lms-monorepo-i18n-demo.test.ts', // ~10s
   'evals/wave77-audit-and-demo28-30-regression.test.ts', // ~10s
   'evals/wave85-audit-and-demo52-54-regression.test.ts', // ~10s
+  'evals/dogfood-self-hosting.test.ts', // ~8.5s; R4 locked-test rollback still owned by selftest.test.ts (fast)
+  'evals/t3-multi-slice-vitest-real-world.test.ts', // ~8.0s; closure lock owned by judge-oracle-edge-cases #3, firewall by firewall*.test.ts
+  // SECURITY-JUSTIFICATION: ultracode-e2e.test.ts is a lifecycle/endurance E2E over built bundles; the security invariants (R1/R2/R4, firewall, lease, sentinel) are owned by packages/engines/tests/selftest.test.ts, packages/core/tests/firewall.test.ts and evals/wave102-trust-p2.test.ts, all fast.
+  'packages/dsh-host/tests/ultracode-e2e.test.ts', // ~7.2s
+  'evals/breakers-demo.test.ts', // ~6.0s; no security invariant
+  'evals/monorepo-scale-50tasks.test.ts', // ~4.6s; no security invariant
+  'evals/config-matrix-and-ablation-mode.test.ts', // ~4.4s; firewall re-enable owned by core/firewall.test.ts + firewall-post-exec.test.ts
+  'evals/context-economics-and-caps.test.ts', // ~4.1s; resource caps only
+  'evals/end-to-end-release-artifact-smoke.test.ts', // ~4.0s; binary purity owned by cli.test.ts (zero static node:sqlite)
+  'evals/polyglot-demo.test.ts', // ~3.9s; demo only
+  'evals/nested-worktree-bisect-demo.test.ts', // ~3.6s; demo only
+  'evals/amend-flaky-demo.test.ts', // ~3.6s; demo only
+  'evals/dsh-live-host.test.ts', // ~3.5s; DSH host contract smoke, no security invariant
+  'evals/cross-unit-integration-oracle.test.ts', // ~3.5s; deferred-oracle integration only
+  'evals/monorepo-demo.test.ts', // ~3.4s; demo only
+  'evals/dsh-live-slash-and-health-gate.test.ts', // ~3.2s; live slash/health-gate smoke
+  'evals/cli-standalone-pack.test.ts', // ~3.1s; packaging E2E
+  'evals/marketplace-and-release-contract.test.ts', // ~2.9s; release metadata/allowlist contract
+  'evals/concurrent-multi-session-and-hmr.test.ts', // ~2.7s; concurrency/lifecycle, no security invariant
+  'evals/full-release-smoke.test.ts', // ~2.5s; hidden-ref isolation owned by forensics.test.ts + cli-host-crash-recovery-interop.test.ts
+  'evals/operator-cli-e2e.test.ts', // ~2.5s; operator CLI E2E
+  // SECURITY-JUSTIFICATION: bundle-and-host.test.ts is a packaging/host-wiring contract over built bundles; security invariants (R1/R2/R4, firewall, lease) are owned by selftest.test.ts, core/firewall.test.ts and wave102-trust-p2.test.ts, all fast.
+  'packages/dsh-host/tests/bundle-and-host.test.ts', // ~2.4s
+  'evals/concurrent-build-and-pack-stress.test.ts', // ~2.2s; build/pack concurrency
+  'evals/casefold-unicode-normalization-demo.test.ts', // ~2.1s; demo only
+  'evals/extensions-demo.test.ts', // ~1.9s; demo only
+  'evals/subagent-demo.test.ts', // ~1.7s; demo only
+  'evals/demo-script.test.ts', // ~1.5s; developer demo
+  'evals/t0-to-t3-demo.test.ts', // ~1.5s; lifecycle demo
+  'evals/storage-demo.test.ts', // ~1.4s; demo only
+  'evals/v011-dsh-runtime-compat.test.ts', // ~1.3s; DSH runtime compat matrix
+  'evals/crash-demo.test.ts', // ~1.1s; crash-recovery demo
+  'evals/fuzz-dock-demo.test.ts', // ~0.5s; demo only
+  'evals/demo-eval-marker-parity.test.ts', // ~0.4s; demo/eval marker parity
 ];
 
 /** `include` patterns for the full suite (unchanged from Wave 104). */

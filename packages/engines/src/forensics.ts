@@ -56,8 +56,7 @@ const parseLsTree = (out: string): [string, string][] => out.split('\0').filter(
 /** 清理 `.git/*.lock`（及 `.git/refs/**.lock`）的三分契约：带 pid 且属主已死 → 立即清；无主（0 字节 / 无 pid）→ 仅 mtime 年龄 ≥ `STALE_LOCK_AGE_MS` 才清（绝不探 PID 0）；活 PID 与未过龄无主 → 保留。 */
 export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) => boolean): readonly string[] {
   const realRoot = fs.existsSync(repoRoot) ? fs.realpathSync(path.resolve(repoRoot)) : path.resolve(repoRoot);
-  const gitDir = resolveGitDir(realRoot);
-  if (!gitDir) return [];
+  const gitDir = resolveGitDir(realRoot); if (!gitDir) return [];
   const checkPid = isPidAlive ?? probePidAlive, locks: string[] = [], cleared: string[] = [];
   const scan = (dir: string, rec: boolean): void => {
     try { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const f = path.join(dir, e.name); if (e.isFile() && e.name.endsWith('.lock')) locks.push(f); else if (rec && e.isDirectory()) scan(f, true); } } catch { /* ignore */ }

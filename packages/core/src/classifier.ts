@@ -19,9 +19,7 @@ export function classifyTier(signal: TierSignal): RunTier {
   if (signal.hasActiveRun) return signal.activeRunTier ?? (signal.intent === 'ultracode' ? 3 : 2);
   if (signal.intent === 'ultracode') return 3;
   if (signal.intent === 'feature') return 2;
-  if (signal.intent === 'local_edit') {
-    return signal.crossModule || signal.touchedFiles > 3 ? 2 : 1;
-  }
+  if (signal.intent === 'local_edit') return signal.crossModule || signal.touchedFiles > 3 ? 2 : 1;
   return 0;
 }
 
@@ -42,10 +40,8 @@ function utf8Length(text: string): number {
     const code = text.charCodeAt(i);
     if (code < 0x80) bytes += 1;
     else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) {
-      bytes += 4;
-      i += 1;
-    } else bytes += 3;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) { bytes += 4; i += 1; }
+    else bytes += 3;
   }
   return bytes;
 }
@@ -55,13 +51,11 @@ export function capsuleBytes(text: string): number { return utf8Length(text); }
 /** 按 UTF-8 字节上限截断，不切开代理对。 */
 export function truncateUtf8(text: string, maxBytes: number): string {
   if (utf8Length(text) <= maxBytes) return text;
-  let bytes = 0;
-  let out = '';
+  let bytes = 0, out = '';
   for (const char of text) {
     const size = utf8Length(char);
     if (bytes + size > maxBytes) break;
-    bytes += size;
-    out += char;
+    bytes += size; out += char;
   }
   return out;
 }
@@ -71,8 +65,7 @@ export function truncateUtf8(text: string, maxBytes: number): string {
  */
 export function compileCapsule(input: CapsuleInput, options: CapsuleOptions = {}): string {
   if (input.tier <= 1) return '';
-  const verbose = options.verbose === true;
-  const limit = verbose ? CAPSULE_VERBOSE_BYTE_LIMIT : CAPSULE_BYTE_LIMIT;
+  const verbose = options.verbose === true, limit = verbose ? CAPSULE_VERBOSE_BYTE_LIMIT : CAPSULE_BYTE_LIMIT;
   const unit = input.activeUnitId ?? '-';
   const head =
     `[BERRY T${input.tier}|${input.state}|r${input.objectiveRevision}|e${input.workspaceTreeEpoch}` +

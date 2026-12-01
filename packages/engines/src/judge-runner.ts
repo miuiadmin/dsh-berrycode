@@ -287,8 +287,7 @@ export function allocateEphemeralPort(): Promise<number> { return new Promise((r
 function killGroup(pid: number | undefined): void { if (pid && pid > 0) for (const t of [-pid, pid]) { try { process.kill(t, 'SIGKILL'); } catch { /* ESRCH */ } } }
 /** 以 detached: true 启动子进程并在超时/取消/退出时按 -pgid 强杀整组孤儿进程。 */
 export function spawnWithGroupKill(argv: readonly string[], opts: SpawnGroupOptions): Promise<SpawnGroupResult> {
-  const start = Date.now();
-  if (opts.signal?.aborted) return Promise.resolve({ exitCode: null, signal: null, stdout: '', stderr: '', timedOut: false, aborted: true, durationMs: 0, pid: undefined });
+  const start = Date.now(); if (opts.signal?.aborted) return Promise.resolve({ exitCode: null, signal: null, stdout: '', stderr: '', timedOut: false, aborted: true, durationMs: 0, pid: undefined });
   return new Promise((res) => {
     const child = spawn(argv[0] as string, argv.slice(1), { cwd: opts.cwd, env: opts.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = ''; let stderr = ''; let timedOut = false; let aborted = false; let settled = false;
@@ -314,8 +313,7 @@ export function spawnWithGroupKill(argv: readonly string[], opts: SpawnGroupOpti
 }
 /** 统一 LCOV 解析器：提取命中源码相对路径与行覆盖率。 */
 export function parseLcovCoverage(lcovText: string, repoRoot: string): CoverageSummary {
-  const absRoot = safeReal(repoRoot); const covered = new Set<string>();
-  let cur: string | null = null; let rF = 0; let rH = 0; let sawDa = false; let tF = 0; let tH = 0;
+  const absRoot = safeReal(repoRoot); const covered = new Set<string>(); let cur: string | null = null; let rF = 0; let rH = 0; let sawDa = false; let tF = 0; let tH = 0;
   const flush = (): void => { if (cur && !cur.startsWith('node_modules/') && !cur.startsWith('..')) { tF += rF; tH += rH; if (rH > 0) covered.add(cur); } cur = null; rF = 0; rH = 0; sawDa = false; };
   for (const raw of lcovText.split(/\r?\n/)) {
     const line = raw.trim(); if (line.startsWith('SF:')) {
@@ -384,8 +382,7 @@ function resolveBuildArgv(repoRoot: string): readonly string[] | null {
 }
 /** Rung 3/4 主入口：实现 VerificationPort['runOracleInPlace']。 */
 export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSignal?: RunOracleOptions | CancelSignal): Promise<OracleExecutionReceipt> {
-  const start = Date.now();
-  const opts: RunOracleOptions = isCancelSignal(optionsOrSignal) ? { signal: optionsOrSignal } : (optionsOrSignal ?? {});
+  const start = Date.now(); const opts: RunOracleOptions = isCancelSignal(optionsOrSignal) ? { signal: optionsOrSignal } : (optionsOrSignal ?? {});
   const mk = (ok: boolean, summary: string, exitCode: number | null = null, c: MachineReportCounts = { passed: 0, failed: 0, skipped: 0 }, cov: CoverageSummary = { coveredPaths: [], lineRate: null }, errorCode?: BerryErrorCode, failureCategory?: FailureCategory): OracleExecutionReceipt => ({
     oracleId: input.oracleId, ok, exitCode, durationMs: Date.now() - start, passedCount: c.passed, failedCount: c.failed, skippedCount: c.skipped, coveredPaths: cov.coveredPaths, v8DiffCoverage: cov.lineRate, summary,
     ...(errorCode ? { errorCode } : {}), ...(failureCategory ? { failureCategory } : {}),
@@ -403,8 +400,7 @@ export async function runOracleInPlace(input: InPlaceOracleInput, optionsOrSigna
   const digestFn = opts.computeTreeDigest ?? computeWorktreeDigest;
   let beforeDigest = await digestFn(input.repoRoot);
   if (input.candidateTreeDigest && beforeDigest !== input.candidateTreeDigest) return mk(false, 'Candidate tree digest mismatch before verification', null, undefined, undefined, 'WORKSPACE_MUTATED_DURING_VERIFY');
-  const timeoutMs = opts.timeoutMs ?? TIMEOUT_TIER_MS[input.timeoutTier];
-  const buildArgv = opts.runBuildBeforeTest ? resolveBuildArgv(runCwd) : null;
+  const timeoutMs = opts.timeoutMs ?? TIMEOUT_TIER_MS[input.timeoutTier], buildArgv = opts.runBuildBeforeTest ? resolveBuildArgv(runCwd) : null;
   let buildVerified = false;
   if (buildArgv) {
     const preSrc = !opts.computeTreeDigest && existsSync(join(absRoot, '.git')) ? await computeWorktreeDigest(input.repoRoot, true) : null;

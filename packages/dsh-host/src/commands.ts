@@ -40,10 +40,8 @@ function parseUltracodeArgs(raw: string): ParsedBerryCommand {
   let budgetUsd: number | null = null, hours: number | null = null;
   const rest: string[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i]!;
-    if (tok === '--budget' || tok.startsWith('--budget=') || tok === '--hours' || tok.startsWith('--hours=')) {
-      const isBudget = tok.startsWith('--budget');
-      const flag = isBudget ? '--budget' : '--hours';
+    const tok = tokens[i]!; if (tok === '--budget' || tok.startsWith('--budget=') || tok === '--hours' || tok.startsWith('--hours=')) {
+      const isBudget = tok.startsWith('--budget'), flag = isBudget ? '--budget' : '--hours';
       const val = tok === flag ? tokens[++i] : tok.slice(flag.length + 1), n = Number(val); if (!val || !Number.isFinite(n) || n <= 0) return { kind: 'invalid', detail: `Invalid ${flag} value; expected positive number` };
       if (isBudget) budgetUsd = n; else hours = n;
     } else rest.push(tok);
@@ -58,8 +56,7 @@ export function parseBerryCommand(input: string): ParsedBerryCommand {
   const berry = /^\/berry(?:\s+([\s\S]*))?$/i.exec(trimmed);
   const body = (berry ? (berry[1] ?? '') : trimmed).trim();
   if (!body) return { kind: 'help' };
-  const sp = body.search(/\s/);
-  const head = (sp === -1 ? body : body.slice(0, sp)).toLowerCase(), tail = sp === -1 ? '' : body.slice(sp + 1).trim();
+  const sp = body.search(/\s/), head = (sp === -1 ? body : body.slice(0, sp)).toLowerCase(), tail = sp === -1 ? '' : body.slice(sp + 1).trim();
   switch (head) {
     case 'ultracode': case 'marathon': return parseUltracodeArgs(tail);
     case 'amend': return { kind: 'amend', note: tail };
@@ -86,12 +83,10 @@ async function getStore(ws: string, state: BerrycodeRuntimeState, config: DshPlu
 }
 function applyFsmTransition(store: SqliteStateStore, runId: string, ev: RunEvent, cleanWorkspace = true, meta: Record<string, unknown> = {}): TransitionResult {
   return store.runInShortTx((tx) => {
-    const run = tx.getRun(runId);
-    if (!run) return { ok: false, code: 'INVALID_TRANSITION', reason: `Run ${runId} not found` };
+    const run = tx.getRun(runId); if (!run) return { ok: false, code: 'INVALID_TRANSITION', reason: `Run ${runId} not found` };
     const snap = buildRunSnapshot(run, tx.listRequirements(runId), tx.listUnits(runId), tx.listOracles(runId), { cleanWorkspace, invariantEvidence: { attestationOk: run.tier < 3 } });
     const res = transitionRun(snap, ev); if (res.ok) {
-      tx.updateRunState(runId, res.to, res.outcome);
-      tx.appendEvent(runId, 'transition', JSON.stringify({ event: res.event, from: res.from, to: res.to, ...(res.outcome ? { outcome: res.outcome } : {}), ...meta }));
+      tx.updateRunState(runId, res.to, res.outcome); tx.appendEvent(runId, 'transition', JSON.stringify({ event: res.event, from: res.from, to: res.to, ...(res.outcome ? { outcome: res.outcome } : {}), ...meta }));
     }
     return res; }); }
 
@@ -219,8 +214,7 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     return { ok: true, text: `Human debt-retire token issued for ${parsed.noteId}. berry_recall(action='retire_debt') is now authorized once.` };
   }
   if (parsed.kind === 'pause' || parsed.kind === 'cancel' || parsed.kind === 'abort') {
-    let clean = true;
-    if (parsed.kind === 'cancel') { try { clean = (await listDirtyPaths(ws)).every((d) => d.status === '!'); } catch { clean = true; } }
+    let clean = true; if (parsed.kind === 'cancel') { try { clean = (await listDirtyPaths(ws)).every((d) => d.status === '!'); } catch { clean = true; } }
     const ev: RunEvent = parsed.kind === 'pause' ? pauseEventFor(run.state, 'HUMAN_PAUSE') : { type: parsed.kind };
     const tr = applyFsmTransition(store, run.runId, ev, clean, parsed.kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {});
     if (!tr.ok) return fail(tr.code, tr.reason);
