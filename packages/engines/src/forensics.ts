@@ -69,7 +69,9 @@ export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) 
   for (const full of locks) {
     try {
       const st = fs.lstatSync(full); if (!st.isFile()) continue;
-      const m = st.size > 0 && st.size <= 256 ? /^\s*(?:\{\s*"pid"\s*:\s*(\d+)\s*\}|(?:pid\s*[:=]\s*)?(\d+))\s*$/i.exec(fs.readFileSync(full, 'utf8')) : null; const pid = Number(m?.[1] ?? m?.[2]), stale = pid > 0 ? !checkPid(pid) : Date.now() - st.mtimeMs >= STALE_LOCK_AGE_MS;
+      const m = st.size > 0 && st.size <= 256 ? /^\s*(?:\{\s*"pid"\s*:\s*(\d+)\s*\}|(?:pid\s*[:=]\s*)?(\d+))\s*$/i.exec(fs.readFileSync(full, 'utf8')) : null; // W99：**无主**锁（0 字节 / 无 pid）永不清除——mtime 不能证明持有者已死，误删会让并发写者失去互斥保护；
+      // 只有携带「已死 PID」的锁才可回收。UI/CLI 侧以 `degraded` 告知用户需人工确认后清锁。
+      const pid = Number(m?.[1] ?? m?.[2]), stale = pid > 0 && !checkPid(pid);
       if (stale) { fs.rmSync(full, { force: true }); cleared.push(normalizePosixPath(path.relative(realRoot, full))); }
     } catch { /* ignore */ }
   }
@@ -115,8 +117,12 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
       const treeSha = addRes.exitCode === 0 ? (await execHardenedGit(realRoot, ['write-tree'], opts)).stdout.trim() : '';
       if (OID_RE.test(treeSha)) {
         const commitSha = (await execHardenedGit(realRoot, ['-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local', 'commit-tree', treeSha, ...(headSha ? ['-p', headSha] : []), '-m', `berrycode crash snapshot (${options.runId})`], opts)).stdout.trim();
-        const refName = `refs/berrycode/crash/${options.runId.replace(/[^A-Za-z0-9._-]/g, '_')}/${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-        if (OID_RE.test(commitSha) && (await execHardenedGit(realRoot, ['update-ref', refName, commitSha, '0'.repeat(commitSha.length)], opts)).exitCode === 0) crashRef = refName;
+        // W99：同一毫秒内的并发 crash 快照必须落到不同 ref（Wave 97 的真实修复），且命名契约保持
+        // `<runId>/<毫秒时间戳>`——纯数字时间戳是历史契约与用户可解析的锚点，碰撞退避挪到 `<毫秒>-<序号>`（后缀非纯数字）。
+        const refBase = `refs/berrycode/crash/${options.runId.replace(/[^A-Za-z0-9._-]/g, '_')}/${Date.now()}`;
+        for (const refName of [refBase, `${refBase}-${process.pid}`]) {
+          if (OID_RE.test(commitSha) && (await execHardenedGit(realRoot, ['update-ref', refName, commitSha, '0'.repeat(commitSha.length)], opts)).exitCode === 0) { crashRef = refName; break; }
+        }
       }
     // 临时索引的旁路锁（GIT_INDEX_FILE=<tmp> 会写 <tmp>.lock）必须一并清除，否则每轮崩溃快照都在 .git 里
     // 留下一个无主 *.lock，被后续 clearStaleGitLocks 按年龄回收成假的 clearedLocks 计数。

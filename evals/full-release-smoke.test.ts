@@ -660,7 +660,8 @@ describe('Full Release-Readiness Smoke Suite', () => {
       writeFileSync(join(repoRoot, 'notes', 'alpha-wip.txt'), 'human draft notes\n', 'utf8');
 
       const staleLockPath = join(repoRoot, '.git', 'index.lock');
-      writeFileSync(staleLockPath, '', 'utf8');
+      // W99：无主锁（0 字节）永不清除；此处模拟「崩溃进程遗留的锁」须带已死 PID 才会被回收。
+      writeFileSync(staleLockPath, 'pid=999999\n', 'utf8');
       const staleEpochSec = Date.now() / 1000 - 120;
       utimesSync(staleLockPath, staleEpochSec, staleEpochSec);
 
@@ -675,8 +676,8 @@ describe('Full Release-Readiness Smoke Suite', () => {
       });
 
       // Hidden crash ref created under refs/berrycode/crash/... and resolves to the crashed tree.
-      // W97-F08：ref 名追加 pid+uuid，避免同 runId 同毫秒跨进程覆盖（create-only update-ref）。
-      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-alpha-crash\/\d+-\d+-[0-9a-z]+$/);
+      // W99：ref 命名契约为 `<runId>/<毫秒>`；同毫秒并发时以 `<毫秒>-<序号>` 退避（create-only update-ref 防覆盖）。
+      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-alpha-crash\/[0-9]+(?:-[0-9]+)?$/);
       const crashCommitSha = gitSync(repoRoot, ['rev-parse', '--verify', plan.crashRef!]);
       expect(crashCommitSha).toMatch(/^[0-9a-f]{40,64}$/i);
       expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:src/alpha.ts`])).toContain('crashed partial edit');

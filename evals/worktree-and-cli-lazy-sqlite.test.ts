@@ -430,7 +430,7 @@ describe('Linked Git Worktree E2E Verification & CLI Lazy SQLite', () => {
       expect(plan.clearedLocks[0]!.endsWith('index.lock')).toBe(true);
 
       // Crash ref snapshotted with full dirty tree before restoration
-      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/wt-crash-01\/\d+-[0-9]+-[a-z0-9]+$/);
+      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/wt-crash-01\/[0-9]+(?:-[0-9]+)?$/);
       const refOid = gitSync(wtDir, ['rev-parse', '--verify', plan.crashRef!]);
       expect(refOid).toMatch(/^[0-9a-f]{40}$/);
       expect(gitSync(wtDir, ['show', `${plan.crashRef!}:src/managed.mjs`])).toContain('crashed-partial-edit');

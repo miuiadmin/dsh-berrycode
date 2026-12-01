@@ -444,7 +444,7 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         expect(existsSync(indexLockPath)).toBe(false);
         expect(plan.clearedLocks).toContain('.git/index.lock');
 
-        expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/dogfood-crash-01\/\d+-[0-9]+-[a-z0-9]+$/);
+        expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/dogfood-crash-01\/[0-9]+(?:-[0-9]+)?$/);
         const crashOid = gitSync(tmpClone, ['rev-parse', '--verify', plan.crashRef!]).trim();
         expect(crashOid).toMatch(/^[0-9a-f]{40}$/);
         expect(gitSync(tmpClone, ['show', `${plan.crashRef!}:${fsmRel}`])).toContain(

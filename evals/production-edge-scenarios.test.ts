@@ -573,7 +573,9 @@ describe('Production edge-case scenarios', () => {
     });
     expect(unbornPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-unborn\//);
     expect(runGit(unbornRepo, ['rev-parse', '--verify', unbornPlan.crashRef!])).toMatch(/^[0-9a-f]{40}$/);
-    expect(unbornPlan.restoredPaths).toEqual(['src/crash-temp.mjs']);
+    // unborn 仓（0 提交）没有 HEAD 可 checkout：管理器必须"删除并记账"而非"恢复"，台账在 deletedPaths。
+    expect(unbornPlan.restoredPaths).toEqual([]);
+    expect(unbornPlan.deletedPaths).toEqual(['src/crash-temp.mjs']);
     expect(unbornPlan.preservedWipPaths).toContain('src/init.mjs');
     expect(existsSync(join(unbornRepo, 'src', 'crash-temp.mjs'))).toBe(false);
     expect(readFileSync(join(unbornRepo, 'src', 'init.mjs'), 'utf8')).toBe(originalInitContent);

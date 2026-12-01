@@ -186,7 +186,7 @@ describe('Wave 97 — crash recovery safety (F-07/F-08/F-09/F-10/F-11)', () => {
     writeFileSync(join(repo, 'src/app.ts'), 'export const app = 2;\n');
     const plan = await recoverCrashNonDestructively({ repoRoot: repo, runId: 'run-idx', state: 'EXECUTING', activeUnitId: null, managedPaths: ['src/app.ts'], preRunWipPaths: [] });
     expect(git(repo, ['diff', '--cached', '--name-only'])).toBe('');
-    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-idx\/\d+-[0-9]+-[a-z0-9]+$/);
+    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-idx\/[0-9]+(?:-[0-9]+)?$/);
   });
   it('defaults WIP to dirty paths OUTSIDE managed (F-09): human WIP preserved, crashed unit partials restored', async () => {
     // 缺省 WIP 不能取「全部脏」：崩溃单元自己的半成品也在入场时脏，那样就永远不会被回滚，恢复形同失效。
@@ -217,9 +217,9 @@ describe('Wave 97 — crash recovery safety (F-07/F-08/F-09/F-10/F-11)', () => {
     expect(destructive.deletedPaths).toContain('src/orphan.ts');
     expect(existsSync(join(repo2, 'src/orphan.ts'))).toBe(false);
   });
-  it('lock staleness is age-gated for ownerless locks and immediate for dead PIDs (F-10)', () => {
-    // 分级契约：带已死 PID 的锁可立即清理；无主锁只有超过年龄阈值才清理（fresh 无主锁绝不清理）；
-    // 活 PID 的锁永不清理。F-07 之后快照走临时索引，不再写真实 index，故按年龄清理的残留风险已大幅收窄。
+  it('lock staleness: dead-PID locks cleared immediately, ownerless locks NEVER cleared (F-10)', () => {
+    // W99 契约：只有「携带已死 PID」的锁可回收；**无主**锁（0 字节 / 无 pid）无论多老都保留——
+    // mtime 不能证明持有者已死，按年龄删锁会让并发写者失去互斥保护，过期无主锁改以 degraded 失败关闭告知人工。
     const repo = initRepo();
     const ownerlessOld = join(repo, '.git', 'index.lock'), ownerlessFresh = join(repo, '.git', 'MERGE_MSG.lock');
     const deadOld = join(repo, '.git', 'HEAD.lock'), live = join(repo, '.git', 'packed-refs.lock');
@@ -230,8 +230,9 @@ describe('Wave 97 — crash recovery safety (F-07/F-08/F-09/F-10/F-11)', () => {
     writeFileSync(live, `pid=${process.pid}\n`); utimesSync(live, old, old);
     const cleared = clearStaleGitLocks(repo, (pid) => pid === process.pid);
     expect(cleared).toContain('.git/HEAD.lock');
-    expect(cleared).toContain('.git/index.lock');
+    expect(cleared).not.toContain('.git/index.lock');
     expect(cleared).not.toContain('.git/MERGE_MSG.lock');
+    expect(existsSync(ownerlessOld)).toBe(true);
     expect(existsSync(ownerlessFresh)).toBe(true);
     expect(existsSync(live)).toBe(true);
   });

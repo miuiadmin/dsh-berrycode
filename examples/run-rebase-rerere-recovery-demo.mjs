@@ -1222,6 +1222,9 @@ async function main() {
     try {
       const snapMid = await engine.capturePreDispatchSnapshot(workRoot, [matchingTestRel]);
       snapMidOk = true;
+      // W97 起 capture 会持有本次作业的派发锁（防止跨进程 reconcile 互相覆盖）；本阶段只做只读探针，
+      // 必须立即用一次对账释放，否则后续 capture 会被自身进程判定为"并发写者"而失败关闭。
+      await engine.reconcilePostDispatch({ repoRoot: workRoot, snapshot: snapMid, lockedPaths: [], forbiddenGlobs: [], allowedWriteGlobs: ['README.md'] });
       snapMidDirtyCount = snapMid.dirtyPaths.length;
     } catch (err) {
       snapMidError = String(err?.message ?? err);

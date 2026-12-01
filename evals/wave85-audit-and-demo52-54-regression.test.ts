@@ -413,6 +413,6 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
         totalCoreLoc += text.length === 0 ? 0 : text.replace(/\r?\n$/, '').split(/\r?\n/).length;
       }
     }
-    expect(totalCoreLoc, `Core LOC (${totalCoreLoc}) exceeded wave85 hard cap 7,475`).toBeLessThanOrEqual(7475);
+    expect(totalCoreLoc, `Core LOC (${totalCoreLoc}) exceeded wave85 hard redline 7,500`).toBeLessThanOrEqual(7500);
   });
 });

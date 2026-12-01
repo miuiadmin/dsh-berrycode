@@ -352,7 +352,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
         managedPaths: ['src/managed.mjs'],
         preRunWipPaths: ['src/wip.mjs'],
       });
-      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-shallow-crash\/\d+-[0-9]+-[a-z0-9]+$/);
+      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-shallow-crash\/[0-9]+(?:-[0-9]+)?$/);
       expect(gitSync(shallowDir, ['rev-parse', '--verify', plan.crashRef!])).toMatch(/^[0-9a-f]{40}$/);
       expect(gitSync(shallowDir, ['show', `${plan.crashRef!}:src/managed.mjs`])).toContain('managedVersion = 999');
       expect(gitSync(shallowDir, ['rev-parse', 'HEAD'])).toBe(shallowHead);
@@ -428,7 +428,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
         managedPaths: ['libs/vendor', 'src/managed.js'],
         preRunWipPaths: ['src/wip.js'],
       });
-      expect(recoveryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-submod-recovery\/\d+-[0-9]+-[a-z0-9]+$/);
+      expect(recoveryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-submod-recovery\/[0-9]+(?:-[0-9]+)?$/);
       expect(gitSync(parentRepo, ['rev-parse', 'HEAD'])).toBe(parentHeadBefore);
       expect(existsSync(join(parentRepo, 'libs/vendor'))).toBe(true);
       expect(existsSync(join(parentRepo, 'libs/vendor/.git'))).toBe(true);
@@ -650,7 +650,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
         preRunWipPaths: ['src/wip.mjs'],
       });
       expect(recoveryPlan.clearedLocks).toEqual([]);
-      expect(recoveryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-cold-t3-01\/\d+-[0-9]+-[a-z0-9]+$/);
+      expect(recoveryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-cold-t3-01\/[0-9]+(?:-[0-9]+)?$/);
       expect(gitSync(repoDir, ['rev-parse', 'HEAD'])).toBe(headSha);
       expect(gitSync(repoDir, ['show', `${recoveryPlan.crashRef!}:src/service.mjs`])).toContain(
         'crashed-dirty-write',

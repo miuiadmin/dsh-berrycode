@@ -46,8 +46,13 @@ export function pauseRunInStore(state: BerrycodeRuntimeState, store: SqliteState
   try {
     store.runInShortTx((tx) => {
       const run = tx.getRun(runId);
-      if (!run || run.state === 'IDLE' || (run.state === 'PAUSED' && reason !== 'CONTROL_PLANE_TAMPERED')) return;
+      // W99：`reason === 'CONTROL_PLANE_TAMPERED'` 时绝不能因为「当前状态是 IDLE」就跳过——攻击者伪造的
+      // IDLE+completed 正是要修复的形态（否则伪造完成会原地保留，用户看到 run 已结束）。
+      if (!run || (run.state === 'IDLE' && reason !== 'CONTROL_PLANE_TAMPERED') || (run.state === 'PAUSED' && reason !== 'CONTROL_PLANE_TAMPERED')) return;
       if (run.state === 'PAUSED') { alreadyPaused = true; return; }
+      // W99：伪造的 IDLE 行不在任何合法 FSM 起点上（`IDLE` 只接受 `start_run`），迁移必然 INVALID_TRANSITION；
+      // 此时按"控制面已被篡改"直接落库为 PAUSED，否则攻击者伪造的文件结束态会原地保留。
+      if (run.state === 'IDLE') { tx.updateRunState(runId, 'PAUSED', null); tx.appendEvent(runId, 'transition', JSON.stringify({ from: 'IDLE', to: 'PAUSED', reason, pauseReason: reason, forgedStateRepaired: true, ...meta })); transitioned = true; return; }
       const ev: RunEvent = run.state === 'SCOPING' ? { type: 'pause_scoping', reason } : run.state === 'VERIFYING' ? { type: 'breaker_or_redline', reason } : { type: 'pause_or_stop', reason };
       const tr = transitionRun(buildRunSnapshot(run, tx.listRequirements(runId), tx.listUnits(runId), tx.listOracles(runId), { invariantEvidence: { attestationOk: false } }), ev);
       if (!tr.ok) return;
@@ -58,7 +63,9 @@ export function pauseRunInStore(state: BerrycodeRuntimeState, store: SqliteState
   } catch (err) {
     if (!bestEffort && !(err instanceof ControlPlaneTamperedError) && (err as { code?: unknown } | null)?.code !== 'CONTROL_PLANE_TAMPERED') return false;
     if (reason === 'CONTROL_PLANE_TAMPERED') state.pauseReasons.set(runId, reason);
-    if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); const changes = Number(db.prepare("UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=? AND state!='IDLE'").run(Date.now(), runId).changes); if (changes === 0) return false; } catch { return false; } finally { db?.close(); } state.pauseReasons.set(runId, reason); return true; }
+    // W99：兜底直写必须能修复「被伪造为 IDLE 的活跃行」——原先的 `AND state!='IDLE'` 让伪造完成原地保留。
+    // 非 TAMPER 的兜底仍只作用于活跃行（不把已自然结束的 run 翻成 PAUSED）。
+    if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); const sql = reason === 'CONTROL_PLANE_TAMPERED' ? "UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=?" : "UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=? AND state!='IDLE'"; const changes = Number(db.prepare(sql).run(Date.now(), runId).changes); if (changes === 0) return false; } catch { return false; } finally { db?.close(); } state.pauseReasons.set(runId, reason); return true; }
     return false;
   }
   if (transitioned || alreadyPaused) state.pauseReasons.set(runId, reason);

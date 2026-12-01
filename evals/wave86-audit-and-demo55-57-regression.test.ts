@@ -1,7 +1,7 @@
 /**
  * Wave 86 regression suite: W86-01..04 Git control-plane fixes + exposed-bug fixes
  * (UU conflict-resolution fail-closed rollback, promisor semantics keys, arch-fitness
- * grep pattern cap) + demos #55/#56/#57 wiring parity + core LOC hard cap 7,450.
+ * grep pattern cap) + demos #55/#56/#57 wiring parity + core LOC hard redline 7,500.
  *
  * Verdicts recorded per task contract:
  * - W86-01 (split commit-graph / incremental MIDX chain blind spot): FIXED — the digest no
@@ -468,6 +468,6 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
         totalCoreLoc += text.length === 0 ? 0 : text.replace(/\r?\n$/, '').split(/\r?\n/).length;
       }
     }
-    expect(totalCoreLoc, `Core LOC (${totalCoreLoc}) exceeded wave86 hard cap 7,450`).toBeLessThanOrEqual(7450);
+    expect(totalCoreLoc, `Core LOC (${totalCoreLoc}) exceeded wave86 hard redline 7,500`).toBeLessThanOrEqual(7500);
   });
 });

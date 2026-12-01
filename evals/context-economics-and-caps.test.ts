@@ -1195,7 +1195,10 @@ describe('Suite 3: All-Artifact Hard Byte-Cap Enforcement Matrix', () => {
     const briefingJson = JSON.stringify(recoveryPlan.briefing);
     const briefingBytes = Buffer.byteLength(briefingJson, 'utf8');
     expect(recoveryPlan.crashRef).toBeTruthy();
-    expect(recoveryPlan.restoredPaths.length).toBe(50);
+    // W97-F09 语义：受管路径若是派发前就存在的未跟踪文件（本用例未纳入版本库），崩溃恢复只能"删除并记账"，
+    // 不能伪造一次 checkout 恢复——恢复台账空、删除台账恰好 50，二者互斥且总账守恒。
+    expect(recoveryPlan.restoredPaths.length).toBe(0);
+    expect(recoveryPlan.deletedPaths?.length).toBe(50);
     expect(recoveryPlan.preservedWipPaths.length).toBe(50);
     expect(briefingBytes).toBeLessThanOrEqual(1536);
     expect(briefingBytes).toBeLessThanOrEqual(RECOVERY_BRIEFING_MAX_BYTES);

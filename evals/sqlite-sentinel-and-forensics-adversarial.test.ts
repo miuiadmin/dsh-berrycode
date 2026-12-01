@@ -429,7 +429,7 @@ describe('2. Live-PID vs Dead-PID Atomic Lease Takeover & Stale .git/index.lock 
     expect(expiredTakeover.leaseExpiresAt).toBe(nowMs + 30_000);
 
     // -------------------------------------------------------------------------
-    // Part B: Fresh ownerless .git/index.lock preserved vs expired lock cleared
+    // Part B: ownerless .git/index.lock always preserved (fresh OR expired); dead-PID locks cleared
     // -------------------------------------------------------------------------
     const indexLockPath = join(repoRoot, '.git', 'index.lock');
     const livePidLockPath = join(repoRoot, '.git', 'packed-refs.lock');
@@ -499,7 +499,8 @@ describe('2. Live-PID vs Dead-PID Atomic Lease Takeover & Stale .git/index.lock 
       },
     });
 
-    // F-10/F-11：ownerless 锁不再按年龄清除；锁在场时恢复失败关闭（degraded），绝不删除受管文件
+    // Wave 97 契约：**无主**（0 字节 / 无 pid）的锁永不按年龄清除——年龄不能证明持有者已死；
+    // 只有携带「已死 PID」的锁才会被回收。此处 ownerless 锁过期后仍须保留，恢复失败关闭（degraded），绝不删除受管文件。
     expect(expiredPlan.clearedLocks).toEqual([]);
     expect(probeAfterExpiry).toEqual([]);
     expect(existsSync(indexLockPath)).toBe(true);
@@ -511,7 +512,7 @@ describe('2. Live-PID vs Dead-PID Atomic Lease Takeover & Stale .git/index.lock 
       repoRoot, runId: 'run-expired-lock-clear-2', state: 'EXECUTING', activeUnitId: 'U-1',
       managedPaths: ['src/service.ts'], preRunWipPaths: ['src/wip.ts'],
     });
-    expect(retryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-expired-lock-clear-2\/\d+-[0-9]+-[a-z0-9]+$/);
+    expect(retryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-expired-lock-clear-2\/[0-9]+(?:-[0-9]+)?$/);
     expect(retryPlan.restoredPaths).toEqual(['src/service.ts']);
     expect(retryPlan.preservedWipPaths).toEqual(['src/wip.ts']);
     expect(readFileSync(join(repoRoot, 'src/service.ts'), 'utf8')).toBe('export const rev = 1;\n');
@@ -636,7 +637,7 @@ describe('3. Adversarial Filenames in recoverCrashNonDestructively', () => {
     expect(plan.restoredPaths).not.toContain('escape-parent/outside-secret.txt');
 
     // D) Crash snapshot captured dirty adversarial files prior to restoration (zero option injection on git add)
-    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-adv-filenames\/\d+-[0-9]+-[a-z0-9]+$/);
+    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-adv-filenames\/[0-9]+(?:-[0-9]+)?$/);
     expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:-leading-dash.txt`])).toBe('crashed-dirty-leading-dash');
     expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:--double-dash.txt`])).toBe('crashed-dirty-double-dash');
     expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:space name.txt`])).toBe('crashed-dirty-space-name');
