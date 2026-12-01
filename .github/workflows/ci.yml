@@ -41,10 +41,12 @@ jobs:
 
       - name: Run unit and integration tests
         env:
-          # 机器自适应性能预算：本仓耗时红线按开发机实测记录，GitHub 2 vCPU runner 需按实测系数放大（只放大不缩小）。
+          # 机器自适应性能预算：本仓耗时红线按开发机实测记录，GitHub runner 需按实测系数放大（只放大不缩小）。
           BERRY_E2E_PERF_BUDGET: '5'
           BERRY_E2E_MACHINE_BUDGET: '10'
-        run: pnpm run test
+        run: |
+          echo "runner cores: $(nproc)"
+          BERRY_TEST_FORKS="$(nproc)" pnpm run test
 
       - name: Run 16-task n=3 ablation suite (4 ship redlines)
         run: pnpm run test:ablation

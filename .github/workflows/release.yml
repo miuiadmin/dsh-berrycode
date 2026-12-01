@@ -14,6 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
@@ -30,11 +31,38 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run full verification suite
+      # Tag 打在已推送到 main 的同一提交上，CI 已经在跑同一套验证。这里复用那次结果，
+      # 不再重复跑全量测试；CI 失败则发版失败；找不到对应 CI run（如手动触发）才自己跑全量。
+      - name: Reuse CI verification for this commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 30); do
+            id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            [ -n "$id" ] && break
+            sleep 10
+          done
+          if [ -z "$id" ]; then
+            echo "No CI run for $GITHUB_SHA; running full verification here."
+            echo "reused=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Waiting for CI run $id on $GITHUB_SHA"
+          gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 > /dev/null
+          echo "CI run $id passed: https://github.com/$GITHUB_REPOSITORY/actions/runs/$id"
+          echo "reused=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run full verification suite (no CI run to reuse)
+        if: steps.ci.outputs.reused != 'true'
         env:
           BERRY_E2E_PERF_BUDGET: '5'
           BERRY_E2E_MACHINE_BUDGET: '10'
-        run: pnpm run verify
+        run: BERRY_TEST_FORKS="$(nproc)" pnpm run verify
+
+      - name: Build release bundles
+        if: steps.ci.outputs.reused == 'true'
+        run: pnpm run build
 
       - name: Run 12-leg CLI selftest
         run: node --no-warnings packages/cli/lib/bin.js selftest

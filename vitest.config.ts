@@ -13,7 +13,8 @@ export default defineConfig({
     retry: 1,
     poolOptions: {
       forks: {
-        maxForks: 2,
+        // 本机常有多个并行 agent 会话，默认 2；CI 由 BERRY_TEST_FORKS 设为 runner 实际核数。
+        maxForks: Math.max(1, Number(process.env.BERRY_TEST_FORKS) || 2),
       },
     },
   },
