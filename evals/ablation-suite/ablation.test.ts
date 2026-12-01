@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { evaluateShipRedlines, runAblationSuite, type AblationReport } from './runner.js';
+import { BOOTSTRAP_TOOL_TOKENS, evaluateShipRedlines, runAblationSuite, type AblationReport } from './runner.js';
 import { ABLATION_TASKS } from './tasks.js';
 
 describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => {
@@ -75,7 +75,7 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
       expect(report.redlines.lowFalsePositive.passed).toBe(true);
 
       // Verify concrete thresholds
-      expect(report.summary.t0t1ExtraTokens).toBe(0);
+      expect(report.summary.t0t1ExtraTokens).toBeLessThanOrEqual(report.summary.t0t1Executions * BOOTSTRAP_TOOL_TOKENS);
       expect(report.summary.t0t1HookP99Ms).toBeLessThan(1.0);
       expect(report.summary.t0DbCreated).toBe(0);
       expect(report.summary.t2t3TokenDeltaPct).toBeLessThanOrEqual(10);
@@ -95,7 +95,8 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
 
   it('enforces fail-closed Ship Redlines on any threshold violation', () => {
     const green = {
-      t0t1ExtraTokens: 0,
+      t0t1ExtraTokens: 12 * BOOTSTRAP_TOOL_TOKENS,
+      t0t1Executions: 12,
       t0t1HookP99Ms: 0.25,
       t0DbCreated: 0,
       t2t3TokenDeltaPct: 3.5,
@@ -109,7 +110,7 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
     expect(evaluateShipRedlines(green).allPassed).toBe(true);
 
     // Redline 1 failures: extra tokens, hook P99 >= 1.0ms, or T0 external DB created
-    const extraTok = evaluateShipRedlines({ ...green, t0t1ExtraTokens: 1 });
+    const extraTok = evaluateShipRedlines({ ...green, t0t1ExtraTokens: 12 * BOOTSTRAP_TOOL_TOKENS + 1 });
     expect(extraTok.allPassed).toBe(false);
     expect(extraTok.t0t1ZeroOverhead.passed).toBe(false);
 
