@@ -2,7 +2,7 @@
 
 Type: standard
 Status: current
-Updated: 2026-12-01
+Updated: 2026-12-02
 Version: 1.2.0
 
 > **版本状态**：`v1.2.0`（经两轮 18-Agent 深度对抗审计与本机 DSH `0.2.2-rc.5` 源码实测收敛定版，唯一权威架构标准）  
@@ -492,7 +492,7 @@ END;
 
 ### 8.1 Monorepo 目录结构（核心生产源码红线 ≤ 7,500 LOC；实测为易变计数，见下方现场命令）
 
-> 实测 LOC 是易变计数，不手抄进标准正文：现场执行 `wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts packages/dsh-host/src/bridges/*.ts`。合计硬红线由 `CORE_LOC_CEIL = 7500`（≤ 7,500）单一常量定义、engines 单包由 `ENGINES_LOC_CEIL = 2950`（≤ 2,950）定义，二者统一来自 [evals/helpers/loc-budget.ts](../evals/helpers/loc-budget.ts)，并由 [evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts) 静态禁止在 `evals/` / `examples/` 手抄上限。示例与回归套件计数亦单源：示例见 [examples/README.md](../examples/README.md)，套件以 `pnpm vitest run` 现场清点。演示标记与 eval 断言的一致性由 [evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts) 静态校验。
+> 实测 LOC 是易变计数，不手抄进标准正文：现场执行 `wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts packages/dsh-host/src/bridges/*.ts`。合计硬红线由 `CORE_LOC_CEIL = 7500`（≤ 7,500）单一常量定义、engines 单包由 `ENGINES_LOC_CEIL = 2950`（≤ 2,950）定义，二者统一来自 [evals/helpers/loc-budget.ts](../evals/helpers/loc-budget.ts)，并由 [evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts) 静态禁止在 `evals/` / `examples/` 手抄上限。示例与回归套件计数亦单源：示例见 [examples/README.md](../examples/README.md)，测试分层与套件清单以 [evals/helpers/test-tiers.ts](../evals/helpers/test-tiers.ts) 为唯一真源、由 `pnpm run test:all` 现场执行（`fast ∪ heavy = 全量` 由 [evals/test-tier-integrity.test.ts](../evals/test-tier-integrity.test.ts) 静态守住），不在此手抄文件数或用例数。演示标记与 eval 断言的一致性由 [evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts) 静态校验。
 >
 > **静态门禁的变异证据**：这些静态门禁都经过注入其所禁止的确切违规、确认确实转红的审计，且各自携带负例夹具以防空洞通过（[evals/assertion-shape-integrity.test.ts](../evals/assertion-shape-integrity.test.ts)、[evals/latency-budget-integrity.test.ts](../evals/latency-budget-integrity.test.ts)、[evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts)、[evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts)、[evals/diff-guard-and-analyzers-adversarial.test.ts](../evals/diff-guard-and-analyzers-adversarial.test.ts)），证明门禁不是只会在绿态下沉默的装饰。
 
@@ -501,7 +501,7 @@ dsh-berrycode/
 ├── LICENSE                             # MIT 开源许可证
 ├── package.json                        # pnpm workspaces
 ├── tsconfig.base.json
-├── .github/workflows/ci.yml            # CI 门禁流水线（build / verify / selftest / check-docs）
+├── .github/workflows/ci.yml            # CI 门禁流水线（check-docs / build / fast 与 heavy 两个 job 并行 / selftest）
 ├── docs/                               # Curia 现行标准根
 │   ├── ARCHITECTURE.md                 # 本架构白皮书（Type: standard, v1.2.0）
 │   └── ULTRACODE_SPEC.md               # UltraCode 协议唯一标准（Type: standard, v1.2.0）
@@ -530,3 +530,17 @@ dsh-berrycode/
 | **M1：最小闭环引擎 + DSH MVP（T0–T2）** | ~3,550 LOC<br>(M1a 2,400 + M1b 1,150) | `engines` 底座（仓外 SQLite + RAM 哨兵 + 迁移器、O(dirty) 对账 + `execHardenedGit`、传递测试闭包原地验证 + 机器报告 0 用例必红 + V8/LCOV + Flaky 2 探针、扩展 `diff-guard`、`native-analyzers`、`selftest` 12 腿）+ `dsh-host` MVP（自包含打包、Preset 动态探测、`skillCtx.plugin`、2 工具锁存、`tools/execute` 无条件对账、PTY/MCP 管控、`tokenMeter`、HMR） | 本机 DSH `0.2.2-rc.5` 隔离 Profile 实测：T0/T1 严格 0 B / P99 < 1.0ms；实拦仓外 DB 篡改、`bash` 抛错逃逸、硬链接穿透、0 用例假绿与 `update_goal(complete)` 绕过；12 腿 `selftest` 全绿 |
 | **M2：UltraCode T3 引擎 + 极简 Dock** | ~1,300 LOC<br>(engines 550 + host 500 + client 250) | `forensics`（无损崩溃恢复 + 脱敏 `RecoveryBriefing`）+ `context-prewarmer`（L1 Living Reuse Catalog + 子代理预热包）+ `flight-exporter`（仓外战报 + `--curia`）+ `workflow-templates` & `workflow-assess-gate`（宿主直调 `workflowEngine.start()` + 四重物理证明 + 检查点分层 + 跨轮熔断）+ `goal-subagent`（动态模型路由）+ `packages/client` 单行 Dock | 实测 `/berry ultracode` 跑通预研 → 一次性澄清 → 15+ 原子任务 → 分层评估；实拦空壳评估、模型自调 `amend` 与未评估关单；模拟 `SIGKILL` / `compaction` / `/berry amend` 在 **< 10s** 内无损续跑 |
 | **M3：CLI、消融基准与可选扩展** | ~450 LOC | `packages/cli` + `/berry ablate` + 10–20 跨仓评测基准 + 独立可选扩展包示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，独立计账不占核心 ≤ 7,500 LOC 红线） | 通过 4 条发版红线：T0/T1 0 Token（`berry_plan` 自举入口不计）、T2/T3 总 Token 增幅 ≤ +10%、安全 100%、假阳性 < 2%、启动 < 3s |
+
+### 8.3 测试分层：`fast` / `heavy` / `all`（并集恒等于全量，CI 并行）
+
+测试不再是一次单体长跑，而是两层互不重叠、且**并集恰等于全量**的集合。层清单唯一归属 [evals/helpers/test-tiers.ts](../evals/helpers/test-tiers.ts)，漂移守卫为 [evals/test-tier-integrity.test.ts](../evals/test-tier-integrity.test.ts)（漏项、重复、未归类文件一律判红），因此本文不手抄文件名或计数。
+
+| 层 | 目的 | 命令（选择器 `BERRY_TEST_TIER`） | 边界 |
+| --- | --- | --- | --- |
+| `fast`（默认） | 日常开发内循环，目标几分钟内给出反馈 | `pnpm test`（等价 `BERRY_TEST_TIER=fast pnpm run test`） | **必须**承载全部正确性与安全不变量：R1 凭据、R2 逃逸/符号链接/嵌套子模块、R4 硬链接与测试锁定、控制面篡改、防火墙围栏、租约归属、哨兵完整性、提示词围栏 |
+| `heavy` | 真实大规模集成证明，CPU 数十分钟 | `pnpm run test:heavy` | 只放昂贵但真实的尺度证据；不得成为某条正确性/安全断言的唯一居所 |
+| `all` | 全量，即两层并集 | `pnpm run test:all`（等价未设置 `BERRY_TEST_TIER`） | 与分层前的完整套件逐项相等，不删任何测试 |
+
+**平衡原则**：正确性与安全不变量放在 fast 层，让坏构建或安全回归在内循环就被抓住；昂贵的真实尺度证明放在 heavy 层，让它们服务发版而不拖慢每次编辑。CI 用两个并行 job 分别跑 fast 与 heavy（`BERRY_TEST_TIER=fast|heavy pnpm run test`），墙钟取决于较慢的一层而非两层之和，且两个 job 都是无条件必需检查；`pnpm run verify` 固定走 `test:all`，不会因默认命令变快而丢掉 heavy 证明。
+
+> ⚠️ **语义变更**：裸 `pnpm test` 自本条起只跑 fast 层，**不再等同于全量**。需要全量覆盖的场合（发版、脚本、CI）必须显式使用 `pnpm run test:all` 或矩阵化执行 `BERRY_TEST_TIER=fast|heavy`；显式导出的 `BERRY_TEST_TIER` 始终优先于脚本默认值。消融套件是第三维，在任意层下都需 `BERRY_INCLUDE_ABLATION=1` 才纳入。

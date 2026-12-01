@@ -72,6 +72,23 @@ const ENGINES_LS_TREE_MAX_BUFFER_BYTES = 16 * 1024 * 1024; // execHardenedGit de
 
 const pad = (n, width) => String(n).padStart(width, '0');
 const hr = () => console.log('─'.repeat(80));
+
+// Opt-in phase profiler (`BERRY_PHASE_PROFILE=1`): prints per-phase wall time so a
+// scale tier can be measured before/after a performance change without guesswork.
+const PHASE_PROFILE = process.env.BERRY_PHASE_PROFILE === '1';
+const phaseTable = [];
+const phaseMark = (label) => {
+  if (PHASE_PROFILE) phaseTable.push([label, performance.now()]);
+};
+const printPhaseTable = () => {
+  if (!PHASE_PROFILE || phaseTable.length < 2) return;
+  const t0 = phaseTable[0][1];
+  console.log('\nPhase profile (BERRY_PHASE_PROFILE=1):');
+  for (let i = 1; i < phaseTable.length; i += 1) {
+    const [label, at] = phaseTable[i];
+    console.log(`  ${String(Math.round(at - phaseTable[i - 1][1])).padStart(7)}ms  ${label}  (t+${Math.round(at - t0)}ms)`);
+  }
+};
 const stage = (num, title) => {
   console.log(`\n[Stage ${num}] ${title}`);
   hr();
@@ -1682,7 +1699,11 @@ async function runIndexFormatCharacterization({ mainRepo, cfg, firstSvc, exposed
   gitSync(mainRepo, ['config', 'index.skipHash', 'false']);
   rmSync(mainIndexPath, { force: true });
   for (const n of readdirSync(join(mainRepo, '.git')).filter((x) => x.startsWith('sharedindex.'))) rmSync(join(mainRepo, '.git', n), { force: true });
-  gitSync(mainRepo, ['reset', '--hard', 'HEAD'], {}, 180_000);
+  // Only the INDEX was corrupted; the working tree is intact.  A mixed
+  // `git reset` rebuilds the index from HEAD without rewriting all 10k files,
+  // which is what `reset --hard` used to do here.  The subsequent `git status`
+  // repopulates the stat cache + untracked-cache extension the assertions need.
+  gitSync(mainRepo, ['reset', 'HEAD', '--', '.'], {}, 180_000);
   gitSync(mainRepo, ['update-index', '--index-version', '4']);
   gitSync(mainRepo, ['status', '--porcelain']);
   gitSync(mainRepo, ['update-index', '--split-index']);
@@ -1924,6 +1945,7 @@ export async function runScaleTier(options) {
   const exposedBugs = [];
   let worktreeRemoved = false;
   const tStart = performance.now();
+  phaseMark('start');
   const savedPath = process.env.PATH;
   const savedCargoTarget = process.env.CARGO_TARGET_DIR;
   const savedGoToolchain = process.env.GOTOOLCHAIN;
@@ -1932,6 +1954,7 @@ export async function runScaleTier(options) {
 
   try {
     sandbox = await createScaleSandbox(config, cfg);
+    phaseMark('sandbox:seed');
     const {
       mainRepo,
       worktree,
@@ -1970,9 +1993,13 @@ export async function runScaleTier(options) {
     // ==========================================================================
     stage(1, `${totalFiles}-File Packed Repo + Linked Worktree ${cfg.worktreeName} Scale Benchmark`);
 
-    const trackedFiles = gitSync(mainRepo, ['ls-files', cfg.dir]).split('\n').filter(Boolean);
+    // One `git ls-files -z` walk feeds both counts: the per-domain count and the
+    // full tracked total were previously two separate index enumerations of the
+    // same 100k-entry index (the second was a strict superset of the first).
+    const trackedAll = gitSync(mainRepo, ['ls-files', '-z']).split('\0').filter(Boolean);
+    const trackedFiles = trackedAll.filter((p) => p.startsWith(`${cfg.dir}/`));
     assert.equal(trackedFiles.length, totalFiles, `Expected ${totalFiles} tracked ${cfg.dir} files, got ${trackedFiles.length}`);
-    const trackedTotal = gitSync(mainRepo, ['ls-files']).split('\n').filter(Boolean).length;
+    const trackedTotal = trackedAll.length;
     assert.equal(existsSync(join(mainRepo, 'tsconfig.json')), false, 'Root tsconfig.json must NOT exist');
     const svcTsconfigs = Array.from({ length: svcCount }, (_, i) => cfg.svcId(i + 1)).filter((s) =>
       existsSync(join(mainRepo, `${cfg.dir}/${s}/tsconfig.json`)),
@@ -2137,11 +2164,15 @@ export async function runScaleTier(options) {
       return ms;
     };
 
+    // One cold cycle on the main repo is enough to warm the engine + git stat
+    // cache.  The previous worktree cold cycle was the SAME homogeneous
+    // capture+reconcile benchmark run a second time after the process was
+    // already warm, and its sample fed nothing but the log line (the asserted
+    // worktree median already used only the warm samples), so it is gone.
     const coldDirtyMs = await runDirtyCycle(mainRepo, 'cold-warmup');
     const dirtyLatencies = [];
     for (let i = 1; i <= 3; i += 1) dirtyLatencies.push(await runDirtyCycle(mainRepo, `iter-${i}`));
     writeFileSync(join(mainRepo, benchRel), benchOrig, 'utf8');
-    const wtDirtyColdMs = await runDirtyCycle(worktree, 'wt-cold');
     const wtDirtyWarmSamples = [];
     for (let i = 1; i <= 3; i += 1) wtDirtyWarmSamples.push(await runDirtyCycle(worktree, `wt-warm-${i}`));
     writeFileSync(join(worktree, benchRel), benchOrig, 'utf8');
@@ -2199,9 +2230,10 @@ export async function runScaleTier(options) {
       `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< ${scanIndexCleanBudgetMs}ms) | memoization=HOLD(warmTrackedGitSpawns=main:${cpMainWarmMemoSpawns.length},wt:${cpWtWarmMemoSpawns.length}, coldTrackedGitSpawns=main:${cpMainColdMemoSpawns.length},wt:${cpWtColdMemoSpawns.length}, warmMain=${cpMainWarmMs.toFixed(1)}ms/first=${cpMainFirstMs.toFixed(1)}ms, warmWt=${cpWtWarmMs.toFixed(1)}ms/first=${cpWtFirstMs.toFixed(1)}ms) | ENOBUFS=0`,
     );
     console.log(
-      `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms | cold=${coldDirtyMs.toFixed(1)}ms | wt=${wtDirtyMs.toFixed(1)}ms (wtCold=${wtDirtyColdMs.toFixed(1)}ms, < ${dirtyBudget}ms on ${totalFiles} packed files) | atomicCatFileRollback=PASS (${rollbackMs.toFixed(1)}ms, leftovers=0)`,
+      `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms | cold=${coldDirtyMs.toFixed(1)}ms | wt=${wtDirtyMs.toFixed(1)}ms (< ${dirtyBudget}ms on ${totalFiles} packed files) | atomicCatFileRollback=PASS (${rollbackMs.toFixed(1)}ms, leftovers=0)`,
     );
 
+    phaseMark('stage1');
     // ==========================================================================
     // Stage 2 — allMode + tsc digest + arch manifest (N x layers pairs) + multiline
     // ==========================================================================
@@ -2236,6 +2268,7 @@ export async function runScaleTier(options) {
     assert.ok(ts2322, `Expected TS2322 finding in ${cfg.dir}/${lastSvc}/src/index.ts, got: ${JSON.stringify(failReport.findings)}`);
 
     writeFileSync(join(mainRepo, `${cfg.dir}/${lastSvc}/src/index.ts`), `${origIndexContents.get(`${cfg.dir}/${lastSvc}/src/index.ts`)}// fixed-stage2:${lastSvc}\n`, 'utf8');
+    phaseMark('stage2:tsc');
     const tCold = performance.now();
     const coldReport = await runNativeAnalyzers(mainRepo, dirtyTsPaths);
     const coldMs = performance.now() - tCold;
@@ -2267,6 +2300,7 @@ export async function runScaleTier(options) {
     assert.ok(probeGrepMain.includes(`HEAD:${cfg.dir}/${lastSvc}/src/unit.mjs`));
     assert.ok(probeGrepWt.includes(`HEAD:${cfg.dir}/${lastSvc}/src/unit.mjs`));
 
+    phaseMark('stage2:tsc2');
     const archManifestText = readFileSync(join(mainRepo, '.berrycode/arch-manifest.yaml'), 'utf8');
     const forbidTokenSet = new Set();
     for (const m of archManifestText.matchAll(/"\*\*\/([^/*?]+)\/\*\*"/g)) forbidTokenSet.add(`${m[1]}/`);
@@ -2307,6 +2341,8 @@ export async function runScaleTier(options) {
       }
     }
 
+    phaseMark('stage2:arch-clean');
+    const firstIndexRel = `${cfg.dir}/${firstSvc}/src/index.ts`;
     const multiLineIllegalTs = [
       `// Multi-line upward import torture test (${firstSvc} -> ${lastSvc})`,
       'import {',
@@ -2316,37 +2352,40 @@ export async function runScaleTier(options) {
       `export const BAD_UPWARD_${cfg.unitPrefix.toUpperCase()}_REF = SVC_${pad(svcCount, cfg.idPad)}_TIER;`,
       '',
     ].join('\n');
-    writeFileSync(join(mainRepo, `${cfg.dir}/${firstSvc}/src/index.ts`), multiLineIllegalTs, 'utf8');
-    const multiLineIncFindings = runArchFitnessCheck(mainRepo, [`${cfg.dir}/${firstSvc}/src/index.ts`]);
-    const multiLineFullFindings = runArchFitnessCheck(mainRepo, []);
-    const incHit = multiLineIncFindings.find((f) => f.path === `${cfg.dir}/${firstSvc}/src/index.ts` && f.message.includes(`Layer layer-${firstSvc} forbids import`));
-    const fullHit = multiLineFullFindings.find((f) => f.path === `${cfg.dir}/${firstSvc}/src/index.ts` && f.message.includes(`Layer layer-${firstSvc} forbids import`));
-    assert.ok(incHit, `Incremental arch-fitness missed multi-line import: ${JSON.stringify(multiLineIncFindings)}`);
-    if (!fullHit) exposedBugs.push(`[BUG] full-repo arch-fitness missed multi-line illegal upward import in ${cfg.dir}/${firstSvc}/src/index.ts.`);
-    assert.ok(fullHit, `Full-repo packed arch-fitness missed multi-line import: ${JSON.stringify(multiLineFullFindings)}`);
-
     const multiLineDynImportTs = [
       `// Multi-line dynamic import() torture test (${firstSvc} -> ${lastSvc})`,
       `export async function loadIllegal${pad(svcCount, cfg.idPad)}() {`,
       '  return import(',
-      `    '../../${lastSvc}/src/index.ts'`,
+      `    '../../${lastSvc}/src/unit.mjs'`,
       '  );',
       '}',
       '',
     ].join('\n');
-    writeFileSync(join(mainRepo, `${cfg.dir}/${firstSvc}/src/index.ts`), multiLineDynImportTs, 'utf8');
-    const dynFullFindings = runArchFitnessCheck(mainRepo, []);
-    const dynHit = dynFullFindings.find((f) => f.path === `${cfg.dir}/${firstSvc}/src/index.ts` && f.message.includes(`Layer layer-${firstSvc} forbids import`));
-    if (!dynHit) exposedBugs.push(`[BUG] full-repo packed arch-fitness missed multi-line dynamic import() in ${cfg.dir}/${firstSvc}/src/index.ts.`);
-    assert.ok(dynHit, `Full-repo packed arch-fitness missed multi-line dynamic import(): ${JSON.stringify(dynFullFindings)}`);
+    // Both multi-line shapes are written as ONE dirty state so a single
+    // incremental scan + a single full-repo scan prove both.  The two probes
+    // previously forced a second full-repo scan of the same unchanged 100k-file
+    // tree after only one line changed.  The dynamic form imports a distinct
+    // forbidden specifier (`src/unit.mjs`) so each finding is attributable.
+    writeFileSync(join(mainRepo, firstIndexRel), `${multiLineIllegalTs}${multiLineDynImportTs}`, 'utf8');
+    const isForbiddenImport = (f) => f.path === firstIndexRel && f.message.includes(`Layer layer-${firstSvc} forbids import`);
+    const multiLineIncFindings = runArchFitnessCheck(mainRepo, [firstIndexRel]);
+    const multiLineFullFindings = runArchFitnessCheck(mainRepo, []);
+    const incHit = multiLineIncFindings.find((f) => isForbiddenImport(f) && f.message.includes('src/index.ts'));
+    const fullHit = multiLineFullFindings.find((f) => isForbiddenImport(f) && f.message.includes('src/index.ts'));
+    const dynHit = multiLineFullFindings.find((f) => isForbiddenImport(f) && f.message.includes('src/unit.mjs'));
+    assert.ok(incHit, `Incremental arch-fitness missed multi-line import: ${JSON.stringify(multiLineIncFindings)}`);
+    if (!fullHit) exposedBugs.push(`[BUG] full-repo arch-fitness missed multi-line illegal upward import in ${firstIndexRel}.`);
+    assert.ok(fullHit, `Full-repo packed arch-fitness missed multi-line import: ${JSON.stringify(multiLineFullFindings)}`);
+    if (!dynHit) exposedBugs.push(`[BUG] full-repo packed arch-fitness missed multi-line dynamic import() in ${firstIndexRel}.`);
+    assert.ok(dynHit, `Full-repo packed arch-fitness missed multi-line dynamic import(): ${JSON.stringify(multiLineFullFindings)}`);
 
-    const wtFirstIndexOrig = readFileSync(join(worktree, `${cfg.dir}/${firstSvc}/src/index.ts`), 'utf8');
-    writeFileSync(join(worktree, `${cfg.dir}/${firstSvc}/src/index.ts`), multiLineIllegalTs, 'utf8');
+    const wtFirstIndexOrig = readFileSync(join(worktree, firstIndexRel), 'utf8');
+    writeFileSync(join(worktree, firstIndexRel), multiLineIllegalTs, 'utf8');
     const wtFullIllegalFindings = runArchFitnessCheck(worktree, []);
-    const wtFullHit = wtFullIllegalFindings.find((f) => f.path === `${cfg.dir}/${firstSvc}/src/index.ts` && f.message.includes(`Layer layer-${firstSvc} forbids import`));
+    const wtFullHit = wtFullIllegalFindings.find((f) => isForbiddenImport(f));
     if (!wtFullHit) exposedBugs.push(`[BUG] packed HEAD full-repo runArchFitnessCheck(wt) missed dirty multi-line upward import.`);
     assert.ok(wtFullHit, `Packed wt full-repo arch-fitness missed multi-line import: ${JSON.stringify(wtFullIllegalFindings)}`);
-    writeFileSync(join(worktree, `${cfg.dir}/${firstSvc}/src/index.ts`), wtFirstIndexOrig, 'utf8');
+    writeFileSync(join(worktree, firstIndexRel), wtFirstIndexOrig, 'utf8');
 
     for (const [rel, orig] of origIndexContents.entries()) writeFileSync(join(mainRepo, rel), orig, 'utf8');
 
@@ -2382,6 +2421,7 @@ export async function runScaleTier(options) {
       );
     }
 
+    phaseMark('stage2');
     // ==========================================================================
     // Stage 3 — dual-worktree T3/T2 + real oracles + prewarmer + crash recovery
     // ==========================================================================
@@ -2406,6 +2446,7 @@ export async function runScaleTier(options) {
     const mainCtx = { sessionId: mainAgent.sessionId, workspaceRoot: mainRepo, agent: mainAgent };
     const wtCtx = { sessionId: wtAgent.sessionId, workspaceRoot: worktree, agent: wtAgent };
 
+    phaseMark('stage3:mount');
     const startMain = await hostMain.runCommandHandler(
       'ultracode',
       `Deliver ${totalFiles}-file ${svcCount}-${cfg.serviceNoun} ${cfg.dir} monorepo across 2 slices --budget 2.00 --hours 4`,
@@ -2510,6 +2551,7 @@ export async function runScaleTier(options) {
       lockedTestPaths: [`${cfg.dir}/${svc}/tests/unit.test.mjs`],
       timeoutTier: 'fast_30s',
     });
+    phaseMark('stage3:start');
     const lockS1 = parseJson(
       await hostMain.callBerryTool(
         'berry_plan',
@@ -2619,6 +2661,7 @@ export async function runScaleTier(options) {
     reqEvidenceRef.set(`REQ-${midSvc.toUpperCase()}`, `${cfg.dir}/${midSvc}/src/unit.mjs:1`);
     provenReqIds.push(`REQ-${midSvc.toUpperCase()}`);
 
+    phaseMark('stage3:locks');
     const langReceipts = {};
     for (const p of langPacks) {
       assert.equal(parseJson(await hostWt.callBerryTool('berry_step', { action: 'claim_unit', unitId: p.unitId }, wtCtx)).ok, true);
@@ -2763,6 +2806,7 @@ export async function runScaleTier(options) {
       `Expected ${cfg.docPath} in curiaActivePointers: ${JSON.stringify(prewarmPack.curiaActivePointers)}`,
     );
 
+    phaseMark('stage3:oracles');
     const headBeforeCrash = gitSync(mainRepo, ['rev-parse', 'HEAD']);
     const managedRel = `${cfg.dir}/${prevSvc}/src/unit.mjs`;
     const managedOrig = readFileSync(join(mainRepo, managedRel), 'utf8');
@@ -2804,6 +2848,7 @@ export async function runScaleTier(options) {
     }
     rmSync(join(mainRepo, 'notes'), { recursive: true, force: true });
 
+    phaseMark('stage3:crash');
     assert.equal(parseJson(await hostMain.callBerryTool('berry_step', { action: 'claim_unit', unitId: `u-s2-${prevSvc}` }, mainCtx)).ok, true);
     assert.equal((await hostMain.dispatchWriteTool(managedRel, makeServiceUnitImpl(cfg, svcCount - 1, false, svcCount), mainCtx)).isError, false);
     const prevGreen = parseJson(await hostMain.callBerryTool('berry_step', { action: 'submit_unit', unitId: `u-s2-${prevSvc}`, summary: `Verified ${prevSvc}` }, mainCtx));
@@ -2901,6 +2946,7 @@ export async function runScaleTier(options) {
     console.log(`Crash recovery : ${crashMs.toFixed(1)}ms | ref=${recoveryPlan.crashRef} | lockCleared=1 | restored=${managedRel} | wipPreserved=${wipRel} | HEAD=UNTOUCHED | briefing=${briefingBytes}/${RECOVERY_BRIEFING_MAX_BYTES}B`);
     console.log(`Event chains   : main=${mainRunId}(events=${mainEvents.length}, VALID) | ${cfg.worktreeName}=${wtRunId}(events=${wtEvents.length}, VALID) | PRAGMA integrity_check=ok`);
 
+    phaseMark('stage3');
     // ==========================================================================
     // Stage 4 — compiled CLI + Curia strict + purity/worktree cleanup audit
     // ==========================================================================
@@ -2969,6 +3015,7 @@ export async function runScaleTier(options) {
       curiaSummaries.push(`${wt.name}=0warn`);
     }
 
+    phaseMark('stage4:cli');
     for (const [name, rootDir] of [
       ['main-repo', mainRepo],
       [cfg.worktreeName, worktree],
@@ -2995,6 +3042,7 @@ export async function runScaleTier(options) {
       assert.deepEqual(pycacheFiles.sort(), [], `__pycache__ pollution in ${name}: ${pycacheFiles.join(', ')}`);
     }
 
+    phaseMark('stage4:purity');
     assert.ok(readdirSync(packDir).some((f) => f.endsWith('.pack')), 'Expected .pack file intact in main-repo/.git/objects/pack');
     if (config.packedExtras) {
       assert.equal(existsSync(midxPath), true, 'Expected multi-pack-index intact after full demo');
@@ -3003,6 +3051,7 @@ export async function runScaleTier(options) {
     assert.equal(gitSync(mainRepo, ['rev-parse', 'HEAD']), headBeforeCrash, 'HEAD must remain untouched');
     assert.equal(gitSync(mainRepo, ['rev-parse', '--verify', recoveryPlan.crashRef]), crashRefSha, 'Crash ref must remain intact');
 
+    phaseMark('stage4:pre-wt-remove');
     gitSync(mainRepo, ['worktree', 'remove', '--force', worktree]);
     gitSync(mainRepo, ['worktree', 'prune']);
     worktreeRemoved = true;
@@ -3012,6 +3061,7 @@ export async function runScaleTier(options) {
     const remainingWtMeta = existsSync(wtMetaDir) ? readdirSync(wtMetaDir) : [];
     assert.deepEqual(remainingWtMeta, [], `Expected 0 leftover .git/worktrees entries, got ${remainingWtMeta.join(', ')}`);
 
+    phaseMark('stage4:wt-remove');
     console.log(`Deep CLI check : cwd=${cfg.dir}/${lastSvc}/src (main & ${cfg.worktreeName}) | exit=0 | zero node:sqlite | ${cliCheckTimings.join(', ')} | PASS`);
     console.log(`Deep CLI status: main=IDLE/sentinel=PINNED@open | ${cfg.worktreeName}=IDLE/sentinel=PINNED@open | debt=100% isolated (0 leaks)`);
     console.log(`Deep CLI export: main=4/4 units & oracles (VALID) | ${cfg.worktreeName}=${langPacks.length}/${langPacks.length} units & oracles (VALID) | curia=worktreeRoot/.agents`);
@@ -3053,6 +3103,7 @@ export async function runScaleTier(options) {
     for (const bug of exposedBugs) console.error(`EXPOSED_BUG    : ${bug}`);
     throw err;
   } finally {
+    phaseMark('cleanup:start');
     for (const h of hosts) {
       try {
         h.disposeAsRemoval();
@@ -3068,6 +3119,8 @@ export async function runScaleTier(options) {
       }
     }
     if (sandbox?.root) rmSync(sandbox.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    phaseMark('cleanup:end');
+    printPhaseTable();
     if (savedPath === undefined) delete process.env.PATH;
     else process.env.PATH = savedPath;
     if (savedCargoTarget === undefined) delete process.env.CARGO_TARGET_DIR;

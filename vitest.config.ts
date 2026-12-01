@@ -1,9 +1,42 @@
 import { defineConfig } from 'vitest/config';
+import { BASE_TEST_INCLUDE, fastExcludes, heavyIncludes } from './evals/helpers/test-tiers.js';
+
+/**
+ * Test tiers (Wave 105). The single source of truth for tier membership is
+ * `evals/helpers/test-tiers.ts`; this file only maps the env var onto vitest.
+ *
+ *   BERRY_TEST_TIER unset / "all" -> full current suite (unchanged behaviour)
+ *   BERRY_TEST_TIER=fast          -> full suite minus HEAVY_TEST_FILES
+ *   BERRY_TEST_TIER=heavy         -> ONLY HEAVY_TEST_FILES
+ *
+ * The ablation suite is orthogonal: it stays excluded in every tier unless
+ * `BERRY_INCLUDE_ABLATION=1` (its own explicit gate, as before).
+ *
+ * NOTE: `pnpm test` intentionally means the FAST tier now. CI must call
+ * `pnpm run test:all` (or run fast+heavy in parallel), never bare `pnpm test`,
+ * if it wants the full suite. `pnpm run verify` was updated accordingly.
+ */
+const ABLATION_EXCLUDE = 'evals/ablation-suite/**/*.test.ts';
+const VALID_TIERS = new Set(['all', 'fast', 'heavy']);
+
+function resolveTier(): 'all' | 'fast' | 'heavy' {
+  const raw = process.env.BERRY_TEST_TIER;
+  const tier = (raw ?? '').trim().toLowerCase() || 'all';
+  if (!VALID_TIERS.has(tier)) {
+    throw new Error(
+      `BERRY_TEST_TIER must be one of "fast", "heavy", "all" (or unset), got ${JSON.stringify(raw)}`,
+    );
+  }
+  return tier as 'all' | 'fast' | 'heavy';
+}
+
+const tier = resolveTier();
+const includeAblation = process.env.BERRY_INCLUDE_ABLATION === '1';
 
 export default defineConfig({
   test: {
-    include: ['packages/*/tests/**/*.test.ts', 'evals/**/*.test.ts'],
-    exclude: process.env.BERRY_INCLUDE_ABLATION === '1' ? [] : ['evals/ablation-suite/**/*.test.ts'],
+    include: tier === 'heavy' ? heavyIncludes() : [...BASE_TEST_INCLUDE],
+    exclude: [...(tier === 'fast' ? fastExcludes() : []), ...(includeAblation ? [] : [ABLATION_EXCLUDE])],
     environment: 'node',
     globals: false,
     testTimeout: 15_000,

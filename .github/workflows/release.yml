@@ -10,12 +10,101 @@ permissions:
   contents: read
 
 jobs:
+  # 与 CI 同一套分层（BERRY_TEST_TIER）：fast / heavy 两条腿并行，不再串行重跑整套。
+  # Tag 打在已推送到 main 的同一提交上时，CI 已经跑过同一套双 job 验证：这里只等那次结果，
+  # 不重复跑测试；只有找不到对应 CI run（如手动触发、独立提交）时才各自跑本层。
+  verify:
+    name: "Verify (tier: ${{ matrix.tier }})"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    # 复用路径下本 job 的主体是"等 CI run 跑完"（CI 的 heavy job 上限 45 分钟）再验证，因此超时
+    # 必须按 CI 上限 + 安装余量给（50），而不是按本层测试耗时给；否则 CI 偏慢时会把等结果的发版腿掐死。
+    # 回退路径（找不到 CI run）下则只跑本层测试，同样在这个预算内。
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tier: fast
+          - tier: heavy
+    env:
+      BERRY_E2E_PERF_BUDGET: '5'
+      BERRY_E2E_MACHINE_BUDGET: '10'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          # 与 CI 相同 lockfile-keyed pnpm store 缓存：两条腿命中同一份 store。
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Reuse CI verification for this commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # 分层通过 env 绑定注入，不在 run: 里直接插值 ${{ }}（CI/Release 工作流安全契约要求）。
+          TIER: ${{ matrix.tier }}
+        run: |
+          for i in $(seq 1 30); do
+            id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            [ -n "$id" ] && break
+            sleep 10
+          done
+          if [ -z "$id" ]; then
+            echo "No CI run for $GITHUB_SHA; running the $TIER tier here."
+            echo "reused=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Waiting for CI run $id on $GITHUB_SHA"
+          gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 > /dev/null
+          echo "CI run $id passed: https://github.com/$GITHUB_REPOSITORY/actions/runs/$id"
+          echo "reused=true" >> "$GITHUB_OUTPUT"
+
+      # 复用路径只需 gh + token，不必装依赖：因此 install 放在复用判定之后，只有真要跑本层时才装。
+      - name: Install dependencies (no CI run to reuse)
+        if: steps.ci.outputs.reused != 'true'
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Check Curia docs (--strict) (no CI run to reuse)
+        if: steps.ci.outputs.reused != 'true' && matrix.tier == 'fast'
+        run: pnpm run check:docs
+
+      - name: Typecheck workspace (no CI run to reuse)
+        if: steps.ci.outputs.reused != 'true' && matrix.tier == 'fast'
+        run: pnpm run typecheck
+
+      - name: Build self-contained DSH bundle and CLI (no CI run to reuse)
+        if: steps.ci.outputs.reused != 'true'
+        run: pnpm run build
+
+      - name: Run ${{ matrix.tier }} test tier (no CI run to reuse)
+        if: steps.ci.outputs.reused != 'true'
+        env:
+          BERRY_TEST_TIER: ${{ matrix.tier }}
+        run: pnpm run test
+
+      - name: Run 16-task n=3 ablation suite (4 ship redlines)
+        if: steps.ci.outputs.reused != 'true' && matrix.tier == 'heavy'
+        run: pnpm run test:ablation
+
   release:
+    name: Pack and publish
+    needs: [verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
-    timeout-minutes: 50
+    # 旧单 job 为 50 分钟（验证+构建+打包）；验证拆到 verify 两条并行腿后，本 job 只剩
+    # 安装/构建/selftest/打包/发布，30 分钟足够且仍有大量余量。
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,41 +116,12 @@ jobs:
         with:
           node-version: '22'
           cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      # Tag 打在已推送到 main 的同一提交上，CI 已经在跑同一套验证。这里复用那次结果，
-      # 不再重复跑全量测试；CI 失败则发版失败；找不到对应 CI run（如手动触发）才自己跑全量。
-      - name: Reuse CI verification for this commit
-        id: ci
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for i in $(seq 1 30); do
-            id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-            [ -n "$id" ] && break
-            sleep 10
-          done
-          if [ -z "$id" ]; then
-            echo "No CI run for $GITHUB_SHA; running full verification here."
-            echo "reused=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "Waiting for CI run $id on $GITHUB_SHA"
-          gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 > /dev/null
-          echo "CI run $id passed: https://github.com/$GITHUB_REPOSITORY/actions/runs/$id"
-          echo "reused=true" >> "$GITHUB_OUTPUT"
-
-      - name: Run full verification suite (no CI run to reuse)
-        if: steps.ci.outputs.reused != 'true'
-        env:
-          BERRY_E2E_PERF_BUDGET: '5'
-          BERRY_E2E_MACHINE_BUDGET: '10'
-        run: pnpm run verify
+        run: pnpm install --frozen-lockfile --prefer-offline
 
       - name: Build release bundles
-        if: steps.ci.outputs.reused == 'true'
         run: pnpm run build
 
       - name: Run 12-leg CLI selftest

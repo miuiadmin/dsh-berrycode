@@ -1199,12 +1199,21 @@ async function main() {
     // GIT_NO_LAZY_FETCH probes locality WITHOUT triggering a promisor fetch
     const isLocal = (repoRoot, oid) => gitProbe(repoRoot, ['cat-file', '-e', oid], { GIT_NO_LAZY_FETCH: '1' }).status === 0;
 
-    /** O(dirty) snapshot+reconcile benchmark: 50 dirty catalog files x 5 iterations. */
+    /**
+     * O(dirty) snapshot+reconcile benchmark: 50 dirty catalog files x 3 iterations.
+     *
+     * The iterations are homogeneous (same 50 paths, same allowed/forbidden globs,
+     * same byte-exact reconcile assertion).  Five samples ran the identical check
+     * two more times than a median + assertion needs, so the sample count is 3.
+     * The copy runs against both the bundle clone and the partial clone, so the
+     * saving lands twice.
+     */
+    const DIRTY_BENCH_ITERATIONS = 3;
     const runDirtyBench = async (repoRoot) => {
       const targets = Array.from({ length: 50 }, (_, idx) => `services/assets-ts/catalog/asset_${String(idx + 1).padStart(4, '0')}.json`);
       const originals = new Map(targets.map((rel) => [rel, readFileSync(join(repoRoot, rel), 'utf8')]));
       const samples = [];
-      for (let iter = 0; iter < 5; iter += 1) {
+      for (let iter = 0; iter < DIRTY_BENCH_ITERATIONS; iter += 1) {
         const snap = await engine.capturePreDispatchSnapshot(repoRoot, [renditionRel]);
         for (const rel of targets) {
           writeFileSync(join(repoRoot, rel), `${originals.get(rel).trimEnd()}\n// bench-iter-${iter}\n`, 'utf8');
@@ -1221,7 +1230,7 @@ async function main() {
       const dirtyBudgetMs = perfBudget(5000);
       assert.ok(med < dirtyBudgetMs, `Expected O(dirty) median < ${dirtyBudgetMs}ms, got ${med}ms`);
       assert.equal(gitSyncRaw(repoRoot, ['status', '--porcelain']).trim(), '', 'Repo must be clean after O(dirty) benchmark');
-      return med;
+      return { medianMs: med, iterations: DIRTY_BENCH_ITERATIONS };
     };
 
     // ========================================================================
@@ -1254,8 +1263,9 @@ async function main() {
       `Bundle boot    : bundleVerify=PASS | offlineClone(remote=bundle,promisorPacks=0) | verifyGitControlPlane=PASS | cp=${(cpBundleMs).toFixed(1)}ms`,
     );
 
-    const medianBundleDirty = await runDirtyBench(bundleRoot);
-    console.log(`O(dirty) bench : median=${(medianBundleDirty).toFixed(1)}ms (50 dirty / ${trackedCount} files, bundle) | reconciles=5/5`);
+    const bundleDirtyBench = await runDirtyBench(bundleRoot);
+    const medianBundleDirty = bundleDirtyBench.medianMs;
+    console.log(`O(dirty) bench : median=${(medianBundleDirty).toFixed(1)}ms (50 dirty / ${trackedCount} files, bundle) | reconciles=${bundleDirtyBench.iterations}/${bundleDirtyBench.iterations}`);
 
     // Atomic cat-file rollback on the bundle clone: locked TS file + out-of-lease BINARY blob
     const renditionOriginal = readFileSync(join(bundleRoot, renditionRel));
@@ -1321,8 +1331,9 @@ async function main() {
       `LazyFetchProbe : historyBlob cat-file -> FETCH_TRIGGERED(${(histMs).toFixed(1)}ms, packs ${packsBeforeHist}->${packsAfterHist}) | contentMatchesOrigin=PASS`,
     );
 
-    const medianPartialDirty = await runDirtyBench(partialRoot);
-    console.log(`O(dirty) bench : median=${(medianPartialDirty).toFixed(1)}ms (50 dirty / ${trackedCount} files, partial-promisor) | reconciles=5/5`);
+    const partialDirtyBench = await runDirtyBench(partialRoot);
+    const medianPartialDirty = partialDirtyBench.medianMs;
+    console.log(`O(dirty) bench : median=${(medianPartialDirty).toFixed(1)}ms (50 dirty / ${trackedCount} files, partial-promisor) | reconciles=${partialDirtyBench.iterations}/${partialDirtyBench.iterations}`);
 
     // Park the checkout-fetched blob packs -> HEAD blobs become MISSING (pure promisor dependency)
     const preParkDigest = (await verifyGitControlPlane(partialRoot)).digest;

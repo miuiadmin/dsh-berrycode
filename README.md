@@ -79,9 +79,16 @@ dsh plugin --profile headless remove dsh-berrycode
 ```bash
 pnpm install
 pnpm run build
-pnpm run verify
+pnpm test            # 默认 fast 层：日常开发内循环，覆盖全部正确性与安全不变量
+pnpm run test:heavy  # heavy 层：真实大规模集成证明，只在发版与 CI 跑
+pnpm run test:all    # 全量：fast ∪ heavy，与分层前的完整套件逐项相等
+pnpm run verify      # 完整验证门禁：docs + typecheck + build + test:all + ablation
 node packages/cli/lib/bin.js selftest
 ```
+
+测试分两层：`fast` 是默认内循环（目标几分钟），`heavy` 是真实大规模集成（CPU 数十分钟）；两层并集恒等于全量、不删任何测试，CI 用两个并行 job 分别跑。层清单与漂移守卫的唯一归属分别是 [evals/helpers/test-tiers.ts](./evals/helpers/test-tiers.ts) 与 [evals/test-tier-integrity.test.ts](./evals/test-tier-integrity.test.ts)，完整口径见[架构文档](./docs/ARCHITECTURE.md) §8.3。平衡原则：正确性与安全不变量留在 `fast` 层，让坏构建或安全回归在内循环就被抓住；昂贵的真实尺度证明留在 `heavy` 层，让它们服务发版而不拖累每次编辑。
+
+> ⚠️ 注意：**裸 `pnpm test` 已不等同于全量**——它只跑 `fast` 层。要全量请用 `pnpm run test:all`，脚本与 CI 也不得依赖裸 `pnpm test` 拿全量覆盖。
 
 仓库自带独立命令行工具（`packages/cli`），提供 `check / status / debt / rollback / selftest / export` 六个子命令，方便在终端或 CI 里直接查看状态、跑检查和导出报告。
 

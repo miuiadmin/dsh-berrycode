@@ -77,9 +77,16 @@ To build and verify from source:
 ```bash
 pnpm install
 pnpm run build
-pnpm run verify
+pnpm test            # default fast tier: inner loop, all correctness and security invariants
+pnpm run test:heavy  # heavy tier: real large-scale integration proofs, releases and CI only
+pnpm run test:all    # full suite: fast ∪ heavy, item-for-item identical to the pre-tier suite
+pnpm run verify      # full verification gate: docs + typecheck + build + test:all + ablation
 node packages/cli/lib/bin.js selftest
 ```
+
+The suite is split into two tiers whose union is the full suite: `fast` is the default inner loop (a couple of minutes) and `heavy` holds the expensive real-scale proofs (tens of minutes of CPU); CI runs both in two parallel jobs. The balance principle is explicit: correctness and security invariants live in the fast tier so a broken build or a security regression is caught in the inner loop, while expensive real-scale proofs live in the heavy tier so they inform releases without taxing every edit.
+
+> ⚠️ Note: bare `pnpm test` is **no longer the full suite** — it runs the `fast` tier only. Use `pnpm run test:all` for everything; scripts and CI must not rely on bare `pnpm test` for full coverage. The tier list and its drift guard are owned by [evals/helpers/test-tiers.ts](./evals/helpers/test-tiers.ts) and [evals/test-tier-integrity.test.ts](./evals/test-tier-integrity.test.ts), with the full contract in [ARCHITECTURE.md](./docs/ARCHITECTURE.md) §8.3.
 
 The standalone CLI (`packages/cli`) provides `check / status / debt / rollback / selftest / export` for terminal inspection and CI pipelines.
 
