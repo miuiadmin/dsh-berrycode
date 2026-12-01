@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { readDemoCatalog } from './helpers/demo-catalog.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -211,14 +212,11 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
     expect(discoveredByDoc.get('examples/README.md')).toEqual(expect.arrayContaining(['build', 'demo:all']));
   });
 
-  it('3. Documented examples/run-*.mjs Catalog Parity: README.md and examples/README.md cover 100% of all 66 disk scripts with zero omissions or stale names', () => {
-    const examplesDir = join(REPO_ROOT, 'examples');
-    const diskDemos = readdirSync(examplesDir)
-      .filter((entry) => /^run-.*\.mjs$/.test(entry))
-      .map((entry) => `examples/${entry}`)
-      .sort();
-
-    expect(diskDemos.length, 'Expected at least 60 examples/run-*.mjs scripts on disk').toBeGreaterThanOrEqual(60);
+  it('3. Documented examples/run-*.mjs Catalog Parity: README.md and examples/README.md cover 100% of the on-disk scripts with zero omissions or stale names', () => {
+    const report = readDemoCatalog();
+    expect(report.violations, `Demo catalog is not self-consistent:\n${report.violations.join('\n')}`).toEqual([]);
+    const diskDemos = [...report.diskDemos];
+    expect(diskDemos.length, 'Expected at least one examples/run-*.mjs script on disk').toBeGreaterThan(0);
 
     const readmeText = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8');
     const readmeEnText = readFileSync(join(REPO_ROOT, 'README.en.md'), 'utf8');
@@ -236,7 +234,7 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
     // README.md 与 examples/README.md 的并集必须覆盖磁盘上全部演示脚本，零遗漏、零过期名称
     expect([...new Set([...examplesReadmeDemos, ...readmeAllDemos])].sort()).toEqual(diskDemos);
 
-    // Cross-check root package.json scripts["demo:all"] parity with the same 66 files
+    // Cross-check root package.json scripts["demo:all"] parity with the same on-disk files
     const pkgJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>;
     };
@@ -244,7 +242,6 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
     const demoAllRefs = extractDemoScriptRefs(demoAllScript, true);
     expect(demoAllRefs).toEqual(diskDemos);
   });
-
   it('4. Strict Curia Check Across All Public Entry Docs: check-docs.mjs --strict passes with exit 0 and 告警 0 条', () => {
     const publicCheck = spawnSync(
       process.execPath,

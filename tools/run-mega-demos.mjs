@@ -2,13 +2,13 @@
 /**
  * 巨型 E2E 演示运行器（每晚定时 / 手动触发，见 .github/workflows/mega-demos.yml）。
  *
- * 为什么需要它：本仓的演示按规模分档，20,000–90,000 文件那批在 2 vCPU 的 GitHub runner 上
+ * 为什么需要它：本仓的演示按规模分档，>= 50,000 文件那批在 2 vCPU 的 GitHub runner 上
  * 会跑成一小时级的作业。把它们塞进主 CI 只会让每次 push 都超时；把它们删掉又会让规模退化
  * 直到发版才发现。折中：主 CI 跑中小规模（快反馈），本脚本承担巨型规模，每晚跑一次。
  *
  * 用法：
- *   node scripts/run-mega-demos.mjs --min-files 50000
- *   node scripts/run-mega-demos.mjs --min-files 20000 --max-files 60000 --only run-global-cdn
+ *   node tools/run-mega-demos.mjs --min-files 50000
+ *   node tools/run-mega-demos.mjs --min-files 50000 --max-files 100000 --only run-planetary-telco
  *
  * 判定：任一演示非 0 退出即整体失败；末尾输出汇总表（通过/失败/耗时）。
  * 性能断言走 `examples/perf-budget.mjs` 的机器预算，CI 侧用环境变量放大（只放大不缩小）。

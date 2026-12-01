@@ -13,80 +13,45 @@
  * Run with: node examples/run-energy-grid-scada-chaos-demo.mjs
  */
 import assert from 'node:assert/strict';
-import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import {
-  accessSync,
   chmodSync,
-  constants,
   copyFileSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { registerHooks } from 'node:module';
+import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  createIsolatedDshHost,
+  detectToolchain,
+  gitSync,
+  hr,
+  importBuiltHost,
+  listMatchingFiles,
+  loadBuiltClient,
+  median,
+  parseJson,
+  queryOracleRow,
+  runCompiledCli,
+  runDomainDemo,
+  stage,
+  CHECK_DOCS_SRC,
+  TSC_BIN,
+} from './lib/domain-harness.mjs';
+import { machineBudget, perfBudget } from './perf-budget.mjs';
 
-const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(DEMO_DIR, '..');
-const HOST_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
-const CLI_BUNDLE = resolve(REPO_ROOT, 'packages/cli/lib/bin.js');
-const CORE_ENTRY = resolve(REPO_ROOT, 'packages/core/src/index.ts');
-const ENGINES_ENTRY = resolve(REPO_ROOT, 'packages/engines/src/index.ts');
-const TSC_BIN = resolve(REPO_ROOT, 'node_modules/typescript/bin/tsc');
-const CHECK_DOCS_SRC = resolve(REPO_ROOT, 'evals/fixtures/check-docs.mjs');
-
-// Dynamically assembled synthetic secret so Dogfood Diff Guard stays 100% clean
 const SYNTH_SCADA_KEY = ['sk', 'proj', 'ScadaIec61850GridSignKey99441802'].join('-');
-
-const tStart = performance.now();
-const hr = () => console.log('─'.repeat(80));
-const stage = (num, title) => {
-  console.log(`\n[Stage ${num}] ${title}`);
-  hr();
-};
-
-// Enable bare Node TypeScript resolution for local .js -> .ts specifiers inside packages/
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.endsWith('.js') &&
-      context.parentURL?.startsWith('file://') &&
-      context.parentURL.includes('/packages/')
-    ) {
-      const tsCandidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier.slice(0, -3)}.ts`);
-      if (existsSync(tsCandidate)) {
-        return nextResolve(pathToFileURL(tsCandidate).href, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-function verifyBuiltBundles() {
-  assert.ok(existsSync(HOST_BUNDLE), `Missing compiled host bundle: ${HOST_BUNDLE}`);
-  assert.ok(existsSync(CLI_BUNDLE), `Missing compiled CLI bundle: ${CLI_BUNDLE}`);
-  assert.ok(existsSync(TSC_BIN), `Missing workspace tsc binary: ${TSC_BIN}`);
-  assert.ok(existsSync(CHECK_DOCS_SRC), `Missing Curia check-docs.mjs: ${CHECK_DOCS_SRC}`);
-}
-
-let importSeq = 0;
-async function importBuiltHost(tag) {
-  return import(`${pathToFileURL(HOST_BUNDLE).href}?demo44=${tag}-${++importSeq}-${Date.now()}`);
-}
 
 function sha256Buf(buf) {
   return createHash('sha256').update(buf).digest('hex');
@@ -102,97 +67,6 @@ function isPidAlive(pid) {
   }
 }
 
-function gitSync(cwd, args, extraEnv = {}) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Smart-Grid SCADA Maintainer',
-      GIT_AUTHOR_EMAIL: 'scada@berrycode.local',
-      GIT_COMMITTER_NAME: 'Smart-Grid SCADA Maintainer',
-      GIT_COMMITTER_EMAIL: 'scada@berrycode.local',
-      ...extraEnv,
-    },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 32 * 1024 * 1024,
-    timeout: 60_000,
-  }).trim();
-}
-
-function median(values) {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-function parseJson(res) {
-  assert.ok(res && typeof res.content === 'string', `Expected tool result string, got: ${JSON.stringify(res)}`);
-  return JSON.parse(res.content);
-}
-
-function listMatchingFiles(dirRoot, testFn) {
-  const found = [];
-  const walk = (dir) => {
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      if (ent.name === '.git' || ent.name === 'node_modules') continue;
-      const abs = join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (testFn(ent.name, true)) found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-        walk(abs);
-      } else if (testFn(ent.name, false)) {
-        found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-      }
-    }
-  };
-  walk(dirRoot);
-  return found.sort();
-}
-
-function detectToolchain(binName, versionArgs, extraDirs = []) {
-  const candidates = [];
-  for (const dir of [...extraDirs, ...(process.env.PATH ?? '').split(delimiter)]) {
-    if (dir && existsSync(join(dir, binName)) && !candidates.includes(dir)) candidates.push(dir);
-  }
-  for (const dir of candidates) {
-    const binPath = join(dir, binName);
-    try {
-      accessSync(binPath, constants.X_OK);
-    } catch {
-      continue;
-    }
-    const res = spawnSync(binPath, versionArgs, { encoding: 'utf8', timeout: 5_000 });
-    if (res.status === 0 && (res.stdout.trim() || res.stderr.trim())) {
-      return { binDir: dir, version: (res.stdout.trim() || res.stderr.trim()).split('\n')[0] };
-    }
-  }
-  return null;
-}
-
-function runCompiledCli(args, cwd, dshHome, extraNodeArgs = [], timeout = 30_000) {
-  const proc = spawnSync(process.execPath, ['--no-warnings', ...extraNodeArgs, CLI_BUNDLE, ...args], {
-    cwd,
-    env: { ...process.env, DSH_HOME: dshHome },
-    encoding: 'utf8',
-    timeout,
-  });
-  if (proc.error) throw proc.error;
-  return { status: proc.status, stdout: proc.stdout ?? '', stderr: proc.stderr ?? '' };
-}
-
-function queryOracleRow(dbPath, runId, oracleId) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    return db
-      .prepare('SELECT proof_status, v8_diff_coverage, cwd, red_receipt_sha, last_exit_code, last_summary FROM oracles WHERE run_id = ? AND oracle_id = ?')
-      .get(runId, oracleId);
-  } finally {
-    db.close();
-  }
-}
-
-// ============================================================================
-// Domain Source Templates: 2,800-File Smart-Grid SCADA Chaos Monorepo
 // ============================================================================
 
 const ARCH_MANIFEST_YAML = [
@@ -975,299 +849,37 @@ function createScadaSandbox(cargoInfo) {
     throw err;
   }
 }
-
 // ============================================================================
-// Isolated Compiled DSH Host Runtime Harness
+// Main live execution
 // ============================================================================
 
-function createIsolatedDshHost(label) {
-  const agentsMap = new Map();
-  const eventListeners = new Map();
-  const registeredTools = new Map();
-  const registeredCommands = new Map();
-  const registeredProjections = new Map();
-  const toolGuards = [];
-  const providedServices = new Map();
-  const registryCallbacks = new Set();
-  let activeScope = null;
-  let isolatedBucket = null;
-  let tokenSeq = 0;
+const savedPath = process.env.PATH ?? '';
+const savedCargoTarget = process.env.CARGO_TARGET_DIR;
+const cargoInfo = detectToolchain('cargo', ['--version'], [join(homedir(), '.cargo', 'bin'), '/opt/homebrew/bin', '/usr/local/bin']);
+const goInfo = detectToolchain('go', ['version'], ['/opt/homebrew/bin', '/usr/local/go/bin', '/usr/local/bin']);
+const pyInfo = detectToolchain('python3', ['--version'], ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']);
+const clangInfo = detectToolchain('clang++', ['--version'], ['/usr/bin', '/opt/homebrew/bin', '/usr/local/bin']);
+assert.ok(goInfo, 'Expected real Go toolchain on host for go test -json');
+assert.ok(pyInfo, 'Expected real Python 3 toolchain on host for python3 -m unittest');
 
-  let workflowHandler = async () => {
-    throw new Error('Unexpected workflowEngine.start invocation');
-  };
-
-  const emit = (event, ...args) => {
-    for (const listener of [...(eventListeners.get(event) ?? [])]) {
-      listener(...args);
-    }
-  };
-
-  const createScopedCtx = () => {
-    const scopeDisposers = [];
-    const scopeEffects = [];
-    const track = (d) => {
-      if (typeof d !== 'function') return () => {};
-      let done = false;
-      const once = () => {
-        if (done) return;
-        done = true;
-        d();
-      };
-      scopeDisposers.push(once);
-      return once;
-    };
-
-    const services = {
-      agents: {
-        get: (id) => agentsMap.get(id),
-        list: () => [...agentsMap.values()],
-        bySession: (sid) => [...agentsMap.values()].find((a) => a.sessionId === sid),
-      },
-      tools: {
-        register: (def, options) => {
-          const entry = { def, ...(options ? { options } : {}) };
-          registeredTools.set(def.name, entry);
-          return track(() => {
-            if (registeredTools.get(def.name) === entry) registeredTools.delete(def.name);
-          });
-        },
-        guard: (fn) => {
-          toolGuards.push(fn);
-          return track(() => {
-            const idx = toolGuards.indexOf(fn);
-            if (idx >= 0) toolGuards.splice(idx, 1);
-          });
-        },
-        get: (toolName) => registeredTools.get(toolName)?.def,
-      },
-      commands: {
-        register: (def) => {
-          registeredCommands.set(def.name, def);
-          return track(() => {
-            if (registeredCommands.get(def.name) === def) registeredCommands.delete(def.name);
-          });
-        },
-      },
-      systemPrompt: {
-        context: () => () => {},
-      },
-      sessionProjections: {
-        register: (spec) => {
-          registeredProjections.set(spec.id, spec);
-          return track(() => {
-            if (registeredProjections.get(spec.id) === spec) registeredProjections.delete(spec.id);
-          });
-        },
-        appendPluginRecord: () => {},
-      },
-      goals: {
-        create: async (opts) => ({
-          id: `goal-${label}-${Date.now()}`,
-          revision: 1,
-          objective: opts.objective,
-          status: 'active',
-        }),
-        get: () => undefined,
-        update: () => undefined,
-      },
-      workflowEngine: {
-        start: (opts) => workflowHandler(opts),
-      },
-    };
-
-    const ctx = {
-      ...services,
-      registry: { has: (cb) => registryCallbacks.has(cb) },
-      get: (svcName) => services[svcName] ?? providedServices.get(svcName),
-      provide: (svcName, value) => {
-        providedServices.set(svcName, value);
-        services[svcName] = value;
-      },
-      inject: (deps, callback) => {
-        if (deps.every((d) => d in services)) void callback(ctx);
-        return () => {};
-      },
-      on: (event, listener, opts) => {
-        const list = eventListeners.get(event) ?? [];
-        if (opts?.prepend) list.unshift(listener);
-        else list.push(listener);
-        eventListeners.set(event, list);
-        return track(() => {
-          const cur = eventListeners.get(event);
-          if (!cur) return;
-          const idx = cur.indexOf(listener);
-          if (idx >= 0) cur.splice(idx, 1);
-        });
-      },
-      effect: (fn) => {
-        const cleanup = fn();
-        if (typeof cleanup === 'function') scopeEffects.push(cleanup);
-        return () => {
-          if (typeof cleanup === 'function') {
-            const idx = scopeEffects.indexOf(cleanup);
-            if (idx >= 0) scopeEffects.splice(idx, 1);
-            cleanup();
-          }
-        };
-      },
-      plugin: () => undefined,
-    };
-
-    return {
-      ctx,
-      disposeScope: () => {
-        while (scopeEffects.length > 0) scopeEffects.pop()?.();
-        while (scopeDisposers.length > 0) scopeDisposers.pop()?.();
-      },
-    };
-  };
-
-  const dispatchToolPipeline = async (exec, leaf) => {
-    for (const guard of [...toolGuards]) {
-      const decision = guard(exec);
-      if (decision) {
-        return {
-          isError: true,
-          content: JSON.stringify({ ok: false, blocked: true, phase: 'guard', reason: decision.reason, info: decision.info }),
-        };
-      }
-    }
-
-    const preListeners = [...(eventListeners.get('tools/pre-execute') ?? [])];
-    let preIdx = 0;
-    const runPre = async () => {
-      const listener = preListeners[preIdx++];
-      if (!listener) return undefined;
-      return listener(exec, runPre);
-    };
-    const preDecision = await runPre();
-    if (preDecision?.kind === 'deny') {
-      return {
-        isError: true,
-        content: JSON.stringify({ ok: false, blocked: true, phase: 'pre-execute', reason: preDecision.reason, info: preDecision.info }),
-      };
-    }
-
-    const middlewares = [...(eventListeners.get('tools/execute') ?? [])];
-    let mwIdx = 0;
-    const runNext = async () => {
-      const mw = middlewares[mwIdx++];
-      if (mw) return mw(exec, runNext);
-      return leaf();
-    };
-    const result = await runNext();
-
-    for (const listener of [...(eventListeners.get('tools/post-execute') ?? [])]) {
-      await listener(exec, result);
-    }
-    return result;
-  };
-
-  const mountBuiltHost = async (mod, config = {}) => {
-    const { ctx, disposeScope } = createScopedCtx();
-    const retainerMap = globalThis[mod.HMR_RETAINER_SYMBOL];
-    retainerMap?.delete(mod.name);
-    registryCallbacks.add(mod.apply);
-    const service = mod.apply(ctx, config);
-    isolatedBucket = mod.acquireRetainedState(mod.name);
-    globalThis[mod.HMR_RETAINER_SYMBOL]?.delete(mod.name);
-    await Promise.resolve();
-    activeScope = {
-      mod,
-      service,
-      dispose: () => {
-        registryCallbacks.delete(mod.apply);
-        disposeScope();
-      },
-    };
-    return service;
-  };
-
-  const disposeAsRemoval = () => {
-    if (activeScope) {
-      const scope = activeScope;
-      emit('internal/plugin', {
-        uid: null,
-        callback: scope.mod.apply,
-        runtime: { callback: scope.mod.apply },
-        reason: 'removal',
-      });
-      scope.dispose();
-      isolatedBucket?.state?.disposeAllStores?.();
-      activeScope = null;
-    }
-  };
-
-  return {
-    mountBuiltHost,
-    disposeAsRemoval,
-    registerAgent(agent) {
-      agentsMap.set(agent.id, agent);
-      if (agent.sessionId) agentsMap.set(agent.sessionId, agent);
-    },
-    setWorkflowHandler(fn) {
-      workflowHandler = fn;
-    },
-    emit,
-    getActiveMod: () => activeScope?.mod,
-    async runCommand(name, input, agent) {
-      const cmd = registeredCommands.get(name);
-      assert.ok(cmd, `Command /${name} not registered`);
-      return cmd.handler({
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        input,
-        agent,
-      });
-    },
-    async callBerryTool(name, args, agent) {
-      const entry = registeredTools.get(name);
-      assert.ok(entry, `Tool ${name} not registered`);
-      const exec = {
-        token: Symbol(`${label}-${name}-${++tokenSeq}`),
-        name,
-        arguments: args,
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        agent,
-      };
-      return dispatchToolPipeline(exec, () => entry.def.execute(args, exec));
-    },
-    async dispatchWriteTool(relPath, content, agent) {
-      const absPath = join(agent.workspaceRoot, relPath);
-      const exec = {
-        token: Symbol(`${label}-write-${++tokenSeq}`),
-        name: 'write',
-        arguments: { file_path: relPath, content },
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        agent,
-      };
-      return dispatchToolPipeline(exec, async () => {
-        mkdirSync(dirname(absPath), { recursive: true });
-        writeFileSync(absPath, content, 'utf8');
-        return { isError: false, content: `wrote ${relPath}` };
-      });
-    },
-    getState: () => isolatedBucket?.state,
-    getService: () => activeScope?.service,
-  };
-}
-
-// ============================================================================
-// Main Live 4-Stage Execution
-// ============================================================================
 
 async function main() {
-  verifyBuiltBundles();
-  const [coreMod, enginesMod, hostMod] = await Promise.all([
-    import(pathToFileURL(CORE_ENTRY).href),
-    import(pathToFileURL(ENGINES_ENTRY).href),
-    importBuiltHost('scada44'),
-  ]);
-
-  const { verifyEventHashChain } = coreMod;
+  await runDomainDemo({
+    slug: 'energy-grid-scada-chaos',
+    domain: 'Smart-Grid SCADA chaos & fail-closed suite',
+    services: ['scada', 'a-substation'],
+    languages: ['cpp', 'rust', 'go', 'python', 'javascript'],
+    oracleFiles: ['scada/chaos-tests/pgid-orphan.test.mjs'],
+    tierLadder: [3],
+    async createSandbox() {
+      const sb = createScadaSandbox(cargoInfo);
+      const extraBins = [cargoInfo ? cargoInfo.binDir : sb.cargoShimDir, goInfo.binDir, pyInfo.binDir].filter(Boolean);
+      process.env.PATH = `${extraBins.join(delimiter)}${delimiter}${savedPath}`;
+      process.env.CARGO_TARGET_DIR = sb.cargoTargetDir;
+      return { ...sb, repo: sb.repoRoot, repoRoot: sb.repoRoot };
+    },
+    async run(demo) {
+  const { verifyEventHashChain } = demo.core;
   const {
     CODE_SCHEMA_VERSION,
     GitWorkspaceEngine,
@@ -1281,31 +893,15 @@ async function main() {
     runSqliteMigrations,
     validateOracleArgv,
     verifyGitControlPlane,
-  } = enginesMod;
+  } = demo.engines;
+  const hostMod = await importBuiltHost('scada44');
 
-  const cargoInfo = detectToolchain('cargo', ['--version'], [join(homedir(), '.cargo', 'bin'), '/opt/homebrew/bin', '/usr/local/bin']);
-  const goInfo = detectToolchain('go', ['version'], ['/opt/homebrew/bin', '/usr/local/go/bin', '/usr/local/bin']);
-  const pyInfo = detectToolchain('python3', ['--version'], ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']);
-  const clangInfo = detectToolchain('clang++', ['--version'], ['/usr/bin', '/opt/homebrew/bin', '/usr/local/bin']);
-  assert.ok(goInfo, 'Expected real Go toolchain on host for go test -json');
-  assert.ok(pyInfo, 'Expected real Python 3 toolchain on host for python3 -m unittest');
 
-  const savedPath = process.env.PATH ?? '';
-  const savedCargoTarget = process.env.CARGO_TARGET_DIR;
   const restoreModes = [];
   const orphanPidsToReap = [];
   const exposedBugs = [];
-  let sandbox = null;
-  let host = null;
-
-  try {
-    sandbox = createScadaSandbox(cargoInfo);
-    const { root, repoRoot, dshHome, cargoTargetDir, cargoShimDir, trackedCount, seedMs } = sandbox;
-
-    // Configure PATH & CARGO_TARGET_DIR so real cargo compiles cleanly outside repoRoot
-    const extraBins = [cargoInfo ? cargoInfo.binDir : cargoShimDir, goInfo.binDir, pyInfo.binDir].filter(Boolean);
-    process.env.PATH = `${extraBins.join(delimiter)}${delimiter}${savedPath}`;
-    process.env.CARGO_TARGET_DIR = cargoTargetDir;
+  const sandbox = demo.sandbox;
+  const { root, repoRoot, dshHome, cargoTargetDir, cargoShimDir, trackedCount, seedMs } = sandbox;
 
     console.log(
       'Large-Project Demo #44: 2,800-File Critical-Infrastructure Smart-Grid SCADA Chaos Monorepo (Real chmod 0555 EACCES Partial-Rollback Resilience + Non-Cone vs Cone git sparse-checkout + SIGTERM-Trapping -pgid Orphan Kill + SQLite user_version=99 & Corrupt-Header Fail-Closed + 5 Languages)',
@@ -1537,7 +1133,7 @@ async function main() {
     stage(3, '5-Language Built-In SCADA Verification (0 custom verifiers) + SQLite user_version=99 & Truncated DB Fail-Closed');
 
     // 3a. Mount REAL compiled packages/dsh-host/lib/index.js with external $DSH_HOME
-    host = createIsolatedDshHost('scada-demo44');
+    const host = demo.hostFor('scada-demo44');
     const service = await host.mountBuiltHost(hostMod, { dshHome });
     const state = host.getState();
     assert.equal(service.getVerifiers().length, 0, 'Expected 0 custom verifiers');
@@ -1555,6 +1151,7 @@ async function main() {
     assert.ok(typeof startMsg === 'string' || startMsg?.ok === true, `Unexpected /ultracode response: ${JSON.stringify(startMsg)}`);
     const summary0 = service.getActiveRunSummary(sessionId);
     assert.ok(summary0 && summary0.tier === 3 && summary0.state === 'SCOPING', `Expected T3 SCOPING, got ${JSON.stringify(summary0)}`);
+    demo.tier(3);
     const runId = summary0.runId;
     const store = state.stores.get(repoRoot);
     assert.ok(store, 'Expected active SqliteStateStore bound for repoRoot');
@@ -2134,45 +1731,17 @@ async function main() {
     for (const bug of exposedBugs) console.log(`EXPOSED_BUG    : ${bug}`);
 
     hr();
-    const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
+    const elapsedSec = demo.elapsedSec();
     console.log(
       `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | W81-03 EACCES=PASS | W81-01/02 sparse=PASS | -pgid SIGTERM-trap=0 survivors | SQLite v99+corrupt=FAIL_CLOSED | 5-Lang=PASS | Curia 0 warnings | zero repo pollution | proves=SCADA chaos suite fails closed under permissions and kills`,
     );
-  } finally {
-    process.env.PATH = savedPath;
-    if (savedCargoTarget === undefined) delete process.env.CARGO_TARGET_DIR;
-    else process.env.CARGO_TARGET_DIR = savedCargoTarget;
-
-    // Failsafe reap of any test PIDs in case of unexpected error
-    for (const pid of orphanPidsToReap) {
-      if (isPidAlive(pid)) {
-        try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
-      }
-    }
-
-    // ALWAYS chmod 0755 back before temp cleanup!
-    while (restoreModes.length > 0) {
-      const entry = restoreModes.pop();
-      try {
-        chmodSync(entry.path, entry.mode);
-      } catch {
-        /* ignore if already removed */
-      }
-    }
-
-    try {
-      host?.disposeAsRemoval();
-    } catch {
-      /* ignore host teardown error */
-    }
-    if (sandbox?.root) {
-      try {
-        rmSync(sandbox.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      } catch {
-        /* ignore temp cleanup error */
-      }
-    }
-  }
+    },
+    onCleanup() {
+      process.env.PATH = savedPath;
+      if (savedCargoTarget === undefined) delete process.env.CARGO_TARGET_DIR;
+      else process.env.CARGO_TARGET_DIR = savedCargoTarget;
+    },
+  });
 }
 
 main().catch((err) => {

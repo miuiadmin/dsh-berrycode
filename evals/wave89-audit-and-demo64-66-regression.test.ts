@@ -1,6 +1,6 @@
 /**
  * Wave 89 regression suite: W89-F1/F2/F3 audit fixes + EXPOSED-2 worktree-move re-key fix
- * + upstream exposed-bug characterization + demos #64/#65/#66 wiring parity + core LOC hard cap enforced by the shared CORE_LOC_CEIL.
+ * + upstream exposed-bug characterization + demo catalog wiring parity + core LOC hard cap enforced by the shared CORE_LOC_CEIL.
  *
  * Verdicts recorded per task contract:
  * - W89-F1 (P1: W88-01 raw-hashed MERGE_HEAD/CHERRY_PICK_HEAD/REVERT_HEAD/AUTO_MERGE +
@@ -57,6 +57,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { machineBudget as evalMachineBudget } from '../examples/perf-budget.mjs';
 import { CORE_LOC_CEIL, countCoreLoc, describeLocBudget } from './helpers/loc-budget.js';
+import { readDemoCatalog } from './helpers/demo-catalog.js';
 import { GitWorkspaceEngine, listDirtyPaths, resolveExternalDbPath, runDiffGuard, SqliteStateStore, unbornStagedDiff, verifyGitControlPlane } from '../packages/engines/src/index.js';
 import { buildHostGitDiff } from '../packages/dsh-host/src/tools.js';
 import { runCli } from '../packages/cli/src/bin.js';
@@ -402,38 +403,9 @@ describe('Wave 89 Audit Fixes & Demos #64-#66 Regression Suite', () => {
     } finally { store.close(); }
   }, 60_000);
 
-  it('W89-5 demos #64/#65/#66 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
-    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
-    const newDemos = [
-      ['demo:wtmove', 'examples/run-worktree-move-indexv4-demo.mjs', 'evals/worktree-move-indexv4-demo.test.ts'],
-      ['demo:megadiff', 'examples/run-mega-diff-rename-linearity-demo.mjs', 'evals/mega-diff-rename-linearity-demo.test.ts'],
-      ['demo:space100k', 'examples/run-planetary-space-ground-100k-scale-demo.mjs', 'evals/planetary-space-ground-100k-scale-demo.test.ts'],
-    ] as const;
-    for (const [script, demo, evalFile] of newDemos) {
-      expect(pkg.scripts[script]).toBe(`node ${demo}`);
-      expect(existsSync(join(REPO_ROOT, demo))).toBe(true);
-      expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
-    }
-    const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(66);
-    expect(steps.slice(-3)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
-    expect(new Set(steps).size).toBe(66);
-
-    const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 66 个示例索引');
-    expect(examplesReadme).toContain('全部 66 个');
-    expect(examplesReadme).toContain('所有 66 个示例脚本');
-    expect(examplesReadme).toContain('五十四大规模化');
-    expect(examplesReadme).not.toContain('63 个');
-    expect(examplesReadme).not.toContain('五十一');
-    for (const [script, demo, evalFile] of newDemos) {
-      expect(examplesReadme).toContain(`pnpm run ${script}`);
-      expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);
-      expect(examplesReadme).toContain(`(../${evalFile})`);
-    }
-    expect(examplesReadme).toContain('| 64 | [run-worktree-move-indexv4-demo.mjs]');
-    expect(examplesReadme).toContain('| 65 | [run-mega-diff-rename-linearity-demo.mjs]');
-    expect(examplesReadme).toContain('| 66 | [run-planetary-space-ground-100k-scale-demo.mjs]');
+  it('W89-5 demo catalog wiring: demo:all, single-run scripts and examples/README.md stay paired with the surviving demos, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
+    const report = readDemoCatalog();
+    expect(report.violations, `Demo catalog is not self-consistent:\n${report.violations.join('\n')}`).toEqual([]);
 
     // HARD CAP: total physical LOC across the canonical package/src dirs (see evals/helpers/loc-budget.ts).
     const loc = countCoreLoc();

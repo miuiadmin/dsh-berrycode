@@ -13,7 +13,7 @@
  *
  * Runs against REAL compiled `packages/dsh-host/lib/index.js`, `packages/dsh-host/lib/client.js`,
  * and `packages/cli/lib/bin.js` with an isolated temp origin + real sparse-checkout clone +
- * external `$DSH_HOME`, 100% cleaned in `finally`.
+ * external `$DSH_HOME`. The shared scaffolding lives in `examples/lib/domain-harness.mjs`.
  *
  * Run with: node examples/run-automotive-adas-safety-monorepo-demo.mjs
  */
@@ -36,196 +36,39 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
-import { registerHooks } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { runInNewContext } from 'node:vm';
+import {
+  createCompiledDshHost,
+  detectRealCargo,
+  detectToolVersion,
+  gitSync,
+  hr,
+  importBuiltHost,
+  listMatchingFiles,
+  loadBuiltClient,
+  parseJson,
+  queryOracleRow,
+  runCompiledCli,
+  runCompiledCliAsync,
+  runCompiledCliSync,
+  runDomainDemo,
+  stage,
+  writeFilesInBatches,
+  CHECK_DOCS_SRC,
+  TSC_BIN,
+} from './lib/domain-harness.mjs';
 
 const execFileAsync = promisify(execFile);
-
-const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(DEMO_DIR, '..');
-const HOST_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
-const CLIENT_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/client.js');
-const CLI_BUNDLE = resolve(REPO_ROOT, 'packages/cli/lib/bin.js');
-const CORE_ENTRY = resolve(REPO_ROOT, 'packages/core/src/index.ts');
-const ENGINES_ENTRY = resolve(REPO_ROOT, 'packages/engines/src/index.ts');
-const TSC_BIN = resolve(REPO_ROOT, 'node_modules/typescript/bin/tsc');
-const CHECK_DOCS_SRC = resolve(REPO_ROOT, 'evals/fixtures/check-docs.mjs');
 
 const INFOTAINMENT_SUBDIRS = ['media', 'nav', 'voice', 'cluster', 'carplay'];
 const MANUFACTURING_SUBDIRS = ['eol-flash', 'calibration', 'mes-sync', 'qa-vision', 'supply-chain'];
 const EXCLUDED_FILES_PER_SUBDIR = 250; // 5 x 250 = 1,250 infotainment + 1,250 manufacturing = 2,500 excluded!
 const EXPECTED_EXCLUDED_FILES = (INFOTAINMENT_SUBDIRS.length + MANUFACTURING_SUBDIRS.length) * EXCLUDED_FILES_PER_SUBDIR;
-const WRITE_BATCH_SIZE = 256;
-
 // Dynamically assembled synthetic secret so Dogfood Diff Guard stays 100% clean
 const SYNTH_ADAS_CAN_SECRET = ['sk', 'proj', 'AdasLidarCalibKey7391842605'].join('-');
-
-const tStart = performance.now();
-const hr = () => console.log('─'.repeat(80));
-const stage = (num, title) => {
-  console.log(`\n[Stage ${num}] ${title}`);
-  hr();
-};
-
-// Enable bare Node TypeScript resolution for local .js -> .ts specifiers inside packages/
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.endsWith('.js') &&
-      context.parentURL?.startsWith('file://') &&
-      context.parentURL.includes('/packages/')
-    ) {
-      const tsCandidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier.slice(0, -3)}.ts`);
-      if (existsSync(tsCandidate)) {
-        return nextResolve(pathToFileURL(tsCandidate).href, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-function verifyBuiltBundles() {
-  assert.ok(existsSync(HOST_BUNDLE), `Missing compiled host bundle: ${HOST_BUNDLE}`);
-  assert.ok(existsSync(CLIENT_BUNDLE), `Missing compiled client bundle: ${CLIENT_BUNDLE}`);
-  assert.ok(existsSync(CLI_BUNDLE), `Missing compiled CLI bundle: ${CLI_BUNDLE}`);
-  assert.ok(existsSync(TSC_BIN), `Missing workspace TypeScript compiler: ${TSC_BIN}`);
-  assert.ok(existsSync(CHECK_DOCS_SRC), `Missing Curia check-docs.mjs: ${CHECK_DOCS_SRC}`);
-}
-
-let importSeq = 0;
-async function importBuiltHost(tag) {
-  return import(`${pathToFileURL(HOST_BUNDLE).href}?demo38=${tag}-${++importSeq}-${Date.now()}`);
-}
-
-function loadBuiltClient() {
-  let loaded;
-  runInNewContext(readFileSync(CLIENT_BUNDLE, 'utf8'), {
-    window: {
-      __ModuleLoader__: {
-        load(entry) {
-          loaded = entry;
-        },
-      },
-    },
-  });
-  assert.equal(loaded?.id, 'dsh-berrycode', 'Expected compiled client.js to register dsh-berrycode');
-  return loaded.factory(() => {
-    throw new Error('Unexpected external require in compiled client.js');
-  });
-}
-
-function gitSync(cwd, args, extraEnv = {}, timeout = 60_000) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: { ...process.env, ...extraEnv },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 32 * 1024 * 1024,
-    timeout,
-  }).trim();
-}
-
-function parseJson(res) {
-  assert.ok(res && typeof res.content === 'string', `Expected tool result string, got: ${JSON.stringify(res)}`);
-  return JSON.parse(res.content);
-}
-
-function listMatchingFiles(dirRoot, testFn) {
-  const found = [];
-  const walk = (dir) => {
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      if (ent.name === '.git' || ent.name === 'node_modules') continue;
-      const abs = join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (testFn(ent.name, true)) found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-        walk(abs);
-      } else if (testFn(ent.name, false)) {
-        found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-      }
-    }
-  };
-  walk(dirRoot);
-  return found.sort();
-}
-
-function queryOracleRow(dbPath, runId, oracleId) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    return db
-      .prepare('SELECT proof_status, v8_diff_coverage, cwd, last_summary FROM oracles WHERE run_id = ? AND oracle_id = ?')
-      .get(runId, oracleId);
-  } finally {
-    db.close();
-  }
-}
-
-function detectRealCargo() {
-  const candidateDirs = [
-    ...(process.env.PATH ?? '').split(delimiter).filter(Boolean),
-    join(homedir(), '.cargo', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-  ];
-  const seen = new Set();
-  for (const dir of candidateDirs) {
-    if (seen.has(dir)) continue;
-    seen.add(dir);
-    const cargoPath = join(dir, 'cargo');
-    try {
-      accessSync(cargoPath, constants.X_OK);
-      const probe = spawnSync(cargoPath, ['--version'], {
-        env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH ?? ''}` },
-        encoding: 'utf8',
-        timeout: 5_000,
-      });
-      if (probe.status === 0 && probe.stdout.trim()) {
-        return { binDir: dir, version: probe.stdout.trim() };
-      }
-    } catch {
-      /* continue */
-    }
-  }
-  return null;
-}
-
-function detectToolVersion(bin, args = ['--version']) {
-  const r = spawnSync(bin, args, { encoding: 'utf8', timeout: 5_000 });
-  return r.status === 0 ? r.stdout.trim().split('\n')[0] : null;
-}
-
-function runCompiledCliSync(args, cwd, dshHome, extraNodeArgs = [], timeout = 45_000) {
-  return spawnSync(process.execPath, ['--no-warnings', ...extraNodeArgs, CLI_BUNDLE, ...args], {
-    cwd,
-    env: { ...process.env, DSH_HOME: dshHome },
-    encoding: 'utf8',
-    timeout,
-  });
-}
-
-async function runCompiledCliAsync(args, cwd, dshHome, extraNodeArgs = [], timeout = 45_000) {
-  try {
-    const r = await execFileAsync(process.execPath, ['--no-warnings', ...extraNodeArgs, CLI_BUNDLE, ...args], {
-      cwd,
-      env: { ...process.env, DSH_HOME: dshHome },
-      encoding: 'utf8',
-      timeout,
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    return { status: 0, stdout: r.stdout, stderr: r.stderr };
-  } catch (err) {
-    return {
-      status: typeof err?.code === 'number' ? err.code : 1,
-      stdout: String(err?.stdout ?? ''),
-      stderr: String(err?.stderr ?? err?.message ?? err),
-    };
-  }
-}
 
 // ============================================================================
 // ISO-26262 ADAS 5-Language Source & Oracle Templates
@@ -638,17 +481,6 @@ const HMI_ALERT_TEST_MJS = [
   '',
 ].join('\n');
 
-// ============================================================================
-// 3,200-File Origin + Real `git sparse-checkout --cone` Sandbox Builder
-// ============================================================================
-
-async function writeFilesInBatches(baseDir, entries) {
-  for (let i = 0; i < entries.length; i += WRITE_BATCH_SIZE) {
-    const chunk = entries.slice(i, i + WRITE_BATCH_SIZE);
-    await Promise.all(chunk.map(([rel, content]) => writeFile(join(baseDir, rel), content, 'utf8')));
-  }
-}
-
 async function createAdasMonorepoSandbox(cargoInfo) {
   const t0 = performance.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-berrycode-adas-sparse-demo-')));
@@ -899,400 +731,42 @@ async function createAdasMonorepoSandbox(cargoInfo) {
     throw err;
   }
 }
-
 // ============================================================================
-// Isolated Compiled DSH Host + Client Dock Harness (Supports Stop-Gate Events)
+// Main live execution (3,200-File ISO-26262 ADAS Monorepo + Sparse-Checkout)
 // ============================================================================
-
-function createCompiledDshHost(label) {
-  const agentsMap = new Map();
-  const eventListeners = new Map();
-  const registeredTools = new Map();
-  const registeredCommands = new Map();
-  const registeredProjections = new Map();
-  const toolGuards = [];
-  const providedServices = new Map();
-  const registryCallbacks = new Set();
-  let mountedBrowserDock = null;
-  let activeScope = null;
-  let isolatedBucket = null;
-  let tokenSeq = 0;
-
-  let workflowHandler = async () => {
-    throw new Error(`[${label}] Unexpected workflowEngine.start() call`);
-  };
-
-  const emit = (event, ...args) => {
-    for (const listener of [...(eventListeners.get(event) ?? [])]) {
-      listener(...args);
-    }
-  };
-
-  const emitAsync = async (event, ...args) => {
-    for (const listener of [...(eventListeners.get(event) ?? [])]) {
-      await listener(...args);
-    }
-  };
-
-  const createScopedCtx = () => {
-    const scopeDisposers = [];
-    const scopeEffects = [];
-    const track = (d) => {
-      if (typeof d !== 'function') return () => {};
-      let done = false;
-      const once = () => {
-        if (done) return;
-        done = true;
-        d();
-      };
-      scopeDisposers.push(once);
-      return once;
-    };
-
-    const services = {
-      agents: {
-        get: (id) => agentsMap.get(id),
-        list: () => [...agentsMap.values()],
-        bySession: (sid) => [...agentsMap.values()].find((a) => a.sessionId === sid && !a.parentId),
-      },
-      tools: {
-        register: (def, options) => {
-          const entry = { def, ...(options ? { options } : {}) };
-          registeredTools.set(def.name, entry);
-          return track(() => {
-            if (registeredTools.get(def.name) === entry) registeredTools.delete(def.name);
-          });
-        },
-        guard: (fn) => {
-          toolGuards.push(fn);
-          return track(() => {
-            const idx = toolGuards.indexOf(fn);
-            if (idx >= 0) toolGuards.splice(idx, 1);
-          });
-        },
-        get: (toolName) => registeredTools.get(toolName)?.def,
-      },
-      commands: {
-        register: (def) => {
-          registeredCommands.set(def.name, def);
-          return track(() => {
-            if (registeredCommands.get(def.name) === def) registeredCommands.delete(def.name);
-          });
-        },
-      },
-      systemPrompt: {
-        context: () => () => {},
-      },
-      sessionProjections: {
-        register: (spec) => {
-          registeredProjections.set(spec.id, spec);
-          return track(() => {
-            if (registeredProjections.get(spec.id) === spec) registeredProjections.delete(spec.id);
-          });
-        },
-        appendPluginRecord: () => {},
-      },
-      goals: {
-        create: async (opts) => ({
-          id: `goal-${label}-${Date.now()}`,
-          revision: 1,
-          objective: opts.objective,
-          status: 'active',
-        }),
-        get: () => undefined,
-        update: () => undefined,
-      },
-      workflowEngine: {
-        start: (opts) => workflowHandler(opts),
-      },
-    };
-
-    const ctx = {
-      ...services,
-      registry: { has: (cb) => registryCallbacks.has(cb) },
-      get: (svcName) => services[svcName] ?? providedServices.get(svcName),
-      provide: (svcName, value) => {
-        providedServices.set(svcName, value);
-        services[svcName] = value;
-      },
-      inject: (deps, callback) => {
-        if (deps.every((d) => d in services)) void callback(ctx);
-        return () => {};
-      },
-      on: (event, listener, opts) => {
-        const list = eventListeners.get(event) ?? [];
-        if (opts?.prepend) list.unshift(listener);
-        else list.push(listener);
-        eventListeners.set(event, list);
-        return track(() => {
-          const cur = eventListeners.get(event);
-          if (!cur) return;
-          const idx = cur.indexOf(listener);
-          if (idx >= 0) cur.splice(idx, 1);
-        });
-      },
-      effect: (fn) => {
-        const cleanup = fn();
-        if (typeof cleanup === 'function') scopeEffects.push(cleanup);
-        return () => {
-          if (typeof cleanup === 'function') {
-            const idx = scopeEffects.indexOf(cleanup);
-            if (idx >= 0) scopeEffects.splice(idx, 1);
-            cleanup();
-          }
-        };
-      },
-      plugin: () => undefined,
-    };
-
-    return {
-      ctx,
-      disposeScope: () => {
-        while (scopeEffects.length > 0) scopeEffects.pop()?.();
-        while (scopeDisposers.length > 0) scopeDisposers.pop()?.();
-      },
-    };
-  };
-
-  const dispatchToolPipeline = async (exec, leaf) => {
-    for (const guard of [...toolGuards]) {
-      const decision = guard(exec);
-      if (decision) {
-        return {
-          isError: true,
-          content: JSON.stringify({ ok: false, blocked: true, reason: decision.reason, info: decision.info }),
-        };
-      }
-    }
-
-    const preListeners = [...(eventListeners.get('tools/pre-execute') ?? [])];
-    let preIdx = 0;
-    const runPre = async () => {
-      const listener = preListeners[preIdx++];
-      if (!listener) return undefined;
-      return listener(exec, runPre);
-    };
-    const preDecision = await runPre();
-    if (preDecision?.kind === 'deny') {
-      return {
-        isError: true,
-        content: JSON.stringify({ ok: false, blocked: true, reason: preDecision.reason, info: preDecision.info }),
-      };
-    }
-
-    const middlewares = [...(eventListeners.get('tools/execute') ?? [])];
-    let mwIdx = 0;
-    const runNext = async () => {
-      const mw = middlewares[mwIdx++];
-      if (mw) return mw(exec, runNext);
-      return leaf();
-    };
-    const result = await runNext();
-
-    for (const listener of [...(eventListeners.get('tools/post-execute') ?? [])]) {
-      await listener(exec, result);
-    }
-    return result;
-  };
-
-  const mountBuiltHost = async (mod, config = {}) => {
-    const { ctx, disposeScope } = createScopedCtx();
-    const retainerMap = globalThis[mod.HMR_RETAINER_SYMBOL];
-    retainerMap?.delete(mod.name);
-    registryCallbacks.add(mod.apply);
-    const service = mod.apply(ctx, config);
-    isolatedBucket = globalThis[mod.HMR_RETAINER_SYMBOL]?.get(mod.name) ?? null;
-    globalThis[mod.HMR_RETAINER_SYMBOL]?.delete(mod.name);
-    await Promise.resolve();
-    activeScope = {
-      mod,
-      service,
-      dispose: () => {
-        registryCallbacks.delete(mod.apply);
-        disposeScope();
-      },
-    };
-    return service;
-  };
-
-  const mountBuiltClient = (clientMod) => {
-    const connection = {
-      getSessionProjection: (sessionId, key) => {
-        if (!sessionId) return null;
-        return registeredProjections.get(key)?.project(sessionId) ?? null;
-      },
-      sendCommand: () => {},
-    };
-    const conversation = {
-      registerInputDock: (reg) => {
-        mountedBrowserDock = reg;
-        return () => {
-          if (mountedBrowserDock === reg) mountedBrowserDock = null;
-        };
-      },
-      submitCommand: () => {},
-    };
-    const clientServices = {
-      connection,
-      '@deepseek-ai/dsh-client-connection': connection,
-      conversation,
-      '@deepseek-ai/dsh-client-ui-conversation': conversation,
-    };
-    clientMod.apply({
-      connection,
-      conversation,
-      get: (svcName) => clientServices[svcName],
-    });
-  };
-
-  const disposeAsRemoval = () => {
-    if (activeScope) {
-      const scope = activeScope;
-      emit('internal/plugin', {
-        uid: null,
-        callback: scope.mod.apply,
-        runtime: { callback: scope.mod.apply },
-        reason: 'removal',
-      });
-      scope.dispose();
-      activeScope = null;
-    }
-    isolatedBucket?.state?.disposeAllStores();
-    mountedBrowserDock = null;
-  };
-
-  return {
-    label,
-    registerAgent: (agent) => agentsMap.set(agent.id, agent),
-    setWorkflowHandler: (fn) => {
-      workflowHandler = fn;
-    },
-    mountBuiltHost,
-    mountBuiltClient,
-    renderBrowserDock: (sessionId) => (mountedBrowserDock ? mountedBrowserDock.render({ sessionId }) : null),
-    getActiveMod: () => {
-      assert.ok(activeScope, `[${label}] No active BerryCode host mounted`);
-      return activeScope.mod;
-    },
-    getService: () => {
-      assert.ok(activeScope, `[${label}] No active BerryCode host mounted`);
-      return activeScope.service;
-    },
-    getState: () => {
-      assert.ok(isolatedBucket, `[${label}] Host not mounted`);
-      return isolatedBucket.state;
-    },
-    emit,
-    emitAsync,
-    runCommandHandler: async (commandName, input, execCtx) => {
-      const def = registeredCommands.get(commandName);
-      assert.ok(def, `[${label}] Command /${commandName} not registered`);
-      return def.handler({
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        input,
-        agent: execCtx.agent,
-      });
-    },
-    callBerryTool: async (toolName, args, execCtx) => {
-      const entry = registeredTools.get(toolName);
-      assert.ok(entry, `[${label}] Tool ${toolName} not registered`);
-      const exec = {
-        token: `tok-${label}-${++tokenSeq}`,
-        name: toolName,
-        arguments: args,
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatchToolPipeline(exec, () => entry.def.execute(args, exec));
-    },
-    dispatchWriteTool: async (relPath, content, execCtx) => {
-      const absPath = join(execCtx.workspaceRoot, relPath);
-      const exec = {
-        token: `tok-${label}-${++tokenSeq}`,
-        name: 'write',
-        arguments: { file_path: absPath, content },
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatchToolPipeline(exec, () => {
-        mkdirSync(dirname(absPath), { recursive: true });
-        writeFileSync(absPath, content, 'utf8');
-        return { isError: false, content: `wrote ${relPath}` };
-      });
-    },
-    dispatchUpdateGoalComplete: async (execCtx) => {
-      const exec = {
-        token: `tok-${label}-${++tokenSeq}`,
-        name: 'update_goal',
-        arguments: { action: 'complete', goal_id: 'goal-adas-1', revision: 1 },
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatchToolPipeline(exec, () => ({ isError: false, content: JSON.stringify({ ok: true, completed: true }) }));
-    },
-    runPreExecuteUpdateGoalComplete: async (execCtx) => {
-      const exec = {
-        token: `tok-${label}-${++tokenSeq}`,
-        name: 'update_goal',
-        arguments: { action: 'complete', goal_id: 'goal-adas-1', revision: 1 },
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      const preListeners = [...(eventListeners.get('tools/pre-execute') ?? [])];
-      let preIdx = 0;
-      const runPre = async () => {
-        const listener = preListeners[preIdx++];
-        if (!listener) return undefined;
-        return listener(exec, runPre);
-      };
-      return runPre();
-    },
-    disposeAsRemoval,
-  };
-}
-
-// ============================================================================
-// Main Live Execution (3,200-File ISO-26262 ADAS Monorepo + Sparse-Checkout)
-// ============================================================================
-
-verifyBuiltBundles();
-const { verifyEventHashChain } = await import(pathToFileURL(CORE_ENTRY).href);
-const {
-  GitWorkspaceEngine,
-  augmentWithMachineReport,
-  listDirtyPaths,
-  parseMachineReport,
-  validateOracleArgv,
-  verifyGitControlPlane,
-} = await import(pathToFileURL(ENGINES_ENTRY).href);
 
 const cargoInfo = detectRealCargo();
 const goVersion = detectToolVersion('go', ['version']);
 const pyVersion = detectToolVersion('python3', ['--version']);
 const clangVersion = detectToolVersion('clang++', ['--version']);
 
-let sandbox = null;
-const hosts = [];
 const exposedBugs = [];
 const origPath = process.env.PATH ?? '';
 const origCargoTargetDir = process.env.CARGO_TARGET_DIR;
 const origPyNoBytecode = process.env.PYTHONDONTWRITEBYTECODE;
 
-try {
-  sandbox = await createAdasMonorepoSandbox(cargoInfo);
+async function main() {
+  await runDomainDemo({
+    slug: 'automotive-adas',
+    domain: 'ISO-26262 Automotive ADAS Safety Monorepo (sparse-checkout --cone)',
+    services: ['adas', 'infotainment', 'manufacturing'],
+    languages: ['cpp', 'rust', 'go', 'python', 'typescript'],
+    oracleFiles: ['adas/hmi-ts/tests/alert-dispatcher.test.mjs'],
+    tierLadder: [3],
+    async createSandbox() {
+      const sb = await createAdasMonorepoSandbox(cargoInfo);
+      const cargoPathPrefix = cargoInfo ? cargoInfo.binDir : sb.cargoShimDir;
+      process.env.PATH = `${cargoPathPrefix}${delimiter}${origPath}`;
+      process.env.CARGO_TARGET_DIR = sb.cargoTargetDir;
+      process.env.PYTHONDONTWRITEBYTECODE = '1';
+      return { ...sb, repo: sb.sparseRepo, repoRoot: sb.sparseRepo };
+    },
+    async run(demo) {
+      const sandbox = demo.sandbox;
   const { root, originRepo, sparseRepo, dshHome, cargoTargetDir, cargoShimDir, seedMs, writeMs, originCommitMs, sparseMs } =
     sandbox;
-
-  // Configure Rust & Python child env so real cargo compiles outside repoRoot and Python creates 0 __pycache__
-  const cargoPathPrefix = cargoInfo ? cargoInfo.binDir : cargoShimDir;
-  process.env.PATH = `${cargoPathPrefix}${delimiter}${origPath}`;
-  process.env.CARGO_TARGET_DIR = cargoTargetDir;
-  process.env.PYTHONDONTWRITEBYTECODE = '1';
+  const { GitWorkspaceEngine, augmentWithMachineReport, listDirtyPaths, parseMachineReport, validateOracleArgv, verifyGitControlPlane } = demo.engines;
+  const { verifyEventHashChain } = demo.core;
 
   console.log(
     'Large-Project Demo #38: 3,200-File ISO-26262 Automotive ADAS Safety Monorepo (REAL git sparse-checkout --cone + 4-Process Concurrent CLI + Stop-Gate Loop-Termination + 5-Language Built-In Runners)',
@@ -1579,8 +1053,7 @@ try {
 
   const hostMod = await importBuiltHost('adas-t3');
   const clientMod = loadBuiltClient();
-  const host = createCompiledDshHost('adas-t3');
-  hosts.push(host);
+  const host = demo.hostFor('adas-t3');
   const service = await host.mountBuiltHost(hostMod, { dshHome });
   host.mountBuiltClient(clientMod);
   const state = host.getState();
@@ -1618,6 +1091,7 @@ try {
   assert.equal(startRes.ok, true, `Failed to start /ultracode: ${JSON.stringify(startRes)}`);
   const summary0 = service.getActiveRunSummary(sessionId);
   assert.ok(summary0 && summary0.tier === 3 && summary0.state === 'SCOPING');
+  demo.tier(3);
   const runId = summary0.runId;
   const store = state.stores.get(activeRepo);
   assert.ok(store, 'Expected active SqliteStateStore bound for activeRepo');
@@ -2149,26 +1623,23 @@ try {
     console.log(`EXPOSED_BUG    : ${bug}`);
   }
 
-  const totalSec = ((performance.now() - tStart) / 1000).toFixed(2);
+  const totalSec = demo.elapsedSec();
   hr();
   console.log(
     `Summary        : PASS in ${totalSec}s | ${originTracked.length} files (${skipEntries.length} sparse-excluded) | 4x CLI contention=0 lock/tamper | Stop-Gate cap=2 verified | 5-lang built-in (0 custom verifiers) | exposedBugs=${exposedBugs.length} | proves=ISO-26262 ADAS sparse monorepo holds safety and stop-gates`,
   );
-} finally {
-  process.env.PATH = origPath;
-  if (origCargoTargetDir === undefined) delete process.env.CARGO_TARGET_DIR;
-  else process.env.CARGO_TARGET_DIR = origCargoTargetDir;
-  if (origPyNoBytecode === undefined) delete process.env.PYTHONDONTWRITEBYTECODE;
-  else process.env.PYTHONDONTWRITEBYTECODE = origPyNoBytecode;
-
-  for (const h of hosts) {
-    try {
-      h.disposeAsRemoval();
-    } catch {
-      /* ignore cleanup error */
-    }
-  }
-  if (sandbox?.root) {
-    rmSync(sandbox.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
+    },
+    onCleanup() {
+      process.env.PATH = origPath;
+      if (origCargoTargetDir === undefined) delete process.env.CARGO_TARGET_DIR;
+      else process.env.CARGO_TARGET_DIR = origCargoTargetDir;
+      if (origPyNoBytecode === undefined) delete process.env.PYTHONDONTWRITEBYTECODE;
+      else process.env.PYTHONDONTWRITEBYTECODE = origPyNoBytecode;
+    },
+  });
 }
+
+main().catch((err) => {
+  console.error('Demo #38 failed:', err);
+  process.exitCode = 1;
+});

@@ -1,9 +1,9 @@
 /**
- * Wave 101 — SQLite trust layer: read-only open must never migrate/mutate, read-only re-key must refuse with an
- * actionable error, and the integrity sentinel must cover events.created_at + sqlite_sequence (PK wedging).
+ * Wave 101 — SQLite trust layer: read-only open must never migrate/mutate, and the integrity sentinel must cover
+ * events.created_at + sqlite_sequence (PK wedging). The read-only re-key refusal is covered by
+ * evals/worktree-move-rekey.test.ts (same invariant, stronger fixture: CLI refusal + writable bridge).
  */
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,7 +12,6 @@ import {
   CODE_SCHEMA_VERSION,
   SchemaNeedsMigrationError,
   SqliteStateStore,
-  canonWs,
   type CreateRunInput,
 } from '../packages/engines/src/index.js';
 
@@ -27,9 +26,6 @@ function temp(prefix: string): string {
 function track(store: SqliteStateStore): SqliteStateStore {
   openStores.push(store);
   return store;
-}
-function git(cwd: string, args: readonly string[]): string {
-  return execFileSync('git', [...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 function runInput(overrides: Partial<CreateRunInput> = {}): CreateRunInput {
   return {
@@ -107,39 +103,6 @@ describe('wave101 read-only store trust boundary', () => {
     expect(existsSync(join(dir, 'state.db.bak'))).toBe(false);
   });
 
-  it('read-only re-key of a moved worktree refuses with READ_ONLY_STORE_WRITE instead of opening a hidden write store', async () => {
-    const base = temp('wave101-rekey-');
-    const main = join(base, 'main'), wtOld = join(base, 'wt-old'), wtNew = join(base, 'wt-moved'), dbPath = join(base, 'state.db');
-    mkdirSync(main, { recursive: true });
-    git(main, ['init', '-b', 'main']);
-    git(main, ['config', 'user.name', 'Wave 101']);
-    git(main, ['config', 'user.email', 'wave101@berrycode.local']);
-    writeFileSync(join(main, 'app.ts'), 'export const v = 1;\n');
-    git(main, ['add', '-A']);
-    git(main, ['commit', '-m', 'seed']);
-    const head = git(main, ['rev-parse', 'HEAD']);
-    git(main, ['worktree', 'add', '-b', 'feat', wtOld]);
-
-    const writer = track(SqliteStateStore.open({ dbPath }));
-    writer.createRun(runInput({ runId: 'run-moved', workspaceRoot: wtOld, baseCommitSha: head }));
-    writer.close();
-    openStores.splice(openStores.indexOf(writer), 1);
-    git(main, ['worktree', 'move', wtOld, wtNew]);
-    expect(existsSync(wtOld)).toBe(false);
-
-    const reader = track(SqliteStateStore.open({ dbPath, readOnly: true }));
-    await expect(reader.bridgeMovedWorktreeRun(wtNew)).rejects.toMatchObject({ code: 'READ_ONLY_STORE_WRITE' });
-    reader.close();
-    openStores.splice(openStores.indexOf(reader), 1);
-
-    const check = new DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const row = check.prepare("SELECT workspace_root FROM runs WHERE run_id='run-moved'").get() as { workspace_root: string };
-      expect(row.workspace_root).toBe(canonWs(wtOld));
-    } finally {
-      check.close();
-    }
-  });
 });
 
 describe('wave101 sentinel projection', () => {

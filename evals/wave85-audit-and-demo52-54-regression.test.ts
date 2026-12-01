@@ -1,7 +1,7 @@
 /**
  * Wave 85 regression suite: exposed-bug fixes (REPLACE_REF_RAW_GIT, commit-graph/midx W13 blind spot)
  * + by-design Git characterization verdicts ([PERF] O(tracked) status sweep, replace-graft raw view,
- * commit-graph chunk-dependent git fallback/FATAL) + demos #52/#53/#54 wiring parity.
+ * commit-graph chunk-dependent git fallback/FATAL) + demo catalog wiring parity.
  *
  * Verdicts recorded per task contract:
  * - REPLACE_REF_RAW_GIT (firewall-post-exec.ts listBaseCommitFiles): FIXED — raw execFileSync now injects
@@ -11,7 +11,7 @@
  * - verifyGitControlPlane commit-graph/midx blind spot (git-workspace.ts): FIXED — hashOpt now covers
  *   objects/info/commit-graph and objects/pack/multi-pack-index; single-byte corruption changes the W13
  *   digest and reconcilePostDispatch fails closed with CONTROL_PLANE_TAMPERED in ALL chunks.
- * - [PERF] O(dirty) capture+reconcile > 1500ms advisory on 60,012 packed files (demo #54): BY-DESIGN GIT
+ * - [PERF] O(dirty) capture+reconcile > 1500ms advisory on a 60k-file packed repo (retired stress demo): BY-DESIGN GIT
  *   BEHAVIOR, not a BerryCode bug — see the characterization test below. No engine change.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -33,6 +33,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CORE_LOC_CEIL, countCoreLoc, describeLocBudget } from './helpers/loc-budget.js';
+import { readDemoCatalog } from './helpers/demo-catalog.js';
 import { execHardenedGit, GitWorkspaceEngine, verifyGitControlPlane } from '../packages/engines/src/index.js';
 import { listBaseCommitFiles } from '../packages/dsh-host/src/bridges/firewall-post-exec.js';
 
@@ -86,7 +87,7 @@ function initRepo(root: string, files: Record<string, string>): void {
   git(root, ['commit', '-m', 'init']);
 }
 
-/** Single-stream git fast-import seed (mirrors demos #53/#54) + packed gc + midx + commit-graph. */
+/** Single-stream git fast-import seed (mirrors the packed scale-ladder topology) + packed gc + midx + commit-graph. */
 function seedPackedRepo(root: string, fileCount: number, commits = 1): string {
   mkdirSync(root, { recursive: true });
   git(root, ['init', '-b', 'main']);
@@ -300,13 +301,12 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
   }, Math.round(harnessBudget(30000)));
 
   it('W85-4 [PERF] BY-DESIGN GIT verdict (characterization, no engine change): the O(tracked) git-status lstat sweep dominates capture+reconcile on packed midx+commit-graph repos; BerryCode adds only bounded O(dirty)+O(index) overhead and stays under the 3000ms contract gate', async () => {
-    // Reported advisory: demo #54 measured mainMedian=871.8ms / wtPopMedian=1571.0ms on 60,012 packed
-    // files (> the demo-internal 1500ms advisory, < the 3000ms hard gate which PASSED). Verdict: Git must
+    // Reported advisory: the retired 60k-file stress demo measured mainMedian=871.8ms / wtPopMedian=1571.0ms
+    // on 60,012 packed files (> that demo's 1500ms advisory, < the 3000ms hard gate which PASSED). Verdict: Git must
     // lstat every tracked file to prove cleanliness — midx/commit-graph accelerate OBJECT lookup, not the
     // worktree status sweep. The engine runs exactly two `git status --no-optional-locks` sweeps plus two
     // pure-Node scanIndexClean passes and O(dirty) file snapshots per cycle; there is no hidden O(tracked)
-    // BerryCode work to remove. This test characterizes that cost structure at 4,000 packed files; the
-    // 60,012-file contract gate itself is exercised live by evals/global-cdn-60k-scale-demo.test.ts.
+    // BerryCode work to remove. This test characterizes that cost structure at 4,000 packed files.
     const repo = makeTempDir('berry-w85-perf-');
     const FILE_COUNT = 4000;
     seedPackedRepo(repo, FILE_COUNT, 1);
@@ -346,7 +346,7 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     const statusMs = median(statusSamples);
     const cycle1Ms = median(cycle1Samples);
     const cycle20Ms = median(cycle20Samples);
-    // Contract gate (demo #54 DIRTY_MEDIAN_MAX_MS): the full cycle must stay under 3000ms.
+    // Contract gate (the packed-repo DIRTY_MEDIAN_MAX_MS budget): the full cycle must stay under 3000ms.
     expect(cycle1Ms).toBeLessThan(evalPerfBudget(3000));
     expect(cycle20Ms).toBeLessThan(evalPerfBudget(3000));
     // Cost structure: cycle ~= 2 x git-status sweep + 2 x scanIndexClean + O(dirty). The engine's own
@@ -359,49 +359,9 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     expect(cycle20Ms - cycle1Ms).toBeLessThan(evalPerfBudget(1000));
   }, Math.round(harnessBudget(60000)));
 
-  it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
-    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
-    const newDemos = [
-      ['demo:gameserver', 'examples/run-multiplayer-game-server-demo.mjs', 'evals/multiplayer-game-server-demo.test.ts'],
-      ['demo:insurance', 'examples/run-insurance-actuarial-platform-demo.mjs', 'evals/insurance-actuarial-platform-demo.test.ts'],
-      ['demo:cdn60k', 'examples/run-global-cdn-60k-scale-demo.mjs', 'evals/global-cdn-60k-scale-demo.test.ts'],
-    ] as const;
-    for (const [script, demo, evalFile] of newDemos) {
-      expect(pkg.scripts[script]).toBe(`node ${demo}`);
-      expect(existsSync(join(REPO_ROOT, demo))).toBe(true);
-      expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
-    }
-
-    const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(66);
-    expect(steps.slice(-15, -12)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
-    const referenced = steps.map((s) => /^node\s+(examples\/run-[a-z0-9-]+\.mjs)$/.exec(s)?.[1]);
-    expect(referenced.every((r): r is string => typeof r === 'string')).toBe(true);
-    expect(new Set(referenced).size).toBe(66);
-    const diskDemos = readdirSync(join(REPO_ROOT, 'examples'))
-      .filter((name) => /^run-.*\.mjs$/.test(name))
-      .map((name) => `examples/${name}`)
-      .sort();
-    expect(diskDemos).toHaveLength(66);
-    expect([...referenced].sort()).toEqual(diskDemos);
-
-    const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 66 个示例索引');
-    expect(examplesReadme).toContain('全部 66 个');
-    expect(examplesReadme).toContain('所有 66 个示例脚本');
-    expect(examplesReadme).toContain('五十四大规模化');
-    expect(examplesReadme).not.toContain('51 个');
-    expect(examplesReadme).not.toContain('三十九');
-    for (const [script, demo, evalFile] of newDemos) {
-      expect(examplesReadme).toContain(`pnpm run ${script}`);
-      expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);
-      expect(examplesReadme).toContain(`(../${evalFile})`);
-    }
-    expect(examplesReadme).toContain('| 52 | [run-multiplayer-game-server-demo.mjs]');
-    expect(examplesReadme).toContain('| 53 | [run-insurance-actuarial-platform-demo.mjs]');
-    expect(examplesReadme).toContain('| 54 | [run-global-cdn-60k-scale-demo.mjs]');
-    const readmeDemos = [...new Set([...examplesReadme.matchAll(/\b(?:\.\/)?(run-[a-z0-9-]+\.mjs)\b/g)].map((m) => `examples/${m[1]}`))].sort();
-    expect(readmeDemos).toEqual(diskDemos);
+  it('W85-5 demo catalog wiring: demo:all, single-run scripts and examples/README.md stay paired with the surviving demos, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
+    const report = readDemoCatalog();
+    expect(report.violations, `Demo catalog is not self-consistent:\n${report.violations.join('\n')}`).toEqual([]);
 
     // HARD CAP: total physical LOC across the canonical package/src dirs (see evals/helpers/loc-budget.ts).
     const loc = countCoreLoc();

@@ -667,6 +667,12 @@ interface ConcatExpr {
   readonly parts: readonly ConcatOperand[];
 }
 
+interface StagePattern {
+  readonly num: string;
+  readonly chunks: readonly string[];
+  readonly exprs: readonly string[];
+}
+
 interface AnalysisSource {
   /** Whitespace-normalised demo source, raw and with its own escapes unescaped. */
   readonly normTexts: readonly string[];
@@ -676,6 +682,8 @@ interface AnalysisSource {
   readonly concats: readonly ConcatExpr[];
   /** `[Stage N] TITLE` strings composed from the demo's stage helper call sites. */
   readonly composedMarkers: ReadonlySet<string>;
+  /** `[Stage N] TITLE` templates whose interpolations are supplied at runtime. */
+  readonly stagePatterns: readonly StagePattern[];
   /** String values passed for a function parameter at a call site. */
   readonly paramValues: ReadonlyMap<string, ReadonlySet<string>>;
   /** String values assigned directly to a variable. */
@@ -893,6 +901,20 @@ function composePrintHelperMarkers(
   assignments: ReadonlyMap<string, ReadonlySet<string>>,
 ): Set<string> {
   const markers = new Set<string>();
+  // Domain demos import `stage` from `examples/lib/domain-harness.mjs` instead of
+  // defining it locally. The print template is owned by the shared harness, so
+  // compose it from the same call sites here (the helper's own source lives in
+  // the lib, not in the demo file).
+  if (/from\s+'\.\/lib\/[a-z0-9-]+\.mjs'/.test(src) && /\bstage\s*,/.test(src)) {
+    const stageCall = /\bstage\(\s*(\d+)\s*,\s*(['"`])([\s\S]*?)\2\s*\)/g;
+    let stageMatch: RegExpExecArray | null;
+    while ((stageMatch = stageCall.exec(src)) !== null) {
+      const num = stageMatch[1];
+      const title = stageMatch[3];
+      if (num === undefined || title === undefined) continue;
+      markers.add(normalize(`[Stage ${num}] ${unescapeLiteral(title)}`));
+    }
+  }
   for (const binding of bindings) {
     if (binding.params.length === 0 || binding.bodyEnd <= binding.bodyStart) continue;
     const body = src.slice(binding.bodyStart, binding.bodyEnd);
@@ -1083,6 +1105,24 @@ function concatToTemplate(concat: ConcatExpr): TemplateInfo {
   return { start: 0, end: 0, chunks, exprs };
 }
 
+function collectStagePatterns(src: string): StagePattern[] {
+  const patterns: StagePattern[] = [];
+  const re = /\bstage\(\s*(\d+)\s*,\s*`/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(src)) !== null) {
+    const num = match[1];
+    if (num === undefined) continue;
+    const open = src.indexOf('`', match.index);
+    if (open < 0) continue;
+    const template = scanTemplate(src, open);
+    if (template.end <= open) continue;
+    const chunks = template.chunks.map((chunk) => normalize(unescapeLiteral(chunk)));
+    if (chunks.length === 0) continue;
+    patterns.push({ num, chunks, exprs: template.exprs.map((exprText) => exprText.trim()) });
+  }
+  return patterns;
+}
+
 function makeAnalysisSource(src: string): AnalysisSource {
   const templates = extractTemplates(src).map((template) => ({
     start: template.start,
@@ -1098,6 +1138,7 @@ function makeAnalysisSource(src: string): AnalysisSource {
     templates,
     concats: collectConcats(src),
     composedMarkers: composePrintHelperMarkers(src, bindings, assignmentValues),
+    stagePatterns: collectStagePatterns(src),
     paramValues: collectParamValues(src, bindings),
     assignmentValues,
   };
@@ -1315,6 +1356,20 @@ function stageComposed(source: AnalysisSource, literal: string): boolean {
   for (const marker of source.composedMarkers) {
     if (marker.includes(literal)) return true;
   }
+  const header = /^\[Stage (\d+)\] /.exec(literal);
+  if (header === null) return false;
+  for (const pattern of source.stagePatterns) {
+    if (pattern.num !== header[1]) continue;
+    const chunks = [...pattern.chunks];
+    chunks[0] = `[Stage ${pattern.num}] ${chunks[0] ?? ''}`;
+    if (
+      alignTemplate(chunks, pattern.exprs, literal, (gap, exprIndex) =>
+        gapJustified(gap, pattern.exprs[exprIndex] ?? '', source),
+      ) !== null
+    ) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1418,11 +1473,19 @@ function collectPairs(): PairCollection {
       continue;
     }
     const demoText = readFileSync(demoPath, 'utf8');
+    // A demo that delegates its output to a shared harness still "produces" every
+    // marker the harness prints.  Fold only the explicitly imported local harness
+    // into the analysis source (the domain harness is already handled through its
+    // exported `stage` helper) so eval assertions against shared output stay
+    // checkable instead of being reported as unproducible drift.
+    const scaleHarness = /from\s+'\.\/lib\/scale-ladder\.mjs'/.test(demoText)
+      ? readFileSync(join(dirname(demoPath), 'lib', 'scale-ladder.mjs'), 'utf8')
+      : '';
     pairs.push({
       evalFile,
       demoRel,
       evalText,
-      demo: makeAnalysisSource(demoText),
+      demo: makeAnalysisSource(scaleHarness === '' ? demoText : `${demoText}\n${scaleHarness}`),
     });
   }
   return { pairs, missingDemos };
@@ -1515,14 +1578,22 @@ describe('demo/eval marker parity', () => {
   it('every eval-asserted demo marker is still producible by its demo source', () => {
     const { pairs, missingDemos, expectations, drifts } = analyze();
 
-    // Guard against silent extraction regressions: the real tree has 66 pairs
-    // and >2,000 literals, so a much smaller number means the scanner broke.
-    expect(pairs.length, `Expected to find demo/eval pairs; found ${pairs.length}`).toBeGreaterThanOrEqual(50);
+    // Guard against silent extraction regressions without hard-coding the size of
+    // today's (deliberately shrinking) demo catalog: every demo that prints a
+    // `Summary :` line must be paired (test 2 enforces that), so the pair count is
+    // compared against that live count instead of a stale constant.
+    const summaryDemos = readdirSync(EXAMPLES_DIR)
+      .filter((file) => /^run-.*\.mjs$/.test(file))
+      .filter((file) => printsSummaryLine(readFileSync(join(EXAMPLES_DIR, file), 'utf8')));
+    expect(
+      pairs.length,
+      `Expected a demo/eval pair for every Summary-printing demo; found ${pairs.length} pairs for ${summaryDemos.length} demos`,
+    ).toBeGreaterThanOrEqual(summaryDemos.length);
     const expectationCount = [...expectations.values()].reduce((sum, list) => sum + list.length, 0);
     expect(
       expectationCount,
-      `Expected to extract demo-output expectations from the eval wrappers; found ${expectationCount}`,
-    ).toBeGreaterThanOrEqual(500);
+      `Expected to extract demo-output expectations from the eval wrappers; found ${expectationCount} for ${pairs.length} pairs`,
+    ).toBeGreaterThanOrEqual(pairs.length * 5);
 
     expect(missingDemos, `Eval wrappers pointing at missing demo scripts:\n${missingDemos.join('\n')}`).toEqual([]);
     expect(drifts, formatDrifts(drifts)).toEqual([]);

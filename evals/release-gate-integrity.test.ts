@@ -20,6 +20,7 @@ import {
   countPhysicalLines,
   describeLocBudget,
 } from './helpers/loc-budget.js';
+import { readDemoCatalog } from './helpers/demo-catalog.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -215,40 +216,14 @@ describe('Curia Mechanism Freeze Release Gate Integrity (ARCHITECTURE.md §1.1 &
     }
   });
 
-  it('6. Demo Catalog Integrity: package.json demo:all covers all 66 examples/*.mjs files bidirectionally', () => {
-    const rootPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
-      readonly scripts?: Record<string, string>;
-    };
-    const demoAll = rootPkg.scripts?.['demo:all'];
-    expect(typeof demoAll).toBe('string');
-
-    const steps = (demoAll as string)
-      .split('&&')
-      .map((part) => part.trim())
-      .filter(Boolean);
-
-    const referencedDemos: string[] = [];
-    for (const step of steps) {
-      const match = /^node\s+(examples\/[A-Za-z0-9._-]+\.mjs)$/.exec(step);
-      expect(match, `Unexpected demo:all step format: "${step}"`).not.toBeNull();
-      referencedDemos.push(match![1]!);
-    }
-
-    const uniqueReferenced = [...new Set(referencedDemos)];
-    expect(uniqueReferenced).toHaveLength(66);
-    expect(referencedDemos).toHaveLength(66);
-
-    for (const relDemo of uniqueReferenced) {
-      expect(existsSync(join(REPO_ROOT, relDemo)), `Missing demo script on disk: ${relDemo}`).toBe(true);
-    }
-
-    const diskDemos = readdirSync(join(REPO_ROOT, 'examples'), { withFileTypes: true })
-      // 演示目录只认可执行 demo（`run-*.mjs`）；`perf-budget.mjs` 等 ESM 辅助模块不计入演示目录。
-      .filter((entry) => entry.isFile() && /^run-.*\.mjs$/.test(entry.name))
-      .map((entry) => `examples/${entry.name}`)
-      .sort();
-
-    expect(diskDemos).toHaveLength(66);
-    expect([...uniqueReferenced].sort()).toEqual(diskDemos);
+  it('6. Demo Catalog Integrity: demo:all, single-run scripts and examples/README.md cover every examples/run-*.mjs bidirectionally', () => {
+    const report = readDemoCatalog();
+    const detail = report.violations.join('\n');
+    expect(report.violations, `Demo catalog is not self-consistent:\n${detail}`).toEqual([]);
+    expect(report.demoAllSteps).toHaveLength(report.diskDemos.length);
+    expect(report.referencedDemos).toHaveLength(report.diskDemos.length);
+    expect([...report.referencedDemos].sort()).toEqual([...report.diskDemos]);
+    expect(report.readmeDemos).toEqual(report.referencedDemos);
+    expect(report.demoScripts.size).toBe(report.diskDemos.length);
   });
 });

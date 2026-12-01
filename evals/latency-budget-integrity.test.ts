@@ -597,18 +597,18 @@ describe('latency budget integrity (Wave 99b)', () => {
   it('1. no raw absolute latency redline in examples/*.mjs or evals/*.test.ts', () => {
     const files = collectFiles();
     // Anti-tautology guard: a renamed or emptied corpus must fail loudly rather than
-    // let the gate pass because it scanned nothing (Wave 96 lesson). The corpus is
-    // 67 demos + 151 eval suites (this gate included) = 218 files; the floors leave
-    // room for churn but not for a whole tree disappearing.
-    expect(files.length, 'tree scan must cover the real examples/evals corpus').toBeGreaterThan(150);
+    // let the gate pass because it scanned nothing (Wave 96 lesson). The floors leave
+    // room for churn but not for a whole tree disappearing; the exact split is measured
+    // live by evals/helpers/demo-catalog.ts, never copied here.
+    expect(files.length, 'tree scan must cover the real examples/evals corpus').toBeGreaterThan(100);
     expect(
       files.filter((file) => file.startsWith('examples/')).length,
       'examples/*.mjs corpus disappeared or was renamed',
-    ).toBeGreaterThanOrEqual(50);
+    ).toBeGreaterThanOrEqual(20);
     expect(
       files.filter((file) => file.startsWith('evals/')).length,
       'evals/*.test.ts corpus disappeared or was renamed',
-    ).toBeGreaterThanOrEqual(100);
+    ).toBeGreaterThanOrEqual(90);
 
     const startedAt = performance.now();
     const findings = scanTree(files);

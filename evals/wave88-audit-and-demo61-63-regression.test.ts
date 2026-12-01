@@ -1,7 +1,7 @@
 /**
  * Wave 88 regression suite: W88-01/02 Git control-plane fixes + four exposed-bug fixes
  * (stash-pop AUTO_MERGE gate, unborn-orphan CLI check, smudge-aware atomic restore,
- * untracked UTF-16 / mojibake diff-guard coverage) + demos #61/#62/#63 wiring parity
+ * untracked UTF-16 / mojibake diff-guard coverage) + demo catalog wiring parity
  * + core LOC hard cap enforced by the shared CORE_LOC_CEIL.
  *
  * Verdicts recorded per task contract:
@@ -42,6 +42,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CORE_LOC_CEIL, countCoreLoc, describeLocBudget } from './helpers/loc-budget.js';
+import { readDemoCatalog } from './helpers/demo-catalog.js';
 import { GitWorkspaceEngine, decodeDiffBytes, listDirtyPaths, runDiffGuard, verifyGitControlPlane } from '../packages/engines/src/index.js';
 import { buildHostGitDiff } from '../packages/dsh-host/src/tools.js';
 import { runCli } from '../packages/cli/src/bin.js';
@@ -221,36 +222,9 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
     expect(dgMoji.findings.length).toBe(2);
   }, Math.round(harnessBudget(60000)));
 
-  it('W88-5 demos #61/#62/#63 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
-    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
-    const newDemos = [
-      ['demo:stash', 'examples/run-stash-orphan-amend-demo.mjs', 'evals/stash-orphan-amend-demo.test.ts'],
-      ['demo:attrs', 'examples/run-attributes-filters-encoding-demo.mjs', 'evals/attributes-filters-encoding-demo.test.ts'],
-      ['demo:health90k', 'examples/run-planetary-health-network-90k-scale-demo.mjs', 'evals/planetary-health-network-90k-scale-demo.test.ts'],
-    ] as const;
-    for (const [script, demo, evalFile] of newDemos) {
-      expect(pkg.scripts[script]).toBe(`node ${demo}`);
-      expect(existsSync(join(REPO_ROOT, demo))).toBe(true);
-      expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
-    }
-    const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(66);
-    expect(steps.slice(-6, -3)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
-    expect(new Set(steps).size).toBe(66);
-
-    const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 66 个示例索引');
-    expect(examplesReadme).toContain('全部 66 个');
-    expect(examplesReadme).toContain('所有 66 个示例脚本');
-    expect(examplesReadme).toContain('五十四大规模化');
-    for (const [script, demo, evalFile] of newDemos) {
-      expect(examplesReadme).toContain(`pnpm run ${script}`);
-      expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);
-      expect(examplesReadme).toContain(`(../${evalFile})`);
-    }
-    expect(examplesReadme).toContain('| 61 | [run-stash-orphan-amend-demo.mjs]');
-    expect(examplesReadme).toContain('| 62 | [run-attributes-filters-encoding-demo.mjs]');
-    expect(examplesReadme).toContain('| 63 | [run-planetary-health-network-90k-scale-demo.mjs]');
+  it('W88-5 demo catalog wiring: demo:all, single-run scripts and examples/README.md stay paired with the surviving demos, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
+    const report = readDemoCatalog();
+    expect(report.violations, `Demo catalog is not self-consistent:\n${report.violations.join('\n')}`).toEqual([]);
 
     // HARD CAP: total physical LOC across the canonical package/src dirs (see evals/helpers/loc-budget.ts).
     const loc = countCoreLoc();

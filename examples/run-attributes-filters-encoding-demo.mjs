@@ -33,7 +33,7 @@
  *
  * Runs against REAL compiled `packages/dsh-host/lib/index.js`, `packages/dsh-host/lib/client.js`,
  * and `packages/cli/lib/bin.js` with an isolated temp Git repo + external `$DSH_HOME`,
- * 100% cleaned in `finally`. Secrets are assembled dynamically.
+ * The shared scaffolding lives in `examples/lib/domain-harness.mjs`; secrets are assembled dynamically.
  *
  * Run with: node examples/run-attributes-filters-encoding-demo.mjs
  */
@@ -41,34 +41,35 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, relative, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-
-const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(DEMO_DIR, '..');
-const HOST_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
-const CLIENT_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/client.js');
-const CLI_BUNDLE = resolve(REPO_ROOT, 'packages/cli/lib/bin.js');
-const CORE_ENTRY = resolve(REPO_ROOT, 'packages/core/src/index.ts');
-const ENGINES_ENTRY = resolve(REPO_ROOT, 'packages/engines/src/index.ts');
-const TSC_BIN = resolve(REPO_ROOT, 'node_modules/typescript/bin/tsc');
-const VITEST_BIN = resolve(REPO_ROOT, 'node_modules/.bin/vitest');
-const CHECK_DOCS_SRC = resolve(REPO_ROOT, 'evals/fixtures/check-docs.mjs');
+import { delimiter, dirname, join, relative, resolve } from 'node:path';
+import {
+  createIsolatedDshHost,
+  detectToolchain,
+  GIT_IDENTITY,
+  gitProbe,
+  gitSync,
+  hr,
+  importBuiltHost,
+  listMatchingFiles,
+  parseJson,
+  runCompiledCli,
+  runDomainDemo,
+  stage,
+  CHECK_DOCS_SRC,
+  TSC_BIN,
+  VITEST_BIN,
+} from './lib/domain-harness.mjs';
 
 // Dynamically assembled synthetic secrets so Dogfood Diff Guard stays 100% clean.
 const SYNTH_CMS_API_KEY = ['sk', 'proj', 'CmsContentApiKey62081726'].join('-');
@@ -84,120 +85,6 @@ const HOSTILE_REL = 'hostile/payload.hostile';
 const CONTENT_REL = 'services/content-ts/src/content.ts';
 const RENDER_REL = 'services/render-go/pkg/render/render.go';
 const TRANSLATE_REL = 'services/i18n-py/i18n/translate.py';
-
-const tStart = performance.now();
-const hr = () => console.log('─'.repeat(80));
-const stage = (num, title) => {
-  console.log(`\n[Stage ${num}] ${title}`);
-  hr();
-};
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.endsWith('.js') &&
-      context.parentURL?.startsWith('file://') &&
-      context.parentURL.includes('/packages/')
-    ) {
-      const tsCandidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier.slice(0, -3)}.ts`);
-      if (existsSync(tsCandidate)) return nextResolve(pathToFileURL(tsCandidate).href, context);
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-function verifyBuiltBundles() {
-  assert.ok(existsSync(HOST_BUNDLE), `Missing compiled host bundle: ${HOST_BUNDLE}`);
-  assert.ok(existsSync(CLIENT_BUNDLE), `Missing compiled client bundle: ${CLIENT_BUNDLE}`);
-  assert.ok(existsSync(CLI_BUNDLE), `Missing compiled CLI bundle: ${CLI_BUNDLE}`);
-  assert.ok(existsSync(TSC_BIN), `Missing workspace tsc binary: ${TSC_BIN}`);
-  assert.ok(existsSync(VITEST_BIN), `Missing workspace vitest binary: ${VITEST_BIN}`);
-  assert.ok(existsSync(CHECK_DOCS_SRC), `Missing Curia check-docs.mjs: ${CHECK_DOCS_SRC}`);
-}
-
-let importSeq = 0;
-async function importBuiltHost(tag) {
-  return import(`${pathToFileURL(HOST_BUNDLE).href}?demo62=${tag}-${++importSeq}-${Date.now()}`);
-}
-
-const GIT_IDENTITY = {
-  GIT_AUTHOR_NAME: 'Global CMS Maintainer',
-  GIT_AUTHOR_EMAIL: 'cms@berrycode.local',
-  GIT_COMMITTER_NAME: 'Global CMS Maintainer',
-  GIT_COMMITTER_EMAIL: 'cms@berrycode.local',
-};
-
-function gitSync(cwd, args, extraEnv = {}) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: { ...process.env, ...GIT_IDENTITY, ...extraEnv },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 64 * 1024 * 1024,
-    timeout: 120_000,
-  }).trim();
-}
-
-function gitProbe(cwd, args, extraEnv = {}) {
-  const proc = spawnSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: { ...process.env, ...GIT_IDENTITY, LC_ALL: 'C', ...extraEnv },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 64 * 1024 * 1024,
-    timeout: 120_000,
-  });
-  return { status: proc.status, stdout: proc.stdout ?? '', stderr: proc.stderr ?? '' };
-}
-
-function parseJson(res) {
-  assert.ok(res && typeof res.content === 'string', `Expected tool result string, got: ${JSON.stringify(res)}`);
-  return JSON.parse(res.content);
-}
-
-function detectToolchain(binName, versionArgs, extraDirs = []) {
-  const candidates = [];
-  for (const dir of [...extraDirs, ...(process.env.PATH ?? '').split(delimiter)]) {
-    if (dir && existsSync(join(dir, binName)) && !candidates.includes(dir)) candidates.push(dir);
-  }
-  for (const dir of candidates) {
-    const binPath = join(dir, binName);
-    const res = spawnSync(binPath, versionArgs, { encoding: 'utf8', timeout: 5_000 });
-    if (res.status === 0 && (res.stdout.trim() || res.stderr.trim())) {
-      return { binDir: dir, version: (res.stdout.trim() || res.stderr.trim()).split('\n')[0] };
-    }
-  }
-  return null;
-}
-
-function runCompiledCli(args, cwd, dshHome, extraNodeArgs = [], timeout = 60_000) {
-  const proc = spawnSync(process.execPath, ['--no-warnings', ...extraNodeArgs, CLI_BUNDLE, ...args], {
-    cwd,
-    env: { ...process.env, DSH_HOME: dshHome },
-    encoding: 'utf8',
-    timeout,
-  });
-  if (proc.error) throw proc.error;
-  return { status: proc.status, stdout: proc.stdout ?? '', stderr: proc.stderr ?? '' };
-}
-
-function listMatchingFiles(dirRoot, testFn) {
-  const found = [];
-  const walk = (dir) => {
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      if (ent.name === '.git' || ent.name === 'node_modules') continue;
-      const abs = join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (testFn(ent.name, true, abs)) found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-        walk(abs);
-      } else if (testFn(ent.name, false, abs)) {
-        found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-      }
-    }
-  };
-  if (existsSync(dirRoot)) walk(dirRoot);
-  return found.sort();
-}
 
 const utf16le = (s) => Buffer.from(s, 'utf16le');
 const b64 = (s) => Buffer.from(Buffer.from(s, 'utf8').toString('base64'), 'utf8');
@@ -694,259 +581,25 @@ function createCmsSandbox() {
 // Isolated Compiled DSH Host Runtime Harness (same as prior large-project demos)
 // ============================================================================
 
-function createIsolatedDshHost(label) {
-  const agentsMap = new Map();
-  const eventListeners = new Map();
-  const registeredTools = new Map();
-  const registeredCommands = new Map();
-  const registeredProjections = new Map();
-  const toolGuards = [];
-  const providedServices = new Map();
-  const registryCallbacks = new Set();
-  let activeScope = null;
-  let isolatedBucket = null;
-  let tokenSeq = 0;
-
-  let workflowHandler = async () => {
-    throw new Error(`[${label}] Unexpected workflowEngine.start() call`);
-  };
-
-  const emit = (event, ...args) => {
-    for (const listener of [...(eventListeners.get(event) ?? [])]) listener(...args);
-  };
-
-  const createScopedCtx = () => {
-    const scopeDisposers = [];
-    const scopeEffects = [];
-    const track = (d) => {
-      if (typeof d !== 'function') return () => {};
-      let done = false;
-      const once = () => {
-        if (done) return;
-        done = true;
-        d();
-      };
-      scopeDisposers.push(once);
-      return once;
-    };
-
-    const services = {
-      agents: {
-        get: (id) => agentsMap.get(id),
-        list: () => [...agentsMap.values()],
-        bySession: (sid) => [...agentsMap.values()].find((a) => a.sessionId === sid),
-      },
-      tools: {
-        register: (def, options) => {
-          const entry = { def, ...(options ? { options } : {}) };
-          registeredTools.set(def.name, entry);
-          return track(() => {
-            if (registeredTools.get(def.name) === entry) registeredTools.delete(def.name);
-          });
-        },
-        guard: (fn) => {
-          toolGuards.push(fn);
-          return track(() => {
-            const idx = toolGuards.indexOf(fn);
-            if (idx >= 0) toolGuards.splice(idx, 1);
-          });
-        },
-        get: (toolName) => registeredTools.get(toolName)?.def,
-      },
-      commands: {
-        register: (def) => {
-          registeredCommands.set(def.name, def);
-          return track(() => {
-            if (registeredCommands.get(def.name) === def) registeredCommands.delete(def.name);
-          });
-        },
-      },
-      systemPrompt: { context: () => () => {} },
-      sessionProjections: {
-        register: (spec) => {
-          registeredProjections.set(spec.id, spec);
-          return track(() => {
-            if (registeredProjections.get(spec.id) === spec) registeredProjections.delete(spec.id);
-          });
-        },
-        appendPluginRecord: () => {},
-      },
-      goals: {
-        create: async (opts) => ({ id: `goal-${label}-${Date.now()}`, revision: 1, objective: opts.objective, status: 'active' }),
-        get: () => undefined,
-        update: () => undefined,
-      },
-      workflowEngine: { start: (opts) => workflowHandler(opts) },
-    };
-
-    const ctx = {
-      ...services,
-      registry: { has: (cb) => registryCallbacks.has(cb) },
-      get: (svcName) => services[svcName] ?? providedServices.get(svcName),
-      provide: (svcName, value) => {
-        providedServices.set(svcName, value);
-        services[svcName] = value;
-      },
-      inject: (deps, callback) => {
-        if (deps.every((d) => d in services)) void callback(ctx);
-        return () => {};
-      },
-      on: (event, listener, opts) => {
-        const list = eventListeners.get(event) ?? [];
-        if (opts?.prepend) list.unshift(listener);
-        else list.push(listener);
-        eventListeners.set(event, list);
-        return track(() => {
-          const cur = eventListeners.get(event);
-          if (!cur) return;
-          const idx = cur.indexOf(listener);
-          if (idx >= 0) cur.splice(idx, 1);
-        });
-      },
-      effect: (fn) => {
-        const cleanup = fn();
-        if (typeof cleanup === 'function') scopeEffects.push(cleanup);
-        return () => {
-          if (typeof cleanup === 'function') {
-            const idx = scopeEffects.indexOf(cleanup);
-            if (idx >= 0) scopeEffects.splice(idx, 1);
-            cleanup();
-          }
-        };
-      },
-      plugin: () => undefined,
-    };
-
-    return {
-      ctx,
-      disposeScope: () => {
-        while (scopeEffects.length > 0) scopeEffects.pop()?.();
-        while (scopeDisposers.length > 0) scopeDisposers.pop()?.();
-      },
-    };
-  };
-
-  const dispatchToolPipeline = async (exec, leaf) => {
-    for (const guard of [...toolGuards]) {
-      const decision = guard(exec);
-      if (decision) {
-        return { isError: true, content: JSON.stringify({ ok: false, blocked: true, reason: decision.reason, info: decision.info }) };
-      }
-    }
-    const preListeners = [...(eventListeners.get('tools/pre-execute') ?? [])];
-    let preIdx = 0;
-    const runPre = async () => {
-      const listener = preListeners[preIdx++];
-      if (!listener) return undefined;
-      return listener(exec, runPre);
-    };
-    const preDecision = await runPre();
-    if (preDecision?.kind === 'deny') {
-      return { isError: true, content: JSON.stringify({ ok: false, blocked: true, reason: preDecision.reason, info: preDecision.info }) };
-    }
-    const middlewares = [...(eventListeners.get('tools/execute') ?? [])];
-    let mwIdx = 0;
-    const runNext = async () => {
-      const mw = middlewares[mwIdx++];
-      if (mw) return mw(exec, runNext);
-      return leaf();
-    };
-    const result = await runNext();
-    for (const listener of [...(eventListeners.get('tools/post-execute') ?? [])]) await listener(exec, result);
-    return result;
-  };
-
-  const mountBuiltHost = async (mod, config = {}) => {
-    const { ctx, disposeScope } = createScopedCtx();
-    const retainerMap = globalThis[mod.HMR_RETAINER_SYMBOL];
-    retainerMap?.delete(mod.name);
-    registryCallbacks.add(mod.apply);
-    const service = mod.apply(ctx, config);
-    isolatedBucket = mod.acquireRetainedState(mod.name);
-    globalThis[mod.HMR_RETAINER_SYMBOL]?.delete(mod.name);
-    await Promise.resolve();
-    activeScope = {
-      mod,
-      service,
-      dispose: () => {
-        registryCallbacks.delete(mod.apply);
-        disposeScope();
-      },
-    };
-    return service;
-  };
-
-  const disposeAsRemoval = () => {
-    if (activeScope) {
-      const scope = activeScope;
-      emit('internal/plugin', { uid: null, callback: scope.mod.apply, runtime: { callback: scope.mod.apply }, reason: 'removal' });
-      scope.dispose();
-      isolatedBucket?.state?.disposeAllStores?.();
-      activeScope = null;
-    }
-  };
-
-  return {
-    label,
-    registerAgent: (agent) => agentsMap.set(agent.id, agent),
-    setWorkflowHandler: (fn) => {
-      workflowHandler = fn;
-    },
-    mountBuiltHost,
-    disposeAsRemoval,
-    getActiveMod: () => activeScope?.mod,
-    getState: () => isolatedBucket?.state,
-    emit,
-    runCommandHandler: async (commandName, input, execCtx) => {
-      const def = registeredCommands.get(commandName);
-      assert.ok(def, `[${label}] Command /${commandName} not registered`);
-      return def.handler({ sessionId: execCtx.sessionId, cwd: execCtx.workspaceRoot, input, agent: execCtx.agent });
-    },
-    callBerryTool: async (toolName, args, execCtx) => {
-      const entry = registeredTools.get(toolName);
-      assert.ok(entry, `[${label}] Tool ${toolName} not registered`);
-      const exec = {
-        token: `tok-${label}-${++tokenSeq}`,
-        name: toolName,
-        arguments: args,
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatchToolPipeline(exec, () => entry.def.execute(args, exec));
-    },
-    dispatchWriteTool: async (relPath, content, execCtx) => {
-      const absPath = join(execCtx.workspaceRoot, relPath);
-      const exec = {
-        token: `tok-${label}-${++tokenSeq}`,
-        name: 'write',
-        arguments: { file_path: absPath, content },
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatchToolPipeline(exec, () => {
-        mkdirSync(dirname(absPath), { recursive: true });
-        writeFileSync(absPath, content, 'utf8');
-        return { isError: false, content: `wrote ${relPath}` };
-      });
-    },
-  };
-}
-
 // ============================================================================
-// Main Live Execution (Stages 1-4)
+// Main live execution (Stages 1-4)
 // ============================================================================
+
+let savedEnv = {};
 
 async function main() {
-  verifyBuiltBundles();
-  const [coreMod, enginesMod, hostModMain] = await Promise.all([
-    import(pathToFileURL(CORE_ENTRY).href),
-    import(pathToFileURL(ENGINES_ENTRY).href),
-    importBuiltHost('main'),
-  ]);
-  const { verifyEventHashChain } = coreMod;
-  const { GitWorkspaceEngine, execHardenedGit, listDirtyPaths, runDiffGuard, validateOracleArgv, augmentWithMachineReport, parseMachineReport } = enginesMod;
+  await runDomainDemo({
+    slug: 'attributes-filters-encoding',
+    domain: 'Gitattributes filters & encoding boundaries',
+    services: ['services', 'docs', 'legacy'],
+    languages: ['typescript', 'go', 'python'],
+    oracleFiles: ['services/content-ts/src/content.ts'],
+    tierLadder: [2],
+    createSandbox: () => createCmsSandbox(),
+    async run(demo) {
+  const { verifyEventHashChain } = demo.core;
+  const { GitWorkspaceEngine, execHardenedGit, listDirtyPaths, runDiffGuard, validateOracleArgv, augmentWithMachineReport, parseMachineReport } = demo.engines;
+  const hostModMain = await importBuiltHost('main');
   const { buildHostGitDiff } = hostModMain;
   assert.equal(typeof buildHostGitDiff, 'function', 'Compiled host must export buildHostGitDiff');
 
@@ -956,11 +609,11 @@ async function main() {
   assert.ok(goInfo, 'Real go toolchain required for render go test -json');
 
   const exposedBugs = [];
-  const sandbox = createCmsSandbox();
+  const sandbox = demo.sandbox;
   const { root, repo, dshHome, hostileCanary, mergeCanary, trackedCount, seedMs } = sandbox;
   const initialHead = gitSync(repo, ['rev-parse', 'HEAD']);
 
-  const savedEnv = { PATH: process.env.PATH, GOTOOLCHAIN: process.env.GOTOOLCHAIN, GOPROXY: process.env.GOPROXY, CGO_ENABLED: process.env.CGO_ENABLED };
+  savedEnv = { PATH: process.env.PATH, GOTOOLCHAIN: process.env.GOTOOLCHAIN, GOPROXY: process.env.GOPROXY, CGO_ENABLED: process.env.CGO_ENABLED };
   let hostMain = null;
 
   const engine = new GitWorkspaceEngine({ dshHome });
@@ -968,8 +621,6 @@ async function main() {
   const hostileCanaryCount = () => (existsSync(hostileCanary) ? readFileSync(hostileCanary, 'utf8').split('\n').filter(Boolean).length : 0);
   const mergeCanaryCount = () => (existsSync(mergeCanary) ? readFileSync(mergeCanary, 'utf8').split('\n').filter(Boolean).length : 0);
   const statusClean = () => gitProbe(repo, ['status', '--porcelain']).stdout.trim() === '';
-
-  try {
     process.env.PATH = `${goInfo.binDir}${delimiter}${pyInfo.binDir}${delimiter}${savedEnv.PATH ?? ''}`;
     process.env.GOTOOLCHAIN = 'local';
     process.env.GOPROXY = 'off';
@@ -1205,7 +856,7 @@ async function main() {
     assert.deepEqual(goAug.argv, ['go', 'test', '-json', './...']);
     assert.deepEqual(parseMachineReport('go-json', '{"Action":"pass","Test":"TestPlanWithinBudget"}\n{"Action":"pass","Test":"TestPlanRejectsDPICap"}\n'), { passed: 2, failed: 0, skipped: 0 });
 
-    hostMain = createIsolatedDshHost('cms-main');
+    hostMain = demo.hostFor('cms-main');
     const service = await hostMain.mountBuiltHost(hostModMain, { dshHome });
     const agent = { id: 'agent-cms-62', sessionId: 'sess-cms-62', parentId: null, workspaceRoot: repo, cwd: repo };
     hostMain.registerAgent(agent);
@@ -1224,6 +875,7 @@ async function main() {
     assert.ok(activeRun);
     const runId = activeRun.runId;
     assert.equal(activeRun.tier, 2);
+    demo.tier(2);
     assert.equal(store.assertIntegritySentinel().ok, true);
 
     const lockRes = parseJson(
@@ -1376,26 +1028,16 @@ async function main() {
     for (const bug of exposedBugs) console.log(`EXPOSED_BUG    : ${bug}`);
 
     hr();
-    const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
+    const elapsedSec = demo.elapsedSec();
     console.log(`Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | UTF16(diffGuard+rollback) | b64(W88-smudge-restore) | hostileSmudge(git-parity) | merge=ours(canary=0) | eol=crlf | 3-Lang+T2=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=gitattributes encodings and smudge filters stay safe`);
-  } finally {
-    for (const [k, v] of Object.entries(savedEnv)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
-    }
-    try {
-      hostMain?.disposeAsRemoval();
-    } catch {
-      /* ignore */
-    }
-    if (sandbox?.root) {
-      try {
-        rmSync(sandbox.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      } catch {
-        /* ignore */
+    },
+    onCleanup() {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
       }
-    }
-  }
+    },
+  });
 }
 
 main().catch((err) => {

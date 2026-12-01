@@ -14,121 +14,64 @@
  * Run with: node examples/run-enterprise-mono-sparse-worktree-demo.mjs
  */
 import assert from 'node:assert/strict';
-import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
+  lstatSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
-
-const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(DEMO_DIR, '..');
-const HOST_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
-const CLIENT_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/client.js');
-const CLI_BUNDLE = resolve(REPO_ROOT, 'packages/cli/lib/bin.js');
-const HOST_PKG_JSON = resolve(REPO_ROOT, 'packages/dsh-host/package.json');
-const CLI_PKG_JSON = resolve(REPO_ROOT, 'packages/cli/package.json');
-const PACK_RELEASE_SCRIPT = resolve(REPO_ROOT, 'scripts/pack-release.mjs');
-const CORE_ENTRY = resolve(REPO_ROOT, 'packages/core/src/index.ts');
-const ENGINES_ENTRY = resolve(REPO_ROOT, 'packages/engines/src/index.ts');
-const MUTATOR_ENTRY = resolve(REPO_ROOT, 'extensions/dsh-berrycode-mutator/src/index.ts');
-const COCKPIT_ENTRY = resolve(REPO_ROOT, 'extensions/dsh-berrycode-cockpit/src/index.ts');
-const PARALLEL_ENTRY = resolve(REPO_ROOT, 'extensions/dsh-berrycode-parallel/src/index.ts');
-const CHECK_DOCS_SRC = resolve(REPO_ROOT, 'evals/fixtures/check-docs.mjs');
+import {
+  createWorktreeHost,
+  ensureBuiltArtifacts,
+  gitSync,
+  hr,
+  listMatchingFiles,
+  loadBuiltClient,
+  loadClassicClientBundle,
+  median,
+  parseJson,
+  queryOracleRow,
+  runCliBin as runUnpackedCli,
+  runDomainDemo,
+  stage,
+  CORE_ENTRY,
+  ENGINES_ENTRY,
+  MUTATOR_ENTRY,
+  COCKPIT_ENTRY,
+  PARALLEL_ENTRY,
+  HOST_PKG_JSON,
+  CLI_PKG_JSON,
+  PACK_RELEASE_SCRIPT,
+  checkSqliteIntegrity,
+  CHECK_DOCS_SRC,
+  REPO_ROOT,
+  VITEST_BIN,
+} from './lib/domain-harness.mjs';
+import { machineBudget, perfBudget } from './perf-budget.mjs';
 
 const PAYMENTS_FILE_COUNT = 600;
 const RISK_FILE_COUNT = 600;
 const LEGACY_FILE_COUNT = 2800;
-const TOTAL_DOMAIN_FILES = PAYMENTS_FILE_COUNT + RISK_FILE_COUNT + LEGACY_FILE_COUNT;
 
-const tStart = performance.now();
-const hr = () => console.log('─'.repeat(78));
-const stage = (num, title) => {
-  console.log(`\n[Stage ${num}] ${title}`);
-  hr();
-};
-
-// Dynamically assembled synthetic secret so Dogfood Diff Guard stays 100% clean
 const SYNTH_TREASURY_KEY = ['sk', 'proj', 'EnterpriseSparseVaultKey410927'].join('-');
 
-// Enable bare Node TypeScript resolution for local .js -> .ts specifiers inside packages/ & extensions/
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.endsWith('.js') &&
-      context.parentURL?.startsWith('file://') &&
-      (context.parentURL.includes('/packages/') || context.parentURL.includes('/extensions/'))
-    ) {
-      const tsCandidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier.slice(0, -3)}.ts`);
-      if (existsSync(tsCandidate)) {
-        return nextResolve(pathToFileURL(tsCandidate).href, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-function ensureBuiltArtifacts() {
-  assert.ok(existsSync(HOST_BUNDLE), `Missing compiled host bundle: ${HOST_BUNDLE} (run pnpm run build first)`);
-  assert.ok(existsSync(CLIENT_BUNDLE), `Missing compiled client bundle: ${CLIENT_BUNDLE}`);
-  assert.ok(existsSync(CLI_BUNDLE), `Missing compiled CLI bundle: ${CLI_BUNDLE}`);
-  assert.ok(existsSync(PACK_RELEASE_SCRIPT), `Missing pack-release.mjs: ${PACK_RELEASE_SCRIPT}`);
-  assert.ok(existsSync(CHECK_DOCS_SRC), `Missing Curia check-docs.mjs: ${CHECK_DOCS_SRC}`);
-}
-
-function loadClassicClientBundle(clientPath) {
-  let loaded;
-  runInNewContext(readFileSync(clientPath, 'utf8'), {
-    window: {
-      __ModuleLoader__: {
-        load(entry) {
-          loaded = entry;
-        },
-      },
-    },
-  });
-  assert.equal(loaded?.id, 'dsh-berrycode', 'Expected unpacked client.js to register dsh-berrycode');
-  return loaded.factory(() => {
-    throw new Error('Unexpected external require in unpacked client.js');
-  });
-}
-
-function gitSync(cwd, args, extraEnv = {}) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: { ...process.env, ...extraEnv },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 30_000,
-    maxBuffer: 32 * 1024 * 1024,
-  }).trim();
-}
-
-function median(values) {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-function parseJson(res) {
-  assert.ok(res && typeof res.content === 'string', `Expected tool result string, got: ${JSON.stringify(res)}`);
-  return JSON.parse(res.content);
-}
+// ============================================================================
+// Domain Source Templates (Payments Go + TS, Risk Python + TS, Legacy 2,800)
+const TOTAL_DOMAIN_FILES = PAYMENTS_FILE_COUNT + RISK_FILE_COUNT + LEGACY_FILE_COUNT;
 
 function collectTreeEntries(dirRoot) {
   const dirs = [];
@@ -164,60 +107,6 @@ function assertZeroRuntimeDeps(pkgJsonPath) {
   }
 }
 
-function listMatchingFiles(dirRoot, testFn) {
-  const found = [];
-  if (!existsSync(dirRoot)) return found;
-  const walk = (dir) => {
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      if (ent.name === '.git' || ent.name === 'node_modules') continue;
-      const abs = join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (testFn(ent.name, true)) found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-        walk(abs);
-      } else if (testFn(ent.name, false)) {
-        found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-      }
-    }
-  };
-  walk(dirRoot);
-  return found.sort();
-}
-
-function runUnpackedCli(cliBinPath, args, cwd, dshHome, extraNodeArgs = []) {
-  const proc = spawnSync(process.execPath, ['--no-warnings', ...extraNodeArgs, cliBinPath, ...args], {
-    cwd,
-    env: { ...process.env, DSH_HOME: dshHome },
-    encoding: 'utf8',
-    timeout: 25_000,
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  if (proc.error) throw proc.error;
-  return { status: proc.status, stdout: proc.stdout ?? '', stderr: proc.stderr ?? '' };
-}
-
-function queryOracleRow(dbPath, runId, oracleId) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    return db
-      .prepare('SELECT proof_status, v8_diff_coverage, cwd, last_summary FROM oracles WHERE run_id = ? AND oracle_id = ?')
-      .get(runId, oracleId);
-  } finally {
-    db.close();
-  }
-}
-
-function checkSqliteIntegrity(dbPath) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const row = db.prepare('PRAGMA integrity_check').get();
-    return Object.values(row ?? {})[0];
-  } finally {
-    db.close();
-  }
-}
-
-// ============================================================================
-// Domain Source Templates (Payments Go + TS, Risk Python + TS, Legacy 2,800)
 // ============================================================================
 
 const ARCH_MANIFEST_YAML = [
@@ -601,260 +490,11 @@ function buildEnterprise4000Entries() {
 }
 
 // ============================================================================
-// Independent Unpacked DSH Host Runtime Harness (1 per sparse linked worktree)
+// Sandbox scaffolding: temp roots, package versions, slot dirs
 // ============================================================================
 
-function createWorktreeHost(label) {
-  const listeners = new Map();
-  const commandsMap = new Map();
-  const toolsMap = new Map();
-  const guards = [];
-  const routes = new Map();
-  const cleanups = [];
-  let registeredProjection = null;
-  let mountedBrowserDock = null;
-  let isolatedBucket = null;
-  let tokenSeq = 0;
-  let goalSeq = 0;
-  let workflowHandler = async () => {
-    throw new Error(`[${label}] Unexpected workflowEngine.start() call`);
-  };
-
-  const services = {
-    agents: { get: () => undefined, list: () => [], bySession: () => undefined },
-    systemPrompt: { context: () => () => {} },
-    goals: {
-      create: async (opts) => ({ id: `goal-${label}-${++goalSeq}`, objective: opts.objective, status: 'active' }),
-      get: () => undefined,
-      update: async (opts) => ({ id: opts.goalId, status: opts.action }),
-    },
-    workflowEngine: { start: (opts) => workflowHandler(opts) },
-    sessionProjections: {
-      register: (proj) => {
-        registeredProjection = proj;
-        return () => {
-          if (registeredProjection === proj) registeredProjection = null;
-        };
-      },
-      appendPluginRecord: () => {},
-    },
-    http: {
-      get: (path, handler) => {
-        routes.set(path, handler);
-        return () => routes.delete(path);
-      },
-    },
-    llm: {
-      listModels: async () => [
-        { id: 'claude-sonnet-4-5', family: 'claude' },
-        { id: 'gpt-5-codex', family: 'openai' },
-      ],
-    },
-    subagents: {
-      startActivation: async () => ({ id: `sub-${label}-1` }),
-      cancel: async () => {},
-    },
-    commands: {
-      register: (def) => {
-        commandsMap.set(def.name, def);
-        return () => commandsMap.delete(def.name);
-      },
-    },
-    tools: {
-      register: (def) => {
-        toolsMap.set(def.name, def);
-        return () => toolsMap.delete(def.name);
-      },
-      guard: (fn) => {
-        guards.push(fn);
-        return () => {
-          const i = guards.indexOf(fn);
-          if (i >= 0) guards.splice(i, 1);
-        };
-      },
-      get: (toolName) => toolsMap.get(toolName),
-    },
-  };
-
-  const ctx = {
-    ...services,
-    get: (svcName) => services[svcName],
-    provide: (svcName, val) => {
-      services[svcName] = val;
-      ctx[svcName] = val;
-    },
-    inject: (deps, cb) => {
-      if (deps.every((d) => d in services)) return cb(ctx);
-      return () => {};
-    },
-    on: (event, fn, opts) => {
-      const list = listeners.get(event) ?? [];
-      if (opts?.prepend) list.unshift(fn);
-      else list.push(fn);
-      listeners.set(event, list);
-      return () => {
-        const cur = listeners.get(event);
-        const i = cur ? cur.indexOf(fn) : -1;
-        if (i >= 0) cur.splice(i, 1);
-      };
-    },
-    plugin: () => undefined,
-    effect: (fn) => {
-      const dispose = fn();
-      if (typeof dispose === 'function') cleanups.push(dispose);
-      return () => {
-        if (typeof dispose === 'function') dispose();
-      };
-    },
-  };
-
-  async function dispatch(exec, leaf) {
-    for (const fn of [...(listeners.get('tools/pre-execute') ?? [])]) {
-      const decision = await fn(exec);
-      if (decision?.kind === 'deny') {
-        return {
-          isError: true,
-          content: JSON.stringify({ ok: false, blocked: true, reason: decision.reason, info: decision.info }),
-        };
-      }
-    }
-    for (const guard of [...guards]) {
-      const decision = guard(exec);
-      if (decision) {
-        return {
-          isError: true,
-          content: JSON.stringify({ ok: false, blocked: true, reason: decision.reason, info: decision.info }),
-        };
-      }
-    }
-    const middlewares = [...(listeners.get('tools/execute') ?? [])];
-    let idx = 0;
-    const next = async () => (idx < middlewares.length ? middlewares[idx++](exec, next) : leaf());
-    const result = await next();
-    for (const fn of [...(listeners.get('tools/post-execute') ?? [])]) await fn(exec, result);
-    return result;
-  }
-
-  return {
-    label,
-    ctx,
-    routes,
-    mountUnpackedHost: (mod, config) => {
-      // Isolate HMR retainer bucket so BOTH concurrent sparse worktree hosts run independently
-      globalThis[mod.HMR_RETAINER_SYMBOL]?.delete(mod.name);
-      const service = mod.apply(ctx, config);
-      isolatedBucket = mod.acquireRetainedState(mod.name);
-      globalThis[mod.HMR_RETAINER_SYMBOL]?.delete(mod.name);
-      return service;
-    },
-    mountUnpackedClient: (clientMod) => {
-      const connection = {
-        getSessionProjection: (sid, key) => (registeredProjection?.id === key ? registeredProjection.project(sid) : null),
-        sendCommand: () => {},
-      };
-      const conversation = {
-        registerInputDock: (reg) => {
-          mountedBrowserDock = reg;
-          return () => {
-            if (mountedBrowserDock === reg) mountedBrowserDock = null;
-          };
-        },
-        submitCommand: () => {},
-      };
-      clientMod.apply({
-        connection,
-        conversation,
-        get: (svcName) =>
-          svcName === 'connection' || svcName === '@deepseek-ai/dsh-client-connection'
-            ? connection
-            : svcName === 'conversation' || svcName === '@deepseek-ai/dsh-client-ui-conversation'
-              ? conversation
-              : undefined,
-      });
-    },
-    renderBrowserDock: (sessionId) => (mountedBrowserDock ? mountedBrowserDock.render({ sessionId }) : null),
-    getRegisteredProjection: () => registeredProjection,
-    getState: () => {
-      assert.ok(isolatedBucket, `[${label}] Host not mounted`);
-      return isolatedBucket.state;
-    },
-    setWorkflowHandler: (fn) => {
-      workflowHandler = fn;
-    },
-    emit: (ev, ...args) => {
-      for (const fn of [...(listeners.get(ev) ?? [])]) fn(...args);
-    },
-    runCommandHandler: async (cmdName, args, execCtx) =>
-      commandsMap.get(cmdName).handler({
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-        args,
-      }),
-    runCommand: async (cmdName, args, execCtx) => commandsMap.get(cmdName).execute(execCtx, args),
-    callTool: async (toolName, args, execCtx) => {
-      const def = toolsMap.get(toolName);
-      const exec = {
-        token: `${label}-tok-${++tokenSeq}`,
-        name: toolName,
-        arguments: args,
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatch(exec, () => def.execute(args, exec));
-    },
-    writeFileViaTool: async (repoRoot, relPath, content, execCtx) => {
-      const exec = {
-        token: `${label}-tok-${++tokenSeq}`,
-        name: 'write',
-        arguments: { file_path: relPath, content },
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatch(exec, async () => {
-        const abs = join(repoRoot, relPath);
-        mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, content, 'utf8');
-        return { isError: false, content: `wrote ${relPath}` };
-      });
-    },
-    dispose: () => {
-      while (cleanups.length > 0) cleanups.pop()?.();
-      isolatedBucket?.state?.disposeAllStores();
-      mountedBrowserDock = null;
-    },
-  };
-}
-
-// ============================================================================
-// Main Live 4-Stage Execution
-// ============================================================================
-
-async function main() {
-  ensureBuiltArtifacts();
-
-  const [coreMod, enginesMod, mutatorMod, cockpitMod, parallelMod] = await Promise.all([
-    import(pathToFileURL(CORE_ENTRY).href),
-    import(pathToFileURL(ENGINES_ENTRY).href),
-    import(pathToFileURL(MUTATOR_ENTRY).href),
-    import(pathToFileURL(COCKPIT_ENTRY).href),
-    import(pathToFileURL(PARALLEL_ENTRY).href),
-  ]);
-
-  for (const ext of [mutatorMod, cockpitMod, parallelMod]) {
-    assert.deepEqual([...ext.inject], ['berrycode'], `${ext.name} must declare inject=['berrycode']`);
-  }
-
-  const exposedBugs = [];
-  let tempRoot = null;
-  let hostPay = null;
-  let hostRisk = null;
-  const extDisposers = [];
-
-  try {
-    tempRoot = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-berrycode-sparse-wt-demo-')));
+async function buildSparseWorktreeSandbox() {
+  const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-berrycode-sparse-wt-demo-')));
     const originRepo = join(tempRoot, 'origin.git');
     const subIsoOrigin = join(tempRoot, 'sub-iso20022-origin');
     const subBaselOrigin = join(tempRoot, 'sub-basel-origin');
@@ -895,10 +535,86 @@ async function main() {
     console.log(`Temp wt-pay    : ${wtPayments}`);
     console.log(`Temp wt-risk   : ${wtRisk}`);
     console.log(`External DSH   : ${dshHome}`);
+  return {
+    root: tempRoot,
+    tempRoot,
+    originRepo,
+    subIsoOrigin,
+    subBaselOrigin,
+    mainRepo,
+    wtPayments,
+    wtRisk,
+    dshHome,
+    releaseDir,
+    unpackDir,
+    hostUnpackDir,
+    cliUnpackDir,
+    slotsPayDir,
+    slotsRiskDir,
+    version,
+    repo: mainRepo,
+    repoRoot: mainRepo,
+  };
+}
 
-    // ========================================================================
-    // Stage 1 — 4,000-File Repo + Dual Linked Worktrees With Independent Per-Worktree `git sparse-checkout --cone`
-    // ========================================================================
+// ============================================================================
+// Main live execution
+// ============================================================================
+
+const mutatorMod = await import(pathToFileURL(MUTATOR_ENTRY).href);
+const cockpitMod = await import(pathToFileURL(COCKPIT_ENTRY).href);
+const parallelMod = await import(pathToFileURL(PARALLEL_ENTRY).href);
+
+async function main() {
+  for (const ext of [mutatorMod, cockpitMod, parallelMod]) {
+    assert.deepEqual([...ext.inject], ['berrycode'], `${ext.name} must declare inject=['berrycode']`);
+  }
+
+  const exposedBugs = [];
+  const extDisposers = [];
+  let hostPay = null;
+  let hostRisk = null;
+
+  await runDomainDemo({
+    slug: 'enterprise-mono-sparse-worktree',
+    domain: 'Enterprise Mega-Repo: dual linked worktrees with per-worktree sparse cone + submodules + unpacked .tgz',
+    services: ['domains/payments', 'domains/risk', 'domains/legacy'],
+    languages: ['go', 'python', 'javascript'],
+    oracleFiles: ['AGENTS.md'],
+    tierLadder: [2, 3],
+    createSandbox: () => buildSparseWorktreeSandbox(),
+    async run(demo) {
+      const {
+        tempRoot,
+        originRepo,
+        subIsoOrigin,
+        subBaselOrigin,
+        mainRepo,
+        wtPayments,
+        wtRisk,
+        dshHome,
+        releaseDir,
+        unpackDir,
+        hostUnpackDir,
+        cliUnpackDir,
+        slotsPayDir,
+        slotsRiskDir,
+        version,
+      } = demo.sandbox;
+      const coreMod = demo.core;
+      const enginesMod = demo.engines;
+      const { CAPSULE_BYTE_LIMIT, compileCapsule, verifyEventHashChain } = demo.core;
+      const {
+        ContextPrewarmerEngine,
+        GitWorkspaceEngine,
+        computeTestClosureHashes,
+        execHardenedGit,
+        listDirtyPaths,
+        recoverCrashNonDestructively,
+        runArchFitnessCheck,
+        runDiffGuard,
+        verifyGitControlPlane,
+      } = demo.engines;
     stage(1, '4,000-File Repo + Dual Linked Worktrees With Independent Per-Worktree git sparse-checkout --cone');
 
     const seedT0 = performance.now();
@@ -1210,7 +926,9 @@ async function main() {
 
     // 2b. Mount TWO concurrent unpacked v0.1.6 Hosts + ALL 3 extensions (mutator, cockpit, parallel) + Browser Dock!
     hostPay = createWorktreeHost('wt-payments');
+    demo.hosts.push(hostPay);
     hostRisk = createWorktreeHost('wt-risk');
+    demo.hosts.push(hostRisk);
     const svcPay = hostPay.mountUnpackedHost(unpackedHostModPay, { dshHome });
     const svcRisk = hostRisk.mountUnpackedHost(unpackedHostModRisk, { dshHome });
     hostPay.mountUnpackedClient(unpackedClientMod);
@@ -1315,6 +1033,8 @@ async function main() {
     assert.notEqual(payRunId, riskRunId);
     assert.equal(activePayRun.tier, 3);
     assert.equal(activeRiskRun.tier, 2);
+    demo.tier(3);
+    demo.tier(2);
 
     let falseTamperCount = 0;
     const assertBothSentinelsClean = (phaseLabel) => {
@@ -2086,34 +1806,23 @@ async function main() {
       console.log(`Exposed bug    : ${bug}`);
     }
 
-    const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
+    const elapsedSec = demo.elapsedSec();
     console.log(
       `Summary        : PASS in ${elapsedSec}s | 4000 files (600 pay + 600 risk + 2800 legacy) + 2x 160000 submodules + 2 sparse linked worktrees | O(dirty)=${medianDirtyMs.toFixed(1)}ms | unpacked v${version} .tgz + 4/4 plugins | Go+Python+TS(100% V8 Rung-5) | Curia 0 warnings | zero repo pollution | proves=4k-file mega-repo unpacks and runs dual sparse worktrees`,
     );
-  } finally {
-    while (extDisposers.length > 0) {
-      try {
-        const item = extDisposers.pop();
-        if (typeof item === 'function') item();
-        else if (item && typeof item.dispose === 'function') item.dispose();
-      } catch {
-        /* best-effort cleanup */
+    },
+    onCleanup() {
+      while (extDisposers.length > 0) {
+        try {
+          const item = extDisposers.pop();
+          if (typeof item === 'function') item();
+          else if (item && typeof item.dispose === 'function') item.dispose();
+        } catch {
+          /* best-effort cleanup */
+        }
       }
-    }
-    try {
-      hostPay?.dispose();
-    } catch {
-      /* best-effort cleanup */
-    }
-    try {
-      hostRisk?.dispose();
-    } catch {
-      /* best-effort cleanup */
-    }
-    if (tempRoot && existsSync(tempRoot)) {
-      rmSync(tempRoot, { recursive: true, force: true });
-    }
-  }
+    },
+  });
 }
 
 await main();

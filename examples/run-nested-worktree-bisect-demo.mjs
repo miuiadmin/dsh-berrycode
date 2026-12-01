@@ -10,7 +10,7 @@
  *
  * Runs against REAL compiled `packages/dsh-host/lib/index.js`, `packages/dsh-host/lib/client.js`,
  * and `packages/cli/lib/bin.js` with an isolated temp Git repo + 2 linked worktrees + external
- * `$DSH_HOME`, 100% cleaned in `finally`.
+ * `$DSH_HOME`. The shared scaffolding lives in `examples/lib/domain-harness.mjs`.
  *
  * Run with: node examples/run-nested-worktree-bisect-demo.mjs
  */
@@ -22,124 +22,31 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { runInNewContext } from 'node:vm';
-
-const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(DEMO_DIR, '..');
-const HOST_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
-const CLIENT_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/client.js');
-const CLI_BUNDLE = resolve(REPO_ROOT, 'packages/cli/lib/bin.js');
-const CORE_ENTRY = resolve(REPO_ROOT, 'packages/core/src/index.ts');
-const ENGINES_ENTRY = resolve(REPO_ROOT, 'packages/engines/src/index.ts');
-const CHECK_DOCS_SRC = resolve(REPO_ROOT, 'evals/fixtures/check-docs.mjs');
+import { dirname, join, resolve } from 'node:path';
+import {
+  gitSync,
+  gitWithInput,
+  hr,
+  importBuiltHost,
+  loadBuiltClient,
+  parseJson,
+  runCompiledCli,
+  runDomainDemo,
+  stage,
+  CHECK_DOCS_SRC,
+} from './lib/domain-harness.mjs';
 
 const COMMIT_COUNT = 12;
 const REGRESSION_COMMIT = 8; // first bad commit: computeTax rate 0.06 -> 0.6 regression
 
-const tStart = performance.now();
-const hr = () => console.log('─'.repeat(80));
-const stage = (num, title) => {
-  console.log(`\n[Stage ${num}] ${title}`);
-  hr();
-};
-
-// Enable bare Node TypeScript resolution for local .js -> .ts specifiers inside packages/
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.endsWith('.js') &&
-      context.parentURL?.startsWith('file://') &&
-      context.parentURL.includes('/packages/')
-    ) {
-      const tsCandidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier.slice(0, -3)}.ts`);
-      if (existsSync(tsCandidate)) {
-        return nextResolve(pathToFileURL(tsCandidate).href, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-function verifyBuiltBundles() {
-  assert.ok(existsSync(HOST_BUNDLE), `Missing compiled host bundle: ${HOST_BUNDLE}`);
-  assert.ok(existsSync(CLIENT_BUNDLE), `Missing compiled client bundle: ${CLIENT_BUNDLE}`);
-  assert.ok(existsSync(CLI_BUNDLE), `Missing compiled CLI bundle: ${CLI_BUNDLE}`);
-  assert.ok(existsSync(CHECK_DOCS_SRC), `Missing Curia check-docs.mjs: ${CHECK_DOCS_SRC}`);
-}
-
-let importSeq = 0;
-async function importBuiltHost(tag) {
-  return import(`${pathToFileURL(HOST_BUNDLE).href}?demo58=${tag}-${++importSeq}-${Date.now()}`);
-}
-
-function loadBuiltClient() {
-  let loaded;
-  runInNewContext(readFileSync(CLIENT_BUNDLE, 'utf8'), {
-    window: {
-      __ModuleLoader__: {
-        load(entry) {
-          loaded = entry;
-        },
-      },
-    },
-  });
-  assert.equal(loaded?.id, 'dsh-berrycode', 'Expected compiled client.js to register dsh-berrycode');
-  return loaded.factory(() => {
-    throw new Error('Unexpected external require in compiled client.js');
-  });
-}
-
-function gitSync(cwd, args, extraEnv = {}, timeout = 120_000) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: { ...process.env, ...extraEnv },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 64 * 1024 * 1024,
-    timeout,
-  }).trim();
-}
-
-function gitWithInput(cwd, args, input) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: process.env,
-    encoding: 'utf8',
-    input,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    maxBuffer: 64 * 1024 * 1024,
-  }).trim();
-}
-
-function parseJson(res) {
-  assert.ok(res && typeof res.content === 'string', `Expected tool result string, got: ${JSON.stringify(res)}`);
-  return JSON.parse(res.content);
-}
-
-function runCompiledCli(args, cwd, dshHome, extraNodeArgs = [], timeout = 60_000) {
-  return spawnSync(process.execPath, ['--no-warnings', ...extraNodeArgs, CLI_BUNDLE, ...args], {
-    cwd,
-    env: { ...process.env, DSH_HOME: dshHome },
-    encoding: 'utf8',
-    timeout,
-  });
-}
-
-// ============================================================================
-// Calc module templates (good / regression / locked test)
-// ============================================================================
 
 const CALC_GOOD = [
   'export function computeTax(amount, rate = 0.06) {',
@@ -272,345 +179,25 @@ function createNestedWorktreeBisectSandbox() {
 // ============================================================================
 // Independent Isolated Compiled DSH Host Runtime Harness
 // ============================================================================
-
-function createIsolatedDshHost(label) {
-  const agentsMap = new Map();
-  const eventListeners = new Map();
-  const registeredTools = new Map();
-  const registeredCommands = new Map();
-  const registeredProjections = new Map();
-  const toolGuards = [];
-  const providedServices = new Map();
-  const registryCallbacks = new Set();
-  let mountedBrowserDock = null;
-  let activeScope = null;
-  let isolatedBucket = null;
-  let tokenSeq = 0;
-
-  let workflowHandler = async () => {
-    throw new Error(`[${label}] Unexpected workflowEngine.start() call`);
-  };
-
-  const emit = (event, ...args) => {
-    for (const listener of [...(eventListeners.get(event) ?? [])]) {
-      listener(...args);
-    }
-  };
-
-  const createScopedCtx = () => {
-    const scopeDisposers = [];
-    const scopeEffects = [];
-    const track = (d) => {
-      if (typeof d !== 'function') return () => {};
-      let done = false;
-      const once = () => {
-        if (done) return;
-        done = true;
-        d();
-      };
-      scopeDisposers.push(once);
-      return once;
-    };
-
-    const services = {
-      agents: {
-        get: (id) => agentsMap.get(id),
-        list: () => [...agentsMap.values()],
-        bySession: (sid) => [...agentsMap.values()].find((a) => a.sessionId === sid),
-      },
-      tools: {
-        register: (def, options) => {
-          const entry = { def, ...(options ? { options } : {}) };
-          registeredTools.set(def.name, entry);
-          return track(() => {
-            if (registeredTools.get(def.name) === entry) registeredTools.delete(def.name);
-          });
-        },
-        guard: (fn) => {
-          toolGuards.push(fn);
-          return track(() => {
-            const idx = toolGuards.indexOf(fn);
-            if (idx >= 0) toolGuards.splice(idx, 1);
-          });
-        },
-        get: (toolName) => registeredTools.get(toolName)?.def,
-      },
-      commands: {
-        register: (def) => {
-          registeredCommands.set(def.name, def);
-          return track(() => {
-            if (registeredCommands.get(def.name) === def) registeredCommands.delete(def.name);
-          });
-        },
-      },
-      systemPrompt: {
-        context: () => () => {},
-      },
-      sessionProjections: {
-        register: (spec) => {
-          registeredProjections.set(spec.id, spec);
-          return track(() => {
-            if (registeredProjections.get(spec.id) === spec) registeredProjections.delete(spec.id);
-          });
-        },
-        appendPluginRecord: () => {},
-      },
-      goals: {
-        create: async (opts) => ({
-          id: `goal-${label}-${Date.now()}`,
-          revision: 1,
-          objective: opts.objective,
-          status: 'active',
-        }),
-        get: () => undefined,
-        update: () => undefined,
-      },
-      workflowEngine: {
-        start: (opts) => workflowHandler(opts),
-      },
-    };
-
-    const ctx = {
-      ...services,
-      registry: { has: (cb) => registryCallbacks.has(cb) },
-      get: (svcName) => services[svcName] ?? providedServices.get(svcName),
-      provide: (svcName, value) => {
-        providedServices.set(svcName, value);
-        services[svcName] = value;
-      },
-      inject: (deps, callback) => {
-        if (deps.every((d) => d in services)) void callback(ctx);
-        return () => {};
-      },
-      on: (event, listener, opts) => {
-        const list = eventListeners.get(event) ?? [];
-        if (opts?.prepend) list.unshift(listener);
-        else list.push(listener);
-        eventListeners.set(event, list);
-        return track(() => {
-          const cur = eventListeners.get(event);
-          if (!cur) return;
-          const idx = cur.indexOf(listener);
-          if (idx >= 0) cur.splice(idx, 1);
-        });
-      },
-      effect: (fn) => {
-        const cleanup = fn();
-        if (typeof cleanup === 'function') scopeEffects.push(cleanup);
-        return () => {
-          if (typeof cleanup === 'function') {
-            const idx = scopeEffects.indexOf(cleanup);
-            if (idx >= 0) scopeEffects.splice(idx, 1);
-            cleanup();
-          }
-        };
-      },
-      plugin: () => undefined,
-    };
-
-    return {
-      ctx,
-      disposeScope: () => {
-        while (scopeEffects.length > 0) scopeEffects.pop()?.();
-        while (scopeDisposers.length > 0) scopeDisposers.pop()?.();
-      },
-    };
-  };
-
-  const dispatchToolPipeline = async (exec, leaf) => {
-    for (const guard of [...toolGuards]) {
-      const decision = guard(exec);
-      if (decision) {
-        return {
-          isError: true,
-          content: JSON.stringify({ ok: false, blocked: true, reason: decision.reason, info: decision.info }),
-        };
-      }
-    }
-
-    const preListeners = [...(eventListeners.get('tools/pre-execute') ?? [])];
-    let preIdx = 0;
-    const runPre = async () => {
-      const listener = preListeners[preIdx++];
-      if (!listener) return undefined;
-      return listener(exec, runPre);
-    };
-    const preDecision = await runPre();
-    if (preDecision?.kind === 'deny') {
-      return {
-        isError: true,
-        content: JSON.stringify({ ok: false, blocked: true, reason: preDecision.reason, info: preDecision.info }),
-      };
-    }
-
-    const middlewares = [...(eventListeners.get('tools/execute') ?? [])];
-    let mwIdx = 0;
-    const runNext = async () => {
-      const mw = middlewares[mwIdx++];
-      if (mw) return mw(exec, runNext);
-      return leaf();
-    };
-    const result = await runNext();
-
-    for (const listener of [...(eventListeners.get('tools/post-execute') ?? [])]) {
-      await listener(exec, result);
-    }
-    return result;
-  };
-
-  const mountBuiltHost = async (mod, config = {}) => {
-    const { ctx, disposeScope } = createScopedCtx();
-    const retainerMap = globalThis[mod.HMR_RETAINER_SYMBOL];
-    retainerMap?.delete(mod.name);
-    registryCallbacks.add(mod.apply);
-    const service = mod.apply(ctx, config);
-    isolatedBucket = mod.acquireRetainedState(mod.name);
-    globalThis[mod.HMR_RETAINER_SYMBOL]?.delete(mod.name);
-    await Promise.resolve();
-    activeScope = {
-      mod,
-      service,
-      dispose: () => {
-        registryCallbacks.delete(mod.apply);
-        disposeScope();
-      },
-    };
-    return service;
-  };
-
-  const mountBuiltClient = (clientMod) => {
-    const connection = {
-      getSessionProjection: (sessionId, key) => {
-        if (!sessionId) return null;
-        return registeredProjections.get(key)?.project(sessionId) ?? null;
-      },
-      sendCommand: () => {},
-    };
-    const conversation = {
-      registerInputDock: (reg) => {
-        mountedBrowserDock = reg;
-        return () => {
-          if (mountedBrowserDock === reg) mountedBrowserDock = null;
-        };
-      },
-      submitCommand: () => {},
-    };
-    const clientServices = {
-      connection,
-      '@deepseek-ai/dsh-client-connection': connection,
-      conversation,
-      '@deepseek-ai/dsh-client-ui-conversation': conversation,
-    };
-    clientMod.apply({
-      connection,
-      conversation,
-      get: (svcName) => clientServices[svcName],
-    });
-  };
-
-  const disposeAsRemoval = () => {
-    if (activeScope) {
-      const scope = activeScope;
-      emit('internal/plugin', {
-        uid: null,
-        callback: scope.mod.apply,
-        runtime: { callback: scope.mod.apply },
-        reason: 'removal',
-      });
-      scope.dispose();
-      activeScope = null;
-    }
-    isolatedBucket?.state?.disposeAllStores();
-    mountedBrowserDock = null;
-  };
-
-  return {
-    label,
-    registerAgent: (agent) => agentsMap.set(agent.id, agent),
-    setWorkflowHandler: (fn) => {
-      workflowHandler = fn;
-    },
-    mountBuiltHost,
-    mountBuiltClient,
-    renderBrowserDock: (sessionId) => (mountedBrowserDock ? mountedBrowserDock.render({ sessionId }) : null),
-    getActiveMod: () => {
-      assert.ok(activeScope, `[${label}] No active BerryCode host mounted`);
-      return activeScope.mod;
-    },
-    getService: () => {
-      assert.ok(activeScope, `[${label}] No active BerryCode host mounted`);
-      return activeScope.service;
-    },
-    getState: () => {
-      assert.ok(isolatedBucket, `[${label}] Host not mounted`);
-      return isolatedBucket.state;
-    },
-    emit,
-    runCommandHandler: async (commandName, input, execCtx) => {
-      const def = registeredCommands.get(commandName);
-      assert.ok(def, `[${label}] Command /${commandName} not registered`);
-      return def.handler({
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        input,
-        agent: execCtx.agent,
-      });
-    },
-    callBerryTool: async (toolName, args, execCtx) => {
-      const entry = registeredTools.get(toolName);
-      assert.ok(entry, `[${label}] Tool ${toolName} not registered`);
-      const exec = {
-        token: `tok-${label}-${++tokenSeq}`,
-        name: toolName,
-        arguments: args,
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatchToolPipeline(exec, () => entry.def.execute(args, exec));
-    },
-    dispatchWriteTool: async (relPath, content, execCtx) => {
-      const absPath = join(execCtx.workspaceRoot, relPath);
-      const exec = {
-        token: `tok-${label}-${++tokenSeq}`,
-        name: 'write',
-        arguments: { file_path: absPath, content },
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatchToolPipeline(exec, () => {
-        mkdirSync(dirname(absPath), { recursive: true });
-        writeFileSync(absPath, content, 'utf8');
-        return { isError: false, content: `wrote ${relPath}` };
-      });
-    },
-    disposeAsRemoval,
-  };
-}
-
 // ============================================================================
-// Main Live Execution (Nested Worktree + Bisect Regression Hunt)
+// Main live execution (Nested Worktree + Bisect Regression Hunt)
 // ============================================================================
 
-verifyBuiltBundles();
-const { verifyEventHashChain } = await import(pathToFileURL(CORE_ENTRY).href);
-const {
-  GitWorkspaceEngine,
-  execHardenedGit,
-  inspectGitHead,
-  listDirtyPaths,
-  resolveExternalDbPath,
-  verifyGitControlPlane,
-} = await import(pathToFileURL(ENGINES_ENTRY).href);
-
-let sandbox = null;
-const hosts = [];
-let worktreesRemoved = false;
-
-try {
-  sandbox = await createNestedWorktreeBisectSandbox();
+async function main() {
+  await runDomainDemo({
+    slug: 'nested-worktree-bisect',
+    domain: 'Nested Worktree + git bisect run Regression Hunt',
+    services: ['src', 'tests', 'notes'],
+    languages: ['javascript'],
+    oracleFiles: ['tests/calc.test.mjs'],
+    tierLadder: [2],
+    createSandbox: () => createNestedWorktreeBisectSandbox(),
+    async run(demo) {
+  const sandbox = demo.sandbox;
   const { root, mainRepo, wtHotfix, wtNested, dshHome, commitShas } = sandbox;
+  let worktreesRemoved = false;
+  const { GitWorkspaceEngine, execHardenedGit, inspectGitHead, listDirtyPaths, resolveExternalDbPath, verifyGitControlPlane } = demo.engines;
+  const { verifyEventHashChain } = demo.core;
   const headSha = commitShas[COMMIT_COUNT - 1];
   const goodSha = commitShas[0];
   const regressionSha = commitShas[REGRESSION_COMMIT - 1];
@@ -817,8 +404,7 @@ try {
 
   const hostMod = await importBuiltHost('nested-t2');
   const clientMod = loadBuiltClient();
-  const hostNested = createIsolatedDshHost('wt-nested');
-  hosts.push(hostNested);
+  const hostNested = demo.hostFor('wt-nested');
   const nestedService = await hostNested.mountBuiltHost(hostMod, { dshHome });
   hostNested.mountBuiltClient(clientMod);
   assert.equal(nestedService.getVerifiers().length, 0, 'wt-nested must start with 0 custom verifiers');
@@ -839,6 +425,7 @@ try {
   assert.ok(activeNestedRun);
   const nestedRunId = activeNestedRun.runId;
   assert.equal(activeNestedRun.tier, 2);
+  demo.tier(2);
   const sentinelNested = storeNested.assertIntegritySentinel();
   assert.equal(sentinelNested.ok, true, `False CONTROL_PLANE_TAMPERED on wt-nested: ${sentinelNested.detail}`);
 
@@ -1027,28 +614,15 @@ try {
   );
 
   hr();
-  const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
+  const elapsedSec = demo.elapsedSec();
   console.log(
     `Summary        : PASS in ${elapsedSec}s | 12 commits/3 worktrees (nested-of-linked)/bisect firstBad=${regressionSha.slice(0, 7)} | mid-bisect rollback + fabricated-UU rollback + locked-test rollback | T2 RED->GREEN | 0 custom verifiers | zero repo pollution | proves=nested worktree bisect finds the first bad commit`,
   );
-} finally {
-  for (const h of hosts) {
-    try {
-      h.disposeAsRemoval();
-    } catch {
-      /* ignore */
-    }
-  }
-  if (sandbox && !worktreesRemoved) {
-    for (const wt of [sandbox.wtNested, sandbox.wtHotfix]) {
-      try {
-        if (existsSync(wt)) gitSync(sandbox.mainRepo, ['worktree', 'remove', '--force', wt]);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-  if (sandbox?.root) {
-    rmSync(sandbox.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
+    },
+  });
 }
+
+main().catch((err) => {
+  console.error('Demo #58 failed:', err);
+  process.exitCode = 1;
+});

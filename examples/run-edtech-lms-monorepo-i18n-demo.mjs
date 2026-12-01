@@ -14,162 +14,50 @@
  * Run with: node examples/run-edtech-lms-monorepo-i18n-demo.mjs
  */
 import assert from 'node:assert/strict';
-import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
+import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { machineBudget, perfBudget } from './perf-budget.mjs';
+import {
+  createIsolatedDshHost,
+  detectToolchain,
+  gitProbe,
+  gitSync,
+  gitSyncRaw as gitRawSync,
+  hr,
+  importBuiltHost,
+  listMatchingFiles,
+  loadBuiltClient,
+  median,
+  parseJson,
+  queryOracleRow,
+  runCompiledCli,
+  runCompiledCliSync,
+  runDomainDemo,
+  stage,
+  CHECK_DOCS_SRC,
+  TSC_BIN,
+  VITEST_BIN,
+} from './lib/domain-harness.mjs';
 
-const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(DEMO_DIR, '..');
-const HOST_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
-const CLI_BUNDLE = resolve(REPO_ROOT, 'packages/cli/lib/bin.js');
-const CORE_ENTRY = resolve(REPO_ROOT, 'packages/core/src/index.ts');
-const ENGINES_ENTRY = resolve(REPO_ROOT, 'packages/engines/src/index.ts');
-const VITEST_BIN = resolve(REPO_ROOT, 'node_modules/.bin/vitest');
-const TSC_BIN = resolve(REPO_ROOT, 'node_modules/typescript/bin/tsc');
-const CHECK_DOCS_SRC = resolve(REPO_ROOT, 'evals/fixtures/check-docs.mjs');
-
-// Dynamically assembled synthetic secrets so Dogfood Diff Guard stays 100% clean
 const SYNTH_LMS_API_KEY = ['sk', 'proj', 'EdTechLmsI18nGradingKey46019283'].join('-');
 const SYNTH_LMS_BEARER = ['Bearer', ['eyJhbGciOiJSUzI1NiJ9', 'edtech_lms_i18n_jwt_46019283'].join('.')].join(' ');
 
 // Exact unpaired UTF-16 surrogate detector (high without following low, or low without preceding high)
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-const tStart = performance.now();
-const hr = () => console.log('─'.repeat(80));
-const stage = (num, title) => {
-  console.log(`\n[Stage ${num}] ${title}`);
-  hr();
-};
-
-// Enable bare Node TypeScript resolution for local .js -> .ts specifiers inside packages/
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.endsWith('.js') &&
-      context.parentURL?.startsWith('file://') &&
-      context.parentURL.includes('/packages/')
-    ) {
-      const tsCandidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier.slice(0, -3)}.ts`);
-      if (existsSync(tsCandidate)) {
-        return nextResolve(pathToFileURL(tsCandidate).href, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-function verifyBuiltBundles() {
-  assert.ok(existsSync(HOST_BUNDLE), `Missing compiled host bundle: ${HOST_BUNDLE}`);
-  assert.ok(existsSync(CLI_BUNDLE), `Missing compiled CLI bundle: ${CLI_BUNDLE}`);
-  assert.ok(existsSync(VITEST_BIN), `Missing workspace vitest binary: ${VITEST_BIN}`);
-  assert.ok(existsSync(TSC_BIN), `Missing workspace tsc binary: ${TSC_BIN}`);
-  assert.ok(existsSync(CHECK_DOCS_SRC), `Missing Curia check-docs.mjs: ${CHECK_DOCS_SRC}`);
-}
-
-let importSeq = 0;
-async function importBuiltHost(tag) {
-  return import(`${pathToFileURL(HOST_BUNDLE).href}?demo46=${tag}-${++importSeq}-${Date.now()}`);
-}
-
-function gitSync(cwd, args, extraEnv = {}) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Global EdTech LMS Maintainer',
-      GIT_AUTHOR_EMAIL: 'edtech-lms@berrycode.local',
-      GIT_COMMITTER_NAME: 'Global EdTech LMS Maintainer',
-      GIT_COMMITTER_EMAIL: 'edtech-lms@berrycode.local',
-      ...extraEnv,
-    },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 32 * 1024 * 1024,
-    timeout: 60_000,
-  }).trim();
-}
-
-function gitRawSync(cwd, args, extraEnv = {}) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: { ...process.env, ...extraEnv },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 32 * 1024 * 1024,
-    timeout: 60_000,
-  });
-}
-
-function median(values) {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-function parseJson(res) {
-  assert.ok(res && typeof res.content === 'string', `Expected tool result string, got: ${JSON.stringify(res)}`);
-  return JSON.parse(res.content);
-}
-
-function listMatchingFiles(dirRoot, testFn) {
-  const found = [];
-  const walk = (dir) => {
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      if (ent.name === '.git' || ent.name === 'node_modules') continue;
-      const abs = join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (testFn(ent.name, true)) found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-        walk(abs);
-      } else if (testFn(ent.name, false)) {
-        found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-      }
-    }
-  };
-  walk(dirRoot);
-  return found.sort();
-}
-
-function runCompiledCli(args, cwd, dshHome, extraNodeArgs = [], timeout = 30_000) {
-  const proc = spawnSync(process.execPath, ['--no-warnings', ...extraNodeArgs, CLI_BUNDLE, ...args], {
-    cwd,
-    env: { ...process.env, DSH_HOME: dshHome },
-    encoding: 'utf8',
-    timeout,
-  });
-  if (proc.error) throw proc.error;
-  return { status: proc.status, stdout: proc.stdout ?? '', stderr: proc.stderr ?? '' };
-}
-
-function queryOracleRow(dbPath, runId, oracleId) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    return db
-      .prepare(
-        'SELECT proof_status, dirty_epoch, proven_epoch, v8_diff_coverage, cwd, red_receipt_sha, last_exit_code, last_summary FROM oracles WHERE run_id = ? AND oracle_id = ?',
-      )
-      .get(runId, oracleId);
-  } finally {
-    db.close();
-  }
-}
 
 function findLoneSurrogate(text) {
   const m = LONE_SURROGATE_RE.exec(text);
@@ -206,10 +94,6 @@ function auditTreeForLoneSurrogates(value, prefix = '$') {
   walk(value, prefix);
   return hits;
 }
-
-// ============================================================================
-// 5-Script + 4-Byte Emoji Domain Paths & Source Templates
-// ============================================================================
 
 const PATH_ZH = '课程/评分.ts';
 const PATH_JA = '講座/課題.ts';
@@ -879,292 +763,20 @@ function createEdTechSandbox() {
 // Isolated Compiled DSH Host Runtime Harness
 // ============================================================================
 
-function createIsolatedDshHost(label) {
-  const agentsMap = new Map();
-  const eventListeners = new Map();
-  const registeredTools = new Map();
-  const registeredCommands = new Map();
-  const registeredProjections = new Map();
-  const toolGuards = [];
-  const providedServices = new Map();
-  const registryCallbacks = new Set();
-  let activeScope = null;
-  let isolatedBucket = null;
-  let tokenSeq = 0;
-
-  let workflowHandler = async () => {
-    throw new Error(`[${label}] Unexpected workflowEngine.start() call`);
-  };
-
-  const emit = (event, ...args) => {
-    for (const listener of [...(eventListeners.get(event) ?? [])]) {
-      listener(...args);
-    }
-  };
-
-  const createScopedCtx = () => {
-    const scopeDisposers = [];
-    const scopeEffects = [];
-    const track = (d) => {
-      if (typeof d !== 'function') return () => {};
-      let done = false;
-      const once = () => {
-        if (done) return;
-        done = true;
-        d();
-      };
-      scopeDisposers.push(once);
-      return once;
-    };
-
-    const services = {
-      agents: {
-        get: (id) => agentsMap.get(id),
-        list: () => [...agentsMap.values()],
-        bySession: (sid) => [...agentsMap.values()].find((a) => a.sessionId === sid),
-      },
-      tools: {
-        register: (def, options) => {
-          const entry = { def, ...(options ? { options } : {}) };
-          registeredTools.set(def.name, entry);
-          return track(() => {
-            if (registeredTools.get(def.name) === entry) registeredTools.delete(def.name);
-          });
-        },
-        guard: (fn) => {
-          toolGuards.push(fn);
-          return track(() => {
-            const idx = toolGuards.indexOf(fn);
-            if (idx >= 0) toolGuards.splice(idx, 1);
-          });
-        },
-        get: (toolName) => registeredTools.get(toolName)?.def,
-      },
-      commands: {
-        register: (def) => {
-          registeredCommands.set(def.name, def);
-          return track(() => {
-            if (registeredCommands.get(def.name) === def) registeredCommands.delete(def.name);
-          });
-        },
-      },
-      systemPrompt: {
-        context: () => () => {},
-      },
-      sessionProjections: {
-        register: (spec) => {
-          registeredProjections.set(spec.id, spec);
-          return track(() => {
-            if (registeredProjections.get(spec.id) === spec) registeredProjections.delete(spec.id);
-          });
-        },
-        appendPluginRecord: () => {},
-      },
-      goals: {
-        create: async (opts) => ({
-          id: `goal-${label}-${Date.now()}`,
-          revision: 1,
-          objective: opts.objective,
-          status: 'active',
-        }),
-        get: () => undefined,
-        update: () => undefined,
-      },
-      workflowEngine: {
-        start: (opts) => workflowHandler(opts),
-      },
-    };
-
-    const ctx = {
-      ...services,
-      registry: { has: (cb) => registryCallbacks.has(cb) },
-      get: (svcName) => services[svcName] ?? providedServices.get(svcName),
-      provide: (svcName, value) => {
-        providedServices.set(svcName, value);
-        services[svcName] = value;
-      },
-      inject: (deps, callback) => {
-        if (deps.every((d) => d in services)) void callback(ctx);
-        return () => {};
-      },
-      on: (event, listener, opts) => {
-        const list = eventListeners.get(event) ?? [];
-        if (opts?.prepend) list.unshift(listener);
-        else list.push(listener);
-        eventListeners.set(event, list);
-        return track(() => {
-          const cur = eventListeners.get(event);
-          if (!cur) return;
-          const idx = cur.indexOf(listener);
-          if (idx >= 0) cur.splice(idx, 1);
-        });
-      },
-      effect: (fn) => {
-        const cleanup = fn();
-        if (typeof cleanup === 'function') scopeEffects.push(cleanup);
-        return () => {
-          if (typeof cleanup === 'function') {
-            const idx = scopeEffects.indexOf(cleanup);
-            if (idx >= 0) scopeEffects.splice(idx, 1);
-            cleanup();
-          }
-        };
-      },
-      plugin: () => undefined,
-    };
-
-    return {
-      ctx,
-      disposeScope: () => {
-        while (scopeEffects.length > 0) scopeEffects.pop()?.();
-        while (scopeDisposers.length > 0) scopeDisposers.pop()?.();
-      },
-    };
-  };
-
-  const dispatchToolPipeline = async (exec, leaf) => {
-    for (const guard of [...toolGuards]) {
-      const decision = guard(exec);
-      if (decision) {
-        return {
-          isError: true,
-          content: JSON.stringify({ ok: false, blocked: true, phase: 'guard', reason: decision.reason, info: decision.info }),
-        };
-      }
-    }
-
-    const preListeners = [...(eventListeners.get('tools/pre-execute') ?? [])];
-    let preIdx = 0;
-    const runPre = async () => {
-      const listener = preListeners[preIdx++];
-      if (!listener) return undefined;
-      return listener(exec, runPre);
-    };
-    const preDecision = await runPre();
-    if (preDecision?.kind === 'deny') {
-      return {
-        isError: true,
-        content: JSON.stringify({ ok: false, blocked: true, phase: 'pre-execute', reason: preDecision.reason, info: preDecision.info }),
-      };
-    }
-
-    const middlewares = [...(eventListeners.get('tools/execute') ?? [])];
-    let mwIdx = 0;
-    const runNext = async () => {
-      const mw = middlewares[mwIdx++];
-      if (mw) return mw(exec, runNext);
-      return leaf();
-    };
-    const result = await runNext();
-
-    for (const listener of [...(eventListeners.get('tools/post-execute') ?? [])]) {
-      await listener(exec, result);
-    }
-    return result;
-  };
-
-  const mountBuiltHost = async (mod, config = {}) => {
-    const { ctx, disposeScope } = createScopedCtx();
-    const retainerMap = globalThis[mod.HMR_RETAINER_SYMBOL];
-    retainerMap?.delete(mod.name);
-    registryCallbacks.add(mod.apply);
-    const service = mod.apply(ctx, config);
-    isolatedBucket = mod.acquireRetainedState(mod.name);
-    globalThis[mod.HMR_RETAINER_SYMBOL]?.delete(mod.name);
-    await Promise.resolve();
-    activeScope = {
-      mod,
-      service,
-      dispose: () => {
-        registryCallbacks.delete(mod.apply);
-        disposeScope();
-      },
-    };
-    return service;
-  };
-
-  const disposeAsRemoval = () => {
-    if (activeScope) {
-      const scope = activeScope;
-      emit('internal/plugin', {
-        uid: null,
-        callback: scope.mod.apply,
-        runtime: { callback: scope.mod.apply },
-        reason: 'removal',
-      });
-      scope.dispose();
-      isolatedBucket?.state?.disposeAllStores?.();
-      activeScope = null;
-    }
-  };
-
-  return {
-    mountBuiltHost,
-    disposeAsRemoval,
-    registerAgent(agent) {
-      agentsMap.set(agent.id, agent);
-      if (agent.sessionId) agentsMap.set(agent.sessionId, agent);
-    },
-    setWorkflowHandler(fn) {
-      workflowHandler = fn;
-    },
-    emit,
-    async runCommand(name, input, agent) {
-      const cmd = registeredCommands.get(name);
-      assert.ok(cmd, `Command /${name} not registered`);
-      return cmd.handler({
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        input,
-        agent,
-      });
-    },
-    async callBerryTool(name, args, agent) {
-      const entry = registeredTools.get(name);
-      assert.ok(entry, `Tool ${name} not registered`);
-      const exec = {
-        token: Symbol(`${label}-${name}-${++tokenSeq}`),
-        name,
-        arguments: args,
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        agent,
-      };
-      return dispatchToolPipeline(exec, () => entry.def.execute(args, exec));
-    },
-    async dispatchWriteTool(relPath, content, agent) {
-      const absPath = join(agent.workspaceRoot, relPath);
-      const exec = {
-        token: Symbol(`${label}-write-${++tokenSeq}`),
-        name: 'write',
-        arguments: { file_path: relPath, content },
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        agent,
-      };
-      return dispatchToolPipeline(exec, async () => {
-        mkdirSync(dirname(absPath), { recursive: true });
-        writeFileSync(absPath, content, 'utf8');
-        return { isError: false, content: `wrote ${relPath}` };
-      });
-    },
-    getState: () => isolatedBucket?.state,
-    getService: () => activeScope?.service,
-  };
-}
-
 // ============================================================================
-// Main Live 4-Stage Execution
+// Main live execution
 // ============================================================================
 
 async function main() {
-  verifyBuiltBundles();
-  const [coreMod, enginesMod, hostMod] = await Promise.all([
-    import(pathToFileURL(CORE_ENTRY).href),
-    import(pathToFileURL(ENGINES_ENTRY).href),
-    importBuiltHost('edtech46'),
-  ]);
-
+  await runDomainDemo({
+    slug: 'edtech-lms-i18n',
+    domain: 'Global EdTech LMS & Assessment Platform (five-script i18n)',
+    services: ['packages', 'services', '课程'],
+    languages: ['javascript', 'go', 'python'],
+    oracleFiles: ['AGENTS.md', 'package.json'],
+    tierLadder: [3],
+    createSandbox: () => createEdTechSandbox(),
+    async run(demo) {
   const {
     CAPSULE_BYTE_LIMIT,
     CAPSULE_VERBOSE_BYTE_LIMIT,
@@ -1172,7 +784,7 @@ async function main() {
     compileCapsule,
     truncateUtf8,
     verifyEventHashChain,
-  } = coreMod;
+  } = demo.core;
   const {
     ContextPrewarmerEngine,
     computeTestClosureHashes,
@@ -1191,15 +803,12 @@ async function main() {
     SqliteStateStore,
     verifyGitControlPlane,
     writeRingLog,
-  } = enginesMod;
+  } = demo.engines;
+  const hostMod = await importBuiltHost('edtech46');
 
   const exposedBugs = [];
-  let sandbox = null;
-  let host = null;
   let stage2Store = null;
-
-  try {
-    sandbox = createEdTechSandbox();
+  const sandbox = demo.sandbox;
     const { root, repoRoot, dshHome, trackedCount, tsCount, seedMs } = sandbox;
     const baseHeadSha = gitSync(repoRoot, ['rev-parse', 'HEAD']);
 
@@ -1700,7 +1309,7 @@ async function main() {
     }
 
     // 3b. Mount REAL compiled `packages/dsh-host/lib/index.js` and run full T3 `/ultracode` workflow
-    host = createIsolatedDshHost('edtech46');
+    const host = demo.hostFor('edtech46');
     const service = await host.mountBuiltHost(hostMod, { dshHome, enableDefaultHooks: true });
 
     const sessionId = 'sess-edtech-i18n-46';
@@ -1769,6 +1378,7 @@ async function main() {
     assert.ok(bootSummary?.runId);
     const runId = bootSummary.runId;
     assert.equal(bootSummary.tier, 3);
+    demo.tier(3);
     assert.equal(bootSummary.state, 'SCOPING');
 
     assert.equal(parseJson(await host.callBerryTool('berry_plan', { action: 'preflight' }, agent)).ok, true);
@@ -2152,29 +1762,19 @@ async function main() {
     for (const bug of exposedBugs) console.log(`EXPOSED_BUG    : ${bug}`);
 
     hr();
-    const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
+    const elapsedSec = demo.elapsedSec();
     console.log(
       `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files (5 scripts + emoji, quotepath=true) | O(dirty)=${medianDirtyMs.toFixed(1)}ms | 4-cap lone-surrogate audit=PASS | Vitest+Go+Python+tsconfig-extends=PASS | CLI+Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=EdTech LMS handles five-script i18n and Unicode audits`,
     );
-  } finally {
-    try {
-      stage2Store?.close();
-    } catch {
-      /* ignore store teardown error */
-    }
-    try {
-      host?.disposeAsRemoval();
-    } catch {
-      /* ignore host teardown error */
-    }
-    if (sandbox?.root) {
+    },
+    onCleanup() {
       try {
-        rmSync(sandbox.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        stage2Store?.close();
       } catch {
-        /* ignore temp cleanup error */
+        /* ignore store teardown error */
       }
-    }
-  }
+    },
+  });
 }
 
 main().catch((err) => {

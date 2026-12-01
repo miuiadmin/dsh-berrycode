@@ -1,6 +1,5 @@
 /**
- * Wave 87 regression suite: W87-01..04 Git control-plane fixes + demos #58/#59/#60
- * wiring parity + core LOC hard cap enforced by the shared CORE_LOC_CEIL.
+ * Wave 87 regression suite: W87-01..04 Git control-plane fixes + demo catalog wiring parity + core LOC hard cap enforced by the shared CORE_LOC_CEIL.
  *
  * Verdicts recorded per task contract:
  * - W87-01 (UU fail-closed preservation keyed only on index status -> fabricable via pure
@@ -25,7 +24,7 @@
  *   is <3ms; a hostile include->fifo is bounded to the config timeout instead of 15s.
  *
  * By-design Git/FS behavior (fabricated-UU rollback gate, casefold/normalization, bisect state)
- * is additionally characterized live in demos #58/#59.
+ * is additionally characterized live in the nested-worktree-bisect and casefold demos.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -49,6 +48,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CORE_LOC_CEIL, countCoreLoc, describeLocBudget } from './helpers/loc-budget.js';
+import { readDemoCatalog } from './helpers/demo-catalog.js';
 import {
   GitWorkspaceEngine,
   listDirtyPaths,
@@ -429,36 +429,9 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     expect(ms).toBeLessThan(evalPerfBudget(5000));
   }, Math.round(harnessBudget(30000)));
 
-  it('W87-5 demos #58/#59/#60 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
-    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
-    const newDemos = [
-      ['demo:nestedwt', 'examples/run-nested-worktree-bisect-demo.mjs', 'evals/nested-worktree-bisect-demo.test.ts'],
-      ['demo:casefold', 'examples/run-casefold-unicode-normalization-demo.mjs', 'evals/casefold-unicode-normalization-demo.test.ts'],
-      ['demo:grid80k', 'examples/run-planetary-energy-grid-80k-scale-demo.mjs', 'evals/planetary-energy-grid-80k-scale-demo.test.ts'],
-    ] as const;
-    for (const [script, demo, evalFile] of newDemos) {
-      expect(pkg.scripts[script]).toBe(`node ${demo}`);
-      expect(existsSync(join(REPO_ROOT, demo))).toBe(true);
-      expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
-    }
-    const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(66);
-    expect(steps.slice(-9, -6)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
-    expect(new Set(steps).size).toBe(66);
-
-    const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 66 个示例索引');
-    expect(examplesReadme).toContain('全部 66 个');
-    expect(examplesReadme).toContain('所有 66 个示例脚本');
-    expect(examplesReadme).toContain('五十四大规模化');
-    for (const [script, demo, evalFile] of newDemos) {
-      expect(examplesReadme).toContain(`pnpm run ${script}`);
-      expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);
-      expect(examplesReadme).toContain(`(../${evalFile})`);
-    }
-    expect(examplesReadme).toContain('| 58 | [run-nested-worktree-bisect-demo.mjs]');
-    expect(examplesReadme).toContain('| 59 | [run-casefold-unicode-normalization-demo.mjs]');
-    expect(examplesReadme).toContain('| 60 | [run-planetary-energy-grid-80k-scale-demo.mjs]');
+  it('W87-5 demo catalog wiring: demo:all, single-run scripts and examples/README.md stay paired with the surviving demos, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
+    const report = readDemoCatalog();
+    expect(report.violations, `Demo catalog is not self-consistent:\n${report.violations.join('\n')}`).toEqual([]);
 
     // HARD CAP: total physical LOC across the canonical package/src dirs (see evals/helpers/loc-budget.ts).
     const loc = countCoreLoc();

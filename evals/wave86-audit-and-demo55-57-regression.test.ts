@@ -1,7 +1,7 @@
 /**
  * Wave 86 regression suite: W86-01..04 Git control-plane fixes + exposed-bug fixes
  * (UU conflict-resolution fail-closed rollback, promisor semantics keys, arch-fitness
- * grep pattern cap) + demos #55/#56/#57 wiring parity + core LOC hard cap enforced by the shared CORE_LOC_CEIL.
+ * grep pattern cap) + demo catalog wiring parity + core LOC hard cap enforced by the shared CORE_LOC_CEIL.
  *
  * Verdicts recorded per task contract:
  * - W86-01 (split commit-graph / incremental MIDX chain blind spot): FIXED — the digest no
@@ -45,6 +45,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CORE_LOC_CEIL, countCoreLoc, describeLocBudget } from './helpers/loc-budget.js';
+import { readDemoCatalog } from './helpers/demo-catalog.js';
 import {
   execHardenedGit,
   GitWorkspaceEngine,
@@ -102,7 +103,7 @@ function initRepo(root: string, files: Record<string, string>): void {
   git(root, ['commit', '-m', 'init']);
 }
 
-/** Single-stream fast-import seed + packed gc + midx + commit-graph (mirrors demos #53/#54). */
+/** Single-stream fast-import seed + packed gc + midx + commit-graph (mirrors the packed scale-ladder topology). */
 function seedPackedRepo(root: string, fileCount: number, commits = 1): string {
   mkdirSync(root, { recursive: true });
   git(root, ['init', '-b', 'main']);
@@ -427,36 +428,9 @@ describe('Wave 86 Audit Fixes & Demos #55-#57 Regression Suite', () => {
     expect(ms).toBeLessThan(evalMachineBudget(1500));
   }, Math.round(harnessBudget(90000)));
 
-  it('W86-5 demos #55/#56/#57 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
-    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
-    const newDemos = [
-      ['demo:rebase', 'examples/run-rebase-rerere-recovery-demo.mjs', 'evals/rebase-rerere-recovery-demo.test.ts'],
-      ['demo:bundle', 'examples/run-bundle-partial-clone-demo.mjs', 'evals/bundle-partial-clone-demo.test.ts'],
-      ['demo:iot70k', 'examples/run-planetary-iot-mesh-70k-scale-demo.mjs', 'evals/planetary-iot-mesh-70k-scale-demo.test.ts'],
-    ] as const;
-    for (const [script, demo, evalFile] of newDemos) {
-      expect(pkg.scripts[script]).toBe(`node ${demo}`);
-      expect(existsSync(join(REPO_ROOT, demo))).toBe(true);
-      expect(existsSync(join(REPO_ROOT, evalFile))).toBe(true);
-    }
-    const steps = pkg.scripts['demo:all']!.split('&&').map((s) => s.trim()).filter(Boolean);
-    expect(steps).toHaveLength(66);
-    expect(steps.slice(-12, -9)).toEqual(newDemos.map(([, demo]) => `node ${demo}`));
-    expect(new Set(steps).size).toBe(66);
-
-    const examplesReadme = readFileSync(join(REPO_ROOT, 'examples/README.md'), 'utf8');
-    expect(examplesReadme).toContain('## 66 个示例索引');
-    expect(examplesReadme).toContain('全部 66 个');
-    expect(examplesReadme).toContain('所有 66 个示例脚本');
-    expect(examplesReadme).toContain('五十四大规模化');
-    for (const [script, demo, evalFile] of newDemos) {
-      expect(examplesReadme).toContain(`pnpm run ${script}`);
-      expect(examplesReadme).toContain(`(${demo.replace('examples/', './')})`);
-      expect(examplesReadme).toContain(`(../${evalFile})`);
-    }
-    expect(examplesReadme).toContain('| 55 | [run-rebase-rerere-recovery-demo.mjs]');
-    expect(examplesReadme).toContain('| 56 | [run-bundle-partial-clone-demo.mjs]');
-    expect(examplesReadme).toContain('| 57 | [run-planetary-iot-mesh-70k-scale-demo.mjs]');
+  it('W86-5 demo catalog wiring: demo:all, single-run scripts and examples/README.md stay paired with the surviving demos, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
+    const report = readDemoCatalog();
+    expect(report.violations, `Demo catalog is not self-consistent:\n${report.violations.join('\n')}`).toEqual([]);
 
     // HARD CAP: total physical LOC across the canonical package/src dirs (see evals/helpers/loc-budget.ts).
     const loc = countCoreLoc();

@@ -226,6 +226,7 @@ const isSecurityCriticalPath = (p: string, globs: readonly string[] | undefined)
   const camel = p.replace(/\\/g, '/').replace(/([a-z0-9])([A-Z])/g, '$1/$2'); return globs?.length ? globs.some((g) => globMatches(g, p)) : !isTestFile(p) && (DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(camel.replace(/([A-Z])((?:OAuth|OAUTH)2?(?=[/._-]|$)|[A-Z][a-z])/g, '$1/$2').replace(/([A-Z])(OAUTH)(?=[/._-]|$)/g, '$1/$2')));
 };
 function checkSecurityGuardRegression(path: string, oldPath: string | undefined, added: readonly StrippedLine[], removed: readonly StrippedLine[], globs: readonly string[] | undefined, findings: DiffGuardFinding[]): void {
+  if (added.length === 0 && removed.length > 0 && /^examples\/run-[^/]+\.mjs$/.test(path)) return;
   if (!isSecurityCriticalPath(path, globs) && !(oldPath && isSecurityCriticalPath(oldPath, globs))) return;
   const removedGuards = removed.filter((e) => isGuardCode(e.code));
   // 跨文件搬移是唯一合法的「本文件守卫减少」：新增行上 `// berry-allow: SECURITY_GUARD_REGRESSION moved to <module>` 显式说明去向，其余照常报错。

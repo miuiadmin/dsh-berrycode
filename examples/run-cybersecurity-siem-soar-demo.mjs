@@ -10,199 +10,53 @@
  * `packages/cli/lib/bin.js` with an isolated temp Git repo + external
  * `$DSH_HOME`, 100% cleaned up in `finally`.
  *
+ * The shared scaffolding lives in `examples/lib/domain-harness.mjs`.
+ *
  * Run with: node examples/run-cybersecurity-siem-soar-demo.mjs
  */
 import assert from 'node:assert/strict';
-import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  accessSync,
   chmodSync,
-  constants,
   copyFileSync,
   existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
-  statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { registerHooks } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { machineBudget, perfBudget } from './perf-budget.mjs';
+import {
+  createIsolatedDshHost,
+  detectToolchain,
+  gitSync,
+  gitSyncRaw as gitSyncRaw,
+  hr,
+  importBuiltHost,
+  listMatchingFiles,
+  median,
+  parseJson,
+  queryOracleRow,
+  resultText,
+  runCompiledCli,
+  runDomainDemo,
+  stage,
+  CHECK_DOCS_SRC,
+  TSC_BIN,
+} from './lib/domain-harness.mjs';
 
-const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(DEMO_DIR, '..');
-const HOST_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
-const CLI_BUNDLE = resolve(REPO_ROOT, 'packages/cli/lib/bin.js');
-const CORE_ENTRY = resolve(REPO_ROOT, 'packages/core/src/index.ts');
-const ENGINES_ENTRY = resolve(REPO_ROOT, 'packages/engines/src/index.ts');
-const TSC_BIN = resolve(REPO_ROOT, 'node_modules/typescript/bin/tsc');
-const CHECK_DOCS_SRC = resolve(REPO_ROOT, 'evals/fixtures/check-docs.mjs');
-
-// Dynamically assembled synthetic secrets so Dogfood Diff Guard stays 100% clean
 const SYNTH_SIEM_API_KEY = ['sk', 'proj', 'SiemSoarDemo47IngestKey90218473'].join('-');
 const SYNTH_SOAR_TOKEN = ['ghp', 'SiemSoarPlaybookToken4790218473'].join('_');
-
-const tStart = performance.now();
-const hr = () => console.log('─'.repeat(80));
-const stage = (num, title) => {
-  console.log(`\n[Stage ${num}] ${title}`);
-  hr();
-};
-
-// Enable bare Node TypeScript resolution for local .js -> .ts specifiers inside packages/
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.endsWith('.js') &&
-      context.parentURL?.startsWith('file://') &&
-      context.parentURL.includes('/packages/')
-    ) {
-      const tsCandidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier.slice(0, -3)}.ts`);
-      if (existsSync(tsCandidate)) {
-        return nextResolve(pathToFileURL(tsCandidate).href, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-function verifyBuiltBundles() {
-  assert.ok(existsSync(HOST_BUNDLE), `Missing compiled host bundle: ${HOST_BUNDLE}`);
-  assert.ok(existsSync(CLI_BUNDLE), `Missing compiled CLI bundle: ${CLI_BUNDLE}`);
-  assert.ok(existsSync(TSC_BIN), `Missing workspace tsc binary: ${TSC_BIN}`);
-  assert.ok(existsSync(CHECK_DOCS_SRC), `Missing Curia check-docs.mjs: ${CHECK_DOCS_SRC}`);
-}
-
-let importSeq = 0;
-async function importBuiltHost(tag) {
-  return import(`${pathToFileURL(HOST_BUNDLE).href}?demo47=${tag}-${++importSeq}-${Date.now()}`);
-}
-
-function gitSync(cwd, args, extraEnv = {}) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'SIEM SOAR Security Platform Bot',
-      GIT_AUTHOR_EMAIL: 'secops@berrycode.local',
-      GIT_COMMITTER_NAME: 'SIEM SOAR Security Platform Bot',
-      GIT_COMMITTER_EMAIL: 'secops@berrycode.local',
-      ...extraEnv,
-    },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 64 * 1024 * 1024,
-    timeout: 60_000,
-  }).trim();
-}
-
-function gitSyncRaw(cwd, args) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: process.env,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 64 * 1024 * 1024,
-    timeout: 60_000,
-  });
-}
-
-function median(values) {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-function parseJson(res) {
-  assert.ok(res && typeof res.content === 'string', `Expected tool result string, got: ${JSON.stringify(res)}`);
-  return JSON.parse(res.content);
-}
-
-function resultText(res) {
-  if (!res) return '';
-  if (typeof res.content === 'string') return res.content;
-  if (Array.isArray(res.content)) {
-    return res.content
-      .map((b) => (b && typeof b === 'object' && typeof b.text === 'string' ? b.text : JSON.stringify(b)))
-      .join('\n');
-  }
-  return JSON.stringify(res);
-}
-
-function listMatchingFiles(dirRoot, testFn) {
-  const found = [];
-  const walk = (dir) => {
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      if (ent.name === '.git' || ent.name === 'node_modules') continue;
-      const abs = join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (testFn(ent.name, true)) found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-        walk(abs);
-      } else if (testFn(ent.name, false)) {
-        found.push(relative(dirRoot, abs).replace(/\\/g, '/'));
-      }
-    }
-  };
-  walk(dirRoot);
-  return found.sort();
-}
-
-function detectToolchain(binName, versionArgs, extraDirs = []) {
-  const candidates = [];
-  for (const dir of [...extraDirs, ...(process.env.PATH ?? '').split(delimiter)]) {
-    if (dir && existsSync(join(dir, binName)) && !candidates.includes(dir)) candidates.push(dir);
-  }
-  for (const dir of candidates) {
-    const binPath = join(dir, binName);
-    try {
-      accessSync(binPath, constants.X_OK);
-    } catch {
-      continue;
-    }
-    const res = spawnSync(binPath, versionArgs, { encoding: 'utf8', timeout: 5_000 });
-    if (res.status === 0 && (res.stdout.trim() || res.stderr.trim())) {
-      return { binDir: dir, version: (res.stdout.trim() || res.stderr.trim()).split('\n')[0] };
-    }
-  }
-  return null;
-}
-
-function runCompiledCli(args, cwd, dshHome, extraNodeArgs = [], timeout = 30_000) {
-  const proc = spawnSync(process.execPath, ['--no-warnings', ...extraNodeArgs, CLI_BUNDLE, ...args], {
-    cwd,
-    env: { ...process.env, DSH_HOME: dshHome },
-    encoding: 'utf8',
-    timeout,
-  });
-  if (proc.error) throw proc.error;
-  return { status: proc.status, stdout: proc.stdout ?? '', stderr: proc.stderr ?? '' };
-}
-
-function queryOracleRow(dbPath, runId, oracleId) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    return db
-      .prepare('SELECT proof_status, v8_diff_coverage, cwd, red_receipt_sha, last_exit_code, last_summary FROM oracles WHERE run_id = ? AND oracle_id = ?')
-      .get(runId, oracleId);
-  } finally {
-    db.close();
-  }
-}
-
-// ============================================================================
-// Domain Source Templates: 3,600-File Cybersecurity SIEM/SOAR Platform
-// ============================================================================
 
 const ARCH_MANIFEST_YAML = [
   '# Enterprise Cybersecurity SIEM/SOAR Detection Platform Architecture Manifest',
@@ -1211,339 +1065,37 @@ function createSiemSandbox(cargoInfo, benignCorpus) {
 // Isolated Compiled DSH Host Runtime Harness
 // ============================================================================
 
-function createIsolatedDshHost(label, dshHomeOverride) {
-  const agentsMap = new Map();
-  const eventListeners = new Map();
-  const registeredTools = new Map();
-  const registeredCommands = new Map();
-  const registeredProjections = new Map();
-  const toolGuards = [];
-  const providedServices = new Map();
-  const registryCallbacks = new Set();
-  let activeScope = null;
-  let isolatedBucket = null;
-  let tokenSeq = 0;
-
-  let workflowHandler = async () => {
-    throw new Error('Unexpected workflowEngine.start invocation');
-  };
-
-  const emit = (event, ...args) => {
-    for (const listener of [...(eventListeners.get(event) ?? [])]) {
-      listener(...args);
-    }
-  };
-
-  const createScopedCtx = () => {
-    const scopeDisposers = [];
-    const scopeEffects = [];
-    const track = (d) => {
-      if (typeof d !== 'function') return () => {};
-      let done = false;
-      const once = () => {
-        if (done) return;
-        done = true;
-        d();
-      };
-      scopeDisposers.push(once);
-      return once;
-    };
-
-    const services = {
-      agents: {
-        get: (id) => agentsMap.get(id),
-        list: () => [...agentsMap.values()],
-        bySession: (sid) => [...agentsMap.values()].find((a) => a.sessionId === sid),
-      },
-      tools: {
-        register: (def, options) => {
-          const entry = { def, ...(options ? { options } : {}) };
-          registeredTools.set(def.name, entry);
-          return track(() => {
-            if (registeredTools.get(def.name) === entry) registeredTools.delete(def.name);
-          });
-        },
-        guard: (fn) => {
-          toolGuards.push(fn);
-          return track(() => {
-            const idx = toolGuards.indexOf(fn);
-            if (idx >= 0) toolGuards.splice(idx, 1);
-          });
-        },
-        get: (toolName) => registeredTools.get(toolName)?.def,
-      },
-      commands: {
-        register: (def) => {
-          registeredCommands.set(def.name, def);
-          return track(() => {
-            if (registeredCommands.get(def.name) === def) registeredCommands.delete(def.name);
-          });
-        },
-      },
-      systemPrompt: {
-        context: () => () => {},
-      },
-      sessionProjections: {
-        register: (spec) => {
-          registeredProjections.set(spec.id, spec);
-          return track(() => {
-            if (registeredProjections.get(spec.id) === spec) registeredProjections.delete(spec.id);
-          });
-        },
-        appendPluginRecord: () => {},
-      },
-      goals: {
-        create: async (opts) => ({
-          id: `goal-${label}-${Date.now()}`,
-          revision: 1,
-          objective: opts.objective,
-          status: 'active',
-        }),
-        get: () => undefined,
-        update: () => undefined,
-      },
-      workflowEngine: {
-        start: (opts) => workflowHandler(opts),
-      },
-    };
-
-    const ctx = {
-      ...services,
-      registry: { has: (cb) => registryCallbacks.has(cb) },
-      get: (svcName) => services[svcName] ?? providedServices.get(svcName),
-      provide: (svcName, value) => {
-        providedServices.set(svcName, value);
-        services[svcName] = value;
-      },
-      inject: (deps, callback) => {
-        if (deps.every((d) => d in services)) void callback(ctx);
-        return () => {};
-      },
-      on: (event, listener, opts) => {
-        const list = eventListeners.get(event) ?? [];
-        if (opts?.prepend) list.unshift(listener);
-        else list.push(listener);
-        eventListeners.set(event, list);
-        return track(() => {
-          const cur = eventListeners.get(event);
-          if (!cur) return;
-          const idx = cur.indexOf(listener);
-          if (idx >= 0) cur.splice(idx, 1);
-        });
-      },
-      effect: (fn) => {
-        const cleanup = fn();
-        if (typeof cleanup === 'function') scopeEffects.push(cleanup);
-        return () => {
-          if (typeof cleanup === 'function') {
-            const idx = scopeEffects.indexOf(cleanup);
-            if (idx >= 0) scopeEffects.splice(idx, 1);
-            cleanup();
-          }
-        };
-      },
-      plugin: () => undefined,
-    };
-
-    return {
-      ctx,
-      disposeScope: () => {
-        while (scopeEffects.length > 0) scopeEffects.pop()?.();
-        while (scopeDisposers.length > 0) scopeDisposers.pop()?.();
-      },
-    };
-  };
-
-  const dispatchToolPipeline = async (exec, leaf) => {
-    for (const guard of [...toolGuards]) {
-      const decision = guard(exec);
-      if (decision) {
-        return {
-          isError: true,
-          content: JSON.stringify({ ok: false, blocked: true, phase: 'guard', reason: decision.reason, info: decision.info }),
-        };
-      }
-    }
-
-    const preListeners = [...(eventListeners.get('tools/pre-execute') ?? [])];
-    let preIdx = 0;
-    const runPre = async () => {
-      const listener = preListeners[preIdx++];
-      if (!listener) return undefined;
-      return listener(exec, runPre);
-    };
-    const preDecision = await runPre();
-    if (preDecision?.kind === 'deny') {
-      return {
-        isError: true,
-        content: JSON.stringify({ ok: false, blocked: true, phase: 'pre-execute', reason: preDecision.reason, info: preDecision.info }),
-      };
-    }
-
-    const middlewares = [...(eventListeners.get('tools/execute') ?? [])];
-    let mwIdx = 0;
-    const runNext = async () => {
-      const mw = middlewares[mwIdx++];
-      if (mw) return mw(exec, runNext);
-      return leaf();
-    };
-    const result = await runNext();
-
-    for (const listener of [...(eventListeners.get('tools/post-execute') ?? [])]) {
-      await listener(exec, result);
-    }
-    return result;
-  };
-
-  const mountBuiltHost = async (mod, config = {}) => {
-    const { ctx, disposeScope } = createScopedCtx();
-    const retainerMap = globalThis[mod.HMR_RETAINER_SYMBOL];
-    retainerMap?.delete(mod.name);
-    registryCallbacks.add(mod.apply);
-    const service = mod.apply(ctx, config);
-    isolatedBucket = mod.acquireRetainedState(mod.name);
-    globalThis[mod.HMR_RETAINER_SYMBOL]?.delete(mod.name);
-    await Promise.resolve();
-    activeScope = {
-      mod,
-      service,
-      dispose: () => {
-        registryCallbacks.delete(mod.apply);
-        disposeScope();
-      },
-    };
-    return service;
-  };
-
-  const disposeAsRemoval = () => {
-    if (activeScope) {
-      const scope = activeScope;
-      emit('internal/plugin', {
-        uid: null,
-        callback: scope.mod.apply,
-        runtime: { callback: scope.mod.apply },
-        reason: 'removal',
-      });
-      scope.dispose();
-      isolatedBucket?.state?.disposeAllStores?.();
-      activeScope = null;
-    }
-  };
-
-  return {
-    mountBuiltHost,
-    disposeAsRemoval,
-    registerAgent(agent) {
-      agentsMap.set(agent.id, agent);
-      if (agent.sessionId) agentsMap.set(agent.sessionId, agent);
-    },
-    setWorkflowHandler(fn) {
-      workflowHandler = fn;
-    },
-    emit,
-    getActiveMod: () => activeScope?.mod,
-    async runCommand(name, input, agent) {
-      const cmd = registeredCommands.get(name);
-      assert.ok(cmd, `Command /${name} not registered`);
-      return cmd.handler({
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        input,
-        agent,
-      });
-    },
-    async callBerryTool(name, args, agent) {
-      const entry = registeredTools.get(name);
-      assert.ok(entry, `Tool ${name} not registered`);
-      const exec = {
-        token: Symbol(`${label}-${name}-${++tokenSeq}`),
-        name,
-        arguments: args,
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        agent,
-      };
-      return dispatchToolPipeline(exec, () => entry.def.execute(args, exec));
-    },
-    async dispatchReadTool(relPath, agent) {
-      const exec = {
-        token: Symbol(`${label}-read-${++tokenSeq}`),
-        name: 'read',
-        arguments: { file_path: relPath },
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        agent,
-      };
-      return dispatchToolPipeline(exec, async () => ({
-        isError: false,
-        content: readFileSync(join(agent.workspaceRoot, relPath), 'utf8'),
-      }));
-    },
-    async dispatchWriteTool(targetPath, content, agent) {
-      const absPath = targetPath.startsWith('/') ? targetPath : join(agent.workspaceRoot, targetPath);
-      const exec = {
-        token: Symbol(`${label}-write-${++tokenSeq}`),
-        name: 'write',
-        arguments: { file_path: targetPath, content },
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        agent,
-      };
-      return dispatchToolPipeline(exec, async () => {
-        mkdirSync(dirname(absPath), { recursive: true });
-        writeFileSync(absPath, content, 'utf8');
-        return { isError: false, content: `wrote ${targetPath}` };
-      });
-    },
-    async dispatchBashTool(command, agent, customLeaf = null) {
-      const exec = {
-        token: Symbol(`${label}-bash-${++tokenSeq}`),
-        name: 'bash',
-        arguments: { command },
-        sessionId: agent.sessionId,
-        cwd: agent.workspaceRoot,
-        agent,
-      };
-      return dispatchToolPipeline(exec, async () => {
-        if (customLeaf) return customLeaf();
-        const proc = spawnSync('bash', ['-c', command], {
-          cwd: agent.workspaceRoot,
-          env: {
-            ...process.env,
-            ...(dshHomeOverride ? { DSH_HOME: dshHomeOverride } : {}),
-            GIT_AUTHOR_NAME: 'SIEM SOAR Maintainer',
-            GIT_AUTHOR_EMAIL: 'secops@berrycode.local',
-            GIT_COMMITTER_NAME: 'SIEM SOAR Maintainer',
-            GIT_COMMITTER_EMAIL: 'secops@berrycode.local',
-          },
-          encoding: 'utf8',
-          timeout: 15_000,
-        });
-        return {
-          isError: proc.status !== 0,
-          content: (proc.stdout || '') + (proc.stderr || ''),
-        };
-      });
-    },
-    getState: () => isolatedBucket?.state,
-    getService: () => activeScope?.service,
-  };
-}
-
 // ============================================================================
-// Main Live 4-Stage Execution
+// Main live execution
 // ============================================================================
+
+const savedPath = process.env.PATH ?? '';
+const savedCargoTarget = process.env.CARGO_TARGET_DIR;
+const goInfo = detectToolchain('go', ['version'], ['/usr/local/go/bin', '/opt/homebrew/bin']);
+const pyInfo = detectToolchain('python3', ['--version'], ['/opt/homebrew/bin', '/usr/bin']);
+const cargoInfo = detectToolchain('cargo', ['--version'], [join(homedir(), '.cargo', 'bin'), '/opt/homebrew/bin']);
+assert.ok(goInfo, 'Real `go` toolchain is required for Stage 3 Go SIEM Collector');
+assert.ok(pyInfo, 'Real `python3` toolchain is required for Stage 3 Python SOAR Playbook');
+const benignCorpus = buildBenign200Corpus();
+
 
 async function main() {
-  verifyBuiltBundles();
-  const [coreMod, enginesMod, hostModStage2, hostModMain] = await Promise.all([
-    import(pathToFileURL(CORE_ENTRY).href),
-    import(pathToFileURL(ENGINES_ENTRY).href),
-    importBuiltHost('stage2'),
-    importBuiltHost('main'),
-  ]);
-
-  const { verifyEventHashChain } = coreMod;
+  await runDomainDemo({
+    slug: 'cybersecurity-siem-soar',
+    domain: 'Enterprise Cybersecurity SIEM/SOAR Detection Platform',
+    services: ['rules', 'siem', 'soar'],
+    languages: ['go', 'python', 'rust', 'typescript'],
+    oracleFiles: ['rules/locked/siem_regression.test.ts'],
+    tierLadder: [3],
+    async createSandbox() {
+      const sb = createSiemSandbox(cargoInfo, benignCorpus);
+      const extraBins = [...(cargoInfo ? [cargoInfo.binDir] : [sb.cargoShimDir]), goInfo.binDir, pyInfo.binDir].filter(Boolean);
+      process.env.PATH = `${[...new Set(extraBins)].join(delimiter)}${delimiter}${savedPath}`;
+      process.env.CARGO_TARGET_DIR = sb.cargoTargetDir;
+      return { ...sb, repo: sb.repoRoot, repoRoot: sb.repoRoot };
+    },
+    async run(demo) {
+  const { verifyEventHashChain } = demo.core;
   const {
     runDiffGuard,
     verifyGitControlPlane,
@@ -1551,25 +1103,16 @@ async function main() {
     validateOracleArgv,
     augmentWithMachineReport,
     parseMachineReport,
-  } = enginesMod;
+  } = demo.engines;
+  const hostModStage2 = await importBuiltHost('stage2');
+  const hostModMain = await importBuiltHost('main');
 
-  const goInfo = detectToolchain('go', ['version'], ['/usr/local/go/bin', '/opt/homebrew/bin']);
-  const pyInfo = detectToolchain('python3', ['--version'], ['/opt/homebrew/bin', '/usr/bin']);
-  const cargoInfo = detectToolchain('cargo', ['--version'], [join(homedir(), '.cargo', 'bin'), '/opt/homebrew/bin']);
-  assert.ok(goInfo, 'Real `go` toolchain is required for Stage 3 Go SIEM Collector');
-  assert.ok(pyInfo, 'Real `python3` toolchain is required for Stage 3 Python SOAR Playbook');
-
-  const benignCorpus = buildBenign200Corpus();
-  const sandbox = createSiemSandbox(cargoInfo, benignCorpus);
+  const sandbox = demo.sandbox;
   const { root, repoRoot, dshHome, dshHomeStage2, cargoTargetDir, cargoShimDir, trackedCount, seedMs } = sandbox;
 
-  const savedPath = process.env.PATH ?? '';
-  const savedCargoTarget = process.env.CARGO_TARGET_DIR;
   const exposedBugs = [];
   let hostStage2 = null;
   let hostMain = null;
-
-  try {
     const extraBins = [
       ...(cargoInfo ? [cargoInfo.binDir] : [cargoShimDir]),
       goInfo.binDir,
@@ -1647,7 +1190,7 @@ async function main() {
     // ========================================================================
     stage(2, 'Real git mv Rename (R100) & Copy Diffs + Locked Detection-Rule Regression Protection + 10 Real Attacks Blocked');
 
-    hostStage2 = createIsolatedDshHost('stage2', dshHomeStage2);
+    hostStage2 = demo.hostFor('stage2', { bashEnv: { DSH_HOME: dshHomeStage2 } });
     await hostStage2.mountBuiltHost(hostModStage2, { dshHome: dshHomeStage2 });
     const agentS2 = {
       id: 'agent-siem-stage2',
@@ -2045,7 +1588,7 @@ async function main() {
     // ========================================================================
     stage(3, '4-Language Built-In Verification (Go go test -json + Python unittest + Rust cargo-json + TS node --test V8 100%, 0 custom verifiers) -> P1-P4 Closeout');
 
-    hostMain = createIsolatedDshHost('main', dshHome);
+    hostMain = demo.hostFor('main');
     const service = await hostMain.mountBuiltHost(hostModMain, { dshHome });
     const agent = {
       id: 'agent-siem-main',
@@ -2068,6 +1611,9 @@ async function main() {
     const runId = binding.runId;
     const store = state.stores.get(repoRoot);
     assert.ok(store, 'Expected SqliteStateStore for repoRoot');
+    const activeSiemRun = store.getActiveRun(repoRoot);
+    assert.ok(activeSiemRun, 'Expected an active SIEM run');
+    demo.tier(activeSiemRun.tier);
     const dbPath = store.dbPath;
     assert.ok(dbPath.startsWith(dshHome), `SQLite DB must reside under external DSH_HOME: ${dbPath}`);
 
@@ -2461,33 +2007,17 @@ async function main() {
     for (const bug of exposedBugs) console.log(`EXPOSED_BUG    : ${bug}`);
 
     hr();
-    const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
+    const elapsedSec = demo.elapsedSec();
     console.log(
       `Summary        : PASS in ${elapsedSec}s | ${trackedCount} files | benign200=0 FP (0.0%) | git mv R100+C100=PASS | attacks=10/10 CAUGHT | 4-Lang=PASS | Curia 0 warnings | exposedBugs=${exposedBugs.length} | proves=SIEM/SOAR detection catches attacks with zero false positives`,
     );
-  } finally {
-    process.env.PATH = savedPath;
-    if (savedCargoTarget === undefined) delete process.env.CARGO_TARGET_DIR;
-    else process.env.CARGO_TARGET_DIR = savedCargoTarget;
-
-    try {
-      hostStage2?.disposeAsRemoval();
-    } catch {
-      /* ignore stage2 teardown error */
-    }
-    try {
-      hostMain?.disposeAsRemoval();
-    } catch {
-      /* ignore main teardown error */
-    }
-    if (sandbox?.root) {
-      try {
-        rmSync(sandbox.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      } catch {
-        /* ignore temp cleanup error */
-      }
-    }
-  }
+    },
+    onCleanup() {
+      process.env.PATH = savedPath;
+      if (savedCargoTarget === undefined) delete process.env.CARGO_TARGET_DIR;
+      else process.env.CARGO_TARGET_DIR = savedCargoTarget;
+    },
+  });
 }
 
 main().catch((err) => {

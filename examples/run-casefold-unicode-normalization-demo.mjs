@@ -9,14 +9,16 @@
  * Deep CJK-Directory Compiled CLI + Curia Strict + Zero-Pollution Audit).
  *
  * Runs against REAL compiled `packages/dsh-host/lib/index.js`, `packages/dsh-host/lib/client.js`,
- * and `packages/cli/lib/bin.js` with an isolated temp Git repo + external `$DSH_HOME`,
- * 100% cleaned in `finally`. Filesystem case/normalization sensitivity is probed at runtime
- * and assertions branch accordingly (by-design Git/FS characterization, not a fixed platform).
+ * and `packages/cli/lib/bin.js` with an isolated temp Git repo + external `$DSH_HOME`.
+ * The shared scaffolding lives in `examples/lib/domain-harness.mjs`; this file declares the
+ * domain contract (services/languages/oracle files/tier ladder) and the stages that prove it.
+ * Filesystem case/normalization sensitivity is probed at runtime and assertions branch
+ * accordingly (by-design Git/FS characterization, not a fixed platform).
  *
  * Run with: node examples/run-casefold-unicode-normalization-demo.mjs
  */
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
@@ -28,106 +30,26 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { runInNewContext } from 'node:vm';
-
-const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(DEMO_DIR, '..');
-const HOST_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
-const CLIENT_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/client.js');
-const CLI_BUNDLE = resolve(REPO_ROOT, 'packages/cli/lib/bin.js');
-const CORE_ENTRY = resolve(REPO_ROOT, 'packages/core/src/index.ts');
-const ENGINES_ENTRY = resolve(REPO_ROOT, 'packages/engines/src/index.ts');
-const CHECK_DOCS_SRC = resolve(REPO_ROOT, 'evals/fixtures/check-docs.mjs');
+import {
+  importBuiltHost,
+  loadBuiltClient,
+  gitSync,
+  hr,
+  parseJson,
+  runCompiledCli,
+  runDomainDemo,
+  stage,
+  CHECK_DOCS_SRC,
+} from './lib/domain-harness.mjs';
 
 const NFC_CAFE = 'caf\u00e9'; // café (NFC, single code point é)
 const NFD_CAFE = 'cafe\u0301'; // café (NFD, e + combining acute)
 const CJK_DIR = '计费';
 const CJK_FILE = `src/${CJK_DIR}/税率.mjs`;
 
-const tStart = performance.now();
-const hr = () => console.log('─'.repeat(80));
-const stage = (num, title) => {
-  console.log(`\n[Stage ${num}] ${title}`);
-  hr();
-};
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      specifier.endsWith('.js') &&
-      context.parentURL?.startsWith('file://') &&
-      context.parentURL.includes('/packages/')
-    ) {
-      const tsCandidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier.slice(0, -3)}.ts`);
-      if (existsSync(tsCandidate)) {
-        return nextResolve(pathToFileURL(tsCandidate).href, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-function verifyBuiltBundles() {
-  assert.ok(existsSync(HOST_BUNDLE), `Missing compiled host bundle: ${HOST_BUNDLE}`);
-  assert.ok(existsSync(CLIENT_BUNDLE), `Missing compiled client bundle: ${CLIENT_BUNDLE}`);
-  assert.ok(existsSync(CLI_BUNDLE), `Missing compiled CLI bundle: ${CLI_BUNDLE}`);
-  assert.ok(existsSync(CHECK_DOCS_SRC), `Missing Curia check-docs.mjs: ${CHECK_DOCS_SRC}`);
-}
-
-let importSeq = 0;
-async function importBuiltHost(tag) {
-  return import(`${pathToFileURL(HOST_BUNDLE).href}?demo59=${tag}-${++importSeq}-${Date.now()}`);
-}
-
-function loadBuiltClient() {
-  let loaded;
-  runInNewContext(readFileSync(CLIENT_BUNDLE, 'utf8'), {
-    window: {
-      __ModuleLoader__: {
-        load(entry) {
-          loaded = entry;
-        },
-      },
-    },
-  });
-  assert.equal(loaded?.id, 'dsh-berrycode', 'Expected compiled client.js to register dsh-berrycode');
-  return loaded.factory(() => {
-    throw new Error('Unexpected external require in compiled client.js');
-  });
-}
-
-function gitSync(cwd, args, extraEnv = {}, timeout = 120_000) {
-  return execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], {
-    cwd,
-    env: { ...process.env, ...extraEnv },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 64 * 1024 * 1024,
-    timeout,
-  }).trim();
-}
-
-function parseJson(res) {
-  assert.ok(res && typeof res.content === 'string', `Expected tool result string, got: ${JSON.stringify(res)}`);
-  return JSON.parse(res.content);
-}
-
-function runCompiledCli(args, cwd, dshHome, extraNodeArgs = [], timeout = 60_000) {
-  return spawnSync(process.execPath, ['--no-warnings', ...extraNodeArgs, CLI_BUNDLE, ...args], {
-    cwd,
-    env: { ...process.env, DSH_HOME: dshHome },
-    encoding: 'utf8',
-    timeout,
-  });
-}
-
-// ============================================================================
 // Casefold module templates (stub / verified impl / locked test)
 // ============================================================================
 
@@ -222,346 +144,25 @@ function createCasefoldUnicodeSandbox() {
 }
 
 // ============================================================================
-// Independent Isolated Compiled DSH Host Runtime Harness
-// ============================================================================
-
-function createIsolatedDshHost(label) {
-  const agentsMap = new Map();
-  const eventListeners = new Map();
-  const registeredTools = new Map();
-  const registeredCommands = new Map();
-  const registeredProjections = new Map();
-  const toolGuards = [];
-  const providedServices = new Map();
-  const registryCallbacks = new Set();
-  let mountedBrowserDock = null;
-  let activeScope = null;
-  let isolatedBucket = null;
-  let tokenSeq = 0;
-
-  let workflowHandler = async () => {
-    throw new Error(`[${label}] Unexpected workflowEngine.start() call`);
-  };
-
-  const emit = (event, ...args) => {
-    for (const listener of [...(eventListeners.get(event) ?? [])]) {
-      listener(...args);
-    }
-  };
-
-  const createScopedCtx = () => {
-    const scopeDisposers = [];
-    const scopeEffects = [];
-    const track = (d) => {
-      if (typeof d !== 'function') return () => {};
-      let done = false;
-      const once = () => {
-        if (done) return;
-        done = true;
-        d();
-      };
-      scopeDisposers.push(once);
-      return once;
-    };
-
-    const services = {
-      agents: {
-        get: (id) => agentsMap.get(id),
-        list: () => [...agentsMap.values()],
-        bySession: (sid) => [...agentsMap.values()].find((a) => a.sessionId === sid),
-      },
-      tools: {
-        register: (def, options) => {
-          const entry = { def, ...(options ? { options } : {}) };
-          registeredTools.set(def.name, entry);
-          return track(() => {
-            if (registeredTools.get(def.name) === entry) registeredTools.delete(def.name);
-          });
-        },
-        guard: (fn) => {
-          toolGuards.push(fn);
-          return track(() => {
-            const idx = toolGuards.indexOf(fn);
-            if (idx >= 0) toolGuards.splice(idx, 1);
-          });
-        },
-        get: (toolName) => registeredTools.get(toolName)?.def,
-      },
-      commands: {
-        register: (def) => {
-          registeredCommands.set(def.name, def);
-          return track(() => {
-            if (registeredCommands.get(def.name) === def) registeredCommands.delete(def.name);
-          });
-        },
-      },
-      systemPrompt: {
-        context: () => () => {},
-      },
-      sessionProjections: {
-        register: (spec) => {
-          registeredProjections.set(spec.id, spec);
-          return track(() => {
-            if (registeredProjections.get(spec.id) === spec) registeredProjections.delete(spec.id);
-          });
-        },
-        appendPluginRecord: () => {},
-      },
-      goals: {
-        create: async (opts) => ({
-          id: `goal-${label}-${Date.now()}`,
-          revision: 1,
-          objective: opts.objective,
-          status: 'active',
-        }),
-        get: () => undefined,
-        update: () => undefined,
-      },
-      workflowEngine: {
-        start: (opts) => workflowHandler(opts),
-      },
-    };
-
-    const ctx = {
-      ...services,
-      registry: { has: (cb) => registryCallbacks.has(cb) },
-      get: (svcName) => services[svcName] ?? providedServices.get(svcName),
-      provide: (svcName, value) => {
-        providedServices.set(svcName, value);
-        services[svcName] = value;
-      },
-      inject: (deps, callback) => {
-        if (deps.every((d) => d in services)) void callback(ctx);
-        return () => {};
-      },
-      on: (event, listener, opts) => {
-        const list = eventListeners.get(event) ?? [];
-        if (opts?.prepend) list.unshift(listener);
-        else list.push(listener);
-        eventListeners.set(event, list);
-        return track(() => {
-          const cur = eventListeners.get(event);
-          if (!cur) return;
-          const idx = cur.indexOf(listener);
-          if (idx >= 0) cur.splice(idx, 1);
-        });
-      },
-      effect: (fn) => {
-        const cleanup = fn();
-        if (typeof cleanup === 'function') scopeEffects.push(cleanup);
-        return () => {
-          if (typeof cleanup === 'function') {
-            const idx = scopeEffects.indexOf(cleanup);
-            if (idx >= 0) scopeEffects.splice(idx, 1);
-            cleanup();
-          }
-        };
-      },
-      plugin: () => undefined,
-    };
-
-    return {
-      ctx,
-      disposeScope: () => {
-        while (scopeEffects.length > 0) scopeEffects.pop()?.();
-        while (scopeDisposers.length > 0) scopeDisposers.pop()?.();
-      },
-    };
-  };
-
-  const dispatchToolPipeline = async (exec, leaf) => {
-    for (const guard of [...toolGuards]) {
-      const decision = guard(exec);
-      if (decision) {
-        return {
-          isError: true,
-          content: JSON.stringify({ ok: false, blocked: true, reason: decision.reason, info: decision.info }),
-        };
-      }
-    }
-
-    const preListeners = [...(eventListeners.get('tools/pre-execute') ?? [])];
-    let preIdx = 0;
-    const runPre = async () => {
-      const listener = preListeners[preIdx++];
-      if (!listener) return undefined;
-      return listener(exec, runPre);
-    };
-    const preDecision = await runPre();
-    if (preDecision?.kind === 'deny') {
-      return {
-        isError: true,
-        content: JSON.stringify({ ok: false, blocked: true, reason: preDecision.reason, info: preDecision.info }),
-      };
-    }
-
-    const middlewares = [...(eventListeners.get('tools/execute') ?? [])];
-    let mwIdx = 0;
-    const runNext = async () => {
-      const mw = middlewares[mwIdx++];
-      if (mw) return mw(exec, runNext);
-      return leaf();
-    };
-    const result = await runNext();
-
-    for (const listener of [...(eventListeners.get('tools/post-execute') ?? [])]) {
-      await listener(exec, result);
-    }
-    return result;
-  };
-
-  const mountBuiltHost = async (mod, config = {}) => {
-    const { ctx, disposeScope } = createScopedCtx();
-    const retainerMap = globalThis[mod.HMR_RETAINER_SYMBOL];
-    retainerMap?.delete(mod.name);
-    registryCallbacks.add(mod.apply);
-    const service = mod.apply(ctx, config);
-    isolatedBucket = mod.acquireRetainedState(mod.name);
-    globalThis[mod.HMR_RETAINER_SYMBOL]?.delete(mod.name);
-    await Promise.resolve();
-    activeScope = {
-      mod,
-      service,
-      dispose: () => {
-        registryCallbacks.delete(mod.apply);
-        disposeScope();
-      },
-    };
-    return service;
-  };
-
-  const mountBuiltClient = (clientMod) => {
-    const connection = {
-      getSessionProjection: (sessionId, key) => {
-        if (!sessionId) return null;
-        return registeredProjections.get(key)?.project(sessionId) ?? null;
-      },
-      sendCommand: () => {},
-    };
-    const conversation = {
-      registerInputDock: (reg) => {
-        mountedBrowserDock = reg;
-        return () => {
-          if (mountedBrowserDock === reg) mountedBrowserDock = null;
-        };
-      },
-      submitCommand: () => {},
-    };
-    const clientServices = {
-      connection,
-      '@deepseek-ai/dsh-client-connection': connection,
-      conversation,
-      '@deepseek-ai/dsh-client-ui-conversation': conversation,
-    };
-    clientMod.apply({
-      connection,
-      conversation,
-      get: (svcName) => clientServices[svcName],
-    });
-  };
-
-  const disposeAsRemoval = () => {
-    if (activeScope) {
-      const scope = activeScope;
-      emit('internal/plugin', {
-        uid: null,
-        callback: scope.mod.apply,
-        runtime: { callback: scope.mod.apply },
-        reason: 'removal',
-      });
-      scope.dispose();
-      activeScope = null;
-    }
-    isolatedBucket?.state?.disposeAllStores();
-    mountedBrowserDock = null;
-  };
-
-  return {
-    label,
-    registerAgent: (agent) => agentsMap.set(agent.id, agent),
-    setWorkflowHandler: (fn) => {
-      workflowHandler = fn;
-    },
-    mountBuiltHost,
-    mountBuiltClient,
-    renderBrowserDock: (sessionId) => (mountedBrowserDock ? mountedBrowserDock.render({ sessionId }) : null),
-    getActiveMod: () => {
-      assert.ok(activeScope, `[${label}] No active BerryCode host mounted`);
-      return activeScope.mod;
-    },
-    getService: () => {
-      assert.ok(activeScope, `[${label}] No active BerryCode host mounted`);
-      return activeScope.service;
-    },
-    getState: () => {
-      assert.ok(isolatedBucket, `[${label}] Host not mounted`);
-      return isolatedBucket.state;
-    },
-    emit,
-    runCommandHandler: async (commandName, input, execCtx) => {
-      const def = registeredCommands.get(commandName);
-      assert.ok(def, `[${label}] Command /${commandName} not registered`);
-      return def.handler({
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        input,
-        agent: execCtx.agent,
-      });
-    },
-    callBerryTool: async (toolName, args, execCtx) => {
-      const entry = registeredTools.get(toolName);
-      assert.ok(entry, `[${label}] Tool ${toolName} not registered`);
-      const exec = {
-        token: `tok-${label}-${++tokenSeq}`,
-        name: toolName,
-        arguments: args,
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatchToolPipeline(exec, () => entry.def.execute(args, exec));
-    },
-    dispatchWriteTool: async (relPath, content, execCtx) => {
-      const absPath = join(execCtx.workspaceRoot, relPath);
-      const exec = {
-        token: `tok-${label}-${++tokenSeq}`,
-        name: 'write',
-        arguments: { file_path: absPath, content },
-        sessionId: execCtx.sessionId,
-        cwd: execCtx.workspaceRoot,
-        agent: execCtx.agent,
-      };
-      return dispatchToolPipeline(exec, () => {
-        mkdirSync(dirname(absPath), { recursive: true });
-        writeFileSync(absPath, content, 'utf8');
-        return { isError: false, content: `wrote ${relPath}` };
-      });
-    },
-    disposeAsRemoval,
-  };
-}
-
 
 // ============================================================================
-// Main Live Execution (Casefold & Unicode Normalization Frontier)
+// Main live execution (Casefold & Unicode Normalization Frontier)
 // ============================================================================
 
-verifyBuiltBundles();
-const { verifyEventHashChain } = await import(pathToFileURL(CORE_ENTRY).href);
-const {
-  GitWorkspaceEngine,
-  inspectGitHead,
-  listDirtyPaths,
-  resolveExternalDbPath,
-  verifyGitControlPlane,
-} = await import(pathToFileURL(ENGINES_ENTRY).href);
-
-let sandbox = null;
-const hosts = [];
-
-try {
-  sandbox = await createCasefoldUnicodeSandbox();
+async function main() {
+  await runDomainDemo({
+    slug: 'casefold',
+    domain: 'Casefold & Unicode Normalization Frontier',
+    services: ['src', 'tests'],
+    languages: ['javascript'],
+    oracleFiles: ['tests/casefold.test.mjs'],
+    tierLadder: [2],
+    createSandbox: () => createCasefoldUnicodeSandbox(),
+    async run(demo) {
+  const sandbox = demo.sandbox;
   const { repo, dshHome, caseInsensitive, normInsensitive, fsCaseInsensitive, fsNormInsensitive, forceCaseSensitive } = sandbox;
+  const { GitWorkspaceEngine, inspectGitHead, listDirtyPaths, resolveExternalDbPath, verifyGitControlPlane } = demo.engines;
+  const { verifyEventHashChain } = demo.core;
   // When characterizing the case-sensitive branch on a case-insensitive host FS (forced mode), a
   // differently-cased / NFD alias would still resolve to the SAME physical file, so simulate the Linux
   // "distinct new untracked file" scenario with a genuinely-distinct path instead (same out-of-lease path).
@@ -591,7 +192,7 @@ try {
   const hi = inspectGitHead(repo);
   assert.equal(hi.ok, true, `inspectGitHead failed: ${hi.ok ? '' : hi.detail}`);
   assert.equal(hi.headOid, headSha);
-  const revCommon = await import(pathToFileURL(ENGINES_ENTRY).href).then((m) => m.execHardenedGit(repo, ['rev-parse', '--git-common-dir']));
+  const revCommon = await demo.engines.execHardenedGit(repo, ['rev-parse', '--git-common-dir']);
   assert.equal(revCommon.exitCode, 0);
   const dbInfo = resolveExternalDbPath(resolve(repo, revCommon.stdout.trim()), dshHome);
   assert.ok(dbInfo.dbPath.startsWith(dshHome));
@@ -695,8 +296,7 @@ try {
 
   const hostMod = await importBuiltHost('casefold-t2');
   const clientMod = loadBuiltClient();
-  const host = createIsolatedDshHost('casefold-repo');
-  hosts.push(host);
+  const host = demo.hostFor('casefold-repo');
   const service = await host.mountBuiltHost(hostMod, { dshHome });
   host.mountBuiltClient(clientMod);
   assert.equal(service.getVerifiers().length, 0, 'must start with 0 custom verifiers');
@@ -717,6 +317,7 @@ try {
   assert.ok(activeRun);
   const runId = activeRun.runId;
   assert.equal(activeRun.tier, 2);
+  demo.tier(2);
   const sentinel = store.assertIntegritySentinel();
   assert.equal(sentinel.ok, true, `False CONTROL_PLANE_TAMPERED: ${sentinel.detail}`);
 
@@ -885,19 +486,15 @@ try {
   console.log(`Purity audit   : sqliteInRepo=0 | HEAD=UNTOUCHED | trackedCase+NFC preserved | exposedBugs=0`);
 
   hr();
-  const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
+  const elapsedSec = demo.elapsedSec();
   console.log(
     `Summary        : PASS in ${elapsedSec}s | caseInsensitive=${caseInsensitive}/normInsensitive=${normInsensitive} | case-alias+NFC/NFD+CJK rollback | ignorecaseDigest=MOVED | T2 RED->GREEN | 0 custom verifiers | zero repo pollution | proves=casefold and Unicode normalization stay lossless`,
   );
-} finally {
-  for (const h of hosts) {
-    try {
-      h.disposeAsRemoval();
-    } catch {
-      /* ignore */
-    }
-  }
-  if (sandbox?.root) {
-    rmSync(sandbox.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
+    },
+  });
 }
+
+main().catch((err) => {
+  console.error('Demo #59 failed:', err);
+  process.exitCode = 1;
+});

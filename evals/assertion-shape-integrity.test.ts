@@ -407,13 +407,13 @@ describe('timing assertion shape integrity (Wave 98)', () => {
     const files = collectFiles();
     // Anti-tautology guard: a renamed/emptied corpus must fail loudly instead of
     // letting the gate pass because it scanned nothing (Wave 96 lesson).
-    expect(files.length, 'tree scan must cover the real examples/evals corpus').toBeGreaterThan(150);
+    expect(files.length, 'tree scan must cover the real examples/evals corpus').toBeGreaterThan(100);
     const startedAt = performance.now();
     const findings = scanTree(files);
     const elapsedMs = performance.now() - startedAt;
-    // Source-only gate: ~15MB of text across 200+ files, never spawns the demos.
+    // Source-only gate over the examples/evals corpus, never spawns the demos.
     // The ceiling is intentionally generous (measured ~0.3s): a tight 1s wall-clock
-    // assertion would itself flake when 36 minute-long demos run concurrently, and a
+    // assertion would itself flake when long-running demos run concurrently, and a
     // flake-prevention gate must not become a new source of timing flakes. This only
     // catches catastrophic regressions such as accidentally shelling out to a demo.
     expect(elapsedMs).toBeLessThan(harnessBudget(5000));

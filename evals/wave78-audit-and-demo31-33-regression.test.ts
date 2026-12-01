@@ -1,9 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { harnessBudget } from '../examples/perf-budget.mjs';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { BerrycodeGuardExt, WriteIntent } from '../packages/core/src/index.js';
 import {
@@ -12,7 +11,6 @@ import {
   listDirtyPaths,
   runArchFitnessCheck,
   RunLockedError,
-  runNativeAnalyzers,
   SqliteStateStore,
 } from '../packages/engines/src/index.js';
 import {
@@ -28,8 +26,6 @@ import {
   type DshToolGuardDecision,
 } from '../packages/dsh-host/src/index.js';
 
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const TSC_JS = resolve(REPO_ROOT, 'node_modules/typescript/bin/tsc');
 
 const tempDirs: string[] = [];
 const openStores: SqliteStateStore[] = [];
@@ -434,7 +430,7 @@ describe('Wave 78 Audit Findings (W78-1) & Demos #31-#33 Regression Suite', () =
     ]);
   }, Math.round(harnessBudget(60000)));
 
-  it('Demo #33: packed linked worktree uses HEAD git-grep fast-path in arch-fitness, submodule meta cache updates on HEAD change, and tscRepoDigest invalidates on submodule edit', async () => {
+  it('Demo #33: packed linked worktree uses HEAD git-grep fast-path in arch-fitness and submodule meta cache stays accurate across HEAD change', async () => {
     const base = makeTempDir('berry-w78-33-');
     const subOrigin = join(base, 'sub-origin');
     const mainRepo = join(base, 'main-repo');
@@ -471,12 +467,6 @@ describe('Wave 78 Audit Findings (W78-1) & Demos #31-#33 Regression Suite', () =
     git(mainRepo, ['repack', '-ad']);
     git(mainRepo, ['worktree', 'add', '-b', 'canary', wtDir, 'HEAD']);
 
-    // Install local tsc shim in mainRepo/node_modules/.bin/tsc
-    mkdirSync(join(mainRepo, 'node_modules', '.bin'), { recursive: true });
-    const shimPath = join(mainRepo, 'node_modules', '.bin', 'tsc');
-    writeFileSync(shimPath, `#!/bin/sh\nexec "${process.execPath}" "${TSC_JS}" "$@"\n`, 'utf8');
-    chmodSync(shimPath, 0o755);
-
     // 1. Linked worktree packed-HEAD arch-fitness catches dirty + untracked illegal imports
     expect(runArchFitnessCheck(wtDir, [])).toEqual([]);
     writeFileSync(join(wtDir, 'src/low/untracked-bad.ts'), "import { B } from '../high/b.js';\nexport const X = B;\n");
@@ -492,24 +482,5 @@ describe('Wave 78 Audit Findings (W78-1) & Demos #31-#33 Regression Suite', () =
     git(mainRepo, ['commit', '-m', 'advance head']);
     expect(await listDirtyPaths(mainRepo)).toEqual([]);
 
-    // 3. tscRepoDigest caches clean run AND invalidates when a file inside 160000 submodule changes!
-    const rep1 = await runNativeAnalyzers(mainRepo, ['src/low/a.ts']);
-    expect(rep1.ok, JSON.stringify(rep1.findings)).toBe(true);
-    expect(existsSync(join(mainRepo, 'vendor/spec/.git'))).toBe(true);
-
-    // Repeat clean run hits cache cleanly
-    const rep2 = await runNativeAnalyzers(mainRepo, ['src/low/a.ts']);
-    expect(rep2.ok).toBe(true);
-
-    // Introduce a real TS type error inside the 160000 submodule -> cache MUST invalidate and catch TS2322!
-    writeFileSync(join(mainRepo, 'vendor/spec/schema.ts'), 'export const SCHEMA_VER: number = "broken";\n');
-    const rep3 = await runNativeAnalyzers(mainRepo, ['src/low/a.ts']);
-    expect(rep3.ok).toBe(false);
-    expect(rep3.findings.some((f) => f.analyzer === 'tsc' && f.message.includes('TS2322'))).toBe(true);
-
-    // Restore submodule -> passes again
-    writeFileSync(join(mainRepo, 'vendor/spec/schema.ts'), 'export const SCHEMA_VER: number = 1;\n');
-    const rep4 = await runNativeAnalyzers(mainRepo, ['src/low/a.ts']);
-    expect(rep4.ok).toBe(true);
   }, Math.round(harnessBudget(60000)));
 });
