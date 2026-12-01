@@ -1,9 +1,9 @@
 /** Opt-in 架构适应度校验器（.berrycode/arch-manifest.yaml，Layer 1，零外部依赖）。契约见 docs/ARCHITECTURE.md §4.4 (I4)：缺省静默，存在即校验 Layer 矩阵、Canonical Owner 与 Public API。 */
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { globMatches, type AnalyzerFinding } from '@berrycode/core';
-import { inspectGitHead, sanitizeChildEnv } from './git-workspace.js';
+import { inspectGitHead, realInside as insideRoot, sanitizeChildEnv, toPosixPath as norm } from './git-workspace.js';
 export interface ArchLayerRule { readonly name: string; readonly globs: readonly string[]; readonly forbidImports: readonly string[]; }
 export interface ArchManifest { readonly layers: readonly ArchLayerRule[]; readonly canonicalOwners: Readonly<Record<string, string>>; readonly publicApi: Readonly<Record<string, readonly string[]>>; }
 type MutableLayer = { name: string; globs: string[]; forbidImports: string[] };
@@ -16,7 +16,6 @@ const NAMED_EXPORT_RE = /\bexport(?:\s+type)?\s*\{([^}]*)\}/g;
 const LOCAL_NAMED_EXPORT_RE = /\bexport(?:\s+type)?\s*\{([^}]*)\}(?!\s*from\s*['"])/g;
 const STAR_EXPORT_RE = /\bexport(?:\s+type)?\s*\*\s*from\s*['"]([^'"]+)['"]/g;
 const RESOLVE_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
-const norm = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
 const lineOf = (s: string, idx: number): number => s.slice(0, idx).split('\n').length;
 const unquote = (s: string): string => { const t = s.trim(); return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1) : t; };
 const parseList = (v: string): string[] => (v.startsWith('[') && v.endsWith(']') ? v.slice(1, -1).split(',').map(unquote).filter(Boolean) : v ? [unquote(v)] : []);
@@ -26,7 +25,6 @@ const splitKV = (s: string): [string, string] | null => { const i = s.indexOf(':
 const compileGlob = (g: string): ((p: string) => boolean) => (g.endsWith('/**') && !/[*?]/.test(g.slice(0, -3)) ? ((pre) => (p: string) => p.startsWith(pre))(g.slice(0, -2)) : (p: string) => globMatches(g, p));
 const compileForbid = (pat: string): ((spec: string) => boolean) => { if (!pat) return () => false; if (!pat.includes('*') && !pat.includes('?')) return (s) => s.includes(pat); const m = /^\*\*\/([^/*?]+)\/\*\*$/.exec(pat); if (m) { const sub = `/${m[1]}/`, pre = `${m[1]}/`; return (s) => s.includes(sub) || s.startsWith(pre); } const p2 = pat.replace(/\*+/g, '**'), bare = pat.endsWith('/**') ? pat.slice(0, -3) : ''; return (s) => globMatches(pat, s) || globMatches(p2, s) || (bare !== '' && globMatches(bare, s)); };
 const parseNamedExports = (body: string): string[] => body.split(',').map((p) => { const c = p.replace(/^\s*type\s+/, '').trim(); return /\bas\s+([A-Za-z_$][\w$]*)$/.exec(c)?.[1] ?? /^([A-Za-z_$][\w$]*)$/.exec(c)?.[1] ?? ''; }).filter(Boolean);
-const insideRoot = (realRoot: string, p: string): string | null => { try { const r = realpathSync(p); return r === realRoot || r.startsWith(`${realRoot}${sep}`) ? r : null; } catch { return null; } };
 function stripComments(src: string): string {
   let out = '', i = 0, tpl = false; const depths: number[] = [];
   while (i < src.length) {

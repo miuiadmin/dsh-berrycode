@@ -180,7 +180,7 @@ Version: 1.2.0
 1. **Auditor 1 — `requirement-100pct-auditor`（需求与澄清 100% 逐项代码对账官）**：对照真实源码与测试，逐条给 `REQ/EDGE/CLAR` 打标 `VERIFIED_100 | PARTIAL | MISSING | DRIFTED`（严禁加百分号写成 `VERIFIED_100%`），并附真实磁盘 `file:line` 证据与精确缺口。
 2. **Auditor 2 — `evidence-architecture-examiner`（证据真伪、反屎山与架构对抗质询官）**：合并原 Cross-Exam 与架构/证据审计——核查 0 用例空集、假测试/弱断言、补丁异味、安全红线退化、跨 Slice 重复造轮子（对照 Living Reuse Catalog）、`plan_mandated_defects` 与架构熵增；修复轮严格实行 **Scope Freeze**（仅核验既有阻断项闭合与无新回归，禁追加风格偏好）。
 
-所有审计/预研提示词把不可信或 Agent 自撰载荷（`requirements` / `units` / `oracles.argv` / 目标文本）以**每次调用新生成的唯一 nonce（unique nonce）** 围栏并附显式「不可信数据」前言（untrusted-data preamble）注入，剥除控制字符；高危 RCE/MCP 工具按**能力形状（capability-shaped，名称模式）**（如 `mcp__*` 中的 `js|eval|exec|shell|run_code|repl`）分类，不以精确名称白名单/黑名单作为唯一依据。上述实现边界唯一归属 `dsh-host/design.md` §4。([ARCHITECTURE.md](./ARCHITECTURE.md) §4.2 为上位不变量)
+所有审计/预研提示词把不可信或 Agent 自撰载荷（`requirements` / `units` / `oracles.argv` / 目标文本）以**每次调用新生成的唯一 nonce（unique nonce）** 围栏并附显式「不可信数据」前言（untrusted-data preamble）注入，剥除控制字符；高危 RCE/MCP、持久化 PTY 与 shell 家族工具按**能力形状（capability-shaped，名称模式）**（如 `mcp__*` 中的 `js|eval|exec|shell|run_code|repl`，以及 `pty`/`terminal`/`tty` 与 `bash`/`sh`/`zsh`/`pwsh` 等名称模式）分类，不以精确名称白名单/黑名单作为唯一依据。上述实现边界唯一归属 `dsh-host/design.md` §4。([ARCHITECTURE.md](./ARCHITECTURE.md) §4.2 为上位不变量)
 
 #### 强制评估返回 Schema
 

@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { classifyFailure, type BerryErrorCode, type CancelSignal, type FailureCategory, type InPlaceOracleInput, type OracleExecutionReceipt, type TimeoutTier } from '@berrycode/core';
-import { execHardenedGit, listDirtyPaths } from './git-workspace.js';
+import { execHardenedGit, listDirtyPaths, realpathOf as safeReal, toPosixPath as normPath } from './git-workspace.js';
 export type TestFramework = 'vitest' | 'jest' | 'pytest' | 'unittest' | 'go' | 'cargo' | 'node-test';
 export type ReportFormat = 'vitest-json' | 'jest-json' | 'junit-xml' | 'unittest-text' | 'go-json' | 'cargo-json' | 'node-tap';
 export interface ClosureVerifyResult { readonly ok: boolean; readonly tamperedPaths: readonly string[]; readonly shadowPaths: readonly string[]; readonly detail?: string; }
@@ -45,10 +45,8 @@ const PY_REL_IMPORT_RE = /^\s*from\s+(\.+)([A-Za-z0-9_.]*)\s+import\s+([^\n#]+)/
 const SETUP_FIELD_RE = /(?:setupFiles|setupFilesAfterEnv|globalSetup)\s*:\s*(\[[\s\S]*?\]|['"][^'"]+['"]|[^,\n}\]]+)/g;
 const SHADOW_FILE_RE = /(?:conftest\.py|\.[cm]?[jt]sx?$|\.py$|_test\.go$)/i;
 const MAX_CAPTURE_BYTES = 512 * 1024;
-const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
 const normFlag = (a: string): string => { if (!a.startsWith('--')) return a; const eq = a.indexOf('='); return eq >= 0 ? a.slice(0, eq).replace(/_/g, '-') + a.slice(eq) : a.replace(/_/g, '-'); };
 const sha256File = (abs: string): string => createHash('sha256').update(readFileSync(abs)).digest('hex');
-const safeReal = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
 const isFile = (p: string): boolean => { try { return statSync(p).isFile(); } catch { return false; } };
 const isDir = (p: string): boolean => { try { return statSync(p).isDirectory(); } catch { return false; } };
 const isSym = (p: string): boolean => { try { return lstatSync(p).isSymbolicLink(); } catch { return false; } };

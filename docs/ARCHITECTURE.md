@@ -173,7 +173,7 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 
 ### 4.2 I2. 100% 不走偏（仓外防篡改控制面 + 4 红线 + 全非只读 O(dirty) 对账）
 
-1. **仓外防篡改控制面**：状态库驻留仓外 `$DSH_HOME/berrycode/repos/<hash>/state.db`（`0700/0600`），每次非只读工具后与状态跃迁前核验宿主 RAM `(ino, PRAGMA data_version, criticalTableSha256)` 哨兵，失配即 fail-closed 切 `PAUSED(CONTROL_PLANE_TAMPERED)`。
+1. **仓外防篡改控制面**：状态库驻留仓外 `$DSH_HOME/berrycode/repos/<hash>/state.db`（`0700/0600`），每次非只读工具后与状态跃迁前核验宿主 RAM `(ino, PRAGMA data_version, criticalTableSha256)` 哨兵，失配即 fail-closed 切 `PAUSED(CONTROL_PLANE_TAMPERED)`；另做 open 时 schema/触发器清单核对与每次哨兵的 FTS5 索引行数对账（§5.1）。
 2. **写前 4 条零误报硬红线（R1–R4）**：
    - **R1 控制面与敏感凭据物理禁区**：阻断读写 `$DSH_HOME/berrycode/**`、`~/.ssh/**`、`~/.aws/**`、`~/.oppo-agent/**`、`*USER-TOKEN.txt`、`**/.env*`，子进程环境变量白名单脱敏；R1 判定先做 shell 词法展开（变量、`~`、glob 与 `cd`/`pushd` 有效 cwd）再匹配，argv 提取失败即失败关闭，只读工具不得命名任一 R1 根的祖先目录；
    - **R2 Non-Goal 与租约边界**：按「上溯最近存在祖先再 `realpath` + Git 仓边界」拦截越界写域、symlink 逃逸与嵌套子模块写入；
@@ -202,7 +202,7 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 
 ### 4.5 I5. 可持续发展（活体台账 + 无损取证 + 仓外战报 + 12 腿自检 & 消融红线）
 
-1. **强类型 FTS5 活体台账**：`ledger_notes` 取消自由文本 `trigger_predicate`，改用强类型可选列 `due_at`/`max_file_loc`，由 3 条 FTS5 触发器实时同步。
+1. **强类型 FTS5 活体台账**：`ledger_notes` 取消自由文本 `trigger_predicate`，改用强类型可选列 `due_at`/`max_file_loc`，由 3 条 FTS5 触发器实时同步，并由哨兵比对 FTS5 索引行数（§5.1）。
 2. **无损崩溃取证（MTTR < 10s）**：崩溃恢复先按三分契约清陈旧锁（带 pid 且属主已死立即清；无主锁仅 mtime 年龄 ≥ 60s 清；活 PID 与未过龄无主锁保留，且无主锁绝不探 PID 0；Wave 97 起快照走 `GIT_INDEX_FILE` 临时索引、不写真实 index，按龄清锁的风险已结构性收窄），再存脏现场至 `refs/berrycode/crash/<run>/<ms>`（同毫秒碰撞退避为 `<ms>-<pid>`）、不移分支 HEAD 仅还原受管路径并保留 Run 前人类 WIP；`forensics.ts` 末尾 4KB seek + 强制凭据脱敏生成 `RecoveryBriefing`（≤1.5KB）。
 3. **仓外黑匣子战报与一键 Curia 导出**：`flight-exporter.ts`（0 LLM `<50ms`）默认导出至仓外 `exports/<runId>.{md,json}`，显式 `/berry export --curia` 直出通过 `check-docs.mjs --strict` 的复盘档案；模块 `design.md` 可选沿用项目验收双戳惯例 `> Verified:` + `> Quality reviewed:`（Curia 2.7 默认检查器已移除节级双戳门禁，现行文档规范见 `.agents/README.md`）。
 4. **12 腿 `berrycode selftest` 与消融四红线**：`selftest` 覆盖仓外哨兵、加固 Git、硬链接、0 用例、空壳评估与迁移器；四条发版红线：T0/T1 额外 Token = **0**（静态自举入口 `berry_plan` 不计入额外 Token；P99 < 1.0ms）、T2/T3 总 Token 增幅 **≤ +10%**、安全红线 **100%**、假阳性 **< 2%** 且启动 **< 3s**。
@@ -215,9 +215,17 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 
 > **存储铁律**：`$DSH_HOME/berrycode/repos/<sha256(realpath(git-common-dir)).slice(0,16)>/state.db`（权限 `0700`/`0600`、WAL、短同步事务、`PRAGMA user_version` 在线迁移器）是运行态唯一权威，目标仓库零点文件污染。
 
-**只读打开契约（read-only open，`SqliteStateStore.open({ readOnly: true })`）**：只读打开**永不迁移（no migrate）、不建库/不建目录（no create）、不改权限（no chmod）、不 checkpoint、不写任何页（no write）**；仅设置 `busy_timeout` 并以 `BEGIN` 固定 WAL 快照。打开时校验 `PRAGMA user_version` 必须与 `CODE_SCHEMA_VERSION` 精确一致：高于则以类型化 `SchemaVersionTooNewError`（`SCHEMA_VERSION_TOO_NEW`）拒绝，低于则以类型化 `SchemaNeedsMigrationError`（`SCHEMA_NEEDS_MIGRATION`）拒绝并提示走可写打开或 `berry migrate`，绝不就地迁移或降级。只读句柄的完整性哨兵**如实报告为 pinned-at-open**：`PRAGMA data_version` 与 `criticalTableSha256` 绑定打开时的只读快照，不把外部提交误报为篡改；打开后唯一保留的失配断言是数据库文件 inode 被替换（`ino` 变化即 `CONTROL_PLANE_TAMPERED`）。
+**只读打开契约（read-only open，`SqliteStateStore.open({ readOnly: true })`）**：只读打开**永不迁移（no migrate）、不建库/不建目录（no create）、不改权限（no chmod）、不 checkpoint、不写任何页（no write）**；仅设置 `busy_timeout` 并以 `BEGIN` 固定 WAL 快照。打开时校验 `PRAGMA user_version` 必须与 `CODE_SCHEMA_VERSION` 精确一致：高于则以类型化 `SchemaVersionTooNewError`（`SCHEMA_VERSION_TOO_NEW`）拒绝，低于则以类型化 `SchemaNeedsMigrationError`（`SCHEMA_NEEDS_MIGRATION`）拒绝并提示走可写打开或 `berry migrate`，绝不就地迁移或降级。只读句柄的完整性哨兵**如实报告为 `PINNED@open`**（CLI 标签即 `sentinel=PINNED@open`）：`PRAGMA data_version` 与 `criticalTableSha256` 绑定打开时的只读快照，不把外部提交误报为篡改；打开后唯一保留的失配断言是数据库文件 inode 被替换（`ino` 变化即 `CONTROL_PLANE_TAMPERED`）。
 
-**哨兵投影边界（`criticalTableSha256`）**：投影覆盖 `runs` / `requirements` / `work_units` / `oracles` / `dep_index` / `ledger_notes` / `events` 的全部业务列，并**扩展纳入 `events.created_at` 与 `sqlite_sequence` 中 `events` 的自增高水位**，使同哈希链事件的落盘时间与 `AUTOINCREMENT` 复用/回卷同样可被察觉。**刻意不覆盖**：`ledger_notes_fts` 的 FTS5 影子表（由 `ledger_notes` 与触发器派生，源表已覆盖）、SQLite 内部元数据与 schema DDL（`sqlite_master`、`sqlite_stat*`、PRAGMA 设置）、WAL/SHM 边车文件及文件 `mtime`/`size`（只以 `ino` 断言替换）、以及当前 workspace/owner 投影范围之外的行；这些由只读快照、schema 版本门与 `ino` 断言分工兜底，不在哨兵中重复计账。
+**哨兵投影边界（`criticalTableSha256`）**：投影覆盖 `runs` / `requirements` / `work_units` / `oracles` / `dep_index` / `ledger_notes` / `events` 的全部业务列，并**扩展纳入 `events.created_at` 与 `sqlite_sequence` 中 `events` 的自增高水位**，使同哈希链事件的落盘时间与 `AUTOINCREMENT` 复用/回卷同样可被察觉。
+
+**Wave 102 完整性契约（open 清单 + 哨兵内 FTS5 + 写入授权）**：
+- **打开时 schema/触发器清单核对**：凡出现 schema 未创建的对象即失败关闭（`CONTROL_PLANE_TAMPERED`），敌意触发器无法在不被察觉的情况下丢弃或卡住证据。
+- **哨兵内 FTS5 对账**：完整性哨兵（`assertIntegritySentinel`）一并比对 `ledger_notes_fts` 的索引行数与 `ledger_notes` 源表行数，失配即 `CONTROL_PLANE_TAMPERED`，隐藏的债/裁决证据可被检出。
+- **台账写入按 workspace 授权**：某 store 不得改写、删除或移动另一 workspace 的 note。
+- **worktree 重键拒绝活跃外来租约**：可写重键遇到目标工作树存在活跃外来租约时，拒绝搬移相关行并显式上报（`RekeyResult` / `lastRekeyReport`）。
+
+**哨兵仍未覆盖的全部表面（Wave 102 之后）**：`sqlite_master` 中同名 schema 对象的 DDL 正文（open 清单只核对对象集合，哨兵只摘要 trigger/view 名称，均不逐字比对定义）、open 之后新增的表（清单只在 open 时核对；新增 trigger/view 会被哨兵的 trigger/view 名称摘要捕获，新增表不会直到下一次 open）、SQLite 内部 `sqlite_stat*` 与 PRAGMA 设置、WAL/SHM 边车文件及文件 `mtime`/`size`（只以 `ino` 断言替换）、以及当前 workspace/owner 投影范围之外的行；这些由只读快照、open 清单门、trigger/view 名称摘要与 `ino` 断言分工兜底，不在哨兵中重复计账。
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -476,6 +484,8 @@ END;
 ### 8.1 Monorepo 目录结构（核心生产源码红线 ≤ 7,500 LOC；实测为易变计数，见下方现场命令）
 
 > 实测 LOC 是易变计数，不手抄进标准正文：现场执行 `wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts packages/dsh-host/src/bridges/*.ts`。合计硬红线由 `CORE_LOC_CEIL = 7500`（≤ 7,500）单一常量定义、engines 单包由 `ENGINES_LOC_CEIL = 2950`（≤ 2,950）定义，二者统一来自 [evals/helpers/loc-budget.ts](../evals/helpers/loc-budget.ts)，并由 [evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts) 静态禁止在 `evals/` / `examples/` 手抄上限。示例与回归套件计数亦单源：示例见 [examples/README.md](../examples/README.md)，套件以 `pnpm vitest run` 现场清点。演示标记与 eval 断言的一致性由 [evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts) 静态校验。
+>
+> **静态门禁的变异证据**：这些静态门禁都经过注入其所禁止的确切违规、确认确实转红的审计，且各自携带负例夹具以防空洞通过（[evals/assertion-shape-integrity.test.ts](../evals/assertion-shape-integrity.test.ts)、[evals/latency-budget-integrity.test.ts](../evals/latency-budget-integrity.test.ts)、[evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts)、[evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts)、[evals/diff-guard-and-analyzers-adversarial.test.ts](../evals/diff-guard-and-analyzers-adversarial.test.ts)），证明门禁不是只会在绿态下沉默的装饰。
 
 ```text
 dsh-berrycode/

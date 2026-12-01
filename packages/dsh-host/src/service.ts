@@ -1,9 +1,12 @@
 /** Layer 2 宿主运行时状态与 Cordis `berrycode` 服务实现（packages/dsh-host）。契约依据：.agents/plans/dsh-host/design.md §2 & §4、docs/ARCHITECTURE.md §3.3。 */
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { computeRequirementCoverage, isOracleProvenAndFresh, transitionRun, type BerrycodeAnalyzerExt, type BerrycodeGuardExt, type BerrycodeService, type BerrycodeVerifierExt, type BudgetSnapshot, type InvariantEvidence, type OracleRecord, type PauseReason, type RequirementRecord, type RunEvent, type RunProjectionSummary, type RunRecord, type RunSnapshot, type RunState, type RunTier, type WorkUnitRecord, type WorkspaceSlotPort } from '@berrycode/core';
+import { computeRequirementProof, transitionRun, type BerrycodeAnalyzerExt, type BerrycodeGuardExt, type BerrycodeService, type BerrycodeVerifierExt, type BudgetSnapshot, type InvariantEvidence, type OracleRecord, type PauseReason, type RequirementRecord, type RunEvent, type RunProjectionSummary, type RunRecord, type RunSnapshot, type RunState, type RunTier, type WorkUnitRecord, type WorkspaceSlotPort } from '@berrycode/core';
 import { canonWs, ControlPlaneTamperedError, type SqliteStateStore } from '@berrycode/engines';
 export type ChildGuardPolicy = 'readonly' | 'r1_r4';
+/** 宿主入参宽松投影：非字符串归空串、非对象归空对象（工具面与 workflow 门禁共用）。 */
+export const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+export const asRec = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {});
 export interface SessionRunBinding { readonly runId: string; readonly workspaceRoot: string; readonly tier: RunTier; readonly latchedTools: readonly string[]; }
 export interface HumanAmendToken { readonly token: string; readonly issuedAt: number; readonly note: string; }
 export interface PreflightReceipt { readonly runId: string; readonly workflowId: string; readonly blockingQuestionCount: number; readonly blockingQuestionIds?: readonly string[]; readonly blockingQuestionOptions?: Readonly<Record<string, readonly string[]>>; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly completedAt: number; }
@@ -194,19 +197,12 @@ export class BerrycodeServiceImpl implements BerrycodeService {
     }
     const { run, requirements, units, oracles } = snap;
     if (!run || run.state === 'IDLE') return null;
-    const coverages = computeRequirementCoverage({ requirements, units, oracles }), doneUnits = units.filter((u) => u.status === 'done'), liveOracles = oracles.filter((o) => o.proofStatus !== 'retired');
-    let provenReqs = 0;
-    for (const cov of coverages) {
-      const bound = liveOracles.filter((o) => o.reqIds.includes(cov.reqId));
-      const hasProvenBeh = bound.some((o) => (o.kind === 'unit' || o.kind === 'integration') && isOracleProvenAndFresh(o));
-      if (cov.satisfied && doneUnits.some((u) => u.reqIds.includes(cov.reqId)) && bound.every(isOracleProvenAndFresh) && (cov.pureDocOrConfig || hasProvenBeh)) provenReqs += 1;
-    }
-    const staleOracles = liveOracles.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleProvenAndFresh(o))).length;
+    const { provenReqs, totalReqs, staleOracles } = computeRequirementProof(requirements, units, oracles);
     const assessDue = (run.tier >= 3 && run.unitsDoneSinceAssess >= 4) || staleOracles > 0;
     return Object.freeze({
       runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome,
       objectiveRevision: run.objectiveRevision, workspaceTreeEpoch: run.workspaceTreeEpoch,
-      activeUnitId: run.activeUnitId, provenReqs, totalReqs: coverages.length, staleOracles,
+      activeUnitId: run.activeUnitId, provenReqs, totalReqs, staleOracles,
       pauseReason: this.#resolvePauseReason(run.runId, run.state, store), assessDue,
     });
   }

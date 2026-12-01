@@ -5,7 +5,7 @@ import { auditTargets, computeGapSignature, transitionRun, verifyAssessmentTruth
 import { resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
 import { probeSubagentsService, probeWorkflowEngine, READ_ONLY_AUDIT_TOOLS, TOOL_EVENT_TYPES, type SessionEventMeter } from '../capabilities.js';
 import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshAgentEventArg, type DshContext, type DshSessionEvent } from '../dsh-types.js';
-import { buildRunSnapshot, type BerrycodeRuntimeState } from '../service.js';
+import { asRec, asStr, buildRunSnapshot, type BerrycodeRuntimeState } from '../service.js';
 import { fenceUntrusted } from '../untrusted-fence.js';
 import { ASSESSMENT_WORKFLOW_META, ASSESSMENT_WORKFLOW_SCRIPT, PREFLIGHT_WORKFLOW_META, PREFLIGHT_WORKFLOW_SCRIPT, type AssessCheckpoint, type BlockingQuestion, type PreflightReport } from './workflow-templates.js';
 export type WorkflowExecMode = 'workflow' | 'subagent_fallback' | 'deterministic_fast_path';
@@ -27,8 +27,6 @@ const VALID_VERDICTS = new Set<string>(['CONTINUE', 'REFINE_NEXT_SLICE', 'REMEDI
 const VALID_STATUSES = new Set<string>(['VERIFIED_100', 'PARTIAL', 'MISSING', 'DRIFTED']);
 const EVIDENCE_REF_RE = /^(.+):(\d+)$/;
 const getHostMem = (s: BerrycodeRuntimeState): HostGateMem => { let m = HOST_MEM.get(s); if (!m) { m = { attestedIds: new Map(), lastGapSigs: new Map() }; HOST_MEM.set(s, m); s.onRunCleared((id) => { m!.attestedIds.delete(id); m!.lastGapSigs.delete(id); }); } return m; };
-const asRec = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {});
-const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const logAssess = (store: SqliteStateStore, runId: string, payload: Record<string, unknown>): void => { store.runInShortTx((tx) => { tx.appendEvent(runId, 'assessment', JSON.stringify(payload)); }); };
 const parseStructured = (raw: unknown): Record<string, unknown> => {
   if (typeof raw === 'string') { try { return asRec(JSON.parse(raw)); } catch { return { summary: raw }; } }

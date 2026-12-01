@@ -5,7 +5,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { capsuleBytes, normalizePosixPath, sha256Hex, truncateUtf8, type ContextPrewarmerPort, type LedgerNote, type PrewarmContextPack, type PrewarmInput } from '@berrycode/core';
-import { execHardenedGit } from './git-workspace.js';
+import { execHardenedGit, realInside, realpathOf as realRootOf } from './git-workspace.js';
 import type { SqliteStateStore } from './sqlite-store.js';
 export const REUSE_CATALOG_MAX_BYTES = 1200;
 export const PREWARM_PACK_MAX_BYTES = 2200;
@@ -17,8 +17,6 @@ const INACTIVE_STATUSES = new Set(['superseded', 'historical', 'archived', 'reti
 const STOP_WORDS = new Set(['src', 'lib', 'dist', 'index', 'main', 'packages', 'pkg', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'md']);
 const cleanWs = (s: string): string => s.replace(/\s+/g, ' ').trim();
 const safeRead = (abs: string): string | null => { try { const st = fs.statSync(abs); return st.isFile() && st.size <= 512 * 1024 ? fs.readFileSync(abs, 'utf8') : null; } catch { return null; } };
-const realRootOf = (root: string): string => { try { return fs.realpathSync(path.resolve(root)); } catch { return path.resolve(root); } };
-const realInside = (rr: string, target: string): string | null => { try { const r = fs.realpathSync(target); return r === rr || r.startsWith(`${rr}${path.sep}`) ? r : null; } catch { return null; } };
 const toRepoRel = (root: string, raw: string): string | null => {
   const rr = realRootOf(root), abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(rr, raw), real = realInside(rr, abs);
   if (real) return normalizePosixPath(path.relative(rr, real)); try { fs.lstatSync(abs); return null; } catch { /* not on disk */ }

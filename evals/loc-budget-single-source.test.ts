@@ -23,14 +23,20 @@ interface HardcodedCeilingPattern {
   readonly pattern: RegExp;
 }
 
+/**
+ * A 7xxx ceiling may be spelled `7450`, `7_450` or `7,450` (one separator per
+ * digit group). Spell it once so both literal shapes stay in lockstep.
+ */
+const CEILING_DIGITS = String.raw`7(?:[,_]?[0-9]){3}`;
+
 const HARDCODED_CEILING_PATTERNS: readonly HardcodedCeilingPattern[] = [
   {
     name: 'toBeLessThanOrEqual(<7xxx literal>)',
-    pattern: /toBeLessThanOrEqual\(\s*7[0-9]{3}\s*\)/,
+    pattern: new RegExp(String.raw`toBeLessThanOrEqual\(\s*${CEILING_DIGITS}\s*\)`),
   },
   {
-    name: '<= 7xxx / <= 7,xxx comparison',
-    pattern: /<= *7,?[0-9]{3}\b/,
+    name: '<= 7xxx / <= 7,xxx / <= 7_xxx comparison',
+    pattern: new RegExp(String.raw`<= *${CEILING_DIGITS}\b`),
   },
   {
     name: 'LOC wording before "hard cap 7," / "hard redline 7,"',
@@ -56,6 +62,74 @@ function collectTextFiles(absDir: string): string[] {
   return results.sort();
 }
 
+/**
+ * Blank string/template/comment bytes while preserving offsets and newlines.
+ * The const-provenance pass must see code only: another gate's string fixture
+ * (`'const BUDGET_LIMIT_MS = 1200; expect(x).toBeLessThanOrEqual(...)'`) is not
+ * a real hardcoded ceiling. Prose patterns above still scan raw text on purpose.
+ */
+function maskStringsAndComments(source: string): string {
+  const chars = source.split('');
+  const blank = (from: number, to: number): void => {
+    for (let i = from; i < to; i += 1) {
+      const ch = chars[i];
+      if (ch !== '\n' && ch !== '\r') chars[i] = ' ';
+    }
+  };
+  let i = 0;
+  while (i < source.length) {
+    const ch = source.charAt(i);
+    const next = source.charAt(i + 1);
+    if (ch === '/' && next === '/') {
+      let j = i;
+      while (j < source.length && source.charAt(j) !== '\n') j += 1;
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      let j = i + 2;
+      while (j < source.length && !(source.charAt(j) === '*' && source.charAt(j + 1) === '/')) j += 1;
+      j = Math.min(source.length, j + 2);
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      let j = i + 1;
+      while (j < source.length) {
+        if (source.charAt(j) === '\\') {
+          j += 2;
+          continue;
+        }
+        if (source.charAt(j) === ch) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    i += 1;
+  }
+  return chars.join('');
+}
+
+const NUMERIC_LITERAL = String.raw`[+-]?(?:\d[\d_]*(?:\.\d+)?|\.\d+)`;
+
+/** Local constants that name a LOC ceiling, whatever the separator spelling. */
+const LOCAL_CEILING_CONST_RE = new RegExp(
+  String.raw`\bconst\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*(${NUMERIC_LITERAL})\s*;`,
+  'g',
+);
+const CEILING_NAME_RE = /(?:LOC|CEIL|CEILING|CAP|LIMIT)/i;
+
+/** `x <= CEILING` / `toBeLessThanOrEqual(CEILING)` for a locally-declared ceiling. */
+const ceilingUseRe = (name: string): RegExp =>
+  new RegExp(String.raw`(?:<=|toBeLessThanOrEqual\s*\(\s*)${name.replace(/\$/g, '\\$')}\b`);
+
 describe('LOC budget single source (Curia rule 1)', () => {
   it('no eval/example hardcodes a core-LOC ceiling comparison', () => {
     const violations: string[] = [];
@@ -65,7 +139,8 @@ describe('LOC budget single source (Curia rule 1)', () => {
         const rel = relative(REPO_ROOT, absFile);
         if (ALLOWED_SOURCES.has(rel)) continue;
 
-        const lines = readFileSync(absFile, 'utf8').split(/\r?\n/);
+        const text = readFileSync(absFile, 'utf8');
+        const lines = text.split(/\r?\n/);
         lines.forEach((line, index) => {
           for (const { name, pattern } of HARDCODED_CEILING_PATTERNS) {
             if (pattern.test(line)) {
@@ -73,6 +148,24 @@ describe('LOC budget single source (Curia rule 1)', () => {
             }
           }
         });
+
+        // A ceiling hoisted into a local constant escapes the literal patterns; resolve
+        // one hop of numeric-const provenance so `const X_LIMIT = 7450` is still caught.
+        // Code only: string fixtures that quote such a line are not real ceilings.
+        const code = maskStringsAndComments(text);
+        const codeLines = code.split(/\r?\n/);
+        const localCeilings: string[] = [];
+        for (const match of code.matchAll(LOCAL_CEILING_CONST_RE)) {
+          if (CEILING_NAME_RE.test(match[1]!)) localCeilings.push(match[1]!);
+        }
+        for (const name of [...new Set(localCeilings)]) {
+          const use = ceilingUseRe(name);
+          codeLines.forEach((line, index) => {
+            if (use.test(line)) {
+              violations.push(`${rel}:${index + 1}: <= local ceiling constant ${name} -> ${lines[index]?.trim() ?? ''}`);
+            }
+          });
+        }
       }
     }
 

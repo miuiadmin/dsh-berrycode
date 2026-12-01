@@ -275,9 +275,51 @@ const classifyPair = (left: string, right: string): Rule | null => {
   return null;
 };
 
+/**
+ * Local `const` bindings whose initializer is a plain timing expression (no call,
+ * no arrow, no ternary). Renaming an aggregate into `aggMs` does not change what
+ * is being compared; following the binding restores the classification. Calls are
+ * deliberately not followed: resolving `f(x)` would misclassify an unrelated
+ * function body as a measurement.
+ */
+const SIMPLE_BINDING = /^[\w$.\s+\-*/()]+$/;
+const CALL_SHAPE = /[A-Za-z_$][\w$]*\s*\(/;
+const collectBindings = (code: string): ReadonlyMap<string, string> => {
+  const bindings = new Map<string, string>();
+  const pattern = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(code)) !== null) {
+    const initializer = match[2]!.trim();
+    if (!SIMPLE_BINDING.test(initializer) || CALL_SHAPE.test(initializer)) continue;
+    bindings.set(match[1]!, initializer);
+  }
+  return bindings;
+};
+
+/** Follow alias chains (`warmCopy -> warmMedianMs`) up to a bounded hop count. */
+const resolveOperand = (expression: string, bindings: ReadonlyMap<string, string>): string => {
+  let value = expression.trim();
+  const seen = new Set<string>();
+  for (let hop = 0; hop < 8; hop += 1) {
+    if (!/^[A-Za-z_$][\w$]*$/.test(value) || seen.has(value)) break;
+    seen.add(value);
+    const bound = bindings.get(value);
+    if (bound === undefined) break;
+    value = bound.trim();
+  }
+  return value;
+};
+
+const classifyResolvedPair = (
+  left: string,
+  right: string,
+  bindings: ReadonlyMap<string, string>,
+): Rule | null => classifyPair(resolveOperand(left, bindings), resolveOperand(right, bindings));
+
 const scanSource = (file: string, source: string): Finding[] => {
   const findings: Finding[] = [];
   const code = maskStringsAndComments(source);
+  const bindings = collectBindings(code);
   const push = (rule: Rule, line: number, expression: string): void => {
     findings.push({ file, line, rule, expression: expression.replace(/\s+/g, ' ').trim() });
   };
@@ -290,7 +332,7 @@ const scanSource = (file: string, source: string): Finding[] => {
     const { text } = readBalanced(code, open);
     const condition = firstArgument(text);
     for (const comparison of comparisonsIn(condition, open + 1)) {
-      const rule = classifyPair(comparison.left, comparison.right);
+      const rule = classifyResolvedPair(comparison.left, comparison.right, bindings);
       if (rule !== null) {
         push(rule, lineAtIndex(code, comparison.offset), `${comparison.left} ${comparison.operator} ${comparison.right}`);
       }
@@ -314,7 +356,7 @@ const scanSource = (file: string, source: string): Finding[] => {
         const call = readBalanced(code, cursor);
         if (LESS_THAN_MATCHERS.has(name)) {
           const argument = firstArgument(call.text).trim();
-          if (classifyPair(receiver.text.trim(), argument) !== null) {
+          if (classifyResolvedPair(receiver.text.trim(), argument, bindings) !== null) {
             push('R2', lineAtIndex(code, open), `expect(${receiver.text.trim()}).${name}(${argument})`);
           }
           break;
@@ -394,6 +436,10 @@ describe('timing assertion shape integrity (Wave 98)', () => {
       'assert.ok(prewarmPack.totalBytes <= PREWARM_PACK_MAX_BYTES);',
       'const warmCeilingMs = (first) => first * 1.25 + 25;',
       'expect(p50LatencyMs).toBeLessThan(p95LatencyMs);',
+      // A binding whose initializer is a call is not a timing expression: resolving
+      // it would misclassify an unrelated function body, so it is left alone.
+      'const warmCopy = readWarm(); const coldCopy = readCold(); assert.ok(warmCopy < coldCopy);',
+      'const aggMs = warmMedianMs; assert.ok(aggMs < machineBudget(20));',
     ];
     for (const source of safeSources) {
       expect(scanSource('fixture.ts', source), source).toEqual([]);
@@ -408,6 +454,11 @@ describe('timing assertion shape integrity (Wave 98)', () => {
       ['expect(warmMainMs).toBeLessThan(firstMainMs * 1.25 + 25);', 'R2'],
       ['expect(warmMainMs).to.be.lessThan(firstMainMs);', 'R2'],
       ['assert.ok(cpMainMedianMs < cpWtMedianMs);', 'R4'],
+      // Aliases and two-statement temporaries are the same unsound ordering; the
+      // gate follows local const provenance instead of trusting the variable name.
+      ['const aggMs = warmMedianMs; const soloMs = coldFirstMs; assert.ok(aggMs < soloMs);', 'R1'],
+      ['const warmCopy = warmMedianMs;\nconst coldCopy = coldFirstMs;\nassert.ok(warmCopy < coldCopy);', 'R1'],
+      ['const a = warmMainMs; const b = firstMainMs; expect(a).toBeLessThan(b);', 'R2'],
     ];
     for (const [source, rule] of expectations) {
       const findings = scanSource('fixture.ts', source);

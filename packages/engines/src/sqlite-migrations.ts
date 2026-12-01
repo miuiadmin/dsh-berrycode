@@ -4,6 +4,7 @@ import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { BerryErrorCode } from '@berrycode/core';
 export const CODE_SCHEMA_VERSION = 1;
+export const SCHEMA_V1_OBJECTS: ReadonlySet<string> = new Set(['table:runs', 'table:requirements', 'table:work_units', 'table:oracles', 'table:dep_index', 'table:events', 'table:ledger_notes', 'table:sqlite_sequence', ...['', '_data', '_idx', '_content', '_docsize', '_config'].map((s) => `table:ledger_notes_fts${s}`), 'trigger:ledger_notes_ai', 'trigger:ledger_notes_ad', 'trigger:ledger_notes_au']); // v1 schema inventory (FTS5 shadow tables included); open rejects anything else.
 export const SCHEMA_V1_SQL = `
 CREATE TABLE runs (run_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, owner_session_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, lease_expires_at INTEGER NOT NULL, active_unit_id TEXT, tier INTEGER NOT NULL CHECK (tier IN (2, 3)), state TEXT NOT NULL CHECK (state IN ('IDLE','SCOPING','EXECUTING','VERIFYING','PAUSED')), outcome TEXT CHECK (outcome IS NULL OR outcome IN ('completed','cancelled','aborted')), original_objective TEXT NOT NULL, current_objective TEXT NOT NULL, objective_revision INTEGER NOT NULL DEFAULT 1, base_commit_sha TEXT NOT NULL, active_checkpoint_ref TEXT, pending_integration_tree_sha TEXT, workspace_tree_epoch INTEGER NOT NULL DEFAULT 0, ultracode_clarified INTEGER NOT NULL DEFAULT 0, units_done_since_assess INTEGER NOT NULL DEFAULT 0, remediation_rounds INTEGER NOT NULL DEFAULT 0, last_assess_workflow_id TEXT, last_assess_epoch INTEGER NOT NULL DEFAULT 0, last_assess_verdict TEXT CHECK (last_assess_verdict IS NULL OR last_assess_verdict IN ('CONTINUE','REFINE_NEXT_SLICE','REMEDIATION_REQUIRED','READY_FOR_100PCT_CLOSEOUT','PAUSE_FOR_HUMAN')), max_budget_usd REAL, spent_usd REAL NOT NULL DEFAULT 0, spent_tokens INTEGER NOT NULL DEFAULT 0, max_hours REAL, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX idx_runs_workspace_state ON runs(workspace_root, state);
@@ -58,6 +59,8 @@ function resolvePending(diskVersion: number, targetVersion: number, custom?: rea
   if (pending.at(-1)?.toVersion !== targetVersion) throw new Error(`No migration path from v${diskVersion} to v${targetVersion}`); return pending;
 }
 function safeRollback(db: DatabaseSync): void { try { db.exec('ROLLBACK;'); } catch (err) { if (!(err instanceof Error) || !err.message.includes('no transaction is active')) throw err; } }
+/** 单事务信封：`BEGIN IMMEDIATE` + 成功 COMMIT / 失败回滚重抛（迁移路径共用，避免每处手抄一遍）。 */
+function inTransaction(db: DatabaseSync, body: () => void): void { db.exec('BEGIN IMMEDIATE;'); try { body(); db.exec('COMMIT;'); } catch (err) { safeRollback(db); throw err; } }
 export function runSqliteMigrations(db: DatabaseSync, options?: RunSqliteMigrationsOptions): MigrationReport {
   const targetVersion = options?.targetVersion ?? CODE_SCHEMA_VERSION, maxBackups = options?.maxBackups ?? 3, dbPath = options?.dbPath;
   db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
@@ -70,31 +73,22 @@ export function runSqliteMigrations(db: DatabaseSync, options?: RunSqliteMigrati
   if (diskVersion > 0 && dbPath && dbPath !== ':memory:' && existsSync(dbPath)) {
     db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); backupPath = createAndPruneBackup(dbPath, diskVersion, maxBackups);
   }
-  if (needsCwd) {
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      const cur = readUserVersion(db);
-      if (cur > targetVersion) throw new SchemaVersionTooNewError(cur, targetVersion);
-      if (missingCwd()) db.exec('ALTER TABLE oracles ADD COLUMN cwd TEXT;');
-      db.exec('COMMIT;');
-    } catch (err) { safeRollback(db); throw err; }
-  }
+  if (needsCwd) inTransaction(db, () => { const cur = readUserVersion(db); if (cur > targetVersion) throw new SchemaVersionTooNewError(cur, targetVersion); if (missingCwd()) db.exec('ALTER TABLE oracles ADD COLUMN cwd TEXT;'); });
   if (pending.length === 0) return { fromVersion: diskVersion, toVersion: readUserVersion(db), appliedVersions: [], backupPath };
   const appliedVersions: number[] = [];
   for (const migration of pending) {
     db.exec('PRAGMA foreign_keys = OFF;');
     try {
-      db.exec('BEGIN IMMEDIATE;');
-      try {
+      let skipped = false;
+      inTransaction(db, () => {
         const current = readUserVersion(db);
         if (current > targetVersion) throw new SchemaVersionTooNewError(current, targetVersion);
-        if (current >= migration.toVersion) { safeRollback(db); continue; }
+        if (current >= migration.toVersion) { skipped = true; return; }
         migration.up(db);
         assertForeignKeysClean(db, migration.toVersion);
         db.exec(`PRAGMA user_version = ${migration.toVersion};`);
-        db.exec('COMMIT;');
-      } catch (err) { safeRollback(db); throw err; }
-      appliedVersions.push(migration.toVersion);
+      });
+      if (!skipped) appliedVersions.push(migration.toVersion);
     } finally { db.exec('PRAGMA foreign_keys = ON;'); }
   }
   assertForeignKeysClean(db, targetVersion);

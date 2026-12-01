@@ -173,6 +173,10 @@ function realpathNearest(target: string, base = '/'): { readonly resolved: strin
   }
   return { resolved: normalizePosixPath(cur), loop: false }; }
 const realAbs = (p: string): string => { try { return normalizePosixPath(fs.realpathSync(p).replace(/\\/g, '/')); } catch { return realpathNearest(path.isAbsolute(p) ? p : `${process.cwd()}/${p}`).resolved; } };
+export const realpathOf = (p: string): string => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+export const realInside = (root: string, target: string): string | null => { try { const r = fs.realpathSync(target); return r === root || r.startsWith(`${root}${path.sep}`) ? r : null; } catch { return null; } };
+export const toPosixPath = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
+export const toRepoRel = (root: string, raw: string): string => normalizePosixPath(path.relative(root, path.resolve(root, raw)));
 /** 逐段解析 realpath 校验仓内边界（含 `<symlink>/..` 与悬空 symlink 逃逸），并探测嵌套子模块/.git。 */
 export function resolveSafePath(repoRoot: string, targetPath: string): SafePathResolution {
   const realRoot = realAbs(repoRoot), { resolved: resolvedPath, loop } = realpathNearest(targetPath, realRoot);
@@ -508,7 +512,6 @@ async function listDirtyInternal(repoRoot: string): Promise<{ readonly dirty: re
   return { dirty: out, gitlinks: new Set(gitlinks.keys()), indexEntries, renames, ignoredTruncated: ignoredWalk.truncated, heavyDirs };
 }
 export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPathEntry[]> { return (await listDirtyInternal(repoRoot)).dirty; }
-const toRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
 export class GitWorkspaceEngine implements WorkspaceGitPort {
   private readonly homeDir: string; private readonly dshHome: string; private readonly maxMirrorBytes: number;
   private readonly dispatchLockMaxWaitMs: number; private readonly dispatchLockStaleMs: number;
@@ -532,11 +535,11 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
   async capturePreDispatchSnapshot(repoRoot: string, protectedPaths: readonly string[]): Promise<PreDispatchSnapshot> {
     const realRoot = realAbs(repoRoot), cp = await verifyGitControlPlane(realRoot); if (!cp.ok) throw new Error(`Git control plane invalid: ${cp.detail}`);
     const protectedStates = new Map<string, FileSnap>(), dirty = new Map<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>();
-    for (const raw of protectedPaths) { const rel = toRel(realRoot, raw); protectedStates.set(rel, this.snapFile(realRoot, rel, false)); }
+    for (const raw of protectedPaths) { const rel = toRepoRel(realRoot, raw); protectedStates.set(rel, this.snapFile(realRoot, rel, false)); }
     const preInfo = await listDirtyInternal(realRoot);
     let ignoredBytes = 0, secBytes = 0, ignoredTruncated = preInfo.ignoredTruncated;
     for (const e of preInfo.dirty) {
-      const rel = toRel(realRoot, e.path);
+      const rel = toRepoRel(realRoot, e.path);
       const securityIgnored = e.status === '!' && SECURITY_IGNORED_RE.test(rel);
       let hashContent = e.status !== '!' || securityIgnored;
       if (hashContent && e.status === '!') { try { const st = fs.lstatSync(path.join(realRoot, rel)); if (!st.isFile()) hashContent = false; else if (securityIgnored) { if (secBytes + st.size > MAX_IGNORED_WALK_BYTES) { hashContent = false; ignoredTruncated = true; } else secBytes += st.size; } else if (ignoredBytes + st.size > MAX_IGNORED_WALK_BYTES) hashContent = false; else ignoredBytes += st.size; } catch { /* absent */ } }
@@ -605,7 +608,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const { dirty: postList, gitlinks: headGitlinks, indexEntries: postIdx, renames: postRenames, ignoredTruncated: postTruncated, heavyDirs: postHeavy } = listed, postDirty = new Map<string, DirtyPathEntry>(), changed = new Set<string>();
     // W87-02：安全敏感忽略文件枚举/哈希超出硬预算（5,000 文件 / 32MB）→ 截断标记失败关闭，绝不无界行走或放行未哈希内容。
     if (mirror.ignoredTruncated || postTruncated) return { ok: false, changedPaths: [], rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: `security-ignored walk truncated (fail-closed): exceeded ${MAX_SECURITY_IGNORED_FILES}-file / ${MAX_IGNORED_WALK_BYTES}-byte budget` };
-    for (const e of postList) { const rel = toRel(realRoot, e.path); if (!postDirty.has(rel) || !e.untracked) postDirty.set(rel, { ...e, path: rel }); }
+    for (const e of postList) { const rel = toRepoRel(realRoot, e.path); if (!postDirty.has(rel) || !e.untracked) postDirty.set(rel, { ...e, path: rel }); }
     for (const [rel, e] of postDirty) {
       const pre = mirror.dirty.get(rel); if (!pre) { changed.add(rel); continue; }
       const cur = this.snapFile(realRoot, rel, false, !pre.snap.skippedTooLarge);
@@ -615,7 +618,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     // P1-6：剪枝目录（node_modules/.cache 等）内的写入此前完全不可见；目录指纹变化即失败关闭（不做破坏性自动回滚）。
     const heavyChanged = [...new Set([...mirror.heavyDirs.keys(), ...postHeavy.keys()])].filter((k) => mirror.heavyDirs.get(k) !== postHeavy.get(k));
     if (heavyChanged.length > 0) return { ok: false, changedPaths: [...changed].sort(), rolledBackPaths: [], controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED', detail: `H1_HEAVY_IGNORED_DIR changed mid-dispatch (fail-closed, no auto-rollback): ${heavyChanged.join(', ')}` };
-    const protectedInodes = new Map<string, string>(), hardlinks: { readonly path: string; readonly nlink: number }[] = [], protectedSet = new Set([...mirror.protectedStates.keys(), ...input.lockedPaths.map((p) => toRel(realRoot, p))]);
+    const protectedInodes = new Map<string, string>(), hardlinks: { readonly path: string; readonly nlink: number }[] = [], protectedSet = new Set([...mirror.protectedStates.keys(), ...input.lockedPaths.map((p) => toRepoRel(realRoot, p))]);
     for (const rel of protectedSet) {
       const pre = mirror.protectedStates.get(rel), cur = this.snapFile(realRoot, rel, false);
       if (cur.existed && cur.isFile) { if (cur.ino) protectedInodes.set(`${cur.dev}:${cur.ino}`, rel); if (cur.nlink !== 1) { hardlinks.push({ path: `${realRoot}/${rel}`, nlink: cur.nlink }); changed.add(rel); } }

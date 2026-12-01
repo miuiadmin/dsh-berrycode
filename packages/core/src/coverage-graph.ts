@@ -127,19 +127,16 @@ export interface InvariantReport {
 
 export const isOracleProvenAndFresh = (o: OracleRecord): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
 
+/** 需求证明的唯一判定源：core 不变量、宿主投影摘要与 CLI 冷读都必须走这里，避免三处各写一份谓词。 */
+export function computeRequirementProof(requirements: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[]): { readonly coverages: readonly RequirementCoverage[]; readonly provenReqs: number; readonly totalReqs: number; readonly staleOracles: number; readonly uncoveredReqIds: readonly string[] } {
+  const coverages = computeRequirementCoverage({ requirements, units, oracles }), done = units.filter((u) => u.status === 'done'), live = oracles.filter(isLiveOracle), uncovered: string[] = [];
+  for (const c of coverages) { const bound = live.filter((o) => o.reqIds.includes(c.reqId)); if (!(c.satisfied && done.some((u) => u.reqIds.includes(c.reqId)) && bound.every(isOracleProvenAndFresh) && (c.pureDocOrConfig || bound.some((o) => BEHAVIORAL_ORACLE_KINDS.includes(o.kind) && isOracleProvenAndFresh(o))))) uncovered.push(c.reqId); }
+  return { coverages, provenReqs: coverages.length - uncovered.length, totalReqs: coverages.length, staleOracles: live.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleProvenAndFresh(o))).length, uncoveredReqIds: uncovered };
+}
+
 export function computeInvariants(snapshot: RunSnapshot): InvariantReport {
-  const coverages = computeRequirementCoverage(snapshot);
-  const doneUnits = snapshot.units.filter((unit) => unit.status === 'done');
   const liveOracles = snapshot.oracles.filter(isLiveOracle);
-  const uncovered: string[] = [];
-  for (const c of coverages) {
-    const hasDoneUnit = doneUnits.some((unit) => unit.reqIds.includes(c.reqId));
-    const boundOracles = liveOracles.filter((oracle) => oracle.reqIds.includes(c.reqId));
-    const hasProvenBehavioral = boundOracles.some((o) => BEHAVIORAL_ORACLE_KINDS.includes(o.kind) && isOracleProvenAndFresh(o),);
-    if (!(c.satisfied && hasDoneUnit && boundOracles.every(isOracleProvenAndFresh) && (c.pureDocOrConfig || hasProvenBehavioral))) {
-      uncovered.push(c.reqId);
-    }
-  }
+  const { coverages, uncoveredReqIds: uncovered } = computeRequirementProof(snapshot.requirements, snapshot.units, snapshot.oracles);
   const activeIds = activeReqIds(snapshot.requirements);
   const auditedIds = new Set(coverages.map((c) => c.reqId));
   const hasDetachedCodeUnit = findDetachedCodeUnits(snapshot.units, auditedIds).length > 0;

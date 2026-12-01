@@ -2,7 +2,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { normalizePosixPath, truncateUtf8, type GitRecoveryPlan, type RecoveryBriefing, type RunState } from '@berrycode/core';
-import { execHardenedGit, listDirtyPaths } from './git-workspace.js';
+import { execHardenedGit, listDirtyPaths, toRepoRel } from './git-workspace.js';
 import { isPidAlive as probePidAlive, OID_RE } from './internal.js';
 export const RECOVERY_BRIEFING_MAX_BYTES = 1536, RING_LOG_HEAD_BYTES = 16 * 1024, RING_LOG_TAIL_BYTES = 64 * 1024, LOG_DIR_MAX_BYTES = 50 * 1024 * 1024;
 export interface CrashRecoveryOptions {
@@ -51,7 +51,6 @@ const resolveGitDir = (repoRoot: string): string | null => {
     if (st.isDirectory()) return dotGit; const m = st.isFile() ? /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8')) : null;
     const t = m?.[1] ? path.resolve(repoRoot, m[1].trim()) : null; return t && fs.existsSync(t) ? t : null; } catch { return null; }
 };
-const toRepoRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
 const hasSymlinkAncestor = (realRoot: string, rel: string): boolean => {
   for (let i = 0, cur = realRoot, parts = rel.split('/'); i < parts.length - 1; i += 1) try { if (fs.lstatSync((cur = path.join(cur, parts[i]!))).isSymbolicLink()) return true; } catch { return false; }
   return false; };

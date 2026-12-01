@@ -140,15 +140,73 @@ const RULE_LABELS: Record<Rule, string> = {
 
 const BARE_NUMBER = /^[+-]?(?:0x[0-9a-f]+|\d[\d_]*(?:\.\d+)?(?:e[+-]?\d+)?|\.\d+)$/i;
 
+/** Strip redundant outer parentheses without touching operator precedence. */
+const stripOuterParens = (text: string): string => {
+  let value = text.trim();
+  while (value.startsWith('(') && value.endsWith(')')) {
+    let depth = 0;
+    let wraps = true;
+    for (let i = 0; i < value.length; i += 1) {
+      const ch = value.charAt(i);
+      if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+      else if (ch === ')' || ch === ']' || ch === '}') {
+        depth -= 1;
+        if (depth === 0 && i < value.length - 1) {
+          wraps = false;
+          break;
+        }
+      }
+    }
+    if (!wraps) break;
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+};
+
+/** Split `cond ? a : b` at top level; returns null when the text is not a ternary. */
+const splitTopLevelTernary = (text: string): readonly [string, string, string] | null => {
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charAt(i);
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+    else if (depth === 0 && ch === '?') {
+      if (text.charAt(i + 1) === '?' || text.charAt(i + 1) === '.') {
+        if (text.charAt(i + 1) === '?') i += 1;
+        continue;
+      }
+      let inner = 0;
+      let nested = 0;
+      for (let j = i + 1; j < text.length; j += 1) {
+        const c = text.charAt(j);
+        if (c === '(' || c === '[' || c === '{') inner += 1;
+        else if (c === ')' || c === ']' || c === '}') inner -= 1;
+        else if (inner === 0 && c === '?') nested += 1;
+        else if (inner === 0 && c === ':') {
+          if (nested === 0) return [text.slice(0, i), text.slice(i + 1, j), text.slice(j + 1).trim()];
+          nested -= 1;
+        }
+      }
+      return null;
+    }
+  }
+  return null;
+};
+
 /**
  * A ceiling is "raw" when it is a literal the compiler folds — `120`, `30_000`,
- * `1.0`, or a literal-only product such as `30 * 1000`. Identifiers are not
- * allowed, so `machineBudget(120)` and `2 * statusMs + 600` are both excluded.
+ * `1.0`, or a literal-only product such as `30 * 1000`. A conditional whose every
+ * arm is raw (`CI ? 3000 : 1500`) is raw too: the gate must not be evadable by
+ * splitting the redline across a ternary. Identifiers are not allowed, so
+ * `machineBudget(120)` and `2 * statusMs + 600` are both excluded.
  * Supporting literal arithmetic closes the obvious evasion of writing the same
  * absolute ceiling as `30 * 1000`; it is documented rather than silent.
  */
 const isRawCeiling = (text: string): boolean => {
-  const value = text.trim();
+  const value = stripOuterParens(text);
+  if (value === '') return false;
+  const ternary = splitTopLevelTernary(value);
+  if (ternary !== null) return isRawCeiling(ternary[1]) && isRawCeiling(ternary[2]);
   if (BARE_NUMBER.test(value)) return true;
   return /^[\s\d_.()+\-*/]+$/.test(value) && /\d/.test(value);
 };
@@ -328,6 +386,86 @@ const comparisonsIn = (code: string): Comparison[] => {
     scanClause(condition.slice(clauseStart), open + 1 + clauseStart);
   }
 
+  // A hard-fail `if` guard (`if (x > 1200) throw ...`, `process.exit(...)`,
+  // `return`) is a real pass/fail redline, not a diagnostic. Both orientations
+  // count: `x > 1200` and `1200 < x` order the same measurement against the same
+  // raw ceiling. Soft diagnostics (push/log/console) stay untouched.
+  const HARD_FAIL = /^\s*(?:throw\b|return\b|process\.exit\s*\()/;
+  const hardFailConsequent = (after: number): boolean => {
+    let cursor = after;
+    while (cursor < code.length && /\s/.test(code.charAt(cursor))) cursor += 1;
+    if (code.charAt(cursor) === '{') return HARD_FAIL.test(readBalanced(code, cursor).text);
+    return HARD_FAIL.test(code.slice(cursor, cursor + 80));
+  };
+  const scanGuardClause = (clause: string, clauseStart: number): void => {
+    let depth = 0;
+    for (let i = 0; i < clause.length; i += 1) {
+      const ch = clause.charAt(i);
+      if (ch === '(' || ch === '[' || ch === '{') {
+        depth += 1;
+        continue;
+      }
+      if (ch === ')' || ch === ']' || ch === '}') {
+        depth -= 1;
+        continue;
+      }
+      if (depth !== 0) continue;
+      const two = clause.slice(i, i + 2);
+      if (two === '==' || two === '!=' || two === '=>') {
+        i += 1;
+        continue;
+      }
+      if (ch === '<' && two === '<<') {
+        i += 1;
+        continue;
+      }
+      const operator = two === '<=' ? '<=' : two === '>=' ? '>=' : ch === '<' ? '<' : ch === '>' ? '>' : null;
+      if (operator === null) continue;
+      const left = clause.slice(0, i).trim();
+      const right = clause.slice(i + operator.length).trim();
+      for (const [measured, ceiling] of [
+        [left, right],
+        [right, left],
+      ] as const) {
+        found.push({
+          measured,
+          ceiling,
+          rendered: `${left} ${operator} ${right}`,
+          offset: clauseStart + i,
+          kind: 'assert',
+        });
+      }
+      return;
+    }
+  };
+  const guardPattern = /\bif\s*\(/g;
+  while ((match = guardPattern.exec(code)) !== null) {
+    const open = code.indexOf('(', match.index);
+    const call = readBalanced(code, open);
+    if (!hardFailConsequent(call.end + 1)) continue;
+    const condition = call.text;
+    let depth = 0;
+    let clauseStart = 0;
+    for (let i = 0; i < condition.length; i += 1) {
+      const ch = condition.charAt(i);
+      if (ch === '(' || ch === '[' || ch === '{') {
+        depth += 1;
+        continue;
+      }
+      if (ch === ')' || ch === ']' || ch === '}') {
+        depth -= 1;
+        continue;
+      }
+      if (depth !== 0) continue;
+      if (condition.startsWith('&&', i) || condition.startsWith('||', i)) {
+        scanGuardClause(condition.slice(clauseStart, i), open + 1 + clauseStart);
+        i += 1;
+        clauseStart = i + 1;
+      }
+    }
+    scanGuardClause(condition.slice(clauseStart), open + 1 + clauseStart);
+  }
+
   const matcherPattern = /\bexpect\s*\(/g;
   while ((match = matcherPattern.exec(code)) !== null) {
     const open = code.indexOf('(', match.index);
@@ -377,7 +515,9 @@ const rawCeilingConstants = (code: string): Map<string, { line: number; value: s
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(code)) !== null) {
     const name = match[1]!;
-    if (!/(?:^|_)MAX_?MS$|MaxMs$/i.test(name)) continue;
+    // The ceiling vocabulary is not just MAX: a FLOOR/LIMIT/CEIL/CAP/BUDGET
+    // millisecond constant is the same raw redline and must not evade L3.
+    if (!/(?:^|_)(?:MAX|LIMIT|FLOOR|CEIL(?:ING)?|CAP|BUDGET)_?MS$|(?:Max|Limit|Floor|Ceil(?:ing)?|Cap|Budget)Ms$/i.test(name)) continue;
     constants.set(name, { line: lineAtIndex(code, match.index), value: match[2]! });
   }
   return constants;
@@ -501,6 +641,16 @@ describe('latency budget integrity (Wave 99b)', () => {
       ['expect(p99Ms).lt(5);', 'L2'],
       ['const SCAN_MAX_MS = 150;\nassert.ok(scanMs < SCAN_MAX_MS);', 'L3'],
       ['const DIRTY_MEDIAN_MAX_MS = 5000;\nexpect(medianDirtyMs).toBeLessThan(DIRTY_MEDIAN_MAX_MS);', 'L3'],
+      // A floor/limit-named constant is the same raw redline as a MAX constant.
+      ['const LATENCY_FLOOR_MS = 1500;\nassert.ok(medianDirtyMs < LATENCY_FLOOR_MS);', 'L3'],
+      ['const BUDGET_LIMIT_MS = 1200;\nexpect(scanMs).toBeLessThanOrEqual(BUDGET_LIMIT_MS);', 'L3'],
+      // Every arm of a conditional ceiling is raw: the redline cannot hide in a ternary.
+      ['assert.ok(medianDirtyMs < (process.env.CI ? 3000 : 1500));', 'L1'],
+      ['expect(scanMs).toBeLessThan(ci ? 900 : 500);', 'L2'],
+      // A hard-fail `if` is a pass/fail redline, in either written direction.
+      ["if (medianDirtyMs > 1200) throw new Error('latency redline');", 'L1'],
+      ['if (1200 < scanMs) process.exit(1);', 'L1'],
+      ['if (scanMs >= 900) { throw new Error(`slow`); }', 'L1'],
       // Same redline written backwards, and a ceiling spelled as literal arithmetic:
       // both must still be caught, otherwise the gate is one rewrite away from blind.
       ['assert.ok(120 > scanMainMs);', 'L1'],
@@ -533,6 +683,9 @@ describe('latency budget integrity (Wave 99b)', () => {
       // Raw baseline constant, but the value reaching the guard is budget-wrapped.
       'const SCAN_INDEX_CLEAN_MAX_MS = 150;\nconst scanBudgetMs = machineBudget(SCAN_INDEX_CLEAN_MAX_MS);\nassert.ok(cpMedianMs < scanBudgetMs);',
       'const RAW_MAX_MS = 150;\nassert.ok(scanMs < machineBudget(RAW_MAX_MS));',
+      'const LATENCY_FLOOR_MS = 1500;\nassert.ok(medianDirtyMs < machineBudget(LATENCY_FLOOR_MS));',
+      // A ternary is only raw when BOTH arms are raw; a budget-wrapped arm is adaptive.
+      'assert.ok(medianDirtyMs < (process.env.CI ? machineBudget(3000) : 1500));',
       // Counts and byte caps: cardinalities do not scale with machine speed.
       'expect(snap.dirtyPaths.filter((p) => p.startsWith(`vendor/`)).length).toBeLessThanOrEqual(5_000);',
       'expect(scanBytes).toBeLessThanOrEqual(260);',

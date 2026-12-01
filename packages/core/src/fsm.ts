@@ -56,6 +56,8 @@ function pauseJustified(snapshot: RunSnapshot, reason: PauseReason): string | nu
 }
 
 function transitionGuarded(snapshot: RunSnapshot, event: RunEvent): TransitionResult {
+  // 三条暂停边共用同一前置判据（宿主自报原因须被确定性证据支持）与同一落地动作，只差源状态。
+  const pauseTo = (from: RunState, reason: PauseReason): TransitionResult => { const unjust = pauseJustified(snapshot, reason); return unjust ? reject('GUARD_BLOCKED', unjust) : accept(event, from, 'PAUSED', null); };
   switch (event.type) {
     case 'start_run': {
       if (snapshot.tier !== 2 && snapshot.tier !== 3) {
@@ -69,11 +71,7 @@ function transitionGuarded(snapshot: RunSnapshot, event: RunEvent): TransitionRe
       }
       return accept(event, 'SCOPING', 'IDLE', 'cancelled');
     }
-    case 'pause_scoping': {
-      const unjust = pauseJustified(snapshot, event.reason);
-      if (unjust) return reject('GUARD_BLOCKED', unjust);
-      return accept(event, 'SCOPING', 'PAUSED', null);
-    }
+    case 'pause_scoping': return pauseTo('SCOPING', event.reason);
     case 'plan_locked': {
       const gaps = lockPlanGaps(snapshot);
       if (gaps.length > 0) {
@@ -105,11 +103,7 @@ function transitionGuarded(snapshot: RunSnapshot, event: RunEvent): TransitionRe
       }
       return accept(event, 'EXECUTING', 'VERIFYING', null);
     }
-    case 'pause_or_stop': {
-      const unjust = pauseJustified(snapshot, event.reason);
-      if (unjust) return reject('GUARD_BLOCKED', unjust);
-      return accept(event, 'EXECUTING', 'PAUSED', null);
-    }
+    case 'pause_or_stop': return pauseTo('EXECUTING', event.reason);
     case 'retry_or_advance': {
       const active = snapshot.units.find((unit) => unit.unitId === snapshot.activeUnitId);
       if (event.mode === 'advance') {
@@ -136,11 +130,7 @@ function transitionGuarded(snapshot: RunSnapshot, event: RunEvent): TransitionRe
       }
       return accept(event, 'VERIFYING', 'SCOPING', null);
     }
-    case 'breaker_or_redline': {
-      const unjust = pauseJustified(snapshot, event.reason);
-      if (unjust) return reject('GUARD_BLOCKED', unjust);
-      return accept(event, 'VERIFYING', 'PAUSED', null);
-    }
+    case 'breaker_or_redline': return pauseTo('VERIFYING', event.reason);
     case 'all_invariants_closed': {
       const invariants = computeInvariants(snapshot);
       if (!invariants.allClosed) {

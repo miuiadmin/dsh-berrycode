@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { computeRequirementCoverage, isOracleProvenAndFresh, transitionRun, type BerryErrorCode, type PauseReason, type RunEvent, type RunRecord, type RunState, type TransitionResult } from '@berrycode/core';
+import { computeRequirementProof, transitionRun, type BerryErrorCode, type PauseReason, type RunEvent, type RunRecord, type RunState, type TransitionResult } from '@berrycode/core';
 import { canonWs, ControlPlaneTamperedError, execHardenedGit, GitWorkspaceEngine, listDirtyPaths, resolveExternalDbPath, runBerrySelftest, RunLockedError, SqliteStateStore } from '@berrycode/engines';
 import { disposeDsh, type DshAgent, type DshCommandsService, type DshContext, type DshPluginConfig } from './dsh-types.js';
 import { buildRunSnapshot, type BerrycodeRuntimeState, type BerrycodeServiceImpl } from './service.js';
@@ -98,9 +98,7 @@ function applyFsmTransition(store: SqliteStateStore, runId: string, ev: RunEvent
 const isPidDead = (p: number): boolean => { if (!Number.isSafeInteger(p) || p <= 0) return true; try { process.kill(p, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'EPERM'; } };
 function computeColdCoverage(store: SqliteStateStore, runId: string) {
   const snap = store.runInShortTx((tx) => ({ requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId) }));
-  const covs = computeRequirementCoverage(snap), done = snap.units.filter((u) => u.status === 'done'), live = snap.oracles.filter((o) => o.proofStatus !== 'retired');
-  const provenReqs = covs.filter((c) => { const b = live.filter((o) => o.reqIds.includes(c.reqId)); return c.satisfied && done.some((u) => u.reqIds.includes(c.reqId)) && b.every(isOracleProvenAndFresh) && (c.pureDocOrConfig || b.some((o) => (o.kind === 'unit' || o.kind === 'integration') && isOracleProvenAndFresh(o))); }).length;
-  return { provenReqs, totalReqs: covs.length, staleOracles: live.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleProvenAndFresh(o))).length };
+  return computeRequirementProof(snap.requirements, snap.units, snap.oracles);
 }
 function readLatestRun(store: SqliteStateStore, ws: string): RunRecord | null {
   if (!store.dbPath || store.dbPath === ':memory:') return null; let ro: DatabaseSync | undefined; const c = canonWs(ws);

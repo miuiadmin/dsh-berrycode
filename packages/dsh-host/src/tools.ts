@@ -16,7 +16,7 @@ import {
 import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-post-exec.js';
 import { clearRunGapSignature, isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshToolDefinition, type DshToolExecution, type DshToolResult } from './dsh-types.js';
-import { buildRunSnapshot, type BerrycodeRuntimeState, type BerrycodeServiceImpl, type SessionRunBinding } from './service.js';
+import { asRec, asStr, buildRunSnapshot, type BerrycodeRuntimeState, type BerrycodeServiceImpl, type SessionRunBinding } from './service.js';
 import { executeBerryCommand } from './commands.js';
 export interface ToolHostHooks {
   readonly runPreflightWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<{ readonly ok?: boolean; readonly workflowId: string; readonly blockingQuestions?: readonly unknown[]; readonly codebaseSummary?: string; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
@@ -38,9 +38,7 @@ interface HostMem { readonly oracleMeta: Map<string, OracleMeta>; readonly sketc
 const RECALL_CAP = 1536;
 const SYNTAX_ERR_RE = /\b(?:SyntaxError|IndentationError|TS\d{4}|Cannot find module)\b/i;
 const TEST_FILE_ARG_RE = /\.(?:[cm]?[jt]sx?|py|go|rs)$/i;
-const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const asArr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String).filter(Boolean) : []);
-const asRec = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {});
 const okRes = (d: Record<string, unknown>): DshToolResult => ({ isError: false, content: JSON.stringify({ ok: true, ...d }) });
 const errRes = (code: BerryErrorCode, detail: string, extra?: Record<string, unknown>): DshToolResult => ({ isError: true, content: JSON.stringify({ ok: false, code, detail, ...(extra ?? {}) }) });
 const mergeBy = <T>(a: readonly T[], b: readonly T[], k: (x: T) => string): T[] => { const m = new Map<string, T>(); for (const x of a) m.set(k(x), x); for (const x of b) m.set(k(x), x); return [...m.values()]; };
