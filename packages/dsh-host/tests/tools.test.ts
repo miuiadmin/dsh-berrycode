@@ -808,6 +808,57 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     expect(seenInput!.hashes).toContain('tests/calc.test.mjs');
   });
 
+  it('W106: candidate tree digest is recomputed per oracle, so build artifacts written by an earlier oracle cannot fail the next one', async () => {
+    // 真实缺陷（两轮公开 CI 红）：submit_unit 曾在 oracle 循环外只算一次摘要，而 cargo/go 会写 target/ 等构建产物，
+    // 于是同一 submit 里后续 oracle 全部被判 WORKSPACE_MUTATED_DURING_VERIFY。此用例回退修复即红。
+    const repoRoot = makeTempDir('berry-w106-digest-');
+    const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'Test']);
+    git(['config', 'user.email', 'test@local']);
+    mkdirSync(join(repoRoot, 'src'), { recursive: true });
+    mkdirSync(join(repoRoot, 'tests'), { recursive: true });
+    writeFileSync(join(repoRoot, '.gitignore'), 'target/\n');
+    writeFileSync(join(repoRoot, 'src', 'app.mjs'), 'export const app = 1;\n');
+    writeFileSync(join(repoRoot, 'tests', 'app.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { app } from '../src/app.mjs';\ntest('app', () => assert.equal(app, 2));\n");
+    git(['add', '-A']);
+    git(['commit', '-m', 'init']);
+    const h = setupHarness({ tier: 2, workspaceRoot: repoRoot, hooks: { runAnalyzers: false } });
+    const lock = await h.call('berry_plan', {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'App' }],
+      units: [{ unitId: 'U-1', kind: 'task', seq: 1, title: 'App', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/app.mjs'] }],
+      oracles: [
+        { oracleId: 'O-RS', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'tests/app.test.mjs'], lockedTestPaths: ['tests/app.test.mjs'], timeoutTier: 'fast_30s' },
+        { oracleId: 'O-JS', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'tests/app.test.mjs'], lockedTestPaths: ['tests/app.test.mjs'], timeoutTier: 'fast_30s' },
+      ],
+    });
+    expect(lock.isError).toBe(false);
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    writeFileSync(join(repoRoot, 'src', 'app.mjs'), 'export const app = 2; // W106\n');
+    const digests: string[] = [];
+    const dispose = h.service.registerVerifier({
+      id: 'w106-digest',
+      verify: async (input) => {
+        digests.push(input.candidateTreeDigest);
+        if (digests.length === 1) {
+          // 第一个 oracle 像 cargo/go 那样写构建产物（被 .gitignore 覆盖）
+          mkdirSync(join(repoRoot, 'target'), { recursive: true });
+          writeFileSync(join(repoRoot, 'target', 'artifact.bin'), 'build-output');
+        }
+        return passReceipt(input.oracleId, ['src/app.mjs']);
+      },
+    });
+    const res = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
+    dispose();
+    expect(res.isError).toBe(false);
+    expect(digests).toHaveLength(2);
+    expect(digests[0]).toMatch(/^[0-9a-f]{64}$/);
+    expect(digests[1]).toMatch(/^[0-9a-f]{64}$/);
+    // 关键断言：第二个 oracle 拿到的是「产物出现之后」重算的摘要，而不是 submit 起点的陈旧值。
+    expect(digests[1]).not.toBe(digests[0]);
+  });
+
   it('R2-01: ignores caller diffText in Git repos and scans untracked non-ignored files with runDiffGuard', async () => {
     const repoRoot = makeTempDir('berry-r201-');
     const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
