@@ -60,8 +60,10 @@ export function pauseRunInStore(state: BerrycodeRuntimeState, store: SqliteState
     if (reason === 'CONTROL_PLANE_TAMPERED') state.pauseReasons.set(runId, reason);
     // CONTROL_PLANE_TAMPERED 是已证实的篡改（哨兵失配/事务异常）：库里被伪造成 IDLE 也必须落 PAUSED 才是 fail-closed；
     // 其他迟到的暂停请求仍不得覆写已关闭（IDLE）run 的终态（W97 F9/F12）。
-    const closedGuard = reason === 'CONTROL_PLANE_TAMPERED' ? '' : " AND state!='IDLE'";
-    if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); const changes = Number(db.prepare(`UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=?${closedGuard}`).run(Date.now(), runId).changes); if (changes === 0) return false; } catch { return false; } finally { db?.close(); } state.pauseReasons.set(runId, reason); return true; }
+    const closedGuard = reason === 'CONTROL_PLANE_TAMPERED' ? '' : " AND state!='IDLE'", owner = store.ownerSessionOf(runId);
+    // F-03：兜底写也必须带所有权断言——租约过期后被别的会话合法接管的 Run 不得被陈旧宿主强制 PAUSED。
+    if (!owner) return false;
+    if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); const changes = Number(db.prepare(`UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=? AND owner_session_id=?${closedGuard}`).run(Date.now(), runId, owner).changes); if (changes === 0) return false; } catch { return false; } finally { db?.close(); } state.pauseReasons.set(runId, reason); return true; }
     return false;
   }
   if (transitioned || alreadyPaused) state.pauseReasons.set(runId, reason);

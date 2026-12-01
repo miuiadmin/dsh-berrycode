@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { computeEventHash, GENESIS_HASH, type AmendmentReconcileInput, type AmendmentReconcileResult, type AssessVerdict, type BerryErrorCode, type IntegritySentinelResult, type LedgerNote, type LedgerNoteKind, type OracleKind, type OracleProofStatus, type OracleRecord, type ReqKind, type ReqStatus, type RequirementRecord, type RunOutcome, type RunRecord, type RunState, type RunTier, type StateStorePort, type StateTx, type TimeoutTier, type UnitKind, type UnitStatus, type WorkUnitRecord } from '@berrycode/core';
 import { isPidAlive } from './internal.js';
-import { CODE_SCHEMA_VERSION, runSqliteMigrations, SchemaVersionTooNewError } from './sqlite-migrations.js';
+import { CODE_SCHEMA_VERSION, readUserVersion, runSqliteMigrations, SchemaNeedsMigrationError, SchemaVersionTooNewError } from './sqlite-migrations.js';
 export interface ExternalDbPath { readonly dir: string; readonly dbPath: string; readonly repoHash: string; }
 export interface DepIndexEntry { readonly repoPath: string; readonly fileSha256: string; }
 export interface SqliteStateStoreOptions { readonly dbPath?: string; readonly gitCommonDir?: string; readonly dshHome?: string; readonly workspaceRoot?: string; readonly readOnly?: boolean; readonly migrate?: boolean; readonly isPidAlive?: (pid: number) => boolean; readonly now?: () => number; }
@@ -22,8 +22,13 @@ export class ControlPlaneTamperedError extends Error {
 export class RunLockedError extends Error {
   readonly code: Extract<BerryErrorCode, 'RUN_LOCKED_BY_OTHER_SESSION'> = 'RUN_LOCKED_BY_OTHER_SESSION'; override readonly name = 'RunLockedError'; readonly activeRunId: string; readonly ownerSessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number;
   constructor(run: RunRecord) { super(`Workspace locked by session ${run.ownerSessionId} (pid=${run.ownerPid}, run=${run.runId})`); this.activeRunId = run.runId; this.ownerSessionId = run.ownerSessionId; this.ownerPid = run.ownerPid; this.leaseExpiresAt = run.leaseExpiresAt; } }
-interface SentinelTriple { readonly ino: number; readonly dataVersion: number; readonly criticalTableSha256: string; }
+export class ReadOnlyStoreWriteError extends Error {
+  readonly code: Extract<BerryErrorCode, 'READ_ONLY_STORE_WRITE'> = 'READ_ONLY_STORE_WRITE'; override readonly name = 'ReadOnlyStoreWriteError'; constructor(detail: string) { super(`Read-only state store cannot write (${detail}; readonly); run from the host or run \`berry migrate\``); }
+}
+interface SentinelTriple { readonly ino: number; readonly dataVersion: number; readonly criticalTableSha256: string; readonly byOwner: boolean; readonly runHashes: Readonly<Record<string, string>>; readonly ledgerHashes: Readonly<Record<string, string>>; readonly sqliteSequence: number; readonly eventSeqSkew: number; }
 type Row = Record<string, unknown>;
+const sha256of = (value: unknown): string => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
+const assertSchemaCurrent = (db: DatabaseSync): void => { const uv = readUserVersion(db); if (uv > CODE_SCHEMA_VERSION) throw new SchemaVersionTooNewError(uv, CODE_SCHEMA_VERSION); if (uv < CODE_SCHEMA_VERSION) throw new SchemaNeedsMigrationError(uv, CODE_SCHEMA_VERSION); };
 const PATCH_KEYS = new Set<string>(['activeUnitId', 'state', 'outcome', 'currentObjective', 'objectiveRevision', 'activeCheckpointRef', 'pendingIntegrationTreeSha', 'workspaceTreeEpoch', 'ultracodeClarified', 'unitsDoneSinceAssess', 'remediationRounds', 'lastAssessWorkflowId', 'lastAssessEpoch', 'lastAssessVerdict', 'maxBudgetUsd', 'spentUsd', 'spentTokens', 'maxHours', 'leaseExpiresAt']);
 const REQ_COLS = ['req_id', 'run_id', 'kind', 'statement', 'revision_introduced', 'forbidden_globs_json', 'status', 'superseded_by', 'created_at'] as const;
 const UNIT_COLS = ['unit_id', 'run_id', 'parent_id', 'kind', 'seq', 'wave', 'is_sketch', 'title', 'scope_summary', 'req_ids_json', 'depends_on_json', 'allowed_write_globs_json', 'revision_bound', 'retry_rung', 'last_failure_sig', 'last_blocking_count', 'status', 'commit_sha', 'updated_at'] as const;
@@ -49,7 +54,7 @@ const mapUnitRow = (r: Row): WorkUnitRecord => ({ unitId: String(r.unit_id), par
 const mapOracleRow = (r: Row): OracleRecord => ({ oracleId: String(r.oracle_id), reqIds: parseArr(r.req_ids_json), kind: String(r.kind) as OracleKind, argv: parseArr(r.argv_json), proofStatus: String(r.proof_status) as OracleProofStatus, dirtyEpoch: Number(r.dirty_epoch), provenEpoch: optNum(r.proven_epoch), lastExitCode: optNum(r.last_exit_code) });
 const mapNoteRow = (r: Row): LedgerNote => ({ noteId: String(r.note_id), kind: String(r.kind) as LedgerNoteKind, scopePath: String(r.scope_path), title: String(r.title), summary: String(r.summary), ceiling: optStr(r.ceiling), dueAt: optNum(r.due_at), maxFileLoc: optNum(r.max_file_loc), upgradePlan: optStr(r.upgrade_plan), status: String(r.status) as LedgerNote['status'] });
 export class SqliteStateStore implements StateStorePort {
-  readonly dbPath: string; readonly #db: DatabaseSync; readonly #isPidAlive: (pid: number) => boolean; readonly #now: () => number; readonly #readOnly: boolean; readonly #workspaces: Set<string>; readonly #owners = new Map<string, string>(); #sentinel: SentinelTriple; #inTx = false;
+  readonly dbPath: string; readonly #db: DatabaseSync; readonly #isPidAlive: (pid: number) => boolean; readonly #now: () => number; readonly #readOnly: boolean; readonly #workspaces: Set<string>; readonly #owners = new Map<string, string>(); #byOwner = false; #sentinel: SentinelTriple; #inTx = false;
   private constructor(db: DatabaseSync, dbPath: string, isPidAlive: (pid: number) => boolean, now: () => number, readOnly = false, workspaceRoot?: string) {
     this.#db = db; this.dbPath = dbPath; this.#isPidAlive = isPidAlive; this.#now = now; this.#readOnly = readOnly;
     this.#workspaces = new Set(workspaceRoot ? this.#expandWs(workspaceRoot) : []); this.#sentinel = this.#captureSentinel();
@@ -64,43 +69,57 @@ export class SqliteStateStore implements StateStorePort {
     const launch = (db: DatabaseSync, readOnly: boolean, setup: () => void): SqliteStateStore => { try { setup(); return new SqliteStateStore(db, file, pidAlive, clock, readOnly, options.workspaceRoot); } catch (err) { db.close(); throw err; } };
     if (options.readOnly) {
       const db = new DatabaseSync(file, { readOnly: true });
-      return launch(db, true, () => { db.exec('PRAGMA busy_timeout = 5000;'); const uv = Number((db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined)?.user_version ?? 0); if (uv > CODE_SCHEMA_VERSION) throw new SchemaVersionTooNewError(uv, CODE_SCHEMA_VERSION); db.exec('BEGIN;'); });
+      return launch(db, true, () => { db.exec('PRAGMA busy_timeout = 5000;'); assertSchemaCurrent(db); db.exec('BEGIN;'); });
     }
     if (dir !== null) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
     const db = new DatabaseSync(file);
-    if (options.migrate === false) return launch(db, false, () => { db.exec('PRAGMA busy_timeout = 5000;'); const uv = Number((db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined)?.user_version ?? 0); if (uv > CODE_SCHEMA_VERSION) throw new SchemaVersionTooNewError(uv, CODE_SCHEMA_VERSION); });
+    if (options.migrate === false) return launch(db, false, () => { db.exec('PRAGMA busy_timeout = 5000;'); assertSchemaCurrent(db); });
     return launch(db, false, () => { runSqliteMigrations(db, { dbPath: file }); if (dir !== null) { chmodSync(dir, 0o700); chmodSync(file, 0o600); } });
   }
   #expandWsSet(seeds: Iterable<string>): string[] { const ks = new Set(seeds), cs = new Set([...ks].map(canonWs)); if (ks.size > 0) for (const r of this.#db.prepare('SELECT DISTINCT workspace_root FROM runs UNION SELECT DISTINCT workspace_root FROM ledger_notes').all() as { workspace_root?: unknown }[]) { const rw = String(r.workspace_root ?? ''); if (rw && cs.has(canonWs(rw))) ks.add(rw); } return [...ks].sort(); }
   #expandWs(ws: string): string[] { return this.#expandWsSet(wsMatch(ws)); }
-  #trackWs(ws: string): void { if (this.#workspaces.size > 0 && !this.#workspaces.has(ws) && [...this.#workspaces].some((m) => canonWs(m) === ws)) this.#workspaces.add(ws); }
+  #trackWs(ws: string): void { if (!ws) return; for (const k of wsMatch(ws)) if (!this.#workspaces.has(k)) this.#workspaces.add(k); }
   close(): void { if (this.#readOnly) { try { this.#db.exec('ROLLBACK;'); } catch { /* ignore */ } } try { this.#db.close(); } catch { /* already closed */ } }
-  addWorkspaceScope(workspaceRoot: string): void { const ks = this.#workspaces.size > 0 && workspaceRoot ? this.#expandWs(workspaceRoot).filter((k) => !this.#workspaces.has(k)) : []; if (ks.length > 0) { this.verifyBeforeWrite(); for (const k of ks) this.#workspaces.add(k); this.#sentinel = this.#captureSentinel(); } }
-
+  addWorkspaceScope(workspaceRoot: string): void { if (!workspaceRoot) return; const ks = wsMatch(workspaceRoot).filter((k) => !this.#workspaces.has(k)); if (ks.length === 0) return; this.verifyBeforeWrite(); for (const k of ks) this.#workspaces.add(k); this.#sentinel = this.#captureSentinel(); }
+  /** 显式放弃 Run 所有权（Run 关闭/会话清除）：从哨兵投影中移除，不再把该 Run 的后续变化当作篡改。 */
+  releaseRun(runId: string): void { if (this.#owners.delete(runId)) this.#sentinel = this.#captureSentinel(); }
+  /** 该 store 持有的 (runId -> owner session) 能力；未持有返回 null（写者必须失败关闭）。 */
+  ownerSessionOf(runId: string): string | null { return this.#owners.get(runId) ?? null; }
   #touchLease(runId: string): void {
-    const owner = this.#owners.get(runId); if (!owner) return;
-    const now = this.#now();
-    if (Number(this.#db.prepare('UPDATE runs SET lease_expires_at=?,updated_at=? WHERE run_id=? AND owner_session_id=?').run(now + 1_800_000, now, runId, owner).changes) === 0) {
-      const r = this.#db.prepare('SELECT * FROM runs WHERE run_id=?').get(runId) as Row | undefined;
-      if (r) throw new RunLockedError(mapRunRow(r));
-    }
+    if (this.#readOnly) throw new ReadOnlyStoreWriteError(`run-scoped write to ${runId}`);
+    const owner = this.#owners.get(runId), now = this.#now(); if (owner === undefined || Number(this.#db.prepare('UPDATE runs SET lease_expires_at=?,updated_at=? WHERE run_id=? AND owner_session_id=? AND lease_expires_at>?').run(now + 1_800_000, now, runId, owner, now).changes) === 0) { const r = this.#db.prepare('SELECT * FROM runs WHERE run_id=?').get(runId) as Row | undefined; if (!r) throw new Error(`Run not found: ${runId}`); throw new RunLockedError(mapRunRow(r)); }
   }
+  #runScopeHash(runId: string): string { const db = this.#db, by = (table: string, order: string): unknown[] => db.prepare(`SELECT * FROM ${table} WHERE run_id=? ORDER BY ${order}`).all(runId); return sha256of({ run: db.prepare('SELECT * FROM runs WHERE run_id=?').get(runId) ?? null, requirements: by('requirements', 'req_id'), work_units: by('work_units', 'unit_id'), oracles: by('oracles', 'oracle_id'), dep_index: by('dep_index', 'source_kind,source_id,repo_path'), events: db.prepare('SELECT seq,run_id,unit_id,kind,event_hash,payload_json,created_at FROM events WHERE run_id=? ORDER BY seq').all(runId) }); }
+  #ledgerScopeHash(workspaceRoot: string): string { return sha256of(this.#db.prepare('SELECT * FROM ledger_notes WHERE workspace_root=? ORDER BY note_id').all(workspaceRoot)); }
   #captureSentinel(): SentinelTriple {
-    const ws = this.#expandWsSet(this.#workspaces), owned = [...this.#owners.keys()], byOwner = owned.length > 0, phO = owned.map(() => '?').join(','), rsO = `WHERE run_id IN (${phO})`;
-    const qo = (sql: string): unknown[] => (byOwner ? this.#db.prepare(sql).all(...owned) : []), sc = ws.length > 0, ph = ws.map(() => '?').join(','), rs = `WHERE run_id IN (SELECT run_id FROM runs WHERE workspace_root IN (${ph}))`;
-    const q = (sql: string): unknown[] => (sc ? this.#db.prepare(sql).all(...ws) : this.#db.prepare(sql).all());
-    const critical = byOwner
-      ? { runs: qo(`SELECT * FROM runs ${rsO} ORDER BY run_id`), requirements: qo(`SELECT * FROM requirements ${rsO} ORDER BY req_id`), work_units: qo(`SELECT * FROM work_units ${rsO} ORDER BY unit_id`), oracles: qo(`SELECT * FROM oracles ${rsO} ORDER BY oracle_id`), dep_index: qo(`SELECT * FROM dep_index ${rsO} ORDER BY source_kind,source_id,repo_path`), ledger_notes: q(`SELECT * FROM ledger_notes${sc ? ` WHERE workspace_root IN (${ph})` : ''} ORDER BY note_id`), events: qo(`SELECT seq,run_id,unit_id,kind,event_hash,payload_json FROM events ${rsO} ORDER BY seq`) }
-      : { runs: q(`SELECT * FROM runs${sc ? ` WHERE workspace_root IN (${ph})` : ''} ORDER BY run_id`), requirements: q(`SELECT * FROM requirements${sc ? ` ${rs}` : ''} ORDER BY req_id`), work_units: q(`SELECT * FROM work_units${sc ? ` ${rs}` : ''} ORDER BY unit_id`), oracles: q(`SELECT * FROM oracles${sc ? ` ${rs}` : ''} ORDER BY oracle_id`), dep_index: q(`SELECT * FROM dep_index${sc ? ` ${rs}` : ''} ORDER BY source_kind,source_id,repo_path`), ledger_notes: q(`SELECT * FROM ledger_notes${sc ? ` WHERE workspace_root IN (${ph})` : ''} ORDER BY note_id`), events: q(sc ? `SELECT seq,run_id,unit_id,kind,event_hash,payload_json FROM events ${rs} ORDER BY seq` : 'SELECT e.run_id,e.seq,e.event_hash FROM events e INNER JOIN (SELECT run_id,MAX(seq) AS max_seq FROM events GROUP BY run_id) m ON e.run_id=m.run_id AND e.seq=m.max_seq ORDER BY e.run_id') };
-    const ino = this.dbPath === ':memory:' ? 0 : statSync(this.dbPath).ino, dv = this.#db.prepare('PRAGMA data_version').get() as { data_version?: unknown } | undefined; return { ino, dataVersion: Number(dv?.data_version ?? 0), criticalTableSha256: createHash('sha256').update(JSON.stringify(critical)).digest('hex') };
+    const owned = [...this.#owners.keys()], byOwner = this.#byOwner || owned.length > 0, runHashes: Record<string, string> = {}, ledgerHashes: Record<string, string> = {};
+    // 已覆盖：关键表全行、events.created_at、sqlite_sequence+MAX(seq)（单语句，防并发提交跨断）。未覆盖（刻意）：schema/trigger 原文与 ledger_notes_fts 派生内容。
+    const seqRow = this.#db.prepare("SELECT (SELECT seq FROM sqlite_sequence WHERE name='events') AS seq, (SELECT MAX(seq) FROM events) AS m").get() as { seq?: unknown; m?: unknown } | undefined, sqliteSequence = Number(seqRow?.seq ?? 0), eventSeqSkew = sqliteSequence - Number(seqRow?.m ?? 0);
+    let critical: unknown;
+    if (byOwner) {
+      for (const runId of owned) runHashes[runId] = this.#runScopeHash(runId);
+      // 账本作用域只取「本 store 持有 Run 的 workspace」：addWorkspaceScope 不再把兄弟工作树的合法 record_debt 拉进投影。
+      const scopeWs = owned.length > 0 ? (this.#db.prepare(`SELECT DISTINCT workspace_root FROM runs WHERE run_id IN (${owned.map(() => '?').join(',')}) ORDER BY workspace_root`).all(...owned) as { workspace_root?: unknown }[]).map((r) => String(r.workspace_root ?? '')).filter((w) => w.length > 0) : [...this.#workspaces].sort();
+      for (const workspaceRoot of scopeWs) ledgerHashes[workspaceRoot] = this.#ledgerScopeHash(workspaceRoot);
+      critical = { runHashes, ledgerHashes, eventSeqSkew };
+    } else {
+      const ws = this.#expandWsSet(this.#workspaces), sc = ws.length > 0, ph = ws.map(() => '?').join(','), rs = `WHERE run_id IN (SELECT run_id FROM runs WHERE workspace_root IN (${ph}))`, q = (sql: string): unknown[] => (sc ? this.#db.prepare(sql).all(...ws) : this.#db.prepare(sql).all());
+      critical = { runs: q(`SELECT * FROM runs${sc ? ` WHERE workspace_root IN (${ph})` : ''} ORDER BY run_id`), requirements: q(`SELECT * FROM requirements${sc ? ` ${rs}` : ''} ORDER BY req_id`), work_units: q(`SELECT * FROM work_units${sc ? ` ${rs}` : ''} ORDER BY unit_id`), oracles: q(`SELECT * FROM oracles${sc ? ` ${rs}` : ''} ORDER BY oracle_id`), dep_index: q(`SELECT * FROM dep_index${sc ? ` ${rs}` : ''} ORDER BY source_kind,source_id,repo_path`), ledger_notes: q(`SELECT * FROM ledger_notes${sc ? ` WHERE workspace_root IN (${ph})` : ''} ORDER BY note_id`), events: q(sc ? `SELECT seq,run_id,unit_id,kind,event_hash,payload_json,created_at FROM events ${rs} ORDER BY seq` : 'SELECT e.run_id,e.seq,e.event_hash,e.created_at FROM events e INNER JOIN (SELECT run_id,MAX(seq) AS max_seq FROM events GROUP BY run_id) m ON e.run_id=m.run_id AND e.seq=m.max_seq ORDER BY e.run_id'), eventSeqSkew };
+    }
+    const ino = this.dbPath === ':memory:' ? 0 : statSync(this.dbPath).ino, dv = this.#db.prepare('PRAGMA data_version').get() as { data_version?: unknown } | undefined;
+    return { ino, dataVersion: Number(dv?.data_version ?? 0), criticalTableSha256: sha256of(critical), byOwner, runHashes, ledgerHashes, sqliteSequence, eventSeqSkew };
   }
   #evalSentinel(): { readonly ok: true; readonly cur: SentinelTriple } | { readonly ok: false; readonly code: 'CONTROL_PLANE_TAMPERED'; readonly detail: string } {
-    let cur: SentinelTriple;
-    try { cur = this.#captureSentinel(); } catch (err) { return { ok: false, code: 'CONTROL_PLANE_TAMPERED', detail: `Unable to inspect state DB: ${err instanceof Error ? err.message : String(err)}` }; }
-    const diffs: string[] = [], shaChanged = cur.criticalTableSha256 !== this.#sentinel.criticalTableSha256; if (cur.ino !== this.#sentinel.ino) diffs.push(`ino ${this.#sentinel.ino}->${cur.ino}`);
-    if (cur.dataVersion !== this.#sentinel.dataVersion && (this.#workspaces.size === 0 || shaChanged)) diffs.push(`data_version ${this.#sentinel.dataVersion}->${cur.dataVersion}`);
-    if (shaChanged) diffs.push('criticalTableSha256 mismatch');
-    return diffs.length === 0 ? { ok: true, cur } : { ok: false, code: 'CONTROL_PLANE_TAMPERED', detail: `Control-plane tamper detected: ${diffs.join(', ')}` };
+    const fail = (err: unknown) => ({ ok: false as const, code: 'CONTROL_PLANE_TAMPERED' as const, detail: `Unable to inspect state DB: ${err instanceof Error ? err.message : String(err)}` });
+    let cur: SentinelTriple; try { cur = this.#captureSentinel(); } catch (err) { return fail(err); }
+    // 所有权对账：Run 被别的会话合法接管（租约过期/进程死亡）后不再属于本 store，逐 Run 丢弃其哈希而不是把接管误报为篡改。
+    let pruned = false;
+    for (const [runId, sessionId] of [...this.#owners]) { const row = this.#db.prepare('SELECT owner_session_id FROM runs WHERE run_id=?').get(runId) as { owner_session_id?: unknown } | undefined; if (row && String(row.owner_session_id) !== sessionId) { this.#owners.delete(runId); pruned = true; } }
+    if (pruned) { try { cur = this.#captureSentinel(); } catch (err) { return fail(err); } }
+    const ownsProjection = cur.byOwner || this.#sentinel.byOwner, runChanged = Object.entries(cur.runHashes).some(([id, h]) => this.#sentinel.runHashes[id] !== undefined && this.#sentinel.runHashes[id] !== h), ledgerChanged = Object.entries(cur.ledgerHashes).some(([ws, h]) => this.#sentinel.ledgerHashes[ws] !== undefined && this.#sentinel.ledgerHashes[ws] !== h), shaChanged = ownsProjection ? runChanged || ledgerChanged || cur.eventSeqSkew !== this.#sentinel.eventSeqSkew : cur.criticalTableSha256 !== this.#sentinel.criticalTableSha256, scopeEmpty = ownsProjection ? Object.keys(cur.ledgerHashes).length === 0 : this.#workspaces.size === 0;
+    const diffs: string[] = []; if (cur.ino !== this.#sentinel.ino) diffs.push(`ino ${this.#sentinel.ino}->${cur.ino}`); if (cur.dataVersion !== this.#sentinel.dataVersion && (scopeEmpty || shaChanged)) diffs.push(`data_version ${this.#sentinel.dataVersion}->${cur.dataVersion}`); if (shaChanged) diffs.push('criticalTableSha256 mismatch');
+    if (diffs.length > 0) return { ok: false, code: 'CONTROL_PLANE_TAMPERED', detail: `Control-plane tamper detected: ${diffs.join(', ')}` };
+    if (pruned) this.#sentinel = cur; return { ok: true, cur };
   }
   assertIntegritySentinel(): IntegritySentinelResult { const r = this.#evalSentinel(); return r.ok ? { ok: true } : r; }
   get snapshotPinned(): boolean { return this.#readOnly; }
@@ -111,11 +130,7 @@ export class SqliteStateStore implements StateStorePort {
     return {
       getRun: (id) => { const r = db.prepare('SELECT * FROM runs WHERE run_id=?').get(id) as Row | undefined; return r ? mapRunRow(r) : null; },
       updateRunState: (id, st, out) => { this.#touchLease(id); db.prepare('UPDATE runs SET state=?,outcome=?,updated_at=? WHERE run_id=?').run(st, out, now(), id); },
-      bumpWorkspaceEpoch: (id) => {
-        this.#touchLease(id);
-        if (Number(db.prepare('UPDATE runs SET workspace_tree_epoch=workspace_tree_epoch+1,updated_at=? WHERE run_id=?').run(now(), id).changes) === 0) throw new Error(`Run not found: ${id}`);
-        return Number((db.prepare('SELECT workspace_tree_epoch FROM runs WHERE run_id=?').get(id) as { workspace_tree_epoch: number }).workspace_tree_epoch);
-      },
+      bumpWorkspaceEpoch: (id) => { this.#touchLease(id); if (Number(db.prepare('UPDATE runs SET workspace_tree_epoch=workspace_tree_epoch+1,updated_at=? WHERE run_id=?').run(now(), id).changes) === 0) throw new Error(`Run not found: ${id}`); return Number((db.prepare('SELECT workspace_tree_epoch FROM runs WHERE run_id=?').get(id) as { workspace_tree_epoch: number }).workspace_tree_epoch); },
       listRequirements: (id) => (db.prepare('SELECT * FROM requirements WHERE run_id=? ORDER BY req_id').all(id) as Row[]).map(mapReqRow),
       listUnits: (id) => (db.prepare('SELECT * FROM work_units WHERE run_id=? ORDER BY wave ASC,seq ASC,unit_id ASC').all(id) as Row[]).map(mapUnitRow),
       listOracles: (id) => (db.prepare('SELECT * FROM oracles WHERE run_id=? ORDER BY oracle_id').all(id) as Row[]).map(mapOracleRow),
@@ -168,11 +183,11 @@ export class SqliteStateStore implements StateStorePort {
         if (canonWs(dirname(back)) !== ws) continue;
         const ac = await execHardenedGit(ws, ['--git-dir', admin, 'rev-parse', '--git-common-dir'], { timeoutMs: 3_000 });
         if (ac.exitCode !== 0 || canonWs(resolve(ws, ac.stdout.trim())) !== common) continue;
-        if (this.#readOnly) { const w = SqliteStateStore.open({ dbPath: this.dbPath, migrate: false }); try { w.#rekeyWs(old, ws); } finally { w.close(); } this.#db.exec('ROLLBACK; BEGIN;'); this.#sentinel = this.#captureSentinel(); }
-        else { this.#rekeyWs(old, ws); this.addWorkspaceScope(ws); }
+        if (this.#readOnly) throw new ReadOnlyStoreWriteError(`rekey moved worktree ${old} -> ${ws}`);
+        this.#rekeyWs(old, ws); this.addWorkspaceScope(ws);
         return this.getActiveRun(ws);
       }
-    } catch { /* fail-safe: keep existing exact/canonWs matching */ }
+    } catch (err) { if (err instanceof ReadOnlyStoreWriteError) throw err; /* fail-safe: keep existing exact/canonWs matching */ }
     return null;
   }
   #rekeyWs(fromWs: string, toWs: string): void { this.runInShortTx(() => { if (this.#db.prepare("SELECT 1 FROM runs WHERE workspace_root=? AND state!='IDLE' LIMIT 1").get(toWs)) return; this.#db.prepare('UPDATE runs SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs); this.#db.prepare('UPDATE ledger_notes SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs); }); }
@@ -189,7 +204,7 @@ export class SqliteStateStore implements StateStorePort {
       this.#db.prepare('UPDATE runs SET owner_session_id=?,owner_pid=?,lease_expires_at=?,updated_at=? WHERE run_id=?').run(sessionId, pid, now + leaseMs, now, runId);
       return tx.getRun(runId)!;
     });
-    this.#owners.set(runId, sessionId); this.#sentinel = this.#captureSentinel();
+    this.#owners.set(runId, sessionId); this.#byOwner = true; this.#sentinel = this.#captureSentinel();
     return run;
   }
   createRun(input: CreateRunInput): RunRecord {
@@ -205,7 +220,7 @@ export class SqliteStateStore implements StateStorePort {
       this.#trackWs(ws);
       return tx.getRun(input.runId)!;
     });
-    this.#owners.set(input.runId, input.ownerSessionId); this.#sentinel = this.#captureSentinel();
+    this.#owners.set(input.runId, input.ownerSessionId); this.#byOwner = true; this.#sentinel = this.#captureSentinel();
     return run;
   }
   acquireRunLease(runId: string, sessionId: string, pid: number, leaseMs: number, isPidAlive?: (pid: number) => boolean): RunRecord { return this.#claimLease(runId, sessionId, pid, leaseMs, true, false, isPidAlive); }
@@ -289,9 +304,11 @@ export class SqliteStateStore implements StateStorePort {
   }
   replaceOracleDepIndex(runId: string, oracleId: string, entries: readonly DepIndexEntry[]): void {
     this.runInShortTx(() => {
+      this.#touchLease(runId);
       this.#db.prepare("DELETE FROM dep_index WHERE run_id=? AND source_kind='oracle' AND source_id=?").run(runId, oracleId);
-      const s = this.#db.prepare("INSERT OR REPLACE INTO dep_index (source_kind,source_id,run_id,repo_path,file_sha256) VALUES ('oracle',?,?,?,?)");
-      for (const e of entries) s.run(oracleId, runId, e.repoPath, e.fileSha256);
+      // 依赖行只能挂到本 Run 自己的 oracle 上：跨 Run 的 source_id 不得借此把行楔入别人的 run 视图。
+      const s = this.#db.prepare("INSERT OR REPLACE INTO dep_index (source_kind,source_id,run_id,repo_path,file_sha256) SELECT 'oracle',?,?,?,? WHERE EXISTS (SELECT 1 FROM oracles WHERE oracle_id=? AND run_id=?)");
+      for (const e of entries) s.run(oracleId, runId, e.repoPath, e.fileSha256, oracleId, runId);
     });
   }
   upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void { this.runInShortTx(() => { const ws = canonWs(workspaceRoot); this.#db.prepare(buildUpsertSql('ledger_notes', 'note_id', NOTE_COLS)).run(note.noteId, ws, note.kind, note.scopePath, note.title, note.summary, note.ceiling ?? null, note.dueAt ?? null, note.maxFileLoc ?? null, note.upgradePlan ?? null, note.status, this.#now()); this.#trackWs(ws); }); }

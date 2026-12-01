@@ -1943,7 +1943,7 @@ try {
 
   const cliStatus = runCompiledCli(['status'], webviewCwd, dshHome);
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'), cliStatus.stdout);
+  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'), cliStatus.stdout);
 
   // Run compiled CLI `export --json --curia`
   const cliExport = runCompiledCli(['export', '--run', runId, '--json', '--curia'], webviewCwd, dshHome);

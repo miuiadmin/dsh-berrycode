@@ -53,7 +53,7 @@ describe('examples/run-financial-core-scale-demo.mjs Large-Project Demo #18 (2,0
       '(>= 60) | PRAGMA integrity_check=ok',
       '[Stage 5] Compiled CLI check + export --json --curia + Real check-docs.mjs --strict + Zero Pollution & Submodule Audit',
       'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS',
-      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI export     : exit=0 | eventChainValid=true | runA(16 units/16 oracles)+runB exported | curia=repoRoot/.agents',
       'Curia strict   : exit=0 |',
       '告警 0 条',

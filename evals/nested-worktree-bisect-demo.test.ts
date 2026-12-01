@@ -56,7 +56,7 @@ describe('examples/run-nested-worktree-bisect-demo.mjs Large-Project Demo #58 (N
       '(VALID) | customVerifiers=0',
       '[Stage 4] Compiled CLI From Deep Nested src/a/b/c (wt-nested) + Curia Strict (0 warnings) + Three-Worktree Cleanup Audit',
       'Deep CLI check : cwd=src/a/b/c (wt-nested) | exit=0 | zero node:sqlite | PASS',
-      'Deep CLI status: wt-nested=IDLE/sentinel=OK | export=1/1 units & oracles (VALID) | curia=worktreeRoot/.agents',
+      'Deep CLI status: wt-nested=IDLE/sentinel=PINNED@open | export=1/1 units & oracles (VALID) | curia=worktreeRoot/.agents',
       'Curia strict   : exit=0 | wt-nested=0warn | 告警 0 条',
       'Purity audit   : sqliteInRepo=0 | worktreePruned=true (3->1) | wtMetaLeftovers=0 | HEAD=UNTOUCHED | exposedBugs=0',
       'Summary        : PASS in ',

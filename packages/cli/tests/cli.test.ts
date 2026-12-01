@@ -224,7 +224,7 @@ describe('@berrycode/cli runCli', () => {
     expect(activeRes.stdout).toContain('tier=T2');
     expect(activeRes.stdout).toContain('units=1/1');
     expect(activeRes.stdout).toContain('oracles=1/1');
-    expect(activeRes.stdout).toContain('sentinel=OK');
+    expect(activeRes.stdout).toContain('sentinel=PINNED@open');
   });
 
   it('debt reports absence cleanly and prints active debt ledger notes via searchLedgerNotes', async () => {
@@ -501,7 +501,7 @@ describe('@berrycode/cli runCli', () => {
     expect(statusRes.stdout).toContain('tier=T2');
     expect(statusRes.stdout).toContain('units=1/1');
     expect(statusRes.stdout).toContain('oracles=1/1');
-    expect(statusRes.stdout).toContain('sentinel=OK');
+    expect(statusRes.stdout).toContain('sentinel=PINNED@open');
 
     // 2) debt from nested subdir lists active debt ledger notes
     const debtRes = await runCli(['debt'], { cwd: subdir, dshHome });

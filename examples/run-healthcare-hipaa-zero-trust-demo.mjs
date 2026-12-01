@@ -2235,7 +2235,7 @@ async function main() {
     const cliStatus = runCompiledCli(['status'], repoRoot, dshHome);
     assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
     assert.ok(
-      cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'),
+      cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'),
       `Unexpected CLI status output:\n${cliStatus.stdout}`,
     );
 
@@ -2286,7 +2286,7 @@ async function main() {
     assert.equal(readGitIndexVersion(repoRoot).version, 4, 'Expected .git/index to remain version 4 through Stage 4');
 
     console.log('CLI check      : exit=0 | BerryCode check (git): PASS | diff-guard: PASS | analyzers: PASS');
-    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK');
+    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
     console.log(`CLI export     : exit=0 | eventChainValid=${exportMeta.eventChainValid} | json+md+curia=WRITTEN | 0 PII leaks`);
     console.log(`Curia strict   : exit=0 | ${checkDocs.stdout.trim().split('\n').pop()}`);
     console.log(

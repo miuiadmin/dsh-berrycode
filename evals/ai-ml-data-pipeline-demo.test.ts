@@ -47,7 +47,7 @@ describe('examples/run-ai-ml-data-pipeline-demo.mjs Large-Project Demo #17', () 
       'verdict=READY_FOR_100PCT_CLOSEOUT | state=IDLE / completed',
       'chain=VALID | sentinel=OK',
       'CLI 1/3 check  : exit=0 | BerryCode check (git): PASS',
-      'CLI 2/3 status : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI 2/3 status : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI 3/3 export : exit=0 | eventChainValid=true | redacted=4/4 | check-docs --strict:',
       '告警 0 条',
       'Hook audit     : triggers=0 | trapsIntact=4/4 (pre-commit, core.quotepath=true, diff.external, commit.gpgsign=true) | __pycache__=0 | .dsh=absent',

@@ -51,7 +51,7 @@ describe('examples/run-compiler-sdk-monorepo-demo.mjs Large-Project Demo #19 (50
       'P1-P4 closeout : wf-final-100pct-compiler-19 attested | state=IDLE / completed | Dock=null | Cockpit=IDLE | chain=',
       '[Stage 5] Compiled CLI From Nested packages/cli-driver/ Subdir',
       'CLI check      : cwd=packages/cli-driver/ | exit=0 | zero node:sqlite | BerryCode check (git): PASS',
-      'CLI status     : cwd=packages/cli-driver/ | exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : cwd=packages/cli-driver/ | exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI export     : cwd=packages/cli-driver/ | exit=0 | chain=VALID | curia=repoRoot/.agents | units=5 | oracles=3',
       'Curia strict   : exit=0 |',
       '告警 0 条',

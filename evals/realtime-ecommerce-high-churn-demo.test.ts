@@ -45,7 +45,7 @@ describe('examples/run-realtime-ecommerce-high-churn-demo.mjs Large-Project Demo
       '[Stage 4] Full P1–P4 Closeout (>= 120 Hash-Chain Events) + Unpacked CLI Interop on 3,000 Files',
       '-> state=IDLE / completed | Dock=hidden | PRAGMA integrity_check=ok',
       '(>= 120) | verifyEventHashChain=VALID',
-      'Unpacked CLI   : check=PASS (zero node:sqlite) | status=IDLE/sentinel=OK | debt=1 active | export=eventChainValid:true (25 units/25 oracles)',
+      'Unpacked CLI   : check=PASS (zero node:sqlite) | status=IDLE/sentinel=PINNED@open | debt=1 active | export=eventChainValid:true (25 units/25 oracles)',
       'Curia strict   : exit=0 |',
       '告警 0 条',
       'Integrity audit: sqliteInRepo=0 | HEAD=UNCHANGED | WIP=INTACT',

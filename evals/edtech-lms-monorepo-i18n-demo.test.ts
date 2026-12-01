@@ -68,7 +68,7 @@ describe('examples/run-edtech-lms-monorepo-i18n-demo.mjs Large-Project Demo #46 
         '(chain=VALID) | PRAGMA integrity_check=ok',
         '[Stage 4] Compiled CLI check / status / export --json --curia + Real check-docs.mjs --strict (0 warnings)',
         'CLI check      : clean=exit=0(zero node:sqlite,diff-guard=PASS,arch-manifest=PASS) | dirtyI18n=exit=1(EMPTY_CATCH+SECRET_EXPOSURE on 课程/评分.ts)',
-        'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+        'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
         'CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=3/3 | loneSurrogates=0 | curia=repoRoot/.agents',
         'Curia strict   : exit=0 |',
         '告警 0 条',

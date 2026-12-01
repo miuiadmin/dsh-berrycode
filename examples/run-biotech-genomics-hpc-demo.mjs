@@ -2155,7 +2155,7 @@ async function main() {
     // 4b. Compiled CLI `status`
     const cliStatus = runCompiledCli(['status'], repoRoot, dshHome);
     assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'));
+    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'));
 
     // 4c. Copy real `.agents/tools/check-docs.mjs` and run `export --json --curia`
     const checkDocsDst = join(repoRoot, '.agents/tools/check-docs.mjs');
@@ -2204,7 +2204,7 @@ async function main() {
     assert.equal(leakedSecret, false, 'Synthetic secret must never leak into exports or CLI output');
 
     console.log(`CLI check      : exit=0 | zero node:sqlite | ${cliCheckMs.toFixed(1)}ms | BerryCode check (git): PASS`);
-    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK');
+    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
     console.log(`CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=4/4 | curia=repoRoot/.agents`);
     console.log('Curia strict   : exit=0 | 告警 0 条');
     console.log(

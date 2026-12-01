@@ -4,6 +4,7 @@ import { capsuleBytes, routeModelForTask, truncateUtf8, type ContextPrewarmerPor
 import { detectAvailableModelFamilies, probeGoalsService, probeSubagentsService } from '../capabilities.js';
 import { dshAgentSessionId, type DshAgent, type DshContext, type DshPluginConfig } from '../dsh-types.js';
 import type { BerrycodeRuntimeState, ChildGuardPolicy } from '../service.js';
+import { fenceUntrusted } from '../untrusted-fence.js';
 export const SUBAGENT_PREWARM_MAX_BYTES = 2200;
 export interface EnsureRunGoalDriverInput { readonly runId: string; readonly objective: string; readonly sessionId?: string; readonly maxGoalRounds?: number; }
 export interface EnsureRunGoalDriverResult { readonly driver: 'goals' | 'followup' | 'none'; readonly goal?: unknown; }
@@ -55,7 +56,7 @@ export async function ensureRunGoalDriver(ctx: DshContext, agent: DshAgent | und
     } catch { /* fallback to agent.followup */ }
   }
   if (typeof agent?.followup === 'function') {
-    const text = `[BERRYCODE RUN ${input.runId}] Continue driving objective: ${input.objective}`;
+    const text = `[BERRYCODE RUN ${input.runId}] Continue driving objective.\n${fenceUntrusted('objective', input.objective)}`;
     const msg = agent.session ? ({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } } as const) : text;
     try { await agent.followup(msg); return { driver: 'followup' }; } catch { /* zero-throw contract */ }
   }
@@ -88,7 +89,7 @@ export async function dispatchFreshSubagent(ctx: DshContext, deps: DispatchFresh
   const route = routeModelForTask({ phase: input.phase, touchedPaths: input.touchedPaths, mechanical: input.mechanical, availableFamilies, ...(deps.config?.economyMechanical !== undefined ? { economyMechanical: deps.config.economyMechanical } : {}) });
   const { rootSession, repoRoot } = resolveRootSessionAndRepo(deps.state, input);
   const pack = deps.prewarmer ? await deps.prewarmer.buildSubagentPack({ repoRoot, runId: input.runId, unitId: input.unitId, targetPaths: input.touchedPaths, maxBytes: SUBAGENT_PREWARM_MAX_BYTES }) : null;
-  const prewarmBlock = pack ? formatPrewarmBlock(pack, SUBAGENT_PREWARM_MAX_BYTES) : '', prewarmBytes = prewarmBlock ? capsuleBytes(prewarmBlock) : 0;
+  const prewarmBlock = pack ? fenceUntrusted('prewarm-context', formatPrewarmBlock(pack, SUBAGENT_PREWARM_MAX_BYTES - 256), SUBAGENT_PREWARM_MAX_BYTES - 256) : '', prewarmBytes = prewarmBlock ? capsuleBytes(prewarmBlock) : 0;
   const fullPrompt = prewarmBlock ? `${prewarmBlock}\n\n${input.prompt}` : input.prompt, isReal = Boolean(input.parentAgent?.session);
   const realOpts = route.selection === 'frontier' ? { reasoningEffort: 'high' } : route.selection === 'fast' ? { reasoningEffort: 'low' } : route.selection === 'standard' ? { reasoningEffort: 'medium' } : undefined;
   const activation = await probeSubagentsService(ctx, input.parentAgent)?.startActivation?.(

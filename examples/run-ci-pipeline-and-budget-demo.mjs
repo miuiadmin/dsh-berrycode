@@ -1054,7 +1054,7 @@ try {
   // 2/5: status
   const cliStatus = runCli(['status'], repoRoot, dshHome);
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('IDLE') && cliStatus.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('IDLE') && cliStatus.stdout.includes('sentinel=PINNED@open'));
   console.log(`CLI 2/5 status : exit=0 | ${cliStatus.stdout.trim()}`);
 
   // 3/5: debt

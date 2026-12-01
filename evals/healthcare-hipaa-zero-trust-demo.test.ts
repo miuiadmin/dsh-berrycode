@@ -68,7 +68,7 @@ describe('examples/run-healthcare-hipaa-zero-trust-demo.mjs Large-Project Demo #
       '[Stage 4] Compiled CLI check / status / export --json --curia + Real check-docs.mjs --strict (0 warnings)',
       'Zero-PII audit : 6/6 synthetic secrets redacted across ring-log + external JSON + external MD + Curia report & note (0 leaks)',
       'CLI check      : exit=0 | BerryCode check (git): PASS | diff-guard: PASS | analyzers: PASS',
-      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI export     : exit=0 | eventChainValid=true | json+md+curia=WRITTEN | 0 PII leaks',
       'Curia strict   : exit=0 |',
       '告警 0 条',

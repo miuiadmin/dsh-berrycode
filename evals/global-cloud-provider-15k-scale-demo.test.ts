@@ -70,7 +70,7 @@ describe('examples/run-global-cloud-provider-15k-scale-demo.mjs Large-Project De
       '[Stage 4] Compiled CLI From Deep Nested cloud/svc-30/src/ (Both Main & wt-canary!) + Curia Strict (0 warnings) + Submodule & Worktree Purity Audit',
       'Deep CLI check : cwd=cloud/svc-30/src (main & wt-canary) | exit=0 | zero node:sqlite |',
       '| PASS',
-      'Deep CLI status: main=IDLE/sentinel=OK | wt-canary=IDLE/sentinel=OK | debt=100% isolated (0 leaks)',
+      'Deep CLI status: main=IDLE/sentinel=PINNED@open | wt-canary=IDLE/sentinel=PINNED@open | debt=100% isolated (0 leaks)',
       'Deep CLI export: main=6/6 units & oracles (VALID) | wt-canary=2/2 units & oracles (VALID) | curia=worktreeRoot/.agents',
       'Curia strict   : exit=0 | main-repo=0warn, wt-canary=0warn | 告警 0 条',
       'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | rustTargetInRepo=0 | submodules(main=pinned+clean, wt=uninit+clean) | worktreePruned=true | HEAD=UNTOUCHED | crashRef=INTACT | exposedBugs=',

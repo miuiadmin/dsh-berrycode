@@ -1453,7 +1453,7 @@ try {
   assert.equal(cliMainStatus.status, 0);
   assert.equal(cliWtStatus.status, 0);
   assert.ok(cliMainStatus.stdout.includes(`run=${runMainId}`) && cliMainStatus.stdout.includes('state=EXECUTING'));
-  assert.ok(cliWtStatus.stdout.includes('IDLE') && cliWtStatus.stdout.includes('sentinel=OK'));
+  assert.ok(cliWtStatus.stdout.includes('IDLE') && cliWtStatus.stdout.includes('sentinel=PINNED@open'));
 
   const cliMainExport = runCli(['export', '--json'], repoRoot, dshHome);
   const cliWtExport = runCli(['export', '--json'], wtRoot, dshHome);
@@ -1536,7 +1536,7 @@ try {
 
   const gateStatus = runCli(['status'], repoRoot, dshHome);
   assert.equal(gateStatus.status, 0, `Gate CLI status failed:\n${gateStatus.stdout}\n${gateStatus.stderr}`);
-  assert.ok(gateStatus.stdout.includes('IDLE') && gateStatus.stdout.includes('sentinel=OK'));
+  assert.ok(gateStatus.stdout.includes('IDLE') && gateStatus.stdout.includes('sentinel=PINNED@open'));
 
   const gateDebt = runCli(['debt'], repoRoot, dshHome);
   assert.equal(gateDebt.status, 0, `Gate CLI debt failed:\n${gateDebt.stdout}\n${gateDebt.stderr}`);

@@ -2296,7 +2296,7 @@ try {
     timeout: 15_000,
   });
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'));
 
   // 4c. Copy real .agents/tools/check-docs.mjs & run `berrycode export --json --curia` from deep nested ros/mod-30/src/
   const checkDocsDst = join(repoRoot, '.agents/tools/check-docs.mjs');

@@ -73,7 +73,7 @@ describe('examples/run-global-adtech-rtb-35k-scale-demo.mjs Large-Project Demo #
       '[Stage 4] Compiled CLI From Deep Nested adtech/svc-70/src/ (Both Main & wt-bidder!) + Curia Strict (0 warnings) + Worktree Cleanup Audit',
       'Deep CLI check : cwd=adtech/svc-70/src (main & wt-bidder) | exit=0 | zero node:sqlite |',
       '| PASS',
-      'Deep CLI status: main=IDLE/sentinel=OK | wt-bidder=IDLE/sentinel=OK | debt=100% isolated (0 leaks)',
+      'Deep CLI status: main=IDLE/sentinel=PINNED@open | wt-bidder=IDLE/sentinel=PINNED@open | debt=100% isolated (0 leaks)',
       'Deep CLI export: main=4/4 units & oracles (VALID) | wt-bidder=2/2 units & oracles (VALID) | curia=worktreeRoot/.agents',
       'Curia strict   : exit=0 | main-repo=0warn, wt-bidder=0warn | 告警 0 条',
       'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | packfilesIntact=true | worktreePruned=true | HEAD=UNTOUCHED | crashRef=INTACT | exposedBugs=',

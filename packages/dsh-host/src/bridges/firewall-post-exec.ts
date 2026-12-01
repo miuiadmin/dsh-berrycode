@@ -20,11 +20,12 @@ export const READ_ONLY_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
   'read', 'read_image', 'glob', 'grep', 'list_agents', 'get_goal', 'job_list', 'job_output',
   'structured_output', 'web_search', 'web_fetch', 'ask_user_question',
 ]);
-export const PERSISTENT_PTY_TOOLS: ReadonlySet<string> = new Set(['terminal_open', 'terminal_send', 'bash-persistent', 'pty_open', 'pty_write']);
-export const HIGH_RISK_RCE_MCP_TOOLS: ReadonlySet<string> = new Set(['mcp__node_repl__js', 'mcp__playwright__browser_run_code_unsafe']);
+export const PERSISTENT_PTY_TOOLS: readonly RegExp[] = [/(?:^|[^a-z0-9])(?:(?:pty|terminal|tty)(?:[^a-z0-9]|$)|bash[_-]persistent(?:[^a-z0-9]|$))/i];
+export const HIGH_RISK_RCE_MCP_TOOLS: readonly RegExp[] = [/(?:^|[^a-z0-9])(?:js|eval|exec(?:ute)?|run_?code|repl|shell|bash|python|node|script)(?:[^a-z0-9]|$)/i];
+const isPersistentPtyTool = (n: string): boolean => PERSISTENT_PTY_TOOLS.some((re) => re.test(n));
+const isHighRiskRceMcpTool = (n: string): boolean => /^mcp__/i.test(n) && HIGH_RISK_RCE_MCP_TOOLS.some((re) => re.test(n));
 const WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor']);
-const SHELL_TOOLS = new Set(['bash', 'pwsh', 'sh', 'zsh', 'shell']);
-const RCE_MCP_RE = /^mcp__.*(?:js|eval|exec|shell|run_code|repl)/i;
+const SHELL_TOOLS = /^(?:(?:ba|z|k|c|da|fi|a)?sh|pwsh|powershell|shell|cmd|command)$/i;
 const R1_CRED_GLOBS = ['**/.ssh', '**/.ssh/**', '**/.aws', '**/.aws/**', '**/.oppo-agent', '**/.oppo-agent/**', '**/.env*', '**/USER-TOKEN.txt'];
 const R1_CP_GLOBS = ['**/.dsh/berrycode', '**/.dsh/berrycode/**', '**/berrycode/repos', '**/berrycode/repos/**'];
 const globToRe = (g: string): RegExp => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '\0').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\0/g, '.*')}$`);
@@ -128,7 +129,7 @@ const ptyWriterKey = (exec: DshToolExecution): string => {
 };
 /** Run 启动前也要登记写者：工作区键取自已绑定 Run 或 agent 根目录，未知则 ''（fail-closed 播入所有 Run）。 */
 const noteLiveWriter = (state: BerrycodeRuntimeState, exec: DshToolExecution): void => {
-  const id = PERSISTENT_PTY_TOOLS.has(exec.name) ? `pty:${ptyWriterKey(exec)}` : exec.arguments?.run_in_background === true ? `bg:${execIdStr(exec)}` : null;
+  const id = isPersistentPtyTool(exec.name) ? `pty:${ptyWriterKey(exec)}` : exec.arguments?.run_in_background === true ? `bg:${execIdStr(exec)}` : null;
   if (!id) return;
   for (const sid of [exec.sessionId, dshAgentSessionId(exec.agent)]) if (sid) { const b = state.sessionToRun.get(state.resolveRootSession(sid)); if (b) { state.noteWorkspaceWriter(b.workspaceRoot, id); return; } }
   state.noteWorkspaceWriter(exec.agent?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? exec.agent?.cwd ?? exec.cwd, id);
@@ -245,9 +246,9 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   const activePolicy = loadActiveRunPolicy(deps, exec);
   if (activePolicy?.tampered && !READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return out(mkBlock(activePolicy.tampered, 'CONTROL_PLANE_TAMPERED', { tool: exec.name }), activePolicy);
   if (activePolicy) {
-    if (HIGH_RISK_RCE_MCP_TOOLS.has(exec.name) || (exec.name.startsWith('mcp__') && RCE_MCP_RE.test(exec.name))) return out(mkBlock(`High-risk RCE MCP tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
+    if (isHighRiskRceMcpTool(exec.name)) return out(mkBlock(`High-risk RCE MCP tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
     if (deps.listPersistentPtyIds && deps.ptyScanned && !deps.ptyScanned.has(activePolicy.runId)) { deps.ptyScanned.add(activePolicy.runId); for (const id of deps.listPersistentPtyIds()) trackBgWriter(deps.state, activePolicy.runId, `pty:${id}`); }
-    if (PERSISTENT_PTY_TOOLS.has(exec.name)) {
+    if (isPersistentPtyTool(exec.name)) {
       if (!deps.allowPersistentPtyAsWriter) return out(mkBlock(`Persistent PTY tool "${exec.name}" is blocked during an active Run`, 'FIREWALL_BLOCKED', { tool: exec.name }), activePolicy);
       trackBgWriter(deps.state, activePolicy.runId, `pty:${ptyWriterKey(exec)}`);
     }
@@ -259,7 +260,7 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   const rawRepoRoot = activePolicy?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? exec.agent?.workspaceRoot ?? exec.cwd ?? exec.agent?.cwd ?? process.cwd();
   const realRepoRoot = resolveRootRealpath(rawRepoRoot);
   const shellCwd = path.isAbsolute(wdCwd ?? exec.cwd ?? '') ? (wdCwd ?? exec.cwd)! : exec.agent?.session?.header?.cwd ?? realRepoRoot;
-  if (SHELL_TOOLS.has(exec.name)) {
+  if (SHELL_TOOLS.test(exec.name)) {
     const argv = extractShellArgv(exec);
     if (argv.length === 0) return out(mkBlock('R1_CONTROL_PLANE: shell argv cannot be extracted', 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: 'R1_CONTROL_PLANE' }), activePolicy);
     const r1 = detectShellR1(argv, dshHome, homeDir, shellCwd);

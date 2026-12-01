@@ -2080,7 +2080,7 @@ async function main() {
     // 4b. Compiled CLI `status`
     const cliStatus = runCompiledCli(['status'], repoRoot, dshHome);
     assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'), cliStatus.stdout);
+    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'), cliStatus.stdout);
 
     // 4c. Compiled CLI `export --run <runId> --json --curia`
     const cliExport = runCompiledCli(['export', '--run', runId, '--json', '--curia'], repoRoot, dshHome);
@@ -2141,7 +2141,7 @@ async function main() {
     console.log(
       `CLI check      : clean=exit=0(zero node:sqlite,diff-guard=PASS,arch-manifest=PASS) | dirtyI18n=exit=1(EMPTY_CATCH+SECRET_EXPOSURE on ${PATH_ZH})`,
     );
-    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK');
+    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
     console.log(
       `CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | loneSurrogates=0 | curia=repoRoot/.agents`,
     );

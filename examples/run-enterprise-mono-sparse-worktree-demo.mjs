@@ -1988,7 +1988,7 @@ async function main() {
       // 4b. Unpacked CLI `status`
       const cliStatus = runUnpackedCli(unpackedCliBin, ['status'], target.nestedCwd, dshHome);
       assert.equal(cliStatus.status, 0, `${target.name} unpacked CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-      assert.ok(cliStatus.stdout.includes('IDLE') && cliStatus.stdout.includes('sentinel=OK'), cliStatus.stdout);
+      assert.ok(cliStatus.stdout.includes('IDLE') && cliStatus.stdout.includes('sentinel=PINNED@open'), cliStatus.stdout);
 
       // 4c. Unpacked CLI `debt` (strict per-worktree isolation: 0 cross-worktree leaks!)
       const cliDebt = runUnpackedCli(unpackedCliBin, ['debt'], target.nestedCwd, dshHome);

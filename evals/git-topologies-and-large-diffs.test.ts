@@ -493,7 +493,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
     expect(report.findings[0]!.message).toContain('process.env.VITEST');
   });
 
-  it('Scenario 4: cold restart with WAL/SHM frames + expired .git/index.lock allows read-only CLI status (sentinel=OK, exit 0) and clean crash recovery', async () => {
+  it('Scenario 4: cold restart with WAL/SHM frames + expired .git/index.lock allows read-only CLI status (sentinel=PINNED@open, exit 0) and clean crash recovery', async () => {
     expect(existsSync(CLI_BIN_PATH), `Compiled CLI binary missing at ${CLI_BIN_PATH}`).toBe(true);
 
     const baseDir = realpathSync(mkdtempSync(join(tmpdir(), 'berry-cold-restart-')));
@@ -619,7 +619,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
       utimesSync(indexLockPath, twoMinutesAgoSec, twoMinutesAgoSec);
       expect(lstatSync(indexLockPath).isFile()).toBe(true);
 
-      // Verify compiled CLI `status` reads active T3 Run cleanly (sentinel=OK, exit 0)
+      // Verify compiled CLI `status` reads active T3 Run cleanly (sentinel=PINNED@open, exit 0)
       const statusProc = spawnSync(process.execPath, ['--no-warnings', CLI_BIN_PATH, 'status'], {
         cwd: repoDir,
         env: { ...process.env, DSH_HOME: dshHome },
@@ -635,7 +635,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
       expect(statusProc.stdout).toContain('reqs=1');
       expect(statusProc.stdout).toContain('units=0/1');
       expect(statusProc.stdout).toContain('oracles=0/1');
-      expect(statusProc.stdout).toContain('sentinel=OK');
+      expect(statusProc.stdout).toContain('sentinel=PINNED@open');
       // Read-only status must not have removed .git/index.lock
       expect(existsSync(indexLockPath)).toBe(true);
 

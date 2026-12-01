@@ -70,6 +70,7 @@ Version: 1.2.0
          [达上限或重复指纹 → PAUSED 交人类裁决]       [导出仓外黑匣子战报]
 ```
 
+> **崩溃恢复与锁清理契约**：陈旧锁按三分契约清理——带 pid 且属主已死立即清，无主锁仅 mtime 年龄 ≥ 60s 才清，活 PID 与未过龄无主锁保留且绝不探 PID 0；崩溃快照 ref 形状固定为 `refs/berrycode/crash/<run>/<ms>`，同毫秒碰撞退避为 `<ms>-<pid>`。
 > R1 的宿主侧执行细则（shell 词法展开后再匹配、argv 提取失败失败关闭、只读工具不得命名 R1 祖先目录、审计载荷按不可信围栏注入）以 [ARCHITECTURE.md](./ARCHITECTURE.md) §4.2 为唯一权威，本节不重复。
 
 ---
@@ -178,6 +179,8 @@ Version: 1.2.0
 
 1. **Auditor 1 — `requirement-100pct-auditor`（需求与澄清 100% 逐项代码对账官）**：对照真实源码与测试，逐条给 `REQ/EDGE/CLAR` 打标 `VERIFIED_100 | PARTIAL | MISSING | DRIFTED`（严禁加百分号写成 `VERIFIED_100%`），并附真实磁盘 `file:line` 证据与精确缺口。
 2. **Auditor 2 — `evidence-architecture-examiner`（证据真伪、反屎山与架构对抗质询官）**：合并原 Cross-Exam 与架构/证据审计——核查 0 用例空集、假测试/弱断言、补丁异味、安全红线退化、跨 Slice 重复造轮子（对照 Living Reuse Catalog）、`plan_mandated_defects` 与架构熵增；修复轮严格实行 **Scope Freeze**（仅核验既有阻断项闭合与无新回归，禁追加风格偏好）。
+
+所有审计/预研提示词把不可信或 Agent 自撰载荷（`requirements` / `units` / `oracles.argv` / 目标文本）以**每次调用新生成的唯一 nonce（unique nonce）** 围栏并附显式「不可信数据」前言（untrusted-data preamble）注入，剥除控制字符；高危 RCE/MCP 工具按**能力形状（capability-shaped，名称模式）**（如 `mcp__*` 中的 `js|eval|exec|shell|run_code|repl`）分类，不以精确名称白名单/黑名单作为唯一依据。上述实现边界唯一归属 `dsh-host/design.md` §4。([ARCHITECTURE.md](./ARCHITECTURE.md) §4.2 为上位不变量)
 
 #### 强制评估返回 Schema
 
@@ -291,4 +294,4 @@ Version: 1.2.0
 
 ## 五、预算归属
 
-UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill、核心总生产源码严守 ≤ 7,500 LOC 硬红线，实测见 [ARCHITECTURE.md](./ARCHITECTURE.md) §8.1 现场计数）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。
+UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill、核心总生产源码由 `CORE_LOC_CEIL = 7500` 与 engines 单包 `ENGINES_LOC_CEIL = 2950` 单一常量定义并严守硬红线，实测见 [ARCHITECTURE.md](./ARCHITECTURE.md) §8.1 现场计数）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。

@@ -1948,7 +1948,7 @@ try {
 
   const cliStatus = runUnpackedCli(unpackedCliBin, ['status'], repoRoot, dshHome);
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'), cliStatus.stdout);
+  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'), cliStatus.stdout);
 
   const cliDebtClean = runUnpackedCli(unpackedCliBin, ['debt'], repoRoot, dshHome);
   assert.equal(cliDebtClean.status, 0, `CLI debt failed:\n${cliDebtClean.stdout}\n${cliDebtClean.stderr}`);
@@ -2015,7 +2015,7 @@ try {
   assert.deepEqual(leakedAux, [], `Leaked auxiliary temp dirs: ${leakedAux.join(', ')}`);
 
   console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest: PASS');
-  console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK');
+  console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
   console.log(`CLI debt       : active=[${flakeNoteId}] -> post-retire=No active debt ledger`);
   console.log(`CLI export     : exit=0 | eventChainValid=true | oracles=${exportedPayload.oracles.length} | curia=repoRoot/.agents`);
   console.log(`Curia strict   : exit=0 | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);

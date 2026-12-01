@@ -2093,7 +2093,7 @@ try {
   // 4c. Compiled CLI `status`
   const cliStatus = runCompiledCliSync(['status'], activeRepo, dshHome);
   assert.equal(cliStatus.status, 0, `Compiled CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'));
 
   // 4d. Copy real .agents/tools/check-docs.mjs & run compiled CLI `export --json --curia`
   const checkDocsDst = join(activeRepo, '.agents/tools/check-docs.mjs');
@@ -2139,7 +2139,7 @@ try {
     `P1-P4 Closeout : run=${runId} | state=${closeRes.state}/${closeRes.outcome} | postCloseGoalComplete=ALLOWED | postCloseStopSilent=true | events=${runEvents.length}(VALID) | PRAGMA integrity_check=ok`,
   );
   console.log(
-    `Compiled CLI   : check=PASS (${cliCheckMs.toFixed(1)}ms, zero node:sqlite) | status=IDLE/sentinel=OK | export=5/5 units & 5/5 oracles (VALID, curia=.agents)`,
+    `Compiled CLI   : check=PASS (${cliCheckMs.toFixed(1)}ms, zero node:sqlite) | status=IDLE/sentinel=PINNED@open | export=5/5 units & 5/5 oracles (VALID, curia=.agents)`,
   );
   console.log(`Curia strict   : exit=0 | 告警 0 条`);
   console.log(

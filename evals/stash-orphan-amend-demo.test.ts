@@ -64,7 +64,7 @@ describe('examples/run-stash-orphan-amend-demo.mjs Large-Project Demo #61 (4,000
       'T2 closeout    : state=IDLE/completed | units=3/3 | oracles=3/3 | events=',
       '(chain=VALID) | PRAGMA integrity_check=ok | customVerifiers=0',
       'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS',
-      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=3/3 | curia=wt-release/.agents | secretLeaks=0',
       'Curia strict   : exit=0 | wt-release=0warn | 告警 0 条',
       'CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)',

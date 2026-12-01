@@ -663,7 +663,7 @@ describe('Hostile Third-Party Git Repository Gauntlet (All 6 Traps Simultaneousl
         const statusRes = runCompiledCli(['status']);
         expect(statusRes.status, `status failed:\n${statusRes.stderr}`).toBe(0);
         expect(statusRes.stdout).toContain(`run=${runId}`);
-        expect(statusRes.stdout).toContain('sentinel=OK');
+        expect(statusRes.stdout).toContain('sentinel=PINNED@open');
         assertNoTrapTriggered(canaryPath, 'stage6:cli:status');
 
         // 6c. rollback

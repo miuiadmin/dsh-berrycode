@@ -1281,7 +1281,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
           expectedOutcomes.set(runId, { tier: 3, outcome: 'aborted' });
         }
 
-        // Between runs, session must be cleanly IDLE with zero tools & zero capsule
+        // Between runs, session must be cleanly IDLE with zero latched tools (berry_plan remains the self-bootstrap entry) & zero capsule
         expect(service.getActiveRunSummary(sessionId)).toBeNull();
         expect(host.visibleToolsFor(leadAgent)).toEqual(['berry_plan']);
         expect(capsuleBytes(host.renderPromptCapsule(leadAgent))).toBe(0);
@@ -1730,7 +1730,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
       const heapDeltaBytes = heapAfter - heapBefore;
       expect(heapDeltaBytes).toBeLessThan(128 * 1024 * 1024);
 
-      // T0/T1 remained strictly zero-footprint & transient state clean
+      // T0/T1 remained zero-footprint (no latched tools; berry_plan is the self-bootstrap entry) & transient state clean
       expect(state.sessionToRun.size).toBe(0);
       expect(host.visibleToolsFor(t01Agent)).toEqual(['berry_plan']);
       expect(capsuleBytes(host.renderPromptCapsule(t01Agent))).toBe(0);

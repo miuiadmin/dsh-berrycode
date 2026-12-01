@@ -1196,7 +1196,7 @@ try {
   assert.equal(pipeLeafRan, false);
   assert.ok(String(parseJson(t1R3).reason).includes('R3_OBFUSCATED_PIPE'));
 
-  // Still strictly zero-tax after T1!
+  // Still zero-tax after T1 (berry_plan remains the self-bootstrap entry)!
   assert.equal(Buffer.byteLength(host.renderCapsule(agent), 'utf8'), 0);
   assert.deepEqual(host.visibleToolsFor(agent), ['berry_plan']);
   assert.equal(renderLiveDock(), null);
@@ -2182,7 +2182,7 @@ try {
   // Compiled CLI `status`
   const cliStatus = runCompiledCli(['status'], repoRoot, dshHome);
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'), cliStatus.stdout);
+  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'), cliStatus.stdout);
 
   // Compiled CLI `debt` (clean after human retirement)
   const cliDebtClean = runCompiledCli(['debt'], repoRoot, dshHome);
@@ -2250,7 +2250,7 @@ try {
   assert.deepEqual(leakedAux, [], `Leaked auxiliary temp dirs: ${leakedAux.join(', ')}`);
 
   console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest: PASS');
-  console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK');
+  console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
   console.log(`CLI debt       : active=[upgrade_due] ${debtNoteId} -> post-retire=No active debt ledger`);
   console.log(`CLI export     : exit=0 | eventChainValid=true | oracles=${exportedPayload.oracles.length} | curia=repoRoot/.agents`);
   console.log(`Curia strict   : exit=0 | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);

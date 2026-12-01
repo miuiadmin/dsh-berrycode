@@ -73,7 +73,7 @@ describe('examples/run-global-social-graph-20k-scale-demo.mjs Large-Project Demo
       '[Stage 4] Compiled CLI From Deep Nested graph/svc-40/src/ (Both Main & wt-feed!) + Curia Strict (0 warnings) + Worktree Cleanup Audit',
       'Deep CLI check : cwd=graph/svc-40/src (main & wt-feed) | exit=0 | zero node:sqlite |',
       '| PASS',
-      'Deep CLI status: main=IDLE/sentinel=OK | wt-feed=IDLE/sentinel=OK | debt=100% isolated (0 leaks)',
+      'Deep CLI status: main=IDLE/sentinel=PINNED@open | wt-feed=IDLE/sentinel=PINNED@open | debt=100% isolated (0 leaks)',
       'Deep CLI export: main=4/4 units & oracles (VALID) | wt-feed=2/2 units & oracles (VALID) | curia=worktreeRoot/.agents',
       'Curia strict   : exit=0 | main-repo=0warn, wt-feed=0warn | 告警 0 条',
       'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | packfilesIntact=true | worktreePruned=true | HEAD=UNTOUCHED | crashRef=INTACT | exposedBugs=',

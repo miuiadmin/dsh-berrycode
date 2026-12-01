@@ -51,7 +51,7 @@ describe('examples/run-distributed-microservices-demo.mjs Large-Project Demo #14
         'direct write BLOCKED (R2_NON_GOAL) + side-effect bash ROLLED BACK (infra/k8s/prod-deploy.yaml restored, infra/k8s/human-notes.yaml untouched)',
         'u-ml-scorer-py=done',
         '[Stage 4] Mid-Flight SIGKILL Crash + Stale .git/index.lock + CLI rollback + Cold /berry resume -> IDLE',
-        'sentinel=OK',
+        'sentinel=PINNED@open',
         'Rollback snapshot complete:',
         'clearedLocks=1',
         'HEAD unchanged=true | human WIP intact=true',

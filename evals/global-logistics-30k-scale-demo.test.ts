@@ -73,7 +73,7 @@ describe('examples/run-global-logistics-30k-scale-demo.mjs Large-Project Demo #4
       '[Stage 4] Compiled CLI From Deep Nested logistics/svc-60/src/ (Both Main & wt-routing!) + Curia Strict (0 warnings) + Worktree Cleanup Audit',
       'Deep CLI check : cwd=logistics/svc-60/src (main & wt-routing) | exit=0 | zero node:sqlite |',
       '| PASS',
-      'Deep CLI status: main=IDLE/sentinel=OK | wt-routing=IDLE/sentinel=OK | debt=100% isolated (0 leaks)',
+      'Deep CLI status: main=IDLE/sentinel=PINNED@open | wt-routing=IDLE/sentinel=PINNED@open | debt=100% isolated (0 leaks)',
       'Deep CLI export: main=4/4 units & oracles (VALID) | wt-routing=2/2 units & oracles (VALID) | curia=worktreeRoot/.agents',
       'Curia strict   : exit=0 | main-repo=0warn, wt-routing=0warn | 告警 0 条',
       'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | packfilesIntact=true | worktreePruned=true | HEAD=UNTOUCHED | crashRef=INTACT | exposedBugs=',

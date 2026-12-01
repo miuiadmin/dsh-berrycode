@@ -64,7 +64,7 @@ describe('examples/run-energy-grid-scada-chaos-demo.mjs Large-Project Demo #44 (
         'attested | state=IDLE/completed | events=',
         '(chain=VALID) | PRAGMA integrity_check=ok',
         'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest: PASS',
-        'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+        'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
         'CLI export     : exit=0 | eventChainValid=true | units=5/5 | oracles=5/5 | curia=repoRoot/.agents',
         'Curia strict   : exit=0 |',
         '告警 0 条',

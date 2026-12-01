@@ -1533,11 +1533,11 @@ try {
   assert.equal(cliStatusAudit2.status, 0, `wt-audit CLI status failed: ${cliStatusAudit2.stderr}`);
   assert.equal(cliStatusHotfix2.status, 0, `wt-hotfix CLI status failed: ${cliStatusHotfix2.stderr}`);
 
-  assert.ok(cliStatusMain2.stdout.includes(`run=${runMainId}`) && cliStatusMain2.stdout.includes('tier=T3') && cliStatusMain2.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatusMain2.stdout.includes(`run=${runMainId}`) && cliStatusMain2.stdout.includes('tier=T3') && cliStatusMain2.stdout.includes('sentinel=PINNED@open'));
   assert.ok(!cliStatusMain2.stdout.includes(runAuditId) && !cliStatusMain2.stdout.includes(runHotfixId));
-  assert.ok(cliStatusAudit2.stdout.includes(`run=${runAuditId}`) && cliStatusAudit2.stdout.includes('tier=T2') && cliStatusAudit2.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatusAudit2.stdout.includes(`run=${runAuditId}`) && cliStatusAudit2.stdout.includes('tier=T2') && cliStatusAudit2.stdout.includes('sentinel=PINNED@open'));
   assert.ok(!cliStatusAudit2.stdout.includes(runMainId) && !cliStatusAudit2.stdout.includes(runHotfixId));
-  assert.ok(cliStatusHotfix2.stdout.includes(`run=${runHotfixId}`) && cliStatusHotfix2.stdout.includes('tier=T2') && cliStatusHotfix2.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatusHotfix2.stdout.includes(`run=${runHotfixId}`) && cliStatusHotfix2.stdout.includes('tier=T2') && cliStatusHotfix2.stdout.includes('sentinel=PINNED@open'));
   assert.ok(!cliStatusHotfix2.stdout.includes(runMainId) && !cliStatusHotfix2.stdout.includes(runAuditId));
 
   const cliDebtMain2 = runCompiledCli(['debt'], mainRepo, dshHome);
@@ -1752,7 +1752,7 @@ try {
       debtTag: 'MAIN-LEDGER-DEBT',
       otherDebtIds: [auditDebtId, hotfixDebtId],
       expectStatusExit: 0,
-      expectStatusMatch: 'IDLE (no active run) | sentinel=OK',
+      expectStatusMatch: 'IDLE (no active run) | sentinel=PINNED@open',
       expectChainValid: true,
     },
     {
@@ -1764,7 +1764,7 @@ try {
       debtTag: 'AUDIT-CLEARING-DEBT',
       otherDebtIds: [mainDebtId, hotfixDebtId],
       expectStatusExit: 0,
-      expectStatusMatch: 'IDLE (no active run) | sentinel=OK',
+      expectStatusMatch: 'IDLE (no active run) | sentinel=PINNED@open',
       expectChainValid: true,
     },
     {

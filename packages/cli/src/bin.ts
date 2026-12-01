@@ -38,7 +38,7 @@ async function resolveGitInfo(cwd: string): Promise<{ isGit: boolean; gitCommonD
   return { isGit: true, gitCommonDir: common ? resolve(safeReal(abs), common) : abs, repoRoot: top ? resolve(safeReal(abs), top) : abs };
 }
 
-type StoreRes<T> = { readonly status: 'no_sqlite' | 'no_db' } | { readonly status: 'tampered'; readonly detail: string } | { readonly status: 'ok'; readonly value: T };
+type StoreRes<T> = { readonly status: 'no_sqlite' | 'no_db' } | { readonly status: 'tampered' | 'refused'; readonly detail: string } | { readonly status: 'ok'; readonly value: T };
 
 async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn: (ctx: SqliteCtx) => T): Promise<StoreRes<T>> {
   let sqlite: typeof import('node:sqlite');
@@ -53,13 +53,16 @@ async function withExistingStore<T>(cwd: string, dshHome: string | undefined, fn
     try {
       probe.exec('PRAGMA busy_timeout = 5000;');
       const qc = (probe.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined)?.quick_check;
-      const uv = Number((probe.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0);
-      if (qc !== 'ok' || uv < 1) return { status: 'tampered', detail: qc !== 'ok' ? `quick_check=${qc ?? 'failed'}` : 'uninitialized schema (user_version=0)' };
+      if (qc !== 'ok') return { status: 'tampered', detail: `quick_check=${qc ?? 'failed'}` };
     } finally { probe.close(); }
     store = engines.SqliteStateStore.open({ dbPath, readOnly: true });
     await store.bridgeMovedWorktreeRun(repoRoot);
     return { status: 'ok', value: fn({ engines, repoRoot, store }) };
-  } catch (err) { return { status: 'tampered', detail: err instanceof Error ? err.message : String(err) }; }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err), code = err instanceof Error ? (err as { readonly code?: unknown }).code : undefined;
+    if (code === 'SCHEMA_NEEDS_MIGRATION' || code === 'SCHEMA_VERSION_TOO_NEW') return { status: 'refused', detail: `CONTROL_PLANE_TAMPERED: ${detail}` };
+    return code === 'READ_ONLY_STORE_WRITE' ? { status: 'refused', detail } : { status: 'tampered', detail };
+  }
   finally { store?.close(); }
 }
 
@@ -106,18 +109,15 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
 
 async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
   const res = await withExistingStore(cwd, dshHome, ({ repoRoot, store }) => {
-    const sentinel = store.assertIntegritySentinel();
-    if (!sentinel.ok) return fail(`CONTROL_PLANE_TAMPERED: ${sentinel.detail}`);
-    const sentinelLabel = store.snapshotPinned ? 'OK(snapshot-pinned; post-open changes not observable)' : 'OK';
-    const run = findActiveRun(store, repoRoot);
+    const sentinel = store.assertIntegritySentinel(); if (!sentinel.ok) return fail(`CONTROL_PLANE_TAMPERED: ${sentinel.detail}`);
+    const sentinelLabel = store.snapshotPinned ? 'PINNED@open (read-only WAL snapshot; post-open writes are not observable)' : 'OK'; const run = findActiveRun(store, repoRoot);
     if (!run) return ok(`BerryCode status: IDLE (no active run) | sentinel=${sentinelLabel}`);
-    const chain = verifyEventHashChain(store.listEvents(run.runId));
-    if (!chain.ok) return fail(`CONTROL_PLANE_TAMPERED: broken event chain at index ${chain.brokenAtIndex}`);
+    const chain = verifyEventHashChain(store.listEvents(run.runId)); if (!chain.ok) return fail(`CONTROL_PLANE_TAMPERED: broken event chain at index ${chain.brokenAtIndex}`);
     const snap = store.runInShortTx((tx) => ({ reqs: tx.listRequirements(run.runId), units: tx.listUnits(run.runId), oracles: tx.listOracles(run.runId) }));
     const done = snap.units.filter((u) => u.status === 'done').length, proven = snap.oracles.filter((o) => o.proofStatus === 'proven').length;
     return ok(`BerryCode status: run=${run.runId} state=${run.state} tier=T${run.tier} rev=${run.objectiveRevision} epoch=${run.workspaceTreeEpoch} reqs=${snap.reqs.length} units=${done}/${snap.units.length} oracles=${proven}/${snap.oracles.length} sentinel=${sentinelLabel} tokens=${run.spentTokens} usd=${run.spentUsd.toFixed(4)}`);
   });
-  if (res.status === 'tampered') return fail(`CONTROL_PLANE_TAMPERED: ${res.detail}`);
+  if (res.status === 'refused' || res.status === 'tampered') return fail(res.status === 'refused' ? res.detail : `CONTROL_PLANE_TAMPERED: ${res.detail}`);
   return res.status === 'ok' ? res.value : ok(`BerryCode status: IDLE (${res.status === 'no_sqlite' ? 'sqlite unavailable' : 'no active run'})`);
 }
 
@@ -131,7 +131,7 @@ async function cmdDebt(cwd: string, args: readonly string[], dshHome?: string): 
     }
     return [...seen.values()];
   });
-  if (res.status === 'tampered') return fail(`CONTROL_PLANE_TAMPERED: ${res.detail}`);
+  if (res.status === 'refused' || res.status === 'tampered') return fail(res.status === 'refused' ? res.detail : `CONTROL_PLANE_TAMPERED: ${res.detail}`);
   if (res.status !== 'ok' || res.value.length === 0) return ok('No active debt ledger');
   return ok([`Active debt ledger (${res.value.length}):`, ...res.value.map((n) => `- [${n.status}] ${n.noteId} (${n.scopePath}) ${n.title}: ${n.summary}`)].join('\n'));
 }
@@ -172,7 +172,7 @@ async function cmdExport(cwd: string, args: readonly string[], dshHome?: string)
       return ok([`Exported run ${runId} (chain=${r.eventChainValid ? 'VALID' : 'BROKEN'}, ${r.durationMs}ms)`, `json: ${r.jsonPath}`, `md: ${r.mdPath}`, ...(r.curiaReportPath ? [`curiaReport: ${r.curiaReportPath}`] : []), ...(r.curiaNotePath ? [`curiaNote: ${r.curiaNotePath}`] : [])].join('\n'));
     } catch (err) { if (err instanceof engines.ControlPlaneTamperedError) throw err; return fail(err instanceof Error ? err.message : String(err)); }
   });
-  if (res.status === 'tampered') return fail(`CONTROL_PLANE_TAMPERED: ${res.detail}`);
+  if (res.status === 'refused' || res.status === 'tampered') return fail(res.status === 'refused' ? res.detail : `CONTROL_PLANE_TAMPERED: ${res.detail}`);
   return res.status === 'ok' ? res.value : fail(res.status === 'no_sqlite' ? 'Export requires node:sqlite support' : `No BerryCode state DB found for workspace: ${cwd}`);
 }
 

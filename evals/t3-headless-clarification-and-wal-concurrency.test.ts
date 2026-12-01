@@ -1258,7 +1258,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
 
         if (res.args[0] === 'status') {
           expect(res.stdout).toContain(`run=${runId}`);
-          expect(res.stdout).toContain('sentinel=OK');
+          expect(res.stdout).toContain('sentinel=PINNED@open');
         } else if (res.args[0] === 'debt') {
           expect(res.stdout).toContain('Active debt ledger');
         } else if (res.args[0] === 'check') {
@@ -1323,7 +1323,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
       expect(finalStatus.exitCode, `final status failed:\n${finalStatus.stderr}`).toBe(0);
       expect(finalStatus.stdout).toContain(`run=${runId}`);
       expect(finalStatus.stdout).toContain(`reqs=${completedHostBatches}`);
-      expect(finalStatus.stdout).toContain('sentinel=OK');
+      expect(finalStatus.stdout).toContain('sentinel=PINNED@open');
       expect(finalDebt.exitCode, `final debt failed:\n${finalDebt.stderr}`).toBe(0);
       expect(finalDebt.stdout).toContain('Active debt ledger');
 

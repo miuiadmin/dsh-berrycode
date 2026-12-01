@@ -2387,7 +2387,7 @@ async function main() {
     // Compiled CLI `status`
     const cliStatus = runCompiledCli(['status'], repoRoot, dshHome);
     assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'), cliStatus.stdout);
+    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'), cliStatus.stdout);
 
     // Compiled CLI `debt` (verifies our 33 active protocol debt ledger entries are surfaced!)
     const cliDebt = runCompiledCli(['debt'], repoRoot, dshHome);
@@ -2432,7 +2432,7 @@ async function main() {
     assert.deepEqual(rustTargetInRepo, [], `Rust target/ leaked into repoRoot: ${rustTargetInRepo.join(', ')}`);
 
     console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest: PASS');
-    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK');
+    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
     console.log('CLI debt       : exit=0 | Active debt ledger (33): verified');
     console.log(`CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/5 | oracles=${exportedPayload.oracles.length}/5 | curia=repoRoot/.agents`);
     console.log(`Curia strict   : exit=0 | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);

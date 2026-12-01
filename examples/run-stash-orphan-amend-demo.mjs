@@ -1543,7 +1543,7 @@ try {
   assert.ok(cliCheck.stdout.includes('diff-guard: PASS'), cliCheck.stdout);
   const cliStatus = runCompiledCli(['status'], wtRelease, dshHome);
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'), cliStatus.stdout);
+  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'), cliStatus.stdout);
   const cliExport = runCompiledCli(['export', '--run', releaseRunId, '--json', '--curia'], wtRelease, dshHome);
   assert.equal(cliExport.status, 0, `CLI export failed:\n${cliExport.stdout}\n${cliExport.stderr}`);
   const exportMeta = JSON.parse(cliExport.stdout);
@@ -1573,7 +1573,7 @@ try {
   assert.equal(cliRecheck.status, 0, `Post-export CLI re-check failed:\n${cliRecheck.stdout}\n${cliRecheck.stderr}`);
   assert.ok(cliRecheck.stdout.includes('curia-docs'), `Expected curia-docs analyzer on exported notes:\n${cliRecheck.stdout}`);
   console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS');
-  console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK');
+  console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
   console.log(
     `CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=3/3 | curia=wt-release/.agents | secretLeaks=0`,
   );

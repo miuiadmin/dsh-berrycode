@@ -1834,7 +1834,7 @@ try {
   });
   assert.equal(cliStatus.status, 0, `Unpacked CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
   assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE'));
-  assert.ok(cliStatus.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('sentinel=PINNED@open'));
 
   // 4c. Unpacked CLI `debt`
   const cliDebt = spawnSync(process.execPath, ['--no-warnings', unpackedCliBin, 'debt'], {
@@ -1888,7 +1888,7 @@ try {
 
   console.log(`P1-P4 closeout : ${runId} -> state=${closeRes.state} / ${closeRes.outcome} | Dock=hidden | PRAGMA integrity_check=ok`);
   console.log(`Event chain    : ${events.length} events (>= 120) | verifyEventHashChain=VALID`);
-  console.log(`Unpacked CLI   : check=PASS (zero node:sqlite) | status=IDLE/sentinel=OK | debt=1 active | export=eventChainValid:true (25 units/25 oracles)`);
+  console.log(`Unpacked CLI   : check=PASS (zero node:sqlite) | status=IDLE/sentinel=PINNED@open | debt=1 active | export=eventChainValid:true (25 units/25 oracles)`);
   console.log(`Curia strict   : exit=0 | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);
   console.log(`Integrity audit: sqliteInRepo=0 | HEAD=UNCHANGED | WIP=INTACT | exposedBugs=${exposedBugs.length}`);
   for (const bug of exposedBugs) {

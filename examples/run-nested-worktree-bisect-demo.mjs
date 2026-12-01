@@ -962,7 +962,7 @@ try {
 
   const cliStatus = runCompiledCli(['status'], deepSubdir, dshHome);
   assert.equal(cliStatus.status, 0, `deep CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'));
 
   const checkDocsDst = join(wtNested, '.agents/tools/check-docs.mjs');
   mkdirSync(dirname(checkDocsDst), { recursive: true });
@@ -1020,7 +1020,7 @@ try {
   assert.deepEqual(await listDirtyPaths(mainRepo), [], 'Expected clean main after cleanup');
 
   console.log(`Deep CLI check : cwd=src/a/b/c (wt-nested) | exit=0 | zero node:sqlite | PASS`);
-  console.log(`Deep CLI status: wt-nested=IDLE/sentinel=OK | export=1/1 units & oracles (VALID) | curia=worktreeRoot/.agents`);
+  console.log(`Deep CLI status: wt-nested=IDLE/sentinel=PINNED@open | export=1/1 units & oracles (VALID) | curia=worktreeRoot/.agents`);
   console.log(`Curia strict   : exit=0 | wt-nested=0warn | 告警 0 条`);
   console.log(
     `Purity audit   : sqliteInRepo=0 | worktreePruned=true (3->1) | wtMetaLeftovers=0 | HEAD=UNTOUCHED | exposedBugs=0`,

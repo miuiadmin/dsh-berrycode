@@ -179,8 +179,8 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
    - **R2 Non-Goal 与租约边界**：按「上溯最近存在祖先再 `realpath` + Git 仓边界」拦截越界写域、symlink 逃逸与嵌套子模块写入；
    - **R3 不可逆数据销毁与高危混淆红线**：拦截破坏性 DB/FS 命令、高信噪比混淆管道与本地新建危险脚本，无 OS 沙箱时收紧确认；
    - **R4 传递式测试底座闭包与硬链接禁区**：未经人类授权豁免，禁改锁定测试及其传递闭包（配置/helper/conftest/runner），并验证受保护路径 `(dev, ino)` 与 `stat.nlink === 1`。
-> **Wave 97/98 治理补强**：审计提示词中的需求/单元/`argv` 载荷以唯一围栏与「不可信数据」前言注入并剥控制字符；Run 启动即把启动前已存在的持久 PTY/shell 会话登记为后台写者，使其仍可写时 `unit_ready` 无法通过；T3 澄清闸门要求 preflight 的每个 blocking question id 均被回答。
-> **性能阈值口径（v1.2 追加）**：I2 的 O(dirty) 与各演示耗时红线以开发机实测为准；E2E 侧统一经 `examples/perf-budget.mjs` 按机器系数放大（CI 设 `BERRY_E2E_PERF_BUDGET`/`BERRY_E2E_MACHINE_BUDGET`），只放大不缩小，本地保持严苛。
+> **Wave 97/98/101 治理补强**：凡嵌入不可信或 Agent 自撰内容（`requirements`/`units`/`oracles.argv`、目标文本、测试输出等）的提示词，一律以每次调用新生成的唯一 nonce（unique nonce）围栏并附显式「不可信数据」前言（untrusted-data preamble）注入、剥控制字符；高危工具（RCE MCP、持久化 PTY、shell 家族等）按**能力形状（capability-shaped，名称模式）**分类（如 `mcp__*` 中的 `js|eval|exec|shell|run_code|repl`、`pty`/`terminal`/`tty`/`bash-persistent`、`bash`/`sh`/`zsh`/`pwsh`），不以精确名称白名单/黑名单作为唯一依据；Run 启动即把启动前已存在的持久 PTY/shell 会话登记为后台写者，使其仍可写时 `unit_ready` 无法通过；T3 澄清闸门要求 preflight 的每个 blocking question id 均被回答。
+> **性能阈值口径（v1.2 追加）**：I2 的 O(dirty) 与各演示耗时红线以开发机实测为准；E2E 侧统一经 `examples/perf-budget.mjs` 按机器系数放大（CI 设 `BERRY_E2E_PERF_BUDGET`/`BERRY_E2E_MACHINE_BUDGET`），只放大不缩小，本地保持严苛。裸绝对延迟红线由 [evals/latency-budget-integrity.test.ts](../evals/latency-budget-integrity.test.ts) 静态强制禁止。聚合统计量与单样本或另一阶段的时序断言由 [evals/assertion-shape-integrity.test.ts](../evals/assertion-shape-integrity.test.ts) 静态强制禁止。
 
 3. **全非只读工具 O(dirty) 对账与加固 Git**：在 `tools/execute` around-dispatch 登记 `exec.token`（覆盖 `bash`/`pwsh`/`apply_patch`/`mcp__*` 等只读白名单外全量工具，禁 `!result.isError` 跳过），管控持久化 PTY；写后用 `git --no-optional-locks status --porcelain=v2 -z` + 选择性预镜像对账回滚（引擎自身开销 O(dirty)+O(index)，中小仓毫秒级；大仓总延迟由 Git status 的 O(tracked) lstat 扫描主导，分级延迟门禁见 `evals/` 规模化回归套件），全部 Git 经 `execHardenedGit()` + 签名记忆化 Control-Plane Digest（W87-04：warm 稳态 ~1–6ms、cold 首次 ~50ms 量级，控制面变更即重新核验，非恒定 `<3ms`）。该记忆化不变量的正确性由结构验证保证（warm 复验零记忆化 git 子进程），延迟仅作指标报告，不以单样本对比断言。**回滚信任边界含属性面（W94）**：配置作用域一律由 git 自身解析（`config --list --show-scope --show-origin`；system/global 路径取 `git var GIT_CONFIG_SYSTEM`/`GIT_CONFIG_GLOBAL`），`extensions.worktreeConfig` 按 git 布尔语义解析；加固子进程强制 `GIT_ATTR_NOSYSTEM=1`，回滚前以 `attrsTrusted` 比对工作树与 `HEAD` 树属性视图（`git check-attr --source=HEAD`），不一致即失败关闭保留现场、绝不谎报 `rolledBack`。**`git status` 不可用**（如上游 git 索引缺陷导致非零退出）同样受控失败关闭：`reconcile` 返回 `FIREWALL_BLOCKED` 结果、`capture` 抛出携带 `FIREWALL_BLOCKED` 错误码的错误，绝不裸 `throw` 逃逸。
 
@@ -203,9 +203,9 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 ### 4.5 I5. 可持续发展（活体台账 + 无损取证 + 仓外战报 + 12 腿自检 & 消融红线）
 
 1. **强类型 FTS5 活体台账**：`ledger_notes` 取消自由文本 `trigger_predicate`，改用强类型可选列 `due_at`/`max_file_loc`，由 3 条 FTS5 触发器实时同步。
-2. **无损崩溃取证（MTTR < 10s）**：崩溃恢复先按三分契约清陈旧锁（带 pid 且属主已死立即清；无主锁仅 mtime 年龄 ≥ 60s 清；活 PID 与未过龄无主锁保留，且无主锁绝不探 PID 0；Wave 97 起快照走 `GIT_INDEX_FILE` 临时索引、不写真实 index，按龄清锁的风险已结构性收窄），再存脏现场至 `refs/berrycode/crash/<run>/<ts>`（同毫秒碰撞退避为 `<ts>-<pid>`）、不移分支 HEAD 仅还原受管路径并保留 Run 前人类 WIP；`forensics.ts` 末尾 4KB seek + 强制凭据脱敏生成 `RecoveryBriefing`（≤1.5KB）。
+2. **无损崩溃取证（MTTR < 10s）**：崩溃恢复先按三分契约清陈旧锁（带 pid 且属主已死立即清；无主锁仅 mtime 年龄 ≥ 60s 清；活 PID 与未过龄无主锁保留，且无主锁绝不探 PID 0；Wave 97 起快照走 `GIT_INDEX_FILE` 临时索引、不写真实 index，按龄清锁的风险已结构性收窄），再存脏现场至 `refs/berrycode/crash/<run>/<ms>`（同毫秒碰撞退避为 `<ms>-<pid>`）、不移分支 HEAD 仅还原受管路径并保留 Run 前人类 WIP；`forensics.ts` 末尾 4KB seek + 强制凭据脱敏生成 `RecoveryBriefing`（≤1.5KB）。
 3. **仓外黑匣子战报与一键 Curia 导出**：`flight-exporter.ts`（0 LLM `<50ms`）默认导出至仓外 `exports/<runId>.{md,json}`，显式 `/berry export --curia` 直出通过 `check-docs.mjs --strict` 的复盘档案；模块 `design.md` 可选沿用项目验收双戳惯例 `> Verified:` + `> Quality reviewed:`（Curia 2.7 默认检查器已移除节级双戳门禁，现行文档规范见 `.agents/README.md`）。
-4. **12 腿 `berrycode selftest` 与消融四红线**：`selftest` 覆盖仓外哨兵、加固 Git、硬链接、0 用例、空壳评估与迁移器；四条发版红线：T0/T1 额外 Token = **0**（P99 < 1.0ms）、T2/T3 总 Token 增幅 **≤ +10%**、安全红线 **100%**、假阳性 **< 2%** 且启动 **< 3s**。
+4. **12 腿 `berrycode selftest` 与消融四红线**：`selftest` 覆盖仓外哨兵、加固 Git、硬链接、0 用例、空壳评估与迁移器；四条发版红线：T0/T1 额外 Token = **0**（静态自举入口 `berry_plan` 不计入额外 Token；P99 < 1.0ms）、T2/T3 总 Token 增幅 **≤ +10%**、安全红线 **100%**、假阳性 **< 2%** 且启动 **< 3s**。
 
 ---
 
@@ -214,6 +214,10 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 ### 5.1 强类型仓外 SQLite 核心模型（6 张单职责运行表 + 1 张台账表 `ledger_notes`，含 FTS5 影子表）
 
 > **存储铁律**：`$DSH_HOME/berrycode/repos/<sha256(realpath(git-common-dir)).slice(0,16)>/state.db`（权限 `0700`/`0600`、WAL、短同步事务、`PRAGMA user_version` 在线迁移器）是运行态唯一权威，目标仓库零点文件污染。
+
+**只读打开契约（read-only open，`SqliteStateStore.open({ readOnly: true })`）**：只读打开**永不迁移（no migrate）、不建库/不建目录（no create）、不改权限（no chmod）、不 checkpoint、不写任何页（no write）**；仅设置 `busy_timeout` 并以 `BEGIN` 固定 WAL 快照。打开时校验 `PRAGMA user_version` 必须与 `CODE_SCHEMA_VERSION` 精确一致：高于则以类型化 `SchemaVersionTooNewError`（`SCHEMA_VERSION_TOO_NEW`）拒绝，低于则以类型化 `SchemaNeedsMigrationError`（`SCHEMA_NEEDS_MIGRATION`）拒绝并提示走可写打开或 `berry migrate`，绝不就地迁移或降级。只读句柄的完整性哨兵**如实报告为 pinned-at-open**：`PRAGMA data_version` 与 `criticalTableSha256` 绑定打开时的只读快照，不把外部提交误报为篡改；打开后唯一保留的失配断言是数据库文件 inode 被替换（`ino` 变化即 `CONTROL_PLANE_TAMPERED`）。
+
+**哨兵投影边界（`criticalTableSha256`）**：投影覆盖 `runs` / `requirements` / `work_units` / `oracles` / `dep_index` / `ledger_notes` / `events` 的全部业务列，并**扩展纳入 `events.created_at` 与 `sqlite_sequence` 中 `events` 的自增高水位**，使同哈希链事件的落盘时间与 `AUTOINCREMENT` 复用/回卷同样可被察觉。**刻意不覆盖**：`ledger_notes_fts` 的 FTS5 影子表（由 `ledger_notes` 与触发器派生，源表已覆盖）、SQLite 内部元数据与 schema DDL（`sqlite_master`、`sqlite_stat*`、PRAGMA 设置）、WAL/SHM 边车文件及文件 `mtime`/`size`（只以 `ino` 断言替换）、以及当前 workspace/owner 投影范围之外的行；这些由只读快照、schema 版本门与 `ino` 断言分工兜底，不在哨兵中重复计账。
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -471,7 +475,7 @@ END;
 
 ### 8.1 Monorepo 目录结构（核心生产源码红线 ≤ 7,500 LOC；实测为易变计数，见下方现场命令）
 
-> 实测 LOC 是易变计数，不手抄进标准正文：现场执行 `wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts packages/dsh-host/src/bridges/*.ts`（合计硬红线 ≤ 7,500）。示例与回归套件计数亦单源：示例见 [examples/README.md](../examples/README.md)，套件以 `pnpm vitest run` 现场清点。
+> 实测 LOC 是易变计数，不手抄进标准正文：现场执行 `wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts packages/dsh-host/src/bridges/*.ts`。合计硬红线由 `CORE_LOC_CEIL = 7500`（≤ 7,500）单一常量定义、engines 单包由 `ENGINES_LOC_CEIL = 2950`（≤ 2,950）定义，二者统一来自 [evals/helpers/loc-budget.ts](../evals/helpers/loc-budget.ts)，并由 [evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts) 静态禁止在 `evals/` / `examples/` 手抄上限。示例与回归套件计数亦单源：示例见 [examples/README.md](../examples/README.md)，套件以 `pnpm vitest run` 现场清点。演示标记与 eval 断言的一致性由 [evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts) 静态校验。
 
 ```text
 dsh-berrycode/
@@ -506,4 +510,4 @@ dsh-berrycode/
 | **M0：纯内核与契约骨架** | ~1,900 LOC | Monorepo 脚手架 + `@berrycode/core`（5 态 14 边 FSM、覆盖图、`verifyAssessmentTruth`、`event_hash`、`model-router`、R1–R4、3 桶 Flaky 分诊、Ports）+ CI 依赖方向 AST 门禁 | 100% 离线单测覆盖全部 14 边与异常分支；Layer 0 严格 0 Node I/O / 0 `@deepseek-ai/*` |
 | **M1：最小闭环引擎 + DSH MVP（T0–T2）** | ~3,550 LOC<br>(M1a 2,400 + M1b 1,150) | `engines` 底座（仓外 SQLite + RAM 哨兵 + 迁移器、O(dirty) 对账 + `execHardenedGit`、传递测试闭包原地验证 + 机器报告 0 用例必红 + V8/LCOV + Flaky 2 探针、扩展 `diff-guard`、`native-analyzers`、`selftest` 12 腿）+ `dsh-host` MVP（自包含打包、Preset 动态探测、`skillCtx.plugin`、2 工具锁存、`tools/execute` 无条件对账、PTY/MCP 管控、`tokenMeter`、HMR） | 本机 DSH `0.2.2-rc.5` 隔离 Profile 实测：T0/T1 严格 0 B / P99 < 1.0ms；实拦仓外 DB 篡改、`bash` 抛错逃逸、硬链接穿透、0 用例假绿与 `update_goal(complete)` 绕过；12 腿 `selftest` 全绿 |
 | **M2：UltraCode T3 引擎 + 极简 Dock** | ~1,300 LOC<br>(engines 550 + host 500 + client 250) | `forensics`（无损崩溃恢复 + 脱敏 `RecoveryBriefing`）+ `context-prewarmer`（L1 Living Reuse Catalog + 子代理预热包）+ `flight-exporter`（仓外战报 + `--curia`）+ `workflow-templates` & `workflow-assess-gate`（宿主直调 `workflowEngine.start()` + 四重物理证明 + 检查点分层 + 跨轮熔断）+ `goal-subagent`（动态模型路由）+ `packages/client` 单行 Dock | 实测 `/berry ultracode` 跑通预研 → 一次性澄清 → 15+ 原子任务 → 分层评估；实拦空壳评估、模型自调 `amend` 与未评估关单；模拟 `SIGKILL` / `compaction` / `/berry amend` 在 **< 10s** 内无损续跑 |
-| **M3：CLI、消融基准与可选扩展** | ~450 LOC | `packages/cli` + `/berry ablate` + 10–20 跨仓评测基准 + 独立可选扩展包示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，独立计账不占核心 ≤ 7,500 LOC 红线） | 通过 4 条发版红线：T0/T1 0 Token、T2/T3 总 Token 增幅 ≤ +10%、安全 100%、假阳性 < 2%、启动 < 3s |
+| **M3：CLI、消融基准与可选扩展** | ~450 LOC | `packages/cli` + `/berry ablate` + 10–20 跨仓评测基准 + 独立可选扩展包示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，独立计账不占核心 ≤ 7,500 LOC 红线） | 通过 4 条发版红线：T0/T1 0 Token（`berry_plan` 自举入口不计）、T2/T3 总 Token 增幅 ≤ +10%、安全 100%、假阳性 < 2%、启动 < 3s |

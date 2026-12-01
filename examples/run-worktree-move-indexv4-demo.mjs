@@ -1505,14 +1505,12 @@ try {
   assert.equal(cliCheckMoved.status, 0, `CLI check from moved worktree failed:\n${cliCheckMoved.stdout}\n${cliCheckMoved.stderr}`);
   assert.ok(cliCheckMoved.stdout.includes('BerryCode check (git): PASS'), cliCheckMoved.stdout);
   const cliStatusMoved = runCompiledCli(['status'], wtNew, dshHome);
-  assert.equal(cliStatusMoved.status, 0);
-  assert.ok(
-    cliStatusMoved.stdout.includes(`run=${runId}`) && cliStatusMoved.stdout.includes('state=EXECUTING'),
-    `Expected the moved-path CLI re-key bridge to surface the ACTIVE run, got: ${cliStatusMoved.stdout}`,
-  );
-  // The bridge re-keyed the shared runs row to the canonical moved path. That is an
-  // external write from the host store's perspective: its RAM sentinel is now stale,
-  // so refresh the host handle on the SAME DB before continuing host dispatch.
+  assert.equal(cliStatusMoved.status, 1, 'read-only CLI must refuse to re-key a moved worktree');
+  assert.ok(cliStatusMoved.stderr.includes('Read-only state store cannot write'), cliStatusMoved.stderr);
+  assert.ok(cliStatusMoved.stderr.includes('run from the host or run `berry migrate`'), cliStatusMoved.stderr);
+  assert.ok(!cliStatusMoved.stdout.includes(`run=${runId}`), `Refused CLI must not surface the moved run: ${cliStatusMoved.stdout}`);
+  // Refusal leaves the row keyed by the OLD path. A writable host performs the bridge;
+  // that external write makes the host's RAM sentinel stale, so refresh the SAME DB handle.
   const rekeyProbe = new DatabaseSync(sharedDbPath, { readOnly: true });
   let rekeyedRoot;
   try {
@@ -1520,9 +1518,13 @@ try {
   } finally {
     rekeyProbe.close();
   }
-  assert.equal(rekeyedRoot, canonWs(wtNew), 'CLI bridge must re-key the runs row to the canonical moved path');
+  assert.equal(rekeyedRoot, canonWs(wtOld), 'read-only CLI must not re-key the runs row');
+  const bridged = await storeOld.bridgeMovedWorktreeRun(wtNew);
+  assert.equal(bridged?.runId, runId, 'writable host bridge must re-key the moved worktree run');
   storeOld.close();
   storeOld = SqliteStateStore.open({ dbPath: sharedDbPath, workspaceRoot: wtNew });
+  // W101 F-01：新句柄不继承内存所有权，写前必须由同一会话显式重新取得租约。
+  storeOld.acquireRunLease(runId, tmsAgent.sessionId, process.pid, 60_000);
   tmsState.stores.set(wtOld, storeOld);
   assert.equal(storeOld.assertIntegritySentinel().ok, true, 'Refreshed host store sentinel must re-sync to the re-keyed DB');
   // The bound host session (binding still keyed by the OLD path) DOES see the run.
@@ -1537,10 +1539,10 @@ try {
   assert.equal(recMove.ok, true, `Cross-move reconcile must pass: ${JSON.stringify(recMove)}`);
   assert.equal(recMove.changedPaths.length, 0, 'Move must not change any worktree file');
   console.log(
-    `State identity : sameStateDb=true repoHash=${dbNew.repoHash} | stores[oldPath]=present stores[newPath]=absent(pre-rebind) | dbRowWorkspaceRoot=movedPath(CLI-bridge re-key)`,
+    `State identity : sameStateDb=true repoHash=${dbNew.repoHash} | stores[oldPath]=present stores[newPath]=absent(pre-rebind) | dbRowWorkspaceRoot=oldPath(CLI-refused; writable-host re-keyed)`,
   );
   console.log(
-    'CLI from moved : check=PASS(zero node:sqlite) | status=ACTIVE(CLI re-key bridge moved the runs row to the canonical new path) | hostBoundStatus=ACTIVE | crossMoveReconcile=PASS(0 changes, digest STABLE)',
+    'CLI from moved : check=PASS(zero node:sqlite) | status=REFUSED(read-only CLI cannot re-key; writable host re-keyed the runs row) | hostBoundStatus=ACTIVE | crossMoveReconcile=PASS(0 changes, digest STABLE)',
   );
 
   // Recovery: rebind the session to the moved path (clearSessionRun + latch +
@@ -1560,7 +1562,7 @@ try {
   assert.equal(tmsState.stores.get(wtNew).dbPath, sharedDbPath);
   assert.equal(storeOld.getActiveRun(wtNew)?.runId, runId, 'CLI bridge re-keyed the DB row to the moved path (rebind sees it directly)');
   console.log(
-    'Rebind recovery: clearSessionRun+latch(newPath)+stores.set | hostStatus=ACTIVE | runWorkspaceRootRow=movedPath (CLI-bridge re-key)',
+    'Rebind recovery: clearSessionRun+latch(newPath)+stores.set | hostStatus=ACTIVE | runWorkspaceRootRow=movedPath (writable-host re-key)',
   );
 
   // ==========================================================================
@@ -1737,7 +1739,7 @@ try {
   assert.ok(cliCheck.stdout.includes('diff-guard: PASS'), cliCheck.stdout);
   const cliStatus = runCompiledCli(['status'], wtNew, dshHome);
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'), cliStatus.stdout);
+  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'), cliStatus.stdout);
   const cliExport = runCompiledCli(['export', '--run', runId, '--json', '--curia'], wtNew, dshHome);
   assert.equal(cliExport.status, 0, `CLI export failed:\n${cliExport.stdout}\n${cliExport.stderr}`);
   const exportMeta = JSON.parse(cliExport.stdout);
@@ -1767,7 +1769,7 @@ try {
   assert.equal(cliRecheck.status, 0, `Post-export CLI re-check failed:\n${cliRecheck.stdout}\n${cliRecheck.stderr}`);
   assert.ok(cliRecheck.stdout.includes('curia-docs'), `Expected curia-docs analyzer on exported notes:\n${cliRecheck.stdout}`);
   console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS');
-  console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK');
+  console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
   console.log(
     'CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=3/3 | curia=moved-wt/.agents | secretLeaks=0',
   );

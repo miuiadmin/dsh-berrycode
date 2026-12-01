@@ -2270,7 +2270,7 @@ try {
   // 4b. Compiled CLI `status` from deep 10-level symlinked subdir
   const cliStatusDeep = runCompiledCli(['status'], deepSymSubdir, dshHome);
   assert.equal(cliStatusDeep.status, 0, `CLI status (deep 10-level sym) failed:\n${cliStatusDeep.stdout}\n${cliStatusDeep.stderr}`);
-  assert.ok(cliStatusDeep.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'));
+  assert.ok(cliStatusDeep.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'));
 
   // 4c. Copy real .agents/tools/check-docs.mjs & run `export --json --curia` from deep 10-level symlinked subdir
   const checkDocsDst = join(symRepoRoot, '.agents/tools/check-docs.mjs');

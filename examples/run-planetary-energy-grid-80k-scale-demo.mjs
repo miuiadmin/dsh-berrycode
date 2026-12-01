@@ -2344,7 +2344,7 @@ try {
     // 4b. Compiled CLI `berrycode status` from deep nested grid/svc-160/src/
     const cliStatus = runCompiledCli(['status'], wt.subdir, dshHome);
     assert.equal(cliStatus.status, 0, `${wt.name} deep CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'));
+    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'));
 
     // 4c. Compiled CLI `berrycode debt` from deep nested grid/svc-160/src/ (strict per-worktree isolation!)
     const cliDebt = runCompiledCli(['debt'], wt.subdir, dshHome);
@@ -2442,7 +2442,7 @@ try {
   assert.deepEqual(remainingWtMeta, [], `Expected 0 leftover .git/worktrees entries, got ${remainingWtMeta.join(', ')}`);
 
   console.log(`Deep CLI check : cwd=grid/svc-160/src (main & wt-grid) | exit=0 | zero node:sqlite | ${cliCheckTimings.join(', ')} | PASS`);
-  console.log(`Deep CLI status: main=IDLE/sentinel=OK | wt-grid=IDLE/sentinel=OK | debt=100% isolated (0 leaks)`);
+  console.log(`Deep CLI status: main=IDLE/sentinel=PINNED@open | wt-grid=IDLE/sentinel=PINNED@open | debt=100% isolated (0 leaks)`);
   console.log(`Deep CLI export: main=4/4 units & oracles (VALID) | wt-grid=2/2 units & oracles (VALID) | curia=worktreeRoot/.agents`);
   console.log(`Curia strict   : exit=0 | ${curiaSummaries.join(', ')} | 告警 0 条`);
   console.log(

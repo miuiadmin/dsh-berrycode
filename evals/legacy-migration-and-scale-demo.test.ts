@@ -48,7 +48,7 @@ describe('examples/run-legacy-migration-and-scale-demo.mjs Large-Project Demo #1
       'Hash chains    : mainRun(',
       'events)=VALID | wtRun(',
       'CLI 1/4 check  : exit=0 | BerryCode check (git): PASS',
-      'CLI 2/4 status : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI 2/4 status : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI 3/4 debt   : exit=0 | No active debt ledger',
       'CLI 4/4 export : exit=0 | eventChainValid=true',
       '告警 0 条',

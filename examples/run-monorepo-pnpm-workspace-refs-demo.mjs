@@ -1923,7 +1923,7 @@ async function main() {
     // 4b. `berrycode status` from nested `apps/portal/`
     const cliStatus = runCompiledCli(['status'], nestedPortalCwd, dshHome);
     assert.equal(cliStatus.status, 0, `Nested CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'), cliStatus.stdout);
+    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'), cliStatus.stdout);
 
     // 4c. `berrycode export --run <runId> --json --curia` from nested `apps/portal/`
     const cliExport = runCompiledCli(['export', '--run', runId, '--json', '--curia'], nestedPortalCwd, dshHome);
@@ -1971,7 +1971,7 @@ async function main() {
     assert.deepEqual(sqliteInRepo, [], `SQLite files leaked into repoRoot: ${sqliteInRepo.join(', ')}`);
 
     console.log(
-      'CLI nested     : cwd=apps/portal/ | check=exit=0(zero node:sqlite,diff-guard=PASS,arch-manifest=PASS) | status=IDLE/sentinel=OK',
+      'CLI nested     : cwd=apps/portal/ | check=exit=0(zero node:sqlite,diff-guard=PASS,arch-manifest=PASS) | status=IDLE/sentinel=PINNED@open',
     );
     console.log(
       `CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/4 | oracles=${exportedPayload.oracles.length}/4 | curia=repoRoot/.agents (portal/.agents=absent)`,

@@ -274,7 +274,9 @@ describe('Wave 97 — advisory prompt framing (F4/F13)', () => {
   it('fences assessment/preflight payloads as untrusted data (F4)', () => {
     const src = readFileSync(join(REPO_ROOT, 'packages/dsh-host/src/bridges/workflow-templates.ts'), 'utf8');
     expect(src).toContain('UNTRUSTED DATA from the plan/repo');
-    expect(src).toContain('<<<BERRY_UNTRUSTED_DATA>>>');
+    // W101：静态共享围栏升级为非确定 nonce 围栏，锚点改为形状断言。
+    expect(src).toContain('<<<UNTRUSTED:');
+    expect(src).toContain('<<<END_UNTRUSTED:');
     expect(src).not.toContain('\\\\nTruth: ');
   });
   it('fences R2 failure summaries as untrusted build output (F13)', () => {
@@ -284,6 +286,8 @@ describe('Wave 97 — advisory prompt framing (F4/F13)', () => {
     const fence = readFileSync(join(REPO_ROOT, 'packages/dsh-host/src/untrusted-fence.ts'), 'utf8');
     expect(fence).toContain('UNTRUSTED DATA');
     expect(fence).toContain('<<<UNTRUSTED:${label}:${nonce}>>>');
+    // W101：R2 失败摘要改由共享 fenceUntrusted 围栏（nonce 边界 + 显式 untrusted 前言）。
+    expect(src).toContain("from './untrusted-fence.js'");
   });
 });
 

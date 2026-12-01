@@ -6,6 +6,7 @@ import { resolveSafePath, type SqliteStateStore } from '@berrycode/engines';
 import { probeSubagentsService, probeWorkflowEngine, READ_ONLY_AUDIT_TOOLS, TOOL_EVENT_TYPES, type SessionEventMeter } from '../capabilities.js';
 import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshAgentEventArg, type DshContext, type DshSessionEvent } from '../dsh-types.js';
 import { buildRunSnapshot, type BerrycodeRuntimeState } from '../service.js';
+import { fenceUntrusted } from '../untrusted-fence.js';
 import { ASSESSMENT_WORKFLOW_META, ASSESSMENT_WORKFLOW_SCRIPT, PREFLIGHT_WORKFLOW_META, PREFLIGHT_WORKFLOW_SCRIPT, type AssessCheckpoint, type BlockingQuestion, type PreflightReport } from './workflow-templates.js';
 export type WorkflowExecMode = 'workflow' | 'subagent_fallback' | 'deterministic_fast_path';
 export interface AttestationEnvelope { readonly workflowId: string; readonly mode: WorkflowExecMode; readonly minAgents: number; readonly agentsStarted: number; readonly readOnlyViolations: number; readonly readOnlyToolCalls: number; readonly p1AgentsOk: boolean; readonly p2ToolEvidenceOk: boolean; readonly p3TruthOverridden: boolean; readonly p4DiskEvidenceOk: boolean; readonly failures: readonly string[]; }
@@ -185,7 +186,7 @@ export async function runHostPreflightWorkflow(ctx: DshContext, deps: WorkflowGa
   const objective = input.objective ?? (deps.store ?? deps.state.stores.get(input.workspaceRoot))?.runInShortTx((tx) => tx.getRun(input.runId)?.currentObjective) ?? '';
   const exec = await executeHostAudit(ctx, deps, {
     prefix: 'preflight', script: PREFLIGHT_WORKFLOW_SCRIPT, meta: PREFLIGHT_WORKFLOW_META, cwd: input.workspaceRoot, args: { runId: input.runId, workspaceRoot: input.workspaceRoot, objective }, ...(input.agent ? { agent: input.agent } : {}),
-    fallbackRoles: (['codebase-mapper', 'requirement-decomposer', 'ambiguity-triager'] as const).map((name) => ({ name, description: `Preflight ${name}`, prompt: `READ-ONLY ${name} for ${objective}` })),
+    fallbackRoles: (['codebase-mapper', 'requirement-decomposer', 'ambiguity-triager'] as const).map((name) => ({ name, description: `Preflight ${name}`, prompt: `READ-ONLY ${name}\n${fenceUntrusted('objective', objective)}` })),
     mergeFallback: (parts) => ({ codebaseSummary: parts.map((p) => asStr(p.codebaseSummary || p.summary)).filter(Boolean).join('\n'), candidateRequirements: parts.flatMap((p) => (Array.isArray(p.candidateRequirements) ? p.candidateRequirements : [])), autoResolvedDecisions: parts.flatMap((p) => (Array.isArray(p.autoResolvedDecisions) ? p.autoResolvedDecisions : [])), blockingQuestions: parts.flatMap((p) => (Array.isArray(p.blockingQuestions) ? p.blockingQuestions : [])) }),
   });
   if (exec.error || exec.agentsStarted < 3 || exec.readOnlyViolations > 0) return { ok: false, errorCode: 'SHELL_WORKFLOW_REJECTED', detail: exec.error ?? `Preflight P1 failed: agentsStarted=${exec.agentsStarted}, readOnlyViolations=${exec.readOnlyViolations}`, workflowId: exec.workflowId, agentsStarted: exec.agentsStarted };
@@ -227,7 +228,7 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
   const wfArgs = { runId: run.runId, checkpoint: input.checkpoint, workspaceRoot: input.workspaceRoot, workspaceTreeEpoch: run.workspaceTreeEpoch, remediationRound: run.remediationRounds, requirements: scopedReqs, oracles: scopedOracles, units, priorRulings, ...(pendingSketchSlices.length > 0 ? { pendingSketchSlices: pendingSketchSlices.map((s) => s.unitId) } : {}), ...(reuseCatalog ? { reuseCatalog } : {}) };
   const exec = await executeHostAudit(ctx, deps, {
     prefix: 'assess', script: ASSESSMENT_WORKFLOW_SCRIPT, meta: ASSESSMENT_WORKFLOW_META, cwd: input.workspaceRoot, args: wfArgs, ...(input.agent ? { agent: input.agent } : {}),
-    fallbackRoles: [{ name: 'requirement-100pct-auditor', description: 'Audit requirements 100%', prompt: `READ-ONLY requirement-100pct-auditor ${JSON.stringify(wfArgs)}` }, { name: 'evidence-architecture-examiner', description: 'Audit evidence & architecture', prompt: `READ-ONLY evidence-architecture-examiner ${JSON.stringify(wfArgs)}` }],
+    fallbackRoles: [{ name: 'requirement-100pct-auditor', description: 'Audit requirements 100%', prompt: `READ-ONLY requirement-100pct-auditor\n${fenceUntrusted('assessment-plan', JSON.stringify(wfArgs))}` }, { name: 'evidence-architecture-examiner', description: 'Audit evidence & architecture', prompt: `READ-ONLY evidence-architecture-examiner\n${fenceUntrusted('assessment-plan', JSON.stringify(wfArgs))}` }],
     mergeFallback: ([p1 = {}, p2 = {}]) => ({ ...p2, ...p1, ...(p2.evidenceAudit ? { evidenceAudit: p2.evidenceAudit } : {}), ...(p2.architectureHealth ? { architectureHealth: p2.architectureHealth } : {}), ...(p2.planMandatedDefects ? { planMandatedDefects: p2.planMandatedDefects } : {}), ...(p2.remediationTasks ? { remediationTasks: p2.remediationTasks } : {}) }),
   });
   if (exec.error) return fail(exec.mode, escalated, exec.workflowId, 'SHELL_WORKFLOW_REJECTED', exec.error);

@@ -1954,7 +1954,7 @@ try {
     assert.equal(res.exitCode, 0, `${label} failed (exit=${res.exitCode}):\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
     if (res.args[0] === 'status') {
       assert.ok(res.stdout.includes(`run=${runIdA}`), `${label} missing runId: ${res.stdout}`);
-      assert.ok(res.stdout.includes('sentinel=OK'), `${label} missing sentinel=OK: ${res.stdout}`);
+      assert.ok(res.stdout.includes('sentinel=PINNED@open'), `${label} missing sentinel=PINNED@open: ${res.stdout}`);
     } else if (res.args[0] === 'debt') {
       assert.ok(res.stdout.includes('Active debt ledger'), `${label} missing debt ledger: ${res.stdout}`);
     } else if (res.args[0] === 'check') {
@@ -2172,7 +2172,7 @@ try {
   });
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
   assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE'));
-  assert.ok(cliStatus.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('sentinel=PINNED@open'));
 
   // 5c. Copy REAL .agents/tools/check-docs.mjs + run compiled CLI `berrycode export --json --curia`
   const checkDocsDst = join(repoRoot, '.agents/tools/check-docs.mjs');

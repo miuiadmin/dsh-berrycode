@@ -43,11 +43,11 @@
  * - EXPOSED-2 (BerryCode CLI status/findActiveRun could not bridge `git worktree move`: the
  *   runs row kept the pre-move workspace_root and safeReal resolved the vanished old path
  *   literally, so a fresh compiled CLI read an ACTIVE T2 run as IDLE from the moved checkout
- *   even though it resolved the SAME external state.db): FIXED — SqliteStateStore
- *   .bridgeMovedWorktreeRun (wired into the CLI withExistingStore) re-keys the stranded row to
- *   the canonical moved path only when the old root is gone from disk AND the worktree list AND
- *   the kept admin dir + gitdir backpointer resolve to the same git common-dir; live sibling
- *   worktrees are never merged and git errors fail safe to exact/canonWs matching.
+ *   even though it resolved the SAME external state.db): HARDENED — read-only CLI must refuse
+ *   the write (`READ_ONLY_STORE_WRITE`, run from the host or `berry migrate`); a writable host
+ *   store re-keys the stranded row to the canonical moved path only when the old root is gone
+ *   from disk AND the worktree list AND the kept admin dir + gitdir backpointer resolve to the
+ *   same git common-dir; live sibling worktrees are never merged and git errors fail safe.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -361,7 +361,7 @@ describe('Wave 89 Audit Fixes & Demos #64-#66 Regression Suite', () => {
     expect((await verifyGitControlPlane(repo)).ok).toBe(true);
   }, 60_000);
 
-  it('EXPOSED-2 FIXED (worktree-move re-key bridge): git worktree move no longer strands the runs row — fresh CLI status from the moved checkout bridges the ACTIVE T2 run through the SAME external state.db', async () => {
+  it('EXPOSED-2 HARDENED (worktree-move re-key bridge): read-only CLI must refuse to re-key a moved worktree, while a writable host still re-keys the ACTIVE T2 run through the SAME external state.db', async () => {
     const sandbox = makeTempDir('berry-w89-wtmove-');
     const main = join(sandbox, 'main');
     initRepo(main, { 'src/a.ts': 'export const a = 1;\n' });
@@ -382,14 +382,18 @@ describe('Wave 89 Audit Fixes & Demos #64-#66 Regression Suite', () => {
       expect(active?.state).toBe('EXECUTING');
       expect(store.getActiveRun(wtNew)).toBeNull();
       expect(store.listRuns(true).some((r) => r.runId === 'run-w89-move')).toBe(true);
-      // Fresh compiled-path CLI from the MOVED checkout: the worktree-move re-key bridge
+      // Fresh compiled-path CLI from the MOVED checkout: read-only must refuse the re-key
       // (vanished old root + kept admin dir + gitdir backpointer -> same git common-dir)
-      // re-keys the shared row to the canonical moved path, so the ACTIVE run stays visible.
+      // instead of opening a hidden read-write store.
       const res = await runCli(['status'], { cwd: wtNew, dshHome });
-      expect(res.exitCode).toBe(0);
-      expect(res.stdout).toContain('run-w89-move');
-      expect(res.stdout).toContain('state=EXECUTING');
-      // The shared row was re-keyed: a brand-new store finds it via plain exact/canonWs matching.
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toContain('Read-only state store cannot write');
+      expect(res.stderr).toContain('run from the host or run `berry migrate`');
+      expect(res.stdout).not.toContain('run-w89-move');
+      // The row stays at the OLD path until a writable host performs the bridge.
+      expect(store.getActiveRun(wtNew)).toBeNull();
+      const bridged = await store.bridgeMovedWorktreeRun(wtNew);
+      expect(bridged?.runId).toBe('run-w89-move');
       const fresh = SqliteStateStore.open({ dbPath: store.dbPath, readOnly: true });
       try {
         expect(fresh.getActiveRun(wtNew)?.runId).toBe('run-w89-move');

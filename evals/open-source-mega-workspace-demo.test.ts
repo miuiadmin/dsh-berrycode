@@ -53,7 +53,7 @@ describe('examples/run-open-source-mega-workspace-demo.mjs Large-Project Demo #2
       '[Stage 4] Compiled CLI From Deep Nested packages/pkg-20/src/ Subdir + Curia Strict + Submodule Audit',
       'CLI check      : cwd=packages/pkg-20/src | exit=0 | zero node:sqlite |',
       '| BerryCode check (git): PASS',
-      'CLI status     : cwd=packages/pkg-20/src | exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : cwd=packages/pkg-20/src | exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI export     : cwd=packages/pkg-20/src | exit=0 | eventChainValid=true | events=',
       '(>= 90) | 20/20 units & oracles | curia=repoRoot/.agents',
       'Curia strict   : exit=0 |',

@@ -1633,7 +1633,7 @@ try {
 
   const cliStatus = runCli(['status'], repoRoot, dshHome);
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('IDLE') && cliStatus.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('IDLE') && cliStatus.stdout.includes('sentinel=PINNED@open'));
 
   const cliExport = runCli(['export', '--json', '--curia'], repoRoot, dshHome);
   assert.equal(cliExport.status, 0, `CLI export failed:\n${cliExport.stdout}\n${cliExport.stderr}`);

@@ -65,7 +65,7 @@ describe('examples/run-insurance-actuarial-platform-demo.mjs Large-Project Demo 
         '(chain=VALID) | PRAGMA integrity_check=ok',
         '[Stage 4] Compiled CLI check (zero node:sqlite) / status / export --json --curia + check-docs --strict (0 warnings) + Base-Objects-Untouched Audit',
         'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: PASS',
-        'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+        'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
         'CLI export     : exit=0 | eventChainValid=true | units=5/5 | oracles=5/5 | curia=work/.agents',
         'Curia strict   : exit=0 |',
         '告警 0 条',

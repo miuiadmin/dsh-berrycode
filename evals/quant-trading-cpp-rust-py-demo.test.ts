@@ -62,7 +62,7 @@ describe('examples/run-quant-trading-cpp-rust-py-demo.mjs Large-Project Demo #49
         '(chain=VALID) | PRAGMA integrity_check=ok',
         '[Stage 4] Compiled CLI check / status / export --json --curia + Real check-docs.mjs --strict (0 warnings)',
         'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+VFS-tsc(emitted=0): PASS',
-        'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+        'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
         'CLI export     : exit=0 | eventChainValid=true | units=4/4 | oracles=4/4 | curia=repoRoot/.agents',
         'Curia strict   : exit=0 |',
         '告警 0 条',

@@ -55,7 +55,7 @@ describe('examples/run-media-streaming-cdn-demo.mjs Large-Project Demo #26 (900-
       '[Stage 4] P1-P4 Closeout + Compiled CLI check/status/debt/export --json --curia + Curia check-docs.mjs --strict',
       'P1-P4 closeout : wf-final-100pct-cdn-26 attested | state=IDLE / completed | Dock=IDLE(null) | eventChain=VALID',
       'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest: PASS',
-      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI debt       : active=[upgrade_due]',
       '-> post-retire=No active debt ledger',
       'CLI export     : exit=0 | eventChainValid=true | oracles=',

@@ -58,7 +58,7 @@ describe('examples/run-automotive-adas-safety-monorepo-demo.mjs Large-Project De
       '| state=IDLE/completed | postCloseGoalComplete=ALLOWED | postCloseStopSilent=true |',
       'PRAGMA integrity_check=ok',
       'Compiled CLI   : check=PASS (',
-      'zero node:sqlite) | status=IDLE/sentinel=OK | export=5/5 units & 5/5 oracles (VALID, curia=.agents)',
+      'zero node:sqlite) | status=IDLE/sentinel=PINNED@open | export=5/5 units & 5/5 oracles (VALID, curia=.agents)',
       'Curia strict   : exit=0 | 告警 0 条',
       'Purity audit   : dshInRepo=0 | sqliteInRepo=0 | pycacheInRepo=0 | targetInRepo=0 | exposedBugs=',
       'Summary        : PASS in ',

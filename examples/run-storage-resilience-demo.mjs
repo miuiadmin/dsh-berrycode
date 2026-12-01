@@ -705,7 +705,7 @@ try {
   const cliStatusOk = runBuiltCli(['status'], repoRoot, dshHome);
   assert.equal(cliStatusOk.status, 0, `Healthy CLI status failed: ${cliStatusOk.stderr}`);
   assert.ok(cliStatusOk.stdout.includes(`run=${runId}`));
-  assert.ok(cliStatusOk.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatusOk.stdout.includes('sentinel=PINNED@open'));
 
   const cliDebtOk = runBuiltCli(['debt'], repoRoot, dshHome);
   assert.equal(cliDebtOk.status, 0, `Healthy CLI debt failed: ${cliDebtOk.stderr}`);

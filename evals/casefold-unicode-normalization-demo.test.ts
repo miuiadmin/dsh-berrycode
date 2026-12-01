@@ -53,7 +53,7 @@ describe('examples/run-casefold-unicode-normalization-demo.mjs Large-Project Dem
       '(VALID) | customVerifiers=0',
       '[Stage 4] Compiled CLI From Deep CJK Directory src/计费 + Curia Strict (0 warnings) + Zero-Pollution Audit',
       'Deep CLI check : cwd=src/计费 (CJK) | exit=0 | zero node:sqlite | PASS',
-      'Deep CLI status: IDLE/sentinel=OK | export=1/1 units & oracles (VALID) | curia=repoRoot/.agents',
+      'Deep CLI status: IDLE/sentinel=PINNED@open | export=1/1 units & oracles (VALID) | curia=repoRoot/.agents',
       'Curia strict   : exit=0 | repo=0warn | 告警 0 条',
       'Purity audit   : sqliteInRepo=0 | HEAD=UNTOUCHED | trackedCase+NFC preserved | exposedBugs=0',
       'Summary        : PASS in ',

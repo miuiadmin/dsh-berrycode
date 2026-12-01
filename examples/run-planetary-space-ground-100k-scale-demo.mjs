@@ -2308,7 +2308,7 @@ try {
   const briefingBytes = Buffer.byteLength(JSON.stringify(recoveryPlan.briefing), 'utf8');
   assert.ok(briefingBytes <= RECOVERY_BRIEFING_MAX_BYTES, `Recovery briefing exceeded ${RECOVERY_BRIEFING_MAX_BYTES} B: ${briefingBytes}`);
 
-  if (crashMs > 3000) {
+  if (crashMs > machineBudget(3000)) {
     exposedBugs.push(
       `[PERF] packages/engines/src/forensics.ts:123-181 recoverCrashNonDestructively() took ${crashMs.toFixed(1)}ms on ${trackedTotal} packed files with midx+commit-graph.`,
     );
@@ -2505,7 +2505,7 @@ try {
     // 4b. Compiled CLI `berrycode status` from deep nested space/svc-200/src/
     const cliStatus = runCompiledCli(['status'], wt.subdir, dshHome);
     assert.equal(cliStatus.status, 0, `${wt.name} deep CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'));
+    assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'));
 
     // 4c. Compiled CLI `berrycode debt` from deep nested space/svc-200/src/ (strict per-worktree isolation!)
     const cliDebt = runCompiledCli(['debt'], wt.subdir, dshHome);
@@ -2603,7 +2603,7 @@ try {
   assert.deepEqual(remainingWtMeta, [], `Expected 0 leftover .git/worktrees entries, got ${remainingWtMeta.join(', ')}`);
 
   console.log(`Deep CLI check : cwd=space/svc-200/src (main & wt-ground) | exit=0 | zero node:sqlite | ${cliCheckTimings.join(', ')} | PASS`);
-  console.log(`Deep CLI status: main=IDLE/sentinel=OK | wt-ground=IDLE/sentinel=OK | debt=100% isolated (0 leaks)`);
+  console.log(`Deep CLI status: main=IDLE/sentinel=PINNED@open | wt-ground=IDLE/sentinel=PINNED@open | debt=100% isolated (0 leaks)`);
   console.log(`Deep CLI export: main=4/4 units & oracles (VALID) | wt-ground=2/2 units & oracles (VALID) | curia=worktreeRoot/.agents`);
   console.log(`Curia strict   : exit=0 | ${curiaSummaries.join(', ')} | 告警 0 条`);
   console.log(

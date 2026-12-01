@@ -63,7 +63,7 @@ describe('examples/run-monorepo-pnpm-workspace-refs-demo.mjs Large-Project Demo 
         'attested | state=IDLE/completed | events=',
         '(chain=VALID) | PRAGMA integrity_check=ok',
         '[Stage 4] Compiled CLI From Nested apps/portal/ Subdir (check zero node:sqlite + status + export --json --curia + check-docs.mjs --strict 0 warnings)',
-        'CLI nested     : cwd=apps/portal/ | check=exit=0(zero node:sqlite,diff-guard=PASS,arch-manifest=PASS) | status=IDLE/sentinel=OK',
+        'CLI nested     : cwd=apps/portal/ | check=exit=0(zero node:sqlite,diff-guard=PASS,arch-manifest=PASS) | status=IDLE/sentinel=PINNED@open',
         'CLI export     : exit=0 | eventChainValid=true | units=4/4 | oracles=4/4 | curia=repoRoot/.agents (portal/.agents=absent)',
         'Curia strict   : exit=0 |',
         '告警 0 条',

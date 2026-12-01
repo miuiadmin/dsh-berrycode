@@ -1885,7 +1885,7 @@ async function main() {
     const cliStatus = runCompiledCli(['status'], repoRoot, dshHome);
     assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
     assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run)'), cliStatus.stdout);
-    assert.ok(cliStatus.stdout.includes('sentinel=OK'), cliStatus.stdout);
+    assert.ok(cliStatus.stdout.includes('sentinel=PINNED@open'), cliStatus.stdout);
 
     const cliExport = runCompiledCli(['export', '--run', runId, '--json', '--curia'], repoRoot, dshHome);
     assert.equal(cliExport.status, 0, `CLI export failed:\n${cliExport.stdout}\n${cliExport.stderr}`);

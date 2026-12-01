@@ -350,7 +350,7 @@ describe('Operator CLI Zero-Mock Subprocess E2E Workflow', () => {
         expect(activeStatus.stdout).toContain('reqs=2');
         expect(activeStatus.stdout).toContain('units=1/2');
         expect(activeStatus.stdout).toContain('oracles=1/2');
-        expect(activeStatus.stdout).toContain('sentinel=OK');
+        expect(activeStatus.stdout).toContain('sentinel=PINNED@open');
 
         // Subcommand 4 (`debt` lists active `debt-op-1`)
         const debtRes = spawnCompiledCli(['debt'], repoDir, dshHome);

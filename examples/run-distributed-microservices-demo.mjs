@@ -1493,7 +1493,7 @@ try {
   assert.ok(cliStatus.stdout.includes(`run=${runId}`));
   assert.ok(cliStatus.stdout.includes('state=EXECUTING'));
   assert.ok(cliStatus.stdout.includes('tier=T3'));
-  assert.ok(cliStatus.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('sentinel=PINNED@open'));
   console.log(`CLI status     : ${cliStatus.stdout.trim()}`);
 
   // 4b: Terminal compiled CLI `rollback <runId>` (clears stale .git/index.lock, preserves HEAD & human WIP)

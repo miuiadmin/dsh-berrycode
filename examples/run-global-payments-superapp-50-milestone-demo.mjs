@@ -2584,7 +2584,7 @@ async function main() {
 
       const cliStatus = runUnpackedCli(unpackedCliBin, ['status'], target.nestedCwd, dshHome);
       assert.equal(cliStatus.status, 0, `${target.name} CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-      assert.ok(cliStatus.stdout.includes('IDLE') && cliStatus.stdout.includes('sentinel=OK'), cliStatus.stdout);
+      assert.ok(cliStatus.stdout.includes('IDLE') && cliStatus.stdout.includes('sentinel=PINNED@open'), cliStatus.stdout);
 
       const cliDebt = runUnpackedCli(unpackedCliBin, ['debt'], target.nestedCwd, dshHome);
       assert.equal(cliDebt.status, 0, `${target.name} CLI debt failed:\n${cliDebt.stdout}\n${cliDebt.stderr}`);
@@ -2619,7 +2619,7 @@ async function main() {
       assert.deepEqual(listMatchingFiles(target.root, (name) => /\.(?:db|sqlite|sqlite3)(?:-wal|-shm)?$/i.test(name)), []);
     }
     console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS (wt-wallet + wt-fx + main)');
-    console.log('CLI status     : exit=0 | IDLE | sentinel=OK (3 checkouts)');
+    console.log('CLI status     : exit=0 | IDLE | sentinel=PINNED@open (3 checkouts)');
     console.log(`CLI debt       : active=[upgrade_due] ${debtNoteId} -> post-retire=No active debt ledger (3 checkouts)`);
     console.log(`CLI export     : exit=0 | eventChainValid=true | wallet units=5/5 oracles=6 | fx units=2/2 | main units=1/1 | curia=.agents`);
     console.log(`Curia strict   : exit=0 | ${curiaSummaries.join(', ')} | 告警 0 条`);

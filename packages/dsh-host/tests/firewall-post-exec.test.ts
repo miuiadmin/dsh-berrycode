@@ -154,15 +154,22 @@ afterEach(() => {
 });
 
 describe('constants and pre-execute / tools.guard contracts', () => {
-  it('exposes exact READ_ONLY_TOOL_ALLOWLIST, PERSISTENT_PTY_TOOLS, and HIGH_RISK_RCE_MCP_TOOLS', () => {
+  it('exposes exact READ_ONLY_TOOL_ALLOWLIST and shape-based PTY/RCE capability patterns', () => {
     for (const ro of ['read', 'read_image', 'glob', 'grep', 'list_agents', 'get_goal', 'job_list', 'job_output', 'structured_output', 'web_search', 'web_fetch', 'ask_user_question']) {
       expect(READ_ONLY_TOOL_ALLOWLIST.has(ro)).toBe(true);
     }
     for (const mut of ['write', 'edit', 'apply_patch', 'str_replace_editor', 'bash', 'pwsh', 'mcp__node_repl__js', 'terminal_open', 'working_directory', 'berry_recall']) {
       expect(READ_ONLY_TOOL_ALLOWLIST.has(mut)).toBe(false);
     }
-    expect([...PERSISTENT_PTY_TOOLS].sort()).toEqual(['bash-persistent', 'pty_open', 'pty_write', 'terminal_open', 'terminal_send']);
-    expect([...HIGH_RISK_RCE_MCP_TOOLS].sort()).toEqual(['mcp__node_repl__js', 'mcp__playwright__browser_run_code_unsafe']);
+    for (const name of ['bash-persistent', 'pty_open', 'pty_write', 'terminal_open', 'terminal_send', 'mcp__x__terminal_open']) {
+      expect(PERSISTENT_PTY_TOOLS.some((re) => re.test(name)), name).toBe(true);
+    }
+    for (const name of ['mcp__node_repl__js', 'mcp__playwright__browser_run_code_unsafe', 'mcp__x__run_code', 'mcp__y__js', 'mcp__z__shell_exec']) {
+      expect(name.startsWith('mcp__') && HIGH_RISK_RCE_MCP_TOOLS.some((re) => re.test(name)), name).toBe(true);
+    }
+    for (const name of ['mcp__github__search_code', 'mcp__filesystem__read_file', 'mcp__x__get_goal']) {
+      expect(HIGH_RISK_RCE_MCP_TOOLS.some((re) => re.test(name)), name).toBe(false);
+    }
   });
 
   it('returns undefined on allow and { kind: "deny" } / { reason, info } on block using real DSH fields', async () => {

@@ -71,7 +71,7 @@ describe('examples/run-aerospace-avionics-cert-demo.mjs Large-Project Demo #35 (
       'attested | state=IDLE/completed | Dock=IDLE(null) | cockpit active=false | events=',
       '(chain=VALID)',
       'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest: PASS',
-      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       '-> post-retire=No active debt ledger',
       'CLI export     : exit=0 | eventChainValid=true | oracles=5 | curia=repoRoot/.agents',
       'Curia strict   : exit=0 |',

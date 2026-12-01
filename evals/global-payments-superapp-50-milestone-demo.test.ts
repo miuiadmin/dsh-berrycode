@@ -107,7 +107,7 @@ describe('examples/run-global-payments-superapp-50-milestone-demo.mjs Large-Proj
         '/VALID | Dock=IDLE(null) | PRAGMA=ok',
         'CLI rollback   : wt-fx crashRef=refs/berrycode/crash/run-fx-probe/ isolated | HEAD=UNCHANGED | probeRestored=PASS',
         'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS (wt-wallet + wt-fx + main)',
-        'CLI status     : exit=0 | IDLE | sentinel=OK (3 checkouts)',
+        'CLI status     : exit=0 | IDLE | sentinel=PINNED@open (3 checkouts)',
         'CLI debt       : active=[upgrade_due]',
         '-> post-retire=No active debt ledger (3 checkouts)',
         'CLI export     : exit=0 | eventChainValid=true | wallet units=5/5 oracles=6 | fx units=2/2 | main units=1/1 | curia=.agents',

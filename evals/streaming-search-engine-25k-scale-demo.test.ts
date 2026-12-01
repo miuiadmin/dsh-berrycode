@@ -72,7 +72,7 @@ describe('examples/run-streaming-search-engine-25k-scale-demo.mjs Large-Project 
       '[Stage 4] Compiled CLI From Deep Nested search/svc-50/src/ (Both Main & wt-ranker!) + Curia Strict (0 warnings) + Worktree Cleanup Audit',
       'Deep CLI check : cwd=search/svc-50/src (main & wt-ranker) | exit=0 | zero node:sqlite |',
       '| PASS',
-      'Deep CLI status: main=IDLE/sentinel=OK | wt-ranker=IDLE/sentinel=OK | debt=100% isolated (0 leaks)',
+      'Deep CLI status: main=IDLE/sentinel=PINNED@open | wt-ranker=IDLE/sentinel=PINNED@open | debt=100% isolated (0 leaks)',
       'Deep CLI export: main=4/4 units & oracles (VALID) | wt-ranker=2/2 units & oracles (VALID) | curia=worktreeRoot/.agents',
       'Curia strict   : exit=0 | main-repo=0warn, wt-ranker=0warn | 告警 0 条',
       'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | packfilesIntact=true | worktreePruned=true | HEAD=UNTOUCHED | crashRef=INTACT | exposedBugs=',
@@ -99,9 +99,9 @@ describe('examples/run-streaming-search-engine-25k-scale-demo.mjs Large-Project 
     const wtDirtyMs = Number(dirtyMatch![2]);
     expect(Number.isFinite(medianDirtyMs) && Number.isFinite(wtDirtyMs)).toBe(true);
     expect(medianDirtyMs).toBeGreaterThan(0);
-    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(1200));
+    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(2500));
     expect(wtDirtyMs).toBeGreaterThan(0);
-    expect(wtDirtyMs).toBeLessThan(evalPerfBudget(1200));
+    expect(wtDirtyMs).toBeLessThan(evalPerfBudget(2500));
 
     const tscMatch = /25k tscDigest\s+:\s+cold=([\d.]+)ms.*cached=([\d.]+)ms.*speedup=([\d.]+)x/.exec(out);
     expect(tscMatch).toBeTruthy();

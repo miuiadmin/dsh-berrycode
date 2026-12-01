@@ -934,13 +934,14 @@ try {
   const prewarmBytes = utf8Bytes(prewarmBlock);
   assert.ok(prewarmBytes > 0 && prewarmBytes <= 2200, `Expected 0 < prewarmBytes <= 2200, got ${prewarmBytes}`);
 
-  // Extract and bound-check the L1 Reuse Catalog section (<= 1,200 B)
+  // Extract and bound-check the L1 Reuse Catalog section (<= 1,200 B); W101 起整块由不可信 nonce 围栏包裹。
   const catalogPrefix = '[L1 Reuse Catalog]\n';
   const contextMarker = '\n\n[Prewarm Context]\n';
-  assert.ok(prewarmBlock.startsWith(catalogPrefix));
+  const catalogStart = prewarmBlock.indexOf(catalogPrefix);
+  assert.ok(catalogStart >= 0, `Expected L1 Reuse Catalog inside the untrusted fence, got:\n${prewarmBlock}`);
   const ctxIdx = prewarmBlock.indexOf(contextMarker);
-  assert.ok(ctxIdx > catalogPrefix.length);
-  const reuseCatalogSection = prewarmBlock.slice(catalogPrefix.length, ctxIdx);
+  assert.ok(ctxIdx > catalogStart + catalogPrefix.length);
+  const reuseCatalogSection = prewarmBlock.slice(catalogStart + catalogPrefix.length, ctxIdx);
   const reuseCatalogBytes = utf8Bytes(reuseCatalogSection);
   assert.ok(reuseCatalogBytes > 0 && reuseCatalogBytes <= 1200, `Expected <= 1200 B L1 Reuse Catalog, got ${reuseCatalogBytes}`);
   assert.ok(reuseCatalogSection.includes('computeInvoiceTotal'));

@@ -7,6 +7,7 @@ import { computeRequirementCoverage, isOracleProvenAndFresh, transitionRun, type
 import { canonWs, ControlPlaneTamperedError, execHardenedGit, GitWorkspaceEngine, listDirtyPaths, resolveExternalDbPath, runBerrySelftest, RunLockedError, SqliteStateStore } from '@berrycode/engines';
 import { disposeDsh, type DshAgent, type DshCommandsService, type DshContext, type DshPluginConfig } from './dsh-types.js';
 import { buildRunSnapshot, type BerrycodeRuntimeState, type BerrycodeServiceImpl } from './service.js';
+import { fenceUntrusted } from './untrusted-fence.js';
 
 export interface CommandHostHooks {
   readonly onAssess?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly sessionId: string; readonly agent?: DshAgent }) => Promise<string>;
@@ -249,7 +250,7 @@ export function registerBerryCommands(ctx: DshContext, service: BerrycodeService
         const fullCmd = raw.startsWith('/') ? raw : raw ? `${prefix} ${raw}` : prefix;
         const res = await executeBerryCommand(fullCmd, { sessionId, workspaceRoot, ...(agent ? { agent } : {}) }, { state, service, ...(config ? { config } : {}), ...(hooks ? { hooks } : {}) });
         if (res.ok && agent?.session && typeof agent.followup === 'function' && parseBerryCommand(fullCmd).kind === 'start') {
-          await agent.followup({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: `${res.text}\nBegin immediately: use berry_plan(lock_plan) then berry_step(claim_unit / submit_unit / close).` }], source: { kind: 'user' } });
+          await agent.followup({ id: randomUUID(), role: 'user', content: [{ type: 'text', text: `${fenceUntrusted('command-result', res.text)}\nBegin immediately: use berry_plan(lock_plan) then berry_step(claim_unit / submit_unit / close).` }], source: { kind: 'user' } });
         }
         return { kind: res.ok ? 'success' : 'error', text: res.text || (res.ok ? 'OK' : 'BerryCode command failed'), ok: res.ok };
       };

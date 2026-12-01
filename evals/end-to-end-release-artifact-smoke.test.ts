@@ -893,7 +893,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
         expect(activeStatusCli.stdout).toContain(`run=${runId}`);
         expect(activeStatusCli.stdout).toContain('state=VERIFYING');
         expect(activeStatusCli.stdout).toContain('tier=T3');
-        expect(activeStatusCli.stdout).toContain('sentinel=OK');
+        expect(activeStatusCli.stdout).toMatch(/sentinel=(?:OK|PINNED@open)/);
 
         const activeDebtCli = invokeUnpackedCli(unpackedCliBin, ['debt'], repoRoot, dshHome);
         expect(activeDebtCli.status, activeDebtCli.stderr).toBe(0);
@@ -979,7 +979,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
         expect(postCloseStatusCli.status, postCloseStatusCli.stderr).toBe(0);
         expect(postCloseStatusCli.stderr).toBe('');
         expect(postCloseStatusCli.stdout).toContain('IDLE');
-        expect(postCloseStatusCli.stdout).toContain('sentinel=OK');
+        expect(postCloseStatusCli.stdout).toMatch(/sentinel=(?:OK|PINNED@open)/);
 
         const exportCli = invokeUnpackedCli(unpackedCliBin, ['export', '--json'], repoRoot, dshHome);
         expect(exportCli.status, exportCli.stderr).toBe(0);

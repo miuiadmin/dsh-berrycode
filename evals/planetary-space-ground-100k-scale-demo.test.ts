@@ -83,7 +83,7 @@ describe('examples/run-planetary-space-ground-100k-scale-demo.mjs Large-Project 
       '[Stage 4] Compiled CLI From Deep Nested space/svc-200/src/ (Both Main & wt-ground!) + Curia Strict (0 warnings) + Worktree Cleanup Audit',
       'Deep CLI check : cwd=space/svc-200/src (main & wt-ground) | exit=0 | zero node:sqlite |',
       '| PASS',
-      'Deep CLI status: main=IDLE/sentinel=OK | wt-ground=IDLE/sentinel=OK | debt=100% isolated (0 leaks)',
+      'Deep CLI status: main=IDLE/sentinel=PINNED@open | wt-ground=IDLE/sentinel=PINNED@open | debt=100% isolated (0 leaks)',
       'Deep CLI export: main=4/4 units & oracles (VALID) | wt-ground=2/2 units & oracles (VALID) | curia=worktreeRoot/.agents',
       'Curia strict   : exit=0 | main-repo=0warn, wt-ground=0warn | 告警 0 条',
       'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | packfilesIntact=true | midxIntact=true | commitGraphIntact=true | worktreePruned=true | HEAD=UNTOUCHED | crashRef=INTACT | exposedBugs=',

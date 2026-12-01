@@ -67,7 +67,7 @@ describe('examples/run-attributes-filters-encoding-demo.mjs Large-Project Demo #
         'tier=T2 | state=IDLE/completed | events=',
         '(chain=VALID) | PRAGMA integrity_check=ok',
         'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: PASS',
-        'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+        'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
         'CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=3/3 | curia=work/.agents',
         'Curia strict   : exit=0 | 告警 0 条',
         'CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)',

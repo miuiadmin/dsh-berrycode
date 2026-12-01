@@ -1782,7 +1782,7 @@ try {
   });
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
   assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE'));
-  assert.ok(cliStatus.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('sentinel=PINNED@open'));
   console.log(`CLI status     : cwd=packages/cli-driver/ | exit=0 | ${cliStatus.stdout.trim()}`);
 
   // 5c. Copy REAL .agents/tools/check-docs.mjs + run berrycode export --json --curia from packages/cli-driver/

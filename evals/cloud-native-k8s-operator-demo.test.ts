@@ -50,7 +50,7 @@ describe('examples/run-cloud-native-k8s-operator-demo.mjs Large-Project Demo #20
       '| stateLeaks=0 | HEAD=UNMOVED',
       '[Stage 4] Compiled CLI Historical Export (4 Runs --json --curia) & check on Shallow Detached-HEAD Clone',
       'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS',
-      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI export 4/4 : exit=0 | eventChainValid=true on all 4 |',
       'Curia strict   : exit=0 |',
       '检查 8 篇 / 告警 0 条',

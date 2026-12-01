@@ -47,47 +47,50 @@ function makeMoveFixture(doMove = true): MoveFixture {
 }
 
 describe('worktree-move re-key bridge (demo #64 deferred bug polish)', () => {
-  it('fresh readOnly store / CLI status+debt+export from the MOVED checkout find the ACTIVE run; legit sibling worktree stays isolated', async () => {
+  it('read-only store / CLI status+debt+export refuse to re-key a moved worktree; the writable host bridge still persists the re-key and keeps siblings isolated', async () => {
     const f = makeMoveFixture();
     // Honest pre-bridge gap: the vanished old root resolves literally, so the moved checkout reads IDLE.
     const pre = track(SqliteStateStore.open({ dbPath: f.dbPath, readOnly: true }));
     expect(pre.getActiveRun(f.wtNew)).toBeNull();
     expect(pre.getActiveRun(f.wtOld)).not.toBeNull();
+    await expect(pre.bridgeMovedWorktreeRun(f.wtNew)).rejects.toMatchObject({ code: 'READ_ONLY_STORE_WRITE' });
     pre.close();
 
-    // CLI-equivalent: a fresh compiled-CLI-equivalent process from the moved checkout must see the ACTIVE run.
-    const st = await runCli(['status'], { cwd: f.wtNew, dshHome: f.dshHome });
-    expect(st.exitCode, st.stderr).toBe(0);
-    expect(st.stdout).toContain('run=run-moved');
-    expect(st.stdout).toContain('state=EXECUTING');
-    expect(st.stdout).toContain('sentinel=OK');
-    const dt = await runCli(['debt'], { cwd: f.wtNew, dshHome: f.dshHome });
-    expect(dt.exitCode, dt.stderr).toBe(0);
-    expect(dt.stdout).toContain('debt-moved');
-    const ex = await runCli(['export', '--json'], { cwd: f.wtNew, dshHome: f.dshHome });
-    expect(ex.exitCode, ex.stderr).toBe(0);
-    const report = JSON.parse(readFileSync((JSON.parse(ex.stdout) as { jsonPath: string }).jsonPath, 'utf8')) as { run: { runId: string; workspaceRoot: string } };
-    expect(report.run.runId).toBe('run-moved');
-    expect(report.run.workspaceRoot).toBe(realpathSync(f.wtNew));
+    // CLI read-only paths must refuse the write with an actionable message instead of opening a hidden read-write store.
+    for (const argv of [['status'], ['debt'], ['export', '--json']] as const) {
+      const res = await runCli([...argv], { cwd: f.wtNew, dshHome: f.dshHome });
+      expect(res.exitCode, res.stderr).toBe(1);
+      expect(res.stderr).toContain('Read-only state store cannot write');
+      expect(res.stderr).toContain('run from the host or run `berry migrate`');
+      expect(res.stderr).not.toContain('CONTROL_PLANE_TAMPERED');
+    }
 
-    // The runs row was re-keyed to the canonical moved path: a brand-new store now finds it via plain exact/canonWs matching.
+    // Nothing was re-keyed: the moved checkout still literally has no active run and the old key is intact.
+    const still = track(SqliteStateStore.open({ dbPath: f.dbPath, readOnly: true }));
+    expect(still.getActiveRun(f.wtNew)).toBeNull();
+    expect(still.getActiveRun(f.wtOld)?.runId).toBe('run-moved');
+    still.close();
+
+    // A writable host/store performs the bridge and persists the canonical moved path.
+    const ws = track(SqliteStateStore.open({ dbPath: f.dbPath }));
+    const bridged = await ws.bridgeMovedWorktreeRun(f.wtNew);
+    expect(bridged?.runId).toBe('run-moved');
+    expect(bridged?.workspaceRoot).toBe(realpathSync(f.wtNew));
+
+    // The re-keyed row is visible to a brand-new read-only store via plain exact/canonWs matching; sibling stays isolated.
     const fresh = track(SqliteStateStore.open({ dbPath: f.dbPath, readOnly: true }));
     expect(fresh.getActiveRun(f.wtNew)?.runId).toBe('run-moved');
     expect(fresh.listLedgerNotes(f.wtNew, 'debt').map((n) => n.noteId)).toContain('debt-moved');
     expect(fresh.assertIntegritySentinel()).toEqual({ ok: true });
-
-    // Sibling isolation: wtSib is a LEGIT linked worktree (path exists & listed) — its run must NOT merge with the moved run.
-    const sibStatus = await runCli(['status'], { cwd: f.wtSib, dshHome: f.dshHome });
-    expect(sibStatus.exitCode, sibStatus.stderr).toBe(0);
-    expect(sibStatus.stdout).toContain('run=run-sib');
-    expect(sibStatus.stdout).not.toContain('run-moved');
-    const sibStore = track(SqliteStateStore.open({ dbPath: f.dbPath, readOnly: true }));
-    expect((await sibStore.bridgeMovedWorktreeRun(f.wtSib))?.runId).toBe('run-sib');
-    expect(sibStore.getActiveRun(f.wtNew)?.runId).toBe('run-moved');
-    expect(sibStore.getActiveRun(f.wtSib)?.runId).toBe('run-sib');
+    expect((await ws.bridgeMovedWorktreeRun(f.wtSib))?.runId).toBe('run-sib');
+    expect(fresh.getActiveRun(f.wtSib)?.runId).toBe('run-sib');
     // Main repo has no run of its own: the bridge must not hand it the moved worktree's run.
-    const mainStore = track(SqliteStateStore.open({ dbPath: f.dbPath, readOnly: true }));
-    expect(await mainStore.bridgeMovedWorktreeRun(f.mainRepo)).toBeNull();
+    expect(await ws.bridgeMovedWorktreeRun(f.mainRepo)).toBeNull();
+
+    const st = await runCli(['status'], { cwd: f.wtNew, dshHome: f.dshHome });
+    expect(st.exitCode, st.stderr).toBe(0);
+    expect(st.stdout).toContain('run=run-moved');
+    expect(st.stdout).toContain('sentinel=PINNED@open');
   }, 30_000);
 
   it('writable-store bridge re-keys via runInShortTx, fails safe on git errors, and never re-keys a REMOVED worktree run into a sibling', async () => {

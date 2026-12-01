@@ -58,7 +58,7 @@ describe('examples/run-fintech-payments-chaos-failover-demo.mjs Large-Project De
       'P1-P4 closeout : wf-final-100pct-fintech-29 attested | state=IDLE / completed | Dock=IDLE(null) | eventChain=VALID',
       'Branch switch  : feature/sepa -> hotfix/fx (check=PASS + isolated crashRef) -> main -> feature/sepa | clean=100%',
       'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest: PASS',
-      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI debt       : active=[flake-',
       '-> post-retire=No active debt ledger',
       'CLI export     : exit=0 | eventChainValid=true | oracles=4 | curia=repoRoot/.agents',

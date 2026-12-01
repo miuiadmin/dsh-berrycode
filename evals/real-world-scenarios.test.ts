@@ -1666,7 +1666,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     expect(cliStatus.stdout).toContain('state=VERIFYING');
     expect(cliStatus.stdout).toContain('tier=T3');
     expect(cliStatus.stdout).toContain('units=4/4');
-    expect(cliStatus.stdout).toContain('sentinel=OK');
+    expect(cliStatus.stdout).toContain('sentinel=PINNED@open');
 
     // CLI `debt`
     const cliDebt = runBin(['debt']);

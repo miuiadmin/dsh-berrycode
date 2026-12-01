@@ -558,7 +558,8 @@ try {
   console.log(
     `Prewarm pack   : ContextPrewarmerEngine.buildSubagentPack (${prewarmBytes} B <= ${hostMod.SUBAGENT_PREWARM_MAX_BYTES} B) | selection=${activation.agentOptions.selection}`,
   );
-  console.log(`Prewarm catalog: ${prewarmBlock.split('\n').slice(0, 2).join(' | ')}`);
+  const catalogLines = prewarmBlock.split('\n'), catalogIdx = catalogLines.findIndex((l) => l.startsWith('[L1 Reuse Catalog]'));
+  console.log(`Prewarm catalog: ${(catalogIdx >= 0 ? catalogLines.slice(catalogIdx, catalogIdx + 2) : catalogLines.slice(0, 2)).join(' | ')}`);
 
   // Prewarmed downstream implementation reuses Wave 0 formatCents
   const cleanBillingCode = [

@@ -650,14 +650,14 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
         initialHost = undefined;
         resetRetainedBucket(hostMod);
 
-        // 2. BEFORE restarting host: compiled CLI `status` exits 0 showing active runId, state=EXECUTING, sentinel=OK
+        // 2. BEFORE restarting host: compiled CLI `status` exits 0 showing active runId, state=EXECUTING, sentinel=PINNED@open
         const cliStatusBefore = invokeCompiledCli(['status'], repoRoot, dshHome);
         expect(cliStatusBefore.status, cliStatusBefore.stderr).toBe(0);
         expect(cliStatusBefore.stderr).toBe('');
         expect(cliStatusBefore.stdout).toContain(`run=${runId}`);
         expect(cliStatusBefore.stdout).toContain('state=EXECUTING');
         expect(cliStatusBefore.stdout).toContain('tier=T3');
-        expect(cliStatusBefore.stdout).toContain('sentinel=OK');
+        expect(cliStatusBefore.stdout).toContain('sentinel=PINNED@open');
 
         // 3. BEFORE restarting host: compiled CLI `rollback <runId>` clears .git/index.lock, creates crash ref, preserves HEAD & notes/design.md
         const cliRollback = invokeCompiledCli(['rollback', runId], repoRoot, dshHome);
@@ -972,7 +972,7 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
         const dbPath = store!.dbPath;
         expect(existsSync(dbPath)).toBe(true);
 
-        // Baseline sanity before tamper: both Host and CLI report PAUSED + sentinel=OK
+        // Baseline sanity before tamper: both Host and CLI report PAUSED + Host sentinel=OK, CLI sentinel=PINNED@open
         const hostStatusClean = await host.runCommand('berry', 'status', execCtx);
         expect(hostStatusClean).toContain(`run=${runId}`);
         expect(hostStatusClean).toContain('state=PAUSED');
@@ -982,7 +982,7 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
         expect(cliStatusClean.status, cliStatusClean.stderr).toBe(0);
         expect(cliStatusClean.stdout).toContain(`run=${runId}`);
         expect(cliStatusClean.stdout).toContain('state=PAUSED');
-        expect(cliStatusClean.stdout).toContain('sentinel=OK');
+        expect(cliStatusClean.stdout).toContain('sentinel=PINNED@open');
 
         // 2. Out-of-band DatabaseSync mutation on `events` row
         const oob = new DatabaseSync(dbPath);

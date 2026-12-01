@@ -597,6 +597,8 @@ describe('sqlite-store', () => {
     s1.close();
 
     const s2 = trackStore(SqliteStateStore.open({ dbPath }));
+    // W101 F-01：新句柄不继承内存所有权，写前必须显式重新取得租约（同会话原子续租）。
+    s2.acquireRunLease('run-dc13', 'sess-1', 1001, 60_000);
     const [u1] = s2.runInShortTx((tx) => tx.listUnits('run-dc13'));
     expect(u1?.lastFailureSig).toBe('sig-abc');
 

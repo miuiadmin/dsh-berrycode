@@ -66,7 +66,7 @@ describe('examples/run-autonomous-robotics-polyglot-12k-demo.mjs Large-Project D
       '[Stage 4] Compiled CLI From Deep Nested ros/mod-30/src/ Subdir + Curia Strict (0 warnings) + Zero Pollution Audit',
       'CLI check      : cwd=ros/mod-30/src | exit=0 | zero node:sqlite |',
       '| BerryCode check (git): PASS',
-      'CLI status     : cwd=ros/mod-30/src | exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : cwd=ros/mod-30/src | exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI export     : cwd=ros/mod-30/src | exit=0 | eventChainValid=true | events=',
       '(>= 40) | 8/8 units & oracles | curia=repoRoot/.agents',
       'Curia strict   : exit=0 |',

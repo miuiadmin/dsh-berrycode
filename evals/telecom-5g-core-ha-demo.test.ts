@@ -55,7 +55,7 @@ describe('examples/run-telecom-5g-core-ha-demo.mjs Large-Project Demo #32 (1,800
       '[Stage 4] Compiled CLI From Deep 10-Level Symlinked Subdir (symRepoRoot/noc/console-ts/l3/.../l10) + Curia Strict (0 warnings)',
       'CLI check      : cwd=noc/console-ts/l3/l4/l5/l6/l7/l8/l9/l10 (via sym-5g) | exit=0 | zero node:sqlite |',
       '| BerryCode check (git): PASS',
-      'CLI status     : cwd=noc/console-ts/l3/l4/l5/l6/l7/l8/l9/l10 (via sym-5g) | exit=0 | BerryCode status: IDLE (no active run) | sentinel=OK',
+      'CLI status     : cwd=noc/console-ts/l3/l4/l5/l6/l7/l8/l9/l10 (via sym-5g) | exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
       'CLI export     : cwd=noc/console-ts/l3/l4/l5/l6/l7/l8/l9/l10 (via sym-5g) | exit=0 | eventChainValid=true | rev=2 | oracles=5/5 | curia=repoRoot/.agents',
       'Curia strict   : exit=0 |',
       '告警 0 条',

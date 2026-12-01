@@ -1901,7 +1901,7 @@ try {
   });
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
   assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE'));
-  assert.ok(cliStatus.stdout.includes('sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('sentinel=PINNED@open'));
 
   // 4c. Copy REAL .agents/tools/check-docs.mjs & export ALL 4 historical runs via compiled CLI
   const checkDocsDst = join(repoRoot, '.agents/tools/check-docs.mjs');

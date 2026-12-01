@@ -835,7 +835,7 @@ try {
 
   const cliStatus = runCompiledCli(['status'], deepSubdir, dshHome);
   assert.equal(cliStatus.status, 0, `deep CJK CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
-  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=OK'));
+  assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'));
 
   const checkDocsDst = join(repo, '.agents/tools/check-docs.mjs');
   mkdirSync(dirname(checkDocsDst), { recursive: true });
@@ -880,7 +880,7 @@ try {
   assert.ok(gitSync(repo, ['ls-files']).includes(`src/${NFC_CAFE}.mjs`), 'tracked NFC preserved at exit');
 
   console.log(`Deep CLI check : cwd=src/${CJK_DIR} (CJK) | exit=0 | zero node:sqlite | PASS`);
-  console.log(`Deep CLI status: IDLE/sentinel=OK | export=1/1 units & oracles (VALID) | curia=repoRoot/.agents`);
+  console.log(`Deep CLI status: IDLE/sentinel=PINNED@open | export=1/1 units & oracles (VALID) | curia=repoRoot/.agents`);
   console.log(`Curia strict   : exit=0 | repo=0warn | 告警 0 条`);
   console.log(`Purity audit   : sqliteInRepo=0 | HEAD=UNTOUCHED | trackedCase+NFC preserved | exposedBugs=0`);
 
