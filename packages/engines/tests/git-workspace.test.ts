@@ -413,7 +413,7 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
 
     const plan = await engine.snapshotCrashAndRecover(repo, 'run-crash-1');
     expect(plan.runId).toBe('run-crash-1');
-    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-crash-1\/\d+-[0-9]+-[a-z0-9]+$/);
+    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-crash-1\/[0-9]+(?:-[0-9]+)?$/);
     expect(plan.clearedLocks).toContain('.git/index.lock');
     expect(fs.existsSync(staleLock)).toBe(false);
     expect(plan.preservedWipPaths).toEqual(['src/app.ts', 'src/wip-untracked.ts']);

@@ -295,7 +295,7 @@ describe('recoverCrashNonDestructively', () => {
     expect(gitSync(repo, ['symbolic-ref', 'HEAD'])).toBe(branchBefore);
 
     // Dirty tree was snapshotted to refs/berrycode/crash/<runId>/<ts>
-    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-crash-01\/\d+-[0-9]+-[a-z0-9]+$/);
+    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-crash-01\/[0-9]+(?:-[0-9]+)?$/);
     const snapManaged = gitSync(repo, ['show', `${plan.crashRef!}:src/managed.ts`]);
     const snapUntracked = gitSync(repo, ['show', `${plan.crashRef!}:src/new-managed.ts`]);
     expect(snapManaged).toContain('crashed partial edit');

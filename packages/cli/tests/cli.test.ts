@@ -514,7 +514,8 @@ describe('@berrycode/cli runCli', () => {
     // 3) rollback from nested subdir clears stale <repoRoot>/.git/index.lock & creates crash snapshot without moving HEAD
     writeFileSync(join(subdir, 'index.ts'), 'export const value = 2;\n', 'utf8');
     const lockPath = join(repoRoot, '.git', 'index.lock');
-    writeFileSync(lockPath, '', 'utf8');
+    // W99：只有携带已死 PID 的锁才能被回收；无主锁（0 字节）按契约永不按年龄清除。
+    writeFileSync(lockPath, 'pid=999999\n', 'utf8');
     const staleDate = new Date(Date.now() - 120_000);
     utimesSync(lockPath, staleDate, staleDate);
 
@@ -637,7 +638,7 @@ describe('@berrycode/cli runCli', () => {
     writeFileSync(join(wtSubdir, 'index.ts'), 'export const n = 2;\n', 'utf8');
     const wtGitDir = execFileSync('git', ['rev-parse', '--git-dir'], { cwd: wtRoot, encoding: 'utf8' }).trim();
     const wtLock = resolve(wtRoot, wtGitDir, 'index.lock');
-    writeFileSync(wtLock, '', 'utf8');
+    writeFileSync(wtLock, 'pid=999999\n', 'utf8');
     const staleDate = new Date(Date.now() - 120_000);
     utimesSync(wtLock, staleDate, staleDate);
     const wtRollback = await runCli(['rollback', 'run-wt-rb'], { cwd: wtSubdir, dshHome });

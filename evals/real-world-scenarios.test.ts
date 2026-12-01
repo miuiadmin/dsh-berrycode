@@ -1059,9 +1059,9 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     // Simulate real mid-EXECUTING SIGKILL crash artifacts:
     // 1) Dirty managed file
     writeFileSync(join(repoRoot, 'src/billing.ts'), 'export const PARTIAL_CRASH_CORRUPTION = true;\n', 'utf8');
-    // 2) Expired .git/index.lock (mtime backdated 5 minutes past STALE_LOCK_AGE_MS)
+    // 2) Crashed-process .git/index.lock：带已死 PID（无主锁按契约永不按年龄清除）
     const indexLockPath = join(repoRoot, '.git', 'index.lock');
-    writeFileSync(indexLockPath, '', 'utf8');
+    writeFileSync(indexLockPath, 'pid=999999\n', 'utf8');
     const expiredDate = new Date(Date.now() - 5 * 60_000);
     utimesSync(indexLockPath, expiredDate, expiredDate);
     // 3) Expire run lease while state stays EXECUTING (process killed without graceful pause)
