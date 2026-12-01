@@ -1459,12 +1459,12 @@ async function main() {
       t0Latencies.push(performance.now() - t0);
       assert.equal(res.isError, false);
       assert.equal(cap, '');
-      assert.equal(vis.length, 0);
+      assert.deepEqual(vis, ['berry_plan']);
     }
     const t0MedianMs = median(t0Latencies);
     assert.ok(t0MedianMs < machineBudget(1.0), `Expected T0 median hook latency < 1ms, got ${t0MedianMs.toFixed(3)}ms`);
     assert.equal(Buffer.byteLength(hostWallet.renderCapsule(agentMain), 'utf8'), 0);
-    assert.deepEqual(hostWallet.visibleToolsFor(agentMain), []);
+    assert.deepEqual(hostWallet.visibleToolsFor(agentMain), ['berry_plan']);
     assert.equal(hostWallet.renderBrowserDock(sessionMain), null);
     assert.equal(listDbFiles(dshHome).length, 0);
     assert.equal(hostWallet.getState().stores.size, 0);
@@ -1515,7 +1515,7 @@ async function main() {
     assert.ok(String(parseJson(t1R3).reason).includes('R3_OBFUSCATED_PIPE'));
 
     assert.equal(Buffer.byteLength(hostWallet.renderCapsule(agentMain), 'utf8'), 0);
-    assert.deepEqual(hostWallet.visibleToolsFor(agentMain), []);
+    assert.deepEqual(hostWallet.visibleToolsFor(agentMain), ['berry_plan']);
     assert.equal(hostWallet.renderBrowserDock(sessionMain), null);
     assert.equal(listDbFiles(dshHome).length, 0);
     assert.equal(hostWallet.getState().stores.size, 0);

@@ -17,6 +17,7 @@ import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-
 import { clearRunGapSignature, isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import { dshAgentSessionId, unwrapDshAgent, type DshAgent, type DshContext, type DshToolDefinition, type DshToolExecution, type DshToolResult } from './dsh-types.js';
 import { buildRunSnapshot, type BerrycodeRuntimeState, type BerrycodeServiceImpl, type SessionRunBinding } from './service.js';
+import { executeBerryCommand } from './commands.js';
 export interface ToolHostHooks {
   readonly runPreflightWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<{ readonly ok?: boolean; readonly workflowId: string; readonly blockingQuestions?: readonly unknown[]; readonly codebaseSummary?: string; readonly autoResolvedDecisions?: readonly { readonly topic: string; readonly decision: string; readonly evidence: string }[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
   readonly runAssessmentWorkflow?: (args: { readonly runId: string; readonly workspaceRoot: string; readonly checkpoint: string; readonly agent?: DshAgent }) => Promise<{ readonly ok: boolean; readonly verdict: AssessVerdict; readonly workflowId: string; readonly paused?: boolean; readonly pauseReason?: PauseReason; readonly remediationTasks?: readonly unknown[]; readonly remediationUnitIds?: readonly string[]; readonly errorCode?: BerryErrorCode; readonly detail?: string }>;
@@ -28,6 +29,7 @@ export interface ToolHostHooks {
   readonly awaitPendingBoot?: (sessionId: string) => Promise<unknown> | undefined;
   readonly canAskUser?: (agent?: DshAgent) => boolean;
   readonly runAnalyzers?: boolean;
+  readonly commandDeps?: () => { readonly config?: import('./dsh-types.js').DshPluginConfig };
 }
 interface OracleMeta { lockedTestPaths: readonly string[]; lockedClosureHashes: Readonly<Record<string, string>>; timeoutTier: TimeoutTier; redReceiptSha: string | null; cwd?: string; runCount: number; }
 interface RunData { readonly run: RunRecord; readonly requirements: readonly RequirementRecord[]; readonly units: readonly WorkUnitRecord[]; readonly oracles: readonly OracleRecord[]; }
@@ -555,12 +557,19 @@ function buildBerryTools(service: BerrycodeServiceImpl, state: BerrycodeRuntimeS
     };
   const visibleFor = (toolName: string) => (raw?: unknown): boolean | Promise<boolean> => {
     const a = unwrapDshAgent(raw), sid = dshAgentSessionId(a) ?? a?.id ?? '';
-    const check = (): boolean => !state.ablated && state.getLatchedTools(sid).includes(toolName);
+    const check = (): boolean => { const b = state.sessionToRun.get(state.resolveRootSession(sid)); return !state.ablated && (state.getLatchedTools(sid).includes(toolName) || (toolName === 'berry_plan' && sid !== '' && (b === undefined || b.tier < 2))); };
     const pending = sid ? hooks?.awaitPendingBoot?.(sid) : undefined;
     return pending ? pending.then(check, check) : check();
   };
+  const planExecute = (a: Record<string, unknown>, e: DshToolExecution): Promise<DshToolResult> | DshToolResult => {
+    if (asStr(a.action) !== 'start') return wrap((x, y, rc) => handlePlan(x, y, rc, state, mem, hooks))(a, e); // W101：start 走自举，其余保持原同步 wrap 路径
+    const obj = asStr(a.objective) ?? asStr(a.newObjective), raw = e.sessionId ?? dshAgentSessionId(e.agent) ?? e.agent?.id ?? '';
+    const bad = !obj ? errRes('GUARD_BLOCKED', 'berry_plan(action=start) requires objective') : raw && state.sessionToRun.get(state.resolveRootSession(raw)) ? errRes('INVALID_TRANSITION', 'Session already bound to an active BerryCode run') : null; if (bad) return Promise.resolve(bad);
+    const t3 = a.tier === 3 || a.tier === '3', f = [typeof a.budgetUsd === 'number' ? ` --budget ${a.budgetUsd}` : '', typeof a.hours === 'number' ? ` --hours ${a.hours}` : ''].join(''), ctx = { sessionId: raw || 'default', workspaceRoot: e.agent?.workspaceRoot ?? e.agent?.cwd ?? e.cwd ?? process.cwd(), ...(e.agent ? { agent: e.agent } : {}) };
+    return executeBerryCommand(`${t3 ? '/ultracode' : '/berry'}${f} ${obj}`.trim(), ctx, { state, service, ...(hooks?.commandDeps ? hooks.commandDeps() : {}) }).then((r) => r.ok ? okRes({ action: 'start', runId: /run-[0-9a-f]{8}/.exec(r.text)?.[0] ?? null, message: r.text }) : errRes(r.code ?? 'GUARD_BLOCKED', r.text));
+  };
   const defs: readonly DshToolDefinition[] = [
-    { name: 'berry_plan', description: 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend). Create lockedTestPaths files before lock_plan; do not run git commit during an active run.', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_plan'), execute: wrap((a, e, rc) => handlePlan(a, e, rc, state, mem, hooks)) },
+    { name: 'berry_plan', description: 'BerryCode planning tool. action="start" begins a run when none is active (T2; tier=3 UltraCode); else preflight, record_clarification, lock_plan, refine_sketch, amend. Create lockedTestPaths files before lock_plan; do not run git commit during an active run.', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_plan'), execute: planExecute },
     { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close). Claim one unit, edit allowedWriteGlobs, verify via submit_unit, then finish via close.', parameters: STEP_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
     { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt tool (search, record_debt, retire_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc, state)) },
   ];

@@ -224,7 +224,7 @@ try {
 
   const dockT0 = clientMod.buildDockViewModel(service.getActiveRunSummary(sessionId));
   assert.equal(dockT0, null);
-  assert.deepEqual(host.visibleToolsFor(agent), []);
+  assert.deepEqual(host.visibleToolsFor(agent), ['berry_plan']);
   console.log(`Temp Git repo  : ${repoRoot}`);
   console.log(`External DSH   : ${dshHome}`);
   console.log(`Loaded bundle  : packages/dsh-host/lib/index.js (${hostMod.name})`);

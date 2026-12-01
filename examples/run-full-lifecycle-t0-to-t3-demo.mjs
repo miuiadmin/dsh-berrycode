@@ -386,7 +386,7 @@ try {
     hookLatencies.push(performance.now() - t0);
     assert.equal(res.isError, false);
     assert.equal(cap, '');
-    assert.equal(vis.length, 0);
+    assert.deepEqual(vis, ['berry_plan']);
   }
   const sortedLat = [...hookLatencies].sort((a, b) => a - b);
   const avgHookMs = hookLatencies.reduce((sum, v) => sum + v, 0) / hookLatencies.length;
@@ -400,14 +400,15 @@ try {
   const t0DbFiles = listDbFiles(dshHome);
   const t0Dock = renderLiveDock();
   assert.equal(t0CapsuleBytes, 0);
-  assert.deepEqual(t0Tools, []);
+  assert.deepEqual(t0Tools, ['berry_plan']); // 无 run 时只露出自举入口
+  assert.deepEqual(state.getLatchedTools(sessionId), []); // 锁存工具仍为 0
   assert.equal(t0DbFiles.length, 0);
   assert.equal(state.stores.size, 0);
   assert.equal(t0Dock, null);
   assert.equal(clientMod.buildDockViewModel(service.getActiveRunSummary(sessionId)), null);
 
   console.log(
-    `Q&A read-only  : capsule=${t0CapsuleBytes} B | latchedTools=${t0Tools.length} | dbFiles=${t0DbFiles.length} | Dock=hidden`,
+    `Q&A read-only  : capsule=${t0CapsuleBytes} B | latchedTools=${state.getLatchedTools(sessionId).length} | dbFiles=${t0DbFiles.length} | Dock=hidden`,
   );
   console.log(
     `Hook latency   : median=${medianHookMs.toFixed(3)}ms | avg=${avgHookMs.toFixed(3)}ms (< 1ms across ${hookLatencies.length} calls)`,
@@ -435,7 +436,8 @@ try {
   const t1Tools = host.visibleToolsFor(agent);
   const t1DbFiles = listDbFiles(dshHome);
   assert.equal(t1CapsuleBytes, 0);
-  assert.deepEqual(t1Tools, []);
+  assert.deepEqual(t1Tools, ['berry_plan']); // 无 run 时只露出自举入口
+  assert.deepEqual(state.getLatchedTools(sessionId), []); // 锁存工具仍为 0
   assert.equal(t1DbFiles.length, 0);
   assert.equal(state.stores.size, 0);
   assert.equal(renderLiveDock(), null);
@@ -478,7 +480,7 @@ try {
   assert.equal(state.stores.size, 0);
 
   console.log(
-    `1-file edit    : src/banner.mjs updated | capsule=${t1CapsuleBytes} B | latchedTools=${t1Tools.length} | dbFiles=${t1DbFiles.length} | Dock=hidden`,
+    `1-file edit    : src/banner.mjs updated | capsule=${t1CapsuleBytes} B | latchedTools=${state.getLatchedTools(sessionId).length} | dbFiles=${t1DbFiles.length} | Dock=hidden`,
   );
   console.log(`R1 pre-execute : BLOCKED (.env) -> ${r1Parsed.reason} | leafExecuted=${envLeafRan}`);
   console.log(`R3 pre-execute : BLOCKED (curl | sh) -> ${r3Parsed.reason} | leafExecuted=${curlLeafRan}`);
@@ -593,7 +595,7 @@ try {
   assert.equal(t2Close.ok, true);
   assert.equal(t2Close.state, 'IDLE');
   assert.equal(t2Close.outcome, 'completed');
-  assert.deepEqual(host.visibleToolsFor(agent), []);
+  assert.deepEqual(host.visibleToolsFor(agent), ['berry_plan']);
   assert.equal(host.renderCapsule(agent), '');
   assert.equal(renderLiveDock(), null);
   assert.equal(clientMod.buildDockViewModel(service.getActiveRunSummary(sessionId)), null);
@@ -851,7 +853,7 @@ try {
   assert.equal(t3Close.ok, true);
   assert.equal(t3Close.state, 'IDLE');
   assert.equal(t3Close.outcome, 'completed');
-  assert.deepEqual(host.visibleToolsFor(agent), []);
+  assert.deepEqual(host.visibleToolsFor(agent), ['berry_plan']);
   assert.equal(host.renderCapsule(agent), '');
   assert.equal(renderLiveDock(), null);
   assert.equal(clientMod.buildDockViewModel(service.getActiveRunSummary(sessionId)), null);

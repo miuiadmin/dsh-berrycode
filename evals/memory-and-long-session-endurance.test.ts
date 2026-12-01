@@ -1283,7 +1283,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
 
         // Between runs, session must be cleanly IDLE with zero tools & zero capsule
         expect(service.getActiveRunSummary(sessionId)).toBeNull();
-        expect(host.visibleToolsFor(leadAgent)).toEqual([]);
+        expect(host.visibleToolsFor(leadAgent)).toEqual(['berry_plan']);
         expect(capsuleBytes(host.renderPromptCapsule(leadAgent))).toBe(0);
       }
 
@@ -1693,7 +1693,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
         } satisfies DshSessionEvent);
 
         if (turn % 50 === 0) {
-          expect(host.visibleToolsFor(t01Agent)).toEqual([]);
+          expect(host.visibleToolsFor(t01Agent)).toEqual(['berry_plan']);
           expect(capsuleBytes(host.renderPromptCapsule(t01Agent))).toBe(0);
           expect(service.getActiveRunSummary(t01SessionId)).toBeNull();
         }
@@ -1732,7 +1732,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
 
       // T0/T1 remained strictly zero-footprint & transient state clean
       expect(state.sessionToRun.size).toBe(0);
-      expect(host.visibleToolsFor(t01Agent)).toEqual([]);
+      expect(host.visibleToolsFor(t01Agent)).toEqual(['berry_plan']);
       expect(capsuleBytes(host.renderPromptCapsule(t01Agent))).toBe(0);
 
       // Zero stray temp files in repoRoot or dshHome/root

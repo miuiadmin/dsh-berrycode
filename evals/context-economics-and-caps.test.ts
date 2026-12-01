@@ -562,7 +562,7 @@ describe('Suite 1: T0/T1 Strict Zero-Tax Invariant (100 simulated turns)', () =>
       expect(Buffer.byteLength(promptText, 'utf8')).toBe(0);
       expect(directCapsule).toBe('');
       expect(latchedTools).toEqual([]);
-      expect(visibleTools).toEqual([]);
+      expect(visibleTools).toEqual(['berry_plan']); // 无 run 时仅露出自举入口（5628c44）
       expect(projected).toBeNull();
       expect(dockVmFromProjection).toBeNull();
       expect(dockVmSynthetic).toBeNull();

@@ -348,8 +348,8 @@ describe('UltraCode M2 End-to-End Integration', () => {
     const sessionId = 'sess-ultracode-15';
     const leadAgent: DshAgent = { id: 'lead-ultracode', sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
 
-    // T0/IDLE baseline: 0 latched tools, Dock returns null (zero render)
-    expect(host.visibleToolsFor(leadAgent)).toEqual([]);
+    // T0/IDLE baseline: no latched tools (berry_plan remains visible as the self-bootstrap entry), Dock returns null
+    expect(host.visibleToolsFor(leadAgent).filter((t) => t !== 'berry_plan')).toEqual([]);
     expect(buildDockViewModel(service.getActiveRunSummary(sessionId))).toBeNull();
 
     // 1) Start T3 run via /berry ultracode

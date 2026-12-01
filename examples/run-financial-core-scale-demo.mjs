@@ -1637,8 +1637,8 @@ try {
 
   // Session isolation: only Session A sees latched BerryCode tools & active client Dock
   assert.deepEqual(host.visibleToolsFor(ctxA.agent).sort(), ['berry_plan', 'berry_recall', 'berry_step']);
-  assert.deepEqual(host.visibleToolsFor(ctxB.agent), []);
-  assert.deepEqual(host.visibleToolsFor(ctxC.agent), []);
+  assert.deepEqual(host.visibleToolsFor(ctxB.agent), ['berry_plan']);
+  assert.deepEqual(host.visibleToolsFor(ctxC.agent), ['berry_plan']);
   const dockABefore = host.renderBrowserDock(ctxA.sessionId);
   assert.ok(dockABefore && dockABefore.viewModel.visible === true);
   assert.equal(dockABefore.runId, runIdA);

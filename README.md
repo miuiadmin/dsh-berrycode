@@ -18,7 +18,7 @@
 
 | 场景 | 怎么触发 | 它会做什么 |
 | --- | --- | --- |
-| 日常问答、读代码 | 正常对话 | 完全隐身（零提示词注入、零工具） |
+| 日常问答、读代码 | 正常对话 | 零提示词注入；只露出一个启动入口 `berry_plan`，不锁存任何工具 |
 | 局部小修（1–3 个文件） | 正常对话 | 静默守护敏感文件与误删操作，零额外打扰 |
 | 中大型功能与重构 | `/berry <目标>` | 立项拆解、逐单元编码、真跑测试与代码检查，适合 15 分钟到数小时的研发任务 |
 | 超大型全自动交付 | `/berry ultracode <目标>` 或 `/ultracode <目标>` | 先只读调研代码库并一次性确认关键分歧，再分阶段推进、多代理交叉验收直至收口 |
@@ -29,13 +29,13 @@
 
 ```bash
 # DeepSeek Harness Desktop 桌面客户端（推荐，带输入框上方单行进度条）
-dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.14/dsh-berrycode-0.1.14.tgz
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.15/dsh-berrycode-0.1.15.tgz
 
 # Web 版（带输入框上方单行进度条）
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.14/dsh-berrycode-0.1.14.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.15/dsh-berrycode-0.1.15.tgz
 
 # Headless 或 TUI 版
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.14/dsh-berrycode-0.1.14.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v0.1.15/dsh-berrycode-0.1.15.tgz
 ```
 
 > 使用 Desktop 桌面客户端时，先启动过一次客户端（自动初始化 `~/.dsh/profiles/desktop`），在终端执行上面的 `--profile desktop` 命令后，**完全退出并重启 DeepSeek Harness Desktop** 即可生效（Web 版重启 `dsh web`）。

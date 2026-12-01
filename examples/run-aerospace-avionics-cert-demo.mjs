@@ -1140,12 +1140,12 @@ try {
     t0Latencies.push(performance.now() - t0);
     assert.equal(res.isError, false);
     assert.equal(cap, '');
-    assert.equal(vis.length, 0);
+    assert.deepEqual(vis, ['berry_plan']);
   }
   const t0MedianMs = median(t0Latencies);
   assert.ok(t0MedianMs < machineBudget(1.0), `Expected T0 median hook latency < 1ms, got ${t0MedianMs.toFixed(3)}ms`);
   assert.equal(Buffer.byteLength(host.renderCapsule(agent), 'utf8'), 0);
-  assert.deepEqual(host.visibleToolsFor(agent), []);
+  assert.deepEqual(host.visibleToolsFor(agent), ['berry_plan']);
   assert.equal(renderLiveDock(), null);
   assert.equal(listDbFiles(dshHome).length, 0);
   assert.equal(state.stores.size, 0);
@@ -1198,7 +1198,7 @@ try {
 
   // Still strictly zero-tax after T1!
   assert.equal(Buffer.byteLength(host.renderCapsule(agent), 'utf8'), 0);
-  assert.deepEqual(host.visibleToolsFor(agent), []);
+  assert.deepEqual(host.visibleToolsFor(agent), ['berry_plan']);
   assert.equal(renderLiveDock(), null);
   assert.equal(listDbFiles(dshHome).length, 0);
   assert.equal(state.stores.size, 0);

@@ -430,7 +430,7 @@ describe('Full Release-Readiness Smoke Suite', () => {
         const renderDock = () => mountedDock!.render({ projection: service.getActiveRunSummary(sessionId) });
 
         // T0 baseline: zero latched tools, Dock hidden
-        expect(host.visibleToolsFor(agent)).toEqual([]);
+        expect(host.visibleToolsFor(agent)).toEqual(['berry_plan']);
         expect(renderDock()).toBeNull();
         expect(clientMod.buildDockViewModel(service.getActiveRunSummary(sessionId))).toBeNull();
 
@@ -590,7 +590,7 @@ describe('Full Release-Readiness Smoke Suite', () => {
 
         expect(renderDock()).toBeNull();
         expect(clientMod.buildDockViewModel(service.getActiveRunSummary(sessionId))).toBeNull();
-        expect(host.visibleToolsFor(agent)).toEqual([]);
+        expect(host.visibleToolsFor(agent)).toEqual(['berry_plan']);
 
         // 12. Zero .dsh/berrycode inside the repo; external DB stays under $DSH_HOME
         expect(existsSync(join(repoRoot, '.dsh', 'berrycode'))).toBe(false);

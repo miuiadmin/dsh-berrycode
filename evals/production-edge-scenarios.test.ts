@@ -800,7 +800,7 @@ describe('Production edge-case scenarios', () => {
 
     // Confirm repo-beta is closed while repo-alpha remains active and completely unaffected
     expect(service.getActiveRunSummary('sess-beta')).toBeNull();
-    expect(host.visibleToolsFor(agentBeta)).toEqual([]);
+    expect(host.visibleToolsFor(agentBeta)).toEqual(['berry_plan']);
     expect(host.renderCapsule(agentBeta)).toBe('');
 
     const summaryAlphaAfter = service.getActiveRunSummary('sess-alpha');

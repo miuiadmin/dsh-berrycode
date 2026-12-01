@@ -92,10 +92,12 @@ describe('BerryCode tool latching & registration', () => {
     state.latchSessionRun('s2', 'r2', '/ws', 2);
     state.latchSessionRun('s3', 'r3', '/ws', 3);
 
+    // W101：没有活跃 run 的会话仍暴露 berry_plan（自举入口），其余工具保持锁存。
     expect(visibleFor(undefined)).toEqual([]);
-    expect(visibleFor('unknown')).toEqual([]);
-    expect(visibleFor('s0')).toEqual([]);
-    expect(visibleFor('s1')).toEqual([]);
+    expect(visibleFor('__no_session_id__')).toEqual(['berry_plan']);
+    // T0/T1 的 run 不锁存 Berry 工具，但仍可调用 berry_plan(start) 自举到 T2/T3。
+    expect(visibleFor('s0')).toEqual(['berry_plan']);
+    expect(visibleFor('s1')).toEqual(['berry_plan']);
     expect(visibleFor('s2')).toEqual(['berry_plan', 'berry_step']);
     expect(visibleFor('s3')).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
 

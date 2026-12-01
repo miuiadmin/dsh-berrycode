@@ -1026,7 +1026,7 @@ async function assertContenderRejectedWithSessionConflict(
   expect(detailed.text).toContain('Workspace locked by session sess-owner');
 
   // 3) Zero tool latching, 0 B capsule, strictly null Browser Dock, and direct berry_plan call blocked for contender
-  expect(host.visibleToolsFor(contender.agent)).toEqual([]);
+  expect(host.visibleToolsFor(contender.agent)).toEqual(['berry_plan']);
   expect(host.getRetainedBucket().state.getLatchedTools(contender.sessionId)).toEqual([]);
   expect(host.getRetainedBucket().state.sessionToRun.has(contender.sessionId)).toBe(false);
   expect(capsuleBytes(host.renderPromptCapsule(contender.agent))).toBe(0);
@@ -1148,7 +1148,7 @@ async function finishOwnerUnitAssessAndClose(
   // Session A flips cleanly to IDLE: Dock strictly null, 0 latched tools, 0 B capsule
   expect(host.getActiveService().getActiveRunSummary(owner.sessionId)).toBeNull();
   expect(host.renderBrowserDock(owner.sessionId)).toBeNull();
-  expect(host.visibleToolsFor(owner.agent)).toEqual([]);
+  expect(host.visibleToolsFor(owner.agent)).toEqual(['berry_plan']);
   expect(host.getRetainedBucket().state.getLatchedTools(owner.sessionId)).toEqual([]);
   expect(capsuleBytes(host.renderPromptCapsule(owner.agent))).toBe(0);
 }
@@ -1190,7 +1190,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
 
     // Baseline: all 3 sessions start at T0 zero-footprint (0 latched tools, 0 B capsule, null Dock)
     for (const ctx of [owner, contender, observer]) {
-      expect(host.visibleToolsFor(ctx.agent)).toEqual([]);
+      expect(host.visibleToolsFor(ctx.agent)).toEqual(['berry_plan']);
       expect(capsuleBytes(host.renderPromptCapsule(ctx.agent))).toBe(0);
       expect(host.renderBrowserDock(ctx.sessionId)).toBeNull();
     }
@@ -1247,7 +1247,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
     // 3) Session C (sess-observer): T0 read-only Q&A + /berry status -> 0 B capsule, 0 tools, Dock=null, observes Run A without mutating DB
     const dbSnapBeforeObserver = snapshotSqliteReadOnly(store.dbPath, runAId);
 
-    expect(host.visibleToolsFor(observer.agent)).toEqual([]);
+    expect(host.visibleToolsFor(observer.agent)).toEqual(['berry_plan']);
     expect(host.renderPromptCapsule(observer.agent)).toBe('');
     expect(capsuleBytes(host.renderPromptCapsule(observer.agent))).toBe(0);
     expect(host.renderBrowserDock(observer.sessionId)).toBeNull();
@@ -1289,7 +1289,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
 
     // Observer stays strictly T0 zero-footprint and DB is byte-for-byte unmutated
     expect(capsuleBytes(host.renderPromptCapsule(observer.agent))).toBe(0);
-    expect(host.visibleToolsFor(observer.agent)).toEqual([]);
+    expect(host.visibleToolsFor(observer.agent)).toEqual(['berry_plan']);
     expect(host.renderBrowserDock(observer.sessionId)).toBeNull();
     expect(host.getRetainedBucket().state.sessionToRun.has(observer.sessionId)).toBe(false);
     expect(snapshotSqliteReadOnly(store.dbPath, runAId)).toEqual(dbSnapBeforeObserver);
@@ -1470,14 +1470,14 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
     expect(dockBScoping!.viewModel.text).not.toContain('\n');
 
     // Session A stays idle (0 tools, Dock=null) and is symmetrically blocked if it tries to preempt Session B; Session C observes Run B with 0 B capsule & Dock=null
-    expect(host.visibleToolsFor(owner.agent)).toEqual([]);
+    expect(host.visibleToolsFor(owner.agent)).toEqual(['berry_plan']);
     expect(host.renderBrowserDock(owner.sessionId)).toBeNull();
     const ownerConflict = await host.runExecuteBerryCommand('/berry "Preempt Session B"', owner, { dshHome });
     expect(ownerConflict.ok).toBe(false);
     expect(ownerConflict.code).toBe('RUN_LOCKED_BY_OTHER_SESSION');
     expect(ownerConflict.text).toContain('Workspace locked by session sess-contender');
     expect(ownerConflict.text).toContain(runBId);
-    expect(host.visibleToolsFor(owner.agent)).toEqual([]);
+    expect(host.visibleToolsFor(owner.agent)).toEqual(['berry_plan']);
     expect(host.renderBrowserDock(owner.sessionId)).toBeNull();
 
     const obsStatusB = await host.runCommandHandler('berry', 'status', observer);
@@ -1582,7 +1582,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
     // Session B flips cleanly to IDLE / completed: Dock=null, 0 latched tools, 0 B capsule
     expect(host.getActiveService().getActiveRunSummary(contender.sessionId)).toBeNull();
     expect(host.renderBrowserDock(contender.sessionId)).toBeNull();
-    expect(host.visibleToolsFor(contender.agent)).toEqual([]);
+    expect(host.visibleToolsFor(contender.agent)).toEqual(['berry_plan']);
     expect(capsuleBytes(host.renderPromptCapsule(contender.agent))).toBe(0);
 
     // Verify BOTH Run A and Run B persist in the SAME external state.db with independent valid SHA-256 event hash chains

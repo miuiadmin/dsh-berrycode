@@ -882,7 +882,7 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
       state: 'IDLE',
       outcome: 'completed',
     });
-    expect(host!.visibleToolsFor(leadAgent)).toEqual([]);
+    expect(host!.visibleToolsFor(leadAgent)).toEqual(['berry_plan']);
 
     // 6) Verify cockpit HTTP GET immediately flips to active: false, summary: null and getSidebarDrawer returns IDLE
     const postCloseHttp = await fetch(

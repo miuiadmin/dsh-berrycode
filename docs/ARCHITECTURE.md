@@ -411,7 +411,7 @@ END;
 ### 5.3 上下文经济学：零思考税预算与 KV-Cache 保护铁律
 
 - **常驻微胶囊预算**：T0/T1 = **0 B**；T2/T3 默认全模型统一 **≤ 260 B** 纯数据态（设置开关可选 verbose ≤ 420 B），经 `ctx.systemPrompt.context({ interpolate: false })` 注入且排除子代理。
-- **工具面单向锁存**：T0/T1 = **0 工具**；T2 锁存 **2 工具**（`berry_plan`, `berry_step`）；T3 锁存 **3 工具**（+`berry_recall`），Run 期间绝不增删工具。
+- **工具面单向锁存**：T0/T1 = **0 锁存工具**（仅露出自举入口 `berry_plan`，供 ACP 等无 slash 命令的入口用 `action=start` 起 run）；T2 锁存 **2 工具**（`berry_plan`, `berry_step`）；T3 锁存 **3 工具**（+`berry_recall`），Run 期间绝不增删工具。
 - **Fresh Subagent 预热与 KV-Cache 保护**：严禁 `surfaceOp: replace` 改写历史前缀；L1 冻结 Living Reuse Catalog（≤ 1.2KB）跨同 Slice 子代理字节共享，初始预热包（≤ 2.2KB）仅注入子代理首轮、0 侵入主控；大输出与上下文水位直接复用原生 `dsh-spill` 与 `dsh-token-meter`。
 
 ---
@@ -447,8 +447,8 @@ END;
 
 | 档位 | 典型场景 | 触发条件 | 落盘与驱动 | 常驻 Prompt | 锁存工具 | 核心能力 |
 | --- | --- | --- | --- | ---: | ---: | --- |
-| **T0: Ghost Chat** | 问答、解释、阅读 | 无活跃 Run + 只读意图 | `IDLE`，不建库不写盘 | **0 B** | **0** | 真隐身，P99 **< 1.0ms**，零 Dock |
-| **T1: Silent Fast-Path** | 1–3 文件小改 | 无活跃 Run + 局部编辑 | `IDLE`，不建 Run | **0 B** | **0** | 仅 R1（仓外控制面/凭据）与 R3 底线，零仪式 |
+| **T0: Ghost Chat** | 问答、解释、阅读 | 无活跃 Run + 只读意图 | `IDLE`，不建库不写盘 | **0 B** | **0**（+`berry_plan` 入口） | 真隐身，P99 **< 1.0ms**，零 Dock |
+| **T1: Silent Fast-Path** | 1–3 文件小改 | 无活跃 Run + 局部编辑 | `IDLE`，不建 Run | **0 B** | **0**（+`berry_plan` 入口） | 仅 R1（仓外控制面/凭据）与 R3 底线，零仪式 |
 | **T2: Deep-Track** | 跨多文件功能、重构 | `/berry <需求>` | 5 态 FSM + 仓外 SQLite | **≤ 260 B** | **2** (`berry_plan`, `berry_step`) | 完整 I1–I5 闭环、O(dirty) 对账、传递测试闭包、5-Rung 证伪、单行 Dock |
 | **T3: UltraCode Mode** | 10 万+ LOC 20h+ 100% 全自动 | `/berry ultracode <目标>`（别名 `/ultracode`、`/berry marathon`） | 5 态 FSM + `ctx.goals` + 宿主直调 `workflowEngine` | **≤ 260 B** | **3** (+`berry_recall`) | 前置预研 → 一次性澄清 → 预热/复用目录 + 风险路由 + 分层强制评估与四重物理证明，详见 [ULTRACODE_SPEC.md](./ULTRACODE_SPEC.md) |
 

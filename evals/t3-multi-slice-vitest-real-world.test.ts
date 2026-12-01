@@ -1355,7 +1355,7 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
           outcome: 'completed',
         });
         expect(service.getActiveRunSummary(sessionId)).toBeNull();
-        expect(harness.visibleToolsFor(agent)).toEqual([]);
+        expect(harness.visibleToolsFor(agent)).toEqual(['berry_plan']);
 
         const closedRun = store!.runInShortTx((tx) => tx.getRun(runId));
         expect(closedRun).toMatchObject({ runId, tier: 3, state: 'IDLE', outcome: 'completed' });

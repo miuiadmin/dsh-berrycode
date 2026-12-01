@@ -1093,7 +1093,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     expect(r1Close.isError, r1Close.content).toBe(false);
     expect(parseToolBody(r1Close)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
     expect(state.sessionToRun.has(sessionId)).toBe(false);
-    expect(host.visibleToolsFor(agent)).toEqual([]);
+    expect(host.visibleToolsFor(agent)).toEqual(['berry_plan']);
 
     // Commit Run 1 changes so workspace is clean before Run 2 SCOPING -> cancel
     gitRun(repoRoot, ['add', 'src/invoice.mjs']);
@@ -1115,7 +1115,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     const r2Cancel = await host.runCommand('berry', 'cancel', execCtx);
     expect(r2Cancel).toContain('SCOPING -> IDLE (cancelled)');
     expect(state.sessionToRun.has(sessionId)).toBe(false);
-    expect(host.visibleToolsFor(agent)).toEqual([]);
+    expect(host.visibleToolsFor(agent)).toEqual(['berry_plan']);
     expect(store.runInShortTx((tx) => tx.getRun(run2Id))).toMatchObject({
       runId: run2Id,
       tier: 2,
@@ -1188,7 +1188,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     const r3Abort = await host.runCommand('berry', 'abort', execCtx);
     expect(r3Abort).toContain('PAUSED -> IDLE (aborted)');
     expect(state.sessionToRun.has(sessionId)).toBe(false);
-    expect(host.visibleToolsFor(agent)).toEqual([]);
+    expect(host.visibleToolsFor(agent)).toEqual(['berry_plan']);
     expect(host.goalsUpdateSpy).toHaveBeenCalledWith(expect.objectContaining({ action: 'pause' }));
     expect(store.runInShortTx((tx) => tx.getRun(run3Id))).toMatchObject({
       runId: run3Id,
@@ -1281,7 +1281,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     expect(r4Close.isError, r4Close.content).toBe(false);
     expect(parseToolBody(r4Close)).toMatchObject({ ok: true, state: 'IDLE', outcome: 'completed' });
     expect(state.sessionToRun.has(sessionId)).toBe(false);
-    expect(host.visibleToolsFor(agent)).toEqual([]);
+    expect(host.visibleToolsFor(agent)).toEqual(['berry_plan']);
 
     // =========================================================================
     // Cross-Run Integrity, Zero PK Collision, Independent SHA-256 Hash Chains & Flight Exports
