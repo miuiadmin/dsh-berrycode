@@ -44,9 +44,8 @@ jobs:
           # 机器自适应性能预算：本仓耗时红线按开发机实测记录，GitHub runner 需按实测系数放大（只放大不缩小）。
           BERRY_E2E_PERF_BUDGET: '5'
           BERRY_E2E_MACHINE_BUDGET: '10'
-        run: |
-          echo "runner cores: $(nproc)"
-          BERRY_TEST_FORKS="$(nproc)" pnpm run test
+        # 实测 4 核 runner 上 4 路并行比 2 路慢（556s vs 461s）：大型演示会起 git/tsc 子进程互相抢 CPU。
+        run: pnpm run test
 
       - name: Run 16-task n=3 ablation suite (4 ship redlines)
         run: pnpm run test:ablation

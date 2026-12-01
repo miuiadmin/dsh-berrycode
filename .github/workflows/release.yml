@@ -58,7 +58,7 @@ jobs:
         env:
           BERRY_E2E_PERF_BUDGET: '5'
           BERRY_E2E_MACHINE_BUDGET: '10'
-        run: BERRY_TEST_FORKS="$(nproc)" pnpm run verify
+        run: pnpm run verify
 
       - name: Build release bundles
         if: steps.ci.outputs.reused == 'true'
