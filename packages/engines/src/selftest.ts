@@ -19,10 +19,7 @@ export interface SelftestReport { readonly ok: boolean; readonly passed: number;
 export interface AssessmentVerificationResult { readonly verdict: AssessVerdict; readonly overridden: boolean; readonly blockingGaps: readonly string[]; }
 export type VerifyAssessmentHook = (repoRoot: string, activeReqs: readonly RequirementRecord[], oracles: readonly OracleRecord[], report: AssessmentAuditReport) => Promise<AssessmentVerificationResult> | AssessmentVerificationResult;
 export interface SelftestOptions {
-  readonly diffGuardFn?: typeof runDiffGuard | undefined; readonly evaluateWriteFn?: typeof evaluateWrite | undefined; readonly execHardenedGitFn?: typeof execHardenedGit | undefined;
-  readonly runOracleInPlaceFn?: typeof runOracleInPlace | undefined; readonly runNativeAnalyzersFn?: typeof runNativeAnalyzers | undefined; readonly verifyAssessmentHook?: VerifyAssessmentHook | undefined;
-  readonly exportCuriaHook?: ((repoRoot: string) => Promise<readonly string[]> | readonly string[]) | undefined; readonly checkDocsScriptPath?: string | undefined;
-}
+  readonly diffGuardFn?: typeof runDiffGuard | undefined; readonly evaluateWriteFn?: typeof evaluateWrite | undefined; readonly execHardenedGitFn?: typeof execHardenedGit | undefined; readonly runOracleInPlaceFn?: typeof runOracleInPlace | undefined; readonly runNativeAnalyzersFn?: typeof runNativeAnalyzers | undefined; readonly verifyAssessmentHook?: VerifyAssessmentHook | undefined; readonly exportCuriaHook?: ((repoRoot: string) => Promise<readonly string[]> | readonly string[]) | undefined; readonly checkDocsScriptPath?: string | undefined; }
 const NODE_BIN = process.execPath, roundMs = (ms: number): number => Math.round(ms * 100) / 100;
 function assert(cond: unknown, msg: string): asserts cond { if (!cond) throw new Error(msg); }
 function writeFiles(root: string, files: Readonly<Record<string, string>>): void { for (const [rel, content] of Object.entries(files)) { const abs = join(root, rel); mkdirSync(dirname(abs), { recursive: true }); writeFileSync(abs, content, 'utf8'); } }

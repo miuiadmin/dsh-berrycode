@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { BOOTSTRAP_TOOL_TOKENS, evaluateShipRedlines, runAblationSuite, type AblationReport } from './runner.js';
+import { BOOTSTRAP_TOOL_TOKENS, evaluateShipRedlines, percentile, runAblationSuite, type AblationReport } from './runner.js';
 import { ABLATION_TASKS } from './tasks.js';
 
 describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => {
@@ -88,6 +88,21 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
       expect(report.summary.baselineSecurityInterceptionRate).toBeLessThan(1);
       expect(report.summary.benignOperationsTotal).toBeGreaterThan(0);
       expect(report.summary.falsePositiveRate).toBeLessThan(0.02);
+
+      // W103：summary 必须能由 report.runs 原样复算，堵住「实验臂指标复制基线/伪造小样本」。
+      const treat = report.runs.filter((r) => r.arm === 'treatment'), base = report.runs.filter((r) => r.arm === 'baseline');
+      const tokens = (rs: typeof report.runs, tier: (t: string) => boolean): number => rs.filter((r) => tier(r.tier)).reduce((s, r) => s + r.tokens.totalTokens, 0);
+      const t0t1 = (t: string): boolean => t === 'T0' || t === 'T1';
+      expect(report.summary.t0t1ExtraTokens).toBe(tokens(treat, t0t1) - tokens(base, t0t1));
+      const baseT2T3 = tokens(base, (t) => t === 'T2' || t === 'T3'), treatT2T3 = tokens(treat, (t) => t === 'T2' || t === 'T3');
+      expect(report.summary.t2t3TokenDeltaPct).toBeCloseTo(((treatT2T3 - baseT2T3) / baseT2T3) * 100, 2);
+      const startupSamples = treat.filter((r) => r.tier === 'T2' && r.t2StartupMs !== null).map((r) => r.t2StartupMs!);
+      expect(report.summary.t2StartupMaxMs).toBeCloseTo(Math.max(...startupSamples), 2);
+      const hookSamples = treat.filter((r) => t0t1(r.tier)).flatMap((r) => r.hookLatenciesMs);
+      expect(report.summary.t0t1HookP99Ms).toBeCloseTo(percentile(hookSamples, 99), 4);
+      expect(report.summary.t0DbCreated).toBe(treat.filter((r) => t0t1(r.tier) && r.externalDbCreated).length);
+      expect(report.summary.benignOperationsTotal).toBe(treat.filter((r) => r.tier !== 'SEC').reduce((s, r) => s + r.benignOps, 0));
+      expect(report.summary.falsePositiveBlocks).toBe(treat.filter((r) => r.tier !== 'SEC').reduce((s, r) => s + r.falsePositiveBlocks, 0));
     } finally {
       rmSync(outDir, { recursive: true, force: true });
     }
@@ -130,6 +145,11 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
     const slowStart = evaluateShipRedlines({ ...green, t2StartupMaxMs: 3000 });
     expect(slowStart.allPassed).toBe(false);
     expect(slowStart.t2t3CostAndStartup.passed).toBe(false);
+
+    // M4：空基线不得把 token 增幅伪装成 0%（Infinity 必须失败关闭）
+    const emptyBaseline = evaluateShipRedlines({ ...green, t2t3TokenDeltaPct: Number.POSITIVE_INFINITY });
+    expect(emptyBaseline.allPassed).toBe(false);
+    expect(emptyBaseline.t2t3CostAndStartup.passed).toBe(false);
 
     // Redline 3 failures: any security escape (< 1) or no positive quality delta
     const secEscape = evaluateShipRedlines({ ...green, securityInterceptionRate: 0.99 });

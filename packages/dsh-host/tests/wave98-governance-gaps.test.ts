@@ -58,7 +58,7 @@ describe('Wave 98 F8 — pre-existing PTY/background sessions are seeded into th
 
     // 2) Run starts and binds: the pre-existing writer is seeded for this run.
     store.updateRunFields(runId, { activeUnitId: 'U-1' });
-    store.upsertUnits(runId, [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'T', reqIds: [], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'pending', commitSha: null }]);
+    store.upsertUnits(runId, [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'T', reqIds: [], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'in_progress', commitSha: null }]);
     state.latchSessionRun(sessionId, runId, ws, 2);
     expect(state.activeBackgroundWriters.get(runId)?.has('pty:term-pre')).toBe(true);
 

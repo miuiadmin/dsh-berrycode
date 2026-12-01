@@ -1317,7 +1317,7 @@ try {
             wave: 1,
             title: 'Implement TS fleet availability & quorum with 100% V8 coverage',
             reqIds: ['REQ-FLEET-TS', 'CLAR-1'],
-            dependsOn: ['u-weird-files'],
+            dependsOn: [],
             allowedWriteGlobs: ['dashboard/fleet-ts/src/**'],
           },
           {

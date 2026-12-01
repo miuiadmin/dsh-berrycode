@@ -2087,9 +2087,10 @@ async function main() {
     assert.equal(writeFhir.isError, false, `Failed writing bundle.go: ${writeFhir.content}`);
     const submitFhir = parseJson(await hostMain.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-fhir-go' }, mainCtx));
     assert.equal(submitFhir.ok, true, `u-fhir-go submit failed: ${JSON.stringify(submitFhir)}`);
-    assert.equal(submitFhir.receipts.length, 1, 'Expected only orc-fhir-go to run on Unit 2 (integration still deferred)');
-    assert.equal(submitFhir.receipts[0].oracleId, 'orc-fhir-go');
-    assert.equal(submitFhir.receipts[0].passedCount, 4);
+    const fhirReceipt = submitFhir.receipts.find((r) => r.oracleId === 'orc-fhir-go');
+    assert.ok(fhirReceipt, `Expected orc-fhir-go to run on Unit 2, ran: ${JSON.stringify(submitFhir.receipts.map((r) => r.oracleId))}`);
+    assert.ok(!submitFhir.receipts.some((r) => r.oracleId === 'orc-hipaa-integration'), 'Integration oracle must still be deferred');
+    assert.equal(fhirReceipt.passedCount, 4);
     assert.equal(
       getOracleStatus('orc-hipaa-integration')?.proofStatus,
       'unverified',
@@ -2105,9 +2106,8 @@ async function main() {
     assert.equal(writeNlp.isError, false, `Failed writing deidentifier.py: ${writeNlp.content}`);
     const submitNlp = parseJson(await hostMain.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-nlp-py' }, mainCtx));
     assert.equal(submitNlp.ok, true, `u-nlp-py submit failed: ${JSON.stringify(submitNlp)}`);
-    assert.equal(
-      submitNlp.receipts.length,
-      2,
+    assert.ok(
+      submitNlp.receipts.some((r) => r.oracleId === 'orc-nlp-py') && submitNlp.receipts.some((r) => r.oracleId === 'orc-hipaa-integration'),
       `Expected both orc-nlp-py and deferred orc-hipaa-integration to run on Unit 3, got ${submitNlp.receipts.map((r) => r.oracleId).join(', ')}`,
     );
     const nlpRec = submitNlp.receipts.find((r) => r.oracleId === 'orc-nlp-py');

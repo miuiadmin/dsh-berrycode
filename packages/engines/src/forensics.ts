@@ -5,9 +5,7 @@ import { normalizePosixPath, truncateUtf8, type GitRecoveryPlan, type RecoveryBr
 import { execHardenedGit, listDirtyPaths, toRepoRel } from './git-workspace.js';
 import { isPidAlive as probePidAlive, OID_RE } from './internal.js';
 export const RECOVERY_BRIEFING_MAX_BYTES = 1536, RING_LOG_HEAD_BYTES = 16 * 1024, RING_LOG_TAIL_BYTES = 64 * 1024, LOG_DIR_MAX_BYTES = 50 * 1024 * 1024;
-export interface CrashRecoveryOptions {
-  readonly repoRoot: string; readonly runId: string; readonly state: RunState; readonly activeUnitId: string | null; readonly managedPaths: readonly string[]; readonly preRunWipPaths?: readonly string[]; readonly pendingIntegrationTreeSha?: string | null; readonly logPath?: string; readonly lastEventsSummary?: readonly string[]; readonly isPidAlive?: (pid: number) => boolean;
-}
+export interface CrashRecoveryOptions { readonly repoRoot: string; readonly runId: string; readonly state: RunState; readonly activeUnitId: string | null; readonly managedPaths: readonly string[]; readonly preRunWipPaths?: readonly string[]; readonly pendingIntegrationTreeSha?: string | null; readonly logPath?: string; readonly lastEventsSummary?: readonly string[]; readonly isPidAlive?: (pid: number) => boolean; }
 const RING_MARKER = Buffer.from('\n...[RING_TRUNCATED]...\n', 'utf8'), STALE_LOCK_AGE_MS = 60_000;
 const REDACT_RULES: readonly (readonly [RegExp, string])[] = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, '[REDACTED]'],

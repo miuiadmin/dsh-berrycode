@@ -27,13 +27,10 @@ CREATE TRIGGER ledger_notes_au AFTER UPDATE ON ledger_notes BEGIN INSERT INTO le
 export interface SchemaMigration { readonly toVersion: number; readonly description: string; readonly up: (db: DatabaseSync) => void; }
 export interface RunSqliteMigrationsOptions { readonly dbPath?: string; readonly migrations?: readonly SchemaMigration[]; readonly targetVersion?: number; readonly maxBackups?: number; }
 export interface MigrationReport { readonly fromVersion: number; readonly toVersion: number; readonly appliedVersions: readonly number[]; readonly backupPath: string | null; }
-export class SchemaVersionTooNewError extends Error {
-  readonly code: Extract<BerryErrorCode, 'SCHEMA_VERSION_TOO_NEW'> = 'SCHEMA_VERSION_TOO_NEW'; override readonly name = 'SchemaVersionTooNewError'; readonly diskVersion: number; readonly codeVersion: number;
-  constructor(diskVersion: number, codeVersion: number) { super(`SQLite schema version ${diskVersion} is newer than supported version ${codeVersion}`); this.diskVersion = diskVersion; this.codeVersion = codeVersion; }
-}
-export class SchemaNeedsMigrationError extends Error {
-  readonly code: Extract<BerryErrorCode, 'SCHEMA_NEEDS_MIGRATION'> = 'SCHEMA_NEEDS_MIGRATION'; override readonly name = 'SchemaNeedsMigrationError'; readonly diskVersion: number; readonly codeVersion: number; constructor(diskVersion: number, codeVersion: number) { super(`SQLite schema version ${diskVersion} needs migration to ${codeVersion}; open writable or run \`berry migrate\``); this.diskVersion = diskVersion; this.codeVersion = codeVersion; }
-}
+export class SchemaVersionTooNewError extends Error { readonly code: Extract<BerryErrorCode, 'SCHEMA_VERSION_TOO_NEW'> = 'SCHEMA_VERSION_TOO_NEW'; override readonly name = 'SchemaVersionTooNewError'; readonly diskVersion: number; readonly codeVersion: number;
+  constructor(diskVersion: number, codeVersion: number) { super(`SQLite schema version ${diskVersion} is newer than supported version ${codeVersion}`); this.diskVersion = diskVersion; this.codeVersion = codeVersion; } }
+export class SchemaNeedsMigrationError extends Error { readonly code: Extract<BerryErrorCode, 'SCHEMA_NEEDS_MIGRATION'> = 'SCHEMA_NEEDS_MIGRATION'; override readonly name = 'SchemaNeedsMigrationError'; readonly diskVersion: number; readonly codeVersion: number;
+  constructor(diskVersion: number, codeVersion: number) { super(`SQLite schema version ${diskVersion} needs migration to ${codeVersion}; open writable or run \`berry migrate\``); this.diskVersion = diskVersion; this.codeVersion = codeVersion; } }
 export const BUILTIN_MIGRATIONS: readonly SchemaMigration[] = [{ toVersion: 1, description: 'Initial v1.2.0 schema (6 core tables + ledger_notes FTS5)', up: (db) => db.exec(SCHEMA_V1_SQL) }];
 let backupCounter = 0;
 export function readUserVersion(db: DatabaseSync): number {

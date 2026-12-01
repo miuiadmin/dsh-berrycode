@@ -515,6 +515,7 @@ describe('Edge 6: EXECUTING + unit_ready -> VERIFYING', () => {
       activeUnitHasDiff: true,
       backgroundWriters: 0,
       pendingFirewallRollbacks: 0,
+      units: [makeUnit({ status: 'in_progress' })],
     });
     const result = transitionRun(snapshot, { type: 'unit_ready' });
     expect(result).toEqual({
@@ -539,7 +540,7 @@ describe('Edge 6: EXECUTING + unit_ready -> VERIFYING', () => {
 
   it('rejects with GUARD_BLOCKED when activeUnitHasDiff is false', () => {
     const result = transitionRun(
-      makeSnapshot({ state: 'EXECUTING', activeUnitId: 'U-1', activeUnitHasDiff: false }),
+      makeSnapshot({ state: 'EXECUTING', activeUnitId: 'U-1', activeUnitHasDiff: false, units: [makeUnit({ status: 'in_progress' })] }),
       { type: 'unit_ready' },
     );
     expect(result.ok).toBe(false);
@@ -550,7 +551,7 @@ describe('Edge 6: EXECUTING + unit_ready -> VERIFYING', () => {
 
   it('rejects with BACKGROUND_JOB_ACTIVE when backgroundWriters > 0', () => {
     const result = transitionRun(
-      makeSnapshot({ state: 'EXECUTING', backgroundWriters: 2 }),
+      makeSnapshot({ state: 'EXECUTING', backgroundWriters: 2, units: [makeUnit({ status: 'in_progress' })] }),
       { type: 'unit_ready' },
     );
     expect(result.ok).toBe(false);
@@ -561,7 +562,7 @@ describe('Edge 6: EXECUTING + unit_ready -> VERIFYING', () => {
 
   it('rejects with FIREWALL_BLOCKED when pendingFirewallRollbacks > 0', () => {
     const result = transitionRun(
-      makeSnapshot({ state: 'EXECUTING', pendingFirewallRollbacks: 1 }),
+      makeSnapshot({ state: 'EXECUTING', pendingFirewallRollbacks: 1, units: [makeUnit({ status: 'in_progress' })] }),
       { type: 'unit_ready' },
     );
     expect(result.ok).toBe(false);

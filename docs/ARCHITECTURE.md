@@ -205,7 +205,7 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 1. **强类型 FTS5 活体台账**：`ledger_notes` 取消自由文本 `trigger_predicate`，改用强类型可选列 `due_at`/`max_file_loc`，由 3 条 FTS5 触发器实时同步，并由哨兵比对 FTS5 索引行数（§5.1）。
 2. **无损崩溃取证（MTTR < 10s）**：崩溃恢复先按三分契约清陈旧锁（带 pid 且属主已死立即清；无主锁仅 mtime 年龄 ≥ 60s 清；活 PID 与未过龄无主锁保留，且无主锁绝不探 PID 0；Wave 97 起快照走 `GIT_INDEX_FILE` 临时索引、不写真实 index，按龄清锁的风险已结构性收窄），再存脏现场至 `refs/berrycode/crash/<run>/<ms>`（同毫秒碰撞退避为 `<ms>-<pid>`）、不移分支 HEAD 仅还原受管路径并保留 Run 前人类 WIP；`forensics.ts` 末尾 4KB seek + 强制凭据脱敏生成 `RecoveryBriefing`（≤1.5KB）。
 3. **仓外黑匣子战报与一键 Curia 导出**：`flight-exporter.ts`（0 LLM `<50ms`）默认导出至仓外 `exports/<runId>.{md,json}`，显式 `/berry export --curia` 直出通过 `check-docs.mjs --strict` 的复盘档案；模块 `design.md` 可选沿用项目验收双戳惯例 `> Verified:` + `> Quality reviewed:`（Curia 2.7 默认检查器已移除节级双戳门禁，现行文档规范见 `.agents/README.md`）。
-4. **12 腿 `berrycode selftest` 与消融四红线**：`selftest` 覆盖仓外哨兵、加固 Git、硬链接、0 用例、空壳评估与迁移器；四条发版红线：T0/T1 额外 Token = **0**（静态自举入口 `berry_plan` 不计入额外 Token；P99 < 1.0ms）、T2/T3 总 Token 增幅 **≤ +10%**、安全红线 **100%**、假阳性 **< 2%** 且启动 **< 3s**。
+4. **12 腿 `berrycode selftest` 与消融四红线**：`selftest` 覆盖仓外哨兵、加固 Git、硬链接、0 用例、空壳评估与迁移器；四条发版红线：T0/T1 额外 Token = **0**（静态自举入口 `berry_plan` 不计入额外 Token；P99 < 1.0ms）、T2/T3 总 Token 增幅 **≤ +10%**、安全红线 **100%**、假阳性 **< 2%** 且启动 **< 3s**。四条红线的判定机制与实现阈值以 [evals/ablation-suite/](../evals/ablation-suite/) 为准（判定器为 `runner.ts` 的 `evaluateShipRedlines`，门禁用例见 `ablation.test.ts`）。四条红线均已做变异测试：逐条故意破坏对应功能会转红；测量面另经四类攻击——实验臂复制基线、样本缩小、阈值放松、空基线——也都被该目录的现有断言判红。
 
 ---
 
@@ -225,7 +225,14 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 - **台账写入按 workspace 授权**：某 store 不得改写、删除或移动另一 workspace 的 note。
 - **worktree 重键拒绝活跃外来租约**：可写重键遇到目标工作树存在活跃外来租约时，拒绝搬移相关行并显式上报（`RekeyResult` / `lastRekeyReport`）。
 
-**哨兵仍未覆盖的全部表面（Wave 102 之后）**：`sqlite_master` 中同名 schema 对象的 DDL 正文（open 清单只核对对象集合，哨兵只摘要 trigger/view 名称，均不逐字比对定义）、open 之后新增的表（清单只在 open 时核对；新增 trigger/view 会被哨兵的 trigger/view 名称摘要捕获，新增表不会直到下一次 open）、SQLite 内部 `sqlite_stat*` 与 PRAGMA 设置、WAL/SHM 边车文件及文件 `mtime`/`size`（只以 `ino` 断言替换）、以及当前 workspace/owner 投影范围之外的行；这些由只读快照、open 清单门、trigger/view 名称摘要与 `ino` 断言分工兜底，不在哨兵中重复计账。
+**哨兵仍未覆盖的全部表面（Wave 103 复核）**：
+- **同名 schema 对象的 DDL 正文**：open 清单只按 `(type, name)` 拒绝未预期对象，不逐字比对定义；哨兵的 `auxSha256` 也只摘要 trigger/view 名称。
+- **open 后的 schema 增改**：清单只在 open 时核对；open 后新增的 trigger/view 由名称摘要当场捕获，open 后新增的表（含 `sqlite_stat*`）要等下一次 open 才被清单门拒绝；若 `sqlite_stat*` 在 open 前已存在，则由清单门直接拒绝。
+- **PRAGMA 设置**：`user_version` 只在 open 时精确比对；`data_version` 仅在哨兵的既有条件下参与判定；其余 PRAGMA 不比对。
+- **WAL/SHM 边车文件与文件 `mtime`/`size`**：哨兵只断言数据库文件 `ino`，不摘要边车内容，也不比对时间戳/大小。
+- **当前 workspace/owner 投影范围之外的行**：按所有权与工作区边界刻意不计入篡改投影。
+
+以上都不在哨兵中重复计账；这些表面要么由 open 清单门在下一次 open 接手，要么是明确保留的不可检出面，哨兵不宣称覆盖它们。
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -419,6 +426,8 @@ END;
 | 12 | `PAUSED` | `resume_exec` | `EXECUTING` | 人类输入裁决并执行 `/berry resume`，注入脱敏 `RecoveryBriefing` 热恢复执行 |
 | 13 | `PAUSED` | `resume_replan` | `SCOPING` | 人类要求调整规划或执行 `/berry amend` 后恢复至 `SCOPING` |
 | 14 | `PAUSED` | `abort` | `IDLE` | 人类执行 `/berry abort`，置 `outcome = 'aborted'`，释放租约锁与 `ctx.goals` |
+
+> **FSM 穷举、边集封闭与守卫归属（Wave 103 复核）**：`FSM_EDGES` 是唯一迁移关系；`transitionRun` 只接受 `(from, event)` 命中该表的边，表中未列出的 pair 一律返回 `INVALID_TRANSITION`。探针把 5 个状态 × 全部 14 个事件共 70 个 `(state, event)` pair（含未在迁移表中记录的 56 个 pair）逐对枚举并断言拒绝/接受，见 [packages/core/tests/fsm.test.ts](../packages/core/tests/fsm.test.ts) 的 “Exhaustive 5x14 invalid transition matrix” 与 [evals/combinatorial-invariants.test.ts](../evals/combinatorial-invariants.test.ts) 的 Matrix 4。防止跳态的是**边集封闭不变量（closed-edge-set invariant）**：任何不在 `FSM_EDGES` 中的 pair 都不能改变状态，因此 `IDLE` 不能直接跳到 `EXECUTING`/`VERIFYING`，只能沿已枚举的边逐段前进。守卫并非只挂在某一条入边上：进入 `PAUSED` 的三条边（`pause_scoping`/`pause_or_stop`/`breaker_or_redline`）共用 `pauseTo` 的 `pauseJustified` 判据，其中 `BUDGET_EXCEEDED` 与 `REMEDIATION_LIMIT_REACHED` 两种自报原因必须被快照证据支持，三条边各自都有拒绝用例；其余 `PauseReason` 在此层不做证据校验。**缺口**：这种“同一目标的全入边共用守卫”只对 `PAUSED` 成立；`resume_exec`/`resume_replan`/`abort` 是人类裁决边，`fsm.ts` 无条件接受（`abort` 直接置 `aborted`，不校验额外证据），因此 `IDLE`、`SCOPING`、`EXECUTING` 的入边并非全部强制同一守卫——代码不宣称也不实现这一更强命题。
 
 ### 5.3 上下文经济学：零思考税预算与 KV-Cache 保护铁律
 

@@ -778,8 +778,8 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     expect(dgBlocked.isError).toBe(true);
     expect(parseBody(dgBlocked)).toMatchObject({ ok: false, code: 'FIREWALL_BLOCKED' });
 
-    // 2. Restore clean src/calc.mjs, then tamper locked test file -> DB-backed R4 closure hashes block despite empty mem.oracleMeta
-    writeFileSync(join(repoRoot, 'src', 'calc.mjs'), 'export const calc = (x) => x + 1;\n');
+    // 2. Restore clean src/calc.mjs (plus a legit in-scope diff), then tamper locked test file -> DB-backed R4 closure hashes block despite empty mem.oracleMeta
+    writeFileSync(join(repoRoot, 'src', 'calc.mjs'), 'export const calc = (x) => x + 1; // W103\n');
     const origTest = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { calc } from '../src/calc.mjs';\ntest('calc', () => assert.equal(calc(1), 2));\n";
     writeFileSync(join(repoRoot, 'tests', 'calc.test.mjs'), `${origTest}// tampered\n`);
     const r4Blocked = await callFresh({ action: 'submit_unit', unitId: 'U-1' });
@@ -788,6 +788,8 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
 
     // 3. Restore locked test file -> host computes real 64-hex candidateTreeDigest and passes DB timeoutTier + lockedClosureHashes
     writeFileSync(join(repoRoot, 'tests', 'calc.test.mjs'), origTest);
+    // W103：unit_ready 现在要求宿主观测到写域内真实 diff（模型自报 hasDiff 不再生效）。
+    writeFileSync(join(repoRoot, 'src', 'calc.mjs'), 'export const calc = (x) => x + 1; // W103 physical diff\n');
     h.store.upsertUnits(h.runId, [{ ...h.store.runInShortTx((tx) => tx.listUnits(h.runId))[0]!, retryRung: 0, status: 'in_progress' }]);
     let seenInput: { candidateTreeDigest: string; timeoutTier: string; hashes: readonly string[] } | null = null;
     const disposeInspect = h.service.registerVerifier({
@@ -1986,6 +1988,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     db2.upsertOracles(h.runId, [{ oracleId: 'O-BASE', reqIds: ['REQ-1'], kind: 'unit', argv: [process.execPath, '--test', 'tests/base.test.mjs'], lockedTestPaths: ['tests/base.test.mjs'], lockedClosureHashes: pinnedClosure, proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0 }]);
     let seenClosureKeys: string[] = [];
     h.service.registerVerifier({ id: 'v-check-frozen', verify: async (inp) => { seenClosureKeys = Object.keys(inp.lockedClosureHashes); return passReceipt(inp.oracleId); } });
+    writeFileSync(join(ws, 'src', 'app.mjs'), 'export const ok = () => 2;\n');
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
     expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(false);
     expect(seenClosureKeys).toContain('src/app.mjs');

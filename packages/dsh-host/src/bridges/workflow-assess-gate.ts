@@ -11,7 +11,7 @@ import { ASSESSMENT_WORKFLOW_META, ASSESSMENT_WORKFLOW_SCRIPT, PREFLIGHT_WORKFLO
 export type WorkflowExecMode = 'workflow' | 'subagent_fallback' | 'deterministic_fast_path';
 export interface AttestationEnvelope { readonly workflowId: string; readonly mode: WorkflowExecMode; readonly minAgents: number; readonly agentsStarted: number; readonly readOnlyViolations: number; readonly readOnlyToolCalls: number; readonly p1AgentsOk: boolean; readonly p2ToolEvidenceOk: boolean; readonly p3TruthOverridden: boolean; readonly p4DiskEvidenceOk: boolean; readonly failures: readonly string[]; }
 export interface EvidenceRefCheckResult { readonly ok: boolean; readonly failures: readonly string[]; }
-export interface VerifyAttestationInput { readonly workflowId: string; readonly mode?: 'workflow' | 'subagent_fallback'; readonly repoRoot: string; readonly minAgents: number; readonly agentsStarted: number; readonly readOnlyViolations: number; readonly readOnlyToolCalls: number; readonly activeReqs: readonly RequirementRecord[]; readonly oracles: readonly OracleRecord[]; readonly report: AssessmentAuditReport; }
+export interface VerifyAttestationInput { readonly workflowId: string; readonly mode?: 'workflow' | 'subagent_fallback'; readonly repoRoot: string; readonly minAgents: number; readonly agentsStarted: number; readonly readOnlyViolations: number; readonly readOnlyToolCalls: number; readonly activeReqs: readonly RequirementRecord[]; readonly oracles: readonly OracleRecord[]; readonly report: AssessmentAuditReport; readonly workspaceTreeEpoch?: number; }
 export type AttestationVerificationResult = { readonly ok: true; readonly verdict: AssessVerdict; readonly truth: TruthVerification; readonly envelope: AttestationEnvelope } | { readonly ok: false; readonly errorCode: 'SHELL_WORKFLOW_REJECTED'; readonly detail: string; readonly verdict: 'REMEDIATION_REQUIRED'; readonly truth: TruthVerification; readonly envelope: AttestationEnvelope };
 export interface WorkflowGateDeps { readonly state: BerrycodeRuntimeState; readonly store?: SqliteStateStore; readonly meter?: SessionEventMeter; readonly maxRemediationRounds?: number; readonly now?: () => number; readonly checkRecoveryDrift?: (workspaceRoot: string) => Promise<boolean> | boolean; }
 export interface PreflightWorkflowInput { readonly runId: string; readonly workspaceRoot: string; readonly objective?: string; readonly agent?: DshAgent; }
@@ -68,7 +68,7 @@ export function verifyAttestationEnvelope(input: VerifyAttestationInput): Attest
   if (input.readOnlyViolations > 0) failures.push(`P1: readOnlyViolations=${input.readOnlyViolations}`);
   const p2ToolEvidenceOk = input.readOnlyToolCalls >= input.minAgents;
   if (!p2ToolEvidenceOk) failures.push(`P2: readOnlyToolCalls=${input.readOnlyToolCalls} < ${input.minAgents}`);
-  const truth = verifyAssessmentTruth(input.activeReqs, input.oracles, input.report);
+  const truth = verifyAssessmentTruth(input.activeReqs, input.oracles, input.report, input.workspaceTreeEpoch ?? 0);
   const p4 = verifyEvidenceRefsOnDisk(input.repoRoot, input.report.requirementAudit);
   if (!p4.ok) failures.push(...p4.failures);
   const envelope: AttestationEnvelope = { workflowId: input.workflowId, mode: input.mode ?? 'workflow', minAgents: input.minAgents, agentsStarted: input.agentsStarted, readOnlyViolations: input.readOnlyViolations, readOnlyToolCalls: input.readOnlyToolCalls, p1AgentsOk, p2ToolEvidenceOk, p3TruthOverridden: truth.overridden, p4DiskEvidenceOk: p4.ok, failures };
@@ -231,7 +231,7 @@ export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowG
   });
   if (exec.error) return fail(exec.mode, escalated, exec.workflowId, 'SHELL_WORKFLOW_REJECTED', exec.error);
   const report = normalizeAuditReport(exec.raw);
-  const att = verifyAttestationEnvelope({ workflowId: exec.workflowId, mode: exec.mode, repoRoot: input.workspaceRoot, minAgents: 2, agentsStarted: exec.agentsStarted, readOnlyViolations: exec.readOnlyViolations, readOnlyToolCalls: exec.readOnlyToolCalls, activeReqs: scopedReqs, oracles: deferredSketchReqs.size > 0 ? scopedOracles : oracles, report });
+  const att = verifyAttestationEnvelope({ workflowId: exec.workflowId, mode: exec.mode, repoRoot: input.workspaceRoot, minAgents: 2, agentsStarted: exec.agentsStarted, readOnlyViolations: exec.readOnlyViolations, readOnlyToolCalls: exec.readOnlyToolCalls, activeReqs: scopedReqs, oracles: deferredSketchReqs.size > 0 ? scopedOracles : oracles, report, workspaceTreeEpoch: run.workspaceTreeEpoch });
   if (!att.ok) { logAssess(store, run.runId, { checkpoint: input.checkpoint, mode: exec.mode, escalated, workflowId: exec.workflowId, ok: false, errorCode: att.errorCode, detail: att.detail, epoch: run.workspaceTreeEpoch }); return fail(exec.mode, escalated, exec.workflowId, att.errorCode, att.detail, att.envelope); }
   const mem = getHostMem(deps.state); const remTasks = report.remediationTasks ?? []; const maxRounds = deps.maxRemediationRounds ?? 3;
   if (att.verdict === 'REMEDIATION_REQUIRED') {

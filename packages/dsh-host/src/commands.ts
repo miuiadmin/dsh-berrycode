@@ -96,9 +96,17 @@ function applyFsmTransition(store: SqliteStateStore, runId: string, ev: RunEvent
     return res; }); }
 
 const isPidDead = (p: number): boolean => { if (!Number.isSafeInteger(p) || p <= 0) return true; try { process.kill(p, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'EPERM'; } };
+/** W103：PAUSED 的来源状态——最后一条 to=PAUSED 的 transition 事件的 from（跨 resume 不回看旧暂停）。 */
+function pausedFrom(store: SqliteStateStore, runId: string): RunState | null {
+  const events = store.listEvents(runId);
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    try { const p = JSON.parse(events[i]!.payloadJson) as Record<string, unknown>; if (p.to === 'PAUSED' && typeof p.from === 'string') return p.from as RunState; if (p.event === 'resume_exec' || p.event === 'resume_replan') break; } catch { /* non-JSON payload */ }
+  }
+  return null;
+}
 function computeColdCoverage(store: SqliteStateStore, runId: string) {
-  const snap = store.runInShortTx((tx) => ({ requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId) }));
-  return computeRequirementProof(snap.requirements, snap.units, snap.oracles);
+  const snap = store.runInShortTx((tx) => ({ run: tx.getRun(runId), requirements: tx.listRequirements(runId), units: tx.listUnits(runId), oracles: tx.listOracles(runId) }));
+  return computeRequirementProof(snap.requirements, snap.units, snap.oracles, snap.run?.workspaceTreeEpoch ?? 0);
 }
 function readLatestRun(store: SqliteStateStore, ws: string): RunRecord | null {
   if (!store.dbPath || store.dbPath === ':memory:') return null; let ro: DatabaseSync | undefined; const c = canonWs(ws);
@@ -185,7 +193,9 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
     const crashed = run.state !== 'PAUSED' && (run.ownerSessionId !== rootSessionId || run.leaseExpiresAt <= Date.now() || isPidDead(run.ownerPid));
     let taken: RunRecord; try { taken = store.takeoverRunLease(run.runId, rootSessionId, pid, DEFAULT_LEASE_MS); } catch (err) { return mapStoreErr(err); }
     if (crashed) { const s = applyFsmTransition(store, taken.runId, pauseEventFor(taken.state, 'HUMAN_PAUSE'), true, { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE', recovery: 'RECOVERY' }); if (!s.ok) return fail(s.code, s.reason); }
-    const tr = applyFsmTransition(store, taken.runId, { type: parsed.mode === 'replan' ? 'resume_replan' : 'resume_exec' });
+    // W103：停在 SCOPING 的 Run 只能回到 SCOPING（重锁计划）；resume_exec 不得绕过 plan_locked 守卫。
+    const origin = crashed ? run.state : pausedFrom(store, taken.runId), replan = parsed.mode === 'replan' || origin === 'SCOPING';
+    const tr = applyFsmTransition(store, taken.runId, { type: replan ? 'resume_replan' : 'resume_exec' });
     if (!tr.ok) return fail(tr.code, tr.reason);
     for (const [sid, b] of deps.state.sessionToRun) if (b.runId === taken.runId && sid !== rootSessionId) deps.state.sessionToRun.delete(sid);
     store.addWorkspaceScope(taken.workspaceRoot); deps.state.stores.set(taken.workspaceRoot, store); deps.state.latchSessionRun(rootSessionId, taken.runId, taken.workspaceRoot, taken.tier);
@@ -197,6 +207,7 @@ export async function executeBerryCommand(rawInput: string, ctx: CommandExecCont
   if (parsed.kind === 'amend') {
     if (!parsed.note) return fail('GUARD_BLOCKED', 'Usage: /berry amend <new requirement>');
     const tok = deps.state.issueHumanAmendToken(run.runId, parsed.note);
+    deps.state.pendingAmendments.set(run.runId, 1);
     store.runInShortTx((tx) => { tx.appendEvent(run.runId, 'amendment', JSON.stringify({ phase: 'human_authorized', note: parsed.note, issuedAt: tok.issuedAt })); });
     return { ok: true, text: `Human amend token issued for ${run.runId} ("${parsed.note}"). berry_plan(action='amend') is now authorized once.` };
   }

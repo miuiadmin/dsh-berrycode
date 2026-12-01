@@ -246,6 +246,8 @@ export class SqliteStateStore implements StateStorePort {
       for (const req of input.addedReqs) addStmt.run(req.reqId, input.runId, req.kind, req.statement, objectiveRevision, JSON.stringify(req.forbiddenGlobs ?? []), now);
       const retiredUnitIds: string[] = [], unitStmt = this.#db.prepare("UPDATE work_units SET status='retired',updated_at=? WHERE run_id=? AND unit_id=? AND status!='retired'");
       for (const unitId of input.impactedUnitIds) if (Number(unitStmt.run(now, input.runId, unitId).changes) > 0) retiredUnitIds.push(unitId);
+      // W103：活跃单元被修订退役后必须清空 active_unit_id，防止后续 submit 复用已退役单元。
+      if (run.activeUnitId !== null && retiredUnitIds.includes(run.activeUnitId)) this.#db.prepare('UPDATE runs SET active_unit_id=NULL WHERE run_id=?').run(input.runId);
       const activeReqIds = new Set(tx.listRequirements(input.runId).filter((r) => r.status === 'active').map((r) => r.reqId));
       const retiredOracleIds: string[] = []; let deletedDepIndexCount = 0;
       const oracleStmt = this.#db.prepare("UPDATE oracles SET proof_status='retired',updated_at=? WHERE run_id=? AND oracle_id=?");

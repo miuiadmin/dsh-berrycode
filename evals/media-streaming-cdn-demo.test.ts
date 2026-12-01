@@ -38,7 +38,7 @@ describe('examples/run-media-streaming-cdn-demo.mjs Large-Project Demo #26 (900-
       '(< 1200ms across 5 cycles on ',
       '| DRM secret DiffGuard=CAUGHT',
       '[Stage 2] ALL 5 Circuit Breakers Fired & Recovered Inside ONE Real Project',
-      'Breaker #1     : BUDGET_EXCEEDED (spend=$0.06 >= $0.05, tokens=3000, cockpit alert=PAUSED:BUDGET_EXCEEDED) -> /berry resume (EXECUTING)',
+      'Breaker #1     : BUDGET_EXCEEDED (spend=$0.06 >= $0.05, tokens=3000, cockpit alert=PAUSED:BUDGET_EXCEEDED) -> /berry resume (SCOPING)',
       'Breaker #2     : HOURS_EXCEEDED (elapsed=',
       '-> /berry resume (EXECUTING)',
       'Breaker #3     : C5_DEADLOCK (6 consecutive R2_NON_GOAL blocks on cdn/manifests/global-live.m3u8, file intact) -> PAUSED (C5_DEADLOCK) -> /berry resume (EXECUTING)',

@@ -119,9 +119,9 @@ export function evaluateWrite(intent: WriteIntent, ctx: FirewallContext): Firewa
     if (path !== root && !path.startsWith(`${root}/`)) return { code: 'R2_ESCAPE', path, detail: '越出仓库边界（含 symlink 逃逸与嵌套子模块）' };
     const rel = relativeToRepo(path, root);
     if (ctx.forbiddenGlobs.some((g) => globMatchesAny(g, rel, path))) return { code: 'R2_NON_GOAL', path, detail: '命中 Non-Goal 写禁区' };
-    if (allowed.length > 0 && !allowed.some((g) => globMatchesAny(g, rel, path))) return { code: 'R2_OUT_OF_LEASE', path, detail: '越出当前单元允许写域租约' };
     if (isLocked(path, ctx.lockedTestPaths, root)) return { code: 'R4_LOCKED_TEST', path, detail: '命中锁定测试' };
     if (isLocked(path, ctx.lockedClosurePaths, root)) return { code: 'R4_LOCKED_TEST', path, detail: '命中测试底座闭包' };
+    if (allowed.length > 0 && !allowed.some((g) => globMatchesAny(g, rel, path))) return { code: 'R2_OUT_OF_LEASE', path, detail: '越出当前单元允许写域租约' };
     const bad = hardlinks.find((e) => resolveWritePath(e.path, root, ctx.homeDir) === path && e.nlink !== 1);
     return bad ? { code: 'R4_HARDLINK', path, detail: `受保护路径 nlink=${bad.nlink}，疑似硬链接穿透` } : null;
   };

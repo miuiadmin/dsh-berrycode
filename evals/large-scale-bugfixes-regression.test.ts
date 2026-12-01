@@ -288,6 +288,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
 
     // 1) U-EDGE runs built-in runOracleInPlace (collecting V8 coverage!) AND chains mutator Rung-5 -> merged receipt!
     await call('berry_step', { action: 'claim_unit', unitId: 'U-EDGE' });
+    writeFileSync(join(repo, 'services/edge-ts/src/guard.mjs'), 'export function allow(n, min = 3) { return n >= min; } // W103\n');
     const edgeRes = parseTool(await call('berry_step', { action: 'submit_unit', unitId: 'U-EDGE' }));
     expect(edgeRes.ok).toBe(true);
     const edgeReceipt = (edgeRes.receipts as Record<string, unknown>[])[0]!;
@@ -298,6 +299,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
 
     // 2) U-NOTIFY is a different TS service -> mutator skips out-of-scope edge-ts target instead of false survivor!
     await call('berry_step', { action: 'claim_unit', unitId: 'U-NOTIFY' });
+    writeFileSync(join(repo, 'services/notify-ts/src/notify.mjs'), 'export function send(x) { return x === "ok"; } // W103\n');
     const notifyRes = parseTool(await call('berry_step', { action: 'submit_unit', unitId: 'U-NOTIFY' }));
     expect(notifyRes.ok).toBe(true);
     const notifyReceipt = (notifyRes.receipts as Record<string, unknown>[])[0]!;
@@ -308,6 +310,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
     const hasPy = spawnSync('python3', ['--version'], { encoding: 'utf8' }).status === 0;
     if (hasPy) {
       await call('berry_step', { action: 'claim_unit', unitId: 'U-PY' });
+      writeFileSync(join(repo, 'services/ml-py/score.py'), 'def score(x):\n    return x\n');
       const pyRes = parseTool(await call('berry_step', { action: 'submit_unit', unitId: 'U-PY' }));
       expect(pyRes.ok).toBe(true);
       const pyReceipt = (pyRes.receipts as Record<string, unknown>[])[0]!;

@@ -1689,6 +1689,8 @@ try {
 
   // 2d. W57-AUD-01 Live Proof: re-claim u-flight-law, switch busMode to digital ARINC-429, submit u-flight-law ->
   // BOTH orc-flight-law AND live multi-req orc-flight-bus-int (["REQ-FLIGHT-LAW", "REQ-LEGACY-BUS"]) execute and PROVE!
+  const flightUnit = store.runInShortTx((tx) => tx.listUnits(runId)).find((u) => u.unitId === 'u-flight-law');
+  store.upsertUnits(runId, [{ ...flightUnit, status: 'pending' }]);
   assert.equal(parseJson(await host.callTool('berry_step', { action: 'claim_unit', unitId: 'u-flight-law' }, execCtx)).ok, true);
   assert.equal((await writeViaTool(host, repoRoot, 'avionics/flight-law/src/flight-control.mjs', FLIGHT_CONTROL_IMPL_POST_AMEND, execCtx)).isError, false);
 
@@ -2059,6 +2061,8 @@ try {
   }
 
   // Refactor `trim-controller.mjs` 36 -> 8 LOC (<= 25) -> re-verify -> human `/berry retire-debt`!
+  const trimUnit = store.runInShortTx((tx) => tx.listUnits(runId)).find((u) => u.unitId === 'u-autopilot-trim');
+  store.upsertUnits(runId, [{ ...trimUnit, status: 'pending' }]);
   assert.equal(parseJson(await host.callTool('berry_step', { action: 'claim_unit', unitId: 'u-autopilot-trim' }, execCtx)).ok, true);
   assert.equal(
     (await writeViaTool(host, repoRoot, 'avionics/autopilot/src/trim-controller.mjs', buildRefactoredTrim12Lines(), execCtx)).isError,

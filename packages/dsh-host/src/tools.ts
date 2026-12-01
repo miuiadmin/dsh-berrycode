@@ -4,7 +4,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import {
   computeDownstreamBlocked, computeInvariants, globMatches, lockPlanGaps, normalizePosixPath, reduceFailureRung, sha256Hex, shouldRecordRedReceipt, transitionRun, truncateUtf8,
   type AssessVerdict, type BerryErrorCode, type FailureCategory, type InPlaceOracleInput, type InvariantEvidence, type LedgerNote, type OracleExecutionReceipt, type OracleKind, type OracleRecord, type PauseReason, type ReqKind, type RequirementRecord, type RunRecord, type RunSnapshot, type TimeoutTier, type TransitionResult, type UnitKind, type WorkUnitRecord,
@@ -75,13 +75,26 @@ function evaluateDebtLedger(store: SqliteStateStore, ws: string): boolean {
   }
   return ledgerOk;
 }
+/** W103：Git 判定以 rev-parse 为准（workspaceRoot 可以是仓内子目录），返回真实仓根或 null（非 Git）。 */
+async function gitTopLevel(root: string): Promise<string | null> {
+  const r = await execHardenedGit(root, ['rev-parse', '--show-toplevel']); return r.exitCode === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+}
 async function checkHostGuards(root: string, changedPaths?: readonly string[], fallbackDiff = '', store?: SqliteStateStore) {
-  const isGitRepo = existsSync(join(root, '.git'));
-  const cp = isGitRepo ? await verifyGitControlPlane(root) : { ok: true as const };
-  const dirty = isGitRepo && cp.ok ? await listDirtyPaths(root) : undefined;
-  const resolvedPaths = [...new Set(isGitRepo ? [...(dirty ? dirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG').map((d) => d.path) : []), ...(changedPaths ?? [])] : (changedPaths ?? []))];
-  const diffText = isGitRepo ? (cp.ok ? await buildHostGitDiff(root, dirty) : '') : fallbackDiff;
-  return { isGitRepo, cp, changedPaths: resolvedPaths, dg: diffText.trim() ? runDiffGuard({ repoRoot: root, changedPaths: resolvedPaths, diffText }) : null, arch: runArchFitnessCheck(root, resolvedPaths), ledgerOk: store ? evaluateDebtLedger(store, root) : true };
+  const localRoot = resolveSafePath(root, '.').resolvedPath, repoRoot = await gitTopLevel(localRoot), isGitRepo = repoRoot !== null || existsSync(join(localRoot, '.git')), guardRoot = repoRoot ?? localRoot;
+  const prefix = repoRoot !== null && repoRoot !== localRoot ? normalizePosixPath(relative(repoRoot, localRoot)) : '';
+  const toGuard = (p: string): string => { const n = normalizePosixPath(p); return prefix && !n.startsWith(`${prefix}/`) ? normalizePosixPath(`${prefix}/${n}`) : n; };
+  const cp = isGitRepo ? await verifyGitControlPlane(guardRoot) : { ok: true as const }, dirty = isGitRepo && cp.ok ? await listDirtyPaths(guardRoot) : undefined;
+  const dirtyPaths = (dirty ?? []).filter((d) => d.status !== '!' && d.status !== 'R_ORIG').map((d) => normalizePosixPath(d.path));
+  const toWs = (p: string): string => (prefix && p.startsWith(`${prefix}/`) ? p.slice(prefix.length + 1) : p), resolvedPaths = [...new Set([...dirtyPaths.map(toWs), ...(changedPaths ?? [])])];
+  const guardPaths = [...new Set([...dirtyPaths, ...(changedPaths ?? []).map(toGuard)])];
+  const diffText = isGitRepo ? (cp.ok ? await buildHostGitDiff(guardRoot, dirty) : '') : fallbackDiff;
+  return { repoRoot: guardRoot, isGitRepo, cp, changedPaths: resolvedPaths, dg: diffText.trim() ? runDiffGuard({ repoRoot: guardRoot, changedPaths: guardPaths, diffText }) : null, arch: runArchFitnessCheck(guardRoot, guardPaths), ledgerOk: store ? evaluateDebtLedger(store, root) : true };
+}
+/** W103：物理 diff 由宿主从 Git 观测；null = 非 Git 工作区（保留旧语义），false = 单元写域内零改动。 */
+async function scopedDiffObserved(root: string, globs: readonly string[]): Promise<boolean | null> {
+  const localRoot = resolveSafePath(root, '.').resolvedPath, repoRoot = await gitTopLevel(localRoot), prefix = repoRoot === null || repoRoot === localRoot ? '' : `${normalizePosixPath(relative(repoRoot, localRoot))}/`; if (repoRoot === null) return null;
+  // 目标产物存在（如 TDD RED 探针提交既有 stub）或写域内存在真实 diff 均可推进；两者皆无则失败关闭。
+  return (await listDirtyPaths(repoRoot)).some((d) => d.status !== '!' && (globs.length === 0 || globs.some((g) => globMatches(prefix ? `${prefix}${g.replace(/^(?:\.\/)+/, '')}` : g.replace(/^(?:\.\/)+/, ''), normalizePosixPath(d.path))))) || globs.some((g) => { const n = g.replace(/^(?:\.\/)+/, ''), i = n.search(/[*?[{}]/), base = (i < 0 ? n : n.slice(0, i)).replace(/\/+$/, ''); return existsSync(resolve(root, base || '.')); });
 }
 const logEv = (s: SqliteStateStore, id: string, k: string, p: Record<string, unknown>, u: string | null = null): void => { s.runInShortTx((tx) => { tx.appendEvent(id, k, JSON.stringify(p), u); }); };
 function clearRunMem(mem: HostMem, runId: string): void {
@@ -102,8 +115,10 @@ function buildSnapshot(d: RunData, state: BerrycodeRuntimeState, mem: HostMem, o
   const hasAssess = run.lastAssessWorkflowId !== null || run.lastAssessVerdict !== null;
   return buildRunSnapshot(run, ov.requirements ?? d.requirements, units, ov.oracles ?? d.oracles, {
     ...(ov.humanAmendAuthorized === undefined ? {} : { humanAmendAuthorized: ov.humanAmendAuthorized }),
-    activeUnitHasDiff: ov.activeUnitHasDiff ?? true,
+    activeUnitHasDiff: ov.activeUnitHasDiff ?? false,
     backgroundWriters: state.activeBackgroundWriters.get(run.runId)?.size ?? 0,
+    pendingFirewallRollbacks: state.pendingFirewallRollbacks.get(run.runId) ?? 0,
+    pendingAmendments: state.pendingAmendments.get(run.runId) ?? 0,
     lastAssessEpoch: hasAssess ? run.lastAssessEpoch : null,
     invariantEvidence: { ...ov.invariantEvidence, attestationOk },
   });
@@ -247,7 +262,7 @@ async function handlePlan(args: Record<string, unknown>, exec: DshToolExecution,
     if (units.length > 0) store.upsertUnits(run.runId, units);
     if (oracles.length > 0) store.upsertOracles(run.runId, oracles);
     for (const u of units) { mem.failSigs.delete(`${run.runId}:${u.unitId}`); if (u.isSketch) mem.sketchReqIds.set(`${run.runId}:${u.unitId}`, [...u.reqIds]); }
-    applyTr(store, run.runId, tr, { sliceId: asStr(args.sliceId) || null }); state.turnStopInterventions.delete(run.runId);
+    applyTr(store, run.runId, tr, { sliceId: asStr(args.sliceId) || null }); state.turnStopInterventions.delete(run.runId); state.pendingAmendments.delete(run.runId);
     return okRes({ action, runId: run.runId, state: tr.to, reqsUpserted: reqs.length, unitsUpserted: units.length, oraclesUpserted: oracles.length });
   }
   if (action === 'refine_sketch') {
@@ -322,9 +337,12 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
   const pendingReqs = new Set(rc.units.filter((u) => u.unitId !== unit.unitId && u.status !== 'done' && u.status !== 'retired' && (u.kind === 'task' || u.isSketch)).flatMap((u) => u.reqIds).filter((id) => !inactiveReqs.has(id)));
   const matchingOracles = rc.oracles.filter((x) => x.proofStatus !== 'retired' && x.reqIds.some((id) => unit.reqIds.includes(id)));
   const readyOracles = matchingOracles.filter((x) => x.reqIds.length <= 1 || !x.reqIds.some((id) => pendingReqs.has(id)));
+  const lastUnit = !rc.units.some((u) => u.unitId !== unit.unitId && (u.kind === 'task' || u.isSketch) && (u.status === 'pending' || u.status === 'in_progress'));
+  const staleProven = new Set(lastUnit ? rc.oracles.filter((x) => x.proofStatus !== 'retired' && x.provenEpoch !== null && (x.proofStatus !== 'proven' || x.provenEpoch < Math.max(x.dirtyEpoch, run.workspaceTreeEpoch)) && !x.reqIds.some((id) => pendingReqs.has(id))).map((x) => x.oracleId) : []);
+  const runOracles = [...new Set([...(readyOracles.length > 0 ? readyOracles : matchingOracles), ...rc.oracles.filter((x) => staleProven.has(x.oracleId))])];
   const baseFiles = isGitRepo ? listBaseCommitFiles(binding.workspaceRoot, run.baseCommitSha) : null;
   const prodGlobs = rc.units.filter((u) => u.status !== 'retired').flatMap((u) => u.allowedWriteGlobs);
-  for (const o of readyOracles.length > 0 ? readyOracles : matchingOracles) {
+  for (const o of runOracles) {
     const key = `${run.runId}:${o.oracleId}`;
     const dbm = dbMeta.get(o.oracleId); const memm = mem.oracleMeta.get(key); const cwd = dbm?.cwd ?? memm?.cwd;
     const meta: OracleMeta = dbm ? { ...dbm, ...(cwd ? { cwd } : {}), runCount: memm?.runCount ?? 0 } : (memm ?? { lockedTestPaths: [], lockedClosureHashes: {}, timeoutTier: 'fast_30s' as TimeoutTier, redReceiptSha: null, runCount: 0 });
@@ -338,7 +356,7 @@ async function runVerification(args: Record<string, unknown>, rc: RunContext, un
     for (let i = 1; i < baseVerifiers.length && receipt.ok; i += 1) receipt = mergeReceipts(receipt, await baseVerifiers[i]!.verify(input));
     for (let i = 0; i < chainVerifiers.length && receipt.ok; i += 1) { receipt = mergeReceipts(receipt, await chainVerifiers[i]!.verify(input)); if (!receipt.ok) chainFailed = true; }
     receipts.push(receipt); const firstRun = meta.runCount === 0; meta.runCount += 1;
-    const covLow = receipt.ok && minCov !== null && receipt.v8DiffCoverage !== null && receipt.v8DiffCoverage < minCov;
+    const covLow = receipt.ok && minCov !== null && o.reqIds.some((id) => unit.reqIds.includes(id)) && receipt.v8DiffCoverage !== null && receipt.v8DiffCoverage < minCov;
     if (receipt.ok && !covLow) {
       meta.lockedClosureHashes = activeClosureHashes;
       store.upsertOracles(run.runId, [{ ...o, lockedTestPaths: meta.lockedTestPaths, lockedClosureHashes: activeClosureHashes, timeoutTier: meta.timeoutTier, redReceiptSha: meta.redReceiptSha, ...(meta.cwd ? { cwd: meta.cwd } : {}), proofStatus: 'proven', provenEpoch: run.workspaceTreeEpoch, lastExitCode: receipt.exitCode ?? 0, v8DiffCoverage: receipt.v8DiffCoverage, lastSummary: receipt.summary }]);
@@ -368,6 +386,9 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
   if (action === 'claim_unit') {
     const unitId = asStr(args.unitId); const unit = rc.units.find((u) => u.unitId === unitId);
     if (!unit || unit.status === 'retired' || unit.status === 'blocked_by_upstream') return errRes('GUARD_BLOCKED', `Unit ${unitId || '(empty)'} is unavailable to claim`);
+    if (run.state !== 'EXECUTING') return errRes('GUARD_BLOCKED', `claim_unit requires EXECUTING state (current: ${run.state})`);
+    const unmetDeps = unit.dependsOn.filter((dep) => rc.units.find((u) => u.unitId === dep)?.status !== 'done');
+    if (unmetDeps.length > 0) return errRes('GUARD_BLOCKED', `Unit ${unitId} has unmet dependsOn: ${unmetDeps.join(', ')}`);
     store.updateRunFields(run.runId, { activeUnitId: unitId }); store.upsertUnits(run.runId, [{ ...unit, status: 'in_progress' }]);
     logEv(store, run.runId, 'checkpoint', { action, unitId }, unitId); state.turnStopInterventions.delete(run.runId);
     return okRes({ action, runId: run.runId, unitId, status: 'in_progress' });
@@ -377,8 +398,11 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
     if (writers && writers.size > 0) return errRes('BACKGROUND_JOB_ACTIVE', `Active background writers block submit_unit: ${[...writers].join(', ')}`);
     const unitId = asStr(args.unitId) || run.activeUnitId || ''; const unit = rc.units.find((u) => u.unitId === unitId);
     if (!unit) return errRes('GUARD_BLOCKED', `Unit ${unitId || '(empty)'} not found`);
+    if (unit.status === 'retired' || unit.status === 'done') return errRes('GUARD_BLOCKED', `Unit ${unitId} is ${unit.status} and cannot be submitted`);
     if (run.activeUnitId !== null && run.activeUnitId !== unitId) return errRes('GUARD_BLOCKED', `Unit ${unitId} does not match claimed active_unit_id ${run.activeUnitId}`);
-    const readyTr = transitionRun(buildSnapshot(rc, state, mem, { activeUnitHasDiff: args.hasDiff !== false }), { type: 'unit_ready' });
+    // W103：模型自报的 hasDiff 不再被信任；Git 工作区一律以宿主观测到的、落在该单元写域内的物理 diff 为准。
+    const observed = await scopedDiffObserved(binding.workspaceRoot, unit.allowedWriteGlobs);
+    const readyTr = transitionRun(buildSnapshot(rc, state, mem, { activeUnitHasDiff: observed ?? args.hasDiff !== false, ...(unit.status === 'verifying' ? { units: rc.units.map((u) => (u.unitId === unitId ? { ...u, status: 'in_progress' as const } : u)) } : {}) }), { type: 'unit_ready' });
     if (!readyTr.ok) return errRes(readyTr.code, readyTr.reason);
     store.upsertUnits(run.runId, [{ ...unit, status: 'verifying' }]); applyTr(store, run.runId, readyTr, { unitId }, unitId); state.turnStopInterventions.delete(run.runId);
     const { failCode, failCat, failDetail, failedOracleId, receipts, changedPaths: verPaths, isGitRepo } = await runVerification(args, rc, unit, service, mem, hooks);
@@ -455,7 +479,8 @@ async function handleStep(args: Record<string, unknown>, exec: DshToolExecution,
       verdict = res.verdict; workflowId = res.workflowId; paused = res.paused; pauseReason = res.pauseReason; remediationTasks = res.remediationTasks; remediationUnitIds = res.remediationUnitIds;
     } else {
       if (run.tier >= 3) return errRes('ULTRACODE_ASSESSMENT_REQUIRED', 'T3 assessment requires host-direct runAssessmentWorkflow hook; local self-certification is forbidden');
-      const inv = computeInvariants(buildSnapshot(rc, state, mem));
+      const g = await checkHostGuards(binding.workspaceRoot, [], '', store);
+      const inv = computeInvariants(buildSnapshot(rc, state, mem, { invariantEvidence: { controlPlaneOk: g.cp.ok, antiSlopOk: g.dg?.ok ?? true, architectureOk: g.arch.length === 0, ledgerOk: g.ledgerOk } }));
       const hasSketch = rc.units.some((u) => u.kind === 'slice' && u.isSketch && u.status !== 'retired' && u.status !== 'done');
       const hasOpen = rc.units.some((u) => u.status === 'pending' || u.status === 'in_progress' || u.status === 'verifying');
       verdict = rc.oracles.some((o) => o.proofStatus === 'failed') ? 'REMEDIATION_REQUIRED' : (inv.allClosed && !hasOpen && !hasSketch) ? 'READY_FOR_100PCT_CLOSEOUT' : (hasSketch && !hasOpen) ? 'REFINE_NEXT_SLICE' : 'CONTINUE';

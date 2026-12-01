@@ -104,8 +104,7 @@ export function lockPlanGaps(snapshot: RunSnapshot): readonly LockPlanGap[] {
   if (snapshot.tier >= 3 && !snapshot.ultracodeClarified) { gaps.push({ code: 'T3_NOT_CLARIFIED', detail: 'T3 未完成一次性澄清（ultracode_clarified = 0）' }); }
   const slice = currentSlice(snapshot);
   if (slice?.isSketch) gaps.push({ code: 'CURRENT_SLICE_IS_SKETCH', detail: `当前 Slice ${slice.unitId} 仍为 sketch` });
-  const activeIds = activeReqIds(snapshot.requirements);
-  const auditedIds = new Set(coverages.map((c) => c.reqId));
+  const activeIds = activeReqIds(snapshot.requirements), auditedIds = new Set(coverages.map((c) => c.reqId));
   for (const unit of snapshot.units) {
     if (!isLiveUnit(unit) || unit.isSketch || !unit.sketchReqIds?.length) continue;
     const missing = unit.sketchReqIds.filter((reqId) => activeIds.has(reqId) && !unit.reqIds.includes(reqId));
@@ -125,22 +124,21 @@ export interface InvariantReport {
   readonly allClosed: boolean; readonly uncoveredReqIds: readonly string[];
 }
 
-export const isOracleProvenAndFresh = (o: OracleRecord): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch;
+export const isOracleProvenAndFresh = (o: OracleRecord, workspaceTreeEpoch = 0): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= Math.max(o.dirtyEpoch, workspaceTreeEpoch);
 
 /** 需求证明的唯一判定源：core 不变量、宿主投影摘要与 CLI 冷读都必须走这里，避免三处各写一份谓词。 */
-export function computeRequirementProof(requirements: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[]): { readonly coverages: readonly RequirementCoverage[]; readonly provenReqs: number; readonly totalReqs: number; readonly staleOracles: number; readonly uncoveredReqIds: readonly string[] } {
+export function computeRequirementProof(requirements: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], workspaceTreeEpoch = 0): { readonly coverages: readonly RequirementCoverage[]; readonly provenReqs: number; readonly totalReqs: number; readonly staleOracles: number; readonly uncoveredReqIds: readonly string[] } {
   const coverages = computeRequirementCoverage({ requirements, units, oracles }), done = units.filter((u) => u.status === 'done'), live = oracles.filter(isLiveOracle), uncovered: string[] = [];
-  for (const c of coverages) { const bound = live.filter((o) => o.reqIds.includes(c.reqId)); if (!(c.satisfied && done.some((u) => u.reqIds.includes(c.reqId)) && bound.every(isOracleProvenAndFresh) && (c.pureDocOrConfig || bound.some((o) => BEHAVIORAL_ORACLE_KINDS.includes(o.kind) && isOracleProvenAndFresh(o))))) uncovered.push(c.reqId); }
-  return { coverages, provenReqs: coverages.length - uncovered.length, totalReqs: coverages.length, staleOracles: live.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleProvenAndFresh(o))).length, uncoveredReqIds: uncovered };
+  for (const c of coverages) { const bound = live.filter((o) => o.reqIds.includes(c.reqId)); if (!(c.satisfied && done.some((u) => u.reqIds.includes(c.reqId)) && bound.every((o) => isOracleProvenAndFresh(o, workspaceTreeEpoch)) && (c.pureDocOrConfig || bound.some((o) => BEHAVIORAL_ORACLE_KINDS.includes(o.kind) && isOracleProvenAndFresh(o, workspaceTreeEpoch))))) uncovered.push(c.reqId); }
+  return { coverages, provenReqs: coverages.length - uncovered.length, totalReqs: coverages.length, staleOracles: live.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleProvenAndFresh(o, workspaceTreeEpoch))).length, uncoveredReqIds: uncovered };
 }
 
 export function computeInvariants(snapshot: RunSnapshot): InvariantReport {
   const liveOracles = snapshot.oracles.filter(isLiveOracle);
-  const { coverages, uncoveredReqIds: uncovered } = computeRequirementProof(snapshot.requirements, snapshot.units, snapshot.oracles);
-  const activeIds = activeReqIds(snapshot.requirements);
-  const auditedIds = new Set(coverages.map((c) => c.reqId));
+  const { coverages, uncoveredReqIds: uncovered } = computeRequirementProof(snapshot.requirements, snapshot.units, snapshot.oracles, snapshot.workspaceTreeEpoch);
+  const activeIds = activeReqIds(snapshot.requirements), auditedIds = new Set(coverages.map((c) => c.reqId));
   const hasDetachedCodeUnit = findDetachedCodeUnits(snapshot.units, auditedIds).length > 0;
-  const allRequiredOraclesFresh = liveOracles.filter((o) => isRequiredOracle(o, activeIds)).every(isOracleProvenAndFresh);
+  const allRequiredOraclesFresh = liveOracles.filter((o) => isRequiredOracle(o, activeIds)).every((o) => isOracleProvenAndFresh(o, snapshot.workspaceTreeEpoch));
   const i1 = coverages.length > 0 && uncovered.length === 0 && !hasDetachedCodeUnit && allRequiredOraclesFresh && snapshot.pendingAmendments === 0;
   const { controlPlaneOk: i2, antiSlopOk: i3, architectureOk: i4, ledgerOk: i5 }: InvariantEvidence = snapshot.invariantEvidence;
   return {
@@ -158,7 +156,7 @@ export interface TruthVerification {
  * 四重物理证明 P3：以 SQLite 真相覆写 LLM 合成 verdict。
  * 空审计数组、缺项、非 VERIFIED_100、过期 Oracle 与遗留缺陷一律覆写为 REMEDIATION_REQUIRED。
  */
-export function verifyAssessmentTruth(activeReqs: readonly RequirementRecord[], oracles: readonly OracleRecord[], report: AssessmentAuditReport,): TruthVerification {
+export function verifyAssessmentTruth(activeReqs: readonly RequirementRecord[], oracles: readonly OracleRecord[], report: AssessmentAuditReport, workspaceTreeEpoch = 0,): TruthVerification {
   const targets = activeReqs.filter((req) => req.status === 'active' && AUDITED_REQ_KINDS.includes(req.kind));
   const activeIds = activeReqIds(activeReqs);
   const gaps: string[] = [];
@@ -182,8 +180,8 @@ export function verifyAssessmentTruth(activeReqs: readonly RequirementRecord[], 
       gaps.push(`Oracle ${oracle.oracleId} 未 proven（${oracle.proofStatus}）`);
       continue;
     }
-    if (oracle.provenEpoch === null || oracle.provenEpoch < oracle.dirtyEpoch) {
-      gaps.push(`Oracle ${oracle.oracleId} 已过期（proven=${oracle.provenEpoch} dirty=${oracle.dirtyEpoch}）`);
+    if (oracle.provenEpoch === null || oracle.provenEpoch < Math.max(oracle.dirtyEpoch, workspaceTreeEpoch)) {
+      gaps.push(`Oracle ${oracle.oracleId} 已过期（proven=${oracle.provenEpoch} dirty=${oracle.dirtyEpoch} tree=${workspaceTreeEpoch}）`);
     }
   }
 

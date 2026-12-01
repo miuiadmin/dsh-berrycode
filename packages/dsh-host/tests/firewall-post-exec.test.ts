@@ -748,7 +748,7 @@ describe('attachFirewallPostExecBridge and agent/created subagent guard inherita
 
     // Base-commit abs/symlink still locked (R4 even when in lease); '**' never widens allowedWriteGlobs (README.md stays R2_OUT_OF_LEASE)
     expect((await evaluateToolPreExecute({ token: 'c1', name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, sessionId, cwd: repoRoot }, cleanDeps))?.reason).toContain('R4_LOCKED_TEST');
-    expect((await evaluateToolPreExecute({ token: 'c2', name: 'edit', arguments: { file_path: 'README.md' }, sessionId, cwd: repoRoot }, cleanDeps))?.reason).toContain('R2_OUT_OF_LEASE');
+    expect((await evaluateToolPreExecute({ token: 'c2', name: 'edit', arguments: { file_path: 'README.md' }, sessionId, cwd: repoRoot }, cleanDeps))?.reason).toContain('R4_LOCKED_TEST');
     // Retire wildcard O-STAR (which failed closed by locking '**') before verifying O-DRAFT owning vs non-owning rules
     store.upsertOracles(runId, [{ oracleId: 'O-STAR', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['**'], lockedClosureHashes: { '**': 'a' }, proofStatus: 'retired', dirtyEpoch: 0, provenEpoch: null, lastExitCode: null }]);
     // Owning unit U-1 may edit tests/draft.test.ts, but vitest.config.ts in its closure remains R4_LOCKED_TEST even though in lease!

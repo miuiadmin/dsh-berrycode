@@ -720,10 +720,12 @@ describe('Suite 2: KV-Cache Prefix Stability Invariant', () => {
     const resumeOut = await host.runCommand('berry', 'resume', execCtx);
     expect(resumeOut).toContain('PAUSED -> EXECUTING');
     recordStateCheckpoint('EXECUTING');
+    const liveStore = host.state.stores.get(repoRoot)!;
+    liveStore.upsertUnits(liveStore.getActiveRun(repoRoot)!.runId, [{ unitId: 'U2', parentId: null, kind: 'task', seq: 2, wave: 1, isSketch: false, title: 'Second cycle', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/feature.ts'], retryRung: 0, status: 'pending', commitSha: null }]);
 
     // 6. EXECUTING -> VERIFYING (second cycle)
-    expect((await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'U1' }, execCtx)).isError).toBe(false);
-    const sub2 = await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'U1', changedPaths: ['src/feature.ts'] }, execCtx);
+    expect((await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'U2' }, execCtx)).isError).toBe(false);
+    const sub2 = await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'U2', changedPaths: ['src/feature.ts'] }, execCtx);
     expect(sub2.isError).toBe(false);
     recordStateCheckpoint('VERIFYING');
 

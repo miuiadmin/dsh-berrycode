@@ -55,6 +55,11 @@ function pauseJustified(snapshot: RunSnapshot, reason: PauseReason): string | nu
   return null;
 }
 
+/** W103：写型后台任务与未决防火墙回滚对「推进到验证」和「关单」同权。 */
+function writerGate(snapshot: RunSnapshot): TransitionResult | null {
+  if (snapshot.backgroundWriters > 0) return reject('BACKGROUND_JOB_ACTIVE', `存在 ${snapshot.backgroundWriters} 个在途写型后台任务`); return snapshot.pendingFirewallRollbacks > 0 ? reject('FIREWALL_BLOCKED', '存在未决防火墙违规回滚') : null;
+}
+
 function transitionGuarded(snapshot: RunSnapshot, event: RunEvent): TransitionResult {
   // 三条暂停边共用同一前置判据（宿主自报原因须被确定性证据支持）与同一落地动作，只差源状态。
   const pauseTo = (from: RunState, reason: PauseReason): TransitionResult => { const unjust = pauseJustified(snapshot, reason); return unjust ? reject('GUARD_BLOCKED', unjust) : accept(event, from, 'PAUSED', null); };
@@ -94,13 +99,11 @@ function transitionGuarded(snapshot: RunSnapshot, event: RunEvent): TransitionRe
     }
     case 'unit_ready': {
       if (snapshot.activeUnitId === null) return reject('GUARD_BLOCKED', '无 active_unit_id');
+      const active = snapshot.units.find((unit) => unit.unitId === snapshot.activeUnitId);
+      if (!active || active.status !== 'in_progress') return reject('GUARD_BLOCKED', '活跃单元不存在、已退役或不是 in_progress');
       if (!snapshot.activeUnitHasDiff) return reject('GUARD_BLOCKED', '当前单元无可验证 diff 或目标产物');
-      if (snapshot.backgroundWriters > 0) {
-        return reject('BACKGROUND_JOB_ACTIVE', `存在 ${snapshot.backgroundWriters} 个在途写型后台任务`);
-      }
-      if (snapshot.pendingFirewallRollbacks > 0) {
-        return reject('FIREWALL_BLOCKED', '存在未决防火墙违规回滚');
-      }
+      const blocked = writerGate(snapshot);
+      if (blocked) return blocked;
       return accept(event, 'EXECUTING', 'VERIFYING', null);
     }
     case 'pause_or_stop': return pauseTo('EXECUTING', event.reason);
@@ -132,6 +135,8 @@ function transitionGuarded(snapshot: RunSnapshot, event: RunEvent): TransitionRe
     }
     case 'breaker_or_redline': return pauseTo('VERIFYING', event.reason);
     case 'all_invariants_closed': {
+      const blocked = writerGate(snapshot);
+      if (blocked) return blocked;
       const invariants = computeInvariants(snapshot);
       if (!invariants.allClosed) {
         const debts: string[] = [];

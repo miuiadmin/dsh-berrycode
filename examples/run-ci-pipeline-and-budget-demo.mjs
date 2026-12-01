@@ -666,15 +666,16 @@ try {
   assert.ok(budgetPauseEv.spentUsd >= 0.05);
 
   const resume2a = await host.runCommand('berry', 'resume', execCtx);
-  assert.ok(resume2a.includes('PAUSED -> EXECUTING'), `Unexpected resume2a: ${resume2a}`);
-  assert.equal(store.runInShortTx((tx) => tx.getRun(run2a.runId)).state, 'EXECUTING');
+  // W103：预算在 SCOPING 阶段触发暂停时，resume 只能回到 SCOPING（不得跳过 plan_locked 守卫）。
+  assert.ok(resume2a.includes('PAUSED -> SCOPING'), `Unexpected resume2a: ${resume2a}`);
+  assert.equal(store.runInShortTx((tx) => tx.getRun(run2a.runId)).state, 'SCOPING');
   assert.equal(state.pauseReasons.has(run2a.runId), false);
   console.log(
-    `Dollar breaker : spend=$${paused2a.spentUsd.toFixed(2)} > $${run2a.maxBudgetUsd.toFixed(2)} (tokens=${paused2a.spentTokens}, 4-bucket) -> PAUSED (BUDGET_EXCEEDED) -> /berry resume (EXECUTING)`,
+    `Dollar breaker : spend=$${paused2a.spentUsd.toFixed(2)} > $${run2a.maxBudgetUsd.toFixed(2)} (tokens=${paused2a.spentTokens}, 4-bucket) -> PAUSED (BUDGET_EXCEEDED) -> /berry resume (SCOPING)`,
   );
 
   // Cleanly close 2a before proving 2b wall-clock breaker
-  assert.ok((await host.runCommand('berry', 'pause', execCtx)).includes('EXECUTING -> PAUSED'));
+  assert.ok((await host.runCommand('berry', 'pause', execCtx)).includes('SCOPING -> PAUSED'));
   assert.ok((await host.runCommand('berry', 'abort', execCtx)).includes('PAUSED -> IDLE (aborted)'));
 
   // 2b. Wall-clock HOURS_EXCEEDED breaker: generous $50 budget + tiny 0.00001h (36ms) wall-clock cap
@@ -710,15 +711,15 @@ try {
   assert.ok(hoursPauseEv.elapsedHours >= run2b.maxHours, `Expected elapsedHours >= ${run2b.maxHours}, got ${hoursPauseEv.elapsedHours}`);
 
   const resume2b = await host.runCommand('berry', 'resume', execCtx);
-  assert.ok(resume2b.includes('PAUSED -> EXECUTING'), `Unexpected resume2b: ${resume2b}`);
-  assert.equal(store.runInShortTx((tx) => tx.getRun(run2b.runId)).state, 'EXECUTING');
+  assert.ok(resume2b.includes('PAUSED -> SCOPING'), `Unexpected resume2b: ${resume2b}`);
+  assert.equal(store.runInShortTx((tx) => tx.getRun(run2b.runId)).state, 'SCOPING');
   assert.equal(state.pauseReasons.has(run2b.runId), false);
   console.log(
-    `Hours breaker  : HOURS_EXCEEDED (elapsed=${hoursPauseEv.elapsedHours.toFixed(6)}h >= ${run2b.maxHours}h, spend=$${paused2b.spentUsd.toFixed(3)} < $50) -> PAUSED (BUDGET_EXCEEDED) -> /berry resume (EXECUTING)`,
+    `Hours breaker  : HOURS_EXCEEDED (elapsed=${hoursPauseEv.elapsedHours.toFixed(6)}h >= ${run2b.maxHours}h, spend=$${paused2b.spentUsd.toFixed(3)} < $50) -> PAUSED (BUDGET_EXCEEDED) -> /berry resume (SCOPING)`,
   );
 
   // Cleanly abort 2b run before Stage 3
-  assert.ok((await host.runCommand('berry', 'pause', execCtx)).includes('EXECUTING -> PAUSED'));
+  assert.ok((await host.runCommand('berry', 'pause', execCtx)).includes('SCOPING -> PAUSED'));
   assert.ok((await host.runCommand('berry', 'abort', execCtx)).includes('PAUSED -> IDLE (aborted)'));
 
   // =========================================================================

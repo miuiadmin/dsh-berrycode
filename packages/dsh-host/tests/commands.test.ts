@@ -198,10 +198,10 @@ describe('executeBerryCommand', () => {
     expect(store.getActiveRun(env.repo)?.state).toBe('PAUSED');
     expect(env.service.getActiveRunSummary('sess-life')?.pauseReason).toBe('HUMAN_PAUSE');
 
-    // resume (PAUSED -> EXECUTING)
+    // W103：停在 SCOPING 的暂停只能回到 SCOPING（不得绕过 plan_locked 守卫进入 EXECUTING）
     const r1 = await executeBerryCommand('/berry resume', ctx, deps);
     expect(r1.ok).toBe(true);
-    expect(store.getActiveRun(env.repo)?.state).toBe('EXECUTING');
+    expect(store.getActiveRun(env.repo)?.state).toBe('SCOPING');
     expect(env.service.getActiveRunSummary('sess-life')?.pauseReason).toBeNull();
 
     // pause (EXECUTING -> PAUSED)

@@ -17,26 +17,18 @@ export interface ExecGitResult { readonly stdout: string; readonly stderr: strin
 export interface SafePathResolution { readonly resolvedPath: string; readonly insideRepo: boolean; readonly nestedSubmodule: boolean; }
 export interface DirtyPathEntry { readonly path: string; readonly untracked: boolean; readonly status: string; }
 export interface GitWorkspaceOptions { readonly dshHome?: string; readonly homeDir?: string; readonly maxMirrorBytes?: number;
-  /** W100：跨进程分发锁争用时允许的有界排队时长（ms，默认 15s；0 = 单次尝试即失败关闭）。 */
-  readonly dispatchLockMaxWaitMs?: number;
-  /** W100：持有者心跳超过该时长未更新即判定为疑似挂死并可回收（ms，默认 5s）。 */
-  readonly dispatchLockStaleMs?: number;
-}
+  /** W100：跨进程分发锁争用时允许的有界排队时长（ms，默认 15s；0 = 单次尝试即失败关闭）。 */ readonly dispatchLockMaxWaitMs?: number;
+  /** W100：持有者心跳超过该时长未更新即判定为疑似挂死并可回收（ms，默认 5s）。 */ readonly dispatchLockStaleMs?: number; }
 /** W95：git status 自身失败（如 git 2.54 feature.manyFiles/split-index 的 wt-status BUG）→ 失败关闭而非裸抛；宿主按 `.code` 分类。 */
 export class GitStatusUnavailableError extends Error {
   override readonly name = 'GitStatusUnavailableError'; readonly code: Extract<BerryErrorCode, 'FIREWALL_BLOCKED'> = 'FIREWALL_BLOCKED'; readonly detail: string;
   constructor(detail: string) { super(`git status unavailable: ${detail}`); this.detail = detail; }
 }
 interface FileSnap {
-  readonly existed: boolean; readonly isFile: boolean; readonly dev: number; readonly ino: number; readonly nlink: number; readonly mtimeMs: number;
-  readonly ctimeMs: number; readonly size: number; readonly mode: number; readonly bytes: Buffer | null; readonly sha256: string | null; readonly skippedTooLarge: boolean; readonly linkTarget: string | null;
-}
+  readonly existed: boolean; readonly isFile: boolean; readonly dev: number; readonly ino: number; readonly nlink: number; readonly mtimeMs: number; readonly ctimeMs: number; readonly size: number; readonly mode: number; readonly bytes: Buffer | null; readonly sha256: string | null; readonly skippedTooLarge: boolean; readonly linkTarget: string | null; }
 interface SnapshotMirror {
-  readonly dirty: ReadonlyMap<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>; readonly protectedStates: ReadonlyMap<string, FileSnap>;
-  readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string>; readonly ignoredTruncated: boolean; readonly markers: ReadonlyMap<string, string>;
-  /** P1-6：被 HEAVY_IGNORED_DIRS 剪枝的目录仅存 (dev,ino,mtime,ctime) 指纹——增删/改名会 bump 目录 mtime，无需下钻。 */
-  readonly heavyDirs: ReadonlyMap<string, string>;
-}
+  readonly dirty: ReadonlyMap<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>; readonly protectedStates: ReadonlyMap<string, FileSnap>; readonly indexEntries: ReadonlyMap<string, string>; readonly renames: ReadonlyMap<string, string>; readonly ignoredTruncated: boolean; readonly markers: ReadonlyMap<string, string>;
+  /** P1-6：被 HEAVY_IGNORED_DIRS 剪枝的目录仅存 (dev,ino,mtime,ctime) 指纹——增删/改名会 bump 目录 mtime，无需下钻。 */ readonly heavyDirs: ReadonlyMap<string, string>; }
 const DEFAULT_MAX_MIRROR_BYTES = 10 * 1024 * 1024;
 // W90：pre-dispatch HEAD blob 镜像（按仓根，硬预算 8MB）——`.git/index.lock` 被并发写者持有时 `git checkout --` 无法写索引，回滚必须能免索引地按 blob 原子复原；无镜像时保持既有 checkout 路径不变。
 const HEAD_BLOB_CACHE_MAX_BYTES = 8 * 1024 * 1024;
@@ -726,18 +718,10 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
             clearSymAnc(rel, true);
             if (bm[1] === '120000') { const blob = await readBlob(bm[2]!); if (blob !== null) { fs.rmSync(fullPath, { recursive: true, force: true }); fs.mkdirSync(path.dirname(fullPath), { recursive: true }); fs.symlinkSync(blob.toString('utf8'), fullPath); } else { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; } }
             else {
-              // W90：index.lock 被持有 → 免索引原子复原（HEAD blob 镜像存在则严格匹配 blob 后写盘并回补权限位；否则失败关闭）。
-              const locked = idxLock();
-              if (locked) {
-                // W90：index.lock 被并发写者持有 → 免索引复原。blob 走 `git show`（只读、不碰索引与工作树；
-                // 缓存仅作加速，未就绪时按需读取），镜像命中则严格比对 oid，避免读到过期内容。
-                const hit = headMirror?.get(rel);
-                const cached = hit && hit.oid === bm[2] ? hit.blob : null;
-                const blob = cached ?? (await readBlob(String(bm[2])));
-                if (blob !== null) { clearSymAnc(rel, true); atomicWrite(fullPath, blob, bm[1] === '100755' ? 0o755 : 0o644); }
-                else if (await attrsTrusted(rel)) { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; }
-                else ok = false;
-              }
+              // W90：index.lock 被持有 → 免索引原子复原（HEAD blob 镜像存在则严格匹配 blob 后写盘并回补权限位；否则回退 checkout/失败关闭）。
+              // W90：blob 走 `git show`（只读、不碰索引与工作树；缓存仅作加速，未就绪时按需读取），镜像命中则严格比对 oid，避免读到过期内容。
+              const locked = idxLock(), hit = locked ? headMirror?.get(rel) : undefined, blob = locked ? (hit && hit.oid === bm[2] ? hit.blob : null) ?? (await readBlob(String(bm[2]))) : null;
+              if (blob !== null) { clearSymAnc(rel, true); atomicWrite(fullPath, blob, bm[1] === '100755' ? 0o755 : 0o644); }
               else if (await attrsTrusted(rel)) { fs.rmSync(fullPath, { recursive: true, force: true }); if ((await execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode !== 0) ok = false; }
               else ok = false;
             }

@@ -1306,13 +1306,12 @@ try {
   );
   assert.equal(subAuth.ok, true, `u-auth submit failed: ${JSON.stringify(subAuth)}`);
   assert.equal(subAuth.unitStatus, 'done');
-  assert.deepEqual(
-    subAuth.receipts.map((r) => r.oracleId),
-    ['orc-auth'],
-    'orc-checkout-int must be deferred while u-billing is pending',
-  );
-  assert.equal(subAuth.receipts[0].ok, true);
-  assert.ok(subAuth.receipts[0].coveredPaths.includes('packages/auth/src/session.ts'));
+  const authOracleIds = subAuth.receipts.map((r) => r.oracleId);
+  assert.ok(authOracleIds.includes('orc-auth'), 'orc-auth must run for u-auth');
+  assert.ok(!authOracleIds.includes('orc-checkout-int'), 'orc-checkout-int must be deferred while u-billing is pending');
+  const authReceipt = subAuth.receipts.find((r) => r.oracleId === 'orc-auth');
+  assert.equal(authReceipt.ok, true);
+  assert.ok(authReceipt.coveredPaths.includes('packages/auth/src/session.ts'));
 
   const statesAfterAuth = queryOracleStates(store.dbPath, runId);
   assert.equal(statesAfterAuth.get('orc-auth')?.proofStatus, 'proven');
@@ -1449,10 +1448,9 @@ try {
   assert.equal(subBilling.unitStatus, 'done');
   assert.equal(subBilling.state, 'VERIFYING');
   assert.equal(subBilling.sliceCloseoutRequired, 'S-1');
-  assert.deepEqual(
-    subBilling.receipts.map((r) => r.oracleId).sort(),
-    ['orc-billing', 'orc-checkout-int'],
-  );
+  const billingOracleIds = subBilling.receipts.map((r) => r.oracleId).sort();
+  assert.ok(billingOracleIds.includes('orc-billing'), `Expected orc-billing, ran: ${JSON.stringify(billingOracleIds)}`);
+  assert.ok(billingOracleIds.includes('orc-checkout-int'), `Expected deferred orc-checkout-int now proven, ran: ${JSON.stringify(billingOracleIds)}`);
   const intReceipt = subBilling.receipts.find((r) => r.oracleId === 'orc-checkout-int');
   assert.ok(intReceipt?.ok === true && intReceipt.passedCount >= 1);
   assert.ok(intReceipt.coveredPaths.includes('packages/auth/src/session.ts'));

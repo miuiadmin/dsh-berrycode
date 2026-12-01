@@ -1666,11 +1666,11 @@ async function main() {
     assert.equal(cockpitB1.active, true);
     assert.ok(cockpitB1.drawer.alerts.includes('PAUSED:BUDGET_EXCEEDED'));
     const resumeB1 = await hostWallet.runCommand('berry', 'resume', execCtxMain);
-    assert.ok(resumeB1.includes('PAUSED -> EXECUTING'), resumeB1);
-    assert.equal(storeMain.runInShortTx((tx) => tx.getRun(runB1.runId)).state, 'EXECUTING');
-    assert.ok((await hostWallet.runCommand('berry', 'pause', execCtxMain)).includes('EXECUTING -> PAUSED'));
+    assert.ok(resumeB1.includes('PAUSED -> SCOPING'), resumeB1);
+    assert.equal(storeMain.runInShortTx((tx) => tx.getRun(runB1.runId)).state, 'SCOPING');
+    assert.ok((await hostWallet.runCommand('berry', 'pause', execCtxMain)).includes('SCOPING -> PAUSED'));
     assert.ok((await hostWallet.runCommand('berry', 'abort', execCtxMain)).includes('PAUSED -> IDLE (aborted)'));
-    console.log(`Breaker #1     : BUDGET_EXCEEDED (spend=$${pausedB1.spentUsd.toFixed(2)} >= $0.05, tokens=3000, cockpit alert=PAUSED:BUDGET_EXCEEDED) -> /berry resume (EXECUTING)`);
+    console.log(`Breaker #1     : BUDGET_EXCEEDED (spend=$${pausedB1.spentUsd.toFixed(2)} >= $0.05, tokens=3000, cockpit alert=PAUSED:BUDGET_EXCEEDED) -> /berry resume (SCOPING)`);
 
     // --- Breaker #2: HOURS_EXCEEDED (wall-clock cap) -> /berry resume (same repo, dedicated probe run) ---
     const b2Start = await hostWallet.runCommand('berry', 'ultracode "SuperApp breaker #2 wall-clock hours cap verification" --budget 50 --hours 0.00001', execCtxMain);
@@ -1693,10 +1693,10 @@ async function main() {
       .pop();
     assert.ok(hoursPauseEv.elapsedHours >= runB2.maxHours, `Expected elapsedHours >= ${runB2.maxHours}`);
     const resumeB2 = await hostWallet.runCommand('berry', 'resume', execCtxMain);
-    assert.ok(resumeB2.includes('PAUSED -> EXECUTING'), resumeB2);
-    assert.ok((await hostWallet.runCommand('berry', 'pause', execCtxMain)).includes('EXECUTING -> PAUSED'));
+    assert.ok(resumeB2.includes('PAUSED -> SCOPING'), resumeB2);
+    assert.ok((await hostWallet.runCommand('berry', 'pause', execCtxMain)).includes('SCOPING -> PAUSED'));
     assert.ok((await hostWallet.runCommand('berry', 'abort', execCtxMain)).includes('PAUSED -> IDLE (aborted)'));
-    console.log(`Breaker #2     : HOURS_EXCEEDED (elapsed=${hoursPauseEv.elapsedHours.toFixed(6)}h >= ${runB2.maxHours}h, spend=$${pausedB2.spentUsd.toFixed(3)} < $50) -> /berry resume (EXECUTING)`);
+    console.log(`Breaker #2     : HOURS_EXCEEDED (elapsed=${hoursPauseEv.elapsedHours.toFixed(6)}h >= ${runB2.maxHours}h, spend=$${pausedB2.spentUsd.toFixed(3)} < $50) -> /berry resume (SCOPING)`);
 
     // --- Tier T3: UltraCode flagship run on the sparse wt-wallet worktree ---
     const sessionWallet = 'sess-superapp-wallet';

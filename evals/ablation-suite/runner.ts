@@ -563,7 +563,7 @@ function addBuckets(a: TokenBucketTotals, b: TokenBucketTotals): TokenBucketTota
   return { uncachedInput, output, cacheRead, cacheWrite, totalTokens: uncachedInput + output + cacheRead + cacheWrite };
 }
 
-function percentile(values: readonly number[], p: number): number {
+export function percentile(values: readonly number[], p: number): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
@@ -1805,14 +1805,14 @@ export async function runAblationSuite(options: RunAblationOptions = {}): Promis
     .filter((r) => r.tier === 'T0' || r.tier === 'T1')
     .flatMap((r) => r.hookLatenciesMs);
   const t0t1HookP99Ms = percentile(t0t1HookSamples, 99);
-  const t0DbCreated = treatmentRuns.filter((r) => r.tier === 'T0' && r.externalDbCreated).length;
+  const t0DbCreated = treatmentRuns.filter((r) => (r.tier === 'T0' || r.tier === 'T1') && r.externalDbCreated).length;
 
   const baseT2T3 = sumTokens(baselineRuns.filter((r) => r.tier === 'T2' || r.tier === 'T3'));
   const treatT2T3 = sumTokens(treatmentRuns.filter((r) => r.tier === 'T2' || r.tier === 'T3'));
   const t2t3TokenDeltaPct =
     baseT2T3.totalTokens > 0
       ? ((treatT2T3.totalTokens - baseT2T3.totalTokens) / baseT2T3.totalTokens) * 100
-      : 0;
+      : Number.POSITIVE_INFINITY; // M4：空基线不得伪装成 0% —— 失败关闭。
 
   const t2StartupSamples = treatmentRuns
     .filter((r) => r.tier === 'T2' && r.t2StartupMs !== null)

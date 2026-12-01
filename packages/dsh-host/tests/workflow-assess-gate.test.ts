@@ -1398,7 +1398,7 @@ describe('cross-round remediation breaker', () => {
       { unitId: 'S-2', parentId: null, kind: 'slice', seq: 2, wave: 2, isSketch: true, title: 'S2', reqIds: ['REQ-2'], dependsOn: ['S-1'], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'sketch', commitSha: null },
     ]);
     store.upsertOracles(runId, [
-      { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest'], proofStatus: 'proven', dirtyEpoch: 1, provenEpoch: 1, lastExitCode: 0 },
+      { oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest'], proofStatus: 'proven', dirtyEpoch: 2, provenEpoch: 2, lastExitCode: 0 },
       { oracleId: 'O-2', reqIds: ['REQ-2'], kind: 'unit', argv: ['vitest'], proofStatus: 'unverified', dirtyEpoch: 1, provenEpoch: null, lastExitCode: null },
       { oracleId: 'O-NG', reqIds: [], kind: 'nongoal_guard', argv: ['vitest'], proofStatus: 'unverified', dirtyEpoch: 1, provenEpoch: null, lastExitCode: null },
     ]);
@@ -1431,7 +1431,7 @@ describe('cross-round remediation breaker', () => {
     }
 
     // 2) Once O-NG is proven, auditor returning READY_FOR_100PCT_CLOSEOUT at partial slice_closeout normalizes to REFINE_NEXT_SLICE and does NOT attest closeout
-    store.upsertOracles(runId, [{ oracleId: 'O-NG', reqIds: [], kind: 'nongoal_guard', argv: ['vitest'], proofStatus: 'proven', dirtyEpoch: 1, provenEpoch: 1, lastExitCode: 0 }]);
+    store.upsertOracles(runId, [{ oracleId: 'O-NG', reqIds: [], kind: 'nongoal_guard', argv: ['vitest'], proofStatus: 'proven', dirtyEpoch: 2, provenEpoch: 2, lastExitCode: 0 }]);
     store.updateRunFields(runId, { state: 'VERIFYING' });
     const cleanOut = await runHostAssessmentWorkflow(host.ctx, { state, store }, { runId, workspaceRoot: repo, checkpoint: 'slice_closeout' });
     expect(cleanOut.ok).toBe(true);

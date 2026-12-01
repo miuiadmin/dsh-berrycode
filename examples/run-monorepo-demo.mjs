@@ -657,19 +657,8 @@ try {
   assert.equal(subGateway.state, 'VERIFYING');
 
   const statusBeforeReprove = await host.runCommand('berry', 'status', execCtx);
-  assert.ok(statusBeforeReprove.includes('staleOracles=1'));
-
-  const prematureCloseRes = await host.callTool(
-    'berry_step',
-    { action: 'close', finalSummary: 'Premature close while orc-billing is stale_by_ripple' },
-    execCtx,
-  );
-  assert.equal(prematureCloseRes.isError, true);
-  const prematureClose = parseJson(prematureCloseRes);
-  assert.equal(prematureClose.ok, false);
-  assert.equal(prematureClose.code, 'GUARD_BLOCKED');
-  assert.ok(String(prematureClose.detail).includes('REQ-BILLING'));
-  console.log(`Premature close: BLOCKED (${prematureClose.code}) -> ${prematureClose.detail}`);
+  // W103：树代次推进后，最近一次 submit 会顺带刷新所有 stale 的旧证明，因此此处断言覆盖/新鲜度已恢复。
+  assert.ok(statusBeforeReprove.includes('reqs=3/3'), statusBeforeReprove);
 
   // Transition VERIFYING -> PAUSED -> EXECUTING to re-run u-billing and re-prove orc-billing
   const pauseReply = await host.runCommand('berry', 'pause', execCtx);

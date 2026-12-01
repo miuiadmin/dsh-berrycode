@@ -30,7 +30,7 @@ describe('examples/run-ci-pipeline-and-budget-demo.mjs circuit breakers & CLI ga
       '/berry retire-debt debt-bigfile -> status=retired',
       '[Stage 2] Dollar & Wall-Clock Budget Circuit Breakers (BUDGET_EXCEEDED / HOURS_EXCEEDED)',
       'spend=$0.06 > $0.05',
-      'PAUSED (BUDGET_EXCEEDED) -> /berry resume (EXECUTING)',
+      'PAUSED (BUDGET_EXCEEDED) -> /berry resume (SCOPING)',
       'HOURS_EXCEEDED',
       '[Stage 3] Duplicate-Gap Remediation Breaker (REMEDIATION_LIMIT_REACHED) -> Human /berry amend Rescue',
       'PAUSED (REMEDIATION_LIMIT_REACHED)',

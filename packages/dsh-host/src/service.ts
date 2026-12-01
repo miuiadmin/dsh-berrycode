@@ -23,7 +23,8 @@ const isPauseReason = (v: unknown): v is PauseReason => typeof v === 'string' &&
 export function latchedToolsForTier(tier: RunTier): readonly string[] { return tier === 2 ? T2_TOOLS : tier === 3 ? T3_TOOLS : EMPTY_TOOLS; }
 export interface RunSnapshotOptions {
   readonly cleanWorkspace?: boolean; readonly activeUnitHasDiff?: boolean; readonly humanAmendAuthorized?: boolean;
-  readonly backgroundWriters?: number; readonly remediationRounds?: number; readonly maxRemediationRounds?: number;
+  readonly backgroundWriters?: number; readonly pendingFirewallRollbacks?: number; readonly pendingAmendments?: number;
+  readonly remediationRounds?: number; readonly maxRemediationRounds?: number;
   readonly duplicateGapDetected?: boolean; readonly lastAssessEpoch?: number | null;
   readonly budget?: BudgetSnapshot; readonly invariantEvidence?: Partial<InvariantEvidence>;
 }
@@ -33,13 +34,14 @@ export function buildRunSnapshot(run: RunRecord, requirements: readonly Requirem
     runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome, workspaceTreeEpoch: run.workspaceTreeEpoch,
     objectiveRevision: run.objectiveRevision, ultracodeClarified: run.ultracodeClarified, humanAmendAuthorized: overrides.humanAmendAuthorized ?? false,
     activeUnitId: run.activeUnitId, activeUnitHasDiff: overrides.activeUnitHasDiff ?? false, cleanWorkspace: overrides.cleanWorkspace ?? true,
-    backgroundWriters: overrides.backgroundWriters ?? 0, pendingFirewallRollbacks: 0, pendingAmendments: 0,
+    backgroundWriters: overrides.backgroundWriters ?? 0, pendingFirewallRollbacks: overrides.pendingFirewallRollbacks ?? 0, pendingAmendments: overrides.pendingAmendments ?? 0,
     unitsDoneSinceAssess: run.unitsDoneSinceAssess, remediationRounds: overrides.remediationRounds ?? run.remediationRounds, maxRemediationRounds: overrides.maxRemediationRounds ?? 3,
     lastAssessEpoch: overrides.lastAssessEpoch === undefined ? run.lastAssessEpoch : overrides.lastAssessEpoch, lastAssessVerdict: run.lastAssessVerdict,
     ...(overrides.duplicateGapDetected === undefined ? {} : { duplicateGapDetected: overrides.duplicateGapDetected }),
     budget: overrides.budget ?? { maxUsd: run.maxBudgetUsd, spentUsd: run.spentUsd, maxTokens: null, spentTokens: run.spentTokens, maxHours: run.maxHours, elapsedHours: Math.max(0, (Date.now() - run.startedAt) / 3_600_000) },
     requirements, units, oracles,
-    invariantEvidence: { controlPlaneOk: true, antiSlopOk: true, architectureOk: true, ledgerOk: true, attestationOk: run.tier < 3, ...overrides.invariantEvidence },
+    // W103：I2–I5 必须由调用方显式提交物理证据；缺省一律 false（fail-closed），attestationOk 仍按档位推导。
+    invariantEvidence: { controlPlaneOk: false, antiSlopOk: false, architectureOk: false, ledgerOk: false, attestationOk: run.tier < 3, ...overrides.invariantEvidence },
   };
 }
 /** 幂等将活跃 Run 置为 PAUSED 并落 transition 事件；`bestEffort` 为停机兜底模式（任意错误直写状态库）。 */
@@ -80,6 +82,7 @@ export class BerrycodeRuntimeState {
   readonly preflightReceipts = new Map<string, PreflightReceipt>(); readonly clarificationAnswers = new Map<string, readonly ClarificationAnswer[]>();
   readonly activeBackgroundWriters = new Map<string, Set<string>>(); readonly turnStopInterventions = new Map<string, number>(); readonly liveWorkspaceWriters = new Map<string, Set<string>>(); readonly seededWriters = new Map<string, Set<string>>();
   readonly stores = new Map<string, SqliteStateStore>(); readonly pauseReasons = new Map<string, PauseReason>();
+  readonly pendingFirewallRollbacks = new Map<string, number>(); readonly pendingAmendments = new Map<string, number>();
   readonly reuseCatalogs = new Map<string, string>(); readonly runWipBaselines = new Map<string, readonly string[]>();
   readonly #runClearedListeners = new Set<(runId: string) => void>();
   ablated: boolean; readonly #now: () => number;
@@ -129,7 +132,7 @@ export class BerrycodeRuntimeState {
     if (![...this.sessionToRun.values()].some((b) => b.runId === existing.runId)) {
       const writers = this.activeBackgroundWriters.get(existing.runId), seeded = this.seededWriters.get(existing.runId);
       if (writers) for (const id of writers) if (!seeded?.has(id)) for (const live of this.liveWorkspaceWriters.values()) live.delete(id);
-      for (const m of [this.pendingHumanAmendTokens, this.pendingHumanDebtTokens, this.preflightReceipts, this.clarificationAnswers, this.activeBackgroundWriters, this.turnStopInterventions, this.pauseReasons, this.reuseCatalogs, this.runWipBaselines, this.seededWriters]) m.delete(existing.runId);
+      for (const m of [this.pendingHumanAmendTokens, this.pendingHumanDebtTokens, this.preflightReceipts, this.clarificationAnswers, this.activeBackgroundWriters, this.turnStopInterventions, this.pauseReasons, this.reuseCatalogs, this.runWipBaselines, this.seededWriters, this.pendingFirewallRollbacks, this.pendingAmendments]) m.delete(existing.runId);
       for (const cb of [...this.#runClearedListeners]) { try { cb(existing.runId); } catch { /* ignore */ } }
     }
     return true;
@@ -197,7 +200,7 @@ export class BerrycodeServiceImpl implements BerrycodeService {
     }
     const { run, requirements, units, oracles } = snap;
     if (!run || run.state === 'IDLE') return null;
-    const { provenReqs, totalReqs, staleOracles } = computeRequirementProof(requirements, units, oracles);
+    const { provenReqs, totalReqs, staleOracles } = computeRequirementProof(requirements, units, oracles, run.workspaceTreeEpoch);
     const assessDue = (run.tier >= 3 && run.unitsDoneSinceAssess >= 4) || staleOracles > 0;
     return Object.freeze({
       runId: run.runId, tier: run.tier, state: run.state, outcome: run.outcome,

@@ -1468,13 +1468,13 @@ try {
   assert.ok(cockpitB1.drawer.alerts.includes('PAUSED:BUDGET_EXCEEDED'));
 
   const resumeB1 = await host.runCommand('berry', 'resume', execCtx);
-  assert.ok(resumeB1.includes('PAUSED -> EXECUTING'), resumeB1);
-  assert.equal(store.runInShortTx((tx) => tx.getRun(runB1.runId)).state, 'EXECUTING');
+  assert.ok(resumeB1.includes('PAUSED -> SCOPING'), resumeB1);
+  assert.equal(store.runInShortTx((tx) => tx.getRun(runB1.runId)).state, 'SCOPING');
   assert.equal(state.pauseReasons.has(runB1.runId), false);
-  assert.ok((await host.runCommand('berry', 'pause', execCtx)).includes('EXECUTING -> PAUSED'));
+  assert.ok((await host.runCommand('berry', 'pause', execCtx)).includes('SCOPING -> PAUSED'));
   assert.ok((await host.runCommand('berry', 'abort', execCtx)).includes('PAUSED -> IDLE (aborted)'));
   console.log(
-    `Breaker #1     : BUDGET_EXCEEDED (spend=$${pausedB1.spentUsd.toFixed(2)} >= $0.05, tokens=3000, cockpit alert=PAUSED:BUDGET_EXCEEDED) -> /berry resume (EXECUTING)`,
+    `Breaker #1     : BUDGET_EXCEEDED (spend=$${pausedB1.spentUsd.toFixed(2)} >= $0.05, tokens=3000, cockpit alert=PAUSED:BUDGET_EXCEEDED) -> /berry resume (SCOPING)`,
   );
 
   // --- Breaker #2: HOURS_EXCEEDED (wall-clock cap) -> /berry resume ---
@@ -1504,12 +1504,12 @@ try {
   assert.ok(hoursPauseEv.elapsedHours >= runB2.maxHours, `Expected elapsedHours >= ${runB2.maxHours}`);
 
   const resumeB2 = await host.runCommand('berry', 'resume', execCtx);
-  assert.ok(resumeB2.includes('PAUSED -> EXECUTING'), resumeB2);
-  assert.equal(store.runInShortTx((tx) => tx.getRun(runB2.runId)).state, 'EXECUTING');
-  assert.ok((await host.runCommand('berry', 'pause', execCtx)).includes('EXECUTING -> PAUSED'));
+  assert.ok(resumeB2.includes('PAUSED -> SCOPING'), resumeB2);
+  assert.equal(store.runInShortTx((tx) => tx.getRun(runB2.runId)).state, 'SCOPING');
+  assert.ok((await host.runCommand('berry', 'pause', execCtx)).includes('SCOPING -> PAUSED'));
   assert.ok((await host.runCommand('berry', 'abort', execCtx)).includes('PAUSED -> IDLE (aborted)'));
   console.log(
-    `Breaker #2     : HOURS_EXCEEDED (elapsed=${hoursPauseEv.elapsedHours.toFixed(6)}h >= ${runB2.maxHours}h, spend=$${pausedB2.spentUsd.toFixed(3)} < $50) -> /berry resume (EXECUTING)`,
+    `Breaker #2     : HOURS_EXCEEDED (elapsed=${hoursPauseEv.elapsedHours.toFixed(6)}h >= ${runB2.maxHours}h, spend=$${pausedB2.spentUsd.toFixed(3)} < $50) -> /berry resume (SCOPING)`,
   );
 
   // --- Start Flagship Media Streaming CDN Run (Breakers #3, #4, #5 + Stage 3 + Stage 4) ---

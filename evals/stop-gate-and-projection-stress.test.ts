@@ -1121,30 +1121,36 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
     });
 
     // Complete u-1, u-2, u-3, u-4 -> enters VERIFYING with unitsDoneSinceAssess = 4
+    // W103：每次 submit 前必须产生该单元写域内的真实物理 diff（模型自报 hasDiff 不再生效）。
+    writeFileSync(join(repoRoot, 'src/a.mjs'), 'export const MOD_A = 1;\n// line 2\n// line 3\n// line 4\n');
     expect((await harness.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-1', changedPaths: ['src/a.mjs'] }, execCtx)).isError).toBe(false);
     expect((await harness.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-2' }, execCtx)).isError).toBe(false);
+    writeFileSync(join(repoRoot, 'src/a.mjs'), 'export const MOD_A = 2;\n// line 2\n// line 3\n// line 4\n');
     expect((await harness.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-2', changedPaths: ['src/a.mjs'] }, execCtx)).isError).toBe(false);
     expect((await harness.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-3' }, execCtx)).isError).toBe(false);
+    writeFileSync(join(repoRoot, 'src/a.mjs'), 'export const MOD_A = 3;\n// line 2\n// line 3\n// line 4\n');
     expect((await harness.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-3', changedPaths: ['src/a.mjs'] }, execCtx)).isError).toBe(false);
     expect((await harness.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-4' }, execCtx)).isError).toBe(false);
+    writeFileSync(join(repoRoot, 'src/b.mjs'), 'export const MOD_B = 1;\n');
     const submitU4 = await harness.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-4', changedPaths: ['src/b.mjs'] }, execCtx);
     expect(submitU4.isError).toBe(false);
     expect(parseJsonBody(submitU4)).toMatchObject({ ok: true, state: 'VERIFYING', unitsDoneSinceAssess: 4 });
 
-    // Trigger ripple invalidation on src/a.mjs -> bumps workspaceTreeEpoch 0 -> 1 and marks orc-a stale_by_ripple (staleOracles = 1, assessDue = true)
+    // Trigger ripple invalidation on src/a.mjs -> bumps workspaceTreeEpoch 0 -> 1; W103 binds freshness to the tree,
+    // so every proof at epoch 0 (orc-a AND orc-b) is stale (staleOracles = 2, assessDue = true)
     const invalidated = store.invalidateOraclesByPaths(runId, ['src/a.mjs']);
     expect(invalidated).toEqual(['orc-a']);
 
-    // Checkpoint 4: EXECUTING -> VERIFYING (staleOracles=1, assessDue=true)
+    // Checkpoint 4: EXECUTING -> VERIFYING (staleOracles=2, assessDue=true)
     const verifyingStaleDock = assertLockstepParity(harness, agent, '4:VERIFYING(stale=1,assessDue=true)', {
       tier: 3,
       state: 'VERIFYING',
       objectiveRevision: 1,
       workspaceTreeEpoch: 1,
       activeUnitId: null,
-      provenReqs: 1,
+      provenReqs: 0,
       totalReqs: 4,
-      staleOracles: 1,
+      staleOracles: 2,
       assessDue: true,
     });
     verifyingStaleDock!.onAction('assess');
@@ -1158,9 +1164,9 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
       objectiveRevision: 1,
       workspaceTreeEpoch: 1,
       activeUnitId: null,
-      provenReqs: 1,
+      provenReqs: 0,
       totalReqs: 4,
-      staleOracles: 1,
+      staleOracles: 2,
       assessDue: true,
       pauseReason: 'HUMAN_PAUSE',
     });
@@ -1184,7 +1190,7 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
             { reqId: 'REQ-3', status: 'DRIFTED', evidenceRef: 'src/a.mjs:3', gap: 'orc-a stale after ripple' },
             { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/b.mjs:1', gap: '' },
           ],
-          remediationTasks: [{ title: 'Re-verify stale orc-a', reqIds: ['REQ-1', 'REQ-2', 'REQ-3'], priority: 'P0' }],
+          remediationTasks: [{ title: 'Re-verify stale oracles at the new tree epoch', reqIds: ['REQ-1', 'REQ-2', 'REQ-3', 'REQ-4'], priority: 'P0' }],
         }),
       };
     });
@@ -1198,9 +1204,9 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
       objectiveRevision: 1,
       workspaceTreeEpoch: 1,
       activeUnitId: null,
-      provenReqs: 1,
+      provenReqs: 0,
       totalReqs: 4,
-      staleOracles: 1,
+      staleOracles: 2,
       assessDue: true,
     });
 
@@ -1214,9 +1220,9 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
       objectiveRevision: 1,
       workspaceTreeEpoch: 1,
       activeUnitId: remUnit.unitId,
-      provenReqs: 1,
+      provenReqs: 0,
       totalReqs: 4,
-      staleOracles: 1,
+      staleOracles: 2,
       assessDue: true,
     });
 

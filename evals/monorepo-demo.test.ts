@@ -38,8 +38,6 @@ describe('examples/run-monorepo-demo.mjs 3-package monorepo demo', () => {
       '[L1 Reuse Catalog] | packages/shared/src/money.mjs: formatCents',
       'dep_index(orc-billing)=[packages/billing/src/invoice.mjs, packages/billing/tests/invoice.test.mjs, packages/shared/src/money.mjs]',
       'orc-billing=stale_by_ripple',
-      'Premature close: BLOCKED (GUARD_BLOCKED)',
-      'REQ-BILLING',
       'orc-billing=proven',
       'state=IDLE / completed',
       'CLI check      : exit=0 | BerryCode check (git): PASS',

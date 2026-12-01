@@ -851,6 +851,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
 
     // (c) Deterministic failing unit escalates R0 -> R1 -> R2 (frontier orthogonal routing!) -> R3 breaker marks downstream blocked_by_upstream
     expect((await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-fail' }, execCtx)).isError).toBe(false);
+    expect((await host.dispatchWriteTool('src/fail.mjs', 'export const fail = () => { throw new Error("boom"); };\n', execCtx)).isError).toBe(false);
 
     // R0 -> R1
     const r1Res = await host.callBerryTool(

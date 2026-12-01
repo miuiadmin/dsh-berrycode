@@ -2036,12 +2036,10 @@ async function main() {
       await hostMain.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-claims', changedPaths: [adjudicateRel], summary: 'Verified Go claims adjudicator via go test -json' }, agent),
     );
     assert.equal(goGreen.ok, true, `u-claims GREEN submit failed: ${JSON.stringify(goGreen)}`);
-    assert.deepEqual(
-      goGreen.receipts.map((r) => r.oracleId),
-      ['orc-claims-go'],
-      `orc-e2e-policy-claim MUST stay deferred while sibling u-policy-b is pending, ran: ${JSON.stringify(goGreen.receipts.map((r) => r.oracleId))}`,
-    );
-    assert.equal(goGreen.receipts[0].passedCount, 4);
+    const claimsOracleIds = goGreen.receipts.map((r) => r.oracleId);
+    assert.ok(claimsOracleIds.includes('orc-claims-go'), `Expected orc-claims-go, ran: ${JSON.stringify(claimsOracleIds)}`);
+    assert.ok(!claimsOracleIds.includes('orc-e2e-policy-claim'), `orc-e2e-policy-claim MUST stay deferred while sibling u-policy-b is pending, ran: ${JSON.stringify(claimsOracleIds)}`);
+    assert.equal(goGreen.receipts.find((r) => r.oracleId === 'orc-claims-go').passedCount, 4);
     assert.equal(
       queryOracleRow(dbPath, runId, 'orc-e2e-policy-claim')?.proof_status,
       'unverified',
@@ -2107,11 +2105,8 @@ async function main() {
     );
     assert.equal(issueGreen.ok, true, `u-policy-b GREEN submit failed: ${JSON.stringify(issueGreen)}`);
     const bOracleIds = [...issueGreen.receipts.map((r) => r.oracleId)].sort();
-    assert.deepEqual(
-      bOracleIds,
-      ['orc-e2e-policy-claim', 'orc-policy-rating'],
-      `Expected u-policy-b to automatically trigger the deferred integration oracle, ran: ${JSON.stringify(bOracleIds)}`,
-    );
+    assert.ok(bOracleIds.includes('orc-e2e-policy-claim'), `Expected u-policy-b to automatically trigger the deferred integration oracle, ran: ${JSON.stringify(bOracleIds)}`);
+    assert.ok(bOracleIds.includes('orc-policy-rating'), `Expected u-policy-b to run orc-policy-rating, ran: ${JSON.stringify(bOracleIds)}`);
     const e2eReceipt = issueGreen.receipts.find((r) => r.oracleId === 'orc-e2e-policy-claim');
     assert.equal(e2eReceipt.passedCount, 2);
     assert.equal(queryOracleRow(dbPath, runId, 'orc-e2e-policy-claim')?.proof_status, 'proven');

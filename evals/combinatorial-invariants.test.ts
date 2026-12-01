@@ -587,7 +587,7 @@ const FSM_VALID_STATE_CASES: readonly FsmValidStateCase[] = [
         expectedTo: 'SCOPING',
         expectedOutcome: null,
       },
-      { snapshot: makeSnapshot({ state: 'EXECUTING' }), event: { type: 'unit_ready' }, expectedTo: 'VERIFYING', expectedOutcome: null },
+      { snapshot: makeSnapshot({ state: 'EXECUTING', units: [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Active unit', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/core.ts'], retryRung: 0, status: 'in_progress', commitSha: null }] }), event: { type: 'unit_ready' }, expectedTo: 'VERIFYING', expectedOutcome: null },
       { snapshot: makeSnapshot({ state: 'EXECUTING' }), event: { type: 'pause_or_stop', reason: 'HUMAN_PAUSE' }, expectedTo: 'PAUSED', expectedOutcome: null },
     ],
   },
@@ -671,8 +671,8 @@ const FSM_INVALID_STATE_CASES: readonly FsmInvalidStateCase[] = [
     state: 'EXECUTING',
     guardBlockedCases: [
       { snapshot: makeSnapshot({ state: 'EXECUTING', humanAmendAuthorized: false }), event: { type: 'amend_or_refine', mode: 'amend' }, expectedCode: 'GUARD_BLOCKED' },
-      { snapshot: makeSnapshot({ state: 'EXECUTING', backgroundWriters: 1 }), event: { type: 'unit_ready' }, expectedCode: 'BACKGROUND_JOB_ACTIVE' },
-      { snapshot: makeSnapshot({ state: 'EXECUTING', pendingFirewallRollbacks: 1 }), event: { type: 'unit_ready' }, expectedCode: 'FIREWALL_BLOCKED' },
+      { snapshot: makeSnapshot({ state: 'EXECUTING', backgroundWriters: 1, units: [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Active unit', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/core.ts'], retryRung: 0, status: 'in_progress', commitSha: null }] }), event: { type: 'unit_ready' }, expectedCode: 'BACKGROUND_JOB_ACTIVE' },
+      { snapshot: makeSnapshot({ state: 'EXECUTING', pendingFirewallRollbacks: 1, units: [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Active unit', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/core.ts'], retryRung: 0, status: 'in_progress', commitSha: null }] }), event: { type: 'unit_ready' }, expectedCode: 'FIREWALL_BLOCKED' },
     ],
   },
   {

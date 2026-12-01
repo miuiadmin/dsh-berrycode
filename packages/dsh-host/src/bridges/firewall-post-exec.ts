@@ -86,7 +86,7 @@ export interface FirewallPostExecHandle { readonly dispatchedSnapshots: Map<stri
 interface ActiveRunPolicy {
   readonly runId: string; readonly workspaceRoot: string; readonly store: SqliteStateStore | undefined;
   readonly forbiddenGlobs: readonly string[]; readonly allowedWriteGlobs: readonly string[];
-  readonly lockedTestPaths: readonly string[]; readonly lockedClosurePaths: readonly string[]; readonly tampered?: string;
+  readonly lockedTestPaths: readonly string[]; readonly lockedClosurePaths: readonly string[]; readonly tampered?: string; readonly noLease?: boolean;
 }
 const isThenable = (v: unknown): v is PromiseLike<unknown> => (typeof v === 'object' || typeof v === 'function') && v !== null && typeof (v as { then?: unknown }).then === 'function';
 const nonEmpty = (v: unknown): string | null => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : null);
@@ -224,11 +224,11 @@ function loadActiveRunPolicy(deps: FirewallBridgeDeps, exec: DshToolExecution): 
     const snap = store.runInShortTx((tx) => ({ run: tx.getRun(binding.runId), requirements: tx.listRequirements(binding.runId), units: tx.listUnits(binding.runId) }));
     if (!snap.run || snap.run.state === 'IDLE') return null;
     const forbiddenGlobs = snap.requirements.filter((r) => r.status === 'active').flatMap((r) => r.forbiddenGlobs ?? []);
-    const activeUnit = snap.run.activeUnitId ? snap.units.find((u) => u.unitId === snap.run?.activeUnitId) : undefined;
-    const locks = readOracleLocks(store, binding.runId, deps, binding.workspaceRoot, snap.run.baseCommitSha, activeUnit?.reqIds);
-    const baseAllowed = activeUnit?.allowedWriteGlobs ?? [];
+    const liveUnits = snap.units.filter((u) => u.status !== 'retired'), activeUnit = snap.run.activeUnitId ? liveUnits.find((u) => u.unitId === snap.run?.activeUnitId) : undefined, locks = readOracleLocks(store, binding.runId, deps, binding.workspaceRoot, snap.run.baseCommitSha, activeUnit?.reqIds);
+    // W103：修订清空 active_unit_id 后若已无任何在册单元可提供写域租约，则写操作失败关闭（不得退回「无租约=不限」）。
+    const liveGlobs = liveUnits.flatMap((u) => u.allowedWriteGlobs), baseAllowed = activeUnit?.allowedWriteGlobs ?? (snap.run.objectiveRevision > 1 ? liveGlobs : []), noLease = !activeUnit && liveGlobs.length === 0 && snap.run.objectiveRevision > 1;
     const allowedWriteGlobs = baseAllowed.length > 0 && locks.draftTestPaths.length > 0 ? [...new Set([...baseAllowed, ...locks.draftTestPaths.filter((p) => !/[*?]/.test(p))])] : baseAllowed;
-    return { runId: binding.runId, workspaceRoot: binding.workspaceRoot, store, forbiddenGlobs, allowedWriteGlobs, lockedTestPaths: locks.lockedTestPaths, lockedClosurePaths: locks.lockedClosurePaths };
+    return { runId: binding.runId, workspaceRoot: binding.workspaceRoot, store, forbiddenGlobs, allowedWriteGlobs, lockedTestPaths: locks.lockedTestPaths, lockedClosurePaths: locks.lockedClosurePaths, ...(noLease ? { noLease: true } : {}) };
   } catch (err) {
     if (err instanceof ControlPlaneTamperedError || (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED') {
       const msg = err instanceof Error ? err.message : String(err); pauseRunTampered(deps.state, store, binding.runId, msg);
@@ -291,6 +291,7 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
       });
       const relevant = !needsBoundaryCheck ? fw.violations.filter((v) => R1_CODES.has(v.code)) : fw.violations;
       if (relevant.length > 0) return out(mkBlock(`${relevant.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; ')}${relevant.some((v) => DRIFT_CODES.has(v.code)) ? scopeGuidance(activePolicy) : ''}`, 'FIREWALL_BLOCKED', { tool: exec.name, violations: relevant }), activePolicy, resolvedPaths);
+      if (activePolicy?.noLease && !isReadOnly) return out(mkBlock('R2_OUT_OF_LEASE: no active unit lease after amendment; call berry_plan(lock_plan) before writing', 'FIREWALL_BLOCKED', { tool: exec.name, policy: 'R2_OUT_OF_LEASE' }), activePolicy, resolvedPaths);
       if (safe && (!safe.insideRepo || safe.nestedSubmodule)) return out(mkBlock(safe.nestedSubmodule ? `R2_ESCAPE(${raw}): nested git submodule boundary` : `R2_ESCAPE(${raw} -> ${resolvedTarget})`, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: 'R2_ESCAPE' }), activePolicy, resolvedPaths);
     }
   }
@@ -365,6 +366,9 @@ export async function wrapToolExecution(exec: DshToolExecution, next: () => Prom
       });
       const sentinel = policy.store ? policy.store.assertIntegritySentinel() : ({ ok: true } as const);
       const tampered = reconcile.controlPlaneTampered || !sentinel.ok;
+      // W103：未恢复的冲突现场/回滚失败形成未决计数，供 FSM 的 unit_ready / close 同权拦截。
+      const stuck = !reconcile.ok && /(?:rollback failed|conflict-state preserved)/.test(reconcile.detail ?? '');
+      deps.state.pendingFirewallRollbacks.set(policy.runId, stuck ? (deps.state.pendingFirewallRollbacks.get(policy.runId) ?? 0) + 1 : 0);
       let invalidatedOracles: readonly string[] = [];
       if (tampered) {
         const detail = !sentinel.ok ? sentinel.detail : (reconcile.detail ?? 'Git control plane tampered');

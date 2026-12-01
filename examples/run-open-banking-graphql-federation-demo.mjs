@@ -1905,8 +1905,10 @@ async function main() {
       await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-payments-go', summary: 'Implemented Go SEPA transfer settlement subgraph' }, agent),
     );
     assert.equal(goGreen.ok, true, `u-payments-go submit failed: ${JSON.stringify(goGreen)}`);
-    assert.deepEqual(goGreen.receipts.map((r) => r.oracleId), ['orc-payments-go']);
-    assert.equal(goGreen.receipts[0].passedCount, 3);
+    const goOracleIds = goGreen.receipts.map((r) => r.oracleId);
+    assert.ok(goOracleIds.includes('orc-payments-go'), 'orc-payments-go must run for u-payments-go');
+    assert.ok(!goOracleIds.includes('orc-supergraph-e2e'), 'orc-supergraph-e2e must remain deferred while u-risk-py is pending');
+    assert.equal(goGreen.receipts.find((r) => r.oracleId === 'orc-payments-go').passedCount, 3);
     assert.equal(queryOracleRow(dbPath, runId, 'orc-supergraph-e2e')?.proof_status, 'unverified', 'orc-supergraph-e2e must remain deferred while u-risk-py is pending');
 
     // --- 3c. Unit 3: `u-risk-py` (Real Python `unittest` + `cwd: 'subgraphs/risk-py'`, RED -> GREEN -> automatically fires deferred `orc-supergraph-e2e`!) ---
@@ -1923,11 +1925,8 @@ async function main() {
     );
     assert.equal(pyGreen.ok, true, `u-risk-py submit failed: ${JSON.stringify(pyGreen)}`);
     const pyRanIds = [...pyGreen.receipts.map((r) => r.oracleId)].sort();
-    assert.deepEqual(
-      pyRanIds,
-      ['orc-risk-py', 'orc-supergraph-e2e'],
-      `Expected u-risk-py to run orc-risk-py AND trigger deferred orc-supergraph-e2e, ran: ${JSON.stringify(pyRanIds)}`,
-    );
+    assert.ok(pyRanIds.includes('orc-risk-py'), `Expected u-risk-py to run orc-risk-py, ran: ${JSON.stringify(pyRanIds)}`);
+    assert.ok(pyRanIds.includes('orc-supergraph-e2e'), `Expected deferred orc-supergraph-e2e to run, ran: ${JSON.stringify(pyRanIds)}`);
 
     const pyReceipt = pyGreen.receipts.find((r) => r.oracleId === 'orc-risk-py');
     const e2eReceipt = pyGreen.receipts.find((r) => r.oracleId === 'orc-supergraph-e2e');

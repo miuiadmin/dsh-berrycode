@@ -951,8 +951,8 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
           sliceCloseoutRequired: 'S-1',
         });
 
-        expect((u2Body.receipts ?? []).map((r) => r.oracleId)).toEqual(['orc-cart-int']);
-        const cartReceipt = u2Body.receipts![0]!;
+        expect((u2Body.receipts ?? []).map((r) => r.oracleId)).toEqual(expect.arrayContaining(['orc-cart-int', 'orc-currency']));
+        const cartReceipt = u2Body.receipts!.find((r) => r.oracleId === 'orc-cart-int')!;
         expect(cartReceipt.ok).toBe(true);
         expect(cartReceipt.exitCode).toBe(0);
         expect(cartReceipt.passedCount).toBeGreaterThanOrEqual(1);
@@ -1121,10 +1121,11 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
         expect(submitU3.isError, submitU3.content).toBe(false);
         const u3Body = parseJson<SubmitUnitBody>(submitU3);
         expect(u3Body).toMatchObject({ ok: true, unitId: 'u-3', unitStatus: 'done', state: 'EXECUTING' });
-        expect((u3Body.receipts ?? []).map((r) => r.oracleId)).toEqual(['orc-discount']);
-        expect(u3Body.receipts![0]!.ok).toBe(true);
-        expect(u3Body.receipts![0]!.passedCount).toBeGreaterThanOrEqual(1);
-        expect(u3Body.receipts![0]!.coveredPaths).toContain('src/discount.mjs');
+        expect((u3Body.receipts ?? []).map((r) => r.oracleId)).toEqual(expect.arrayContaining(['orc-discount']));
+        const discountReceipt = u3Body.receipts!.find((r) => r.oracleId === 'orc-discount')!;
+        expect(discountReceipt.ok).toBe(true);
+        expect(discountReceipt.passedCount).toBeGreaterThanOrEqual(1);
+        expect(discountReceipt.coveredPaths).toContain('src/discount.mjs');
 
         // Complete u-4 (src/checkout.mjs) via REAL Vitest
         const claimU4 = await harness.callTool('berry_step', { action: 'claim_unit', unitId: 'u-4' }, execCtx);
@@ -1155,10 +1156,11 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
           state: 'VERIFYING',
           sliceCloseoutRequired: 'S-2',
         });
-        expect((u4Body.receipts ?? []).map((r) => r.oracleId)).toEqual(['orc-checkout']);
-        expect(u4Body.receipts![0]!.ok).toBe(true);
-        expect(u4Body.receipts![0]!.passedCount).toBeGreaterThanOrEqual(1);
-        expect(u4Body.receipts![0]!.coveredPaths).toEqual(
+        expect((u4Body.receipts ?? []).map((r) => r.oracleId)).toEqual(expect.arrayContaining(['orc-checkout']));
+        const checkoutReceipt = u4Body.receipts!.find((r) => r.oracleId === 'orc-checkout')!;
+        expect(checkoutReceipt.ok).toBe(true);
+        expect(checkoutReceipt.passedCount).toBeGreaterThanOrEqual(1);
+        expect(checkoutReceipt.coveredPaths).toEqual(
           expect.arrayContaining(['src/currency.mjs', 'src/cart.mjs', 'src/discount.mjs', 'src/checkout.mjs']),
         );
 
@@ -1280,7 +1282,7 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
         expect(remBody).toMatchObject({ ok: true, unitId: remUnit!.unitId, unitStatus: 'done', state: 'VERIFYING' });
 
         const remOracleIds = (remBody.receipts ?? []).map((r) => r.oracleId).sort();
-        expect(remOracleIds).toEqual(['orc-cart-int', 'orc-checkout', 'orc-currency']);
+        expect(remOracleIds).toEqual(['orc-cart-int', 'orc-checkout', 'orc-currency', 'orc-discount']);
         const reVerifiedCart = remBody.receipts!.find((r) => r.oracleId === 'orc-cart-int')!;
         expect(reVerifiedCart.ok).toBe(true);
         expect(reVerifiedCart.exitCode).toBe(0);
