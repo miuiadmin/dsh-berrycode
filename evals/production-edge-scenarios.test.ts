@@ -573,7 +573,8 @@ describe('Production edge-case scenarios', () => {
     });
     expect(unbornPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-unborn\//);
     expect(runGit(unbornRepo, ['rev-parse', '--verify', unbornPlan.crashRef!])).toMatch(/^[0-9a-f]{40}$/);
-    // unborn 仓（0 提交）没有 HEAD 可 checkout：管理器必须"删除并记账"而非"恢复"，台账在 deletedPaths。
+    // Unborn repo: no HEAD tree to restore from, so a managed *untracked* artifact is
+    // removed and reported via W97-F09 deletedPaths (never silently dropped).
     expect(unbornPlan.restoredPaths).toEqual([]);
     expect(unbornPlan.deletedPaths).toEqual(['src/crash-temp.mjs']);
     expect(unbornPlan.preservedWipPaths).toContain('src/init.mjs');

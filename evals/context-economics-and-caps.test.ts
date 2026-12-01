@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { harnessBudget } from '../examples/perf-budget.mjs';
+import { harnessBudget, machineBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -586,8 +586,8 @@ describe('Suite 1: T0/T1 Strict Zero-Tax Invariant (100 simulated turns)', () =>
     const p50Ms = sorted[Math.floor(sorted.length * 0.5)]!;
     const p99Idx = Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.99) - 1);
     const p99Ms = sorted[p99Idx]!;
-    expect(p50Ms).toBeLessThan(1.0);
-    expect(p99Ms).toBeLessThan(5.0);
+    expect(p50Ms).toBeLessThan(machineBudget(1.0));
+    expect(p99Ms).toBeLessThan(machineBudget(5.0));
   });
 });
 
@@ -1172,8 +1172,18 @@ describe('Suite 3: All-Artifact Hard Byte-Cap Enforcement Matrix', () => {
       const wip = `wip/unmanaged-adversarial-dirty-wip-file-${pad}.ts`;
       managedPaths.push(managed);
       preRunWipPaths.push(wip);
-      writeRepoFile(repoRoot, managed, `export const managedDirty${pad} = ${i};\n`);
+      writeRepoFile(repoRoot, managed, `export const managedCommitted${pad} = ${i};\n`);
       writeRepoFile(repoRoot, wip, `export const wipDirty${pad} = ${i};\n`);
+    }
+    // W97-F09 contract: only *tracked* managed dirty paths are restored to the restore
+    // target; untracked managed artifacts are removed and reported via deletedPaths.
+    // Track the 50 managed fixtures (WIP stays untracked), then dirty them so
+    // `restoredPaths.length === 50` remains a meaningful managed-restore assertion.
+    execFileSync('git', ['add', '--', ...managedPaths], { cwd: repoRoot, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'chore: track managed crash fixtures'], { cwd: repoRoot, stdio: 'ignore' });
+    for (let i = 0; i < 50; i += 1) {
+      const pad = String(i).padStart(2, '0');
+      writeRepoFile(repoRoot, managedPaths[i]!, `export const managedDirty${pad} = ${i};\n`);
     }
 
     const lastEventsSummary = Array.from(
@@ -1195,10 +1205,10 @@ describe('Suite 3: All-Artifact Hard Byte-Cap Enforcement Matrix', () => {
     const briefingJson = JSON.stringify(recoveryPlan.briefing);
     const briefingBytes = Buffer.byteLength(briefingJson, 'utf8');
     expect(recoveryPlan.crashRef).toBeTruthy();
-    // W97-F09 语义：受管路径若是派发前就存在的未跟踪文件（本用例未纳入版本库），崩溃恢复只能"删除并记账"，
-    // 不能伪造一次 checkout 恢复——恢复台账空、删除台账恰好 50，二者互斥且总账守恒。
-    expect(recoveryPlan.restoredPaths.length).toBe(0);
-    expect(recoveryPlan.deletedPaths?.length).toBe(50);
+    // W97-F09 语义 + W99 夹具修正：本用例的 50 个受管路径已纳入版本库（tracked）后弄脏，
+    // 属"崩溃单元自己的半成品" → 恰好 50 条恢复到 HEAD；删除台账为 0（恢复与删除互斥）。
+    expect(recoveryPlan.restoredPaths.length).toBe(50);
+    expect(recoveryPlan.deletedPaths?.length ?? 0).toBe(0);
     expect(recoveryPlan.preservedWipPaths.length).toBe(50);
     expect(briefingBytes).toBeLessThanOrEqual(1536);
     expect(briefingBytes).toBeLessThanOrEqual(RECOVERY_BRIEFING_MAX_BYTES);

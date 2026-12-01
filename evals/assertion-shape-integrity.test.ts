@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 
 /**
  * Wave 98 — permanent static gate for the class of unsound timing assertion that
@@ -373,7 +374,7 @@ describe('timing assertion shape integrity (Wave 98)', () => {
     // assertion would itself flake when 36 minute-long demos run concurrently, and a
     // flake-prevention gate must not become a new source of timing flakes. This only
     // catches catastrophic regressions such as accidentally shelling out to a demo.
-    expect(elapsedMs).toBeLessThan(5000);
+    expect(elapsedMs).toBeLessThan(harnessBudget(5000));
     expect(
       findings,
       `Unsound timing assertion shape(s) found — an aggregate (warm/median/P95) may not be\n` +

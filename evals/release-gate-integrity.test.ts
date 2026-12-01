@@ -12,11 +12,16 @@ import {
   createBerryToolDefinitions,
   latchedToolsForTier,
 } from '../packages/dsh-host/src/index.js';
+import {
+  CORE_LOC_CEIL,
+  CORE_PACKAGE_LOC_CEILS,
+  ENGINES_LOC_CEIL,
+  countCoreLoc,
+  countPhysicalLines,
+  describeLocBudget,
+} from './helpers/loc-budget.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
-
-const CORE_PACKAGES = ['core', 'engines', 'dsh-host', 'client', 'cli'] as const;
-type CorePackage = (typeof CORE_PACKAGES)[number];
 
 const FTS5_LEDGER_SHADOW_TABLES = new Set([
   'ledger_notes_fts_config',
@@ -25,11 +30,6 @@ const FTS5_LEDGER_SHADOW_TABLES = new Set([
   'ledger_notes_fts_docsize',
   'ledger_notes_fts_idx',
 ]);
-
-function countPhysicalLines(text: string): number {
-  if (text.length === 0) return 0;
-  return text.replace(/\r?\n$/, '').split(/\r?\n/).length;
-}
 
 function collectFilesRecursive(absDir: string, predicate: (entryName: string) => boolean): string[] {
   if (!existsSync(absDir)) return [];
@@ -84,27 +84,18 @@ function findStaticSqliteImports(sourceText: string, fileName: string): string[]
 }
 
 describe('Curia Mechanism Freeze Release Gate Integrity (ARCHITECTURE.md §1.1 & §8.1)', () => {
-  it('1. Core Production LOC Budget: total <= 7,500 and per-package ceilings hold', () => {
-    const locByPackage = {} as Record<CorePackage, number>;
-    let totalCoreLoc = 0;
+  it('1. Core Production LOC Budget: total and per-package ceilings hold', () => {
+    const loc = countCoreLoc();
 
-    for (const pkg of CORE_PACKAGES) {
-      const srcDir = join(REPO_ROOT, 'packages', pkg, 'src');
-      const tsFiles = collectFilesRecursive(srcDir, (name) => name.endsWith('.ts'));
-      expect(tsFiles.length, `packages/${pkg}/src must contain production .ts files`).toBeGreaterThan(0);
-
-      const pkgLoc = tsFiles.reduce((sum, absFile) => sum + countPhysicalLines(readFileSync(absFile, 'utf8')), 0);
-      expect(pkgLoc, `packages/${pkg}/src LOC must be positive`).toBeGreaterThan(0);
-
-      locByPackage[pkg] = pkgLoc;
-      totalCoreLoc += pkgLoc;
+    for (const pkg of ['core', 'engines', 'dsh-host', 'client', 'cli'] as const) {
+      expect(loc.byPackage[pkg] ?? 0, `packages/${pkg}/src LOC must be positive`).toBeGreaterThan(0);
     }
 
-    expect(totalCoreLoc, `Total core LOC (${totalCoreLoc}) exceeded hard redline 7,500`).toBeLessThanOrEqual(7500);
-    expect(locByPackage.core, `packages/core LOC (${locByPackage.core}) exceeded 1,900`).toBeLessThanOrEqual(1900);
-    expect(locByPackage.engines, `packages/engines LOC (${locByPackage.engines}) exceeded 2,950`).toBeLessThanOrEqual(2950);
-    expect(locByPackage.client, `packages/client LOC (${locByPackage.client}) exceeded 250`).toBeLessThanOrEqual(250);
-    expect(locByPackage.cli, `packages/cli LOC (${locByPackage.cli}) exceeded 450`).toBeLessThanOrEqual(450);
+    expect(loc.total, describeLocBudget(loc.total, CORE_LOC_CEIL)).toBeLessThanOrEqual(CORE_LOC_CEIL);
+    expect(loc.byPackage.core ?? 0, describeLocBudget(loc.byPackage.core ?? 0, CORE_PACKAGE_LOC_CEILS.core, 'packages/core LOC')).toBeLessThanOrEqual(CORE_PACKAGE_LOC_CEILS.core);
+    expect(loc.byPackage.engines ?? 0, describeLocBudget(loc.byPackage.engines ?? 0, ENGINES_LOC_CEIL, 'packages/engines LOC')).toBeLessThanOrEqual(ENGINES_LOC_CEIL);
+    expect(loc.byPackage.client ?? 0, describeLocBudget(loc.byPackage.client ?? 0, CORE_PACKAGE_LOC_CEILS.client, 'packages/client LOC')).toBeLessThanOrEqual(CORE_PACKAGE_LOC_CEILS.client);
+    expect(loc.byPackage.cli ?? 0, describeLocBudget(loc.byPackage.cli ?? 0, CORE_PACKAGE_LOC_CEILS.cli, 'packages/cli LOC')).toBeLessThanOrEqual(CORE_PACKAGE_LOC_CEILS.cli);
   });
 
   it('2. FSM Hard Budget: strictly 5 states and 14 edges with 14 unique (from, event) pairs', () => {

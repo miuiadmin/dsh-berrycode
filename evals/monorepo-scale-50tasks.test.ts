@@ -759,7 +759,7 @@ describe('Monorepo Scale & 50-Task UltraCode Endurance', () => {
         const exportWallMs = performance.now() - tExport0;
 
         expect(flight.eventChainValid).toBe(true);
-        expect(flight.durationMs).toBeLessThan(150);
+        expect(flight.durationMs).toBeLessThan(evalPerfBudget(150));
         expect(exportWallMs).toBeLessThan(evalPerfBudget(1000));
         expect(existsSync(flight.mdPath)).toBe(true);
         expect(existsSync(flight.jsonPath)).toBe(true);

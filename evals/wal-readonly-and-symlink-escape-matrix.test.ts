@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
+import { machineBudget, perfBudget as evalPerfBudget } from '../examples/perf-budget.mjs';
 import { verifyEventHashChain, type LedgerNote } from '../packages/core/src/index.js';
 import {
   CODE_SCHEMA_VERSION,
@@ -443,7 +444,7 @@ describe('2. Symlink-Loop, Multi-Hop Escape & Directory-Symlink Swap Rollback Ma
       expect(res.insideRepo, `circular symlink target ${target} must have insideRepo: false`).toBe(false);
     }
     const loopElapsedMs = performance.now() - t0;
-    expect(loopElapsedMs, `circular symlink resolution took ${loopElapsedMs.toFixed(2)}ms`).toBeLessThan(500);
+    expect(loopElapsedMs, `circular symlink resolution took ${loopElapsedMs.toFixed(2)}ms`).toBeLessThan(machineBudget(500));
 
     // (b) Multi-hop symlink escape: link -> /outside/nested (both absolute and relative symlink targets)
     symlinkSync(outsideNested, join(repoRoot, 'link'));
@@ -584,8 +585,8 @@ describe('3. stripDiffLines Adversarial Regex, Division Operator, Multi-Line Blo
     });
     const wallMs = performance.now() - t0;
 
-    expect(wallMs, `100KB adversarial diff wall time=${wallMs.toFixed(2)}ms`).toBeLessThan(350);
-    expect(report.durationMs, `report.durationMs=${report.durationMs}`).toBeLessThan(350);
+    expect(wallMs, `100KB adversarial diff wall time=${wallMs.toFixed(2)}ms`).toBeLessThan(evalPerfBudget(350));
+    expect(report.durationMs, `report.durationMs=${report.durationMs}`).toBeLessThan(evalPerfBudget(350));
     expect(report.ok).toBe(false);
     expect(report.findings).toEqual([
       expect.objectContaining({

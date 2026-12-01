@@ -41,6 +41,7 @@
  * Run with: node examples/run-mega-diff-rename-linearity-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -1035,8 +1036,8 @@ async function main() {
     assert.equal(anyFinding.line, 99990, `as any must be at line 99990, got ${anyFinding.line}`);
     assert.equal(catchFinding.line, 99992, `EMPTY_CATCH must be at line 99992, got ${catchFinding.line}`);
     assert.equal(dgMega.findings.length, 2, 'Exactly the 2 slop findings (no false positives across 50k lines)');
-    assert.ok(dgMega.durationMs < 3000, `runDiffGuard must catch both in < 3s, got ${dgMega.durationMs}ms`);
-    assert.ok(guardWallMs < 3000, `runDiffGuard wall time must be < 3s, got ${guardWallMs.toFixed(1)}ms`);
+    assert.ok(dgMega.durationMs < perfBudget(3000), `runDiffGuard must catch both in < 3s, got ${dgMega.durationMs}ms`);
+    assert.ok(guardWallMs < perfBudget(3000), `runDiffGuard wall time must be < 3s, got ${guardWallMs.toFixed(1)}ms`);
 
     // O(N) linearity proof: synthesize 10k / 25k / 50k-line diffs from the same mega content.
     const synthDiff = (changedCount) => {
@@ -1054,7 +1055,7 @@ async function main() {
       const t = performance.now();
       const rep = runDiffGuard({ repoRoot: repo, changedPaths: [MEGA_REL], diffText: d });
       lin[label] = { lines: d.split('\n').length, ms: performance.now() - t, reportMs: rep.durationMs };
-      assert.ok(rep.durationMs < 3000, `linearity probe ${label} must be < 3s`);
+      assert.ok(rep.durationMs < perfBudget(3000), `linearity probe ${label} must be < 3s`);
     }
     const ratio = lin['50k'].ms / Math.max(1, lin['10k'].ms);
     assert.ok(ratio < 20, `O(N) linearity: 50k/10k time ratio must be bounded, got ${ratio.toFixed(2)}`);
@@ -1070,7 +1071,7 @@ async function main() {
     assert.ok(cliMega.stdout.includes('diff-guard: FAIL'));
     assert.ok(cliMega.stdout.includes('UNJUSTIFIED_TYPE_SUPPRESSION') && cliMega.stdout.includes('EMPTY_CATCH'));
     assert.ok(cliMega.stdout.includes('analyzers: PASS'), `tsc must pass on valid-TS slop:\n${cliMega.stdout}`);
-    assert.ok(cliMegaMs < 30_000, `CLI mega-diff budget exceeded: ${cliMegaMs}ms`);
+    assert.ok(cliMegaMs < perfBudget(30_000), `CLI mega-diff budget exceeded: ${cliMegaMs}ms`);
     console.log(`CLI mega-budget: dirty check exit=1 | diff-guard=FAIL(2) | analyzers=PASS(tsc) | wall=${(cliMegaMs).toFixed(1)}ms < 30000ms`);
 
     // Revert the mega-file; working tree clean again.
@@ -1161,7 +1162,7 @@ async function main() {
     const decPack = decodeDiffBytes(packBuf);
     const decPackMs = performance.now() - decT0;
     assert.equal(decPack, null, 'FALSE-POSITIVE WATCH: 20MB binary pack must NOT be misclassified as UTF-16');
-    assert.ok(decPackMs < 500, `decodeDiffBytes NUL-skip must be < 500ms, got ${decPackMs.toFixed(1)}ms`);
+    assert.ok(decPackMs < perfBudget(500), `decodeDiffBytes NUL-skip must be < 500ms, got ${decPackMs.toFixed(1)}ms`);
     const decV1 = decodeDiffBytes(segV1);
     assert.equal(decV1, null, 'Raw 20MB binary segment must NUL-skip to null');
     console.log(`decodeDiffBytes: pack20MB=null(binary) in ${decPackMs.toFixed(1)}ms < 500ms | segV1=null | UTF16-FP=NONE`);
@@ -1175,7 +1176,7 @@ async function main() {
     const dgBinMs = performance.now() - dgBinT0;
     assert.equal(dgBin.ok, true, 'Binary patch must produce no diff-guard findings');
     assert.equal(dgBin.findings.length, 0);
-    assert.ok(dgBinMs < 1500, `runDiffGuard on binary patch must be < 1500ms, got ${dgBinMs.toFixed(1)}ms`);
+    assert.ok(dgBinMs < perfBudget(1500), `runDiffGuard on binary patch must be < 1500ms, got ${dgBinMs.toFixed(1)}ms`);
     console.log(`git diff --binary: GIT binary patch | runDiffGuard=PASS(0 findings) in ${dgBinMs.toFixed(1)}ms`);
 
     // 3d. Untracked 20MB .pack + sub-2MB NUL binary: buildHostGitDiff / CLI skip without crash/hang.
@@ -1188,7 +1189,7 @@ async function main() {
     const hostDiffBinMs = performance.now() - hostDiffT0;
     assert.ok(!hostDiffBin.includes('untracked_delta.pack'), '20MB untracked .pack must be skipped (size cap)');
     assert.ok(!hostDiffBin.includes('nul_probe.bin'), 'Sub-2MB NUL binary must be NUL-skipped');
-    assert.ok(hostDiffBinMs < 5000, `buildHostGitDiff with binary probes must not hang, got ${hostDiffBinMs.toFixed(1)}ms`);
+    assert.ok(hostDiffBinMs < perfBudget(5000), `buildHostGitDiff with binary probes must not hang, got ${hostDiffBinMs.toFixed(1)}ms`);
     console.log(`Untracked skip : 20MB .pack skipped(size) + 1MB NUL binary skipped(NUL) | buildHostGitDiff=${hostDiffBinMs.toFixed(1)}ms (no crash/hang)`);
 
     // 3e. UTF-16 positive control: a small untracked UTF-16 slop file IS decoded and caught
@@ -1205,7 +1206,7 @@ async function main() {
     const cliBinT0 = performance.now();
     const cliBin = runCompiledCli(['check'], repo, dshHome);
     const cliBinMs = Math.round(performance.now() - cliBinT0);
-    assert.ok(cliBinMs < 30_000, `CLI check with binary probes must stay in budget, got ${cliBinMs}ms`);
+    assert.ok(cliBinMs < perfBudget(30_000), `CLI check with binary probes must stay in budget, got ${cliBinMs}ms`);
     // The binary segment is dirty (v2) but binary -> no diff-guard findings; UTF-16 slop IS caught.
     assert.equal(cliBin.status, 1, 'CLI check must FAIL on the untracked UTF-16 slop');
     assert.ok(cliBin.stdout.includes('UNJUSTIFIED_TYPE_SUPPRESSION'));

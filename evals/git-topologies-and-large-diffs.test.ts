@@ -481,7 +481,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
     const elapsedMs = performance.now() - t0;
 
     expect(elapsedMs).toBeLessThan(evalPerfBudget(350));
-    expect(report.durationMs).toBeLessThan(350);
+    expect(report.durationMs).toBeLessThan(evalPerfBudget(350));
     expect(report.ok).toBe(false);
     expect(report.findings).toHaveLength(1);
     expect(report.findings[0]).toMatchObject({
@@ -639,8 +639,7 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
       // Read-only status must not have removed .git/index.lock
       expect(existsSync(indexLockPath)).toBe(true);
 
-      // F-10：ownerless .git/index.lock 不再按年龄清除（失败关闭）；显式移除后再做崩溃恢复
-      rmSync(indexLockPath, { force: true });
+      // W100：只读 status 不清锁；无主锁按 mtime 年龄分级——这把锁已过期（120s），崩溃恢复应清掉它。
       const recoveryPlan = await recoverCrashNonDestructively({
         repoRoot: repoDir,
         runId,
@@ -649,7 +648,8 @@ describe('Real-World Git Topologies & Large-Diff Stress Scenarios', () => {
         managedPaths: ['src/service.mjs'],
         preRunWipPaths: ['src/wip.mjs'],
       });
-      expect(recoveryPlan.clearedLocks).toEqual([]);
+      expect(recoveryPlan.clearedLocks).toEqual(['.git/index.lock']);
+      expect(existsSync(indexLockPath)).toBe(false);
       expect(recoveryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-cold-t3-01\/[0-9]+(?:-[0-9]+)?$/);
       expect(gitSync(repoDir, ['rev-parse', 'HEAD'])).toBe(headSha);
       expect(gitSync(repoDir, ['show', `${recoveryPlan.crashRef!}:src/service.mjs`])).toContain(

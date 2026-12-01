@@ -786,7 +786,9 @@ try {
 
   const medianMs = median(benchSamplesMs);
   const maxMs = Math.max(...benchSamplesMs);
-  assert.ok(medianMs < 350, `Expected O(dirty) median < 350ms on 1,200 files, got ${medianMs.toFixed(1)}ms`);
+  // Real git cat-file/status + filesystem work: scale with the host (base 350ms stays the local ceiling).
+  const dirtyBudgetMs = perfBudget(350);
+  assert.ok(medianMs < dirtyBudgetMs, `Expected O(dirty) median < ${dirtyBudgetMs}ms on 1,200 files, got ${medianMs.toFixed(1)}ms`);
   assert.equal(readFileSync(join(repoRoot, 'legacy/tests/regression.test.mjs'), 'utf8'), regressionTestCode);
   assert.equal(readFileSync(join(repoRoot, wipDocPath), 'utf8'), wipDocContent);
   assert.equal(readFileSync(join(repoRoot, wipNotePath), 'utf8'), wipNoteContent);
@@ -795,7 +797,7 @@ try {
     `Scale verified : files=${trackedFiles.length} | commits=${commitCount} | godFile=${godPath} (60 LOC) | sharedDb=${mainExtDb.repoHash}`,
   );
   console.log(
-    `O(dirty) bench : median=${medianMs.toFixed(1)}ms (< 350ms) | max=${maxMs.toFixed(1)}ms | samples=[${benchSamplesMs.map((n) => `${n.toFixed(1)}ms`).join(', ')}]`,
+    `O(dirty) bench : median=${medianMs.toFixed(1)}ms (< 350ms base, ${dirtyBudgetMs}ms budget) | max=${maxMs.toFixed(1)}ms | samples=[${benchSamplesMs.map((n) => `${n.toFixed(1)}ms`).join(', ')}]`,
   );
   console.log(
     `Human WIP safe : tracked(${wipDocPath})=preserved | untracked(${wipNotePath})=preserved`,

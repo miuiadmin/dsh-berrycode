@@ -429,7 +429,7 @@ describe('2. Live-PID vs Dead-PID Atomic Lease Takeover & Stale .git/index.lock 
     expect(expiredTakeover.leaseExpiresAt).toBe(nowMs + 30_000);
 
     // -------------------------------------------------------------------------
-    // Part B: ownerless .git/index.lock always preserved (fresh OR expired); dead-PID locks cleared
+    // Part B: Fresh ownerless .git/index.lock preserved vs expired lock cleared
     // -------------------------------------------------------------------------
     const indexLockPath = join(repoRoot, '.git', 'index.lock');
     const livePidLockPath = join(repoRoot, '.git', 'packed-refs.lock');
@@ -499,22 +499,15 @@ describe('2. Live-PID vs Dead-PID Atomic Lease Takeover & Stale .git/index.lock 
       },
     });
 
-    // Wave 97 契约：**无主**（0 字节 / 无 pid）的锁永不按年龄清除——年龄不能证明持有者已死；
-    // 只有携带「已死 PID」的锁才会被回收。此处 ownerless 锁过期后仍须保留，恢复失败关闭（degraded），绝不删除受管文件。
-    expect(expiredPlan.clearedLocks).toEqual([]);
+    // W97-F10：ownerless 锁按年龄分级——fresh/30s 保留（上文两条），超龄即清理；空锁不探 PID。
+    expect(expiredPlan.clearedLocks).toEqual(['.git/index.lock']);
     expect(probeAfterExpiry).toEqual([]);
-    expect(existsSync(indexLockPath)).toBe(true);
-    expect(expiredPlan.degraded).toBe(true);
-    expect(expiredPlan.restoredPaths).toEqual([]);
-    expect(readFileSync(join(repoRoot, 'src/service.ts'), 'utf8')).toBe('export const rev = 999; // crashed edit\n');
-    rmSync(indexLockPath, { force: true });
-    const retryPlan = await recoverCrashNonDestructively({
-      repoRoot, runId: 'run-expired-lock-clear-2', state: 'EXECUTING', activeUnitId: 'U-1',
-      managedPaths: ['src/service.ts'], preRunWipPaths: ['src/wip.ts'],
-    });
-    expect(retryPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-expired-lock-clear-2\/[0-9]+(?:-[0-9]+)?$/);
-    expect(retryPlan.restoredPaths).toEqual(['src/service.ts']);
-    expect(retryPlan.preservedWipPaths).toEqual(['src/wip.ts']);
+    expect(existsSync(indexLockPath)).toBe(false);
+    expect(expiredPlan.degraded).toBeUndefined();
+    // 锁清理后恢复不再失败关闭：托管脏路径按 HEAD 还原，人类 WIP 原样保留。
+    expect(expiredPlan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-expired-lock-clear\/\d+(?:-\d+)?$/);
+    expect(expiredPlan.restoredPaths).toEqual(['src/service.ts']);
+    expect(expiredPlan.preservedWipPaths).toEqual(['src/wip.ts']);
     expect(readFileSync(join(repoRoot, 'src/service.ts'), 'utf8')).toBe('export const rev = 1;\n');
     expect(readFileSync(join(repoRoot, 'src/wip.ts'), 'utf8')).toBe('export const draft = 42; // human wip\n');
     expect(gitSync(repoRoot, ['rev-parse', 'HEAD'])).toBe(headSha);
@@ -637,7 +630,7 @@ describe('3. Adversarial Filenames in recoverCrashNonDestructively', () => {
     expect(plan.restoredPaths).not.toContain('escape-parent/outside-secret.txt');
 
     // D) Crash snapshot captured dirty adversarial files prior to restoration (zero option injection on git add)
-    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-adv-filenames\/[0-9]+(?:-[0-9]+)?$/);
+    expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-adv-filenames\/\d+(?:-\d+)?$/);
     expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:-leading-dash.txt`])).toBe('crashed-dirty-leading-dash');
     expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:--double-dash.txt`])).toBe('crashed-dirty-double-dash');
     expect(gitSync(repoRoot, ['show', `${plan.crashRef!}:space name.txt`])).toBe('crashed-dirty-space-name');

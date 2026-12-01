@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
+import { perfBudget as evalPerfBudget } from '../examples/perf-budget.mjs';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -101,13 +102,13 @@ describe('examples/run-mega-diff-rename-linearity-demo.mjs Large-Project Demo #6
       expect(megaDiffLines).toBeGreaterThanOrEqual(50_000);
       const guardMs = Number(/CAUGHT\(2\) in ([\d.]+)ms/.exec(out)?.[1]);
       expect(Number.isFinite(guardMs)).toBe(true);
-      expect(guardMs).toBeLessThan(3000);
+      expect(guardMs).toBeLessThan(evalPerfBudget(3000));
       const linRatio = Number(/ratio50k\/10k=([\d.]+)/.exec(out)?.[1]);
       expect(Number.isFinite(linRatio)).toBe(true);
       expect(linRatio).toBeLessThan(20);
       const cliMegaMs = Number(/CLI mega-budget:.*wall=([\d.]+)ms/.exec(out)?.[1]);
       expect(Number.isFinite(cliMegaMs)).toBe(true);
-      expect(cliMegaMs).toBeLessThan(30_000);
+      expect(cliMegaMs).toBeLessThan(evalPerfBudget(30_000));
 
       // Stage 2: all 500 R050 renames tracked to the NEW non-security paths; chain-end evasion caught.
       expect(out).toContain('renameFrom=500 | similarity50=500 | SECURITY_GUARD_REGRESSION=500');
@@ -116,7 +117,7 @@ describe('examples/run-mega-diff-rename-linearity-demo.mjs Large-Project Demo #6
       // Stage 3: 20MB pack NUL-skipped to null in < 500ms, no UTF-16 false positive.
       const decMs = Number(/pack20MB=null\(binary\) in ([\d.]+)ms/.exec(out)?.[1]);
       expect(Number.isFinite(decMs)).toBe(true);
-      expect(decMs).toBeLessThan(500);
+      expect(decMs).toBeLessThan(evalPerfBudget(500));
       expect(out).toContain('UTF16-FP=NONE');
 
       // No real bugs exposed: every torture check characterized correct behavior.
@@ -128,7 +129,7 @@ describe('examples/run-mega-diff-rename-linearity-demo.mjs Large-Project Demo #6
 
       const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
       expect(Number.isFinite(elapsedSec)).toBe(true);
-      expect(elapsedSec).toBeLessThan(175);
+      expect(elapsedSec).toBeLessThan(evalPerfBudget(175));
 
       const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
       const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();

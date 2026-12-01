@@ -28,7 +28,7 @@ describe('examples/run-distributed-microservices-demo.mjs Large-Project Demo #14
       const elapsedMs = performance.now() - t0;
 
       expect(res.status, `Demo stderr:\n${res.stderr}\nDemo stdout:\n${res.stdout}`).toBe(0);
-      expect(elapsedMs, `Expected demo runtime < 20000ms, got ${Math.round(elapsedMs)}ms`).toBeLessThan(20_000);
+      expect(elapsedMs, `Expected demo runtime < 20000ms, got ${Math.round(elapsedMs)}ms`).toBeLessThan(harnessBudget(20_000));
 
       const out = res.stdout;
       for (const marker of [

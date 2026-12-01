@@ -14,7 +14,6 @@ import { computeTestClosureHashes, runOracleInPlace } from './judge-runner.js';
 import { runNativeAnalyzers } from './native-analyzers.js';
 import { runSqliteMigrations, SchemaVersionTooNewError } from './sqlite-migrations.js';
 import { SqliteStateStore } from './sqlite-store.js';
-
 export interface SelftestLegResult { readonly leg: number; readonly name: string; readonly ok: boolean; readonly durationMs: number; readonly detail: string; }
 export interface SelftestReport { readonly ok: boolean; readonly passed: number; readonly total: 12; readonly durationMs: number; readonly legs: readonly SelftestLegResult[]; }
 export interface AssessmentVerificationResult { readonly verdict: AssessVerdict; readonly overridden: boolean; readonly blockingGaps: readonly string[]; }
@@ -24,7 +23,6 @@ export interface SelftestOptions {
   readonly runOracleInPlaceFn?: typeof runOracleInPlace | undefined; readonly runNativeAnalyzersFn?: typeof runNativeAnalyzers | undefined; readonly verifyAssessmentHook?: VerifyAssessmentHook | undefined;
   readonly exportCuriaHook?: ((repoRoot: string) => Promise<readonly string[]> | readonly string[]) | undefined; readonly checkDocsScriptPath?: string | undefined;
 }
-
 const NODE_BIN = process.execPath, roundMs = (ms: number): number => Math.round(ms * 100) / 100;
 function assert(cond: unknown, msg: string): asserts cond { if (!cond) throw new Error(msg); }
 function writeFiles(root: string, files: Readonly<Record<string, string>>): void { for (const [rel, content] of Object.entries(files)) { const abs = join(root, rel); mkdirSync(dirname(abs), { recursive: true }); writeFileSync(abs, content, 'utf8'); } }
@@ -231,7 +229,6 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
       assert(report.ok && report.analyzersRun.includes('curia-docs') && report.findings.length === 0, `check-docs --strict failed: ${report.findings.map((f) => f.message).join('; ')}`);
       return `curia-docs --strict passed (${exported.length} files)`;
     }));
-
     const passed = legs.filter((l) => l.ok).length;
     return { ok: passed === 12, passed, total: 12, durationMs: roundMs(performance.now() - started), legs };
   } finally { rmSync(root, { recursive: true, force: true }); }

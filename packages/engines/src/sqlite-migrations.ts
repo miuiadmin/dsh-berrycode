@@ -31,7 +31,6 @@ export class SchemaVersionTooNewError extends Error {
   constructor(diskVersion: number, codeVersion: number) { super(`SQLite schema version ${diskVersion} is newer than supported version ${codeVersion}`); this.diskVersion = diskVersion; this.codeVersion = codeVersion; }
 }
 export const BUILTIN_MIGRATIONS: readonly SchemaMigration[] = [{ toVersion: 1, description: 'Initial v1.2.0 schema (6 core tables + ledger_notes FTS5)', up: (db) => db.exec(SCHEMA_V1_SQL) }];
-
 let backupCounter = 0;
 function readUserVersion(db: DatabaseSync): number {
   const row = db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined;
@@ -41,7 +40,6 @@ function assertForeignKeysClean(db: DatabaseSync, version: number): void {
   const v = db.prepare('PRAGMA foreign_key_check').all() as readonly Record<string, unknown>[];
   if (v.length > 0) throw new Error(`PRAGMA foreign_key_check failed at schema v${version}: ${v.map((r) => `${String(r.table)}#${String(r.rowid)}->${String(r.parent)}`).join(', ')}`);
 }
-
 function createAndPruneBackup(dbPath: string, fromVersion: number, maxBackups: number): string {
   const dir = dirname(dbPath), base = basename(dbPath), stamp = `${String(Date.now()).padStart(15, '0')}-${String(++backupCounter).padStart(4, '0')}`;
   const backupPath = join(dir, `${base}.${stamp}.v${fromVersion}.bak`);
@@ -50,7 +48,6 @@ function createAndPruneBackup(dbPath: string, fromVersion: number, maxBackups: n
   for (const oldFile of backups.slice(0, Math.max(0, backups.length - Math.max(0, maxBackups)))) unlinkSync(join(dir, oldFile));
   return backupPath;
 }
-
 function resolvePending(diskVersion: number, targetVersion: number, custom?: readonly SchemaMigration[]): readonly SchemaMigration[] {
   const byVersion = new Map<number, SchemaMigration>(BUILTIN_MIGRATIONS.map((m) => [m.toVersion, m])), seen = new Set<number>();
   for (const m of custom ?? []) {
@@ -63,9 +60,7 @@ function resolvePending(diskVersion: number, targetVersion: number, custom?: rea
   if (pending.at(-1)?.toVersion !== targetVersion) throw new Error(`No migration path from v${diskVersion} to v${targetVersion}`);
   return pending;
 }
-
 function safeRollback(db: DatabaseSync): void { try { db.exec('ROLLBACK;'); } catch (err) { if (!(err instanceof Error) || !err.message.includes('no transaction is active')) throw err; } }
-
 export function runSqliteMigrations(db: DatabaseSync, options?: RunSqliteMigrationsOptions): MigrationReport {
   const targetVersion = options?.targetVersion ?? CODE_SCHEMA_VERSION, maxBackups = options?.maxBackups ?? 3, dbPath = options?.dbPath;
   db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');

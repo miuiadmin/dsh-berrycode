@@ -46,13 +46,8 @@ export function pauseRunInStore(state: BerrycodeRuntimeState, store: SqliteState
   try {
     store.runInShortTx((tx) => {
       const run = tx.getRun(runId);
-      // W99：`reason === 'CONTROL_PLANE_TAMPERED'` 时绝不能因为「当前状态是 IDLE」就跳过——攻击者伪造的
-      // IDLE+completed 正是要修复的形态（否则伪造完成会原地保留，用户看到 run 已结束）。
-      if (!run || (run.state === 'IDLE' && reason !== 'CONTROL_PLANE_TAMPERED') || (run.state === 'PAUSED' && reason !== 'CONTROL_PLANE_TAMPERED')) return;
+      if (!run || run.state === 'IDLE' || (run.state === 'PAUSED' && reason !== 'CONTROL_PLANE_TAMPERED')) return;
       if (run.state === 'PAUSED') { alreadyPaused = true; return; }
-      // W99：伪造的 IDLE 行不在任何合法 FSM 起点上（`IDLE` 只接受 `start_run`），迁移必然 INVALID_TRANSITION；
-      // 此时按"控制面已被篡改"直接落库为 PAUSED，否则攻击者伪造的文件结束态会原地保留。
-      if (run.state === 'IDLE') { tx.updateRunState(runId, 'PAUSED', null); tx.appendEvent(runId, 'transition', JSON.stringify({ from: 'IDLE', to: 'PAUSED', reason, pauseReason: reason, forgedStateRepaired: true, ...meta })); transitioned = true; return; }
       const ev: RunEvent = run.state === 'SCOPING' ? { type: 'pause_scoping', reason } : run.state === 'VERIFYING' ? { type: 'breaker_or_redline', reason } : { type: 'pause_or_stop', reason };
       const tr = transitionRun(buildRunSnapshot(run, tx.listRequirements(runId), tx.listUnits(runId), tx.listOracles(runId), { invariantEvidence: { attestationOk: false } }), ev);
       if (!tr.ok) return;
@@ -63,9 +58,10 @@ export function pauseRunInStore(state: BerrycodeRuntimeState, store: SqliteState
   } catch (err) {
     if (!bestEffort && !(err instanceof ControlPlaneTamperedError) && (err as { code?: unknown } | null)?.code !== 'CONTROL_PLANE_TAMPERED') return false;
     if (reason === 'CONTROL_PLANE_TAMPERED') state.pauseReasons.set(runId, reason);
-    // W99：兜底直写必须能修复「被伪造为 IDLE 的活跃行」——原先的 `AND state!='IDLE'` 让伪造完成原地保留。
-    // 非 TAMPER 的兜底仍只作用于活跃行（不把已自然结束的 run 翻成 PAUSED）。
-    if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); const sql = reason === 'CONTROL_PLANE_TAMPERED' ? "UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=?" : "UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=? AND state!='IDLE'"; const changes = Number(db.prepare(sql).run(Date.now(), runId).changes); if (changes === 0) return false; } catch { return false; } finally { db?.close(); } state.pauseReasons.set(runId, reason); return true; }
+    // CONTROL_PLANE_TAMPERED 是已证实的篡改（哨兵失配/事务异常）：库里被伪造成 IDLE 也必须落 PAUSED 才是 fail-closed；
+    // 其他迟到的暂停请求仍不得覆写已关闭（IDLE）run 的终态（W97 F9/F12）。
+    const closedGuard = reason === 'CONTROL_PLANE_TAMPERED' ? '' : " AND state!='IDLE'";
+    if (store.dbPath && store.dbPath !== ':memory:') { let db: DatabaseSync | undefined; try { db = new DatabaseSync(store.dbPath); const changes = Number(db.prepare(`UPDATE runs SET state='PAUSED',outcome=NULL,updated_at=? WHERE run_id=?${closedGuard}`).run(Date.now(), runId).changes); if (changes === 0) return false; } catch { return false; } finally { db?.close(); } state.pauseReasons.set(runId, reason); return true; }
     return false;
   }
   if (transitioned || alreadyPaused) state.pauseReasons.set(runId, reason);
@@ -113,7 +109,6 @@ export class BerrycodeRuntimeState {
     while (!seen.has(cur)) { seen.add(cur); if (stopAtActive && this.sessionToRun.has(cur)) return cur; const p = this.childToRootSession.get(cur); if (!p || p === cur) break; cur = p; }
     return cur;
   }
-
   /** Run 完结/取消/中止后清除会话锁存并回收该 Run 的无引用瞬态表项。 */
   clearSessionRun(sessionId: string): boolean {
     const existing = this.sessionToRun.get(sessionId); if (!existing) return false;
@@ -138,12 +133,10 @@ export class BerrycodeRuntimeState {
   getLatchedTools(sessionId: string): readonly string[] { return this.sessionToRun.get(sessionId)?.latchedTools ?? EMPTY_TOOLS; }
   /** 沿子代理会话链向上溯源至根会话（cycle-safe）。 */
   resolveRootSession(sessionId: string): string { return this.#walkRoot(sessionId, false); }
-
   /** 关闭并清空所有已打开的仓外 SQLite 句柄。 */
   disposeAllStores(): void { for (const s of new Set(this.stores.values())) { try { s.close(); } catch { /* closed */ } } this.stores.clear(); }
 }
 function registerById<T extends { readonly id: string }>(map: Map<string, T>, ext: T): () => void { map.set(ext.id, ext); return () => { if (map.get(ext.id) === ext) map.delete(ext.id); }; }
-
 /** Cordis `provide = ['berrycode']` 服务实现。 */
 export class BerrycodeServiceImpl implements BerrycodeService {
   readonly #state: BerrycodeRuntimeState;

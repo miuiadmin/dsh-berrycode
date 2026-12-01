@@ -2,7 +2,7 @@
  * Wave 88 regression suite: W88-01/02 Git control-plane fixes + four exposed-bug fixes
  * (stash-pop AUTO_MERGE gate, unborn-orphan CLI check, smudge-aware atomic restore,
  * untracked UTF-16 / mojibake diff-guard coverage) + demos #61/#62/#63 wiring parity
- * + core LOC hard redline 7,500.
+ * + core LOC hard cap enforced by the shared CORE_LOC_CEIL.
  *
  * Verdicts recorded per task contract:
  * - W88-01 (P0: genuine-merge gate trusts fs.existsSync of MERGE_HEAD/CHERRY_PICK_HEAD/
@@ -41,6 +41,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { CORE_LOC_CEIL, countCoreLoc, describeLocBudget } from './helpers/loc-budget.js';
 import { GitWorkspaceEngine, decodeDiffBytes, listDirtyPaths, runDiffGuard, verifyGitControlPlane } from '../packages/engines/src/index.js';
 import { buildHostGitDiff } from '../packages/dsh-host/src/tools.js';
 import { runCli } from '../packages/cli/src/bin.js';
@@ -220,7 +221,7 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
     expect(dgMoji.findings.length).toBe(2);
   }, Math.round(harnessBudget(60000)));
 
-  it('W88-5 demos #61/#62/#63 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
+  it('W88-5 demos #61/#62/#63 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:stash', 'examples/run-stash-orphan-amend-demo.mjs', 'evals/stash-orphan-amend-demo.test.ts'],
@@ -251,17 +252,8 @@ describe('Wave 88 Audit Fixes & Demos #61-#63 Regression Suite', () => {
     expect(examplesReadme).toContain('| 62 | [run-attributes-filters-encoding-demo.mjs]');
     expect(examplesReadme).toContain('| 63 | [run-planetary-health-network-90k-scale-demo.mjs]');
 
-    // HARD CAP: wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts + dsh-host/src/bridges/*.ts <= 7,450.
-    const capDirs = ['core/src', 'engines/src', 'dsh-host/src', 'dsh-host/src/bridges', 'client/src', 'cli/src'];
-    let totalCoreLoc = 0;
-    for (const dir of capDirs) {
-      const abs = join(REPO_ROOT, 'packages', dir);
-      for (const entry of readdirSync(abs, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
-        const text = readFileSync(join(abs, entry.name), 'utf8');
-        totalCoreLoc += text.length === 0 ? 0 : text.replace(/\r?\n$/, '').split(/\r?\n/).length;
-      }
-    }
-    expect(totalCoreLoc, `Core LOC (${totalCoreLoc}) exceeded wave88 hard redline 7,500`).toBeLessThanOrEqual(7500);
+    // HARD CAP: total physical LOC across the canonical package/src dirs (see evals/helpers/loc-budget.ts).
+    const loc = countCoreLoc();
+    expect(loc.total, describeLocBudget(loc.total, CORE_LOC_CEIL)).toBeLessThanOrEqual(CORE_LOC_CEIL);
   });
 });

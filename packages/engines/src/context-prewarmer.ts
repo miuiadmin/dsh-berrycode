@@ -7,7 +7,6 @@ import * as path from 'node:path';
 import { capsuleBytes, normalizePosixPath, sha256Hex, truncateUtf8, type ContextPrewarmerPort, type LedgerNote, type PrewarmContextPack, type PrewarmInput } from '@berrycode/core';
 import { execHardenedGit } from './git-workspace.js';
 import type { SqliteStateStore } from './sqlite-store.js';
-
 export const REUSE_CATALOG_MAX_BYTES = 1200;
 export const PREWARM_PACK_MAX_BYTES = 2200;
 export interface ContextPrewarmerOptions { readonly store: SqliteStateStore; readonly workspaceRoot: string; }
@@ -42,7 +41,6 @@ const EXPORT_RULES: readonly (readonly [RegExp, (m: RegExpExecArray) => ExportEn
   [/^class\s+([A-Za-z]\w*)(?:\s*\(([^)\n]*)\))?\s*:/, (m) => ({ name: m[1]!, sig: `class ${m[1]}${m[2] ? `(${cleanWs(m[2])})` : ''}` })],
   [/^func\s+(?:(\([^)\n]+\))\s+)?([A-Z]\w*)(?:\s*(\([^)\n]*\))(?:\s*([^{\n]+))?)?/, (m) => ({ name: m[2]!, sig: `func ${m[1] ? `${cleanWs(m[1])} ` : ''}${m[2]}${m[3] ?? '(...)'}${m[4] ? ` ${cleanWs(m[4])}` : ''}` })],
 ];
-
 function extractExportEntries(fileContent: string): readonly ExportEntry[] {
   const seen = new Set<string>(), out: ExportEntry[] = []; let inBlock = false;
   for (const line of fileContent.replace(/^\uFEFF/, '').split(/\r?\n/)) {
@@ -57,10 +55,8 @@ function extractExportEntries(fileContent: string): readonly ExportEntry[] {
       break;
     }
   } return out; }
-
 /** 轻量正则提取 TS/JS/Python/Go 公开导出签名，零 AST 膨胀。 */
 export function extractPublicExports(fileContent: string): readonly string[] { return extractExportEntries(fileContent).map((e) => e.sig); }
-
 function resolveCuriaEndpoint(root: string, startAbs: string): { readonly abs: string; readonly type: string; readonly version: string | null } | null {
   const realRoot = realRootOf(root), seen = new Set<string>(); let cur = startAbs;
   for (let hop = 0; hop < 16; hop += 1) {
@@ -77,7 +73,6 @@ function resolveCuriaEndpoint(root: string, startAbs: string): { readonly abs: s
     const sup = f.get('superseded-by'), target = sup ? (/\[[^\]]*\]\(([^)]+)\)/.exec(sup)?.[1] ?? sup).split('#')[0]?.trim() ?? '' : ''; if (!target) return null;
     cur = fs.existsSync(path.resolve(path.dirname(abs), target)) ? path.resolve(path.dirname(abs), target) : path.resolve(realRoot, target);
   } return null; }
-
 /** 扫描 docs/*.md 与 .agents/plans/<mod>/design.md，解析 Curia 头块并沿 Superseded-by 链定位现行文档。 */
 export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): readonly string[] {
   const root = realRootOf(repoRoot), active = new Map<string, string>();
@@ -96,11 +91,9 @@ export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): r
   }
   return [...active.values()];
 }
-
 export class ContextPrewarmerEngine implements ContextPrewarmerPort {
   readonly #store: SqliteStateStore; readonly #workspaceRoot: string;
   constructor(options: ContextPrewarmerOptions) { this.#store = options.store; this.#workspaceRoot = options.workspaceRoot; }
-
   recordGreenExports(repoRoot: string, changedPaths: readonly string[]): readonly string[] {
     const root = realRootOf(repoRoot), recorded: string[] = [];
     for (const raw of changedPaths) {
@@ -113,12 +106,10 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
     }
     return recorded;
   }
-
   compileSliceReuseCatalog(_runId: string): string {
     const rows = this.#store.listLedgerNotes(this.#workspaceRoot, 'shared_primitive').filter((n) => n.status === 'active').sort((a, b) => a.scopePath.localeCompare(b.scopePath) || a.title.localeCompare(b.title) || a.noteId.localeCompare(b.noteId));
     return fitLines(rows.map((r) => `${r.scopePath}: ${cleanWs(r.title)} — ${cleanWs(r.summary)}`), REUSE_CATALOG_MAX_BYTES);
   }
-
   async buildSubagentPack(input: PrewarmInput): Promise<PrewarmContextPack> {
     const root = realRootOf(input.repoRoot), budget = Math.max(0, Math.min(input.maxBytes ?? PREWARM_PACK_MAX_BYTES, PREWARM_PACK_MAX_BYTES));
     const relTargets = [...new Set(input.targetPaths.map((p) => toRepoRel(root, p)).filter((p): p is string => p !== null && !/(?:^|\/)(?:dist|node_modules|\.git)\//i.test(p)))];

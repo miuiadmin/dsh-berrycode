@@ -164,7 +164,6 @@ function normalizeAuditReport(raw: Record<string, unknown>): NormalizedAuditRepo
     ...(Array.isArray(raw.planMandatedDefects) ? { planMandatedDefects: raw.planMandatedDefects.map(String) } : {}), ...(remediationTasks ? { remediationTasks } : {}),
   };
 }
-
 function pauseRun(store: SqliteStateStore, state: BerrycodeRuntimeState, run: RunRecord, reqs: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], reason: PauseReason, nextRounds: number, maxRounds: number, duplicateGap: boolean, extra: Record<string, unknown> = {}): void {
   const ev: RunEvent | null = run.state === 'VERIFYING' ? { type: 'breaker_or_redline', reason } : run.state === 'EXECUTING' ? { type: 'pause_or_stop', reason } : run.state === 'SCOPING' ? { type: 'pause_scoping', reason } : null;
   state.pauseReasons.set(run.runId, reason);
@@ -196,7 +195,6 @@ export async function runHostPreflightWorkflow(ctx: DshContext, deps: WorkflowGa
   deps.state.preflightReceipts.set(input.runId, { runId: input.runId, workflowId: exec.workflowId, blockingQuestionCount: blockingQuestions.length, blockingQuestionIds, autoResolvedDecisions: report.autoResolvedDecisions, completedAt: (deps.now ?? Date.now)() });
   return { ok: true, workflowId: exec.workflowId, mode: exec.mode, report, codebaseSummary: report.codebaseSummary, blockingQuestions, agentsStarted: exec.agentsStarted };
 }
-
 /** 分层检查点路由 + 宿主直调进度评估 Workflow + 四重物理证明（P1–P4）+ 跨轮返工熔断。 */
 export async function runHostAssessmentWorkflow(ctx: DshContext, deps: WorkflowGateDeps, input: AssessmentWorkflowInput): Promise<AssessGateOutcome> {
   const fail = (mode: WorkflowExecMode, escalated: boolean, workflowId: string, errorCode: BerryErrorCode, detail: string, envelope?: AttestationEnvelope): AssessGateOutcome => ({ ok: false, checkpoint: input.checkpoint, mode, escalated, workflowId, verdict: 'REMEDIATION_REQUIRED', errorCode, detail, ...(envelope ? { envelope } : {}) });

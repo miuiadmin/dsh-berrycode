@@ -40,6 +40,7 @@
  * Run with: node examples/run-bundle-partial-clone-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { perfBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
@@ -1216,7 +1217,9 @@ async function main() {
       }
       for (const [rel, orig] of originals) writeFileSync(join(repoRoot, rel), orig, 'utf8');
       const med = Number(median(samples).toFixed(2));
-      assert.ok(med < 5000, `Expected O(dirty) median < 5000ms, got ${med}ms`);
+      // Real git status/cat-file work over the partial-clone checkout: scale with the host.
+      const dirtyBudgetMs = perfBudget(5000);
+      assert.ok(med < dirtyBudgetMs, `Expected O(dirty) median < ${dirtyBudgetMs}ms, got ${med}ms`);
       assert.equal(gitSyncRaw(repoRoot, ['status', '--porcelain']).trim(), '', 'Repo must be clean after O(dirty) benchmark');
       return med;
     };

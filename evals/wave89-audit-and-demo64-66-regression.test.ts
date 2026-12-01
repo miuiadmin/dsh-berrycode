@@ -1,6 +1,6 @@
 /**
  * Wave 89 regression suite: W89-F1/F2/F3 audit fixes + EXPOSED-2 worktree-move re-key fix
- * + upstream exposed-bug characterization + demos #64/#65/#66 wiring parity + core LOC hard redline 7,500.
+ * + upstream exposed-bug characterization + demos #64/#65/#66 wiring parity + core LOC hard cap enforced by the shared CORE_LOC_CEIL.
  *
  * Verdicts recorded per task contract:
  * - W89-F1 (P1: W88-01 raw-hashed MERGE_HEAD/CHERRY_PICK_HEAD/REVERT_HEAD/AUTO_MERGE +
@@ -55,6 +55,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { machineBudget as evalMachineBudget } from '../examples/perf-budget.mjs';
+import { CORE_LOC_CEIL, countCoreLoc, describeLocBudget } from './helpers/loc-budget.js';
 import { GitWorkspaceEngine, listDirtyPaths, resolveExternalDbPath, runDiffGuard, SqliteStateStore, unbornStagedDiff, verifyGitControlPlane } from '../packages/engines/src/index.js';
 import { buildHostGitDiff } from '../packages/dsh-host/src/tools.js';
 import { runCli } from '../packages/cli/src/bin.js';
@@ -188,7 +190,7 @@ describe('Wave 89 Audit Fixes & Demos #64-#66 Regression Suite', () => {
     const cp = await verifyGitControlPlane(repo);
     const ms = performance.now() - t0;
     expect(cp.ok, cp.ok ? '' : cp.detail).toBe(true);
-    expect(ms).toBeLessThan(2_000);
+    expect(ms).toBeLessThan(evalMachineBudget(2_000));
     writeFileSync(join(repo, '.git', 'config.l8'), '[core]\n\thooksPath = /tmp/evil\n');
     const d2 = await verifyGitControlPlane(repo);
     expect(d2.ok).toBe(true);
@@ -220,7 +222,7 @@ describe('Wave 89 Audit Fixes & Demos #64-#66 Regression Suite', () => {
     writeFileSync(join(repo2, '.git', 'config'), top);
     const t0 = performance.now();
     const r2 = await verifyGitControlPlane(repo2);
-    expect(performance.now() - t0).toBeLessThan(5_000);
+    expect(performance.now() - t0).toBeLessThan(evalMachineBudget(5_000));
     expect(r2.ok).toBe(false);
     expect(r2.ok ? '' : r2.detail).toContain('include walk truncated');
 
@@ -260,7 +262,7 @@ describe('Wave 89 Audit Fixes & Demos #64-#66 Regression Suite', () => {
     const t0 = performance.now();
     const cp = await verifyGitControlPlane(repo2);
     expect(cp.ok, cp.ok ? '' : cp.detail).toBe(true);
-    expect(performance.now() - t0).toBeLessThan(5_000);
+    expect(performance.now() - t0).toBeLessThan(evalMachineBudget(5_000));
   }, 30_000);
 
   it('W89-F3a CLI check catches NEWLY-STAGED slop on unborn HEAD (fresh init AND orphan) while pre-existing retained files are NOT re-judged (W88 parity)', async () => {
@@ -396,7 +398,7 @@ describe('Wave 89 Audit Fixes & Demos #64-#66 Regression Suite', () => {
     } finally { store.close(); }
   }, 60_000);
 
-  it('W89-5 demos #64/#65/#66 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
+  it('W89-5 demos #64/#65/#66 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:wtmove', 'examples/run-worktree-move-indexv4-demo.mjs', 'evals/worktree-move-indexv4-demo.test.ts'],
@@ -429,17 +431,8 @@ describe('Wave 89 Audit Fixes & Demos #64-#66 Regression Suite', () => {
     expect(examplesReadme).toContain('| 65 | [run-mega-diff-rename-linearity-demo.mjs]');
     expect(examplesReadme).toContain('| 66 | [run-planetary-space-ground-100k-scale-demo.mjs]');
 
-    // HARD CAP: wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts + dsh-host/src/bridges/*.ts <= 7,450.
-    const capDirs = ['core/src', 'engines/src', 'dsh-host/src', 'dsh-host/src/bridges', 'client/src', 'cli/src'];
-    let totalCoreLoc = 0;
-    for (const dir of capDirs) {
-      const abs = join(REPO_ROOT, 'packages', dir);
-      for (const entry of readdirSync(abs, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
-        const text = readFileSync(join(abs, entry.name), 'utf8');
-        totalCoreLoc += text.length === 0 ? 0 : text.replace(/\r?\n$/, '').split(/\r?\n/).length;
-      }
-    }
-    expect(totalCoreLoc, `Core LOC (${totalCoreLoc}) exceeded wave89 hard redline 7,500`).toBeLessThanOrEqual(7500);
+    // HARD CAP: total physical LOC across the canonical package/src dirs (see evals/helpers/loc-budget.ts).
+    const loc = countCoreLoc();
+    expect(loc.total, describeLocBudget(loc.total, CORE_LOC_CEIL)).toBeLessThanOrEqual(CORE_LOC_CEIL);
   });
 });

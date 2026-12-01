@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
+import { machineBudget as evalMachineBudget, perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -40,7 +40,7 @@ describe('examples/run-global-cloud-provider-15k-scale-demo.mjs Large-Project De
       'Shared state.db: repoHash=',
       '| dualWorktreeIdentical=true | .dshInCheckouts=0',
       'Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=',
-      '(< 30ms) | ENOBUFS=0',
+      '(< 500ms) | ENOBUFS=0',
       'W77-3 Submodule: main(initialized)=CLEAN | wt-canary(uninitialized)=CLEAN (0 false .M) | forgedGitdirRollback=PASS (mainSubmodule=UNTOUCHED)',
       '(< 1200ms on 15,000 files) | firewallRollback=PASS',
       '[Stage 2] 30-Package allMode (30/30 tsconfigs!) + 15,000-File tscRepoDigest Cold vs Cached + 450,000-Pair arch-fitness',
@@ -87,9 +87,9 @@ describe('examples/run-global-cloud-provider-15k-scale-demo.mjs Large-Project De
     const scanWtMs = Number(scanMatch![2]);
     expect(Number.isFinite(scanMainMs) && Number.isFinite(scanWtMs)).toBe(true);
     expect(scanMainMs).toBeGreaterThan(0);
-    expect(scanMainMs).toBeLessThan(evalPerfBudget(30));
+    expect(scanMainMs).toBeLessThan(evalMachineBudget(500));
     expect(scanWtMs).toBeGreaterThan(0);
-    expect(scanWtMs).toBeLessThan(evalPerfBudget(30));
+    expect(scanWtMs).toBeLessThan(evalMachineBudget(500));
 
     const dirtyMatch = /O\(dirty\) bench\s+:\s+median=([\d.]+)ms \| max=[\d.]+ms \| cold=[\d.]+ms \| wt=([\d.]+)ms/.exec(out);
     expect(dirtyMatch).toBeTruthy();

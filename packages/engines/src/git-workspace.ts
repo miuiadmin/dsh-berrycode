@@ -5,26 +5,28 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  evaluateWrite, normalizePosixPath,
-  type BerryErrorCode, type GitControlPlaneCheck, type GitRecoveryPlan, type PostDispatchReconcileInput,
-  type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort,
-} from '@berrycode/core';
+  evaluateWrite, normalizePosixPath, type BerryErrorCode, type GitControlPlaneCheck, type GitRecoveryPlan, type PostDispatchReconcileInput,
+  type PostDispatchReconcileResult, type PreDispatchSnapshot, type WorkspaceGitPort } from '@berrycode/core';
 import { recoverCrashNonDestructively } from './forensics.js';
 import { boundedSet, isPidAlive, OID_RE } from './internal.js';
-
 export interface ExecGitOptions { readonly timeoutMs?: number; readonly maxBuffer?: number; readonly env?: NodeJS.ProcessEnv; readonly indexFile?: string; /** 写入子进程 stdin（批量 `check-attr --stdin` 等），未提供时保持原行为。 */ readonly input?: string; }
 export interface ExecGitResult { readonly stdout: string; readonly stderr: string; readonly exitCode: number; }
 export interface SafePathResolution { readonly resolvedPath: string; readonly insideRepo: boolean; readonly nestedSubmodule: boolean; }
 export interface DirtyPathEntry { readonly path: string; readonly untracked: boolean; readonly status: string; }
-export interface GitWorkspaceOptions { readonly dshHome?: string; readonly homeDir?: string; readonly maxMirrorBytes?: number; }
+export interface GitWorkspaceOptions { readonly dshHome?: string; readonly homeDir?: string; readonly maxMirrorBytes?: number;
+  /** W100：跨进程分发锁争用时允许的有界排队时长（ms，默认 15s；0 = 单次尝试即失败关闭）。 */
+  readonly dispatchLockMaxWaitMs?: number;
+  /** W100：持有者心跳超过该时长未更新即判定为疑似挂死并可回收（ms，默认 5s）。 */
+  readonly dispatchLockStaleMs?: number;
+}
 /** W95：git status 自身失败（如 git 2.54 feature.manyFiles/split-index 的 wt-status BUG）→ 失败关闭而非裸抛；宿主按 `.code` 分类。 */
 export class GitStatusUnavailableError extends Error {
   override readonly name = 'GitStatusUnavailableError'; readonly code: Extract<BerryErrorCode, 'FIREWALL_BLOCKED'> = 'FIREWALL_BLOCKED'; readonly detail: string;
   constructor(detail: string) { super(`git status unavailable: ${detail}`); this.detail = detail; }
 }
-
 interface FileSnap {
   readonly existed: boolean; readonly isFile: boolean; readonly dev: number; readonly ino: number; readonly nlink: number; readonly mtimeMs: number;
   readonly ctimeMs: number; readonly size: number; readonly mode: number; readonly bytes: Buffer | null; readonly sha256: string | null; readonly skippedTooLarge: boolean; readonly linkTarget: string | null;
@@ -35,13 +37,20 @@ interface SnapshotMirror {
   /** P1-6：被 HEAVY_IGNORED_DIRS 剪枝的目录仅存 (dev,ino,mtime,ctime) 指纹——增删/改名会 bump 目录 mtime，无需下钻。 */
   readonly heavyDirs: ReadonlyMap<string, string>;
 }
-
 const DEFAULT_MAX_MIRROR_BYTES = 10 * 1024 * 1024;
-// W90：pre-dispatch HEAD blob 镜像（按仓根，硬预算 8MB）——`.git/index.lock` 被并发写者持有时 `git checkout --` 无法写索引，
-// 回滚必须能免索引地按 blob 原子复原；无镜像时保持既有 checkout 路径不变。
+// W90：pre-dispatch HEAD blob 镜像（按仓根，硬预算 8MB）——`.git/index.lock` 被并发写者持有时 `git checkout --` 无法写索引，回滚必须能免索引地按 blob 原子复原；无镜像时保持既有 checkout 路径不变。
 const HEAD_BLOB_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const HEAD_BLOB_MIRRORS = new Map<string, { readonly headOid: string | null; readonly entries: ReadonlyMap<string, { readonly oid: string; readonly blob: Buffer | null }> }>();
 const MAX_STORED_MIRRORS = 32;
+// 跨进程闸：磁盘锁按 gitDir 唯一，进程级 in-flight 表按锁路径共享（globalThis 以跨 bundle 副本共享），同进程多派发可重入。
+const DISPATCH_LOCKS = ((globalThis as { __berrycodeDispatchLocks?: Map<string, Set<string>> }).__berrycodeDispatchLocks ??= new Map<string, Set<string>>());
+interface DispatchLockOwner { readonly pid: number; readonly at: number; readonly host: string; }
+const readDispatchLockOwner = (lockPath: string): DispatchLockOwner | null => { try { const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: unknown; at?: unknown; host?: unknown }, pid = Number(raw?.pid), at = Number(raw?.at); return Number.isSafeInteger(pid) && pid > 0 ? { pid, at: Number.isFinite(at) && at > 0 ? at : 0, host: typeof raw.host === 'string' ? raw.host : '' } : null; } catch { return null; } };
+const readDispatchLockPid = (lockPath: string): number | null => readDispatchLockOwner(lockPath)?.pid ?? null;
+/** W100：锁持有者机器标识（跨机共享检出不可靠，跨机绝不回收）+ 排队/挂死判定的默认预算。 */
+const HOST_ID = createHash('sha256').update(`${os.hostname()}\0${os.userInfo().username}`).digest('hex').slice(0, 16);
+const DEFAULT_DISPATCH_LOCK_MAX_WAIT_MS = 15_000, DEFAULT_DISPATCH_LOCK_STALE_MS = 5_000;
+const sleep = (ms: number): Promise<void> => new Promise((res) => { setTimeout(res, ms).unref?.(); });
 // W90-perf：单进程 `git cat-file --batch` 流式读取（替代逐文件 spawn，300 文件仓 ~3.3s → ~30ms）；累计 stdout 超预算即杀进程，已完整解析的条目保留。
 const readHeadBlobsBatch = (repoRoot: string, oids: readonly string[], budget: number): Promise<Map<string, Buffer>> => new Promise((res) => {
   const child = spawn('git', [...HARDENED_PREFIX, 'cat-file', '--batch'], { cwd: repoRoot, env: sanitizeChildEnv(), stdio: ['pipe', 'pipe', 'ignore'] });
@@ -119,7 +128,6 @@ const MARKER_DIRS = ['sequencer', 'rebase-merge', 'rebase-apply'] as const;
 function markerBaseline(gitDir: string): Map<string, string> { const m = new Map<string, string>();
   for (const f of MARKER_FILES) { const fp = path.join(gitDir, f); try { if (fs.lstatSync(fp).isFile()) m.set(f, sha256(fs.readFileSync(fp))); } catch { /* absent */ } }
   for (const d of MARKER_DIRS) { try { if (fs.lstatSync(path.join(gitDir, d)).isDirectory()) m.set(d, 'D'); } catch { /* absent */ } } return m; }
-
 /** 白名单导向的子进程环境脱敏，并显式剥离凭据/Git 覆盖/动态链接注入变量。 */
 export function sanitizeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
@@ -129,7 +137,6 @@ export function sanitizeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.P
     clean[k] = k === 'PATH' ? v.split(path.delimiter).filter((d) => d && path.isAbsolute(d)).join(path.delimiter) : v;
   }
   return clean; }
-
 /** 禁 shell 直调加固 Git，对 diff/show/log 家族自动追加 --no-ext-diff --no-textconv。 */
 export function execHardenedGit(repoRoot: string, args: readonly string[], options: ExecGitOptions = {}): Promise<ExecGitResult> {
   let subIdx = -1;
@@ -149,7 +156,6 @@ export function execHardenedGit(repoRoot: string, args: readonly string[], optio
     if (options.input !== undefined) { child.stdin?.on('error', () => undefined); child.stdin?.end(options.input); }
   });
 }
-
 function realpathNearest(target: string, base = '/'): { readonly resolved: string; readonly loop: boolean } {
   let cur = path.isAbsolute(target) ? '/' : base;
   const q = target.split('/').filter(Boolean);
@@ -505,10 +511,13 @@ export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPa
 const toRel = (realRoot: string, raw: string): string => normalizePosixPath(path.relative(realRoot, path.resolve(realRoot, raw)));
 export class GitWorkspaceEngine implements WorkspaceGitPort {
   private readonly homeDir: string; private readonly dshHome: string; private readonly maxMirrorBytes: number;
+  private readonly dispatchLockMaxWaitMs: number; private readonly dispatchLockStaleMs: number;
   private readonly fileCache = new Map<string, FileSnap>(); private readonly mirrors = new Map<string, SnapshotMirror>(); private readonly dispatchLocks = new Map<string, string>();
   constructor(options: GitWorkspaceOptions = {}) {
     this.homeDir = options.homeDir ?? process.env.HOME ?? '/'; this.dshHome = options.dshHome ?? process.env.DSH_HOME ?? path.join(this.homeDir, '.dsh');
     this.maxMirrorBytes = options.maxMirrorBytes ?? DEFAULT_MAX_MIRROR_BYTES;
+    this.dispatchLockMaxWaitMs = Math.max(0, options.dispatchLockMaxWaitMs ?? DEFAULT_DISPATCH_LOCK_MAX_WAIT_MS);
+    this.dispatchLockStaleMs = Math.max(1_000, options.dispatchLockStaleMs ?? DEFAULT_DISPATCH_LOCK_STALE_MS);
   }
   verifyGitControlPlane(repoRoot: string): Promise<GitControlPlaneCheck> { return verifyGitControlPlane(repoRoot); }
   private snapFile(realRoot: string, rel: string, useCache: boolean, hashContent = true): FileSnap {
@@ -535,24 +544,49 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     }
     const mirrorId = randomUUID(), headInfo = inspectGitHead(realRoot);
     scheduleHeadBlobSeed(realRoot, headInfo.ok ? headInfo.headOid : null);
-    const lockPath = this.#acquireDispatchLock(realRoot); this.dispatchLocks.set(mirrorId, lockPath);
+    const lockPath = await this.#acquireDispatchLock(realRoot, mirrorId); this.dispatchLocks.set(mirrorId, lockPath); this.#touchDispatchLock(lockPath);
     boundedSet(this.mirrors, mirrorId, { dirty, protectedStates, indexEntries: preInfo.indexEntries, renames: preInfo.renames, ignoredTruncated, heavyDirs: preInfo.heavyDirs, markers: headInfo.ok ? markerBaseline(headInfo.gitDir) : new Map() }, MAX_STORED_MIRRORS);
     return { repoRoot: realRoot, capturedAt: Date.now(), controlPlaneDigest: cp.digest, dirtyPaths: [...dirty.keys()], protectedPaths: [...protectedStates.keys()], mirrorId };
   }
-  #acquireDispatchLock(realRoot: string): string {
+  /** W100：跨进程分发锁。同进程可重入；跨进程争用改为有界排队——死锁立即回收，同机心跳超时（dispatchLockStaleMs）判定挂死回收，
+   *  跨机/非 JSON 绝不回收；指数退避 20→500ms，累计 dispatchLockMaxWaitMs 仍抢不到才失败关闭。 */
+  async #acquireDispatchLock(realRoot: string, dispatchId: string): Promise<string> {
     const head = inspectGitHead(realRoot); if (!head.ok) throw new Error(`Workspace dispatch lock: ${head.detail}`);
-    const lockPath = path.join(head.gitDir, 'berrycode-dispatch.lock');
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try { fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx', mode: 0o600 }); return lockPath; }
+    const lockPath = path.join(head.gitDir, 'berrycode-dispatch.lock'), held = DISPATCH_LOCKS.get(lockPath);
+    if (held) { if (readDispatchLockPid(lockPath) === process.pid) { held.add(dispatchId); return lockPath; } throw new Error('Workspace dispatch lock ownership lost; refusing capture->reconcile (fail-closed)'); }
+    const deadline = Date.now() + this.dispatchLockMaxWaitMs;
+    let backoff = 20, staleSince: number | null = null;
+    for (;;) {
+      const claim = (): void => { DISPATCH_LOCKS.set(lockPath, new Set([dispatchId])); };
+      try { fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now(), host: HOST_ID }), { flag: 'wx', mode: 0o600 }); claim(); return lockPath; }
       catch {
-        let owner: { readonly pid?: unknown } | null = null; try { owner = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { readonly pid?: unknown }; } catch { /* unreadable -> fail closed */ }
-        const pid = Number(owner?.pid); if (pid > 0 && !isPidAlive(pid)) { fs.rmSync(lockPath, { force: true }); continue; }
-        throw new Error(`Workspace dispatch lock held by live process ${pid || 'unknown'}; refusing concurrent capture->reconcile`);
+        // 读锁失败兜底：无法判定归属一律 fail-closed（readDispatchLockOwner 返回 null）。
+        const owner = readDispatchLockOwner(lockPath);
+        if (owner === null) throw this.#lockHeldError(null, 0);
+        if (owner.pid === process.pid) { claim(); return lockPath; }
+        const now = Date.now(), mine = owner.host === '' || owner.host === HOST_ID, beat = owner.at > 0 ? now - owner.at : 0;
+        if (!isPidAlive(owner.pid)) { this.#reclaimLock(lockPath, owner); continue; }
+        if (!(mine && beat > this.dispatchLockStaleMs)) staleSince = null;
+        else if (now - (staleSince ??= now) > this.dispatchLockStaleMs) { this.#reclaimLock(lockPath, owner); staleSince = null; continue; }
+        if (!this.dispatchLockMaxWaitMs || now >= deadline) throw this.#lockHeldError(owner, this.dispatchLockMaxWaitMs);
+        await sleep(Math.max(1, Math.min(backoff, deadline - now)));
+        backoff = Math.min(backoff * 2, 500);
       }
     }
-    throw new Error('Unable to acquire workspace dispatch lock');
   }
-  #releaseDispatchLock(mirrorId: string): void { const lockPath = this.dispatchLocks.get(mirrorId); if (!lockPath) return; this.dispatchLocks.delete(mirrorId); try { fs.rmSync(lockPath, { force: true }); } catch { /* ignore */ } }
+  /** 只删仍由同一持有者写下的锁（避免误删期间被他人重写的锁）。 */
+  #reclaimLock(lockPath: string, owner: DispatchLockOwner): void {
+    const cur = readDispatchLockOwner(lockPath);
+    if (cur === null || (cur.pid === owner.pid && (cur.at <= 0 || owner.at <= 0 || cur.at === owner.at))) try { fs.rmSync(lockPath, { force: true }); } catch { /* already gone */ }
+  }
+  #lockHeldError(owner: DispatchLockOwner | null, waited: number): Error {
+    if (owner === null) return new Error('Workspace dispatch lock held by unknown owner (fail-closed); refusing concurrent capture->reconcile');
+    const age = owner.at > 0 ? ` lock age ${Date.now() - owner.at}ms` : '', host = owner.host !== '' && owner.host !== HOST_ID ? ' remote host' : '', wait = waited > 0 ? ` waited ${waited}ms` : '';
+    return new Error(`Workspace dispatch lock held by live process ${owner.pid};${age}${host}${wait} refusing concurrent capture->reconcile`);
+  }
+  /** W100：持锁期间续心跳，让等待方区分「真在干活」与「卡死」。 */
+  #touchDispatchLock(lockPath: string): void { try { if (readDispatchLockOwner(lockPath)?.pid === process.pid) fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now(), host: HOST_ID }), { mode: 0o600 }); } catch { /* best-effort */ } }
+  #releaseDispatchLock(mirrorId: string): void { const lockPath = this.dispatchLocks.get(mirrorId); if (!lockPath) return; this.dispatchLocks.delete(mirrorId); const inflight = DISPATCH_LOCKS.get(lockPath); if (!inflight) return; inflight.delete(mirrorId); if (inflight.size > 0) return; DISPATCH_LOCKS.delete(lockPath); if (readDispatchLockPid(lockPath) !== process.pid) return; try { fs.rmSync(lockPath, { force: true }); } catch { /* ignore */ } }
   async reconcilePostDispatch(input: PostDispatchReconcileInput): Promise<PostDispatchReconcileResult> {
     try { return await this.#reconcileLocked(input); } finally { this.#releaseDispatchLock(input.snapshot.mirrorId); }
   }

@@ -1,6 +1,6 @@
 /**
  * Wave 87 regression suite: W87-01..04 Git control-plane fixes + demos #58/#59/#60
- * wiring parity + core LOC hard redline 7,500.
+ * wiring parity + core LOC hard cap enforced by the shared CORE_LOC_CEIL.
  *
  * Verdicts recorded per task contract:
  * - W87-01 (UU fail-closed preservation keyed only on index status -> fabricable via pure
@@ -28,7 +28,11 @@
  * is additionally characterized live in demos #58/#59.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
+import {
+  machineBudget as evalMachineBudget,
+  perfBudget as evalPerfBudget,
+  harnessBudget,
+} from '../examples/perf-budget.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -40,10 +44,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { CORE_LOC_CEIL, countCoreLoc, describeLocBudget } from './helpers/loc-budget.js';
 import {
   GitWorkspaceEngine,
   listDirtyPaths,
@@ -82,6 +87,72 @@ function gitProbe(cwd: string, args: readonly string[]): { status: number; stdou
   const r = spawnSync('git', [...args], { cwd, env: { ...GIT_ID_ENV, LC_ALL: 'C' }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
+
+/**
+ * W87-04 structural probe (same pattern Wave 98 shipped in the planetary demos):
+ * a temporary PATH shim OUTSIDE the repo logs every real `git` invocation, then
+ * execs the real git. The memoization invariant is "warm verify spawns ZERO of the
+ * memoized subcommands" — a spawn COUNTER, not a wall-clock race between samples.
+ */
+const MEMOIZED_GIT_SUBCOMMANDS = new Set(['config', 'show-index', 'verify-pack', 'multi-pack-index', 'commit-graph']);
+const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
+interface GitSpawn {
+  readonly argv: readonly string[];
+  readonly subcommand: string;
+}
+
+function createGitSpawnShim(): { dir: string; logPath: string } {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'berry-w87-git-spawn-shim-')));
+  try {
+    const logPath = join(dir, 'spawn.log');
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    if (!realGit.startsWith('/')) throw new Error(`Expected absolute git binary path for spawn shim, got: ${realGit}`);
+    writeFileSync(logPath, '');
+    writeFileSync(
+      join(dir, 'git'),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> ${shellQuote(logPath)}\nexec ${shellQuote(realGit)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    return { dir, logPath };
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+function readGitSpawnLog(logPath: string): GitSpawn[] {
+  let text: string;
+  try {
+    text = readFileSync(logPath, 'utf8');
+  } catch {
+    return [];
+  }
+  const invocations: GitSpawn[] = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    const argv = line.trim().split(/\s+/);
+    let i = 0;
+    while (i < argv.length) {
+      const token = argv[i]!;
+      if (['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'].includes(token)) {
+        i += 2;
+        continue;
+      }
+      if (token.startsWith('-')) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    invocations.push({ argv, subcommand: argv[i] ?? '' });
+  }
+  return invocations;
+}
+
+const memoizedGitSpawns = (spawns: readonly GitSpawn[]): GitSpawn[] =>
+  spawns.filter((s) => MEMOIZED_GIT_SUBCOMMANDS.has(s.subcommand));
+const describeGitSpawns = (spawns: readonly GitSpawn[]): string => spawns.map((s) => `git ${s.argv.join(' ')}`).join(' | ');
 
 function writeFiles(root: string, files: Record<string, string>): void {
   for (const [rel, body] of Object.entries(files)) {
@@ -279,15 +350,55 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     expect(rec.violationCode).toBe('CONTROL_PLANE_TAMPERED');
   }, Math.round(harnessBudget(60000)));
 
-  it('W87-04 steady-state verifyGitControlPlane is memoized (<20ms warm, no per-call git spawn) on a packed midx+commit-graph repo', async () => {
+  it('W87-04 steady-state verifyGitControlPlane is memoized (warm verify spawns ZERO tracked git, digest stable) on a packed midx+commit-graph repo', async () => {
     const repo = makeTempDir('berry-w87-perf-');
     seedPackedRepo(repo, 40, 5);
     expect(existsSync(join(repo, '.git', 'objects', 'pack', 'multi-pack-index'))).toBe(true);
     expect(existsSync(join(repo, '.git', 'objects', 'info', 'commit-graph'))).toBe(true);
-    const cold = await verifyGitControlPlane(repo);
-    expect(cold.ok).toBe(true);
+
+    // The invariant is W87-04 MEMOIZATION, proven structurally: with a temporary PATH shim
+    // logging every real git invocation, the cold verify must spawn tracked subcommands
+    // (shim self-check) while every warm verify on an unchanged control plane must spawn
+    // ZERO of them. Wall-clock never orders one sample against another; it is only an
+    // absolute health ceiling through the machine-adaptive budget.
+    const shim = createGitSpawnShim();
+    const originalPath = process.env.PATH ?? '';
+    let coldSpawns: GitSpawn[] = [];
+    let warmSpawns: GitSpawn[] = [];
+    let digest = '';
+    try {
+      process.env.PATH = `${shim.dir}${delimiter}${originalPath}`;
+
+      writeFileSync(shim.logPath, '');
+      const cold = await verifyGitControlPlane(repo);
+      coldSpawns = memoizedGitSpawns(readGitSpawnLog(shim.logPath));
+      expect(cold.ok).toBe(true);
+      expect(cold.digest).toMatch(/^[0-9a-f]{64}$/);
+      digest = cold.digest;
+
+      writeFileSync(shim.logPath, '');
+      for (let i = 0; i < 5; i += 1) {
+        const cp = await verifyGitControlPlane(repo);
+        expect(cp.ok).toBe(true);
+        expect(cp.digest).toBe(digest);
+      }
+      warmSpawns = memoizedGitSpawns(readGitSpawnLog(shim.logPath));
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(shim.dir, { recursive: true, force: true });
+    }
+
+    // Shim self-check: a cold call that spawns nothing means the shim was bypassed.
+    expect(coldSpawns.length, 'cold verify must spawn tracked git commands (PATH shim self-check)').toBeGreaterThan(0);
+    expect(
+      warmSpawns,
+      `W87-04 memoization broken: warm verifyGitControlPlane spawned tracked git commands: ${describeGitSpawns(warmSpawns)}`,
+    ).toEqual([]);
+
+    // Absolute health only, measured with the shim removed so it reflects the product and
+    // not shim fork/exec overhead. The ceiling is machine-adaptive so a loaded host cannot
+    // turn this into a latency claim; the zero-spawn assertion above is the W87-04 proof.
     const warm: number[] = [];
-    let digest = cold.digest;
     for (let i = 0; i < 5; i += 1) {
       const t = performance.now();
       const cp = await verifyGitControlPlane(repo);
@@ -297,8 +408,7 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     }
     const sorted = [...warm].sort((a, b) => a - b);
     const median = sorted[2]!;
-    // W99：warm 稳态预算按机器系数换算（本地仍为 20ms 严苛口径）；结构面另有 spawn=0 的证明，见 W98 断言形态门禁。
-    expect(median, `warm verify median ${median.toFixed(2)}ms`).toBeLessThan(evalPerfBudget(20));
+    expect(median, `warm verify median ${median.toFixed(2)}ms`).toBeLessThan(evalMachineBudget(50));
 
     // Legitimate gc rewrite keeps the health verdict OK (memo keyed by file signature, re-verified on change).
     git(repo, ['gc', '--quiet']);
@@ -316,10 +426,10 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     const cp = await verifyGitControlPlane(repo);
     const ms = performance.now() - t0;
     expect(cp.ok).toBe(true);
-    expect(ms).toBeLessThan(5000);
+    expect(ms).toBeLessThan(evalPerfBudget(5000));
   }, Math.round(harnessBudget(30000)));
 
-  it('W87-5 demos #58/#59/#60 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,450 hard cap', () => {
+  it('W87-5 demos #58/#59/#60 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:nestedwt', 'examples/run-nested-worktree-bisect-demo.mjs', 'evals/nested-worktree-bisect-demo.test.ts'],
@@ -350,17 +460,8 @@ describe('Wave 87 Audit Fixes & Demos #58-#60 Regression Suite', () => {
     expect(examplesReadme).toContain('| 59 | [run-casefold-unicode-normalization-demo.mjs]');
     expect(examplesReadme).toContain('| 60 | [run-planetary-energy-grid-80k-scale-demo.mjs]');
 
-    // HARD CAP: wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts + dsh-host/src/bridges/*.ts <= 7,450.
-    const capDirs = ['core/src', 'engines/src', 'dsh-host/src', 'dsh-host/src/bridges', 'client/src', 'cli/src'];
-    let totalCoreLoc = 0;
-    for (const dir of capDirs) {
-      const abs = join(REPO_ROOT, 'packages', dir);
-      for (const entry of readdirSync(abs, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
-        const text = readFileSync(join(abs, entry.name), 'utf8');
-        totalCoreLoc += text.length === 0 ? 0 : text.replace(/\r?\n$/, '').split(/\r?\n/).length;
-      }
-    }
-    expect(totalCoreLoc, `Core LOC (${totalCoreLoc}) exceeded wave87 hard redline 7,500`).toBeLessThanOrEqual(7500);
+    // HARD CAP: total physical LOC across the canonical package/src dirs (see evals/helpers/loc-budget.ts).
+    const loc = countCoreLoc();
+    expect(loc.total, describeLocBudget(loc.total, CORE_LOC_CEIL)).toBeLessThanOrEqual(CORE_LOC_CEIL);
   });
 });

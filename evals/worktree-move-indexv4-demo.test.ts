@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
+import { perfBudget as evalPerfBudget } from '../examples/perf-budget.mjs';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -107,7 +108,7 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(150);
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(150));
 
     const tempMain = /Temp Main repo\s*:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempMoved = /Temp Moved wt\s*:\s+(.+)/.exec(out)?.[1]?.trim();

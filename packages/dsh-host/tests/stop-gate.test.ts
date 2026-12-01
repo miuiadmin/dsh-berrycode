@@ -411,7 +411,7 @@ describe('stop-gate bridge (update_goal pre-execute & agent/turn-stopping)', () 
     expect(inject.mock.calls[0]?.[0]).toContain('[BERRYCODE CONTROL_PLANE_TAMPERED]');
   });
 
-  it('DC-09: durably forces SQLite state=PAUSED (including forged IDLE rows) before injecting PAUSED notice', async () => {
+  it('DC-09: durably forces SQLite state=PAUSED and outcome=NULL via fallback DatabaseSync write before injecting PAUSED notice', async () => {
     const dir = makeTempDir();
     const dbPath = join(dir, 'state.db');
     const state = createState();
@@ -444,8 +444,8 @@ describe('stop-gate bridge (update_goal pre-execute & agent/turn-stopping)', () 
       }
     };
 
-    // W99：伪造的 IDLE+completed 必须被**修复**为 PAUSED——否则伪造完成会原地保留，用户看到 run 已结束。
-    // （原 F-12「IDLE 守卫同样生效」与此目标冲突，按安全目标让位于修复语义。）
+    // W97-F12 只保护「可信的已关闭 run」：被外部伪造为 IDLE 的行是已证实篡改（哨兵失配），
+    // 兜底写必须回写 PAUSED/NULL 才算 fail-closed；普通迟到暂停仍受 IDLE 守卫（见 F9/F12 回归）。
     let rowAtInject: { state: string; outcome: string | null } | undefined;
     const inject = vi.fn(async () => { rowAtInject = readRow(); });
     await host.fireTurnStopping({ id: 'root-dc09', sessionId: 'sess-dc09', inject });

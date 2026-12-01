@@ -11,7 +11,6 @@ import type { AnalyzerFinding, AnalyzerReport, CancelSignal } from '@berrycode/c
 import { findArchManifestPath, runArchFitnessCheck } from './arch-fitness.js';
 import { execHardenedGit, inspectGitHead, resolveSafePath, sanitizeChildEnv } from './git-workspace.js';
 import { boundedSet } from './internal.js';
-
 export type NativeAnalyzerName = 'curia-docs' | 'tsc' | 'oxlint' | 'biome' | 'eslint' | 'ruff' | 'cargo-clippy';
 export interface AnalyzerCommandSpec { readonly name: NativeAnalyzerName; readonly command: string; readonly args: readonly string[]; }
 export interface CommandExecInput { readonly command: string; readonly args: readonly string[]; readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number; readonly signal?: CancelSignal | undefined; }

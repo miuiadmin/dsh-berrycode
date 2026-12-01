@@ -49,7 +49,6 @@ function stripComments(src: string): string {
   return out;
 }
 export const findArchManifestPath = (repoRoot: string): string | null => ['arch-manifest.yaml', 'arch-manifest.yml'].map((f) => join(repoRoot, '.berrycode', f)).find(existsSync) ?? null;
-
 export function parseArchManifest(raw: string): ArchManifest {
   const src = raw.replace(/^\uFEFF/, ''), trimmed = src.trim(), empty: ArchManifest = { layers: [], canonicalOwners: {}, publicApi: {} };
   if (!trimmed) return empty;

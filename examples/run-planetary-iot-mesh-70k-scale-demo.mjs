@@ -60,6 +60,7 @@ const DIRTY_TSC_SERVICES = ['svc-001', 'svc-070', 'svc-140'];
 const REUSE_CATALOG_MAX_BYTES = 1200;
 const RECOVERY_BRIEFING_MAX_BYTES = 1536;
 const FAST_IMPORT_FLUSH_BYTES = 512 * 1024;
+// Nominal (local) scanIndexClean ceiling; only the CI machine factor may widen it (see examples/perf-budget.mjs).
 const SCAN_INDEX_CLEAN_MAX_MS = 180;
 const DIRTY_MEDIAN_MAX_MS = perfBudget(3500);
 
@@ -1200,7 +1201,7 @@ try {
   const sharedDbPath = dbMain.dbPath;
   assert.ok(sharedDbPath.startsWith(dshHome), `Expected shared state.db under DSH_HOME, got ${sharedDbPath}`);
 
-  // 1a. Pure-Node scanIndexClean inside verifyGitControlPlane on 70,000 tracked files (< 180ms, 0 ENOBUFS!)
+  // 1a. Pure-Node scanIndexClean inside verifyGitControlPlane on 70,000 tracked files (< 180ms base, 0 ENOBUFS!)
   const cpMainSamples = [];
   const cpWtSamples = [];
   for (let i = 0; i < 5; i += 1) {
@@ -1219,18 +1220,19 @@ try {
   const cpMainFirstMs = cpMainSamples[0];
   const cpMainMedianMs = median(cpMainSamples);
   const cpWtMedianMs = median(cpWtSamples);
-  if (cpMainFirstMs >= SCAN_INDEX_CLEAN_MAX_MS || cpWtSamples[0] >= SCAN_INDEX_CLEAN_MAX_MS) {
+  const scanIndexCleanBudgetMs = machineBudget(SCAN_INDEX_CLEAN_MAX_MS);
+  if (cpMainFirstMs >= scanIndexCleanBudgetMs || cpWtSamples[0] >= scanIndexCleanBudgetMs) {
     exposedBugs.push(
-      `[PERF] packages/engines/src/git-workspace.ts:136,192 verifyGitControlPlane() first-call reached >= ${SCAN_INDEX_CLEAN_MAX_MS}ms on ${trackedTotal} packed files with midx+commit-graph (mainFirst=${cpMainFirstMs.toFixed(1)}ms, wtFirst=${cpWtSamples[0].toFixed(1)}ms).`,
+      `[PERF] packages/engines/src/git-workspace.ts:136,192 verifyGitControlPlane() first-call reached >= ${scanIndexCleanBudgetMs}ms (base ${SCAN_INDEX_CLEAN_MAX_MS}ms) on ${trackedTotal} packed files with midx+commit-graph (mainFirst=${cpMainFirstMs.toFixed(1)}ms, wtFirst=${cpWtSamples[0].toFixed(1)}ms).`,
     );
   }
   assert.ok(
-    cpMainMedianMs < SCAN_INDEX_CLEAN_MAX_MS,
-    `Expected pure-Node scanIndexClean verifyGitControlPlane < ${SCAN_INDEX_CLEAN_MAX_MS}ms on 70,000 files (main), got median=${cpMainMedianMs.toFixed(1)}ms`,
+    cpMainMedianMs < scanIndexCleanBudgetMs,
+    `Expected pure-Node scanIndexClean verifyGitControlPlane < ${scanIndexCleanBudgetMs}ms on 70,000 files (main), got median=${cpMainMedianMs.toFixed(1)}ms`,
   );
   assert.ok(
-    cpWtMedianMs < SCAN_INDEX_CLEAN_MAX_MS,
-    `Expected pure-Node scanIndexClean verifyGitControlPlane < ${SCAN_INDEX_CLEAN_MAX_MS}ms on 70,000 files (wt-mesh), got median=${cpWtMedianMs.toFixed(1)}ms`,
+    cpWtMedianMs < scanIndexCleanBudgetMs,
+    `Expected pure-Node scanIndexClean verifyGitControlPlane < ${scanIndexCleanBudgetMs}ms on 70,000 files (wt-mesh), got median=${cpWtMedianMs.toFixed(1)}ms`,
   );
 
   // 1b. Clean initial status on BOTH 70k packed worktrees (midx + commit-graph active)
@@ -1319,7 +1321,7 @@ try {
     `Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`,
   );
   console.log(
-    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< 180ms) | ENOBUFS=0`,
+    `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< ${SCAN_INDEX_CLEAN_MAX_MS}ms base, ${scanIndexCleanBudgetMs}ms budget) | ENOBUFS=0`,
   );
   console.log(
     `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms | cold=${coldDirtyMs.toFixed(1)}ms | wt=${wtDirtyMs.toFixed(1)}ms (wtCold=${wtDirtyColdMs.toFixed(1)}ms, < 3500ms on 70,000 packed files) | atomicCatFileRollback=PASS (${rollbackMs.toFixed(1)}ms, leftovers=0)`,

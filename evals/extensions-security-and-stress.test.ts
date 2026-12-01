@@ -7,6 +7,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { machineBudget } from '../examples/perf-budget.mjs';
 import * as cockpitPlugin from '../extensions/dsh-berrycode-cockpit/src/index.js';
 import * as mutatorPlugin from '../extensions/dsh-berrycode-mutator/src/index.js';
 import * as parallelPlugin from '../extensions/dsh-berrycode-parallel/src/index.js';
@@ -142,7 +143,7 @@ describe('dsh-berrycode-mutator security & stress', () => {
       expect(res.ok).toBe(true);
       expect(res.passedCount).toBe(1);
       expect(res.failedCount).toBe(0);
-      expect(elapsed).toBeLessThan(4_000);
+      expect(elapsed).toBeLessThan(machineBudget(4_000));
 
       // Verify neither child nor grandchild survived as an orphan
       expect(existsSync(pidFile)).toBe(true);

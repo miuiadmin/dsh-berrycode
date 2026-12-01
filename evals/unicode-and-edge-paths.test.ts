@@ -458,7 +458,8 @@ describe('Unicode, CJK/spaces, Next.js brackets, dot-prefixed, deep-nested, and 
       });
 
       // Crash snapshot ref exists and preserves dirty CJK, bracketed, deep, binary, and WIP trees
-      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-unicode-crash-01\/\d+$/);
+      // W99：主名是裸数字时间戳，同毫秒碰撞才退避为 `<毫秒>-<pid>`（create-only，防覆盖）。
+      expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/run-unicode-crash-01\/\d+(?:-\d+)?$/);
       expect(plan.clearedLocks).toContain('.git/index.lock');
       expect(existsSync(join(repoRoot, '.git', 'index.lock'))).toBe(false);
 

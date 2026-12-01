@@ -32,6 +32,7 @@ import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { CORE_LOC_CEIL, countCoreLoc, describeLocBudget } from './helpers/loc-budget.js';
 import { execHardenedGit, GitWorkspaceEngine, verifyGitControlPlane } from '../packages/engines/src/index.js';
 import { listBaseCommitFiles } from '../packages/dsh-host/src/bridges/firewall-post-exec.js';
 
@@ -358,7 +359,7 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     expect(cycle20Ms - cycle1Ms).toBeLessThan(evalPerfBudget(1000));
   }, Math.round(harnessBudget(60000)));
 
-  it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the 7,475 hard cap', () => {
+  it('W85-5 demos #52/#53/#54 wiring: root scripts + demo:all (66 steps) + examples/README.md rows/counts + regression files exist, and core LOC stays under the shared CORE_LOC_CEIL ceiling', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     const newDemos = [
       ['demo:gameserver', 'examples/run-multiplayer-game-server-demo.mjs', 'evals/multiplayer-game-server-demo.test.ts'],
@@ -402,17 +403,8 @@ describe('Wave 85 Exposed-Bug Fixes & Demos #52-#54 Regression Suite', () => {
     const readmeDemos = [...new Set([...examplesReadme.matchAll(/\b(?:\.\/)?(run-[a-z0-9-]+\.mjs)\b/g)].map((m) => `examples/${m[1]}`))].sort();
     expect(readmeDemos).toEqual(diskDemos);
 
-    // HARD CAP: wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts + dsh-host/src/bridges/*.ts <= 7,475.
-    const capDirs = ['core/src', 'engines/src', 'dsh-host/src', 'dsh-host/src/bridges', 'client/src', 'cli/src'];
-    let totalCoreLoc = 0;
-    for (const dir of capDirs) {
-      const abs = join(REPO_ROOT, 'packages', dir);
-      for (const entry of readdirSync(abs, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
-        const text = readFileSync(join(abs, entry.name), 'utf8');
-        totalCoreLoc += text.length === 0 ? 0 : text.replace(/\r?\n$/, '').split(/\r?\n/).length;
-      }
-    }
-    expect(totalCoreLoc, `Core LOC (${totalCoreLoc}) exceeded wave85 hard redline 7,500`).toBeLessThanOrEqual(7500);
+    // HARD CAP: total physical LOC across the canonical package/src dirs (see evals/helpers/loc-budget.ts).
+    const loc = countCoreLoc();
+    expect(loc.total, describeLocBudget(loc.total, CORE_LOC_CEIL)).toBeLessThanOrEqual(CORE_LOC_CEIL);
   });
 });

@@ -56,7 +56,7 @@ const hasSymlinkAncestor = (realRoot: string, rel: string): boolean => {
   for (let i = 0, cur = realRoot, parts = rel.split('/'); i < parts.length - 1; i += 1) try { if (fs.lstatSync((cur = path.join(cur, parts[i]!))).isSymbolicLink()) return true; } catch { return false; }
   return false; };
 const parseLsTree = (out: string): [string, string][] => out.split('\0').filter(Boolean).map((r) => { const t = r.indexOf('\t'); return [t > 0 ? (r.slice(0, t).split(' ')[1] ?? '') : '', t > 0 ? r.slice(t + 1) : '']; });
-/** 清理 `.git/*.lock`（及 `.git/refs/**.lock`）中属主 PID 已死或无存活属主的陈旧锁文件。 */
+/** 清理 `.git/*.lock`（及 `.git/refs/**.lock`）的三分契约：带 pid 且属主已死 → 立即清；无主（0 字节 / 无 pid）→ 仅 mtime 年龄 ≥ `STALE_LOCK_AGE_MS` 才清（绝不探 PID 0）；活 PID 与未过龄无主 → 保留。 */
 export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) => boolean): readonly string[] {
   const realRoot = fs.existsSync(repoRoot) ? fs.realpathSync(path.resolve(repoRoot)) : path.resolve(repoRoot);
   const gitDir = resolveGitDir(realRoot);
@@ -69,9 +69,11 @@ export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) 
   for (const full of locks) {
     try {
       const st = fs.lstatSync(full); if (!st.isFile()) continue;
-      const m = st.size > 0 && st.size <= 256 ? /^\s*(?:\{\s*"pid"\s*:\s*(\d+)\s*\}|(?:pid\s*[:=]\s*)?(\d+))\s*$/i.exec(fs.readFileSync(full, 'utf8')) : null; // W99：**无主**锁（0 字节 / 无 pid）永不清除——mtime 不能证明持有者已死，误删会让并发写者失去互斥保护；
-      // 只有携带「已死 PID」的锁才可回收。UI/CLI 侧以 `degraded` 告知用户需人工确认后清锁。
-      const pid = Number(m?.[1] ?? m?.[2]), stale = pid > 0 && !checkPid(pid);
+      const m = st.size > 0 && st.size <= 256 ? /^\s*(?:\{\s*"pid"\s*:\s*(\d+)\s*\}|(?:pid\s*[:=]\s*)?(\d+))\s*$/i.exec(fs.readFileSync(full, 'utf8')) : null;
+      const pid = Number(m?.[1] ?? m?.[2]), ownerless = !(pid > 0);
+      // 三分契约：① 带 pid 且属主已死 → 立即清；② 无主 → 仅 mtime 年龄 ≥ STALE_LOCK_AGE_MS 才清，且绝不探测 PID 0；③ 活 PID / 未过龄无主 → 保留。
+      // Wave 97 起崩溃快照走 GIT_INDEX_FILE 临时索引、不写真实 index，按年龄清理与活 git 竞态的结构性风险已收窄；活跃进程的锁恒新于 60s。
+      const stale = ownerless ? Date.now() - st.mtimeMs >= STALE_LOCK_AGE_MS : !checkPid(pid);
       if (stale) { fs.rmSync(full, { force: true }); cleared.push(normalizePosixPath(path.relative(realRoot, full))); }
     } catch { /* ignore */ }
   }
@@ -118,7 +120,7 @@ export async function recoverCrashNonDestructively(options: CrashRecoveryOptions
       if (OID_RE.test(treeSha)) {
         const commitSha = (await execHardenedGit(realRoot, ['-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local', 'commit-tree', treeSha, ...(headSha ? ['-p', headSha] : []), '-m', `berrycode crash snapshot (${options.runId})`], opts)).stdout.trim();
         // W99：同一毫秒内的并发 crash 快照必须落到不同 ref（Wave 97 的真实修复），且命名契约保持
-        // `<runId>/<毫秒时间戳>`——纯数字时间戳是历史契约与用户可解析的锚点，碰撞退避挪到 `<毫秒>-<序号>`（后缀非纯数字）。
+        // `<runId>/<毫秒时间戳>`——纯数字时间戳是历史契约与用户可解析的锚点，碰撞退避挪到 `<毫秒>-<pid>`（后缀为持锁进程 PID）。
         const refBase = `refs/berrycode/crash/${options.runId.replace(/[^A-Za-z0-9._-]/g, '_')}/${Date.now()}`;
         for (const refName of [refBase, `${refBase}-${process.pid}`]) {
           if (OID_RE.test(commitSha) && (await execHardenedGit(realRoot, ['update-ref', refName, commitSha, '0'.repeat(commitSha.length)], opts)).exitCode === 0) { crashRef = refName; break; }

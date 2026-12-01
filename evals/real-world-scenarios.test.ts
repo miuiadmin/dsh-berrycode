@@ -1059,7 +1059,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     // Simulate real mid-EXECUTING SIGKILL crash artifacts:
     // 1) Dirty managed file
     writeFileSync(join(repoRoot, 'src/billing.ts'), 'export const PARTIAL_CRASH_CORRUPTION = true;\n', 'utf8');
-    // 2) Crashed-process .git/index.lock：带已死 PID（无主锁按契约永不按年龄清除）
+    // 2) Crashed-process .git/index.lock：带已死 PID 立即回收（无主锁则按 60s mtime 年龄门槛清理）
     const indexLockPath = join(repoRoot, '.git', 'index.lock');
     writeFileSync(indexLockPath, 'pid=999999\n', 'utf8');
     const expiredDate = new Date(Date.now() - 5 * 60_000);

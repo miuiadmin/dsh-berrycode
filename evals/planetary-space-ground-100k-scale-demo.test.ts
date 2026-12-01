@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { machineBudget as evalMachineBudget } from '../examples/perf-budget.mjs';
+import { machineBudget as evalMachineBudget, perfBudget as evalPerfBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -135,9 +135,9 @@ describe('examples/run-planetary-space-ground-100k-scale-demo.mjs Large-Project 
     const wtDirtyMs = Number(dirtyMatch![2]);
     expect(Number.isFinite(medianDirtyMs) && Number.isFinite(wtDirtyMs)).toBe(true);
     expect(medianDirtyMs).toBeGreaterThan(0);
-    expect(medianDirtyMs).toBeLessThan(5000);
+    expect(medianDirtyMs).toBeLessThan(evalPerfBudget(5000));
     expect(wtDirtyMs).toBeGreaterThan(0);
-    expect(wtDirtyMs).toBeLessThan(5000);
+    expect(wtDirtyMs).toBeLessThan(evalPerfBudget(5000));
 
     // maxBuffer watch at 20,000,000-pair scale: demo git captures < 64MB, engines ls-tree feed (~9.4MB) < 16MB.
     const bufMatch = /maxBuffer watch: peakGitStdout=(\d+)KB \/ 65536KB \| lsTreeHead=(\d+)KB \/ 16384KB/.exec(out);
@@ -183,7 +183,7 @@ describe('examples/run-planetary-space-ground-100k-scale-demo.mjs Large-Project 
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);
-    expect(elapsedSec).toBeLessThan(535);
+    expect(elapsedSec).toBeLessThan(evalPerfBudget(535));
 
     const tempMain = /Temp Main repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempWt = /Temp Worktree\s+:\s+(.+)/.exec(out)?.[1]?.trim();

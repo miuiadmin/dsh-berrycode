@@ -1226,6 +1226,16 @@ async function main() {
       // 必须立即用一次对账释放，否则后续 capture 会被自身进程判定为"并发写者"而失败关闭。
       await engine.reconcilePostDispatch({ repoRoot: workRoot, snapshot: snapMid, lockedPaths: [], forbiddenGlobs: [], allowedWriteGlobs: ['README.md'] });
       snapMidDirtyCount = snapMid.dirtyPaths.length;
+      // W97-F02: capture holds the workspace dispatch lock until reconcile. This
+      // characterization capture is not a real dispatch, so close the window now;
+      // otherwise every later capture in this live process fails closed as if a
+      // concurrent dispatcher were still active.
+      await engine.reconcilePostDispatch({
+        repoRoot: workRoot,
+        snapshot: snapMid,
+        lockedPaths: [matchingTestRel],
+        forbiddenGlobs: [],
+      });
     } catch (err) {
       snapMidError = String(err?.message ?? err);
     }

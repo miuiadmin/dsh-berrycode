@@ -190,7 +190,7 @@ describe('writeRingLog & readTailRedacted', () => {
 });
 
 describe('clearStaleGitLocks', () => {
-  it('removes dead-PID locks and numeric-PID locks while preserving live-PID and ownerless locks', () => {
+  it('clears dead-PID, numeric-PID and stale ownerless locks while preserving live-PID and fresh ownerless locks', () => {
     const repo = initRepo({ 'src/a.ts': 'export const a = 1;\n' });
     const indexLock = path.join(repo, '.git', 'index.lock');
     const headLock = path.join(repo, '.git', 'HEAD.lock');
@@ -206,15 +206,15 @@ describe('clearStaleGitLocks', () => {
 
     const cleared = clearStaleGitLocks(repo, (pid) => pid === process.pid);
 
-    // W99：无主锁（0 字节、无 pid）永不按年龄清除；带数字 pid 的锁按 PID 存活判定回收。
-    expect(cleared).toEqual(['.git/HEAD.lock', '.git/refs/heads/main.lock']);
-    expect(fs.existsSync(indexLock)).toBe(true);
+    // 统一裁决（W100）：带 pid 的锁按属主存活判定回收；无主锁仅当 mtime 年龄 ≥ 60s 才回收，未过龄保留，且从不探 PID 0。
+    expect(cleared).toEqual(['.git/HEAD.lock', '.git/index.lock', '.git/refs/heads/main.lock']);
+    expect(fs.existsSync(indexLock)).toBe(false);
     expect(fs.existsSync(headLock)).toBe(false);
     expect(fs.existsSync(refLock)).toBe(false);
     expect(fs.existsSync(liveLock)).toBe(true);
   });
 
-  it('preserves a PID-less .git/index.lock forever without calling isPidAlive(0)', () => {
+  it('age-gates a PID-less .git/index.lock at the 60s boundary without calling isPidAlive(0)', () => {
     const repo = initRepo({ 'src/a.ts': 'export const a = 1;\n' });
     const indexLock = path.join(repo, '.git', 'index.lock');
     fs.writeFileSync(indexLock, '', 'utf8');
@@ -225,18 +225,25 @@ describe('clearStaleGitLocks', () => {
       return false;
     };
 
-    // Fresh millisecond-old PID-less lock must NEVER be deleted (with custom probe or default)
+    // Fresh PID-less lock is always preserved (with custom probe or default).
     expect(clearStaleGitLocks(repo, probe)).toEqual([]);
     expect(clearStaleGitLocks(repo)).toEqual([]);
     expect(seenPids).toEqual([]);
     expect(fs.existsSync(indexLock)).toBe(true);
 
-    // W99 契约：无主锁**永不清除**（不论多老）——age 无法证明持有者已死；也从不调用 probe(0)。
-    const expiredSec = Date.now() / 1000 - 120;
-    fs.utimesSync(indexLock, expiredSec, expiredSec);
+    // 30s < STALE_LOCK_AGE_MS (60s): still preserved, and probe(0) is never called.
+    const underAgeSec = Date.now() / 1000 - 30;
+    fs.utimesSync(indexLock, underAgeSec, underAgeSec);
     expect(clearStaleGitLocks(repo, probe)).toEqual([]);
     expect(seenPids).toEqual([]);
     expect(fs.existsSync(indexLock)).toBe(true);
+
+    // 120s > STALE_LOCK_AGE_MS: the ownerless lock is reclaimed by age alone, still without probing PID 0.
+    const expiredSec = Date.now() / 1000 - 120;
+    fs.utimesSync(indexLock, expiredSec, expiredSec);
+    expect(clearStaleGitLocks(repo, probe)).toEqual(['.git/index.lock']);
+    expect(seenPids).toEqual([]);
+    expect(fs.existsSync(indexLock)).toBe(false);
   });
 });
 

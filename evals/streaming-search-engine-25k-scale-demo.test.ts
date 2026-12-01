@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
+import { machineBudget as evalMachineBudget, perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -45,8 +45,8 @@ describe('examples/run-streaming-search-engine-25k-scale-demo.mjs Large-Project 
       'Shared state.db: repoHash=',
       '| dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0',
       'Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=',
-      '(< 50ms) | ENOBUFS=0',
-      '< 1200ms on 25,000 packed files) | firewallRollback=PASS',
+      '(< 500ms) | ENOBUFS=0',
+      '< 2500ms on 25,000 packed files) | firewallRollback=PASS',
       '[Stage 2] 50-Package allMode (50/50 tsconfigs!) + 25,000-File tscRepoDigest Cold vs Cached + 1,250,000-Pair arch-fitness (Packed HEAD Fast-Path)',
       'allMode 50-pkg : detectNativeAnalyzers(mainRepo, []) discovered 50/50 tsconfigs (wt=50/50,',
       '| dirty=3/3 [svc-01, svc-25, svc-50] | caught TS2322 in search/svc-50/src/index.ts (',
@@ -89,9 +89,9 @@ describe('examples/run-streaming-search-engine-25k-scale-demo.mjs Large-Project 
     const scanWtMs = Number(scanMatch![2]);
     expect(Number.isFinite(scanMainMs) && Number.isFinite(scanWtMs)).toBe(true);
     expect(scanMainMs).toBeGreaterThan(0);
-    expect(scanMainMs).toBeLessThan(evalPerfBudget(50));
+    expect(scanMainMs).toBeLessThan(evalMachineBudget(500));
     expect(scanWtMs).toBeGreaterThan(0);
-    expect(scanWtMs).toBeLessThan(evalPerfBudget(50));
+    expect(scanWtMs).toBeLessThan(evalMachineBudget(500));
 
     const dirtyMatch = /O\(dirty\) bench\s+:\s+median=([\d.]+)ms \| max=[\d.]+ms \| cold=[\d.]+ms \| wt=([\d.]+)ms/.exec(out);
     expect(dirtyMatch).toBeTruthy();

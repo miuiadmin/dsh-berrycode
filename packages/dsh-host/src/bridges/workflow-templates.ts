@@ -5,7 +5,6 @@ export interface PreflightAutoDecision { readonly topic: string; readonly decisi
 export interface BlockingQuestionOption { readonly label: string; readonly description: string; }
 export interface BlockingQuestion { readonly id: string; readonly header: string; readonly question: string; readonly multi_select: boolean; readonly options: readonly BlockingQuestionOption[]; }
 export interface PreflightReport { readonly codebaseSummary: string; readonly candidateRequirements: readonly PreflightCandidateReq[]; readonly autoResolvedDecisions: readonly PreflightAutoDecision[]; readonly blockingQuestions: readonly BlockingQuestion[]; }
-
 export const PREFLIGHT_WORKFLOW_META = Object.freeze({ name: 'ultracode-preflight-discovery', description: 'Host-owned 3-way read-only preflight discovery + single-shot clarification synthesizer.' });
 export const PREFLIGHT_WORKFLOW_SCRIPT = `
 phase('preflight-discovery'); const fence = '<<<BERRY_UNTRUSTED_DATA>>>'; const clean = (v) => String(v || '').replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f]/g, ''); const obj = fence + '\\n' + clean(args.objective) + '\\n' + fence, root = clean(args.workspaceRoot);
@@ -19,7 +18,6 @@ const schema = { type: 'object', additionalProperties: false, required: ['codeba
 const result = await agent('STRICT READ-ONLY preflight-synthesizer. NEVER call bash, write, edit, or todo_write — do not inspect files again, synthesize directly from the 3 discovery inputs below and return via structured_output. Return <=8 deduplicated blockingQuestions (return blockingQuestions: [] when the objective already specifies all contracts with no genuine ambiguity).\\nCodebase: ' + JSON.stringify(codebase) + '\\nRequirements: ' + JSON.stringify(decomposed) + '\\nTriage: ' + JSON.stringify(triaged), { label: 'preflight-synthesizer', phase: 'preflight-synthesis', schema });
 return result;
 `.trim();
-
 export const ASSESSMENT_WORKFLOW_META = Object.freeze({ name: 'ultracode-progress-assessment', description: 'Host-owned 2-way orthogonal read-only progress, evidence, and architecture auditor.' });
 export const ASSESSMENT_WORKFLOW_SCRIPT = `
 phase('orthogonal-audit'); const fence = '<<<BERRY_UNTRUSTED_DATA>>>'; const payload = JSON.stringify({ checkpoint: args.checkpoint, epoch: args.workspaceTreeEpoch, remediationRound: args.remediationRound || 0, pendingSketchSlices: args.pendingSketchSlices || [], requirements: args.requirements || [], oracles: args.oracles || [], units: args.units || [], reuseCatalog: args.reuseCatalog || '' }).replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f]/g, '');

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
+import { machineBudget as evalMachineBudget, perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -101,7 +101,7 @@ describe('examples/run-aerospace-avionics-cert-demo.mjs Large-Project Demo #35 (
 
     const t0MedianMs = Number(/T0\(median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(t0MedianMs)).toBe(true);
-    expect(t0MedianMs).toBeLessThan(1.0);
+    expect(t0MedianMs).toBeLessThan(evalMachineBudget(1.0));
 
     const t2CapBytes = Number(/T2 Deep-Track\s+:\s+capsule=(\d+)B/.exec(out)?.[1]);
     const t3CapBytes = Number(/T3 UltraCode\s+:.*capsule=(\d+)B/.exec(out)?.[1]);

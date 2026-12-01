@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
+import { machineBudget as evalMachineBudget, perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -47,7 +47,8 @@ describe('examples/run-planetary-energy-grid-80k-scale-demo.mjs Large-Project De
       'Shared state.db: repoHash=',
       '| dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0',
       'Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=',
-      '(< 200ms) | ENOBUFS=0',
+      'ms base, ',
+      'ms budget) | ENOBUFS=0',
       '< 4000ms on 80,000 packed files) | atomicCatFileRollback=PASS (',
       ', leftovers=0)',
       '[Stage 2] 160-Package allMode (160/160 tsconfigs!) + 80,000-File tscRepoDigest Cold vs Cached + 12,800,000-Pair arch-fitness (Packed HEAD Fast-Path)',
@@ -95,9 +96,9 @@ describe('examples/run-planetary-energy-grid-80k-scale-demo.mjs Large-Project De
     const scanWtMs = Number(scanMatch![2]);
     expect(Number.isFinite(scanMainMs) && Number.isFinite(scanWtMs)).toBe(true);
     expect(scanMainMs).toBeGreaterThan(0);
-    expect(scanMainMs).toBeLessThan(evalPerfBudget(200));
+    expect(scanMainMs).toBeLessThan(evalMachineBudget(200));
     expect(scanWtMs).toBeGreaterThan(0);
-    expect(scanWtMs).toBeLessThan(evalPerfBudget(200));
+    expect(scanWtMs).toBeLessThan(evalMachineBudget(200));
 
     const dirtyMatch = /O\(dirty\) bench\s+:\s+median=([\d.]+)ms \| max=[\d.]+ms \| cold=[\d.]+ms \| wt=([\d.]+)ms/.exec(out);
     expect(dirtyMatch).toBeTruthy();

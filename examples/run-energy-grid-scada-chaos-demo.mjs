@@ -1504,7 +1504,7 @@ async function main() {
     assert.equal(orphanReceipt.errorCode, 'ORACLE_FAILED');
     assert.equal(orphanReceipt.failureCategory, 'ENV_INFRA');
     assert.ok(orphanReceipt.summary.includes('Timed out'), `Expected Timed out summary, got: ${orphanReceipt.summary}`);
-    assert.ok(orphanReceipt.durationMs < 8000, `Expected prompt -pgid kill within timeout, took ${orphanReceipt.durationMs}ms`);
+    assert.ok(orphanReceipt.durationMs < perfBudget(8000), `Expected prompt -pgid kill within timeout, took ${orphanReceipt.durationMs}ms`);
 
     const workerPid = Number(readFileSync(join(orphanProbeDir, 'worker.pid'), 'utf8').trim());
     const grandchildPid = Number(readFileSync(join(orphanProbeDir, 'grandchild.pid'), 'utf8').trim());

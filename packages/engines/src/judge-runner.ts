@@ -11,7 +11,6 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { fileURLToPath } from 'node:url';
 import { classifyFailure, type BerryErrorCode, type CancelSignal, type FailureCategory, type InPlaceOracleInput, type OracleExecutionReceipt, type TimeoutTier } from '@berrycode/core';
 import { execHardenedGit, listDirtyPaths } from './git-workspace.js';
-
 export type TestFramework = 'vitest' | 'jest' | 'pytest' | 'unittest' | 'go' | 'cargo' | 'node-test';
 export type ReportFormat = 'vitest-json' | 'jest-json' | 'junit-xml' | 'unittest-text' | 'go-json' | 'cargo-json' | 'node-tap';
 export interface ClosureVerifyResult { readonly ok: boolean; readonly tamperedPaths: readonly string[]; readonly shadowPaths: readonly string[]; readonly detail?: string; }

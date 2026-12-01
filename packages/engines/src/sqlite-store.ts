@@ -50,12 +50,10 @@ const mapOracleRow = (r: Row): OracleRecord => ({ oracleId: String(r.oracle_id),
 const mapNoteRow = (r: Row): LedgerNote => ({ noteId: String(r.note_id), kind: String(r.kind) as LedgerNoteKind, scopePath: String(r.scope_path), title: String(r.title), summary: String(r.summary), ceiling: optStr(r.ceiling), dueAt: optNum(r.due_at), maxFileLoc: optNum(r.max_file_loc), upgradePlan: optStr(r.upgrade_plan), status: String(r.status) as LedgerNote['status'] });
 export class SqliteStateStore implements StateStorePort {
   readonly dbPath: string; readonly #db: DatabaseSync; readonly #isPidAlive: (pid: number) => boolean; readonly #now: () => number; readonly #readOnly: boolean; readonly #workspaces: Set<string>; readonly #owners = new Map<string, string>(); #sentinel: SentinelTriple; #inTx = false;
-
   private constructor(db: DatabaseSync, dbPath: string, isPidAlive: (pid: number) => boolean, now: () => number, readOnly = false, workspaceRoot?: string) {
     this.#db = db; this.dbPath = dbPath; this.#isPidAlive = isPidAlive; this.#now = now; this.#readOnly = readOnly;
     this.#workspaces = new Set(workspaceRoot ? this.#expandWs(workspaceRoot) : []); this.#sentinel = this.#captureSentinel();
   }
-
   static open(options: SqliteStateStoreOptions): SqliteStateStore {
     let dbPath = options.dbPath, dir: string | null = null;
     if (!dbPath) {
@@ -150,7 +148,6 @@ export class SqliteStateStore implements StateStorePort {
       throw err;
     } finally { this.#inTx = false; }
   }
-
   getActiveRun(workspaceRoot: string): RunRecord | null {
     if (!this.#inTx) this.verifyBeforeWrite();
     const ks = this.#expandWs(workspaceRoot), row = this.#db.prepare(`SELECT * FROM runs WHERE workspace_root IN (${ks.map(() => '?').join(',')}) AND state!='IDLE' ORDER BY updated_at DESC LIMIT 1`).get(...ks) as Row | undefined; return row ? mapRunRow(row) : null;
@@ -213,7 +210,6 @@ export class SqliteStateStore implements StateStorePort {
   }
   acquireRunLease(runId: string, sessionId: string, pid: number, leaseMs: number, isPidAlive?: (pid: number) => boolean): RunRecord { return this.#claimLease(runId, sessionId, pid, leaseMs, true, false, isPidAlive); }
   takeoverRunLease(runId: string, sessionId: string, pid: number, leaseMs: number, isPidAlive?: (pid: number) => boolean): RunRecord { return this.#claimLease(runId, sessionId, pid, leaseMs, false, true, isPidAlive); }
-
   reconcileAmendment(input: AmendmentReconcileInput): AmendmentReconcileResult {
     return this.runInShortTx((tx) => {
       this.#touchLease(input.runId);
@@ -242,7 +238,6 @@ export class SqliteStateStore implements StateStorePort {
       return { objectiveRevision, retiredReqIds, retiredUnitIds, retiredOracleIds, deletedDepIndexCount };
     });
   }
-
   invalidateOraclesByPaths(runId: string, changedPaths: readonly string[]): readonly string[] {
     const uniquePaths = [...new Set(changedPaths.filter((p) => p.length > 0))];
     if (uniquePaths.length === 0) return [];
@@ -256,7 +251,6 @@ export class SqliteStateStore implements StateStorePort {
       return ids;
     });
   }
-
   searchLedgerNotes(query: string, scopePath?: string, limitBytes = 2048, workspaceRoot?: string): readonly LedgerNote[] {
     if (!this.#inTx) this.verifyBeforeWrite();
     const safeQuery = limitBytes > 0 ? sanitizeFtsQuery(query) : null;
@@ -275,7 +269,6 @@ export class SqliteStateStore implements StateStorePort {
     }
     return out;
   }
-
   upsertRequirements(runId: string, reqs: readonly UpsertRequirementInput[]): void { this.runInShortTx(() => { this.#touchLease(runId); const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('requirements', 'req_id', REQ_COLS, ['run_id', 'created_at'], 'requirements.run_id=excluded.run_id')); for (const r of reqs) if (Number(s.run(r.reqId, runId, r.kind, r.statement, r.revisionIntroduced, JSON.stringify(r.forbiddenGlobs ?? []), r.status, r.supersededBy ?? null, now).changes) === 0) throw new Error(`Requirement ${r.reqId} belongs to another run`); }); }
   upsertUnits(runId: string, units: readonly UpsertUnitInput[]): void { this.runInShortTx(() => { this.#touchLease(runId); const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('work_units', 'unit_id', UNIT_COLS, ['run_id'], 'work_units.run_id=excluded.run_id')); for (const u of units) if (Number(s.run(u.unitId, runId, u.parentId, u.kind, u.seq, u.wave, u.isSketch ? 1 : 0, u.title, u.scopeSummary ?? '', JSON.stringify(u.reqIds), JSON.stringify(u.dependsOn), JSON.stringify(u.allowedWriteGlobs), u.revisionBound ?? 1, u.retryRung, u.lastFailureSig ?? null, u.lastBlockingCount ?? null, u.status, u.commitSha, now).changes) === 0) throw new Error(`Work unit ${u.unitId} belongs to another run`); }); }
   upsertOracles(runId: string, oracles: readonly UpsertOracleInput[]): void { this.runInShortTx(() => { this.#touchLease(runId); const now = this.#now(); const s = this.#db.prepare(buildUpsertSql('oracles', 'oracle_id', ORACLE_COLS, ['run_id'], 'oracles.run_id=excluded.run_id')); for (const o of oracles) if (Number(s.run(o.oracleId, runId, JSON.stringify(o.reqIds), o.kind, JSON.stringify(o.argv), JSON.stringify(o.lockedTestPaths ?? []), JSON.stringify(o.lockedClosureHashes ?? {}), o.timeoutTier ?? 'fast_30s', o.redReceiptSha ?? null, o.cwd ?? null, o.proofStatus, o.v8DiffCoverage ?? null, o.dirtyEpoch, o.provenEpoch, o.lastExitCode, o.lastSummary ?? null, now).changes) === 0) throw new Error(`Oracle ${o.oracleId} belongs to another run`); }); }

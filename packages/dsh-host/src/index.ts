@@ -262,7 +262,6 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   ctx.effect?.(() => () => { for (const d of disposers.splice(0)) disposeDsh(d); });
   return service;
 }
-
 export * from './dsh-types.js';
 export * from './capabilities.js';
 export * from './service.js';

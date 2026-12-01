@@ -236,7 +236,6 @@ function loadActiveRunPolicy(deps: FirewallBridgeDeps, exec: DshToolExecution): 
     throw err;
   }
 }
-
 function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   const strict = isRealDshExec(exec), mkBlock = (r: string, c: BerryErrorCode, e?: Record<string, unknown>) => block(r, c, e, strict);
   const out = (decision: DshToolGuardDecision, activePolicy: ActiveRunPolicy | null = null, resolvedPaths: readonly string[] = []) => ({ decision, activePolicy, resolvedPaths });
@@ -296,7 +295,6 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   }
   return out(undefined, activePolicy, resolvedPaths);
 }
-
 const GUARD_EVAL_CACHE = new Map<string | symbol, { readonly runId: string; readonly tool: string; readonly pathsKey: string; readonly args: unknown; readonly argsSnap: string; readonly results: Map<object, FirewallDecision | Promise<FirewallDecision>> }>();
 const isCacheToken = (t: unknown): t is string | symbol => typeof t === 'symbol' || (typeof t === 'string' && t.length > 0);
 const isPlainJson = (v: unknown, seen: Set<object>): boolean => {

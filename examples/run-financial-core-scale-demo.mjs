@@ -1361,7 +1361,7 @@ try {
     managedPaths: ['vendor/crypto-spec', 'modules/01-ledger/src/journal.mjs'],
     preRunWipPaths: [],
   });
-  assert.match(recoveryPlan.crashRef ?? '', /^refs\/berrycode\/crash\/run-submod-rollback-probe\/\d+$/);
+  assert.match(recoveryPlan.crashRef ?? '', /^refs\/berrycode\/crash\/run-submod-rollback-probe\/\d+(?:-\d+)?$/);
   assert.equal(gitSync(repoRoot, ['rev-parse', 'HEAD']), headBeforeRollback);
   assert.equal(readFileSync(join(repoRoot, 'modules/01-ledger/src/journal.mjs'), 'utf8'), origJournal);
   assert.ok(existsSync(join(repoRoot, 'vendor/crypto-spec/.git')), 'Submodule .git must survive crash rollback');

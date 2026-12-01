@@ -451,7 +451,8 @@ describe('Hostile Third-Party Git Repository Gauntlet (All 6 Traps Simultaneousl
 
         assertNoTrapTriggered(canaryPath, 'stage3:recoverCrashNonDestructively');
 
-        expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/gauntlet-crash-01\/\d+$/);
+        // W99：create-only 且碰撞退避为 `<毫秒>-<pid>`，主名仍是裸数字时间戳。
+        expect(plan.crashRef).toMatch(/^refs\/berrycode\/crash\/gauntlet-crash-01\/\d+(?:-\d+)?$/);
         const crashShaRes = await execHardenedGit(repoRoot, ['rev-parse', '--verify', plan.crashRef!]);
         expect(crashShaRes.exitCode, crashShaRes.stderr).toBe(0);
         expect(crashShaRes.stdout.trim()).toMatch(/^[0-9a-f]{40}$/);
@@ -668,7 +669,7 @@ describe('Hostile Third-Party Git Repository Gauntlet (All 6 Traps Simultaneousl
         // 6c. rollback
         const rollbackRes = runCompiledCli(['rollback', runId]);
         expect(rollbackRes.status, `rollback failed:\n${rollbackRes.stderr}`).toBe(0);
-        expect(rollbackRes.stdout).toMatch(new RegExp(`crashRef=refs/berrycode/crash/${runId}/\\d+`));
+        expect(rollbackRes.stdout).toMatch(new RegExp(`crashRef=refs/berrycode/crash/${runId}/\\d+(?:-\\d+)?`));
         const headAfterRollback = await execHardenedGit(repoRoot, ['rev-parse', 'HEAD']);
         expect(headAfterRollback.exitCode).toBe(0);
         expect(headAfterRollback.stdout.trim()).toBe(initialHeadSha);

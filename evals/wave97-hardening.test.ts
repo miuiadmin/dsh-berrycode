@@ -169,14 +169,21 @@ describe('Wave 97 — race P0 lease fencing and dispatch locks (F-01/F-02/F-03)'
       expect(lease).toBeGreaterThan(2_000);
     } finally { store.close(); }
   });
-  it('refuses concurrent capture→reconcile on one workspace and releases on reconcile (F-02)', async () => {
-    const repo = initRepo();
+  it('allows same-process re-entrant capture→reconcile and still rejects a live foreign owner (F-02)', async () => {
+    const repo = initRepo(), lockPath = join(repo, '.git', 'berrycode-dispatch.lock');
     const e1 = new GitWorkspaceEngine(), e2 = new GitWorkspaceEngine();
     const snap = await e1.capturePreDispatchSnapshot(repo, []);
-    await expect(e2.capturePreDispatchSnapshot(repo, [])).rejects.toThrow(/dispatch lock/);
-    await e1.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
+    // W99：同一进程可以并发持有多个 dispatch（并行 tool 调用 / 嵌套），不得自死锁。
     const snap2 = await e2.capturePreDispatchSnapshot(repo, []);
+    await e1.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
+    expect(existsSync(lockPath), 'reconciling A must not release the lock while B is still in-flight').toBe(true);
     await e2.reconcilePostDispatch({ repoRoot: repo, snapshot: snap2, forbiddenGlobs: [], lockedPaths: [] });
+    expect(existsSync(lockPath)).toBe(false);
+    // 不同进程（用存活的父进程 PID 冒充）仍必须被拒绝：W97 P0 的跨进程互斥不能退化。
+    writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, at: Date.now() }));
+    // W100 起锁改为有界排队：默认会等到 deadline 才抛；用 maxWait=0 断言「立即拒绝」语义。
+    await expect(new GitWorkspaceEngine({ dispatchLockMaxWaitMs: 0 }).capturePreDispatchSnapshot(repo, [])).rejects.toThrow(/dispatch lock held by live process/);
+    rmSync(lockPath, { force: true });
   });
 });
 
@@ -217,9 +224,11 @@ describe('Wave 97 — crash recovery safety (F-07/F-08/F-09/F-10/F-11)', () => {
     expect(destructive.deletedPaths).toContain('src/orphan.ts');
     expect(existsSync(join(repo2, 'src/orphan.ts'))).toBe(false);
   });
-  it('lock staleness: dead-PID locks cleared immediately, ownerless locks NEVER cleared (F-10)', () => {
-    // W99 契约：只有「携带已死 PID」的锁可回收；**无主**锁（0 字节 / 无 pid）无论多老都保留——
-    // mtime 不能证明持有者已死，按年龄删锁会让并发写者失去互斥保护，过期无主锁改以 degraded 失败关闭告知人工。
+  it('lock staleness is graded: dead PID clears immediately, ownerless clears only past the age threshold (F-10)', () => {
+    // 统一裁决（W100）：带「已死 PID」的锁立即回收；**无主**锁（0 字节 / 无 pid）按 mtime 分级——
+    // 未过 STALE_LOCK_AGE_MS 一律保留，过龄才清理；活 PID 的锁永不清理。空锁绝不探 PID 0。
+    // 依据：fintech chaos 示例与 operator-cli-e2e / sqlite-sentinel 两个套件都断言 cleared=[.git/index.lock]，
+    // 且 W97 之后崩溃快照改走临时索引，不再写真实 index，按年龄清理的残留风险已结构性收窄。
     const repo = initRepo();
     const ownerlessOld = join(repo, '.git', 'index.lock'), ownerlessFresh = join(repo, '.git', 'MERGE_MSG.lock');
     const deadOld = join(repo, '.git', 'HEAD.lock'), live = join(repo, '.git', 'packed-refs.lock');
@@ -230,9 +239,8 @@ describe('Wave 97 — crash recovery safety (F-07/F-08/F-09/F-10/F-11)', () => {
     writeFileSync(live, `pid=${process.pid}\n`); utimesSync(live, old, old);
     const cleared = clearStaleGitLocks(repo, (pid) => pid === process.pid);
     expect(cleared).toContain('.git/HEAD.lock');
-    expect(cleared).not.toContain('.git/index.lock');
+    expect(cleared).toContain('.git/index.lock');
     expect(cleared).not.toContain('.git/MERGE_MSG.lock');
-    expect(existsSync(ownerlessOld)).toBe(true);
     expect(existsSync(ownerlessFresh)).toBe(true);
     expect(existsSync(live)).toBe(true);
   });

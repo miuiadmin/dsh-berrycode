@@ -15,7 +15,7 @@
  * Run with: node examples/run-planetary-space-ground-100k-scale-demo.mjs
  */
 import assert from 'node:assert/strict';
-import { machineBudget } from './perf-budget.mjs';
+import { machineBudget, perfBudget } from './perf-budget.mjs';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -61,7 +61,7 @@ const REUSE_CATALOG_MAX_BYTES = 1200;
 const RECOVERY_BRIEFING_MAX_BYTES = 1536;
 const FAST_IMPORT_FLUSH_BYTES = 512 * 1024;
 const SCAN_INDEX_CLEAN_MAX_MS = 300;
-const DIRTY_MEDIAN_MAX_MS = 5000;
+const DIRTY_MEDIAN_MAX_MS = perfBudget(5000); // real git cat-file/status work: base 5000ms, host-scaled
 const GIT_SYNC_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const ENGINES_LS_TREE_MAX_BUFFER_BYTES = 16 * 1024 * 1024; // execHardenedGit default maxBuffer (git-workspace.ts)
 
@@ -1430,9 +1430,9 @@ try {
   const wtDirtyMs = median(wtDirtyWarmSamples);
   assert.ok(medianDirtyMs < DIRTY_MEDIAN_MAX_MS, `Expected O(dirty) median < ${DIRTY_MEDIAN_MAX_MS}ms on 100,000 files (main), got ${medianDirtyMs.toFixed(1)}ms`);
   assert.ok(wtDirtyMs < DIRTY_MEDIAN_MAX_MS, `Expected O(dirty) median < ${DIRTY_MEDIAN_MAX_MS}ms on 100,000 files (wt-ground), got ${wtDirtyMs.toFixed(1)}ms`);
-  if (medianDirtyMs > 3000 || wtDirtyMs > 3000) {
+  if (medianDirtyMs > machineBudget(3000) || wtDirtyMs > machineBudget(3000)) {
     exposedBugs.push(
-      `[PERF] packages/engines/src/git-workspace.ts:397,414 O(dirty) capture+reconcile exceeded 3000ms on ${trackedTotal} packed files with midx+commit-graph (mainMedian=${medianDirtyMs.toFixed(1)}ms, cold=${coldDirtyMs.toFixed(1)}ms; wtGroundMedian=${wtDirtyMs.toFixed(1)}ms, cold=${wtDirtyColdMs.toFixed(1)}ms).`,
+      `[PERF] packages/engines/src/git-workspace.ts:397,414 O(dirty) capture+reconcile exceeded ${machineBudget(3000)}ms on ${trackedTotal} packed files with midx+commit-graph (mainMedian=${medianDirtyMs.toFixed(1)}ms, cold=${coldDirtyMs.toFixed(1)}ms; wtGroundMedian=${wtDirtyMs.toFixed(1)}ms, cold=${wtDirtyColdMs.toFixed(1)}ms).`,
     );
   }
 

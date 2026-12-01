@@ -5,7 +5,6 @@ import { performance } from 'node:perf_hooks';
 import { verifyEventHashChain, type EventChainCheck, type LedgerNote, type OracleRecord, type RequirementRecord, type RunRecord, type WorkUnitRecord } from '@berrycode/core';
 import { redactSensitiveText } from './forensics.js';
 import type { SqliteStateStore, StoredEventRecord } from './sqlite-store.js';
-
 export interface FlightExportOptions { readonly store: SqliteStateStore; readonly runId: string; readonly exportDir: string; readonly writeCuriaDir?: string; readonly date?: string; }
 export interface FlightExportResult { readonly mdPath: string; readonly jsonPath: string; readonly curiaReportPath: string | null; readonly curiaNotePath: string | null; readonly durationMs: number; readonly eventChainValid: boolean; }
 interface ReqMatrixRow { readonly reqId: string; readonly kind: RequirementRecord['kind']; readonly status: RequirementRecord['status']; readonly statement: string; readonly proven: boolean; readonly oracles: readonly { readonly oracleId: string; readonly proofStatus: OracleRecord['proofStatus']; readonly lastExitCode: number | null }[]; }
@@ -17,14 +16,12 @@ const escCell = (s: string): string => cleanInline(s).replace(/\|/g, '\\|');
 const safeStem = (id: string): string => id.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^\.+/, '') || 'run';
 const safeSlug = (id: string): string => id.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'run';
 const writePrivate = (path: string, text: string): void => { writeFileSync(path, text, { encoding: 'utf8', mode: 0o600 }); chmodSync(path, 0o600); };
-
 function resolveDate(date?: string): string {
   if (date !== undefined) { if (!DATE_RE.test(date)) throw new Error(`Invalid date (expected YYYY-MM-DD): ${date}`); return date; }
   const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
 function buildReqMatrix(reqs: readonly RequirementRecord[], oracles: readonly OracleRecord[]): readonly ReqMatrixRow[] {
   const active = oracles.filter((o) => o.proofStatus !== 'retired'); return reqs.map((req) => { const bound = active.filter((o) => o.reqIds.includes(req.reqId)); return { reqId: req.reqId, kind: req.kind, status: req.status, statement: req.statement, proven: bound.length > 0 && bound.every((o) => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= o.dirtyEpoch), oracles: bound.map((o) => ({ oracleId: o.oracleId, proofStatus: o.proofStatus, lastExitCode: o.lastExitCode })) }; });
 }
-
 function renderMarkdownDocs(data: RunSnapshotData, matrix: readonly ReqMatrixRow[], chain: EventChainCheck, date: string, curiaFile: string): { externalMd: string; report: string; note: string } {
   const { run, units, oracles, events, ledgerNotes } = data;
   const reqRows = matrix.length > 0 ? matrix.map((r) => `| \`${escCell(r.reqId)}\` | \`${r.kind}\` | \`${r.status}\` | ${r.oracles.length > 0 ? r.oracles.map((o) => `\`${escCell(o.oracleId)}\`（\`${o.proofStatus}\`）`).join('、') : '无'} | ${r.proven ? '已证明' : '未证明'} |`) : ['| 无 | 无 | 无 | 无 | 无 |'];
@@ -60,7 +57,6 @@ function renderMarkdownDocs(data: RunSnapshotData, matrix: readonly ReqMatrixRow
   ].join('\n\n');
   return { externalMd, report, note };
 }
-
 export function exportFlightReport(options: FlightExportOptions): FlightExportResult {
   const started = performance.now(), date = resolveDate(options.date);
   const data = options.store.runInShortTx<RunSnapshotData>((tx) => { const run = tx.getRun(options.runId); if (!run) throw new Error(`Run not found: ${options.runId}`); return { run, requirements: tx.listRequirements(options.runId), units: tx.listUnits(options.runId), oracles: tx.listOracles(options.runId), events: options.store.listEvents(options.runId), ledgerNotes: options.store.listLedgerNotes(run.workspaceRoot) }; });
