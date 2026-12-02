@@ -104,7 +104,7 @@ describe('worktree-move re-key bridge (demo #64 deferred bug polish)', () => {
     expect(bridged?.workspaceRoot).toBe(realpathSync(f.wtNew));
     expect(ws.assertIntegritySentinel()).toEqual({ ok: true });
     // Re-key is visible to the write path: creating a second run at the moved root is refused.
-    expect(() => ws.createRun({ runId: 'run-dup', workspaceRoot: f.wtNew, ownerSessionId: 'sess-old', ownerPid: process.pid, leaseMs: 60_000, tier: 2, originalObjective: 'dup', baseCommitSha: f.headSha })).toThrow(/Active run run-moved already exists/);
+    expect(() => ws.createRun({ runId: 'run-dup', workspaceRoot: f.wtNew, ownerSessionId: 'sess-old', ownerPid: process.pid, leaseMs: 60_000, tier: 2, originalObjective: 'dup', baseCommitSha: f.headSha })).toThrow(/Active run run-moved \(\w+\) already exists/);
 
     // REMOVED (not moved) worktree: admin dir is gone, so its ACTIVE run must NOT be re-keyed into the live sibling or main.
     const g = makeMoveFixture(false);

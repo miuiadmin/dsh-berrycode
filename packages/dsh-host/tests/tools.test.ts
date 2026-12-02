@@ -66,7 +66,7 @@ function passReceipt(oracleId: string, coveredPaths: readonly string[] = []): Or
 }
 
 describe('BerryCode tool latching & registration', () => {
-  it('enforces one-way latched tool visibility by tier and ablation switch', () => {
+  it('enforces one-way latched tool visibility by tier and ablation switch (no bootstrap in command-capable hosts)', () => {
     const state = new BerrycodeRuntimeState();
     cleanupStates.push(state);
     const service = new BerrycodeServiceImpl(state);
@@ -81,7 +81,8 @@ describe('BerryCode tool latching & registration', () => {
       },
     } as unknown as DshContext;
 
-    const dispose = registerBerryTools(ctx, service, state);
+    // W110：有斜杠命令通道的宿主（web/desktop）不暴露自举入口。
+    const dispose = registerBerryTools(ctx, service, state, { bootstrapPlanTool: () => false });
     expect(registered.map((d) => d.name)).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
 
     const visibleFor = (sessionId?: string) =>
@@ -92,12 +93,11 @@ describe('BerryCode tool latching & registration', () => {
     state.latchSessionRun('s2', 'r2', '/ws', 2);
     state.latchSessionRun('s3', 'r3', '/ws', 3);
 
-    // W101：没有活跃 run 的会话仍暴露 berry_plan（自举入口），其余工具保持锁存。
+    // W110：无 run 的会话在命令可用宿主里保持 T0 零工具，不会自作主张起 run。
     expect(visibleFor(undefined)).toEqual([]);
-    expect(visibleFor('__no_session_id__')).toEqual(['berry_plan']);
-    // T0/T1 的 run 不锁存 Berry 工具，但仍可调用 berry_plan(start) 自举到 T2/T3。
-    expect(visibleFor('s0')).toEqual(['berry_plan']);
-    expect(visibleFor('s1')).toEqual(['berry_plan']);
+    expect(visibleFor('__no_session_id__')).toEqual([]);
+    expect(visibleFor('s0')).toEqual([]);
+    expect(visibleFor('s1')).toEqual([]);
     expect(visibleFor('s2')).toEqual(['berry_plan', 'berry_step']);
     expect(visibleFor('s3')).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
 
@@ -109,6 +109,41 @@ describe('BerryCode tool latching & registration', () => {
     dispose();
     dispose(); // idempotent
     expect(disposedNames.sort()).toEqual(['berry_plan', 'berry_recall', 'berry_step']);
+  });
+
+  it('W110: exposes the berry_plan bootstrap entry only in hosts without a slash-command channel, and advertises action=start only there', () => {
+    const state = new BerrycodeRuntimeState();
+    cleanupStates.push(state);
+    const service = new BerrycodeServiceImpl(state);
+    const register = (bootstrap: boolean) => {
+      const registered: DshToolDefinition[] = [];
+      const ctx = { tools: { register: (def: DshToolDefinition) => { registered.push(def); return () => undefined; } } } as unknown as DshContext;
+      const dispose = registerBerryTools(ctx, service, state, { bootstrapPlanTool: () => bootstrap });
+      return { registered, dispose };
+    };
+    const visible = (defs: readonly DshToolDefinition[]) => defs.filter((d) => d.when?.({ id: 'a', sessionId: 'idle-session' })).map((d) => d.name);
+    const planActionEnum = (defs: readonly DshToolDefinition[]) =>
+      (defs.find((d) => d.name === 'berry_plan')!.parameters as { properties: { action: { enum: readonly string[] } } }).properties.action.enum;
+
+    const cmdHost = register(false);
+    expect(visible(cmdHost.registered)).toEqual([]);            // 桌面/Web：T0 零工具，/berry 可用
+    expect(planActionEnum(cmdHost.registered)).not.toContain('start');
+    expect(cmdHost.registered.find((d) => d.name === 'berry_plan')!.description).not.toContain('action="start"');
+    cmdHost.dispose();
+
+    const noCmdHost = register(true);
+    expect(visible(noCmdHost.registered)).toEqual(['berry_plan']); // ACP/headless：自举入口可见
+    expect(planActionEnum(noCmdHost.registered)).toContain('start');
+    expect(noCmdHost.registered.find((d) => d.name === 'berry_plan')!.description).toContain('action="start"');
+    noCmdHost.dispose();
+  });
+
+  it('W110: berry_plan(action=start) fails closed in a command-capable host even if invoked directly', async () => {
+    const h = setupHarness({ tier: 2, state: 'SCOPING', hooks: { bootstrapPlanTool: () => false } });
+    const res = await h.call('berry_plan', { action: 'start', objective: 'should not boot' });
+    expect(res.isError).toBe(true);
+    expect(parseBody(res)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    expect(String(parseBody(res).detail)).toContain('/berry <objective>');
   });
 });
 

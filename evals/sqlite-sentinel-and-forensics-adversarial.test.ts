@@ -403,7 +403,9 @@ describe('2. Live-PID vs Dead-PID Atomic Lease Takeover & Stale .git/index.lock 
     }
     expect(dupErr).toBeInstanceOf(Error);
     expect(dupErr).not.toBeInstanceOf(RunLockedError);
-    expect((dupErr as Error).message).toContain('takeoverRunLease');
+    // W110：面向用户的指引（/berry resume | abort），不再暴露内部 API 名。
+    expect((dupErr as Error).message).toContain('already exists');
+    expect((dupErr as Error).message).toContain('/berry resume');
 
     // Once Session B owns the run with live PID 42002, Session A is now blocked with RUN_LOCKED_BY_OTHER_SESSION
     expectRunLockedError(

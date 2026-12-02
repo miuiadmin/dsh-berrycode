@@ -3,7 +3,9 @@
 export type DshDisposable = (() => void) | { readonly dispose?: () => unknown } | void;
 export const disposeDsh = (d: DshDisposable): void => { try { if (typeof d === 'function') d(); else if (d && typeof d.dispose === 'function') void Promise.resolve(d.dispose()).catch(() => {}); } catch { /* ignore */ } };
 export interface DshEventOptions { readonly prepend?: boolean; }
-export interface DshPluginConfig { readonly verboseCapsule?: boolean; readonly economyMechanical?: boolean; readonly maxRemediationRounds?: number; readonly periodicAssessInterval?: number; readonly dshHome?: string; readonly ablated?: boolean; readonly runAnalyzers?: boolean; readonly allowPersistentPtyAsWriter?: boolean; }
+export interface DshPluginConfig { readonly verboseCapsule?: boolean; readonly economyMechanical?: boolean; readonly maxRemediationRounds?: number; readonly periodicAssessInterval?: number; readonly dshHome?: string; readonly ablated?: boolean; readonly runAnalyzers?: boolean; readonly allowPersistentPtyAsWriter?: boolean;
+  /** berry_plan 自举入口（action=start）：auto（默认，仅在无斜杠命令通道的宿主启用）/ always / never。 */
+  readonly bootstrapPlanTool?: 'auto' | 'always' | 'never'; }
 export interface DshUserMessage { readonly id: string; readonly role: 'user'; readonly content: readonly { readonly type: 'text'; readonly text: string }[]; readonly source: { readonly kind: string }; }
 export interface DshAgent {
   readonly id: string; readonly sessionId?: string; readonly parentId?: string | null; readonly workspaceRoot?: string; readonly cwd?: string;

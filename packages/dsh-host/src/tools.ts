@@ -30,6 +30,8 @@ export interface ToolHostHooks {
   readonly canAskUser?: (agent?: DshAgent) => boolean;
   readonly runAnalyzers?: boolean;
   readonly commandDeps?: () => { readonly config?: import('./dsh-types.js').DshPluginConfig };
+  /** 宿主是否没有斜杠命令通道（ACP/headless）。false/缺省 = 有 /berry 命令，不暴露自举入口。 */
+  readonly bootstrapPlanTool?: () => boolean;
 }
 interface OracleMeta { lockedTestPaths: readonly string[]; lockedClosureHashes: Readonly<Record<string, string>>; timeoutTier: TimeoutTier; redReceiptSha: string | null; cwd?: string; runCount: number; }
 interface RunData { readonly run: RunRecord; readonly requirements: readonly RequirementRecord[]; readonly units: readonly WorkUnitRecord[]; readonly oracles: readonly OracleRecord[]; }
@@ -560,7 +562,8 @@ const STR_ARR = { type: 'array', items: STR } as const;
 const REQ_ARR = { type: 'array', items: { type: 'object', properties: { reqId: STR, kind: { type: 'string', enum: ['REQ', 'EDGE', 'NG', 'AMD', 'CLAR'] }, statement: STR, revisionIntroduced: NUM, forbiddenGlobs: STR_ARR }, required: ['reqId', 'statement'], additionalProperties: true } } as const;
 const UNIT_ARR = { type: 'array', items: { type: 'object', properties: { unitId: STR, parentId: STR, kind: { type: 'string', enum: ['slice', 'task'] }, seq: NUM, wave: NUM, isSketch: BOOL, title: STR, scopeSummary: STR, reqIds: STR_ARR, dependsOn: STR_ARR, allowedWriteGlobs: STR_ARR }, required: ['unitId'], additionalProperties: true } } as const;
 const ORACLE_ARR = { type: 'array', items: { type: 'object', properties: { oracleId: STR, reqIds: STR_ARR, kind: { type: 'string', enum: ['unit', 'integration', 'static', 'nongoal_guard', 'cross_exam'] }, argv: STR_ARR, cwd: STR, lockedTestPaths: STR_ARR, timeoutTier: { type: 'string', enum: ['fast_30s', 'integration_300s', 'heavy_600s'] } }, required: ['oracleId'], additionalProperties: true } } as const;
-const PLAN_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] }, sliceId: STR, reqs: REQ_ARR, units: UNIT_ARR, oracles: ORACLE_ARR, items: { type: 'array', items: { type: 'object', properties: { reqId: STR, statement: STR }, additionalProperties: true } }, tasks: UNIT_ARR, reqIds: STR_ARR, newObjective: STR, supersededReqIds: STR_ARR, addedReqs: REQ_ARR, impactedUnitIds: STR_ARR }, additionalProperties: true };
+const BOOTSTRAP_ARG = { objective: STR, tier: NUM, budgetUsd: NUM, hours: NUM } as const;
+const planParams = (withStart: boolean) => ({ type: 'object', required: ['action'], properties: { action: { type: 'string', enum: withStart ? ['start', 'preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] : ['preflight', 'record_clarification', 'lock_plan', 'refine_sketch', 'amend'] }, ...(withStart ? BOOTSTRAP_ARG : {}), sliceId: STR, reqs: REQ_ARR, units: UNIT_ARR, oracles: ORACLE_ARR, items: { type: 'array', items: { type: 'object', properties: { reqId: STR, statement: STR }, additionalProperties: true } }, tasks: UNIT_ARR, reqIds: STR_ARR, newObjective: STR, supersededReqIds: STR_ARR, addedReqs: REQ_ARR, impactedUnitIds: STR_ARR }, additionalProperties: true });
 const STEP_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'] }, unitId: STR, summary: STR, checkpoint: STR, scopePath: STR, title: STR, finalSummary: STR, changedPaths: STR_ARR, commitSha: STR, hasDiff: BOOL, checkFlaky: BOOL, enableFlakyProbes: BOOL, diffText: STR, candidateTreeDigest: STR, minCoverage: NUM, enforceCoverage: BOOL }, additionalProperties: true };
 const RECALL_PARAMS = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['search', 'record_debt', 'retire_debt'] }, query: STR, scopePath: STR, maxBytes: NUM, noteId: STR, title: STR, summary: STR, ceiling: STR, dueAt: NUM, maxFileLoc: NUM, upgradePlan: STR }, additionalProperties: true };
 const BERRY_TOOL_OUTPUT = {
@@ -575,21 +578,26 @@ function buildBerryTools(service: BerrycodeServiceImpl, state: BerrycodeRuntimeS
       try { const r = resolveRun(exec, state); return r.ok ? await fn(args, exec, r.rc) : r.res; }
       catch (err) { return err instanceof ControlPlaneTamperedError || (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED' ? errRes('CONTROL_PLANE_TAMPERED', err instanceof Error ? err.message : String(err)) : errRes('GUARD_BLOCKED', err instanceof Error ? err.message : String(err)); }
     };
+  // W110：自举入口只在「宿主没有斜杠命令通道」时暴露（ACP/headless）。有 /berry 的宿主（web/desktop）
+  // 保持 T0 零工具，避免模型在用户随口聊天时自作主张起 run。窗口期由注册时快照的布尔值决定，
+  // 模板/宿主装配变化不会在会话中途翻转可见性。
+  const bootstrapPlan = hooks?.bootstrapPlanTool?.() === true;
   const visibleFor = (toolName: string) => (raw?: unknown): boolean | Promise<boolean> => {
     const a = unwrapDshAgent(raw), sid = dshAgentSessionId(a) ?? a?.id ?? '';
-    const check = (): boolean => { const b = state.sessionToRun.get(state.resolveRootSession(sid)); return !state.ablated && (state.getLatchedTools(sid).includes(toolName) || (toolName === 'berry_plan' && sid !== '' && (b === undefined || b.tier < 2))); };
+    const check = (): boolean => { const b = state.sessionToRun.get(state.resolveRootSession(sid)); return !state.ablated && (state.getLatchedTools(sid).includes(toolName) || (bootstrapPlan && toolName === 'berry_plan' && sid !== '' && (b === undefined || b.tier < 2))); };
     const pending = sid ? hooks?.awaitPendingBoot?.(sid) : undefined;
     return pending ? pending.then(check, check) : check();
   };
   const planExecute = (a: Record<string, unknown>, e: DshToolExecution): Promise<DshToolResult> | DshToolResult => {
     if (asStr(a.action) !== 'start') return wrap((x, y, rc) => handlePlan(x, y, rc, state, mem, hooks))(a, e); // W101：start 走自举，其余保持原同步 wrap 路径
+    if (!bootstrapPlan) return errRes('GUARD_BLOCKED', 'berry_plan(action=start) is only available in hosts without a slash-command channel; use /berry <objective> here');
     const obj = asStr(a.objective) ?? asStr(a.newObjective), raw = e.sessionId ?? dshAgentSessionId(e.agent) ?? e.agent?.id ?? '';
     const bad = !obj ? errRes('GUARD_BLOCKED', 'berry_plan(action=start) requires objective') : raw && state.sessionToRun.get(state.resolveRootSession(raw)) ? errRes('INVALID_TRANSITION', 'Session already bound to an active BerryCode run') : null; if (bad) return Promise.resolve(bad);
     const t3 = a.tier === 3 || a.tier === '3', f = [typeof a.budgetUsd === 'number' ? ` --budget ${a.budgetUsd}` : '', typeof a.hours === 'number' ? ` --hours ${a.hours}` : ''].join(''), ctx = { sessionId: raw || 'default', workspaceRoot: e.agent?.workspaceRoot ?? e.agent?.cwd ?? e.cwd ?? process.cwd(), ...(e.agent ? { agent: e.agent } : {}) };
     return executeBerryCommand(`${t3 ? '/ultracode' : '/berry'}${f} ${obj}`.trim(), ctx, { state, service, ...(hooks?.commandDeps ? hooks.commandDeps() : {}) }).then((r) => r.ok ? okRes({ action: 'start', runId: /run-[0-9a-f]{8}/.exec(r.text)?.[0] ?? null, message: r.text }) : errRes(r.code ?? 'GUARD_BLOCKED', r.text));
   };
   const defs: readonly DshToolDefinition[] = [
-    { name: 'berry_plan', description: 'BerryCode planning tool. action="start" begins a run when none is active (T2; tier=3 UltraCode); else preflight, record_clarification, lock_plan, refine_sketch, amend. Create lockedTestPaths files before lock_plan; do not run git commit during an active run.', parameters: PLAN_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_plan'), execute: planExecute },
+    { name: 'berry_plan', description: bootstrapPlan ? 'BerryCode planning tool. action="start" begins a run when none is active (T2; tier=3 UltraCode); else preflight, record_clarification, lock_plan, refine_sketch, amend. Create lockedTestPaths files before lock_plan; do not run git commit during an active run.' : 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend). Create lockedTestPaths files before lock_plan; do not run git commit during an active run.', parameters: planParams(bootstrapPlan), output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_plan'), execute: planExecute },
     { name: 'berry_step', description: 'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close). Claim one unit, edit allowedWriteGlobs, verify via submit_unit, then finish via close.', parameters: STEP_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_step'), execute: wrap((a, e, rc) => handleStep(a, e, rc, service, state, mem, hooks)) },
     { name: 'berry_recall', description: 'BerryCode T3 ledger recall & debt tool (search, record_debt, retire_debt).', parameters: RECALL_PARAMS, output: BERRY_TOOL_OUTPUT, when: visibleFor('berry_recall'), execute: wrap((a, _e, rc) => handleRecall(a, rc, state)) },
   ];

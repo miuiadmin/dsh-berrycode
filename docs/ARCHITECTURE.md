@@ -432,7 +432,7 @@ END;
 ### 5.3 上下文经济学：零思考税预算与 KV-Cache 保护铁律
 
 - **常驻微胶囊预算**：T0/T1 = **0 B**；T2/T3 默认全模型统一 **≤ 260 B** 纯数据态（设置开关可选 verbose ≤ 420 B），经 `ctx.systemPrompt.context({ interpolate: false })` 注入且排除子代理。
-- **工具面单向锁存**：T0/T1 = **0 锁存工具**（仅露出自举入口 `berry_plan`，供 ACP 等无 slash 命令的入口用 `action=start` 起 run）；T2 锁存 **2 工具**（`berry_plan`, `berry_step`）；T3 锁存 **3 工具**（+`berry_recall`），Run 期间绝不增删工具。
+- **工具面单向锁存**：T0/T1 = **0 锁存工具**；T2 锁存 **2 工具**（`berry_plan`, `berry_step`）；T3 锁存 **3 工具**（+`berry_recall`），Run 期间绝不增删工具。唯一例外是**自举入口**：仅当宿主没有斜杠命令通道（ACP / headless，判据为未挂载 `webApp` 服务）时，T0/T1 额外露出 `berry_plan`，供其以 `action=start` 起 run；有 `/berry` 的宿主（Web / Desktop）保持零工具，`action=start` 在该宿主上直接失败关闭（`GUARD_BLOCKED`）。可由插件配置 `bootstrapPlanTool: 'auto' | 'always' | 'never'` 覆盖。
 - **Fresh Subagent 预热与 KV-Cache 保护**：严禁 `surfaceOp: replace` 改写历史前缀；L1 冻结 Living Reuse Catalog（≤ 1.2KB）跨同 Slice 子代理字节共享，初始预热包（≤ 2.2KB）仅注入子代理首轮、0 侵入主控；大输出与上下文水位直接复用原生 `dsh-spill` 与 `dsh-token-meter`。
 
 ---

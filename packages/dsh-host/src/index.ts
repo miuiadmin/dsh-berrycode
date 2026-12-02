@@ -110,11 +110,21 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
   disposers.push(attachStopGateBridge(ctx, state));
   disposers.push(attachSessionProjection(ctx, service, state, config));
   const gateDeps = { state, meter, ...(config.maxRemediationRounds !== undefined ? { maxRemediationRounds: config.maxRemediationRounds } : {}) };
+  // W110：斜杠命令通道探测。直接在插件作用域裸读未 inject 的服务会抛错，因此用可选注入：
+  // 真实 DSH 只有宿主挂载 webApp 才回调；回调内再 get 一次确认（兼容 mock 的无条件回调）。
+  // 未观测到 webApp（ACP/headless，或探测不到）时保持自举入口可用。
+  let hasWebApp: boolean | undefined;
+  disposers.push(disposeDsh(ctx.inject(['webApp'], (subCtx) => {
+    try { hasWebApp = subCtx.get?.('webApp') !== undefined; } catch { hasWebApp = true; }
+  })));
   disposers.push(
     registerBerryTools(ctx, service, state, {
       awaitPendingBoot: (sid) => pendingBoots.get(sid),
       canAskUser: (agent) => !(Boolean(agent?.session) && probeAskUserTool(ctx, agent) === undefined),
       commandDeps: () => ({ config }),
+      // W110：斜杠命令通道检测——web/desktop（dsh-web-app）提供 webApp 服务，用户能打 /berry；
+      // ACP/headless 没有该服务，模型只能靠 berry_plan(action=start) 自举。显式配置优先。
+      bootstrapPlanTool: () => config.bootstrapPlanTool === 'always' ? true : config.bootstrapPlanTool === 'never' ? false : hasWebApp !== true,
       runPreflightWorkflow: async ({ runId, workspaceRoot, agent }) => {
         const res = await runHostPreflightWorkflow(ctx, gateDeps, { runId, workspaceRoot, ...(agent ? { agent } : {}) });
         if (!res.ok) return { ok: false, workflowId: res.workflowId, errorCode: res.errorCode, detail: res.detail };

@@ -98,7 +98,7 @@ function createTempGitWorkspace(initialFiles: Record<string, string>): { readonl
   return { root, repoRoot, dshHome };
 }
 
-function createMockE2EHost(): MockE2EHost {
+function createMockE2EHost(extraServices: Record<string, unknown> = {}): MockE2EHost {
   const eventListeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const registeredTools = new Map<string, DshToolDefinition>();
   const registeredCommands = new Map<string, CommandDef>();
@@ -165,6 +165,7 @@ function createMockE2EHost(): MockE2EHost {
   };
 
   const services: Record<string, unknown> = {
+    ...extraServices,
     agents,
     tools,
     systemPrompt,
@@ -348,8 +349,8 @@ describe('UltraCode M2 End-to-End Integration', () => {
     const sessionId = 'sess-ultracode-15';
     const leadAgent: DshAgent = { id: 'lead-ultracode', sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
 
-    // T0/IDLE baseline: no latched tools (berry_plan remains visible as the self-bootstrap entry), Dock returns null
-    expect(host.visibleToolsFor(leadAgent).filter((t) => t !== 'berry_plan')).toEqual([]);
+    // T0/IDLE baseline: this mock host mounts no Web app, so the ACP/headless self-bootstrap entry is visible
+    expect(host.visibleToolsFor(leadAgent)).toEqual(['berry_plan']);
     expect(buildDockViewModel(service.getActiveRunSummary(sessionId))).toBeNull();
 
     // 1) Start T3 run via /berry ultracode
@@ -1038,5 +1039,29 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(okClar.isError).toBe(false);
     expect(parseToolBody(okClar)).toMatchObject({ ok: true, clarifiedCount: 1, ultracodeClarified: true });
     host.dispose();
+  });
+
+  it('W110: a Web/desktop host (webApp service mounted) keeps T0 at zero Berry tools and never advertises berry_plan(action=start)', async () => {
+    const { repoRoot, dshHome } = createTempGitWorkspace({ 'src/app.ts': 'export const ok = true;\n' });
+    // dsh-web-app provides the webApp service: user input goes through the slash-command channel.
+    const webHost = createMockE2EHost({ webApp: { getAdvertisedUrl: () => 'http://127.0.0.1:0/' } });
+    apply(webHost.ctx, { dshHome });
+    const sessionId = 'sess-web-t0';
+    const agent: DshAgent = { id: 'lead-web', session: { id: sessionId }, sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
+    expect(webHost.visibleToolsFor(agent)).toEqual([]);
+
+    const planDef = webHost.ctx.tools!.get!('berry_plan') as { readonly parameters: { readonly properties: { readonly action: { readonly enum: readonly string[] } } } };
+    expect(planDef.parameters.properties.action.enum).not.toContain('start');
+    // Direct invocation still fails closed rather than silently booting a run behind /berry's back.
+    const direct = await webHost.callBerryTool('berry_plan', { action: 'start', objective: 'sneaky' }, { sessionId, workspaceRoot: repoRoot, agent });
+    expect(direct.isError).toBe(true);
+    webHost.dispose();
+
+    // Same build on a command-less host (ACP/headless) exposes the bootstrap entry instead.
+    const acpHost = createMockE2EHost();
+    apply(acpHost.ctx, { dshHome });
+    const acpAgent: DshAgent = { id: 'lead-acp', session: { id: 'sess-acp-t0' }, sessionId: 'sess-acp-t0', workspaceRoot: repoRoot, cwd: repoRoot };
+    expect(acpHost.visibleToolsFor(acpAgent)).toEqual(['berry_plan']);
+    acpHost.dispose();
   });
 });
