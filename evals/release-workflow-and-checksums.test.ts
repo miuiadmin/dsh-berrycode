@@ -320,10 +320,16 @@ describe('release workflow security & checksum pack contract', () => {
     // mirror, where scripts/publish-public.mjs strips .agents/, AGENTS.md, CLAUDE.md, .claude/, .codex/.
     // A step referencing a stripped path passes locally and fails on the very first public CI run —
     // which is exactly how the Wave-111 `check-docs --health` step broke run 46817561341.
-    const stripMatch = /const STRIP_PATHS = \[([\s\S]*?)\]/.exec(readFileSync(join(REPO_ROOT, 'scripts', 'publish-public.mjs'), 'utf8'));
-    expect(stripMatch, "scripts/publish-public.mjs must declare STRIP_PATHS (the guard's source of truth)").toBeTruthy();
-    const stripPaths = [...stripMatch![1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!);
-    expect(stripPaths.length, 'STRIP_PATHS must not be empty, or this guard becomes vacuous').toBeGreaterThan(0);
+    // The guard's source of truth (publish-public.mjs) is itself stripped from the public mirror, so this
+    // sub-check runs in the private repo only. It cannot go silently vacuous there: with .agents/ present the
+    // script must exist. In the public mirror (no .agents/, no script) the check has already run before publishing.
+    const publishScript = join(REPO_ROOT, 'scripts', 'publish-public.mjs');
+    const isPrivateRepo = existsSync(join(REPO_ROOT, '.agents'));
+    if (isPrivateRepo) expect(existsSync(publishScript), 'private repo must contain scripts/publish-public.mjs').toBe(true);
+    const stripMatch = existsSync(publishScript) ? /const STRIP_PATHS = \[([\s\S]*?)\]/.exec(readFileSync(publishScript, 'utf8')) : null;
+    if (isPrivateRepo) expect(stripMatch, "scripts/publish-public.mjs must declare STRIP_PATHS (the guard's source of truth)").toBeTruthy();
+    const stripPaths = stripMatch ? [...stripMatch[1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!) : [];
+    if (isPrivateRepo) expect(stripPaths.length, 'STRIP_PATHS must not be empty, or this guard becomes vacuous').toBeGreaterThan(0);
     for (const [name, raw] of [['ci.yml', ciRaw], ['release.yml', releaseRaw]] as const) {
       for (const block of extractRunBlocks(raw)) {
         for (const stripped of stripPaths) {
