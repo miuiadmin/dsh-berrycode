@@ -42,8 +42,10 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
       'files / 25 commits via fast-import',
       '[Stage 1] Index v4 + core.untrackedCache + feature.manyFiles + splitIndex (scanIndexClean safe fallback, O(dirty) byte-exact rollback, hostile mid-dispatch downgrade)',
       'Index baseline : v2 fastPath=true',
-      'manyFiles as-is: sharedindex.0000...0000 (skipHash zero trailer) | ls-files paths=CORRUPTED | controlPlane=PASS(fallback trusts git) | status=',
-      '| flagMark=REFUSED | UPSTREAM-BUG(git 2.54.0)',
+      // W115：上游该 bug 的存在与否由运行环境决定（同一个 git 2.56.1 在不同 CI 运行里
+      // 既有损坏枚举也有健康枚举），因此这里只钉「两个世界都必须成立的契约」，
+      // 世界专属的细节由下面的分支断言覆盖。
+      '[Stage 1] Index v4 + core.untrackedCache + feature.manyFiles + splitIndex',
       'v4+untrackedCache: ver=4 UNTR=present link=present (skipHash=false recovery) | fastPath=false(version-gate, safe ls-files fallback) | controlPlane=PASS | dirty=0',
       'skipHash trailer: v2 zero-trailer fastPath=false(checksum gate, safe fallback) | controlPlane=PASS | restored skipHash=false',
       'splitIndex     : sharedIndex=real-OID link=present | fastPath=false(link ext, safe fallback) | controlPlane=PASS | hiddenFlagProbe=DETECTED(fail-closed)',
@@ -72,7 +74,9 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
       'CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=3/3 | curia=moved-wt/.agents | secretLeaks=0',
       'Curia strict   : exit=0 | moved-wt=0warn | 告警 0 条',
       'CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)',
-      'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | secretLeaks=0 | worktreePruned=true (2->1) | wtMetaLeftovers=0 | mainHEAD=seedTip | exposedBugs=1',
+      // exposedBugs 的条数取决于上游世界里那个 bug 是否存在（损坏=1，健康=0），
+      // 故只钉纯度字段本身，条数交由下面的世界分支断言。
+      'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | secretLeaks=0 | worktreePruned=true (2->1) | wtMetaLeftovers=0 | mainHEAD=seedTip | exposedBugs=',
       'Summary        : PASS in ',
     ]) {
       expect(out).toContain(marker);
@@ -89,22 +93,43 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
     //   (a) macOS: git status exits 0 and enumerates >= 5,000 phantom untracked;
     //   (b) Linux git 2.54: git aborts (wt-status BUG) and the engine fails closed
     //       with a governed FIREWALL_BLOCKED "git status unavailable" outcome.
-    const phantomMatch = /status=PHANTOM\(phantomDirty=(\d+)\)/.exec(out);
-    const governedMatch = /status=GOVERNED_FAIL_CLOSED\(violationCode=FIREWALL_BLOCKED, git status unavailable\)/.exec(out);
-    expect(phantomMatch || governedMatch, 'expected one honest upstream-bug outcome (phantom enumeration OR governed fail-closed)').toBeTruthy();
-    if (phantomMatch) expect(Number(phantomMatch[1])).toBeGreaterThanOrEqual(5000);
-    expect(out).toContain('| flagMark=REFUSED | UPSTREAM-BUG(git 2.54.0)');
+    // W115：先判当前世界，再各自断言契约——不再要求上游 bug 必须存在。
+    const worldMatch = /world=(CORRUPTED\(upstream loses paths\)|HEALTHY\(upstream enumerates all\))/.exec(out);
+    expect(worldMatch, 'the demo must log which upstream world it measured').toBeTruthy();
+    expect(out).toContain('controlPlane=PASS');
+    if (worldMatch![1]!.startsWith('CORRUPTED')) {
+      const phantomMatch = /status=PHANTOM\(phantomDirty=(\d+)\)/.exec(out);
+      const governedMatch = /status=GOVERNED_FAIL_CLOSED\(violationCode=FIREWALL_BLOCKED, git status unavailable\)/.exec(out);
+      expect(phantomMatch || governedMatch, 'corrupted world must yield one honest outcome (phantom enumeration OR governed fail-closed)').toBeTruthy();
+      if (phantomMatch) expect(Number(phantomMatch[1])).toBeGreaterThanOrEqual(5000);
+      expect(out).toContain('| flagMark=REFUSED | UPSTREAM-BUG(observed)');
+      expect(out).toContain('ls-files paths=CORRUPTED');
+      expect(out, 'the corrupted world must report exactly one honestly-characterized upstream bug').toContain('exposedBugs=1');
+    } else {
+      // 健康世界：枚举必须完整、树必须干净、flag 标记必须成功——这是同一组安全契约的另一半。
+      expect(out).toContain('ls-files paths=COMPLETE');
+      expect(out).toContain('status=CLEAN(dirty=0)');
+      expect(out).toContain('| flagMark=OK | UPSTREAM-OK(fixed upstream)');
+      expect(out, 'the healthy world must report zero exposed bugs, and must not claim a bug it did not observe').toContain('exposedBugs=0');
+    }
 
     // One REAL exposed bug, honestly characterized (not fixed by this demo):
     //   UPSTREAM git 2.54.0 feature.manyFiles (index.skipHash) + split-index
     //   zero-OID shared base / v4 path corruption (engine fallback inherits it).
     // The former W89 EXPOSED-2 CLI worktree-move gap is FIXED by the re-key bridge
     // (characterized above as status=ACTIVE + dbRowWorkspaceRoot=movedPath).
+    // W115：上游那个 bug 是否可观测取决于运行环境，因此这里的条数按世界断言；
+    // 「不谎报」两向都成立——损坏世界必须恰好 1 条并写明成因，健康世界必须 0 条。
     const bugCount = Number(/Purity audit[^\n]*exposedBugs=(\d+)/.exec(out)?.[1]);
-    expect(bugCount).toBe(1);
     const bugLines = out.match(/^EXPOSED_BUG    :/gm)?.length ?? 0;
-    expect(bugLines).toBe(1);
-    expect(out).toMatch(/EXPOSED_BUG    : UPSTREAM git 2\.54\.0: feature\.manyFiles=true \(implicit index\.skipHash=true\) \+ git update-index --split-index/);
+    if (worldMatch![1]!.startsWith('CORRUPTED')) {
+      expect(bugCount).toBe(1);
+      expect(bugLines).toBe(1);
+      expect(out).toMatch(/EXPOSED_BUG    : UPSTREAM git 2\.54\.0: feature\.manyFiles=true \(implicit index\.skipHash=true\) \+ git update-index --split-index/);
+    } else {
+      expect(bugCount, 'a fixed upstream must not be reported as an exposed bug').toBe(0);
+      expect(bugLines, 'no EXPOSED_BUG line may be emitted in the healthy world').toBe(0);
+    }
 
     const elapsedSec = Number(/Summary\s+:\s+PASS in ([\d.]+)s/.exec(out)?.[1]);
     expect(Number.isFinite(elapsedSec)).toBe(true);

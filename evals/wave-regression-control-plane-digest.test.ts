@@ -179,8 +179,8 @@ function seedPackedRepo87(root: string, fileCount: number, commits = 1): string 
  *   not asserted, but unifying them would change one test's seeded content, so
  *   it is out of scope for "share an identical fixture".
  * - W86-04 / W87-02 / EXPOSED-1: ~5,000-file repos whose exact paths and
- *   layouts ARE the subject (ignored-walk enumeration, split-index corruption),
- *   so nothing is shareable.
+ *   layouts ARE the subject (ignored-walk enumeration, split-index path
+ *   expansion), so nothing is shareable.
  * - W86-REBASE_UU (extra `other.ts`) vs W87-01b (single `policy.ts`): the trees
  *   differ, and the firewall allowed-glob shape depends on it.
  * - Everything that mutates the control plane before the assertions (config
@@ -1043,37 +1043,100 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
       expect(runDiffGuard({ repoRoot: repo3, changedPaths: ['slop.ts'], diffText: bornDiff }).findings.length).toBe(2);
     }, 60_000);
 
-  it('EXPOSED-1 CHARACTERIZATION (upstream git 2.54.0, by-design): manyFiles+split-index zero-trailer shared base corrupts path expansion; scanIndexClean falls back SAFELY but inherits phantom enumeration; skipHash=false rebuild recovers', async () => {
+  it('EXPOSED-1 CONTRACT (upstream manyFiles+split-index path expansion, buggy OR fixed): the control plane stays ok, the engine never drops or invents a tracked path, and the skipHash=false rebuild leaves 5,000 paths, clean status and a real shared base in both worlds', async () => {
+      const FILE_COUNT = 5000;
+      const WORLD_TAG = '[EXPOSED-1 manyFiles+split-index]';
       const repo = makeTempDir('berry-w89-split-');
       const files: Record<string, string> = {};
       // Demo #64 scale/layout (5,000 deep varied-prefix paths): at this scale the v4 prefix-compression
-      // strip corruption is deterministic (ls-files loses every path); small shallow layouts can survive intact.
-      for (let i = 0; i < 5000; i += 1) files[`services/svc-${String(i % 20).padStart(3, '0')}/src/module-${i % 7}/file-${String(i).padStart(5, '0')}.ts`] = `export const v${i} = ${i};\n`;
+      // strip corruption is deterministic on buggy upstreams; small shallow layouts can survive intact.
+      for (let i = 0; i < FILE_COUNT; i += 1) files[`services/svc-${String(i % 20).padStart(3, '0')}/src/module-${i % 7}/file-${String(i).padStart(5, '0')}.ts`] = `export const v${i} = ${i};\n`;
       initRepo(repo, files);
+      const trackedPaths = Object.keys(files);
       // Demo #64 verbatim recipe: manyFiles (implicit skipHash) + untrackedCache + v4 + split-index.
       git(repo, ['config', 'feature.manyFiles', 'true']);
       git(repo, ['config', 'core.untrackedCache', 'true']);
       git(repo, ['update-index', '--index-version', '4']);
       git(repo, ['update-index', '--split-index']);
-      // Upstream bug: implicit index.skipHash=true keys the shared base by a ZERO trailer SHA-1;
-      // v4 path expansion corrupts and ls-files loses the real paths.
-      expect(existsSync(join(repo, '.git', 'sharedindex.0000000000000000000000000000000000000000'))).toBe(true);
-      expect(git(repo, ['ls-files']).split('\n').filter(Boolean).length).toBeLessThan(5000);
-      // Engine safe fallback: control plane PASS (version/checksum gates -> ls-files -v hidden check), phantom dirty inherited.
-      const cp = await verifyGitControlPlane(repo);
-      expect(cp.ok, cp.ok ? '' : cp.detail).toBe(true);
-      const dirty = await listDirtyPaths(repo);
-      expect(dirty.filter((d) => d.untracked && d.status === '?').length).toBeGreaterThanOrEqual(4900);
-      // Recovery: index.skipHash=false + delete index/shared bases + reset --hard + re-split.
-      git(repo, ['config', 'index.skipHash', 'false']);
-      rmSync(join(repo, '.git', 'index'), { force: true });
-      for (const e of readdirSync(join(repo, '.git'))) if (e.startsWith('sharedindex.')) rmSync(join(repo, '.git', e), { force: true });
-      git(repo, ['reset', '--hard']);
-      git(repo, ['update-index', '--split-index']);
-      expect(git(repo, ['ls-files']).split('\n').filter(Boolean).length).toBe(5000);
-      expect(gitProbe(repo, ['status', '--porcelain']).stdout).toBe('');
-      expect(readdirSync(join(repo, '.git')).some((e) => /^sharedindex\.(?!0{40})[0-9a-f]{40}$/.test(e))).toBe(true);
-      expect((await verifyGitControlPlane(repo)).ok).toBe(true);
+
+      // 1. MEASURE the upstream world instead of assuming it. Buggy upstreams (2.54.0) key the shared
+      // base by a zero trailer SHA-1 and corrupt v4 path expansion, so ls-files loses paths; fixed
+      // upstreams enumerate all 5,000. This test must hold under BOTH, so it branches on the measurement.
+      const listed = gitProbe(repo, ['ls-files']);
+      expect(listed.status, `git ls-files must succeed in either world: ${listed.stderr.trim()}`).toBe(0);
+      const enumerated = listed.stdout.split('\n').filter(Boolean).length;
+      const corruptedWorld = enumerated < FILE_COUNT;
+      process.stdout.write(`${WORLD_TAG} git=${git(repo, ['--version'])} world=${corruptedWorld ? 'CORRUPTED(upstream loses paths)' : 'HEALTHY(upstream enumerates all)'} ls-files=${enumerated}/${FILE_COUNT}\n`);
+
+      const controlPlaneOk = async (label: string): Promise<void> => {
+        const cp = await verifyGitControlPlane(repo);
+        expect(cp.ok, `${label}: ${cp.ok ? '' : cp.detail}`).toBe(true);
+      };
+      // The SAME recovery recipe in both worlds: stop keying the shared base by a zero trailer, drop
+      // the (possibly corrupt) index + shared bases, rebuild from HEAD, then split the index again.
+      const rebuildIndex = (): void => {
+        git(repo, ['config', 'index.skipHash', 'false']);
+        rmSync(join(repo, '.git', 'index'), { force: true });
+        for (const e of readdirSync(join(repo, '.git'))) if (e.startsWith('sharedindex.')) rmSync(join(repo, '.git', e), { force: true });
+        git(repo, ['reset', '--hard']);
+        git(repo, ['update-index', '--split-index']);
+      };
+      // Rebuilt-state contract asserted identically in both worlds (and again after the idempotent rerun).
+      const expectRebuilt = async (label: string): Promise<void> => {
+        // Never loses a path: every seeded path is enumerated again after the rebuild.
+        expect(git(repo, ['ls-files']).split('\n').filter(Boolean).length, `${label}: rebuilt repo must enumerate all ${FILE_COUNT} paths`).toBe(FILE_COUNT);
+        // No false-dirty: git itself sees a clean worktree, and a real (non-zero-trailer) shared base
+        // is re-established so the zero-trailer corruption signature cannot silently come back.
+        expect(gitProbe(repo, ['status', '--porcelain']).stdout, `${label}: rebuilt repo must be clean`).toBe('');
+        expect(readdirSync(join(repo, '.git')).some((e) => /^sharedindex\.(?!0{40})[0-9a-f]{40}$/.test(e)), `${label}: a real (non-zero) sharedindex base must exist`).toBe(true);
+        await controlPlaneOk(label);
+        // No false-dirty and no phantom enumeration: the engine's own dirty view of the rebuilt repo is empty.
+        expect(await listDirtyPaths(repo), `${label}: engine must report the rebuilt repo clean`).toEqual([]);
+      };
+      // No false-clean and no lost path: real worktree edits on tracked paths must be enumerated, exactly.
+      const expectEngineSeesRealEdits = async (label: string): Promise<void> => {
+        const probePaths = [trackedPaths[0]!, trackedPaths[Math.floor(FILE_COUNT / 2)]!, trackedPaths[FILE_COUNT - 1]!];
+        const originals = new Map(probePaths.map((rel) => [rel, readFileSync(join(repo, rel), 'utf8')]));
+        for (const rel of probePaths) writeFileSync(join(repo, rel), `${originals.get(rel)!}// real edit ${rel}\n`);
+        const dirty = await listDirtyPaths(repo);
+        expect(dirty.filter((d) => d.untracked), `${label}: tracked edits must not be reported as untracked`).toEqual([]);
+        expect(dirty.map((d) => d.path).sort(), `${label}: engine must never lose a tracked edit`).toEqual([...probePaths].sort());
+        for (const d of dirty) expect(d.status, `${label}: ${d.path} must be reported as a worktree modification`).toBe('.M');
+        // git agrees with the engine, so neither side is inventing or hiding a change.
+        expect(gitProbe(repo, ['status', '--porcelain']).stdout.split('\n').filter(Boolean).length, `${label}: git must see the same ${probePaths.length} edits`).toBe(probePaths.length);
+        for (const rel of probePaths) writeFileSync(join(repo, rel), originals.get(rel)!);
+        expect(await listDirtyPaths(repo), `${label}: engine must report the reverted worktree clean again`).toEqual([]);
+        await controlPlaneOk(label);
+      };
+
+      if (corruptedWorld) {
+        // Corrupted world: keep the characterization — this must not regress into a silent pass.
+        expect(enumerated).toBeLessThan(FILE_COUNT);
+        // The zero-trailer shared base is the signature of the buggy world, so this check exists here only
+        // (a fixed upstream is free to key its base differently; asserting its absence there would re-encode
+        // the bug's implementation detail instead of the behaviour contract).
+        expect(existsSync(join(repo, '.git', 'sharedindex.0000000000000000000000000000000000000000'))).toBe(true);
+        // Engine safe fallback: control plane PASS (version/checksum gates -> ls-files -v hidden check)
+        // while inheriting the upstream phantom enumeration.
+        await controlPlaneOk('corrupted world: pre-rebuild');
+        const dirty = await listDirtyPaths(repo);
+        // No false-clean: with the index corrupted the engine must not claim the repo is clean.
+        expect(dirty.filter((d) => d.untracked && d.status === '?').length).toBeGreaterThanOrEqual(4900);
+      } else {
+        // Fixed world: exactly 5,000 paths from the start, and no phantom untracked entries.
+        expect(enumerated).toBe(FILE_COUNT);
+        await controlPlaneOk('healthy world: pre-rebuild');
+        const dirty = await listDirtyPaths(repo);
+        expect(dirty.filter((d) => d.untracked && d.status === '?').length, 'healthy world: no phantom untracked entries').toBe(0);
+        expect(dirty, 'healthy world: engine must report the repo clean').toEqual([]);
+      }
+
+      rebuildIndex();
+      await expectRebuilt('rebuilt once');
+      await expectEngineSeesRealEdits('rebuilt once');
+      // Idempotent: the SAME recipe again is safe and leaves the identical contract in both worlds.
+      rebuildIndex();
+      await expectRebuilt('rebuilt twice');
     }, 60_000);
 
   it('EXPOSED-2 HARDENED (worktree-move re-key bridge): read-only CLI must refuse to re-key a moved worktree, while a writable host still re-keys the ACTIVE T2 run through the SAME external state.db', async () => {

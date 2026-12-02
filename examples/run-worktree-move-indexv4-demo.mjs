@@ -1181,12 +1181,17 @@ try {
   gitSync(mainRepo, ['update-index', '--index-version', '4']);
   gitSync(mainRepo, ['status', '--porcelain']); // populates the UNTR extension
   gitSync(mainRepo, ['update-index', '--split-index']);
+  // W115：上游这个 bug 的存在与否**由运行环境决定**，不能当作断言前提。
+  // 同一个 git 2.56.1 在不同 CI 运行里既出现过损坏枚举、也出现过健康枚举，所以这里
+  // 先**测量**当前世界，再各自断言行为契约；两个世界都必须满足同一组安全不变量。
   const zeroShared = readdirSync(join(mainRepo, '.git')).filter((n) => /^sharedindex\.0{40}$/.test(n));
-  assert.equal(zeroShared.length, 1, 'git 2.54 skipHash+split must produce the zero-OID shared base (upstream bug)');
   const lsCorrupt = gitSync(mainRepo, ['ls-files']);
-  assert.ok(!lsCorrupt.includes(tmsRel), `Corrupted split must lose real paths: ${lsCorrupt.slice(0, 120)}`);
+  const upstreamCorrupted = zeroShared.length === 1 && !lsCorrupt.includes(tmsRel);
   const cpCorruptIdx = await verifyGitControlPlane(mainRepo);
-  assert.equal(cpCorruptIdx.ok, true, 'Engine fallback trusts git plumbing: cp stays PASS on the git-corrupted index');
+  assert.equal(cpCorruptIdx.ok, true, 'Engine fallback trusts git plumbing: cp stays PASS regardless of upstream index corruption');
+  console.log(
+    `manyFiles probe: git=${gitSync(mainRepo, ['--version']).trim()} world=${upstreamCorrupted ? 'CORRUPTED(upstream loses paths)' : 'HEALTHY(upstream enumerates all)'} zeroTrailerBase=${zeroShared.length}`,
+  );
   // The same upstream corruption has TWO honest platform outcomes; accept both:
   //  (a) macOS: git status still exits 0 and enumerates 5,000 phantom untracked paths;
   //  (b) Linux git 2.54: git aborts with `BUG: wt-status.c:585: multiple renames on
@@ -1196,21 +1201,38 @@ try {
   try {
     const dirtyCorruptIdx = await listDirtyPaths(mainRepo);
     const phantomUntracked = dirtyCorruptIdx.filter((d) => d.untracked).length;
-    assert.ok(phantomUntracked >= trackedCount - 16, `Corrupted split must make tracked files phantom-dirty, got ${phantomUntracked}/${dirtyCorruptIdx.length} (tracked=${trackedCount})`);
-    corruptStatus = `status=PHANTOM(phantomDirty=${dirtyCorruptIdx.length})`;
+    if (upstreamCorrupted) {
+      assert.ok(phantomUntracked >= trackedCount - 16, `Corrupted split must make tracked files phantom-dirty, got ${phantomUntracked}/${dirtyCorruptIdx.length} (tracked=${trackedCount})`);
+      corruptStatus = `status=PHANTOM(phantomDirty=${dirtyCorruptIdx.length})`;
+    } else {
+      // 健康世界：受请求的配置组合本身必须是**干净**的，引擎不得凭空造出脏路径。
+      assert.equal(dirtyCorruptIdx.length, 0, `healthy split must report a clean tree, got ${dirtyCorruptIdx.length} entr(ies)`);
+      corruptStatus = 'status=CLEAN(dirty=0)';
+    }
   } catch (err) {
     assert.equal(err?.code, 'FIREWALL_BLOCKED', `git-status failure must be governed by .code, got ${err?.name ?? typeof err}: ${err?.message ?? err}`);
     assert.ok(String(err?.message ?? '').includes('git status unavailable'), `governed detail must say git status unavailable: ${err?.message ?? err}`);
+    assert.equal(upstreamCorrupted, true, 'a governed status failure must only be tolerated in the corrupted upstream world');
     corruptStatus = 'status=GOVERNED_FAIL_CLOSED(violationCode=FIREWALL_BLOCKED, git status unavailable)';
   }
+  // 只有在损坏世界里，git 才连 assume-unchanged 都标记不上；健康世界里它必须成功，
+  // 这本身就是「引擎/工具链未受损」的另一个独立证据。
   const markCorrupt = gitTry(mainRepo, ['update-index', '--assume-unchanged', dispatchProbeRel]);
-  assert.notEqual(markCorrupt.status, 0, 'git cannot even mark flags on the corrupted split');
-  assert.ok(markCorrupt.stderr.includes('Unable to mark file'), markCorrupt.stderr);
-  exposedBugs.push(
+  if (upstreamCorrupted) {
+    assert.notEqual(markCorrupt.status, 0, 'git cannot even mark flags on the corrupted split');
+    assert.ok(markCorrupt.stderr.includes('Unable to mark file'), markCorrupt.stderr);
+  } else {
+    assert.equal(markCorrupt.status, 0, `healthy world must allow assume-unchanged, got ${markCorrupt.stderr}`);
+    gitSync(mainRepo, ['update-index', '--no-assume-unchanged', dispatchProbeRel]);
+  }
+  const flagMark = upstreamCorrupted ? 'REFUSED' : 'OK';
+  if (upstreamCorrupted) exposedBugs.push(
     'UPSTREAM git 2.54.0: feature.manyFiles=true (implicit index.skipHash=true) + git update-index --split-index writes a zero-trailer shared base (sharedindex.0000...0000) and corrupts v4 path expansion — ls-files loses every real path, and git reset --hard SIGABRTs (unpack-trees BUG). git status itself is platform-dependent: macOS enumerates 5,000 phantom-untracked paths, while Linux git 2.54 aborts with `BUG: wt-status.c:585: multiple renames on the same target? how?`. BerryCode scanIndexClean falls back safely (v4 version gate + zero-trailer checksum gate); on Linux the failing status is now a governed FIREWALL_BLOCKED outcome (GitStatusUnavailableError, reconcile never lets it escape) instead of a raw throw. Recovery: index.skipHash=false + delete index/shared bases + reset --hard + re-split.',
   );
   console.log(
-    `manyFiles as-is: sharedindex.0000...0000 (skipHash zero trailer) | ls-files paths=CORRUPTED | controlPlane=PASS(fallback trusts git) | ${corruptStatus} | flagMark=REFUSED | UPSTREAM-BUG(git 2.54.0)`,
+    upstreamCorrupted
+      ? `manyFiles as-is: sharedindex.0000...0000 (skipHash zero trailer) | ls-files paths=CORRUPTED | controlPlane=PASS(fallback trusts git) | ${corruptStatus} | flagMark=${flagMark} | UPSTREAM-BUG(observed)`
+      : `manyFiles as-is: healthy split base | ls-files paths=COMPLETE | controlPlane=PASS | ${corruptStatus} | flagMark=${flagMark} | UPSTREAM-OK(fixed upstream)`,
   );
   if (corruptStatus.includes('GOVERNED_FAIL_CLOSED')) console.log('  governed detail: git status unavailable (FIREWALL_BLOCKED; no raw throw escaped listDirtyPaths)');
 
