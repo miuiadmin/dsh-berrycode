@@ -1,8 +1,26 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { verifyEventHashChain, type DiffGuardReport, type LedgerNote, type RunRecord } from '@berrycode/core';
+type PendingGitUndoView = import('./v2-commands.js').PendingGitUndoView;
+
+/** `git rev-parse HEAD` of the workspace (read-only); null when it cannot be resolved. */
+function headOf(repoRoot: string): string | null {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Lazy like migrate/auth-token: keeps v2-commands.js out of bin.js's static chunk (bin.js byte cap, node:sqlite isolation). */
+async function loadPendingGitUndoTools(): Promise<
+  Pick<typeof import('./v2-commands.js'), 'readPendingGitUndo' | 'renderPendingGitUndo'>
+> {
+  return import('./v2-commands.js');
+}
 
 export interface CliOptions {
   readonly cwd?: string;
@@ -32,7 +50,7 @@ const USAGE = [
   '                                                         --reanchor (TTY, human): re-establish the rollback anchor from the',
   '                                                         current state.db and clear CONTROL_PLANE_TAMPERED on consistent runs',
   '  selftest                                             Run BerryCode synthetic detector selftest',
-  '  export [--curia|--json] [--run <id>]                 Export flight report to $DSH_HOME/berrycode/exports/ (+ <cwd>/.agents)',
+  '  export [--curia|--overwrite|--json] [--run <id>]  Export flight report to $DSH_HOME/berrycode/exports/ (+ <cwd>/.agents)',
   '  migrate                                              Upgrade external SQLite state DB to current schema version',
   '  auth-token <runId> <action> [--note|--note-id]       Mint one-shot out-of-band human auth token (TTY required)',
   '  --help                                               Show this help message',
@@ -266,6 +284,7 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
 }
 
 async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
+  const { readPendingGitUndo, renderPendingGitUndo } = await loadPendingGitUndoTools();
   const res = await withExistingStore(cwd, dshHome, ({ repoRoot, store }) => {
     const sentinel = store.assertIntegritySentinel();
     if (!sentinel.ok) return fail(`CONTROL_PLANE_TAMPERED: ${sentinel.detail}`);
@@ -284,11 +303,18 @@ async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
     }));
     const done = snap.units.filter((u) => u.status === 'done').length;
     const proven = snap.oracles.filter((o) => o.proofStatus === 'proven').length;
+    // V2-R5: surface an unresolved F7 in-dispatch commit; pure read (listEvents), no DB write.
+    const pendingUndo = readPendingGitUndo(run.runId, store);
     return ok(
-      `BerryCode status: run=${run.runId} state=${run.state} tier=T${run.tier} ` +
+      [
+        `BerryCode status: run=${run.runId} state=${run.state} tier=T${run.tier} ` +
         `rev=${run.objectiveRevision} epoch=${run.workspaceTreeEpoch} reqs=${snap.reqs.length} ` +
         `units=${done}/${snap.units.length} oracles=${proven}/${snap.oracles.length} ` +
         `sentinel=${sentinelLabel} tokens=${run.spentTokens} usd=${run.spentUsd.toFixed(4)}`,
+        ...(pendingUndo
+          ? ['', renderPendingGitUndo(pendingUndo, { currentHead: headOf(repoRoot), withheld: run.pauseReason === 'CONTROL_PLANE_TAMPERED' })]
+          : []),
+      ].join('\n'),
     );
   });
   if (res.status === 'refused' || res.status === 'tampered') {
@@ -380,14 +406,16 @@ async function cmdSelftest(): Promise<CliResult> {
 function parseExportArgs(
   args: readonly string[],
 ):
-  | { readonly ok: true; readonly writeCuria: boolean; readonly jsonMode: boolean; readonly explicitRunId: string | undefined }
+  | { readonly ok: true; readonly writeCuria: boolean; readonly overwrite: boolean; readonly jsonMode: boolean; readonly explicitRunId: string | undefined }
   | { readonly ok: false; readonly result: CliResult } {
   let writeCuria = false;
+  let overwrite = false;
   let jsonMode = false;
   let explicitRunId: string | undefined;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] as string;
     if (arg === '--curia') writeCuria = true;
+    else if (arg === '--overwrite') overwrite = true;
     else if (arg === '--json') jsonMode = true;
     else if (arg === '--run' || arg.startsWith('--run=')) {
       explicitRunId = arg === '--run' ? args[++i] : arg.slice(6);
@@ -398,13 +426,13 @@ function parseExportArgs(
       return { ok: false, result: fail(`Unknown export option: ${arg}`) };
     }
   }
-  return { ok: true, writeCuria, jsonMode, explicitRunId };
+  return { ok: true, writeCuria, overwrite, jsonMode, explicitRunId };
 }
 
 async function cmdExport(cwd: string, args: readonly string[], dshHome?: string): Promise<CliResult> {
   const parsed = parseExportArgs(args);
   if (!parsed.ok) return parsed.result;
-  const { writeCuria, jsonMode, explicitRunId } = parsed;
+  const { writeCuria, overwrite, jsonMode, explicitRunId } = parsed;
   const res = await withExistingStore(cwd, dshHome, ({ engines, repoRoot, store }) => {
     const abs = resolve(repoRoot);
     const real = safeReal(abs);
@@ -419,6 +447,7 @@ async function cmdExport(cwd: string, args: readonly string[], dshHome?: string)
         runId,
         exportDir: join(resolveDshHome(dshHome), 'berrycode', 'exports'),
         ...(writeCuria ? { writeCuriaDir: join(repoRoot, '.agents') } : {}),
+        ...(overwrite ? { overwriteCuria: true } : {}),
       });
       if (jsonMode) return ok(JSON.stringify(r, null, 2));
       return ok(

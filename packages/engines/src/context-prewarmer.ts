@@ -65,6 +65,32 @@ const STOP_WORDS = new Set([
 const cleanWs = (s: string): string => s.replace(/\s+/g, ' ').trim();
 
 /**
+ * 宿主标记形态：`[/berry <verb>]`、`[/ultracode <verb>]`、`<system|user|assistant|host …>`（含闭合）、`[BERRYCODE …]`、
+ * 以及宿主围栏定界符 `<<<UNTRUSTED:` / `<<<END_UNTRUSTED:`（防止仓库内容伪造 / 提前闭合围栏）。
+ * 只匹配标记本身——正文里提到 `/berry status`（无方括号）或 `[BERRYCODE contract]` 这类小写非宿主词不受影响。
+ */
+type MarkerRule = readonly [RegExp, string | ((m: string) => string)];
+const corner = (open: string, close: string) => (m: string): string =>
+  m.replace(/[\[\]<>]/g, (c) => (c === open ? '⟦' : c === close ? '⟧' : c === '<' ? '‹' : '›'));
+const HOST_MARKER_RULES: readonly MarkerRule[] = [
+  [/\[\/(berry|ultracode)\s+([a-z-]+)([^\]\n]{0,60})\]/gi, '⟦/$1 $2$3⟧'],
+  [/<\/?\s*(system|user|assistant|host|instructions?|developer)\b[^<>\n]{0,40}>/gi, corner('<', '>')],
+  [/\[BERRYCODE(?:\]|\s+[A-Z][A-Z_]*[^\]\n]{0,80}\])/g, corner('[', ']')],
+  [/<<<\/?END_?UNTRUSTED:/g, '<<<UNTRUSTED;'],
+  [/<<<UNTRUSTED:/g, '<<<UNTRUSTED;'],
+];
+
+/**
+ * R5：预热包 / 恢复简报里的不可信文本（仓库文件内容、git 路径、ledger 笔记）在进入模型上下文前中和宿主标记。
+ * 内容保留为证据，只是不再能与宿主自己的指令 / 围栏定界符同名。控制字符一并去掉。
+ */
+export function sanitizeUntrustedText(text: string): string {
+  let out = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+  for (const [re, rep] of HOST_MARKER_RULES) out = typeof rep === 'function' ? out.replace(re, rep) : out.replace(re, rep);
+  return out;
+}
+
+/**
  * Meaningful path tokens for bm25 relevance. Generic tokens (src, ts, ...) are dropped: they match nearly every note,
  * and bm25 length normalization would then reorder an otherwise tied catalog, breaking L1 prefix stability.
  */
@@ -108,8 +134,9 @@ const listDir = (dir: string): readonly fs.Dirent[] => {
   }
 };
 
-const fitLines = (lines: readonly string[], maxBytes: number): string => {
+const fitLines = (rawLines: readonly string[], maxBytes: number): string => {
   const kept: string[] = [];
+  const lines = rawLines.map(sanitizeUntrustedText);
   for (let i = 0, bytes = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
     const add = (kept.length > 0 ? 1 : 0) + capsuleBytes(line);
@@ -235,7 +262,7 @@ function extractExportEntries(fileContent: string): readonly ExportEntry[] {
     const e = matchExportRule(joined.text);
     if (!e) continue;
     i = joined.last;
-    const raw = cleanWs(e.sig).replace(/[\s{=;:,]+$/, '');
+    const raw = sanitizeUntrustedText(cleanWs(e.sig).replace(/[\s{=;:,]+$/, ''));
     const cps = [...raw];
     const sig = cps.length <= 96 ? raw : `${cps.slice(0, 95).join('')}…`;
     if (sig && !seen.has(sig)) {
@@ -321,7 +348,7 @@ export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): r
     const rel = normalizePosixPath(path.relative(root, res.abs));
     if (!active.has(rel)) {
       const verSuffix = res.version ? ` v${res.version.replace(/^v/i, '')}` : '';
-      active.set(rel, `${rel} (${res.type}${verSuffix})`);
+      active.set(rel, sanitizeUntrustedText(`${rel} (${res.type}${verSuffix})`));
     }
     if (active.size >= maxPointers) break;
   }
@@ -368,7 +395,7 @@ async function collectCoChangeHints(root: string, relTargets: readonly string[])
   const counts = new Map<string, number>();
   for (const raw of log.stdout.split(/\r?\n/)) {
     const p = normalizePosixPath(raw.trim());
-    if (p && !tSet.has(p)) counts.set(p, (counts.get(p) ?? 0) + 1);
+    if (p && !tSet.has(p)) counts.set(sanitizeUntrustedText(p), (counts.get(p) ?? 0) + 1);
   }
   return [...counts.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -550,7 +577,7 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
           continue;
         }
         seen.add(n.noteId);
-        relevantNotes.push(truncateUtf8(`[${n.kind}] ${n.scopePath}: ${cleanWs(n.title)} — ${cleanWs(n.summary)}`, 180));
+        relevantNotes.push(truncateUtf8(sanitizeUntrustedText(`[${n.kind}] ${n.scopePath}: ${cleanWs(n.title)} — ${cleanWs(n.summary)}`), 180));
       }
     }
     return relevantNotes;

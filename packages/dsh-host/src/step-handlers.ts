@@ -151,6 +151,8 @@ async function runPreOracleAnalyzers(
   readonly isGitRepo: boolean;
   readonly diffText: string;
   readonly unitPaths: readonly string[];
+  /** R5：对账得到的工作区改动（Git 工作区 = 脏路径；非 Git 保留显式列表语义），用于覆盖率与验证记录，不含模型自报路径。 */
+  readonly reconciledPaths?: readonly string[];
   readonly failure: VerificationOutcome | null;
 }> {
   const { store, binding } = rc;
@@ -169,13 +171,19 @@ async function runPreOracleAnalyzers(
         )
       : changedPaths;
   const unitPaths = [...new Set([...(scopeDirty.length > 0 ? scopeDirty : changedPaths), ...(explicitPaths ?? [])])];
+  // R5：对账集合只取 Git 实测脏路径；模型自报 changedPaths 仅用于追加分析目标，不得进入覆盖率 / 绿色导出 / 验证记录。
+  const reconciledPaths = isGitRepo
+    ? [...new Set((await listDirtyPaths(binding.workspaceRoot).catch(() => []))
+        .filter((d) => d.status !== '!' && d.status !== 'R_ORIG')
+        .map((d) => normalizePosixPath(d.path)))]
+    : unitPaths;
 
   const makeFail = (failCode: BerryErrorCode, failDetail: string): VerificationOutcome => ({
     failCode,
     failCat: 'DETERMINISTIC_CODE_DEFECT',
     failDetail,
     receipts: [],
-    changedPaths: unitPaths,
+    changedPaths: reconciledPaths,
     isGitRepo,
   });
 
@@ -209,7 +217,18 @@ async function runPreOracleAnalyzers(
       return { isGitRepo, diffText, unitPaths, failure: makeFail('ORACLE_FAILED', detail) };
     }
   }
-  return { isGitRepo, diffText, unitPaths, failure: null };
+  return { isGitRepo, diffText, unitPaths, reconciledPaths, failure: null };
+}
+
+/** R5：`git cat-file -e <sha>^{commit}`；非 Git 工作区或 git 出错失败关闭。 */
+async function isCommitInRepo(workspaceRoot: string, sha: string): Promise<boolean> {
+  if (!/^[0-9a-f]{7,64}$/i.test(sha)) return false;
+  try {
+    const r = await execHardenedGit(workspaceRoot, ['cat-file', '-e', `${sha}^{commit}`], { timeoutMs: 3_000 });
+    return r.exitCode === 0;
+  } catch {
+    return false;
+  }
 }
 
 function selectOraclesForUnit(rc: RunContext, unit: WorkUnitRecord): OracleRecord[] {
@@ -267,6 +286,8 @@ interface OracleExecutionContext {
   readonly cfg: DshPluginConfig | undefined;
   readonly isGitRepo: boolean;
   readonly unitPaths: readonly string[];
+  /** R5：对账 diff（不含模型自报 changedPaths），仅用于验证结果 / 绿色导出 / 失败 touchedPaths。 */
+  readonly reconciledPaths: readonly string[];
   readonly baseFiles: ReadonlySet<string> | null;
   readonly preRunWip: ReadonlySet<string>;
   readonly prodGlobs: readonly string[];
@@ -390,7 +411,7 @@ async function handleFailedOracleReceipt(
     lockedTestPaths: meta.lockedTestPaths,
     closurePaths: Object.keys(meta.lockedClosureHashes),
     baseFiles: ec.baseFiles,
-    changedPaths: ec.unitPaths,
+    changedPaths: ec.reconciledPaths,
     receipt,
     failCode,
     failCat,
@@ -436,7 +457,7 @@ async function handleFailedOracleReceipt(
     failDetail: receipt.summary,
     failedOracleId: o.oracleId,
     receipts: ec.receipts,
-    changedPaths: ec.unitPaths,
+    changedPaths: ec.reconciledPaths,
     isGitRepo: ec.isGitRepo,
   };
 }
@@ -533,7 +554,7 @@ async function verifySingleOracle(
         failDetail: redGate.reason,
         failedOracleId: o.oracleId,
         receipts: ec.receipts,
-        changedPaths: ec.unitPaths,
+        changedPaths: ec.reconciledPaths,
         isGitRepo: ec.isGitRepo,
       };
     }
@@ -600,6 +621,7 @@ async function runVerification(
     cfg,
     isGitRepo: pre.isGitRepo,
     unitPaths: pre.unitPaths,
+    reconciledPaths: pre.reconciledPaths ?? pre.unitPaths,
     baseFiles,
     preRunWip: new Set(state.runWipBaselines.get(run.runId) ?? []),
     prodGlobs: rc.units.filter((u) => u.status !== 'retired').flatMap((u) => u.allowedWriteGlobs),
@@ -619,7 +641,7 @@ async function runVerification(
     config: cfg,
     receipts,
     unit,
-    changedPaths: pre.unitPaths,
+    changedPaths: ec.reconciledPaths,
     baseFiles,
     diffText: pre.diffText,
   });
@@ -637,7 +659,8 @@ async function runVerification(
     failCat: 'DETERMINISTIC_CODE_DEFECT',
     failDetail: covRes.ok ? '' : (covRes.detail ?? 'Rung 4 diff coverage threshold not met'),
     receipts,
-    changedPaths: pre.unitPaths,
+    // R5：覆盖率、onUnitVerified（green exports）与失败 touchedPaths 只认对账 diff，不认模型自报 changedPaths。
+    changedPaths: ec.reconciledPaths,
     isGitRepo: pre.isGitRepo,
     ...degraded,
     ...attributed,
@@ -1083,11 +1106,21 @@ async function handleSubmitUnitAction(
   if (unit.status === 'retired' || unit.status === 'done') {
     return errRes('GUARD_BLOCKED', `Unit ${unitId} is ${unit.status} and cannot be submitted`);
   }
-  if (run.activeUnitId !== null && run.activeUnitId !== unitId) {
+  if (run.activeUnitId === null) {
+    // R5：没有已 claim 的单元时任何单元都不得 submit——否则 pending 单元可绕过 claim_unit 的依赖 / 卫生 / 禁区脏路径基线。
+    return errRes('GUARD_BLOCKED', `Unit ${unitId} is not claimed (active_unit_id is null); call berry_step(claim_unit) before submit_unit`);
+  }
+  if (run.activeUnitId !== unitId) {
     return errRes(
       'GUARD_BLOCKED',
       `Unit ${unitId} does not match claimed active_unit_id ${run.activeUnitId}`,
     );
+  }
+  // R5：commitSha 由模型自报，只接受仓内真实存在的提交对象，不得把伪造 SHA 写进单元记录。
+  const claimedSha = asStr(args.commitSha);
+  if (claimedSha && claimedSha !== unit.commitSha) {
+    const real = await isCommitInRepo(binding.workspaceRoot, claimedSha);
+    if (!real) return errRes('GUARD_BLOCKED', `commitSha ${claimedSha} is not a commit in this repository`);
   }
 
   const observed = await scopedDiffObserved(binding.workspaceRoot, unit.allowedWriteGlobs);

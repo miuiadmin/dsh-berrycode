@@ -4,7 +4,12 @@
  */
 import type { BerryErrorCode, FailureCategory, WorkUnitRecord } from './types.js';
 import { normalizePosixPath } from './shell-firewall.js';
-import { checkStateWriteBlock, isExtendedCredentialPath } from './state-policy.js';
+import {
+  checkStateWriteBlock,
+  DEFAULT_PROTECTED_GOVERNANCE_GLOBS,
+  GOVERNANCE_WRITE_EXCEPTION_GLOBS,
+  isExtendedCredentialPath,
+} from './state-policy.js';
 
 export type FirewallViolationCode =
   | 'R1_CONTROL_PLANE'
@@ -164,10 +169,33 @@ const relativeToRepo = (path: string, repoRoot: string): string => {
   return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
 };
 
+const normGovernanceRel = (rel: string): string => stripDotSlash(rel.replace(/\\/g, '/')).toLowerCase();
+
+/** 例外路径按原样（大小写敏感）比较：保护集大小写不敏感地折叠，例外只放行精确的 `.agents/notes/` 前缀。 */
+const normExceptionRel = (rel: string): string => rel.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+
+/**
+ * R5：治理 / 提示词文件（AGENTS.md、CLAUDE.md、.cursorrules、SKILL.md、.agents/**、.berrycode/**、.dsh/** …）会被注入后续提示，
+ * 模型在 Run 内改写它们等于持久化提示注入。大小写不敏感匹配；唯一例外 `.agents/notes/**`（write-note 合法落点）。
+ */
+export function isGovernanceProtectedPath(repoRelPath: string): boolean {
+  const rel = normGovernanceRel(repoRelPath);
+  if (!rel || rel.startsWith('/') || rel.split('/').includes('..')) return false;
+  if (GOVERNANCE_WRITE_EXCEPTION_GLOBS.some((g) => globMatches(g, normExceptionRel(repoRelPath)))) return false;
+  return DEFAULT_PROTECTED_GOVERNANCE_GLOBS.some((g) => globMatches(g.toLowerCase(), rel));
+}
+
+/** 治理 glob 条目对 `.agents/notes/**` 例外路径不生效（锁定闭包比较复用；例外路径仍受租约与其他规则约束）。 */
+export const isGovernanceGlobExempted = (glob: string, repoRelPath: string): boolean =>
+  DEFAULT_PROTECTED_GOVERNANCE_GLOBS.includes(glob) &&
+  GOVERNANCE_WRITE_EXCEPTION_GLOBS.some((g) => globMatches(g, normExceptionRel(repoRelPath)));
+
 function isLocked(path: string, locked: readonly string[], root: string): boolean {
   const relative = relativeToRepo(path, root);
   return locked.some((rawEntry) => {
     const entry = stripDotSlash(rawEntry);
+    // R5：`.agents/**` 等治理 glob 不把 `.agents/notes/**` 的合法笔记写入当成锁定文件改动（否则会被对账回滚）。
+    if (isGovernanceGlobExempted(entry, relative)) return false;
     const normalized = normalizePosixPath(entry.startsWith('/') ? entry : `${root}/${entry}`);
     const hasWildcard = entry.includes('*') || entry.includes('?');
     return isUnder(path, normalized) || (hasWildcard && (globMatches(entry, relative) || globMatches(entry, path)));
@@ -191,6 +219,9 @@ function checkWritePath(
     return { code: 'R2_ESCAPE', path, detail: '越出仓库边界（含 symlink 逃逸与嵌套子模块）' };
   }
   const rel = relativeToRepo(path, root);
+  if (isGovernanceProtectedPath(rel)) {
+    return { code: 'R1_CONTROL_PLANE', path, detail: `命中治理/提示词文件保护区 ${rel}（会被注入后续提示，Run 内不可写）` };
+  }
   if (ctx.forbiddenGlobs.some((g) => globMatchesAny(g, rel, path))) {
     return { code: 'R2_NON_GOAL', path, detail: '命中 Non-Goal 写禁区' };
   }

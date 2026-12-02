@@ -387,8 +387,38 @@ export function shellPathUses(tokens: readonly ShellToken[], baseCwd: string): S
 const DETACHED_LAUNCHERS = new Set(['setsid', 'disown']);
 
 /**
+ * R5（R4-G2 残留）：调度器 / 会话脱离型命令——`at`/`batch`/`crontab`/`launchctl`/`screen`/`tmux`。
+ * 它们派生的进程活过本次派发，写入在 reconcile 之后才落盘。只看命令位（跳过 `env`/`nohup`/`sudo` 等包装器），
+ * 所以 `grep at file`、`echo screen` 不会被误伤。不带 `&` 的裸 `nohup` 是同步的（R4 已钉为允许），不在此列。
+ */
+const SCHEDULER_LAUNCHERS = new Set(['at', 'batch', 'crontab', 'launchctl', 'screen', 'tmux']);
+const SCHEDULER_WRAPPERS = new Set(['env', 'sudo', 'command', 'nice', 'timeout', 'exec', 'nohup']);
+
+/** Command-position word of a simple command after skipping wrappers and env assignments (`FOO=1 cmd`). */
+function commandPositionWord(cmd: readonly ShellToken[]): string | undefined {
+  const words = cmd.filter((t) => t.kind === 'word');
+  let i = 0;
+  while (i < words.length) {
+    const w = words[i]?.text;
+    if (w === undefined) return undefined;
+    const base = w.replace(/^.*\//, '');
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+      i += 1;
+      continue;
+    }
+    if (SCHEDULER_WRAPPERS.has(base)) {
+      i += 1;
+      continue;
+    }
+    return base;
+  }
+  return undefined;
+}
+
+/**
  * R4-G2：前台 shell 里会活过本次派发的进程——未加引号的 job-control `&`（含 `( … & )` 子壳）、`setsid` / `disown`，
- * 以及藏在 `$( … & )` / 反引号里的 `&`。对账只在 `next()` 返回时执行一次，这类写者在它之后才落盘，看不见；
+ * 以及藏在 `$( … & )` / 反引号里的 `&`；R5 再加命令位的调度器 / 会话脱离型命令。
+ * 对账只在 `next()` 返回时执行一次，这类写者在它之后才落盘，看不见；
  * 宿主据此要求改用 `run_in_background: true`（有登记写者 + job/settled 对账）。脚本里有裸 `wait` 的 `&` 视为同步。
  */
 export function detectDetachedJob(script: string, env: Readonly<Record<string, string>> = {}): string | null {
@@ -403,6 +433,8 @@ export function detectDetachedJob(script: string, env: Readonly<Record<string, s
       .map((w) => w.text.replace(/^.*\//, ''))
       .find((w) => DETACHED_LAUNCHERS.has(w));
     if (hit) return `\`${hit}\` (detaches from the dispatch)`;
+    const scheduler = commandPositionWord(cmd);
+    if (scheduler && SCHEDULER_LAUNCHERS.has(scheduler)) return `\`${scheduler}\` (schedules a process that outlives the dispatch)`;
   }
   if (/`[^`]*&(?!&)/.test(script) || /\$\([^)]*&(?!&)/.test(script)) return 'job-control `&` inside a command substitution';
   return null;

@@ -313,16 +313,6 @@ function applyFsmTransition(
   });
 }
 
-function isPidDead(p: number): boolean {
-  if (!Number.isSafeInteger(p) || p <= 0) return true;
-  try {
-    process.kill(p, 0);
-    return false;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code !== 'EPERM';
-  }
-}
-
 /** W103：PAUSED 的来源状态——最后一条 to=PAUSED 的 transition 事件的 from（跨 resume 不回看旧暂停）。 */
 function pausedFrom(store: SqliteStateStore, runId: string): RunState | null {
   const events = store.listEvents(runId);
@@ -608,11 +598,8 @@ async function handleResume(
   run: RunRecord,
   rc: ResolvedExecContext,
 ): Promise<CommandResult> {
-  const crashed =
-    run.state !== 'PAUSED' &&
-    (run.ownerSessionId !== rc.rootSessionId ||
-      run.leaseExpiresAt <= Date.now() ||
-      isPidDead(run.ownerPid));
+  // R5：存活判定复用 store 的 owner 身份规则（pid 被复用 / 租约超出上限都算可接管），不再各自用 pid-only 探测。
+  const crashed = run.state !== 'PAUSED' && (run.ownerSessionId !== rc.rootSessionId || store.isLeaseTakeable(run));
   let taken: RunRecord;
   try {
     taken = store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS);

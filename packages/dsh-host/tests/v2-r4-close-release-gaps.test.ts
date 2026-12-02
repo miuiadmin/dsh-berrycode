@@ -284,8 +284,7 @@ describe('V2-R4 item 4: a job/settled event is scoped to the emitting run/sessio
 
   it('a settled event from run A carrying run B\'s jobId neither unregisters B\'s writer nor reconciles B\'s snapshot', async () => {
     const r = await twoRunRig();
-    r.settled(r.sA, 'job-b');
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await r.settled(r.sA, 'job-b');
     expect(r.h.state.bgJobSnapshots.has('bg:job-b')).toBe(true);
     expect([...(r.h.state.activeBackgroundWriters.get(r.runB) ?? [])]).toEqual(['bg:job-b']);
     expect(r.reconcileCalls).toEqual([]);
@@ -294,8 +293,7 @@ describe('V2-R4 item 4: a job/settled event is scoped to the emitting run/sessio
 
   it('an unknown jobId is ignored: nothing unregistered, nothing reconciled', async () => {
     const r = await twoRunRig();
-    r.settled(r.sA, 'nope');
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await r.settled(r.sA, 'nope');
     expect(r.reconcileCalls).toEqual([]);
     expect(r.h.state.bgJobSnapshots.has('bg:job-b')).toBe(true);
     expect([...(r.h.state.activeBackgroundWriters.get(r.runB) ?? [])]).toEqual(['bg:job-b']);
@@ -304,8 +302,7 @@ describe('V2-R4 item 4: a job/settled event is scoped to the emitting run/sessio
 
   it('a settled event from a session without a run binding cannot touch any run', async () => {
     const r = await twoRunRig();
-    r.settled('s-unbound', 'job-b');
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await r.settled('s-unbound', 'job-b');
     expect(r.reconcileCalls).toEqual([]);
     expect(r.h.state.bgJobSnapshots.has('bg:job-b')).toBe(true);
     expect([...(r.h.state.activeBackgroundWriters.get(r.runB) ?? [])]).toEqual(['bg:job-b']);
@@ -313,8 +310,7 @@ describe('V2-R4 item 4: a job/settled event is scoped to the emitting run/sessio
 
   it('a settled event for the emitting run\'s own job reconciles its snapshot and releases its writer', async () => {
     const r = await twoRunRig();
-    r.settled(r.sA, 'job-a');
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await r.settled(r.sA, 'job-a');
     expect(r.reconcileCalls).toEqual([r.h.binding.workspaceRoot]);
     expect(r.h.state.pendingFirewallRollbacks.get(r.h.binding.runId) ?? 0).toBe(0);
     expect(r.h.state.bgJobSnapshots.has('bg:job-a')).toBe(false);

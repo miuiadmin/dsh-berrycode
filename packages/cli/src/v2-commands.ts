@@ -238,3 +238,64 @@ export async function runCmdAuthToken(args: readonly string[], deps: V2CliDeps):
   }
 }
 
+
+/** One unresolved F7 in-dispatch commit recorded by the host as `checkpoint{action:'pending_git_undo'}`. */
+export interface PendingGitUndoView {
+  readonly runId: string;
+  readonly workspaceRoot: string;
+  readonly capturedHead: string;
+  readonly head: string;
+  readonly offenders: readonly string[];
+  readonly reason: string;
+}
+
+type EventSource = { listEvents(runId: string): readonly { readonly kind: string; readonly payloadJson: string }[] };
+
+/**
+ * V2-R5 (R4 residual): read-only view of the latest unresolved `pending_git_undo` of a run. Mirrors the host's
+ * `loadPendingGitUndo` (packages/dsh-host/src/bridges/firewall-git-undo.ts) without importing the host: the CLI has
+ * zero runtime deps. A later `pending_git_undo_resolved` clears it; malformed records are ignored.
+ */
+export function readPendingGitUndo(runId: string, store: EventSource): PendingGitUndoView | null {
+  let pending: PendingGitUndoView | null = null;
+  for (const ev of store.listEvents(runId)) {
+    if (ev.kind !== 'checkpoint') continue;
+    let p: Record<string, unknown>;
+    try {
+      p = JSON.parse(ev.payloadJson) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (p.action === 'pending_git_undo_resolved') pending = null;
+    if (p.action !== 'pending_git_undo') continue;
+    if (typeof p.capturedHead !== 'string' || typeof p.head !== 'string' || !Array.isArray(p.offenders)) continue;
+    pending = {
+      runId,
+      workspaceRoot: typeof p.workspaceRoot === 'string' ? p.workspaceRoot : '',
+      capturedHead: p.capturedHead,
+      head: p.head,
+      offenders: p.offenders.filter((o): o is string => typeof o === 'string'),
+      reason: typeof p.reason === 'string' ? p.reason : '',
+    };
+  }
+  return pending;
+}
+
+const shortOid = (oid: string): string => oid.slice(0, 12);
+
+/**
+ * The `pending_git_undo` block for `berrycode status`. Next step is `/berry resume` (the host applies the guarded undo)
+ * once the operator cleared CONTROL_PLANE_TAMPERED with `berrycode rollback --reanchor`; until then that is the step.
+ */
+export function renderPendingGitUndo(rec: PendingGitUndoView, opts: { readonly currentHead: string | null; readonly withheld: boolean }): string {
+  const lines = [
+    `pending_git_undo: run=${rec.runId} (in-dispatch commit ${shortOid(rec.head)} still carries locked/forbidden paths)`,
+    `  captured=${shortOid(rec.capturedHead)} head=${shortOid(rec.head)} current=${opts.currentHead ? shortOid(opts.currentHead) : 'unknown'}` +
+      (rec.reason ? ` reason=${rec.reason}` : ''),
+    ...rec.offenders.map((o) => `  offender: ${o}`),
+    opts.withheld
+      ? '  next: run `berrycode rollback --reanchor` (TTY, human) to clear CONTROL_PLANE_TAMPERED, then `/berry resume` applies the guarded undo'
+      : '  next: `/berry resume` after `berrycode rollback --reanchor` cleared CONTROL_PLANE_TAMPERED (resume applies the guarded soft reset)',
+  ];
+  return lines.join('\n');
+}

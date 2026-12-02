@@ -1,6 +1,7 @@
 /** @berrycode/engines 仓外黑匣子战报与 Curia 2.7 合规导出器（Layer 1，零 DSH 依赖，0 LLM，< 50ms；docs/ARCHITECTURE.md §4.5）。 */
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
   verifyEventHashChain,
@@ -20,6 +21,10 @@ export interface FlightExportOptions {
   readonly exportDir: string;
   readonly writeCuriaDir?: string;
   readonly date?: string;
+  /** R5：显式允许覆盖仓内已存在的 Curia 文档（含 git 已跟踪文件）。默认拒绝，避免静默改写决策记录。 */
+  readonly overwriteCuria?: boolean;
+  /** R5：是否 git 已跟踪（测试可注入）。默认对 `<curiaDir>/..` 仓根执行 `git ls-files --error-unmatch`。 */
+  readonly isTracked?: (absPath: string, repoRoot: string) => boolean;
 }
 
 export interface FlightExportResult {
@@ -59,6 +64,41 @@ const cleanInline = (s: string): string => s.replace(/\r?\n+/g, ' ').replace(/\s
 const escCell = (s: string): string => cleanInline(s).replace(/\|/g, '\\|');
 const safeStem = (id: string): string => id.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^\.+/, '') || 'run';
 const safeSlug = (id: string): string => id.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'run';
+
+/**
+ * R5：写入前核验目标——预置符号链接 / 仓外硬链接别名会把导出重定向到任意文件（`~/.ssh/authorized_keys`），
+ * 已存在且未显式允许覆盖的文件不得被静默改写。`allowExisting` 仅对普通单链接文件放行。
+ */
+function assertSafeWriteTarget(target: string, opts: { readonly allowExisting: boolean; readonly label: string }): void {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(target);
+  } catch {
+    return; // does not exist yet: fine
+  }
+  if (st.isSymbolicLink()) throw new Error(`${opts.label}: refusing to write through a symlink at ${target}`);
+  if (!st.isFile()) throw new Error(`${opts.label}: refusing to overwrite non-regular file ${target}`);
+  if (st.nlink > 1) throw new Error(`${opts.label}: refusing to overwrite a hard-linked file (nlink=${st.nlink}) at ${target}`);
+  if (!opts.allowExisting) throw new Error(`${opts.label}: file already exists, pass overwriteCuria: true to overwrite ${target}`);
+}
+
+/** R5：目标目录的 realpath 必须仍在预期根下（`.agents/research` 被换成指向仓外的符号链接时拒绝）。 */
+function assertDirWithin(dir: string, root: string, label: string): void {
+  const realDir = realpathSync(dir);
+  const realRoot = realpathSync(root);
+  if (realDir !== realRoot && !realDir.startsWith(`${realRoot}${realRoot.endsWith('/') ? '' : '/'}`)) {
+    throw new Error(`${label}: directory ${dir} resolves outside ${root} (${realDir})`);
+  }
+}
+
+const defaultIsTracked = (absPath: string, repoRoot: string): boolean => {
+  try {
+    execFileSync('git', ['ls-files', '--error-unmatch', '--', resolve(absPath)], { cwd: repoRoot, stdio: 'pipe' });
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const writePrivate = (path: string, text: string): void => {
   writeFileSync(path, text, { encoding: 'utf8', mode: 0o600 });
@@ -222,6 +262,42 @@ function renderMarkdownDocs(
   return { externalMd, report, note };
 }
 
+interface CuriaTargets {
+  readonly reportPath: string;
+  readonly notePath: string;
+}
+
+/**
+ * R5：Curia 落盘目标核验。① 事件链断裂的运行不得作为「implemented」决策记录进仓（外部私有导出仍允许并标注）；
+ * ② `.agents/research` / `.agents/notes/implemented` 的 realpath 须在仓内；③ 已存在的文件默认不覆盖，
+ *    git 已跟踪的须显式 `overwriteCuria: true`（决策记录默认不可变）。
+ */
+function resolveCuriaTargets(options: FlightExportOptions, curiaFile: string, chainOk: boolean): CuriaTargets {
+  const curiaDir = resolve(options.writeCuriaDir!);
+  const repoRoot = dirname(curiaDir);
+  const reportPath = join(curiaDir, 'research', curiaFile);
+  const notePath = join(curiaDir, 'notes', 'implemented', curiaFile);
+  if (!chainOk) {
+    throw new Error(
+      `CONTROL_PLANE_TAMPERED: run ${options.runId} has a broken event hash chain; ` +
+        'refusing to write Curia records for a tampered run (use the external export)',
+    );
+  }
+  for (const dir of [join(curiaDir, 'research'), join(curiaDir, 'notes', 'implemented')]) {
+    mkdirSync(dir, { recursive: true });
+    assertDirWithin(dir, repoRoot, 'curia dir');
+  }
+  const isTracked = options.isTracked ?? defaultIsTracked;
+  const allowExisting = options.overwriteCuria === true;
+  for (const target of [reportPath, notePath]) {
+    if (!allowExisting && isTracked(target, repoRoot)) {
+      throw new Error(`curia: ${target} is a git-tracked file; pass overwriteCuria: true to overwrite a tracked document`);
+    }
+    assertSafeWriteTarget(target, { allowExisting, label: 'curia' });
+  }
+  return { reportPath, notePath };
+}
+
 export function exportFlightReport(options: FlightExportOptions): FlightExportResult {
   const started = performance.now();
   const date = resolveDate(options.date);
@@ -246,8 +322,13 @@ export function exportFlightReport(options: FlightExportOptions): FlightExportRe
   const mdPath = join(options.exportDir, `${stem}.md`);
   const { externalMd, report, note } = renderMarkdownDocs(data, matrix, chain, date, curiaFile);
 
+  // R5：仓外私有导出目录允许幂等重导（宿主自有目录），但目标本身不得是符号链接 / 硬链接 / 特殊文件。
   mkdirSync(options.exportDir, { recursive: true, mode: 0o700 });
   chmodSync(options.exportDir, 0o700);
+  assertSafeWriteTarget(jsonPath, { allowExisting: true, label: 'export json' });
+  assertSafeWriteTarget(mdPath, { allowExisting: true, label: 'export md' });
+  // R5：Curia 落盘前先全部核验（跟踪 / 存在 / 链接 / 目录逃逸 / 事件链），任一失败则一个字节都不写。
+  const curiaTargets = options.writeCuriaDir ? resolveCuriaTargets(options, curiaFile, chain.ok) : null;
 
   const elapsedHours = Math.round(Math.max(0, (data.run.updatedAt - data.run.startedAt) / 3_600_000) * 1000) / 1000;
   const payload = {
@@ -280,9 +361,9 @@ export function exportFlightReport(options: FlightExportOptions): FlightExportRe
 
   let curiaReportPath: string | null = null;
   let curiaNotePath: string | null = null;
-  if (options.writeCuriaDir) {
-    curiaReportPath = join(options.writeCuriaDir, 'research', curiaFile);
-    curiaNotePath = join(options.writeCuriaDir, 'notes', 'implemented', curiaFile);
+  if (options.writeCuriaDir && curiaTargets) {
+    curiaReportPath = curiaTargets.reportPath;
+    curiaNotePath = curiaTargets.notePath;
     mkdirSync(dirname(curiaReportPath), { recursive: true });
     mkdirSync(dirname(curiaNotePath), { recursive: true });
     writeFileSync(curiaReportPath, redactSensitiveText(report), 'utf8');

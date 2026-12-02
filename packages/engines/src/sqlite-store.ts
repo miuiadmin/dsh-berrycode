@@ -15,7 +15,8 @@ import {
   type StateTx,
   type TimeoutTier,
 } from '@berrycode/core';
-import { isPidAlive } from './internal.js';
+import { isPidAlive, processStartEpoch } from './internal.js';
+import { createGuardedClock, isOwnerProcessAlive, leaseValid, MAX_LEASE_MS, type GuardedClock } from './sqlite-store-lease.js';
 import { runSqliteMigrations, SCHEMA_V1_OBJECTS } from './sqlite-migrations.js';
 import { anchorPathFor, readStateAnchor, StateAnchorTracker, writeStateAnchor, type AnchorReadResult } from './sqlite-store-anchor.js';
 import { verifyRunsEventConsistency } from './sqlite-store-consistency.js';
@@ -61,6 +62,8 @@ import {
   type UpsertUnitInput,
 } from './sqlite-store-codec.js';
 
+export { processStartEpoch } from './internal.js';
+export { createGuardedClock, isOwnerProcessAlive, leaseValid, MAX_LEASE_MS, OWNER_START_SKEW_MS, type GuardedClock } from './sqlite-store-lease.js';
 export {
   buildFtsOrQuery,
   canonWs,
@@ -100,6 +103,10 @@ export class SqliteStateStore implements StateStorePort {
   readonly #db: DatabaseSync;
   readonly #isPidAlive: (pid: number) => boolean;
   readonly #now: () => number;
+  readonly #clockAnomaly: (() => string | null) | null;
+  readonly #processStartEpoch: (pid: number) => number | null;
+  /** R5：未注入 `now` 或显式注入身份探针时启用「pid 号被复用」判定；仅注入 `now` 的测试保持 pid-only 契约。 */
+  readonly #identityChecks: boolean;
   readonly #readOnly: boolean;
   readonly #workspaces: Set<string>;
   readonly #owners = new Map<string, string>();
@@ -126,11 +133,19 @@ export class SqliteStateStore implements StateStorePort {
     workspaceRoot?: string,
     forensic = false,
     anchor: AnchorReadResult = { kind: 'missing' },
+    identity: {
+      readonly enabled: boolean;
+      readonly processStartEpoch: (pid: number) => number | null;
+      readonly clockAnomaly: () => string | null;
+    } = { enabled: false, processStartEpoch: () => null, clockAnomaly: () => null },
   ) {
     this.#db = db;
     this.dbPath = dbPath;
     this.#isPidAlive = pidAlive;
     this.#now = now;
+    this.#processStartEpoch = identity.processStartEpoch;
+    this.#clockAnomaly = identity.clockAnomaly;
+    this.#identityChecks = identity.enabled;
     this.#readOnly = readOnly;
     this.#workspaces = new Set(workspaceRoot ? this.#expandWs(workspaceRoot) : []);
     this.#anchorPath = dbPath === ':memory:' ? null : anchorPathFor(dbPath);
@@ -154,14 +169,22 @@ export class SqliteStateStore implements StateStorePort {
     }
     const file = dbPath;
     const pidAlive = options.isPidAlive ?? isPidAlive;
-    const clock = options.now ?? (() => Date.now());
+    const guarded: GuardedClock | null = options.now ? null : createGuardedClock();
+    const clock = options.now ?? guarded!.now;
+    // R5：真实时钟（未注入 now）或显式注入身份探针时才比较 owner 进程启动时刻。
+    const optionsIdentityEnabled = options.now === undefined || options.processStartEpoch !== undefined;
+    const startEpoch = options.processStartEpoch ?? processStartEpoch;
     // V2-R3 S1(c): read the anchor before touching the DB, so a concurrent host commit between the two reads can only
     // make the DB *ahead* of the anchor (allowed), never behind (false tamper).
     const anchor: AnchorReadResult = file !== ':memory:' && existsSync(file) ? readStateAnchor(anchorPathFor(file)) : { kind: 'missing' };
     const launch = (db: DatabaseSync, readOnly: boolean, setup: () => void): SqliteStateStore => {
       try {
         setup();
-        return new SqliteStateStore(db, file, pidAlive, clock, readOnly, options.workspaceRoot, options.forensic === true, anchor);
+        return new SqliteStateStore(db, file, pidAlive, clock, readOnly, options.workspaceRoot, options.forensic === true, anchor, {
+          enabled: optionsIdentityEnabled,
+          processStartEpoch: startEpoch,
+          clockAnomaly: guarded ? guarded.anomaly : () => null,
+        });
       } catch (err) {
         db.close();
         throw err;
@@ -744,9 +767,9 @@ export class SqliteStateStore implements StateStorePort {
           const runId = String(r.run_id);
           const ownerSid = String(r.owner_session_id);
           const ownerPid = Number(r.owner_pid);
-          if (this.#owners.get(runId) === ownerSid || Number(r.lease_expires_at) <= now) return false;
+          if (this.#owners.get(runId) === ownerSid || !this.#leaseValid(mapRunRow(r), now)) return false;
           const liveLocal = liveRunOwners.get(runId)?.has(ownerSid) ?? false;
-          return liveLocal || (ownerPid !== process.pid && this.#isPidAlive(ownerPid));
+          return liveLocal || (ownerPid !== process.pid && this.#ownerProcessLive(mapRunRow(r)));
         })
         .map((r) => ({
           runId: String(r.run_id),
@@ -769,9 +792,66 @@ export class SqliteStateStore implements StateStorePort {
     return (this.#db.prepare(`SELECT * FROM runs${filter} ORDER BY updated_at DESC`).all() as DbRow[]).map(mapRunRow);
   }
 
+  /** 守护时钟最近一次检测到的墙钟异常（回拨 / 前跳）；注入 `now` 时恒为 null。 */
+  get clockAnomaly(): string | null {
+    return this.#clockAnomaly ? this.#clockAnomaly() : null;
+  }
+
+  /** 当前有效时刻（注入时钟或守护时钟）。 */
+  now(): number {
+    return this.#now();
+  }
+
+  #leaseValid(run: RunRecord, now = this.#now()): boolean {
+    return leaseValid(run.leaseExpiresAt, now);
+  }
+
+  /**
+   * 所有权记录时刻：最近一次指向当前 (session, pid) 的 recovery 事件的 created_at；否则为 createRun 的 started_at。
+   * owner 进程不可能在它记录所有权之后才启动，因此该时刻是「pid 号被复用」判定的基准。
+   */
+  #ownershipRecordedAt(run: RunRecord): number | null {
+    const row = this.#db
+      .prepare("SELECT created_at,payload_json FROM events WHERE run_id=? AND kind='recovery' ORDER BY seq DESC LIMIT 1")
+      .get(run.runId) as { created_at?: unknown; payload_json?: string } | undefined;
+    if (row?.payload_json) {
+      try {
+        const parsed = JSON.parse(row.payload_json) as { newOwnerSessionId?: unknown; newOwnerPid?: unknown };
+        if (parsed.newOwnerSessionId === run.ownerSessionId && parsed.newOwnerPid === run.ownerPid) return Number(row.created_at);
+      } catch {
+        // unparseable payload: fall through to started_at
+      }
+    }
+    return Number.isFinite(run.startedAt) ? run.startedAt : null;
+  }
+
+  /**
+   * R5 owner 存活 = pid 存活 且（启用身份判定时）该 pid 对应进程的启动时刻不晚于所有权记录时刻 + 容差。
+   * 「pid 号被无关进程复用」会被判为已死，不再阻塞接管；启动时刻不可得（无 /proc、ps 不可用）时回退到 pid-only。
+   */
+  #ownerProcessLive(run: RunRecord): boolean {
+    return isOwnerProcessAlive({
+      pid: run.ownerPid,
+      pidAlive: this.#isPidAlive,
+      identityEnabled: this.#identityChecks,
+      processStartEpoch: this.#processStartEpoch,
+      ownershipRecordedAt: this.#ownershipRecordedAt(run),
+    });
+  }
+
+  /** 宿主（/berry resume 等）复用的 owner 存活判定；只读、不触碰租约。 */
+  isOwnerProcessLive(run: RunRecord): boolean {
+    return this.#ownerProcessLive(run);
+  }
+
+  /** 租约是否可被他人接管（已过期 / 超出上限 / owner 进程已死或 pid 被复用）。 */
+  isLeaseTakeable(run: RunRecord): boolean {
+    return run.state === 'IDLE' || !this.#leaseValid(run) || !this.#ownerProcessLive(run);
+  }
+
   #assertLeaseFree(run: RunRecord, sessionId: string, pidAlive?: (pid: number) => boolean): void {
-    const alive = (pidAlive ?? this.#isPidAlive)(run.ownerPid);
-    if (run.state !== 'IDLE' && run.ownerSessionId !== sessionId && run.leaseExpiresAt > this.#now() && alive) {
+    const alive = pidAlive ? pidAlive(run.ownerPid) : this.#ownerProcessLive(run);
+    if (run.state !== 'IDLE' && run.ownerSessionId !== sessionId && this.#leaseValid(run) && alive) {
       throw new RunLockedError(run);
     }
   }

@@ -77,6 +77,7 @@ import {
   toCanonicalBaseRelPath,
 } from './firewall-helpers.js';
 import { checkDetachedForegroundJob, checkShellExecution } from './firewall-shell-gates.js';
+import { opaqueWriteDecision } from './firewall-mcp-writes.js';
 
 export { listBaseCommitFiles, toCanonicalBaseRelPath };
 
@@ -114,11 +115,16 @@ const SAFE_READ_ONLY_MCP_RE =
   /^mcp__(?:.+__)?(?:read|get|list|search|query|find|fetch|describe|inspect|stat|view|show|status)(?:_[a-z0-9-]+)*$/i;
 
 const NON_FS_CONTROL_TOOLS = new Set(['update_goal', 'create_goal', 'todo_write']);
+/** R5：宿主自有的交互式 MCP 别名（capabilities.ts 的 ASK_USER_TOOLS），不是不透明写。 */
+const HOST_INTERACTIVE_MCP_TOOLS = new Set(['mcp__hapi__ask_user_question']);
 
 const isReadOnlyToolName = (name: string): boolean =>
   READ_ONLY_TOOL_ALLOWLIST.has(name) ||
   NON_FS_CONTROL_TOOLS.has(name) ||
+  HOST_INTERACTIVE_MCP_TOOLS.has(name) ||
   SAFE_READ_ONLY_MCP_RE.test(name);
+
+const isSafeReadOnlyMcp = (name: string): boolean => SAFE_READ_ONLY_MCP_RE.test(name);
 
 const WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor']);
 const SHELL_TOOLS = /^(?:(?:ba|z|k|c|da|fi|a)?sh|pwsh|powershell|shell|cmd|command)$/i;
@@ -576,23 +582,9 @@ function checkActivePolicyRestrictions(
       { tool: exec.name },
     );
   }
-  const blockedOpaqueWrite =
-    (activePolicy.denyAllWrites || activePolicy.noLease === true) &&
-    !isReadOnlyToolName(exec.name) &&
-    !HOST_INTERNAL_TOOLS.has(exec.name) &&
-    extractTargetPaths(exec).length === 0;
-  if (blockedOpaqueWrite) {
-    const detail = activePolicy.stateBlockReason ?? 'writes blocked';
-    return mkBlock(
-      `R2_OUT_OF_LEASE: ${activePolicy.stateBlockReason ?? 'writes blocked in current state'}`,
-      'FIREWALL_BLOCKED',
-      {
-        tool: exec.name,
-        policy: 'R2_OUT_OF_LEASE',
-        violations: [{ code: 'R2_OUT_OF_LEASE', path: '.', detail }],
-      },
-    );
-  }
+  // berry-allow: SECURITY_GUARD_REGRESSION MCP opaque-write / shell-arg gates moved to firewall-mcp-writes.ts — same checks, one home.
+  const opaque = opaqueWriteDecision(exec, activePolicy, isReadOnlyToolName, extractTargetPaths, mkBlock);
+  if (opaque) return opaque;
   return undefined;
 }
 
@@ -874,7 +866,8 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   }
 
   const rawPaths = extractTargetPaths(exec);
-  const isReadOnly = READ_ONLY_TOOL_ALLOWLIST.has(exec.name);
+  // R5：段锚定的只读 MCP 工具（`mcp__x__read_file`）与内置只读工具同等对待——只做 R1 检查，不被租约 / 范围规则误伤。
+  const isReadOnly = READ_ONLY_TOOL_ALLOWLIST.has(exec.name) || isSafeReadOnlyMcp(exec.name);
   const resolvedPaths: string[] = [];
   if (rawPaths.length > 0 && (WRITE_TOOLS.has(exec.name) || activePolicy !== null || isReadOnly)) {
     const checkCtx: PathCheckContext = {

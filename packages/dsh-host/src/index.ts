@@ -104,7 +104,7 @@ interface HostRuntimeHelpers {
 }
 
 /** A `job/settled` event is only trusted for the run bound to its (root) session; unknown or foreign jobIds are ignored. */
-export function handleJobSettledEvent(h: HostRuntimeHelpers, event: DshSessionEvent): void {
+export async function handleJobSettledEvent(h: HostRuntimeHelpers, event: DshSessionEvent): Promise<void> {
   const jid = event.jobId ?? (typeof event.payload?.jobId === 'string' ? event.payload.jobId : '');
   const tok = typeof event.payload?.token === 'string' ? event.payload.token : '';
   const keys = [
@@ -117,7 +117,7 @@ export function handleJobSettledEvent(h: HostRuntimeHelpers, event: DshSessionEv
   const sid = event.sessionId;
   const root = sid ? h.state.resolveRootSession(sid) : undefined;
   const runId = root ? (h.state.sessionToRun.get(root)?.runId ?? null) : null;
-  void settleBackgroundJobs({ state: h.state, service: h.service, gitEngine: h.gitEngine, ctx: h.ctx }, keys, { runId });
+  await settleBackgroundJobs({ state: h.state, service: h.service, gitEngine: h.gitEngine, ctx: h.ctx }, keys, { runId });
 }
 
 function handleUserMessageBoot(

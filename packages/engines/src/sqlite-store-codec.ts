@@ -57,6 +57,11 @@ export interface SqliteStateStoreOptions {
   readonly migrate?: boolean;
   readonly isPidAlive?: (pid: number) => boolean;
   readonly now?: () => number;
+  /**
+   * R5 进程身份探针：pid → 进程启动时刻（epoch ms），不可得返回 null。生产默认 `processStartEpoch`；仅在未注入 `now`
+   * （真实时钟）或显式注入本探针时参与「pid 号被复用」判定。
+   */
+  readonly processStartEpoch?: (pid: number) => number | null;
 }
 
 export interface CreateRunInput {

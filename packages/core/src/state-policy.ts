@@ -23,11 +23,26 @@ export interface StateWritePolicy {
   readonly reason?: string;
 }
 
+/**
+ * R5 治理 / 提示词文件保护集：这些文件会被注入后续提示（项目 AGENTS.md、技能、计划、归档清单），模型在 Run 内改写它们
+ * 即等于持久化提示注入，因此按控制面（R1_CONTROL_PLANE）拒绝，且与单元租约无关（`**` 租约也不能解锁）。
+ * 唯一例外：`.agents/notes/**` 是 write-note 的合法落点（EXECUTING 下带租约可写）。
+ */
 export const DEFAULT_PROTECTED_GOVERNANCE_GLOBS: readonly string[] = [
-  '.berrycode/arch-manifest.yaml',
-  '.berrycode/arch-manifest.yml',
-  '.agents/tools/check-docs.mjs',
+  '.berrycode/**',
+  '.dsh/**',
+  '.claude/**',
+  '.cursor/**',
+  '.github/copilot-instructions.md',
+  '.agents/**',
+  'AGENTS.md',
+  'CLAUDE.md',
+  '.cursorrules',
+  'SKILL.md',
 ];
+
+/** 治理保护集的合法写例外（前缀精确：`.agents/notes.md`、`.agents/notesX/` 不在例外内）；判定见 firewall.ts isGovernanceProtectedPath。 */
+export const GOVERNANCE_WRITE_EXCEPTION_GLOBS: readonly string[] = ['.agents/notes/**'];
 
 const SCOPING_TEST_SUFFIX_RE =
   /(?:^|\/)(?:[^/]+\.(?:test|spec)\.(?:[cm]?[jt]sx?)|test_[^/]+\.py|[^/]+_test\.(?:py|go|rs))$/i;
