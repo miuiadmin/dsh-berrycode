@@ -2,6 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+// 机器自适应安全网：每个用例都真的 spawn 子进程跑 12-leg selftest（git/node/tsc），
+// 裸 30s 常量在 2 vCPU CI 上不随机器系数放大。统一走 harnessBudget（本地 2x=30s，CI 放大）。
+import { harnessBudget } from '../../../examples/perf-budget.mjs';
 import {
   GitWorkspaceEngine,
   runBerrySelftest,
@@ -64,7 +67,7 @@ describe('packages/engines barrel exports & 12-leg selftest engine', () => {
     }
     expect(report.passed).toBe(12);
     expect(report.ok).toBe(true);
-  }, 30_000);
+  }, Math.round(harnessBudget(15_000)));
 
   it('turns RED on leg 2 when a sabotaged mute diffGuardFn is injected', async () => {
     const report = await runBerrySelftest({
@@ -78,7 +81,7 @@ describe('packages/engines barrel exports & 12-leg selftest engine', () => {
     expect(leg2?.name).toBe('diff_guard_blocks_slop_and_backdoors');
     expect(leg2?.ok).toBe(false);
     expect(report.legs.filter((l) => !l.ok).map((l) => l.leg)).toEqual([2]);
-  }, 30_000);
+  }, Math.round(harnessBudget(15_000)));
 
   it('turns RED on leg 11 when a sabotaged verifyAssessmentHook blindly trusts shell verdicts', async () => {
     const report = await runBerrySelftest({
@@ -96,7 +99,7 @@ describe('packages/engines barrel exports & 12-leg selftest engine', () => {
     expect(leg11?.name).toBe('anti_shell_assessment_and_ghost_path');
     expect(leg11?.ok).toBe(false);
     expect(report.legs.filter((l) => !l.ok).map((l) => l.leg)).toEqual([11]);
-  }, 30_000);
+  }, Math.round(harnessBudget(15_000)));
 
   it('leg 12 invokes real exportFlightReport and validates both generated Curia files against check-docs --strict (ENG-22)', async () => {
     let observedPaths: readonly string[] = [];
@@ -112,5 +115,5 @@ describe('packages/engines barrel exports & 12-leg selftest engine', () => {
     expect(observedPaths).toHaveLength(2);
     expect(observedPaths.some((p) => p.replace(/\\/g, '/').startsWith('.agents/research/'))).toBe(true);
     expect(observedPaths.some((p) => p.replace(/\\/g, '/').startsWith('.agents/notes/implemented/'))).toBe(true);
-  }, 30_000);
+  }, Math.round(harnessBudget(15_000)));
 });

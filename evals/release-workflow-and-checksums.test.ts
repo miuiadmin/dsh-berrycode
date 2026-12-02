@@ -258,6 +258,70 @@ describe('release workflow security & checksum pack contract', () => {
     ).toBe(true);
   });
 
+  // W112：补齐 Wave 111 审计指出的 9 个未覆盖点。此前「删掉 heavy-b 分片」或「把 4 forks 塞回 heavy」
+  // 都能让门禁保持绿色——那正是 Wave 108 真实回归的形状。以下断言全部为结构性、可失败。
+  it('4. enforces the three-job tier matrix: publish is gated on all shards, forks are fast-only, ablation rides the fast leg', () => {
+    const ciRaw = readFileSync(CI_WORKFLOW_PATH, 'utf8');
+    const releaseRaw = readFileSync(RELEASE_WORKFLOW_PATH, 'utf8');
+
+    // (i) publish must depend on verify, and verify must be unconditional (no if / no continue-on-error).
+    const releaseLines = releaseRaw.split(/\r?\n/);
+    const needsLine = releaseLines.find((l) => /^\s+needs:\s*\[?\s*verify/.test(l));
+    expect(needsLine, 'release job must declare `needs: [verify]` so a red verify leg blocks publishing').toBeTruthy();
+    expect(
+      // job 级 if 的缩进与 needs: 相同（4 空格）；步骤级 if 更深，属合法用法（reuse 判定）。
+      /^ {4}if:/m.test(releaseRaw.slice(0, releaseRaw.indexOf('needs: [verify]'))),
+      'the verify job must not carry a job-level if; a skipped verify leg would publish untested code',
+    ).toBe(false);
+    expect(releaseRaw, 'no job may set continue-on-error, which would let a red leg pass').not.toMatch(/^\s*continue-on-error:\s*true/m);
+    expect(releaseRaw, 'verify must not use fail-fast, so one shard failure cannot mask another').toMatch(/fail-fast:\s*false/);
+
+    // (ii) matrix completeness: parse the include: entries, so dropping a shard cannot hide behind a
+    // stray mention of its name elsewhere in the file (this assertion is what makes a dropped shard RED).
+    const matrixTiers = [...releaseRaw.matchAll(/^\s*-\s*tier:\s*([a-z-]+)\s*$/gm)].map((m) => m[1]!);
+    expect(
+      [...matrixTiers].sort(),
+      'release.yml verify matrix must be exactly the three tiers; dropping a shard would leave it untested',
+    ).toEqual(['fast', 'heavy-a', 'heavy-b']);
+    // 反向：CI 的三个 job 也必须都在（job 定义行，而非注释里的字样）。
+    const ciJobs = [...ciRaw.matchAll(/^ {2}([a-z][a-z0-9-]*):\s*$/gm)].map((m) => m[1]!);
+    for (const job of ['fast', 'heavy-a', 'heavy-b']) {
+      expect(ciJobs, `ci.yml must define a job named ${job}`).toContain(job);
+    }
+
+    // (iii) fork policy: fast gets 4, heavy shards must NOT get a fork override (Wave 108 cost +100s on CI).
+    const ciTierSteps = [...ciRaw.matchAll(/BERRY_TEST_TIER:\s*([a-z-]+)[\s\S]{0,400}?BERRY_TEST_FORKS:\s*'?(\d+)'?/g)].map(
+      (m) => ({ tier: m[1]!, forks: m[2]! }),
+    );
+    expect(ciTierSteps.length, 'ci.yml must bind BERRY_TEST_FORKS next to a tier').toBeGreaterThan(0);
+    expect(
+      ciTierSteps.filter((s) => s.tier.startsWith('heavy')),
+      'heavy shards must not override forks; the Wave 108 measurement showed 3 forks costs +100s',
+    ).toEqual([]);
+    expect(
+      ciTierSteps.find((s) => s.tier === 'fast')?.forks,
+      'the fast leg must keep the 4-fork override, which CI measured as a genuine win',
+    ).toBe('4');
+
+    // (iv) ablation placement: it must be reachable from the fast tier only.
+    const ablationGuards = [...ciRaw.matchAll(/([\s\S]{0,600}?)run:\s*pnpm run test:ablation/g)].map((m) => m[1] ?? '');
+    expect(ablationGuards.length, 'ci.yml must run the ablation suite').toBeGreaterThan(0);
+    for (const guard of ablationGuards) {
+      // 该步骤必须与 fast 层同处一个 job：要么同 job 的测试步骤注入 tier=fast，要么显式条件限定 fast。
+      const stepIndex = ciRaw.indexOf('run: pnpm run test:ablation');
+      const jobStart = ciRaw.lastIndexOf('\n  fast:', stepIndex) > ciRaw.lastIndexOf('\n  heavy-a:', stepIndex) ? 'fast' : 'other';
+      expect(
+        jobStart === 'fast' || /matrix\.tier == 'fast'/.test(guard),
+        'the ablation step must live in the fast job, or be explicitly gated to the fast tier',
+      ).toBe(true);
+    }
+
+    // (v) a tier value that the config does not know must fail closed rather than run zero tests.
+    const configRaw = readFileSync(join(REPO_ROOT, 'vitest.config.ts'), 'utf8');
+    expect(configRaw, 'vitest.config.ts must reject unknown tier values').toMatch(/throw new Error/);
+    expect(configRaw, 'the accepted tier list must include the shards').toMatch(/heavy-a/);
+  });
+
   it(
     '2. executes scripts/pack-release.mjs live and verifies byte-for-byte SHA-256 parity with SHA256SUMS.txt',
     () => {

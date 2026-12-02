@@ -666,7 +666,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
             pathToFileURL(cockpitEntry).href,
             pathToFileURL(parallelEntry).href,
           ],
-          { cwd: tmpUnpack, encoding: 'utf8', timeout: 15_000 },
+          { cwd: tmpUnpack, encoding: 'utf8', timeout: Math.round(harnessBudget(15_000)) },
         ).trim();
         expect(JSON.parse(pureNodeProbe)).toEqual([
           'dsh-berrycode',

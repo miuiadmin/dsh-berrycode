@@ -19,6 +19,37 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+/**
+ * Run `fn` with this process's temp root pointed at a private directory.
+ *
+ * The mutator creates its sandbox via `mkdtempSync(join(tmpdir(), 'berry-mutator-'))`,
+ * i.e. it follows `TMPDIR`/`TMP`/`TEMP` at call time. Scanning that private root
+ * instead of the shared global `os.tmpdir()` keeps the leak assertion exact while
+ * making it immune to another fork's fixtures (e.g. `large-scale-bugfixes-regression`
+ * creates `berry-mutator-env-*` in the global temp dir). Same pattern as
+ * `extensions-security-and-stress`, `extensions-pack-and-load` and
+ * `full-stack-extensions-integration`.
+ */
+async function withIsolatedTmpDir<T>(fn: (isoTmp: string) => Promise<T>): Promise<T> {
+  const isoTmp = makeTempDir('berry-ext-optional-isotmp-');
+  const prevTmpdir = process.env.TMPDIR;
+  const prevTmp = process.env.TMP;
+  const prevTemp = process.env.TEMP;
+  process.env.TMPDIR = isoTmp;
+  process.env.TMP = isoTmp;
+  process.env.TEMP = isoTmp;
+  try {
+    return await fn(isoTmp);
+  } finally {
+    if (prevTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpdir;
+    if (prevTmp === undefined) delete process.env.TMP;
+    else process.env.TMP = prevTmp;
+    if (prevTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = prevTemp;
+  }
+}
+
 function createHostHarness(workspaceRoot: string) {
   const state = new BerrycodeRuntimeState({ now: () => 1_700_000_000_000 });
   activeStates.push(state);
@@ -311,13 +342,21 @@ describe('official optional extensions (outside 7,200 LOC core budget)', () => {
       expect(readFileSync(outsideFile, 'utf8')).toBe(outsideOrig);
     }
 
-    // Temp sandbox directory is removed even when verification runs and completes or aborts
-    const before = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-')));
-    const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'] });
-    const aborted = await verifier.verify(baseInput, { aborted: true });
-    expect(aborted.skippedCount).toBe(1);
-    const after = readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-') && !before.has(f));
-    expect(after).toEqual([]);
+    // Temp sandbox directory is removed even when verification runs and completes or aborts.
+    // Scope the leak scan to this process's private temp root: the mutator follows TMPDIR, so a
+    // zero-entry diff here proves our own code leaked nothing without seeing another fork's
+    // `berry-mutator-*` fixtures in the shared global temp dir.
+    await withIsolatedTmpDir(async (isoTmp) => {
+      // Guard the scoping itself: if the env plumbing ever regresses, fail here instead of
+      // silently scanning the global dir again (which is what made the assertion racy).
+      expect(tmpdir()).toBe(isoTmp);
+      const before = new Set(readdirSync(isoTmp).filter((f) => f.startsWith('berry-mutator-')));
+      const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'] });
+      const aborted = await verifier.verify(baseInput, { aborted: true });
+      expect(aborted.skippedCount).toBe(1);
+      const after = readdirSync(isoTmp).filter((f) => f.startsWith('berry-mutator-') && !before.has(f));
+      expect(after).toEqual([]);
+    });
   });
 
   it('dsh-berrycode-parallel blocks symlink escape in integrateSlot and cleans up temp worktrees on error and cleanupAll', async () => {

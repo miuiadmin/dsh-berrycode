@@ -80,6 +80,10 @@ afterEach(() => {
   }
 });
 
+// Every case here drives real git / node / tsc / SQLite work, so the inherited
+// 15s vitest default is infrastructure budget, not a behaviour assertion. Each
+// case routes its safety-net timeout through the single-source harnessBudget:
+// 2x locally, scaled by the CI machine factor. Never a bare constant.
 describe('Large-Scale 9-Bug Regression Suite', () => {
   it('Bug 1: filters gitignored dist/*.js from submit_unit, /berry review, reuse catalog, and prewarm pack', async () => {
     const repo = initGitRepo('berry-bug1-', {
@@ -158,7 +162,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
     });
     expect(pack.reuseCatalog).toContain('formatMoneyCents');
     expect(pack.relevantNotes.some((n) => n.includes('Money rounding'))).toBe(true);
-  });
+  }, Math.round(harnessBudget(15_000)));
 
   it('Bug 2 & 3: uncapped 6-package tsconfig discovery catches #6 TS2322 via CLI check, caches clean tsc digests, and scopes submit_unit analyzers', async () => {
     const pkgs = [
@@ -380,7 +384,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
       expect(r2.pauseReason).toBeUndefined();
     }
     expect(store.getActiveRun(repo)?.state).toBe('EXECUTING');
-  });
+  }, Math.round(harnessBudget(15_000)));
 
   it('Bug 7: validateOracleArgv & parseMachineReport support python3 -m unittest and runOracleInPlace enforces contained cwd', async () => {
     expect(validateOracleArgv(['python3', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_*.py'])).toEqual({ ok: true, framework: 'unittest' });
@@ -419,7 +423,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
       expect(ok.ok).toBe(true);
       expect(ok.passedCount).toBe(1);
     }
-  });
+  }, Math.round(harnessBudget(15_000)));
 
   it('Bug 8 & 9: linked git worktrees deduplicate in-process handles, avoid cross-process false CONTROL_PLANE_TAMPERED, and isolate CLI berrycode debt per workspace', async () => {
     const repo = initGitRepo('berry-bug89-main-', { 'src/app.ts': 'export const v = 1;\n' });
@@ -491,7 +495,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
     } finally {
       try { git(repo, ['worktree', 'remove', '--force', wt]); } catch { /* ignore */ }
     }
-  });
+  }, Math.round(harnessBudget(15_000)));
 
   it('Demo #19 Bug 2: mutator inferOracleScopePrefixes ignores root .env.* and polyglot config files so package-scoped oracles do not mutate sibling packages', async () => {
     const repo = initGitRepo('berry-mutator-env-', {
@@ -522,7 +526,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
     });
     expect(res.ok, res.summary).toBe(true);
     expect(res.summary).toContain('skipped');
-  });
+  }, Math.round(harnessBudget(15_000)));
 
   it('Demo #21 Bug 4: cold /berry resume rehydrates state.reuseCatalogs from SQLite shared_primitive notes for A4 recovery and subsequent slice_closeout workflows', async () => {
     const repo = initGitRepo('berry-resume-catalog-', { 'src/shared.ts': 'export function calcTax(v: number): number { return v * 0.1; }\n' });
@@ -593,5 +597,5 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
       if (prevRetainer !== undefined) g[HMR_RETAINER_SYMBOL] = prevRetainer;
       else delete g[HMR_RETAINER_SYMBOL];
     }
-  });
+  }, Math.round(harnessBudget(15_000)));
 });
