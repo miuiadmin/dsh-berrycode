@@ -250,6 +250,21 @@ describe('judge-runner: real execution, zero-tests, skipped, coverage, TOCTOU, b
     expect(zeroRes.exitCode).toBe(0);
     expect(zeroRes.errorCode).toBe('ZERO_TESTS_EXECUTED');
 
+    // 1b. Same zero-test refusal must not depend on a parseable machine
+    // report. A runner that exits 0 with no output at all ("nothing ran") is the
+    // exact false-green the guard exists to stop; a fake `node` on PATH proves
+    // the parsed === null path is enforced independently of exitCode.
+    const fakeBin = makeTempDir('berry-fake-node-');
+    writeFileSync(join(fakeBin, 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    chmodSync(join(fakeBin, 'node'), 0o755);
+    const silentRes = await runOracleInPlace(mkInput('tests/empty.test.mjs'), {
+      env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ''}` },
+    });
+    expect(silentRes.ok).toBe(false);
+    expect(silentRes.exitCode).toBe(0);
+    expect(silentRes.errorCode).toBe('ZERO_TESTS_EXECUTED');
+    expect(silentRes.passedCount).toBe(0);
+
     // 2. Skipped test -> ok: false
     const skipRes = await runOracleInPlace(mkInput('tests/skipped.test.mjs'));
     expect(skipRes.ok).toBe(false);

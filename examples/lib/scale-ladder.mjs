@@ -42,13 +42,14 @@ import {
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { registerHooks } from 'node:module';
-import { homedir, tmpdir } from 'node:os';
+import { availableParallelism, homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
+import { Worker } from 'node:worker_threads';
 
 const execFileAsync = promisify(execFile);
 
@@ -119,6 +120,76 @@ function verifyBuiltBundles() {
   assert.ok(existsSync(CLI_BUNDLE), `Missing compiled CLI bundle: ${CLI_BUNDLE}`);
   assert.ok(existsSync(TSC_BIN), `Missing workspace TypeScript compiler: ${TSC_BIN}`);
   assert.ok(existsSync(CHECK_DOCS_SRC), `Missing Curia check-docs.mjs: ${CHECK_DOCS_SRC}`);
+}
+
+// ============================================================================
+// Sandbox teardown (100k-200k files at the extreme tier)
+// ============================================================================
+//
+// `cleanup` used to be a single recursive `rmSync` of the per-run sandbox root:
+// one thread unlinking ~100k files, measured at 15.5-15.9s on APFS (the whole
+// cleanup phase).  The subtrees are independent, so the bulk is fanned out over
+// worker threads (measured ~8.0s with 8 workers on the same tree); the final
+// recursive `rmSync` of the root stays authoritative, so a worker that fails
+// can only make teardown slower, never leak.  The sandbox is a fresh mkdtemp
+// path per run and its git worktree registration lives inside
+// `main-repo/.git/worktrees`, so removing the root reclaims everything -
+// including a worktree still linked on a failure path - with no dangling
+// registration a later run could observe.
+const RM_WORKER_SOURCE = `
+const { parentPort, workerData } = process.getBuiltinModule('node:worker_threads');
+const { rmSync } = process.getBuiltinModule('node:fs');
+for (const path of workerData) rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+parentPort.postMessage(null);
+`;
+
+// Split the tree into disjoint units so every worker gets a real payload.  The
+// cut is at depth 3 (root -> main-repo -> space -> svc-NNN), which is exactly
+// the 100k tier's service subtrees; a subtree deeper than that which is still
+// very wide is split further instead of becoming one oversized unit.
+function collectRemovalUnits(dir, units, depth = 0) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return; // Already gone or unreadable: the authoritative rmSync reports it.
+  }
+  const subdirs = entries.filter((entry) => entry.isDirectory());
+  if (depth >= 3 && (subdirs.length < 4 || depth >= 6)) {
+    units.push(dir); // Cut here: delete this whole subtree in one unit.
+    return;
+  }
+  for (const entry of entries) {
+    const abs = join(dir, entry.name);
+    if (entry.isDirectory()) collectRemovalUnits(abs, units, depth + 1);
+    else units.push(abs);
+  }
+}
+
+const runRemovalWorker = (batch) =>
+  new Promise((resolveWorker) => {
+    const settle = () => resolveWorker();
+    let worker;
+    try {
+      worker = new Worker(RM_WORKER_SOURCE, { eval: true, workerData: batch });
+    } catch {
+      resolveWorker(); // No worker available: the authoritative rmSync still runs.
+      return;
+    }
+    worker.once('message', settle);
+    worker.once('error', settle);
+    worker.once('exit', settle);
+  });
+
+async function removeTreeFast(root) {
+  if (!existsSync(root)) return;
+  const units = [];
+  collectRemovalUnits(root, units);
+  const width = Math.min(8, Math.max(2, availableParallelism()));
+  const batches = Array.from({ length: width }, () => []);
+  units.forEach((unit, i) => batches[i % width].push(unit));
+  await Promise.all(batches.filter((batch) => batch.length > 0).map(runRemovalWorker));
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
 let importSeq = 0;
@@ -2022,7 +2093,6 @@ export async function runScaleTier(options) {
   let sandbox = null;
   const hosts = [];
   const exposedBugs = [];
-  let worktreeRemoved = false;
   const tStart = performance.now();
   phaseMark('start');
   const savedPath = process.env.PATH;
@@ -3172,7 +3242,6 @@ export async function runScaleTier(options) {
     phaseMark('stage4:pre-wt-remove');
     gitSync(mainRepo, ['worktree', 'remove', '--force', worktree]);
     gitSync(mainRepo, ['worktree', 'prune']);
-    worktreeRemoved = true;
     const remainingWts = gitSync(mainRepo, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree '));
     assert.equal(remainingWts.length, 1, `Expected 1 worktree after removal, got ${remainingWts.length}`);
     const wtMetaDir = join(mainRepo, '.git', 'worktrees');
@@ -3229,14 +3298,7 @@ export async function runScaleTier(options) {
         /* ignore */
       }
     }
-    if (sandbox && !worktreeRemoved && existsSync(sandbox.worktree)) {
-      try {
-        gitSync(sandbox.mainRepo, ['worktree', 'remove', '--force', sandbox.worktree]);
-      } catch {
-        /* ignore */
-      }
-    }
-    if (sandbox?.root) rmSync(sandbox.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    if (sandbox?.root) await removeTreeFast(sandbox.root);
     phaseMark('cleanup:end');
     printPhaseTable();
     if (savedPath === undefined) delete process.env.PATH;

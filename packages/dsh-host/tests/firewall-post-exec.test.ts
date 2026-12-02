@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { transitionRun } from '@berrycode/core';
 import type { BerrycodeGuardExt, PreDispatchSnapshot } from '@berrycode/core';
 import { ControlPlaneTamperedError, GitWorkspaceEngine, SqliteStateStore } from '@berrycode/engines';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -27,7 +28,7 @@ import type {
   DshToolGuardDecision,
   DshToolResult,
 } from '../src/dsh-types.js';
-import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
+import { BerrycodeRuntimeState, BerrycodeServiceImpl, buildRunSnapshot } from '../src/service.js';
 
 const tempDirs: string[] = [];
 const openStates: BerrycodeRuntimeState[] = [];
@@ -774,9 +775,10 @@ describe('attachFirewallPostExecBridge and agent/created subagent guard inherita
       return { res: await host.execWrappers[0]!(exec, leaf) };
     };
 
-    // Alternating 3 edit pre-blocks + 1 downstream-denied read (must NOT reset) + 3 bash post-rollbacks -> 6th trips C5_DEADLOCK!
+    // Alternating 3 distinct edit pre-blocks + 1 downstream-denied read (must NOT reset) + 3 distinct bash post-rollbacks -> 6th trips C5_DEADLOCK!
+    const preTargets = ['tests/locked.test.ts', 'README.md', 'outside.md'];
     for (let i = 0; i < 3; i += 1) {
-      const e = await dispatch({ token: `pre-${i}`, name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, sessionId, cwd: repoRoot }, async () => ({ isError: false, content: 'no' }));
+      const e = await dispatch({ token: `pre-${i}`, name: 'edit', arguments: { file_path: preTargets[i]! }, sessionId, cwd: repoRoot }, async () => ({ isError: false, content: 'no' }));
       expect(e.denied?.kind).toBe('deny');
       expect(e.denied?.reason).not.toContain('C5_DEADLOCK');
     }
@@ -784,7 +786,7 @@ describe('attachFirewallPostExecBridge and agent/created subagent guard inherita
     expect(sg.denied?.reason).toBe('stop-gate');
     for (let i = 0; i < 3; i += 1) {
       const b = await dispatch({ token: `post-${i}`, name: 'bash', arguments: { command: 'tamper' }, sessionId, cwd: repoRoot }, async () => {
-        fs.writeFileSync(path.join(repoRoot, 'README.md'), `# bad ${i}\n`);
+        fs.writeFileSync(path.join(repoRoot, `bad-${i}.md`), `# bad ${i}\n`);
         return { isError: false, content: 'ok' };
       });
       expect(b.res?.isError).toBe(true);
@@ -823,5 +825,76 @@ describe('attachFirewallPostExecBridge and agent/created subagent guard inherita
     const cleanDeps: FirewallBridgeDeps = { ...deps, getLockedPaths: undefined };
     const dirBlock = await evaluateToolPreExecute({ token: 'dir-lock', name: 'edit', arguments: { file_path: 'tests/locked.test.ts' }, sessionId, cwd: repoRoot }, cleanDeps);
     expect(dirBlock?.reason).toContain('R4_LOCKED_TEST');
+  });
+
+  it('latches unresolved conflict-state-preserved reconciles into pendingFirewallRollbacks and blocks unit_ready', async () => {
+    const { repoRoot, runId, sessionId, state, store, deps } = setupActiveRun();
+    // A reconcile that failed closed but could NOT restore the conflict scene
+    // (or failed a rollback) is "stuck": it must increment the per-run pending
+    // counter, not silently reset it. That counter is what the FSM writerGate
+    // reads to block unit_ready / close; dropping either term in the bridge
+    // would turn an unresolved rollback into an allowed transition.
+    const stuckEngine = {
+      capturePreDispatchSnapshot: async (root: string): Promise<PreDispatchSnapshot> => ({
+        repoRoot: root, capturedAt: Date.now(), controlPlaneDigest: 'stub-digest',
+        dirtyPaths: [], protectedPaths: [], mirrorId: 'stub-mirror',
+      }),
+      reconcilePostDispatch: async () => ({
+        ok: false as const, changedPaths: ['src/app.ts'], rolledBackPaths: [],
+        controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED' as const,
+        detail: 'R2_OUT_OF_LEASE(src/app.ts): outside lease; conflict-state preserved (fail-closed): src/app.ts',
+      }),
+    };
+    const stuckDeps: FirewallBridgeDeps = { ...deps, gitEngine: stuckEngine as unknown as GitWorkspaceEngine };
+
+    const res = await wrapToolExecution(
+      { token: 'tok-stuck', name: 'edit', arguments: { file_path: 'src/app.ts' }, sessionId, cwd: repoRoot },
+      async () => ({ isError: false, content: 'edited' }),
+      stuckDeps,
+    );
+    expect(res.isError).toBe(true);
+    expect(state.pendingFirewallRollbacks.get(runId)).toBe(1);
+
+    const data = store.runInShortTx((tx) => ({
+      run: tx.getRun(runId)!, requirements: tx.listRequirements(runId),
+      units: tx.listUnits(runId), oracles: tx.listOracles(runId),
+    }));
+    const blocked = transitionRun(
+      buildRunSnapshot(data.run, data.requirements, data.units, data.oracles, {
+        activeUnitHasDiff: true,
+        pendingFirewallRollbacks: state.pendingFirewallRollbacks.get(runId),
+      }),
+      { type: 'unit_ready' },
+    );
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) expect(blocked.code).toBe('FIREWALL_BLOCKED');
+
+    // A rollback that fully succeeded (no stuck term) resets the latch to zero
+    // and unit_ready proceeds, so the counter cannot be permanently poisoned.
+    const cleanDeps: FirewallBridgeDeps = {
+      ...deps,
+      gitEngine: {
+        ...stuckEngine,
+        reconcilePostDispatch: async () => ({
+          ok: false as const, changedPaths: ['src/app.ts'], rolledBackPaths: ['src/app.ts'],
+          controlPlaneTampered: false, violationCode: 'FIREWALL_BLOCKED' as const,
+          detail: 'R2_OUT_OF_LEASE(src/app.ts): outside lease',
+        }),
+      } as unknown as GitWorkspaceEngine,
+    };
+    await wrapToolExecution(
+      { token: 'tok-clean', name: 'edit', arguments: { file_path: 'src/app.ts' }, sessionId, cwd: repoRoot },
+      async () => ({ isError: false, content: 'edited' }),
+      cleanDeps,
+    );
+    expect(state.pendingFirewallRollbacks.get(runId)).toBe(0);
+    const allowed = transitionRun(
+      buildRunSnapshot(data.run, data.requirements, data.units, data.oracles, {
+        activeUnitHasDiff: true,
+        pendingFirewallRollbacks: state.pendingFirewallRollbacks.get(runId),
+      }),
+      { type: 'unit_ready' },
+    );
+    expect(allowed.ok).toBe(true);
   });
 });

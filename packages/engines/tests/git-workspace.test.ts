@@ -400,6 +400,27 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     expect(res2.ok).toBe(false);
     expect(res2.controlPlaneTampered).toBe(true);
     expect(res2.violationCode).toBe('CONTROL_PLANE_TAMPERED');
+
+    // Case 3: .git/info/exclude changes what git ignores without dirtying the
+    // worktree, so only the control-plane digest can notice it. The digest must
+    // flip for every local git control file (EXCLUDE was the one unasserted
+    // member of the projection; ATTRS already had a paired test).
+    const cpExcludeBefore = await verifyGitControlPlane(repo);
+    expect(cpExcludeBefore.ok).toBe(true);
+    const snap3 = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.appendFileSync(path.join(repo, '.git/info/exclude'), '\n# mid-dispatch hide\nsecret-excluded.ts\n', 'utf8');
+    const cpExcludeAfter = await verifyGitControlPlane(repo);
+    expect(cpExcludeAfter.ok).toBe(true);
+    if (cpExcludeBefore.ok && cpExcludeAfter.ok) expect(cpExcludeAfter.digest).not.toBe(cpExcludeBefore.digest);
+    const res3 = await engine.reconcilePostDispatch({
+      repoRoot: repo,
+      snapshot: snap3,
+      forbiddenGlobs: [],
+      lockedPaths: [],
+    });
+    expect(res3.ok).toBe(false);
+    expect(res3.controlPlaneTampered).toBe(true);
+    expect(res3.violationCode).toBe('CONTROL_PLANE_TAMPERED');
   });
 
   it('creates crash snapshot ref including unstaged & untracked WIP, clears stale locks, and preserves HEAD/index (ENG-13)', async () => {

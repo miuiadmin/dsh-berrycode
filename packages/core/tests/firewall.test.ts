@@ -432,6 +432,14 @@ describe('evaluateShell (R3)', () => {
       ['rm -rf .. direct', ['rm', '-rf', '..']],
       ['rm -rf ../outside direct', ['rm', '-rf', '../outside']],
       ['rm -rf dist/../../outside direct', ['rm', '-rf', 'dist/../../outside']],
+      // POSIX rm 的短选项对递归是大小写不敏感的：-R/-Rf/-Rfv 必须与 -r/-rf 命中同一条
+      // R3_DESTRUCTIVE 红线。大写 R 曾是未被任何用例覆盖的漏洞（只测了 /[r]/）。
+      ['rm -Rf / direct (upper-case R)', ['rm', '-Rf', '/']],
+      ['rm -Rfv ~ direct (upper-case R)', ['rm', '-Rfv', '~']],
+      ['rm -R -f / split flags (upper-case R)', ['rm', '-R', '-f', '/']],
+      ['bash -c rm -Rf / (upper-case R)', ['bash', '-c', 'rm -Rf /']],
+      ['bash -c rm -fR ~ (upper-case R)', ['bash', '-c', 'rm -fR ~']],
+      ['sudo rm -Rf /etc (upper-case R)', ['sudo', 'rm', '-Rf', '/etc']],
       ['rm -rf . direct (repoRoot)', ['rm', '-rf', '.']],
       ['rm --recursive --force / direct', ['rm', '--recursive', '--force', '/']],
       ['rm -rf -- /etc direct', ['rm', '-rf', '--', '/etc']],
@@ -1047,9 +1055,10 @@ describe('shouldRecordRedReceipt', () => {
     expect(shouldRecordRedReceipt(makeRedReceiptInput({ wave: 0 }))).toBe(false);
   });
 
-  it('returns false for existing (non-new) oracle or second run', () => {
+  it('returns false for existing (non-new) oracle, and allows deferred/subsequent non-syntax failure until red recorded (V2-R05)', () => {
     expect(shouldRecordRedReceipt(makeRedReceiptInput({ isNewOracle: false }))).toBe(false);
-    expect(shouldRecordRedReceipt(makeRedReceiptInput({ firstRun: false }))).toBe(false);
+    expect(shouldRecordRedReceipt(makeRedReceiptInput({ firstRun: false }))).toBe(true);
+    expect(shouldRecordRedReceipt(makeRedReceiptInput({ redReceiptSha: 'deferred:missing_symbol:abc' }))).toBe(true);
   });
 
   it('returns false for syntax errors', () => {

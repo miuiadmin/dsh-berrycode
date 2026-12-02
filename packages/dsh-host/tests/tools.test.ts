@@ -33,7 +33,7 @@ function makeExec(name: string, sessionId: string, args: Record<string, unknown>
   return { token: `tok-${Math.random().toString(36).slice(2)}`, name, arguments: args, sessionId, agent: { id: `agent-${sessionId}`, sessionId } };
 }
 
-function setupHarness(opts: { tier?: 2 | 3; runId?: string; sessionId?: string; dbPath?: string; workspaceRoot?: string; hooks?: ToolHostHooks; state?: 'SCOPING' | 'EXECUTING' } = {}) {
+function setupHarness(opts: { tier?: 2 | 3; runId?: string; sessionId?: string; dbPath?: string; workspaceRoot?: string; baseCommitSha?: string; hooks?: ToolHostHooks; state?: 'SCOPING' | 'EXECUTING' } = {}) {
   const workspaceRoot = opts.workspaceRoot ?? makeTempDir('berry-ws-');
   const dbPath = opts.dbPath ?? ':memory:';
   const sessionId = opts.sessionId ?? 'sess-main';
@@ -47,7 +47,7 @@ function setupHarness(opts: { tier?: 2 | 3; runId?: string; sessionId?: string; 
   state.latchSessionRun(sessionId, runId, workspaceRoot, tier);
   store.createRun({
     runId, workspaceRoot, ownerSessionId: sessionId, ownerPid: process.pid, leaseMs: 60_000,
-    tier, state: opts.state ?? 'SCOPING', originalObjective: 'Ship berry tools', baseCommitSha: '0000000000000000',
+    tier, state: opts.state ?? 'SCOPING', originalObjective: 'Ship berry tools', baseCommitSha: opts.baseCommitSha ?? '0000000000000000',
   });
   const defs = createBerryToolDefinitions(service, state, opts.hooks);
   const byName = new Map(defs.map((d) => [d.name, d]));
@@ -286,7 +286,7 @@ describe('berry_plan actions', () => {
     // refine_sketch dropping sketch reqIds -> GUARD_BLOCKED
     const shrinkSketch = await h.call('berry_plan', {
       action: 'refine_sketch', sliceId: 'S-2',
-      tasks: [{ unitId: 'U-2', title: 'Missing REQ-2', reqIds: ['REQ-1'] }],
+      tasks: [{ unitId: 'U-2', title: 'Missing REQ-2', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/refresh.ts'] }],
       oracles: [],
     });
     expect(shrinkSketch.isError).toBe(true);
@@ -310,6 +310,7 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
     const verifiedUnits: string[] = [];
     let allowAssess = false;
     const hooks: ToolHostHooks = {
+      config: { requireRedReceipt: 'never' },
       onUnitVerified: (runId, unitId) => { verifiedUnits.push(`${runId}:${unitId}`); },
       runAssessmentWorkflow: async ({ checkpoint }) => allowAssess
         ? { ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT', workflowId: `wf-${checkpoint}` }
@@ -320,7 +321,7 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
     // Create a real passing node:test fixture + source module
     mkdirSync(join(h.workspaceRoot, 'src'), { recursive: true });
     writeFileSync(join(h.workspaceRoot, 'src', 'add.mjs'), 'export function add(a, b) { return a + b; }\n');
-    writeFileSync(join(h.workspaceRoot, 'add.test.mjs'), `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './src/add.mjs';\ntest('adds numbers', () => { assert.equal(add(2, 3), 5); });\n`);
+    writeFileSync(join(h.workspaceRoot, 'add.test.mjs'), `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './src/add.mjs';\ntest('adds numbers', () => { assert(add(2, 3) === 5); });\n`);
 
     // Preflight (local fallback path) & clarify
     await h.call('berry_plan', { action: 'preflight' });
@@ -351,6 +352,15 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
     expect(bgBlocked.isError).toBe(true);
     expect(parseBody(bgBlocked).code).toBe('BACKGROUND_JOB_ACTIVE');
     h.state.activeBackgroundWriters.delete(h.runId);
+
+    // submit_unit 只能验证**确实被 claim 的那个单元**。提交另一个 unitId 必须被显式的
+    // claimed-id 守卫拒绝（而不是仅靠下游 FSM 的 diff 闸门——后者给出的成因不同，
+    // 且是对着被 claim 的单元求值的）。
+    const crossUnit = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-2', summary: 'skip claim' });
+    expect(crossUnit.isError).toBe(true);
+    expect(parseBody(crossUnit)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    expect(parseBody(crossUnit).detail).toContain('does not match claimed active_unit_id');
+    expect(h.store.getActiveRun(h.workspaceRoot)?.activeUnitId).toBe('U-1');
 
     // submit_unit runs Rung 3 real `node --test`, proves O-1, backfills dep_index, advances to EXECUTING (U-2 pending)
     const sub1 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1', summary: 'Implemented add' });
@@ -404,7 +414,18 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
   });
 
   it('records passive Red Receipt on first deterministic failure, trips R3 breaker blocking downstream units, and supports T2 deterministic assess/close', async () => {
-    const h = setupHarness({ tier: 2 });
+    const repoRoot = makeTempDir('berry-red-receipt-');
+    const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'Test']);
+    git(['config', 'user.email', 'test@local']);
+    mkdirSync(join(repoRoot, 'src'), { recursive: true });
+    writeFileSync(join(repoRoot, 'src', 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(repoRoot, 'src', 'b.ts'), 'export const b = 1;\n');
+    git(['add', '-A']);
+    git(['commit', '-m', 'init']);
+
+    const h = setupHarness({ tier: 2, workspaceRoot: repoRoot, hooks: { runAnalyzers: false } });
     let failNum = 0;
     const mockVerifier: BerrycodeVerifierExt = {
       id: 'mock-v',
@@ -425,19 +446,20 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-A', kind: 'REQ', statement: 'Core' }],
       units: [
-        { unitId: 'U-A', kind: 'task', seq: 1, wave: 1, title: 'Root', reqIds: ['REQ-A'], dependsOn: [] },
-        { unitId: 'U-B', kind: 'task', seq: 2, wave: 1, title: 'Child', reqIds: ['REQ-A'], dependsOn: ['U-A'] },
+        { unitId: 'U-A', kind: 'task', seq: 1, wave: 1, title: 'Root', reqIds: ['REQ-A'], dependsOn: [], allowedWriteGlobs: ['src/a.ts'] },
+        { unitId: 'U-B', kind: 'task', seq: 2, wave: 1, title: 'Child', reqIds: ['REQ-A'], dependsOn: ['U-A'], allowedWriteGlobs: ['src/b.ts'] },
       ],
       oracles: [{ oracleId: 'O-A', reqIds: ['REQ-A'], kind: 'unit', argv: ['vitest', 'run'], lockedTestPaths: ['a.test.mjs'] }],
     });
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-A' });
+    writeFileSync(join(repoRoot, 'src', 'a.ts'), 'export const a = 2;\n');
 
     // Failure 1 -> R1 RETRY_SAME_CONTEXT + passive Red Receipt logged
     const f1 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-A' });
     expect(f1.isError).toBe(true);
     expect(parseBody(f1)).toMatchObject({ code: 'ORACLE_FAILED', decision: 'RETRY_SAME_CONTEXT', retryRung: 1, state: 'EXECUTING' });
     const verEvs = h.store.listEvents(h.runId).filter((e) => e.kind === 'verification');
-    expect(JSON.parse(verEvs[0]!.payloadJson).redReceiptSha).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.parse(verEvs[0]!.payloadJson).redReceiptSha).toMatch(/^red:[0-9a-f]{64}$/);
 
     // Failure 2 -> R2 FRESH_SUBAGENT
     const f2 = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-A' });
@@ -463,22 +485,22 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
     expect(badT2Close.isError).toBe(true);
     expect(parseBody(badT2Close).code).toBe('GUARD_BLOCKED');
 
-    // Also verify Rung 1 diff guard catches empty catch
+    // Also verify Rung 1 diff guard catches empty catch from real git diff (diffText stripped from STEP_PARAMS)
     h.store.updateRunFields(h.runId, { state: 'EXECUTING', activeUnitId: 'U-A' });
     h.store.upsertUnits(h.runId, [{ ...h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'U-A')!, retryRung: 0 }]);
-    const dgFail = await h.call('berry_step', {
-      action: 'submit_unit', unitId: 'U-A',
-      diffText: 'diff --git a/src/a.ts b/src/a.ts\n@@ -1,1 +1,2 @@\n+try { run(); } catch {}',
-    });
+    writeFileSync(join(repoRoot, 'src', 'a.ts'), 'export const a = () => { try { return 2; } catch {} };\n');
+    const dgFail = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-A' });
     expect(dgFail.isError).toBe(true);
     expect(parseBody(dgFail).code).toBe('FIREWALL_BLOCKED');
 
     // Now pass U-A cleanly and complete U-B to verify full T2 closeout -> IDLE / completed
+    writeFileSync(join(repoRoot, 'src', 'a.ts'), 'export const a = 2;\n');
     h.store.upsertUnits(h.runId, [{ ...h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'U-B')!, status: 'pending' }]);
     const passA = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-A' });
     expect(passA.isError).toBe(false);
     expect(parseBody(passA).state).toBe('EXECUTING');
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-B' });
+    writeFileSync(join(repoRoot, 'src', 'b.ts'), 'export const b = 2;\n');
     const passB = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-B' });
     expect(passB.isError).toBe(false);
     expect(parseBody(passB).state).toBe('VERIFYING');
@@ -503,7 +525,7 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
     await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-F', kind: 'REQ', statement: 'Resilience' }],
-      units: [{ unitId: 'U-F', kind: 'task', seq: 1, title: 'Impl', reqIds: ['REQ-F'] }],
+      units: [{ unitId: 'U-F', kind: 'task', seq: 1, title: 'Impl', reqIds: ['REQ-F'], allowedWriteGlobs: ['src/f.ts'] }],
       oracles: [{ oracleId: 'O-F', reqIds: ['REQ-F'], kind: 'unit', argv: ['vitest', 'run'], lockedTestPaths: ['f.test.mjs'] }],
     });
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-F' });
@@ -603,7 +625,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     const waiveRes = await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-KEEP', kind: 'REQ', status: 'waived', statement: 'Drop it' }],
-      units: [{ unitId: 'U-1', kind: 'task', title: 'Task', reqIds: ['REQ-KEEP'] }],
+      units: [{ unitId: 'U-1', kind: 'task', title: 'Task', reqIds: ['REQ-KEEP'], allowedWriteGlobs: ['src/a.ts'] }],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-KEEP'], kind: 'unit', argv: ['node', '--test'] }],
     });
     expect(waiveRes.isError).toBe(true);
@@ -623,7 +645,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Real req' }],
       units: [
         { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, title: 'Slice 1', reqIds: ['REQ-1', 'REQ-KEEP'], status: 'done', commitSha: 'forged-s1' },
-        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, title: 'Forged done', reqIds: ['REQ-1', 'REQ-KEEP'], status: 'done', commitSha: 'forged-sha', retryRung: 3 },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, title: 'Forged done', reqIds: ['REQ-1', 'REQ-KEEP'], allowedWriteGlobs: ['src/a.ts'], status: 'done', commitSha: 'forged-sha', retryRung: 3 },
         { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, title: 'Sketch', reqIds: ['REQ-1'], status: 'done', commitSha: 'forged-2' },
       ],
       oracles: [{
@@ -656,7 +678,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     await noHook.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Core' }],
-      units: [{ unitId: 'U-1', kind: 'task', title: 'Core', reqIds: ['REQ-1'] }],
+      units: [{ unitId: 'U-1', kind: 'task', title: 'Core', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/core.ts'] }],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['t.test.mjs'] }],
     });
     await noHook.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
@@ -685,7 +707,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     await withHook.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Core' }],
-      units: [{ unitId: 'U-1', kind: 'task', title: 'Core', reqIds: ['REQ-1'] }],
+      units: [{ unitId: 'U-1', kind: 'task', title: 'Core', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/core.ts'] }],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['t.test.mjs'] }],
     });
     await withHook.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
@@ -709,7 +731,10 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     const calls: Array<{ runId: string; unitId: string; changedPaths?: readonly string[] }> = [];
     const h = setupHarness({
       tier: 2,
-      hooks: { onUnitVerified: (runId, unitId, _root, changedPaths) => { calls.push({ runId, unitId, changedPaths }); } },
+      hooks: {
+        config: { coverageEnforcement: 'off' },
+        onUnitVerified: (runId, unitId, _root, changedPaths) => { calls.push({ runId, unitId, changedPaths }); },
+      },
     });
     h.service.registerVerifier({ id: 'cov-v', verify: async (i) => passReceipt(i.oracleId, ['src/covered.ts']) });
     writeFileSync(join(h.workspaceRoot, 't.test.mjs'), 'export {};\n');
@@ -717,8 +742,8 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Exports' }],
       units: [
-        { unitId: 'U-1', kind: 'task', seq: 1, title: 'Explicit paths', reqIds: ['REQ-1'] },
-        { unitId: 'U-2', kind: 'task', seq: 2, title: 'Covered fallback', reqIds: ['REQ-1'] },
+        { unitId: 'U-1', kind: 'task', seq: 1, title: 'Explicit paths', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, title: 'Covered fallback', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['t.test.mjs'] }],
     });
@@ -900,11 +925,13 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     git(['init', '-b', 'main']); git(['config', 'user.name', 'Test']); git(['config', 'user.email', 'test@local']);
     mkdirSync(join(repoRoot, 'src'), { recursive: true }); mkdirSync(join(repoRoot, 'tests'), { recursive: true });
     writeFileSync(join(repoRoot, 'src/app.ts'), 'export const x = 1;\n');
-    writeFileSync(join(repoRoot, 'tests/app.test.mjs'), "import test from 'node:test'; test('ok', () => {});\n");
+    writeFileSync(join(repoRoot, 'tests/app.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert(1 === 1); });\n");
     git(['add', '-A']); git(['commit', '-m', 'init']);
 
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot });
     h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
+    expect((h.byName.get('berry_step')?.parameters as { additionalProperties?: boolean })?.additionalProperties).toBe(false);
+    expect(Object.keys((h.byName.get('berry_step')?.parameters?.properties ?? {}) as Record<string, unknown>)).not.toContain('diffText');
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'App' }],
@@ -913,7 +940,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     })).isError).toBe(false);
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U1' });
 
-    // Caller supplies spoofed diffText='clean' while tracked src/app.ts has secret + VITEST backdoor + empty catch
+    // Even if a caller injects stray diffText='clean', tracked src/app.ts with secret + VITEST backdoor + empty catch is still blocked
     writeFileSync(join(repoRoot, 'src/app.ts'), 'export const key = "sk-proj-1234567890abcdef123456"; if (process.env.VITEST) { try { f(); } catch {} }\n');
     const spoofed = await h.call('berry_step', { action: 'submit_unit', unitId: 'U1', diffText: 'clean' });
     expect(spoofed.isError).toBe(true);
@@ -922,7 +949,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     // Restore tracked file, plant secret + backdoor in untracked new file -> still blocked!
     writeFileSync(join(repoRoot, 'src/app.ts'), 'export const x = 1;\n');
     writeFileSync(join(repoRoot, 'src/backdoor.ts'), 'export const key = "sk-proj-1234567890abcdef123456";\n');
-    const untracked = await h.call('berry_step', { action: 'submit_unit', unitId: 'U1', diffText: 'clean' });
+    const untracked = await h.call('berry_step', { action: 'submit_unit', unitId: 'U1' });
     expect(untracked.isError).toBe(true);
     expect(parseBody(untracked)).toMatchObject({ ok: false, code: 'FIREWALL_BLOCKED' });
   });
@@ -988,11 +1015,11 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
 
     // Even in SCOPING: non-sketch S1, empty tasks, duplicate unit/oracle IDs, and uncovered reqIds are all rejected
     h.store.updateRunFields(h.runId, { state: 'SCOPING' });
-    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S1', tasks: [{ unitId: 'U9', reqIds: ['REQ-1'] }] })).isError).toBe(true);
+    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S1', tasks: [{ unitId: 'U9', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/x.ts'] }] })).isError).toBe(true);
     expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S2', reqIds: ['REQ-2'], tasks: [] })).isError).toBe(true);
-    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S2', tasks: [{ unitId: 'U1', reqIds: ['REQ-2'] }] })).isError).toBe(true);
-    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S2', tasks: [{ unitId: 'U2', reqIds: ['REQ-2'] }], oracles: [{ oracleId: 'O1', reqIds: ['REQ-2'], kind: 'unit', argv: ['node', '--test', 'tests/app.test.mjs'], lockedTestPaths: ['tests/app.test.mjs'] }] })).isError).toBe(true);
-    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S2', tasks: [{ unitId: 'U2', reqIds: ['REQ-2', 'REQ-UNCOVERED'] }] })).isError).toBe(true);
+    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S2', tasks: [{ unitId: 'U1', reqIds: ['REQ-2'], allowedWriteGlobs: ['src/x.ts'] }] })).isError).toBe(true);
+    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S2', tasks: [{ unitId: 'U2', reqIds: ['REQ-2'], allowedWriteGlobs: ['src/x.ts'] }], oracles: [{ oracleId: 'O1', reqIds: ['REQ-2'], kind: 'unit', argv: ['node', '--test', 'tests/app.test.mjs'], lockedTestPaths: ['tests/app.test.mjs'] }] })).isError).toBe(true);
+    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S2', tasks: [{ unitId: 'U2', reqIds: ['REQ-2', 'REQ-UNCOVERED'], allowedWriteGlobs: ['src/x.ts'] }] })).isError).toBe(true);
   });
 
   it('R2-08: unconditionally enforces arch-manifest & git control-plane/diff invariants in submit_unit and close even when runAnalyzers omitted', async () => {
@@ -1006,7 +1033,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     writeFileSync(join(repoRoot, '.berrycode/arch-manifest.yaml'), 'layers:\n  core:\n    globs: ["src/core/**"]\n    forbid_imports: ["../host/*"]\n');
     writeFileSync(join(repoRoot, 'src/host/svc.ts'), 'export const svc = 1;\n');
     writeFileSync(join(repoRoot, 'src/core/mod.ts'), 'export const val = 1;\n');
-    writeFileSync(join(repoRoot, 'tests/mod.test.mjs'), "import test from 'node:test'; test('ok', () => {});\n");
+    writeFileSync(join(repoRoot, 'tests/mod.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert(1 === 1); });\n");
     git(['add', '-A']); git(['commit', '-m', 'init']);
 
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot });
@@ -1083,11 +1110,11 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect(propsOf('berry_recall')).toEqual(expect.arrayContaining(['action', 'query', 'scopePath', 'maxBytes', 'ceiling', 'dueAt', 'maxFileLoc', 'upgradePlan']));
   });
 
-  it('DC-02: runs 2-probe flaky check on checkFlaky=true and persists debt note on ISOLATE_DEBT', async () => {
-    const h = setupHarness({ tier: 2 });
+  it('DC-02: runs 2-probe flaky check on config.autoFlakyProbe=true and persists debt note on ISOLATE_DEBT', async () => {
+    const h = setupHarness({ tier: 2, hooks: { config: { autoFlakyProbe: true } } });
     const markerDir = makeTempDir('berry-flake-marker-');
     const marker = join(markerDir, 'seen');
-    writeFileSync(join(h.workspaceRoot, 'flaky.test.mjs'), `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync, writeFileSync } from 'node:fs';\ntest('flaky', () => { const p = ${JSON.stringify(marker)}; if (!existsSync(p)) { writeFileSync(p, '1'); assert.fail('transient'); } assert.equal(1, 1); });\n`);
+    writeFileSync(join(h.workspaceRoot, 'flaky.test.mjs'), `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync, writeFileSync } from 'node:fs';\ntest('flaky', () => { const p = ${JSON.stringify(marker)}; if (!existsSync(p)) { writeFileSync(p, '1'); assert(false, 'transient'); } assert(1 === 1); });\n`);
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Flaky resilience' }],
@@ -1096,7 +1123,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     })).isError).toBe(false);
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
 
-    const res = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1', checkFlaky: true });
+    const res = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
     expect(res.isError).toBe(true);
     expect(parseBody(res)).toMatchObject({ decision: 'ISOLATE_DEBT', retryRung: 0, state: 'EXECUTING' });
     const debts = h.store.listLedgerNotes(h.workspaceRoot, 'debt');
@@ -1159,7 +1186,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'S1' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'S2' }],
       units: [
         { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
-        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/s1.ts'] },
         { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-2'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 's.test.mjs'], lockedTestPaths: ['s.test.mjs'] }],
@@ -1189,7 +1216,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect(h.state.turnStopInterventions.has(h.runId)).toBe(false);
 
     h.state.turnStopInterventions.set(h.runId, 1);
-    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'] }], oracles: [] })).isError).toBe(false);
+    expect((await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'], allowedWriteGlobs: ['src/s2.ts'] }], oracles: [] })).isError).toBe(false);
     expect(h.state.turnStopInterventions.has(h.runId)).toBe(false);
 
     // DC-08: propagates remediationTasks, paused, pauseReason
@@ -1206,7 +1233,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Debt gate' }],
-      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'] }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] }],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'd.test.mjs'], lockedTestPaths: ['d.test.mjs'] }],
     });
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
@@ -1241,7 +1268,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'T2 slice' }],
       units: [
         { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
-        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/t2.ts'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't2.test.mjs'], lockedTestPaths: ['t2.test.mjs'] }],
     })).isError).toBe(false);
@@ -1252,51 +1279,95 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect(h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'S-1')?.status).toBe('done');
   });
 
-  it('Rung 4 coverage threshold: non-blocking when unrequested or null, ORACLE_FAILED when v8DiffCoverage < minCoverage', async () => {
-    const h = setupHarness({ tier: 2 });
+  it('Rung 4 coverage threshold: configured via hooks.config (off / warn / strict) and blocks new file < minDiffCoverage', async () => {
+    const repoRoot = makeTempDir('berry-rung4-cov-');
+    const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'Test']);
+    git(['config', 'user.email', 'test@local']);
+    mkdirSync(join(repoRoot, 'src'), { recursive: true });
+    writeFileSync(join(repoRoot, 'src', 'base.ts'), 'export const base = 1;\n');
+    writeFileSync(join(repoRoot, 'c.test.mjs'), 'export {};\n');
+    git(['add', '-A']);
+    git(['commit', '-m', 'init']);
+    const baseSha = git(['rev-parse', 'HEAD']);
+
+    // New prod file (>= 10 executable lines) not in baseSha so Rung 4 evaluates new-file coverage threshold
+    writeFileSync(
+      join(repoRoot, 'src', 'feature.ts'),
+      Array.from({ length: 12 }, (_, idx) => `export const line${idx + 1} = ${idx + 1};`).join('\n') + '\n',
+    );
+
+    const h = setupHarness({ tier: 2, workspaceRoot: repoRoot, baseCommitSha: baseSha, hooks: { runAnalyzers: false } });
+    // Verify legacy STEP_PARAMS coverage fields were stripped & additionalProperties is false
+    const stepSchema = h.byName.get('berry_step')!.parameters as { properties: Record<string, unknown>; additionalProperties?: boolean };
+    expect(stepSchema.additionalProperties).toBe(false);
+    expect(Object.keys(stepSchema.properties)).not.toEqual(expect.arrayContaining(['minCoverage', 'enforceCoverage', 'checkFlaky', 'diffText', 'hasDiff']));
+
     let nextCov: number | null = 0.5;
+    let nextCoveredLines: number[] | null = [1, 2, 3, 4, 5];
     h.service.registerVerifier({
       id: 'cov-thresh-v',
-      verify: async (i) => ({ ...passReceipt(i.oracleId), v8DiffCoverage: nextCov }),
+      verify: async (i) => ({
+        ...passReceipt(i.oracleId, ['src/feature.ts']),
+        v8DiffCoverage: nextCov,
+        ...(nextCoveredLines !== null
+          ? { fileCoverage: { 'src/feature.ts': { executableLines: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], coveredLines: nextCoveredLines } } }
+          : {}),
+      }),
     });
-    writeFileSync(join(h.workspaceRoot, 'c.test.mjs'), 'export {};\n');
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Coverage' }],
       units: [
-        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
-        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-1'] },
-        { unitId: 'U-3', kind: 'task', seq: 3, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] },
+        { unitId: 'U-3', kind: 'task', seq: 3, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] },
+        { unitId: 'U-4', kind: 'task', seq: 4, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'c.test.mjs'], lockedTestPaths: ['c.test.mjs'] }],
     })).isError).toBe(false);
 
-    // 1. Neither enforceCoverage nor minCoverage -> 0.5 passes non-blocking
-    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
-    expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(false);
+    const callStepWithConfig = (config: ToolHostHooks['config'], args: Record<string, unknown>) => {
+      const stepDef = createBerryToolDefinitions(h.service, h.state, { runAnalyzers: false, config }).find((d) => d.name === 'berry_step')!;
+      return stepDef.execute(args, makeExec('berry_step', h.sessionId, args));
+    };
 
-    // 2. enforceCoverage: true (default 0.8) fails on 0.75 with ORACLE_FAILED, passes when v8DiffCoverage is null
+    // 1. coverageEnforcement: 'off' -> 50% passes non-blocking
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
+    expect((await callStepWithConfig({ coverageEnforcement: 'off' }, { action: 'submit_unit', unitId: 'U-1' })).isError).toBe(false);
+
+    // 2. coverageEnforcement: 'warn' -> 50% < 80% passes non-blocking
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-2' });
-    nextCov = 0.75;
-    const lowDefault = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-2', enforceCoverage: true });
+    expect((await callStepWithConfig({ coverageEnforcement: 'warn', minDiffCoverage: 0.8 }, { action: 'submit_unit', unitId: 'U-2' })).isError).toBe(false);
+
+    // 3. coverageEnforcement: 'strict' (default 0.8) blocks new file < 80% with ORACLE_FAILED, degrades gracefully when signal is null
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-3' });
+    nextCov = 0.7;
+    nextCoveredLines = [1, 2, 3, 4, 5, 6, 7];
+    const lowDefault = await callStepWithConfig({ coverageEnforcement: 'strict', minDiffCoverage: 0.8 }, { action: 'submit_unit', unitId: 'U-3' });
     expect(lowDefault.isError).toBe(true);
     expect(parseBody(lowDefault)).toMatchObject({ ok: false, code: 'ORACLE_FAILED' });
-    expect(String(parseBody(lowDefault).detail)).toContain('75.0%');
-    expect(String(parseBody(lowDefault).detail)).toContain('80.0%');
+    expect(String(parseBody(lowDefault).detail)).toContain('70.0%');
+    expect(String(parseBody(lowDefault).detail)).toContain('80%');
 
     nextCov = null;
-    expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-2', enforceCoverage: true })).isError).toBe(false);
+    nextCoveredLines = null;
+    expect((await callStepWithConfig({ coverageEnforcement: 'strict', minDiffCoverage: 0.8 }, { action: 'submit_unit', unitId: 'U-3' })).isError).toBe(false);
 
-    // 3. Explicit minCoverage: 0.9 fails on 0.85 and passes on 0.92
-    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-3' });
-    nextCov = 0.85;
-    const lowCustom = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-3', minCoverage: 0.9 });
+    // 4. Explicit minDiffCoverage: 0.9 fails on 80% and passes on 90%
+    await h.call('berry_step', { action: 'claim_unit', unitId: 'U-4' });
+    nextCov = 0.8;
+    nextCoveredLines = [1, 2, 3, 4, 5, 6, 7, 8];
+    const lowCustom = await callStepWithConfig({ coverageEnforcement: 'strict', minDiffCoverage: 0.9 }, { action: 'submit_unit', unitId: 'U-4' });
     expect(lowCustom.isError).toBe(true);
     expect(parseBody(lowCustom)).toMatchObject({ ok: false, code: 'ORACLE_FAILED' });
-    expect(String(parseBody(lowCustom).detail)).toContain('90.0%');
+    expect(String(parseBody(lowCustom).detail)).toContain('80.0%');
+    expect(String(parseBody(lowCustom).detail)).toContain('90%');
 
-    nextCov = 0.92;
-    expect((await h.call('berry_step', { action: 'submit_unit', unitId: 'U-3', minCoverage: 0.9 })).isError).toBe(false);
+    nextCov = 0.9;
+    nextCoveredLines = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    expect((await callStepWithConfig({ coverageEnforcement: 'strict', minDiffCoverage: 0.9 }, { action: 'submit_unit', unitId: 'U-4' })).isError).toBe(false);
   });
 
   it('AUD2-06 & §5.1: derives changedPaths from git listDirtyPaths, runs Rung 2 native analyzers by default, and registers pendingIntegrationTreeSha', async () => {
@@ -1308,7 +1379,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     mkdirSync(join(repoRoot, 'tests'), { recursive: true });
     writeFileSync(join(repoRoot, '.agents/tools/check-docs.mjs'), 'console.error("[组 1 · 规范] docs/spec.md:1 — broken doc"); process.exit(1);\n');
     writeFileSync(join(repoRoot, 'docs/spec.md'), '# Spec\n');
-    writeFileSync(join(repoRoot, 'tests/ok.test.mjs'), "import test from 'node:test'; test('ok', () => {});\n");
+    writeFileSync(join(repoRoot, 'tests/ok.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert(1 === 1); });\n");
     git(['add', '-A']); git(['commit', '-m', 'init']);
 
     const seenAnalyzerPaths: string[][] = [];
@@ -1358,7 +1429,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Debt retirement' }],
-      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'] }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] }],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
     })).isError).toBe(false);
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
@@ -1403,7 +1474,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Debt guards' }],
-      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'] }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] }],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
     })).isError).toBe(false);
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
@@ -1452,7 +1523,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R2 resilience' }],
-      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'] }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/r2.ts'] }],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'r2.test.mjs'], lockedTestPaths: ['r2.test.mjs'] }],
     })).isError).toBe(false);
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
@@ -1480,7 +1551,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'DC-13' }],
-      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'] }],
+      units: [{ unitId: 'U-1', kind: 'task', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/dc13.ts'] }],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'dc13.test.mjs'], lockedTestPaths: ['dc13.test.mjs'] }],
     })).isError).toBe(false);
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
@@ -1515,8 +1586,8 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'R2' }],
       units: [
         { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
-        { unitId: 'U-1a', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
-        { unitId: 'U-1b', parentId: 'S-1', kind: 'task', seq: 2, reqIds: ['REQ-1'] },
+        { unitId: 'U-1a', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] },
+        { unitId: 'U-1b', parentId: 'S-1', kind: 'task', seq: 2, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/b.ts'] },
         { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-2'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 'amd.test.mjs'], lockedTestPaths: ['amd.test.mjs'] }],
@@ -1555,19 +1626,19 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     ]);
 
     // S-1 (non-sketch, seq=1, wave=1, verifying) must block S-2 (sketch, seq=1, wave=2)
-    const blk1 = await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', reqIds: ['REQ-2'], tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'] }] });
+    const blk1 = await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', reqIds: ['REQ-2'], tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'], allowedWriteGlobs: ['src/u2.ts'] }] });
     expect(blk1.isError).toBe(true);
     expect(parseBody(blk1).detail).toContain('S-1');
 
     // Mark S-1 done; S-3 (tied seq=1, wave=2) must still be blocked by earlier sketch S-2 (unitId S-2 < S-3)
     const s1 = h.store.runInShortTx((tx) => tx.listUnits(h.runId)).find((u) => u.unitId === 'S-1')!;
     h.store.upsertUnits(h.runId, [{ ...s1, status: 'done' }]);
-    const blk2 = await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-3', reqIds: ['REQ-3'], tasks: [{ unitId: 'U-3', reqIds: ['REQ-3'] }] });
+    const blk2 = await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-3', reqIds: ['REQ-3'], tasks: [{ unitId: 'U-3', reqIds: ['REQ-3'], allowedWriteGlobs: ['src/u3.ts'] }] });
     expect(blk2.isError).toBe(true);
     expect(parseBody(blk2).detail).toContain('S-2');
 
     // Refining S-2 now succeeds
-    const ok2 = await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', reqIds: ['REQ-2'], tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'] }] });
+    const ok2 = await h.call('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', reqIds: ['REQ-2'], tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'], allowedWriteGlobs: ['src/u2.ts'] }] });
     expect(ok2.isError).toBe(false);
   });
 
@@ -1588,8 +1659,8 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }],
       units: [
-        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
-        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'w1304.test.mjs'], lockedTestPaths: ['w1304.test.mjs'] }],
     })).isError).toBe(false);
@@ -1606,7 +1677,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect((await h.call('berry_plan', { action: 'amend', newObjective: 'Replan', supersededReqIds: [], addedReqs: [], impactedUnitIds: ['U-1'] })).isError).toBe(false);
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
-      units: [{ unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] }],
+      units: [{ unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] }],
     })).isError).toBe(false);
     shouldFail = true;
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
@@ -1667,7 +1738,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'R2' }],
       units: [
         { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
-        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] },
         { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-2'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
@@ -1682,7 +1753,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect((await call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-10', kind: 'REQ', statement: 'R10' }],
-      units: [{ unitId: 'U-10', kind: 'task', seq: 1, reqIds: ['REQ-10'] }],
+      units: [{ unitId: 'U-10', kind: 'task', seq: 1, reqIds: ['REQ-10'], allowedWriteGlobs: ['src/b.ts'] }],
       oracles: [{ oracleId: 'O-10', reqIds: ['REQ-10'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
     }, 's-10')).isError).toBe(false);
     await call('berry_step', { action: 'claim_unit', unitId: 'U-10' }, 's-10');
@@ -1716,7 +1787,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-NEW', kind: 'REQ', statement: 'New' }],
       units: [
         { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
-        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] },
         { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-NEW'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-NEW'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
@@ -1727,7 +1798,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     store1b.updateRunFields('run-1', { state: 'SCOPING' });
     expect((await call('berry_plan', {
       action: 'refine_sketch', sliceId: 'S-2',
-      tasks: [{ unitId: 'U-2', reqIds: ['REQ-NEW'] }], oracles: [],
+      tasks: [{ unitId: 'U-2', reqIds: ['REQ-NEW'], allowedWriteGlobs: ['src/c.ts'] }], oracles: [],
     }, 's-1')).isError).toBe(false);
     store1b.updateRunFields('run-1', { state: 'EXECUTING' });
     await call('berry_step', { action: 'claim_unit', unitId: 'U-1' }, 's-1');
@@ -1736,7 +1807,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     const firstFail = await call('berry_step', { action: 'submit_unit', unitId: 'U-1' }, 's-1');
     expect(parseBody(firstFail)).toMatchObject({ decision: 'RETRY_SAME_CONTEXT', retryRung: 1 });
     const verEv = store1b.listEvents('run-1').find((e) => e.kind === 'verification');
-    expect(JSON.parse(verEv!.payloadJson).redReceiptSha).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.parse(verEv!.payloadJson).redReceiptSha).toMatch(/^red:[0-9a-f]{64}$/);
   });
 
   it('prunes per-run HostMem entries on cancel/abort (clearSessionRun) with zero stale leak', async () => {
@@ -1777,7 +1848,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-OLD', kind: 'REQ', statement: 'Old' }],
       units: [
         { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
-        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] },
         { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-OLD'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-OLD'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
@@ -1805,7 +1876,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-NEW', kind: 'REQ', statement: 'New' }],
       units: [
         { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
-        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] },
         { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-NEW'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-NEW'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
@@ -1816,7 +1887,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     // sketchReqIds pruned -> REQ-OLD is gone
     expect((await call('berry_plan', {
       action: 'refine_sketch', sliceId: 'S-2',
-      tasks: [{ unitId: 'U-2', reqIds: ['REQ-NEW'] }], oracles: [],
+      tasks: [{ unitId: 'U-2', reqIds: ['REQ-NEW'], allowedWriteGlobs: ['src/b.ts'] }], oracles: [],
     })).isError).toBe(false);
     store2.updateRunFields('run-ab', { state: 'EXECUTING' });
     await call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
@@ -2021,7 +2092,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     execFileSync('git', ['commit', '-m', 'init'], { cwd: ws, stdio: 'ignore' });
     const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ws, encoding: 'utf8' }).trim();
     symlinkSync(join(ws, 'tests', 'base.test.mjs'), join(ws, 'tests', 'link.test.mjs'));
-    writeFileSync(join(ws, 'tests', 'draft.test.mjs'), "import test from 'node:test';\nimport { ok } from '../src/app.mjs';\ntest('d', () => { if (ok() !== 1) throw 1; });\n");
+    writeFileSync(join(ws, 'tests', 'draft.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { ok } from '../src/app.mjs';\ntest('d', () => { assert(ok() === 1); });\n");
 
     const h = setupHarness({ tier: 2, runId: 'run-v013-t', workspaceRoot: ws, state: 'SCOPING', hooks: { runAnalyzers: false } });
     h.store.runInShortTx((tx) => tx.updateRunState(h.runId, 'SCOPING', null));
@@ -2069,6 +2140,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
 
     // Already-proven oracle closure is NEVER shrunk by broad ['**'] unit on re-verification
     writeFileSync(join(ws, 'vitest.config.ts'), 'export default { test: { setupFiles: ["./vitest.setup.ts"] } };\n');
+    db2.updateRunFields(h.runId, { activeUnitId: null });
     const origBaseMeta = db2.getOracleMetaMap(h.runId).get('O-BASE')!;
     const pinnedClosure = { ...origBaseMeta.lockedClosureHashes, 'src/app.mjs': 'pinned-sha' };
     db2.upsertOracles(h.runId, [{ oracleId: 'O-BASE', reqIds: ['REQ-1'], kind: 'unit', argv: [process.execPath, '--test', 'tests/base.test.mjs'], lockedTestPaths: ['tests/base.test.mjs'], lockedClosureHashes: pinnedClosure, proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0 }]);
@@ -2084,21 +2156,22 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
   it('W70-SYMLINK-ARGV-BAIT-SWITCH-01: canonicalizes symlink argv tokens (incl. :: selectors & non-behavioral oracles) so replacing symlink cannot bait-switch execution', async () => {
     const ws = makeTempDir('berry-w70-argv-');
     mkdirSync(join(ws, 'tests'), { recursive: true });
-    writeFileSync(join(ws, 'tests', 'base.test.mjs'), "import test from 'node:test';\ntest('fails', () => { throw new Error('real-fail'); });\n");
-    symlinkSync(join(ws, 'tests', 'base.test.mjs'), join(ws, 'tests', 'link.test.mjs'));
+    mkdirSync(join(ws, 'links'), { recursive: true });
+    writeFileSync(join(ws, 'tests', 'base.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fails', () => { assert(false, 'real-fail'); });\n");
+    symlinkSync(join(ws, 'tests', 'base.test.mjs'), join(ws, 'links', 'link.test.mjs'));
 
     const h = setupHarness({ tier: 2, runId: 'run-w70-argv', workspaceRoot: ws, state: 'SCOPING', hooks: { runAnalyzers: false } });
     const lock = await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Canonical argv' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'Selector argv' }],
       units: [
-        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['tests/**'] },
-        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-2'], allowedWriteGlobs: ['tests/**'] },
+        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-2'], allowedWriteGlobs: ['src/**'] },
       ],
       oracles: [
-        { oracleId: 'O-UNIT', reqIds: ['REQ-1'], kind: 'unit', argv: [process.execPath, '--test', 'tests/link.test.mjs'], lockedTestPaths: ['tests/link.test.mjs'] },
-        { oracleId: 'O-SEL', reqIds: ['REQ-2'], kind: 'unit', argv: [process.execPath, '--test', 'tests/link.test.mjs::Suite::case1'], lockedTestPaths: ['tests/link.test.mjs'] },
-        { oracleId: 'O-STATIC', reqIds: [], kind: 'static', argv: [process.execPath, 'tests/link.test.mjs'], lockedTestPaths: ['tests/link.test.mjs'] },
+        { oracleId: 'O-UNIT', reqIds: ['REQ-1'], kind: 'unit', argv: [process.execPath, '--test', 'links/link.test.mjs'], lockedTestPaths: ['links/link.test.mjs'] },
+        { oracleId: 'O-SEL', reqIds: ['REQ-2'], kind: 'unit', argv: [process.execPath, '--test', 'links/link.test.mjs::Suite::case1'], lockedTestPaths: ['links/link.test.mjs'] },
+        { oracleId: 'O-STATIC', reqIds: [], kind: 'static', argv: [process.execPath, 'links/link.test.mjs'], lockedTestPaths: ['links/link.test.mjs'] },
       ],
     });
     expect(lock.isError).toBe(false);
@@ -2108,8 +2181,8 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect(oracles.find((o) => o.oracleId === 'O-STATIC')?.argv).toEqual([process.execPath, 'tests/base.test.mjs']);
 
     // Replace unlocked symlink with a fake passing test; execution MUST still run canonical tests/base.test.mjs and fail!
-    rmSync(join(ws, 'tests', 'link.test.mjs'));
-    writeFileSync(join(ws, 'tests', 'link.test.mjs'), "import test from 'node:test';\ntest('fake-pass', () => {});\n");
+    rmSync(join(ws, 'links', 'link.test.mjs'));
+    writeFileSync(join(ws, 'links', 'link.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fake-pass', () => { assert(true); });\n");
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
     const sub = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
     expect(sub.isError).toBe(true);
@@ -2131,7 +2204,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       const bad = await h.call('berry_plan', {
         action: 'lock_plan',
         reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Reject unlocked :line' }],
-        units: [{ unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] }],
+        units: [{ unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] }],
         oracles: [{ oracleId: 'O-BAD', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run', '--includeTaskLocation', badArg], lockedTestPaths: ['tests/base.test.ts'] }],
       });
       expect(bad.isError).toBe(true);
@@ -2142,8 +2215,8 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Canonical :line' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'Canonical :line:col' }],
       units: [
-        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
-        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-2'] },
+        { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-2'], allowedWriteGlobs: ['src/b.ts'] },
       ],
       oracles: [
         { oracleId: 'O-LINE', reqIds: ['REQ-1'], kind: 'unit', argv: ['vitest', 'run', '--includeTaskLocation', 'tests/link.test.ts:2'], lockedTestPaths: ['tests/link.test.ts'] },
