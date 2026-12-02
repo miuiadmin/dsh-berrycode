@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resolveExternalDbPath, SqliteStateStore } from '@berrycode/engines';
+import { resolveExternalDbPath, SELFTEST_LEG_COUNT, SqliteStateStore } from '@berrycode/engines';
 import { executeBerryCommand, parseBerryCommand, registerBerryCommands } from '../src/commands.js';
 import type { DshAgent, DshCommandsService, DshContext } from '../src/dsh-types.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
@@ -289,23 +289,23 @@ describe('executeBerryCommand', () => {
     const headAfter = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: env.repo, encoding: 'utf8' }).trim();
     expect(headAfter).toBe(headBefore);
 
-    // selftest (mocked failure + real 12-leg pass)
+    // selftest (mocked failure + real 17-leg pass)
     const mockFail = await executeBerryCommand('/berry selftest', ctx, {
       state: env.state, service: env.service,
       hooks: {
         runSelftest: async () => ({
-          ok: false, passed: 11, total: 12, durationMs: 5,
+          ok: false, passed: SELFTEST_LEG_COUNT - 1, total: SELFTEST_LEG_COUNT, durationMs: 5,
           legs: [{ leg: 6, name: 'sqlite_ram_sentinel', ok: false, durationMs: 1, detail: 'tamper missed' }],
         }),
       },
     });
     expect(mockFail.ok).toBe(false);
-    expect(mockFail.text).toContain('FAIL (11/12)');
+    expect(mockFail.text).toContain(`FAIL (${SELFTEST_LEG_COUNT - 1}/${SELFTEST_LEG_COUNT})`);
     expect(mockFail.text).toContain('#6 sqlite_ram_sentinel');
 
     const realSelftest = await executeBerryCommand('/berry selftest', ctx, { state: env.state, service: env.service });
     expect(realSelftest.ok).toBe(true);
-    expect(realSelftest.text).toContain('PASS (12/12)');
+    expect(realSelftest.text).toContain(`PASS (${SELFTEST_LEG_COUNT}/${SELFTEST_LEG_COUNT})`);
   }, 20_000);
 
   it('AUD2-08/AUD2-14/AUD2-07: exports completed runs, reports cold SQLite coverage + debt in status, and restores rollback ref without moving HEAD', async () => {

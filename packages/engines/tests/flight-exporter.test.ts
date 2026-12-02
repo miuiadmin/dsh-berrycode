@@ -245,7 +245,9 @@ describe('flight-exporter', () => {
     raw.prepare("UPDATE events SET event_hash = ? WHERE run_id = 'run-broken' AND seq = 2").run('0'.repeat(64));
     raw.close();
 
-    const store2 = SqliteStateStore.open({ dbPath });
+    // V2-R08: writable open rejects offline event-chain tampering; readOnly forensic open reports eventChainValid: false
+    expect(() => SqliteStateStore.open({ dbPath })).toThrow(/Offline event hash chain tamper/);
+    const store2 = SqliteStateStore.open({ dbPath, readOnly: true });
     try {
       const res = exportFlightReport({ store: store2, runId: 'run-broken', exportDir, date: '2026-11-28' });
       expect(res.eventChainValid).toBe(false);

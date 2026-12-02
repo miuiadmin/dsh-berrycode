@@ -1,0 +1,121 @@
+/**
+ * BerryCode 2.0 CLI subcommands: `migrate` & `auth-token` (Layer 3b).
+ * Strictly zero static `node:sqlite` imports (lazy dynamic import only).
+ */
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+
+export interface V2CliDeps {
+  readonly cwd: string;
+  readonly dshHome?: string;
+  readonly isTty?: boolean;
+  readonly ppidChain?: readonly number[];
+  readonly safeReal: (p: string) => string;
+  readonly resolveGitInfo: (cwd: string) => Promise<{ isGit: boolean; gitCommonDir: string; repoRoot: string }>;
+  readonly loadActiveOwnerPids: (
+    cwd: string,
+    dshHome?: string,
+  ) => Promise<{ readonly status: 'ok'; readonly pids: ReadonlySet<number> } | { readonly status: 'tampered'; readonly detail: string }>;
+}
+
+export interface V2CliResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+const ok = (text: string): V2CliResult => ({ exitCode: 0, stdout: text.endsWith('\n') ? text : `${text}\n`, stderr: '' });
+const fail = (text: string): V2CliResult => ({ exitCode: 1, stdout: '', stderr: text.endsWith('\n') ? text : `${text}\n` });
+
+function collectPpidChain(): number[] {
+  const chain: number[] = [];
+  let cur = process.ppid;
+  for (let depth = 0; depth < 16 && Number.isSafeInteger(cur) && cur > 0; depth += 1) {
+    chain.push(cur);
+    if (cur <= 1) break;
+    try {
+      const out = execFileSync('ps', ['-o', 'ppid=', '-p', String(cur)], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      const next = Number(out);
+      if (!Number.isSafeInteger(next) || next <= 0 || next === cur) break;
+      cur = next;
+    } catch {
+      break;
+    }
+  }
+  return chain;
+}
+
+function parseAuthTokenFlags(
+  rest: readonly string[],
+): { readonly ok: true; readonly note?: string; readonly noteId?: string } | { readonly ok: false; readonly err: string } {
+  let note: string | undefined;
+  let noteId: string | undefined;
+  for (let i = 0; i < rest.length; i += 1) {
+    const a = rest[i]!;
+    if (a === '--note') note = rest[++i];
+    else if (a.startsWith('--note=')) note = a.slice(7);
+    else if (a === '--note-id') noteId = rest[++i];
+    else if (a.startsWith('--note-id=')) noteId = a.slice(10);
+    else return { ok: false, err: `Unknown auth-token option: ${a}` };
+  }
+  return { ok: true, ...(note ? { note } : {}), ...(noteId ? { noteId } : {}) };
+}
+
+export async function runCmdMigrate(deps: Pick<V2CliDeps, 'cwd' | 'dshHome' | 'resolveGitInfo'>): Promise<V2CliResult> {
+  try {
+    await import('node:sqlite');
+  } catch {
+    return fail('Migrate requires node:sqlite support');
+  }
+  const engines = await import('@berrycode/engines');
+  const { gitCommonDir } = await deps.resolveGitInfo(deps.cwd);
+  const { dbPath } = engines.resolveExternalDbPath(gitCommonDir, deps.dshHome);
+  if (!existsSync(dbPath)) return ok(`No BerryCode state DB found for workspace: ${deps.cwd}`);
+  const store = engines.SqliteStateStore.open({ dbPath });
+  try {
+    return ok(`Migrated BerryCode state DB to v${engines.CODE_SCHEMA_VERSION}: ${dbPath}`);
+  } finally {
+    store.close();
+  }
+}
+
+export async function runCmdAuthToken(args: readonly string[], deps: V2CliDeps): Promise<V2CliResult> {
+  const [runId, action, ...rest] = args;
+  const authMod = await import('@berrycode/engines/auth-token');
+  if (!runId || !action || !authMod.VALID_AUTH_TOKEN_ACTIONS.has(action)) {
+    return fail(
+      'Usage: berrycode auth-token <runId> <amend|pause|resume|replan|abort|cancel|retire-debt> [--note <text>] [--note-id <id>]',
+    );
+  }
+  const parsed = parseAuthTokenFlags(rest);
+  if (!parsed.ok) return fail(parsed.err);
+  const pidsRes = await deps.loadActiveOwnerPids(deps.cwd, deps.dshHome);
+  if (pidsRes.status === 'tampered' && action !== 'abort') {
+    return fail(`CONTROL_PLANE_TAMPERED: ${pidsRes.detail}`);
+  }
+  const callerCheck = authMod.assertHumanCliCaller({
+    isTty: deps.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    ppidChain: deps.ppidChain ?? collectPpidChain(),
+    activeOwnerPids: pidsRes.status === 'ok' ? pidsRes.pids : new Set<number>(),
+  });
+  if (!callerCheck.ok) return fail(callerCheck.reason);
+  const { gitCommonDir } = await deps.resolveGitInfo(deps.cwd);
+  const repoHash = createHash('sha256').update(deps.safeReal(gitCommonDir)).digest('hex').slice(0, 16);
+  try {
+    const minted = authMod.mintOutOfBandAuthToken({
+      ...(deps.dshHome ? { dshHome: deps.dshHome } : {}),
+      repoHash,
+      runId,
+      action: action as import('@berrycode/engines/auth-token').AuthTokenAction,
+      ...(parsed.note ? { note: parsed.note } : {}),
+      ...(parsed.noteId ? { noteId: parsed.noteId } : {}),
+    });
+    return ok(`Minted one-shot human auth token (expires ${new Date(minted.expiresAt).toISOString()}):\n${minted.token}`);
+  } catch (err) {
+    return fail(err instanceof Error ? err.message : String(err));
+  }
+}

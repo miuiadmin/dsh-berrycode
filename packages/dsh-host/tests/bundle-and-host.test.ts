@@ -301,7 +301,7 @@ describe('Cordis host plugin entrypoint (apply)', () => {
     expect(host.eventListeners.get('tools/pre-execute')?.length).toBeGreaterThanOrEqual(2);
     expect(host.eventListeners.get('tools/execute')?.length).toBe(1);
     expect(host.eventListeners.get('agent/turn-stopping')?.length).toBe(1);
-    expect(host.eventListeners.get('agent/created')?.length).toBe(1);
+    expect(host.eventListeners.get('agent/created')?.length).toBeGreaterThanOrEqual(2);
     expect(host.eventListeners.get('internal/plugin')?.length).toBe(1);
 
     // systemPrompt.context registered with interpolate: false
@@ -533,7 +533,7 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     store.updateRunFields('run-w', { state: 'SCOPING' });
     const s1Unit = store.runInShortTx((tx) => tx.listUnits('run-w')).find((u) => u.unitId === 'S-1')!;
     store.upsertUnits('run-w', [{ ...s1Unit, status: 'done' }]);
-    expect((await callTool('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'] }], oracles: [] })).ok).toBe(true);
+    expect((await callTool('berry_plan', { action: 'refine_sketch', sliceId: 'S-2', tasks: [{ unitId: 'U-2', reqIds: ['REQ-2'], allowedWriteGlobs: ['src/**'] }], oracles: [] })).ok).toBe(true);
     expect(bucket.state.reuseCatalogs.get('run-w')).toContain('helper');
 
     // AUD2-10 & AUD2-12 & DC-08: assess passes cached reuseCatalog, propagates remediationTasks, and pauses at config.maxRemediationRounds=2
@@ -897,7 +897,7 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'S1' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'S2' }],
       units: [
         { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, reqIds: ['REQ-1'] },
-        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] },
         { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, reqIds: ['REQ-2'] },
       ],
       oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],

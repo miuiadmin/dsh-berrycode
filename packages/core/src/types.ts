@@ -53,13 +53,14 @@ export const BERRY_ERROR_CODES = [
   'ORACLE_FAILED', 'ZERO_TESTS_EXECUTED', 'ULTRACODE_ASSESSMENT_REQUIRED', 'SHELL_WORKFLOW_REJECTED',
   'REMEDIATION_LIMIT_REACHED', 'CONTROL_PLANE_TAMPERED', 'BACKGROUND_JOB_ACTIVE', 'WORKSPACE_MUTATED_DURING_VERIFY',
   'INFRA_UNHEALTHY', 'FLAKY_STORM_EXCEEDED', 'SCHEMA_VERSION_TOO_NEW', 'SCHEMA_NEEDS_MIGRATION', 'READ_ONLY_STORE_WRITE', 'UNCLOSED_RUN_STALL',
-  'BUDGET_EXCEEDED', 'AMENDMENT_CONFLICT',
+  'BUDGET_EXCEEDED', 'AMENDMENT_CONFLICT', 'ORACLE_ALREADY_GREEN',
 ] as const;
 export type BerryErrorCode = (typeof BERRY_ERROR_CODES)[number];
 
 export type UnitKind = 'slice' | 'task';
 export type UnitStatus = 'sketch' | 'pending' | 'in_progress' | 'verifying' | 'done' | 'blocked_by_upstream' | 'retired';
 export type OracleKind = 'unit' | 'integration' | 'static' | 'nongoal_guard' | 'cross_exam';
+export type OracleMode = 'tdd_new' | 'characterization';
 export type TimeoutTier = 'fast_30s' | 'integration_300s' | 'heavy_600s';
 
 export interface RequirementRecord {
@@ -80,17 +81,28 @@ export interface WorkUnitRecord {
 
 export interface OracleRecord {
   readonly oracleId: string; readonly reqIds: readonly string[]; readonly kind: OracleKind; readonly argv: readonly string[];
+  readonly mode?: OracleMode;
+  readonly baselineFailureSig?: string | null;
   readonly proofStatus: OracleProofStatus; readonly dirtyEpoch: number;
   readonly provenEpoch: number | null; readonly lastExitCode: number | null;
 }
 
 /** 5 态 14 边 FSM 的全部触发事件（docs/ARCHITECTURE.md §5.2）。 */
 export type RunEvent =
-  | { readonly type: 'start_run' } | { readonly type: 'cancel' } | { readonly type: 'pause_scoping'; readonly reason: PauseReason }
-  | { readonly type: 'plan_locked' } | { readonly type: 'amend_or_refine'; readonly mode: 'amend' | 'refine' } | { readonly type: 'unit_ready' }
-  | { readonly type: 'pause_or_stop'; readonly reason: PauseReason } | { readonly type: 'retry_or_advance'; readonly mode: 'retry' | 'advance' } | { readonly type: 'refine_next_slice' }
-  | { readonly type: 'breaker_or_redline'; readonly reason: PauseReason } | { readonly type: 'all_invariants_closed' } | { readonly type: 'resume_exec' }
-  | { readonly type: 'resume_replan' } | { readonly type: 'abort' };
+  | { readonly type: 'start_run' }
+  | { readonly type: 'cancel' }
+  | { readonly type: 'pause_scoping'; readonly reason: PauseReason }
+  | { readonly type: 'plan_locked' }
+  | { readonly type: 'amend_or_refine'; readonly mode: 'amend' | 'refine' }
+  | { readonly type: 'unit_ready' }
+  | { readonly type: 'pause_or_stop'; readonly reason: PauseReason }
+  | { readonly type: 'retry_or_advance'; readonly mode: 'retry' | 'advance' }
+  | { readonly type: 'refine_next_slice' }
+  | { readonly type: 'breaker_or_redline'; readonly reason: PauseReason }
+  | { readonly type: 'all_invariants_closed' }
+  | { readonly type: 'resume_exec' }
+  | { readonly type: 'resume_replan' }
+  | { readonly type: 'abort' };
 
 export type RunEventType = RunEvent['type'];
 
@@ -131,13 +143,31 @@ export type TransitionResult =
 /** 进度评估回执中与真相校验相关的字段子集（完整 Schema 见 docs/ULTRACODE_SPEC.md §3.2）。 */
 export type RequirementAuditStatus = 'VERIFIED_100' | 'PARTIAL' | 'MISSING' | 'DRIFTED';
 
-export interface RequirementAuditItem { readonly reqId: string; readonly status: RequirementAuditStatus; readonly evidenceRef: string; readonly gap: string; }
+export interface RequirementAuditItem {
+  readonly reqId: string;
+  readonly status: RequirementAuditStatus;
+  readonly evidenceRef: string;
+  readonly evidenceSymbol?: string;
+  readonly gap: string;
+}
 
 export interface AssessmentAuditReport {
   readonly verdict: AssessVerdict;
   readonly requirementAudit: readonly RequirementAuditItem[];
-  readonly evidenceAudit?: { readonly allOraclesProvenAndFresh?: boolean; readonly antiSlopClean?: boolean; readonly blockingFindings?: readonly string[] };
-  readonly architectureHealth?: { readonly status?: 'CLEAN' | 'WATCH' | 'DEGRADED'; readonly entropyRisks?: readonly string[]; readonly duplicatePrimitives?: readonly string[] };
+  readonly evidenceAudit?: {
+    readonly allOraclesProvenAndFresh?: boolean;
+    readonly antiSlopClean?: boolean;
+    readonly blockingFindings?: readonly string[];
+  };
+  readonly architectureHealth?: {
+    readonly status?: 'CLEAN' | 'WATCH' | 'DEGRADED';
+    readonly entropyRisks?: readonly string[];
+    readonly duplicatePrimitives?: readonly string[];
+  };
   readonly planMandatedDefects?: readonly string[];
-  readonly remediationTasks?: readonly { readonly title: string; readonly reqIds: readonly string[] }[];
+  readonly remediationTasks?: readonly {
+    readonly title: string;
+    readonly reqIds: readonly string[];
+    readonly suggestedWriteGlobs?: readonly string[];
+  }[];
 }

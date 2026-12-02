@@ -966,7 +966,7 @@ describe('v0.1.3 E2E: greenfield draft-test first-green lock, prod closure exclu
     );
     expect(claimRes).toMatchObject({ ok: true, unitId: 'T-INC' });
 
-    // Trigger 3 consecutive denials then 1 allowed read -> consecutive counter MUST reset to 0
+    // V2-R07: 3 blocks + 1 allowed read MUST NOT wash the C5 counter; a legal in-lease write DOES reset it!
     for (let i = 0; i < 3; i += 1) {
       const res = await harness.dispatchTool('edit', { file_path: 'src/outside.mjs' }, execCtx, () => ({
         isError: false,
@@ -980,6 +980,12 @@ describe('v0.1.3 E2E: greenfield draft-test first-green lock, prod closure exclu
       content: 'read ok',
     }));
     expect(allowedRead.isError).toBe(false);
+    // Legal dirty write inside active unit lease resets C5 firewall track
+    const legalWrite = await harness.dispatchTool('edit', { file_path: 'src/counter.mjs' }, execCtx, () => {
+      writeFileSync(join(repoRoot, 'src/counter.mjs'), 'export const count = () => 1;\n', 'utf8');
+      return { isError: false, content: 'legal write ok' };
+    });
+    expect(legalWrite.isError).toBe(false);
     expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('EXECUTING');
 
     // Now trigger `threshold` (6) consecutive firewall denials -> first 5 stay EXECUTING, 6th trips C5_DEADLOCK

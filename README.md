@@ -45,7 +45,7 @@ dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/rel
 - **开始任务**：`/berry <目标>`、`/berry ultracode <目标>`（别名 `/ultracode`）
 - **查看与复盘**：`/berry status`（看当前进度）、`/berry review`（看审查与待办）、`/berry export`（导出完整交付报告）
 - **过程控制**：`/berry assess`（立即验收）、`/berry pause`（暂停）、`/berry resume`（断点继续）、`/berry amend`（中途改需求）
-- **环境自检**：`/berry selftest`（几秒内跑完 12 项核心防护自检）
+- **环境自检**：`/berry selftest`（几秒内跑完 17 项核心防护自检）
 
 需要卸载时：
 
@@ -92,7 +92,7 @@ node packages/cli/lib/bin.js selftest
 
 > ⚠️ 注意：**裸 `pnpm test` 已不等同于全量**——它只跑 `fast` 层。要全量请用 `pnpm run test:all`，脚本与 CI 也不得依赖裸 `pnpm test` 拿全量覆盖。
 
-仓库自带独立命令行工具（`packages/cli`），提供 `check / status / debt / rollback / selftest / export` 六个子命令，方便在终端或 CI 里直接查看状态、跑检查和导出报告。
+仓库自带独立命令行工具（`packages/cli`），提供 `check / status / debt / rollback / selftest / export / migrate / auth-token` 八个子命令，方便在终端或 CI 里直接查看状态、跑检查、升级数据库、签发带外授权令牌和导出报告。
 
 如果你想看它在真实多语言项目、大仓库、崩溃恢复或红队攻防里的运行效果，仓库准备了完整的可运行示例集，说明见 [`examples/README.md`](./examples/README.md)，也可以一键全跑：
 

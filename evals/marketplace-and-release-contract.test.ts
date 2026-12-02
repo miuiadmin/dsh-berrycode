@@ -453,7 +453,7 @@ describe('marketplace & release contract', () => {
 
       // selftest
       const selftestOut = await assertCleanDispatch('selftest', berryCmd, 'selftest', ctxT2);
-      expect(selftestOut).toContain('BerryCode selftest: PASS (12/12)');
+      expect(selftestOut).toContain('BerryCode selftest: PASS (17/17)');
 
       // ultracode via /berry ultracode <objective>
       const ctxT3 = makeExecCtx('sess-contract-t3', repoT3);
@@ -482,16 +482,15 @@ describe('marketplace & release contract', () => {
     }
   });
 
-  it('4. enforces Version, License, Module Type, Files Allowlist, and Zero Runtime workspace:* Across All 5 Publishable Packages', () => {
+  it('4. enforces Version, License, Module Type, Files Allowlist, and Zero Runtime workspace:* Across All 4 Publishable Packages', () => {
     const publishablePackageDirs = [
       join(REPO_ROOT, 'packages', 'dsh-host'),
       join(REPO_ROOT, 'packages', 'cli'),
       join(REPO_ROOT, 'extensions', 'dsh-berrycode-mutator'),
-      join(REPO_ROOT, 'extensions', 'dsh-berrycode-cockpit'),
       join(REPO_ROOT, 'extensions', 'dsh-berrycode-parallel'),
     ] as const;
 
-    expect(publishablePackageDirs).toHaveLength(5);
+    expect(publishablePackageDirs).toHaveLength(4);
 
     for (const pkgDir of publishablePackageDirs) {
       const pkg = readPackageJson(pkgDir);

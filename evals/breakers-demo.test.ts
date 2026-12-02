@@ -42,7 +42,7 @@ describe('examples/run-ci-pipeline-and-budget-demo.mjs circuit breakers & CLI ga
       'CLI 3/5 debt   : exit=0 | No active debt ledger',
       'CLI 4/5 export : exit=0 | eventChainValid=true',
       '告警 0 条',
-      'CLI 5/5 self   : exit=0 | BerryCode selftest: PASS (12/12)',
+      'CLI 5/5 self   : exit=0 | BerryCode selftest: PASS (17/17)',
       'Summary        : PASS in ',
       'debtGate=verified | budgetBreaker=verified | remRescue=verified | cliGate=5/5 | zero repo pollution',
     ]) {

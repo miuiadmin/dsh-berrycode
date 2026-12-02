@@ -10,7 +10,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEMO_SCRIPT = resolve(REPO_ROOT, 'examples/run-extensions-demo.mjs');
 
 describe('examples/run-extensions-demo.mjs optional extensions demo', () => {
-  it('runs end-to-end with exit code 0, emits all 3 extension stage markers, and leaves zero temp dirs', () => {
+  it('runs end-to-end with exit code 0, emits both extension stage markers, and leaves zero temp dirs', () => {
     const isolatedTmp = mkdtempSync(join(tmpdir(), 'berry-ext-demo-tmp-'));
     try {
       const res = spawnSync(process.execPath, [DEMO_SCRIPT], {
@@ -26,14 +26,10 @@ describe('examples/run-extensions-demo.mjs optional extensions demo', () => {
       for (const marker of [
         '[Stage 1] Sandbox, Core Bundle Boot & Extension Mount (inject = ["berrycode"])',
         '[Stage 2] dsh-berrycode-mutator: Surviving Mutant Catch & Strengthened Test Pass',
-        '[Stage 3] dsh-berrycode-cockpit: Read-Only /api/berrycode.v1/status & Sidebar Drawer',
-        '[Stage 4] dsh-berrycode-parallel: Isolated Git Worktree Slot, Verify, Integrate & Cleanup',
+        '[Stage 3] dsh-berrycode-parallel: Isolated Git Worktree Slot, Verify, Integrate & Cleanup',
         'inject=["berrycode"]',
         'src/guard.mjs:3(>= -> >)',
         '0 survived',
-        'apiVersion=berrycode.v1',
-        'readOnly=true',
-        'accessed=[getActiveRunSummary] only',
         'berrycode(slot): integrate u-2',
         'Slot cleaned   : worktree removed & pruned',
         'Summary        : PASS',

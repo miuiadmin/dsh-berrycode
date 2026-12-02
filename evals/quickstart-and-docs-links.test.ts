@@ -22,6 +22,8 @@ const EXPECTED_CLI_SUBCOMMANDS = [
   'rollback',
   'selftest',
   'export',
+  'migrate',
+  'auth-token',
 ] as const;
 
 interface RelativeMarkdownLink {
@@ -289,16 +291,16 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
 
     expect(helpSubcommands).toEqual([...EXPECTED_CLI_SUBCOMMANDS]);
 
-    // Verify README.md documents the exact same 6 CLI subcommands
+    // Verify README.md documents the exact same CLI subcommands
     const readmeText = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8');
-    const readmeCliMatch = /packages\/cli[^\n]*?`([a-z]+(?:\s*\/\s*[a-z]+)+)`/.exec(readmeText);
+    const readmeCliMatch = /packages\/cli[^\n]*?`([a-z][a-z0-9-]*(?:\s*\/\s*[a-z][a-z0-9-]*)+)`/.exec(readmeText);
     expect(readmeCliMatch?.[1], 'README.md must document packages/cli subcommand list').toBeTruthy();
     const readmeSubcommands = (readmeCliMatch?.[1] ?? '').split('/').map((s) => s.trim());
     expect(readmeSubcommands).toEqual([...EXPECTED_CLI_SUBCOMMANDS]);
 
-    // Verify docs/ARCHITECTURE.md documents the exact same 6 CLI subcommands
+    // Verify docs/ARCHITECTURE.md documents the exact same CLI subcommands
     const archText = readFileSync(join(REPO_ROOT, 'docs/ARCHITECTURE.md'), 'utf8');
-    const archCliMatch = /cli\/[^\n]*?([a-z]+(?:\/[a-z]+){2,})/.exec(archText);
+    const archCliMatch = /cli\/[^\n]*?([a-z][a-z0-9-]*(?:\/[a-z][a-z0-9-]*){2,})/.exec(archText);
     expect(archCliMatch?.[1], 'docs/ARCHITECTURE.md must document packages/cli subcommand list').toBeTruthy();
     const archSubcommands = (archCliMatch?.[1] ?? '').split('/').map((s) => s.trim());
     expect(archSubcommands).toEqual([...EXPECTED_CLI_SUBCOMMANDS]);

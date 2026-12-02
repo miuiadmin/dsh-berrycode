@@ -7,7 +7,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { CORE_LOC_CEIL, describeLocBudget } from './helpers/loc-budget.js';
+import { MAX_STATEMENTS_PER_FILE, describeLocBudget } from './helpers/code-health-budget.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 
@@ -185,8 +185,8 @@ describe('LOC budget single source (Curia rule 1)', () => {
   });
 
   it('describeLocBudget reports both the measured value and the single ceiling', () => {
-    const message = describeLocBudget(7400, CORE_LOC_CEIL);
-    expect(message).toContain('7400');
-    expect(message).toContain(String(CORE_LOC_CEIL));
+    const message = describeLocBudget(420, MAX_STATEMENTS_PER_FILE);
+    expect(message).toContain('420');
+    expect(message).toContain(String(MAX_STATEMENTS_PER_FILE));
   });
 });

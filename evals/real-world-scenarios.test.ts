@@ -1698,7 +1698,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     // CLI `selftest`
     const cliSelftest = runBin(['selftest']);
     expect(cliSelftest.status, cliSelftest.stderr).toBe(0);
-    expect(cliSelftest.stdout).toContain('PASS (12/12)');
+    expect(cliSelftest.stdout).toContain('PASS (17/17)');
 
     // 5) PAUSED
     expect(await host.runCommand('berry', 'pause', execCtx)).toContain('VERIFYING -> PAUSED');

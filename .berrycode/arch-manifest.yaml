@@ -1,0 +1,37 @@
+# BerryCode 2.0 self-dogfooding architecture fitness manifest (M7)
+layers:
+  - name: layer0-core
+    globs:
+      - packages/core/src/**
+    forbid_imports:
+      - node:*
+      - "@deepseek-ai/*"
+      - "@berrycode/engines"
+      - "@berrycode/dsh-host"
+  - name: layer1-engines
+    globs:
+      - packages/engines/src/**
+    forbid_imports:
+      - "@deepseek-ai/*"
+      - "@berrycode/dsh-host"
+  - name: layer3a-client
+    globs:
+      - packages/client/src/**
+    forbid_imports:
+      - node:*
+      - "@berrycode/engines"
+      - "@berrycode/dsh-host"
+public_api:
+  packages/core/src/index.ts:
+    - transitionRun
+    - evaluateWrite
+    - evaluateShell
+    - resolveStateWritePolicy
+    - resolveModelTarget
+  packages/engines/src/index.ts:
+    - SqliteStateStore
+    - runSqliteMigrations
+    - runDiffGuard
+    - runOracleInPlace
+    - runBerrySelftest
+    - SELFTEST_LEG_COUNT

@@ -4,8 +4,8 @@
  */
 import { spawn } from 'node:child_process';
 import {
-  closeSync, constants, cpSync, fstatSync, ftruncateSync, lstatSync, mkdtempSync, openSync, readdirSync,
-  readFileSync, realpathSync, rmSync, writeSync,
+  closeSync, constants, cpSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdtempSync, openSync, readdirSync,
+  readFileSync, realpathSync, rmSync, symlinkSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -777,7 +777,37 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
         });
         const sandboxReal = realpathSync(sandboxDir);
         const execCwd = relCwd ? join(sandboxReal, relCwd) : sandboxReal;
-        for (const m of mutants) {
+        const linkNodeModules = (srcDir: string, dstDir: string): void => {
+          const srcNm = join(srcDir, 'node_modules');
+          const dstNm = join(dstDir, 'node_modules');
+          if (existsSync(srcNm) && !existsSync(dstNm)) {
+            try { symlinkSync(srcNm, dstNm, 'dir'); } catch { /* best-effort */ }
+          }
+        };
+        linkNodeModules(repoRootReal, sandboxReal);
+        if (relCwd) linkNodeModules(join(repoRootReal, relCwd), execCwd);
+
+        if (signal?.aborted || aborted) {
+          aborted = true;
+          skipped = mutants.length;
+        } else {
+          // V2-R10: Mandatory unmutated baseline-green precheck prevents 100% false-green killed scores.
+          const baselineRemaining = budgetMs - (Date.now() - started);
+          const baselineRes = await runCommand(input.argv, execCwd, Math.max(500, baselineRemaining), signal);
+          if (baselineRes.kind === 'aborted') {
+            aborted = true;
+            skipped = mutants.length;
+          } else if (baselineRes.kind === 'spawn_error') {
+            spawnFailure = { code: baselineRes.code, message: baselineRes.message };
+          } else if (baselineRes.kind !== 'exit' || baselineRes.exitCode !== 0) {
+            spawnFailure = {
+              code: 'BASELINE_FAILED',
+              message: `Unmutated sandbox baseline failed (${baselineRes.kind}${baselineRes.kind === 'exit' ? ` exit=${baselineRes.exitCode}` : ''}); refusing false-green mutation score`,
+            };
+          }
+        }
+
+        for (const m of spawnFailure || aborted ? [] : mutants) {
           if (signal?.aborted || aborted) { aborted = true; skipped += 1; continue; }
           const remaining = budgetMs - (Date.now() - started);
           if (remaining <= 50) { skipped += 1; continue; }

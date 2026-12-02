@@ -464,6 +464,8 @@ try {
   let preservedCounts;
   let remainingBackups;
   try {
+    // Re-tag isolated cloned demo DB to user_version=1 so Stage 2 exercises the full v1->v2->v3->v4->v5 rebuild + backup pruning sequence
+    migDb.exec('PRAGMA user_version = 1;');
     assert.equal(Number(migDb.prepare('PRAGMA user_version').get().user_version), 1);
     const countsBefore = readTableCounts(migDb);
     assert.ok(countsBefore.runs >= 1);

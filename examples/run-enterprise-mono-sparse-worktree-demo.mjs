@@ -4,7 +4,7 @@
  * `git worktree`s + Per-Worktree `git sparse-checkout --cone`
  * (`wt-payments` ONLY `domains/payments`, `wt-risk` ONLY `domains/risk`) +
  * 2 `160000` Submodules (`vendor/iso20022-spec`, `vendor/basel-rules`) +
- * All 4 Plugins (`dsh-berrycode` + `mutator` + `cockpit` + `parallel`) +
+ * All 3 Plugins (`dsh-berrycode` + `mutator` + `parallel`) +
  * Unpacked Standalone `v0.1.6` `.tgz` Interop.
  *
  * Runs against REAL packed & unpacked standalone `dsh-berrycode-0.1.6.tgz` and
@@ -51,7 +51,6 @@ import {
   CORE_ENTRY,
   ENGINES_ENTRY,
   MUTATOR_ENTRY,
-  COCKPIT_ENTRY,
   PARALLEL_ENTRY,
   HOST_PKG_JSON,
   CLI_PKG_JSON,
@@ -528,7 +527,7 @@ async function buildSparseWorktreeSandbox() {
     assert.ok(typeof version === 'string' && /^\d+\.\d+\.\d+/.test(version), `Invalid dsh-berrycode version: ${version}`);
     assert.equal(cliPkg.version, version, `Expected @berrycode/cli version ${version}, got ${cliPkg.version}`);
     console.log(
-      `Large-Project Demo #41: 4,000-File Enterprise Mega-Repo (Dual Linked git worktrees + Per-Worktree git sparse-checkout --cone + 2x 160000 Submodules + All 4 Plugins + Unpacked v${version} .tgz Interop)`,
+      `Large-Project Demo #41: 4,000-File Enterprise Mega-Repo (Dual Linked git worktrees + Per-Worktree git sparse-checkout --cone + 2x 160000 Submodules + All 3 Plugins + Unpacked v${version} .tgz Interop)`,
     );
     console.log(`Temp Origin    : ${originRepo}`);
     console.log(`Temp Main repo : ${mainRepo}`);
@@ -562,11 +561,10 @@ async function buildSparseWorktreeSandbox() {
 // ============================================================================
 
 const mutatorMod = await import(pathToFileURL(MUTATOR_ENTRY).href);
-const cockpitMod = await import(pathToFileURL(COCKPIT_ENTRY).href);
 const parallelMod = await import(pathToFileURL(PARALLEL_ENTRY).href);
 
 async function main() {
-  for (const ext of [mutatorMod, cockpitMod, parallelMod]) {
+  for (const ext of [mutatorMod, parallelMod]) {
     assert.deepEqual([...ext.inject], ['berrycode'], `${ext.name} must declare inject=['berrycode']`);
   }
 
@@ -869,11 +867,11 @@ async function main() {
 
     // ========================================================================
     // Stage 2 — Unpacked Standalone `dsh-berrycode-0.1.6.tgz` + `berrycode-cli-0.1.6.tgz` +
-    //           All 4 Plugins (`mutator`/`cockpit`/`parallel`) Running Concurrently Across Both Sparse Worktrees
+    //           All 3 Plugins (`mutator`/`parallel`) Running Concurrently Across Both Sparse Worktrees
     // ========================================================================
     stage(
       2,
-      `Unpacked Standalone dsh-berrycode-${version}.tgz + berrycode-cli-${version}.tgz + All 4 Plugins Concurrently Across Both Sparse Worktrees`,
+      `Unpacked Standalone dsh-berrycode-${version}.tgz + berrycode-cli-${version}.tgz + All 3 Plugins Concurrently Across Both Sparse Worktrees`,
     );
 
     // 2a. Pack & unpack REAL standalone tarballs outside the monorepo
@@ -924,7 +922,7 @@ async function main() {
       import(`${pathToFileURL(unpackedHostIndex).href}?demo41=risk-${Date.now()}`),
     ]);
 
-    // 2b. Mount TWO concurrent unpacked v0.1.6 Hosts + ALL 3 extensions (mutator, cockpit, parallel) + Browser Dock!
+    // 2b. Mount TWO concurrent unpacked v0.1.6 Hosts + BOTH extensions (mutator, parallel) + Browser Dock!
     hostPay = createWorktreeHost('wt-payments');
     demo.hosts.push(hostPay);
     hostRisk = createWorktreeHost('wt-risk');
@@ -952,29 +950,6 @@ async function main() {
       ),
     );
 
-    // Mount dsh-berrycode-cockpit on BOTH hosts behind strict read-only Proxies
-    const cockpitAccessedKeys = new Set();
-    const mountReadOnlyCockpit = (host) =>
-      host.ctx.inject(cockpitMod.inject, (c) => {
-        const raw = c.get('berrycode');
-        const readOnlyBerrycode = new Proxy(
-          { getActiveRunSummary: (sid) => raw.getActiveRunSummary(sid) },
-          {
-            get(target, prop, receiver) {
-              if (typeof prop === 'string') {
-                cockpitAccessedKeys.add(prop);
-                if (prop !== 'getActiveRunSummary') {
-                  throw new Error(`dsh-berrycode-cockpit attempted forbidden BerrycodeService.${prop} access`);
-                }
-              }
-              return Reflect.get(target, prop, receiver);
-            },
-          },
-        );
-        return cockpitMod.apply({ berrycode: readOnlyBerrycode, http: c.http, effect: c.effect });
-      });
-    extDisposers.push(mountReadOnlyCockpit(hostPay), mountReadOnlyCockpit(hostRisk));
-
     // Mount dsh-berrycode-parallel on BOTH sparse linked worktrees
     extDisposers.push(
       hostPay.ctx.inject(parallelMod.inject, (c) =>
@@ -987,8 +962,6 @@ async function main() {
 
     assert.deepEqual(svcPay.getVerifiers().map((v) => v.id), ['dsh-berrycode-mutator']);
     assert.deepEqual(svcRisk.getVerifiers().map((v) => v.id), ['dsh-berrycode-mutator']);
-    assert.equal(hostPay.routes.has('/api/berrycode.v1/status'), true);
-    assert.equal(hostRisk.routes.has('/api/berrycode.v1/status'), true);
     assert.notEqual(svcPay.getWorkspaceSlot(), null);
     assert.notEqual(svcRisk.getWorkspaceSlot(), null);
 
@@ -1228,30 +1201,14 @@ async function main() {
       cliActiveRiskStatus.stdout,
     );
 
-    // Verify Cockpit HTTP telemetry + Browser Dock concurrently across BOTH sparse worktrees!
-    const payHttp = hostPay.routes.get('/api/berrycode.v1/status')({
-      method: 'GET',
-      path: '/api/berrycode.v1/status',
-      query: { sessionId: sessionPay },
-    });
-    const riskHttp = hostRisk.routes.get('/api/berrycode.v1/status')({
-      method: 'GET',
-      path: '/api/berrycode.v1/status',
-      query: { sessionId: sessionRisk },
-    });
-    assert.equal(payHttp.status, 200);
-    assert.equal(riskHttp.status, 200);
-    const payHttpBody = JSON.parse(payHttp.body);
-    const riskHttpBody = JSON.parse(riskHttp.body);
-    assert.equal(payHttpBody.readOnly, true);
-    assert.equal(riskHttpBody.readOnly, true);
-    assert.equal(payHttpBody.summary.runId, payRunId);
-    assert.equal(riskHttpBody.summary.runId, riskRunId);
-    assert.equal(payHttpBody.summary.state, 'EXECUTING');
-    assert.equal(riskHttpBody.summary.state, 'EXECUTING');
-    assert.equal(hostPay.routes.get('/api/berrycode.v1/status')({ method: 'POST', path: '/api/berrycode.v1/status', query: { sessionId: sessionPay } }).status, 405);
-    assert.equal(hostRisk.routes.get('/api/berrycode.v1/status')({ method: 'GET', path: '/api/berrycode.v1/status', query: {} }).status, 400);
-    assert.deepEqual([...cockpitAccessedKeys], ['getActiveRunSummary']);
+    // Verify BerrycodeService.getActiveRunSummary + Browser Dock concurrently across BOTH sparse worktrees!
+    const paySummary = svcPay.getActiveRunSummary(sessionPay);
+    const riskSummary = svcRisk.getActiveRunSummary(sessionRisk);
+    assert.ok(paySummary && riskSummary);
+    assert.equal(paySummary.runId, payRunId);
+    assert.equal(riskSummary.runId, riskRunId);
+    assert.equal(paySummary.state, 'EXECUTING');
+    assert.equal(riskSummary.state, 'EXECUTING');
 
     const payDock = hostPay.renderBrowserDock(sessionPay);
     const riskDock = hostRisk.renderBrowserDock(sessionRisk);
@@ -1482,7 +1439,7 @@ async function main() {
       `Shared state.db: repoHash=${expectedDb.repoHash.slice(0, 12)} | dualSparseIdentical=true | falseTamperCount=${falseTamperCount} | debtIsolated=true (${payDebtId} vs ${riskDebtId})`,
     );
     console.log(
-      `All 4 plugins  : dsh-berrycode(${releaseTag} .tgz) + cockpit(GET=200/POST=405/400, proxy=[getActiveRunSummary]) + parallel(dual sparse slots integrated: pay=${integPay.commitSha.slice(0, 8)}, risk=${integRisk.commitSha.slice(0, 8)}) + mutator`,
+      `All 3 plugins  : dsh-berrycode(${releaseTag} .tgz) + parallel(dual sparse slots integrated: pay=${integPay.commitSha.slice(0, 8)}, risk=${integRisk.commitSha.slice(0, 8)}) + mutator`,
     );
     console.log(
       `Chained Rung-5 : weak=CAUGHT(>= -> >, 1 receipt) -> amend+pin -> PASS | v8DiffCoverage=100% | ${strongClearingSubmit.receipts[0].summary}`,
@@ -1759,7 +1716,7 @@ async function main() {
     assert.equal(mainCheckDocs.stderr.trim(), '');
     curiaSummaries.unshift('main-repo=0warn');
 
-    // 4f. Clean teardown of all 4 plugins + sparse linked worktrees + `git worktree prune` + final purity audit
+    // 4f. Clean teardown of all 3 plugins + sparse linked worktrees + `git worktree prune` + final purity audit
     const runDisposer = (item) => {
       if (typeof item === 'function') item();
       else if (item && typeof item.dispose === 'function') item.dispose();
@@ -1808,7 +1765,7 @@ async function main() {
 
     const elapsedSec = demo.elapsedSec();
     console.log(
-      `Summary        : PASS in ${elapsedSec}s | 4000 files (600 pay + 600 risk + 2800 legacy) + 2x 160000 submodules + 2 sparse linked worktrees | O(dirty)=${medianDirtyMs.toFixed(1)}ms | unpacked v${version} .tgz + 4/4 plugins | Go+Python+TS(100% V8 Rung-5) | Curia 0 warnings | zero repo pollution | proves=4k-file mega-repo unpacks and runs dual sparse worktrees`,
+      `Summary        : PASS in ${elapsedSec}s | 4000 files (600 pay + 600 risk + 2800 legacy) + 2x 160000 submodules + 2 sparse linked worktrees | O(dirty)=${medianDirtyMs.toFixed(1)}ms | unpacked v${version} .tgz + 3/3 plugins | Go+Python+TS(100% V8 Rung-5) | Curia 0 warnings | zero repo pollution | proves=4k-file mega-repo unpacks and runs dual sparse worktrees`,
     );
     },
     onCleanup() {

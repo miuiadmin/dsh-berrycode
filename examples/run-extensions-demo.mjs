@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * End-to-end developer demo for all 3 official optional extensions (outside core LOC budget).
+ * End-to-end developer demo for both official optional extensions (outside core LOC budget).
  * Run with: node examples/run-extensions-demo.mjs
  */
 import assert from 'node:assert/strict';
@@ -15,7 +15,6 @@ const DEMO_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(DEMO_DIR, '..');
 const HOST_BUNDLE = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
 const MUTATOR_ENTRY = resolve(REPO_ROOT, 'extensions/dsh-berrycode-mutator/src/index.ts');
-const COCKPIT_ENTRY = resolve(REPO_ROOT, 'extensions/dsh-berrycode-cockpit/src/index.ts');
 const PARALLEL_ENTRY = resolve(REPO_ROOT, 'extensions/dsh-berrycode-parallel/src/index.ts');
 
 const tStart = performance.now();
@@ -227,7 +226,6 @@ let sandbox;
 let host;
 let retainedModule;
 let disposeMutator;
-let cockpitHandle;
 let disposeParallel;
 
 try {
@@ -241,11 +239,10 @@ try {
 
   const hostMod = await import(pathToFileURL(HOST_BUNDLE).href);
   const mutatorMod = await import(pathToFileURL(MUTATOR_ENTRY).href);
-  const cockpitMod = await import(pathToFileURL(COCKPIT_ENTRY).href);
   const parallelMod = await import(pathToFileURL(PARALLEL_ENTRY).href);
   retainedModule = hostMod;
 
-  for (const ext of [mutatorMod, cockpitMod, parallelMod]) {
+  for (const ext of [mutatorMod, parallelMod]) {
     assert.deepEqual([...ext.inject], ['berrycode'], `${ext.name} must declare inject=['berrycode']`);
   }
 
@@ -259,40 +256,12 @@ try {
     mutatorMod.apply(c, { targetPaths: ['src/guard.mjs'], maxMutants: 4 }),
   );
 
-  // Mount dsh-berrycode-cockpit via inject = ['berrycode'] with a strict read-only audit proxy
-  const cockpitAccessedKeys = new Set();
-  let cockpitSummaryCalls = 0;
-  cockpitHandle = host.ctx.inject(cockpitMod.inject, (c) => {
-    const raw = c.get('berrycode');
-    const readOnlyBerrycode = new Proxy(
-      {
-        getActiveRunSummary(sid) {
-          cockpitSummaryCalls += 1;
-          return raw.getActiveRunSummary(sid);
-        },
-      },
-      {
-        get(target, prop, receiver) {
-          if (typeof prop === 'string') {
-            cockpitAccessedKeys.add(prop);
-            if (prop !== 'getActiveRunSummary') {
-              throw new Error(`dsh-berrycode-cockpit attempted forbidden BerrycodeService.${prop} access`);
-            }
-          }
-          return Reflect.get(target, prop, receiver);
-        },
-      },
-    );
-    return cockpitMod.apply({ berrycode: readOnlyBerrycode, http: c.http, effect: c.effect });
-  });
-
   // Mount dsh-berrycode-parallel via inject = ['berrycode']
   disposeParallel = host.ctx.inject(parallelMod.inject, (c) =>
     parallelMod.apply(c, { repoRoot, baseDir: slotsDir }),
   );
 
   assert.deepEqual(service.getVerifiers().map((v) => v.id), ['dsh-berrycode-mutator']);
-  assert.equal(host.routes.has('/api/berrycode.v1/status'), true);
   assert.notEqual(service.getWorkspaceSlot(), null);
 
   const sessionId = 'sess-ext-demo';
@@ -328,7 +297,7 @@ try {
   console.log(`External DSH   : ${dshHome}`);
   console.log(`Slots base dir : ${slotsDir}`);
   console.log(`Loaded bundle  : packages/dsh-host/lib/index.js (${hostMod.name})`);
-  console.log(`Mounted exts   : ${mutatorMod.name}, ${cockpitMod.name}, ${parallelMod.name} (inject=["berrycode"])`);
+  console.log(`Mounted exts   : ${mutatorMod.name}, ${parallelMod.name} (inject=["berrycode"])`);
   console.log(`Active run     : ${runId} (${startReply.split(':')[0]}) | reqs=2, units=2`);
 
   // Stage 2: dsh-berrycode-mutator catches surviving >= -> > mutant, then passes after test strengthening
@@ -413,39 +382,8 @@ try {
   assert.equal(readFileSync(guardFile, 'utf8'), guardCode);
   console.log(`Strong test run: PASS | ${strongReceipt.summary}`);
 
-  // Stage 3: dsh-berrycode-cockpit read-only HTTP status + sidebar drawer via getActiveRunSummary only
-  stage(3, 'dsh-berrycode-cockpit: Read-Only /api/berrycode.v1/status & Sidebar Drawer');
-  const statusHandler = host.routes.get('/api/berrycode.v1/status');
-  assert.equal(typeof statusHandler, 'function');
-
-  const getRes = statusHandler({ method: 'GET', path: '/api/berrycode.v1/status', query: { sessionId } });
-  assert.equal(getRes.status, 200);
-  assert.ok(getRes.headers['content-type'].includes('application/json'));
-  const statusPayload = JSON.parse(getRes.body);
-  assert.equal(statusPayload.ok, true);
-  assert.equal(statusPayload.apiVersion, 'berrycode.v1');
-  assert.equal(statusPayload.readOnly, true);
-  assert.equal(statusPayload.active, true);
-  assert.equal(statusPayload.summary.runId, runId);
-  assert.equal(statusPayload.summary.provenReqs, 1);
-  assert.equal(statusPayload.summary.totalReqs, 2);
-  assert.equal(statusPayload.drawer.visible, true);
-  assert.equal(statusPayload.drawer.progress.percent, 50);
-
-  const postRes = statusHandler({ method: 'POST', path: '/api/berrycode.v1/status', query: { sessionId } });
-  assert.equal(postRes.status, 405);
-  const idleDrawer = cockpitHandle.getSidebarDrawer('sess-idle-unknown');
-  assert.equal(idleDrawer.visible, false);
-
-  assert.deepEqual([...cockpitAccessedKeys], ['getActiveRunSummary']);
-  assert.ok(cockpitSummaryCalls >= 2);
-  console.log(`GET status API : HTTP ${getRes.status} | apiVersion=${statusPayload.apiVersion} | readOnly=${statusPayload.readOnly} | active=${statusPayload.active}`);
-  console.log(`Sidebar drawer : visible=${statusPayload.drawer.visible} | badge="${statusPayload.drawer.badge}" | progress=${statusPayload.drawer.progress.provenReqs}/${statusPayload.drawer.progress.totalReqs} (${statusPayload.drawer.progress.percent}%)`);
-  console.log(`Read-only guard: POST -> HTTP ${postRes.status} | unknown session drawer visible=${idleDrawer.visible}`);
-  console.log(`Proxy audit    : accessed=[${[...cockpitAccessedKeys].join(', ')}] only (${cockpitSummaryCalls} calls)`);
-
-  // Stage 4: dsh-berrycode-parallel isolated Git worktree slot -> edit -> verify -> integrate -> cleanup
-  stage(4, 'dsh-berrycode-parallel: Isolated Git Worktree Slot, Verify, Integrate & Cleanup');
+  // Stage 3: dsh-berrycode-parallel isolated Git worktree slot -> edit -> verify -> integrate -> cleanup
+  stage(3, 'dsh-berrycode-parallel: Isolated Git Worktree Slot, Verify, Integrate & Cleanup');
   assert.equal(parseJson(await host.callTool('berry_step', { action: 'claim_unit', unitId: 'u-2' }, execCtx)).ok, true);
 
   const slotPort = service.getWorkspaceSlot();
@@ -499,21 +437,18 @@ try {
 
   // Verify extension disposers detach cleanly
   disposeMutator();
-  cockpitHandle.dispose();
   disposeParallel();
   assert.deepEqual(service.getVerifiers(), []);
   assert.equal(service.getWorkspaceSlot(), null);
-  assert.equal(host.routes.has('/api/berrycode.v1/status'), false);
 
   const remainingSlots = existsSync(slotsDir) ? readdirSync(slotsDir) : [];
   assert.deepEqual(remainingSlots, []);
 
   hr();
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
-  console.log(`Summary        : PASS in ${elapsedSec}s | extensions=3/3 verified | zero repo pollution | proves=optional extensions load and verify end-to-end`);
+  console.log(`Summary        : PASS in ${elapsedSec}s | extensions=2/2 verified | zero repo pollution | proves=optional extensions load and verify end-to-end`);
 } finally {
   try { disposeMutator?.(); } catch { /* ignore */ }
-  try { cockpitHandle?.dispose(); } catch { /* ignore */ }
   try { disposeParallel?.(); } catch { /* ignore */ }
   host?.dispose();
   if (retainedModule) {

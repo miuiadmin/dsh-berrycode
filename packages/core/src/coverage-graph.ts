@@ -2,7 +2,16 @@
  * 覆盖图、真相校验与不可变事件哈希链（Layer 0 纯函数）。
  * 契约见 .agents/plans/core/design.md §2 与 docs/ARCHITECTURE.md §4.1、§5.1。
  */
-import type { AssessmentAuditReport, AssessVerdict, InvariantEvidence, OracleRecord, RequirementAuditItem, RequirementRecord, RunSnapshot, WorkUnitRecord, } from './types.js';
+import type {
+  AssessmentAuditReport,
+  AssessVerdict,
+  InvariantEvidence,
+  OracleRecord,
+  RequirementAuditItem,
+  RequirementRecord,
+  RunSnapshot,
+  WorkUnitRecord,
+} from './types.js';
 
 /** 需要「单元 + 行为型 Oracle」双重绑定的需求类别（ARCHITECTURE §4.1）。 */
 const AUDITED_REQ_KINDS: readonly string[] = ['REQ', 'EDGE', 'AMD', 'CLAR'];
@@ -26,8 +35,13 @@ export function isDocOrConfigGlob(pattern: string): boolean {
 export const isPureDocOrConfigUnit = (unit: WorkUnitRecord): boolean => unit.allowedWriteGlobs.length > 0 && unit.allowedWriteGlobs.every(isDocOrConfigGlob);
 
 export interface RequirementCoverage {
-  readonly reqId: string; readonly kind: string; readonly boundUnitIds: readonly string[]; readonly boundOracleIds: readonly string[]; readonly behavioralOracleIds: readonly string[];
-  readonly pureDocOrConfig: boolean; readonly satisfied: boolean;
+  readonly reqId: string;
+  readonly kind: string;
+  readonly boundUnitIds: readonly string[];
+  readonly boundOracleIds: readonly string[];
+  readonly behavioralOracleIds: readonly string[];
+  readonly pureDocOrConfig: boolean;
+  readonly satisfied: boolean;
 }
 
 const isLiveUnit = (unit: WorkUnitRecord): boolean => unit.status !== 'retired';
@@ -43,7 +57,9 @@ export function auditTargets(snapshot: Pick<RunSnapshot, 'requirements'>): reado
   return snapshot.requirements.filter((req) => req.status === 'active' && AUDITED_REQ_KINDS.includes(req.kind));
 }
 
-export function computeRequirementCoverage(snapshot: Pick<RunSnapshot, 'requirements' | 'units' | 'oracles'>,): readonly RequirementCoverage[] {
+export function computeRequirementCoverage(
+  snapshot: Pick<RunSnapshot, 'requirements' | 'units' | 'oracles'>,
+): readonly RequirementCoverage[] {
   const units = snapshot.units.filter(isLiveUnit);
   const oracles = snapshot.oracles.filter(isLiveOracle);
   return auditTargets(snapshot).map((req) => {
@@ -52,13 +68,27 @@ export function computeRequirementCoverage(snapshot: Pick<RunSnapshot, 'requirem
     const behavioral = boundOracles.filter((oracle) => BEHAVIORAL_ORACLE_KINDS.includes(oracle.kind));
     const pureDocOrConfig = boundUnits.length > 0 && boundUnits.every(isPureDocOrConfigUnit);
     return {
-      reqId: req.reqId, kind: req.kind, boundUnitIds: boundUnits.map((unit) => unit.unitId), boundOracleIds: boundOracles.map((oracle) => oracle.oracleId),
-      behavioralOracleIds: behavioral.map((oracle) => oracle.oracleId), pureDocOrConfig, satisfied: pureDocOrConfig ? boundUnits.length > 0 : boundUnits.length > 0 && behavioral.length > 0,
+      reqId: req.reqId,
+      kind: req.kind,
+      boundUnitIds: boundUnits.map((unit) => unit.unitId),
+      boundOracleIds: boundOracles.map((oracle) => oracle.oracleId),
+      behavioralOracleIds: behavioral.map((oracle) => oracle.oracleId),
+      pureDocOrConfig,
+      satisfied: pureDocOrConfig ? boundUnits.length > 0 : boundUnits.length > 0 && behavioral.length > 0,
     };
   });
 }
 
-export type LockPlanGapCode = | 'NO_ACTIVE_REQUIREMENTS' | 'REQ_WITHOUT_UNIT' | 'REQ_WITHOUT_BEHAVIORAL_ORACLE' | 'T3_NOT_CLARIFIED' | 'CURRENT_SLICE_IS_SKETCH' | 'SKETCH_REQ_SUPERSET_VIOLATION' | 'DETACHED_CODE_UNIT' | 'DEPENDENCY_CYCLE';
+export type LockPlanGapCode =
+  | 'NO_ACTIVE_REQUIREMENTS'
+  | 'REQ_WITHOUT_UNIT'
+  | 'REQ_WITHOUT_BEHAVIORAL_ORACLE'
+  | 'T3_NOT_CLARIFIED'
+  | 'CURRENT_SLICE_IS_SKETCH'
+  | 'SKETCH_REQ_SUPERSET_VIOLATION'
+  | 'DETACHED_CODE_UNIT'
+  | 'EMPTY_ALLOWED_WRITE_GLOBS'
+  | 'DEPENDENCY_CYCLE';
 
 export interface LockPlanGap { readonly code: LockPlanGapCode; readonly detail: string; }
 
@@ -69,18 +99,25 @@ export function findDependencyCycles(units: readonly WorkUnitRecord[]): readonly
   const indegree = new Map<string, number>();
   const dependents = new Map<string, string[]>();
   for (const unit of live) {
-    const deps = unit.dependsOn.filter((dep) => known.has(dep)); indegree.set(unit.unitId, deps.length);
+    const deps = unit.dependsOn.filter((dep) => known.has(dep));
+    indegree.set(unit.unitId, deps.length);
     for (const dep of deps) {
-      const list = dependents.get(dep); if (list) list.push(unit.unitId); else dependents.set(dep, [unit.unitId]);
+      const list = dependents.get(dep);
+      if (list) list.push(unit.unitId);
+      else dependents.set(dep, [unit.unitId]);
     }
   }
   const queue: string[] = [];
-  for (const [id, deg] of indegree) if (deg === 0) queue.push(id);
+  for (const [id, deg] of indegree) {
+    if (deg === 0) queue.push(id);
+  }
   const settled = new Set<string>();
   while (queue.length > 0) {
-    const id = queue.pop() as string; settled.add(id);
+    const id = queue.pop() as string;
+    settled.add(id);
     for (const next of dependents.get(id) ?? []) {
-      const deg = (indegree.get(next) ?? 0) - 1; indegree.set(next, deg);
+      const deg = (indegree.get(next) ?? 0) - 1;
+      indegree.set(next, deg);
       if (deg === 0) queue.push(next);
     }
   }
@@ -92,6 +129,9 @@ export function currentSlice(snapshot: Pick<RunSnapshot, 'units'>): WorkUnitReco
   return snapshot.units.filter((unit) => isLiveUnit(unit) && unit.kind === 'slice' && unit.status !== 'done').sort((a, b) => a.seq - b.seq)[0] ?? null;
 }
 
+const findEmptyWriteGlobTasks = (units: readonly WorkUnitRecord[]): readonly WorkUnitRecord[] =>
+  units.filter((u) => isLiveUnit(u) && u.kind === 'task' && !u.isSketch && u.allowedWriteGlobs.length === 0);
+
 /** `lock_plan` 的确定性守卫；空数组即通过。 */
 export function lockPlanGaps(snapshot: RunSnapshot): readonly LockPlanGap[] {
   const gaps: LockPlanGap[] = [];
@@ -99,19 +139,35 @@ export function lockPlanGaps(snapshot: RunSnapshot): readonly LockPlanGap[] {
   if (coverages.length === 0) gaps.push({ code: 'NO_ACTIVE_REQUIREMENTS', detail: '无活跃需求，空集禁止锁盘' });
   for (const c of coverages) {
     if (c.boundUnitIds.length === 0) gaps.push({ code: 'REQ_WITHOUT_UNIT', detail: `${c.reqId} 未绑定任何单元` });
-    if (!c.satisfied && c.behavioralOracleIds.length === 0) { gaps.push({ code: 'REQ_WITHOUT_BEHAVIORAL_ORACLE', detail: `${c.reqId} 缺行为型 Oracle（unit/integration）` }); }
+    if (!c.satisfied && c.behavioralOracleIds.length === 0) {
+      gaps.push({ code: 'REQ_WITHOUT_BEHAVIORAL_ORACLE', detail: `${c.reqId} 缺行为型 Oracle（unit/integration）` });
+    }
   }
-  if (snapshot.tier >= 3 && !snapshot.ultracodeClarified) { gaps.push({ code: 'T3_NOT_CLARIFIED', detail: 'T3 未完成一次性澄清（ultracode_clarified = 0）' }); }
+  if (snapshot.tier >= 3 && !snapshot.ultracodeClarified) {
+    gaps.push({ code: 'T3_NOT_CLARIFIED', detail: 'T3 未完成一次性澄清（ultracode_clarified = 0）' });
+  }
   const slice = currentSlice(snapshot);
   if (slice?.isSketch) gaps.push({ code: 'CURRENT_SLICE_IS_SKETCH', detail: `当前 Slice ${slice.unitId} 仍为 sketch` });
-  const activeIds = activeReqIds(snapshot.requirements), auditedIds = new Set(coverages.map((c) => c.reqId));
+  const activeIds = activeReqIds(snapshot.requirements);
+  const auditedIds = new Set(coverages.map((c) => c.reqId));
   for (const unit of snapshot.units) {
     if (!isLiveUnit(unit) || unit.isSketch || !unit.sketchReqIds?.length) continue;
     const missing = unit.sketchReqIds.filter((reqId) => activeIds.has(reqId) && !unit.reqIds.includes(reqId));
-    if (missing.length > 0) { gaps.push({ code: 'SKETCH_REQ_SUPERSET_VIOLATION', detail: `${unit.unitId} 细化后丢了 Sketch 需求：${missing.join(', ')}` }); }
+    if (missing.length > 0) {
+      gaps.push({
+        code: 'SKETCH_REQ_SUPERSET_VIOLATION',
+        detail: `${unit.unitId} 细化后丢了 Sketch 需求：${missing.join(', ')}`,
+      });
+    }
   }
   for (const unit of findDetachedCodeUnits(snapshot.units, auditedIds)) {
     gaps.push({ code: 'DETACHED_CODE_UNIT', detail: `代码单元 ${unit.unitId} 未绑定任何活跃受审需求` });
+  }
+  for (const unit of findEmptyWriteGlobTasks(snapshot.units)) {
+    gaps.push({
+      code: 'EMPTY_ALLOWED_WRITE_GLOBS',
+      detail: `工作单元 ${unit.unitId} 必须声明非空 allowedWriteGlobs`,
+    });
   }
   const cycles = findDependencyCycles(snapshot.units);
   if (cycles.length > 0) gaps.push({ code: 'DEPENDENCY_CYCLE', detail: `依赖成环或悬挂：${cycles.join(', ')}` });
@@ -119,44 +175,142 @@ export function lockPlanGaps(snapshot: RunSnapshot): readonly LockPlanGap[] {
 }
 
 export interface InvariantReport {
-  readonly i1RequirementToProof: boolean; readonly i2NoDrift: boolean; readonly i3NoSlop: boolean;
-  readonly i4Architecture: boolean; readonly i5Sustainability: boolean;
-  readonly allClosed: boolean; readonly uncoveredReqIds: readonly string[];
+  readonly i1RequirementToProof: boolean;
+  readonly i2NoDrift: boolean;
+  readonly i3NoSlop: boolean;
+  readonly i4Architecture: boolean;
+  readonly i5Sustainability: boolean;
+  readonly allClosed: boolean;
+  readonly uncoveredReqIds: readonly string[];
 }
 
-export const isOracleProvenAndFresh = (o: OracleRecord, workspaceTreeEpoch = 0): boolean => o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= Math.max(o.dirtyEpoch, workspaceTreeEpoch);
+export const isOracleProvenAndFresh = (o: OracleRecord, workspaceTreeEpoch = 0): boolean =>
+  o.proofStatus === 'proven' && o.provenEpoch !== null && o.provenEpoch >= Math.max(o.dirtyEpoch, workspaceTreeEpoch);
 
 /** 需求证明的唯一判定源：core 不变量、宿主投影摘要与 CLI 冷读都必须走这里，避免三处各写一份谓词。 */
-export function computeRequirementProof(requirements: readonly RequirementRecord[], units: readonly WorkUnitRecord[], oracles: readonly OracleRecord[], workspaceTreeEpoch = 0): { readonly coverages: readonly RequirementCoverage[]; readonly provenReqs: number; readonly totalReqs: number; readonly staleOracles: number; readonly uncoveredReqIds: readonly string[] } {
-  const coverages = computeRequirementCoverage({ requirements, units, oracles }), done = units.filter((u) => u.status === 'done'), live = oracles.filter(isLiveOracle), uncovered: string[] = [];
-  for (const c of coverages) { const bound = live.filter((o) => o.reqIds.includes(c.reqId)); if (!(c.satisfied && done.some((u) => u.reqIds.includes(c.reqId)) && bound.every((o) => isOracleProvenAndFresh(o, workspaceTreeEpoch)) && (c.pureDocOrConfig || bound.some((o) => BEHAVIORAL_ORACLE_KINDS.includes(o.kind) && isOracleProvenAndFresh(o, workspaceTreeEpoch))))) uncovered.push(c.reqId); }
-  return { coverages, provenReqs: coverages.length - uncovered.length, totalReqs: coverages.length, staleOracles: live.filter((o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleProvenAndFresh(o, workspaceTreeEpoch))).length, uncoveredReqIds: uncovered };
+export function computeRequirementProof(
+  requirements: readonly RequirementRecord[],
+  units: readonly WorkUnitRecord[],
+  oracles: readonly OracleRecord[],
+  workspaceTreeEpoch = 0,
+): {
+  readonly coverages: readonly RequirementCoverage[];
+  readonly provenReqs: number;
+  readonly totalReqs: number;
+  readonly staleOracles: number;
+  readonly uncoveredReqIds: readonly string[];
+} {
+  const coverages = computeRequirementCoverage({ requirements, units, oracles });
+  const done = units.filter((u) => u.status === 'done');
+  const live = oracles.filter(isLiveOracle);
+  const uncovered: string[] = [];
+  for (const c of coverages) {
+    const bound = live.filter((o) => o.reqIds.includes(c.reqId));
+    const hasDoneUnit = done.some((u) => u.reqIds.includes(c.reqId));
+    const allBoundFresh = bound.every((o) => isOracleProvenAndFresh(o, workspaceTreeEpoch));
+    const hasFreshBehavioral =
+      c.pureDocOrConfig ||
+      bound.some((o) => BEHAVIORAL_ORACLE_KINDS.includes(o.kind) && isOracleProvenAndFresh(o, workspaceTreeEpoch));
+    if (!(c.satisfied && hasDoneUnit && allBoundFresh && hasFreshBehavioral)) {
+      uncovered.push(c.reqId);
+    }
+  }
+  const staleOracles = live.filter(
+    (o) => o.proofStatus === 'stale_by_ripple' || (o.proofStatus === 'proven' && !isOracleProvenAndFresh(o, workspaceTreeEpoch)),
+  ).length;
+  return {
+    coverages,
+    provenReqs: coverages.length - uncovered.length,
+    totalReqs: coverages.length,
+    staleOracles,
+    uncoveredReqIds: uncovered,
+  };
 }
 
 export function computeInvariants(snapshot: RunSnapshot): InvariantReport {
   const liveOracles = snapshot.oracles.filter(isLiveOracle);
-  const { coverages, uncoveredReqIds: uncovered } = computeRequirementProof(snapshot.requirements, snapshot.units, snapshot.oracles, snapshot.workspaceTreeEpoch);
-  const activeIds = activeReqIds(snapshot.requirements), auditedIds = new Set(coverages.map((c) => c.reqId));
+  const { coverages, uncoveredReqIds: uncovered } = computeRequirementProof(
+    snapshot.requirements,
+    snapshot.units,
+    snapshot.oracles,
+    snapshot.workspaceTreeEpoch,
+  );
+  const activeIds = activeReqIds(snapshot.requirements);
+  const auditedIds = new Set(coverages.map((c) => c.reqId));
   const hasDetachedCodeUnit = findDetachedCodeUnits(snapshot.units, auditedIds).length > 0;
-  const allRequiredOraclesFresh = liveOracles.filter((o) => isRequiredOracle(o, activeIds)).every((o) => isOracleProvenAndFresh(o, snapshot.workspaceTreeEpoch));
-  const i1 = coverages.length > 0 && uncovered.length === 0 && !hasDetachedCodeUnit && allRequiredOraclesFresh && snapshot.pendingAmendments === 0;
-  const { controlPlaneOk: i2, antiSlopOk: i3, architectureOk: i4, ledgerOk: i5 }: InvariantEvidence = snapshot.invariantEvidence;
+  const allRequiredOraclesFresh = liveOracles
+    .filter((o) => isRequiredOracle(o, activeIds))
+    .every((o) => isOracleProvenAndFresh(o, snapshot.workspaceTreeEpoch));
+  const i1 =
+    coverages.length > 0 &&
+    uncovered.length === 0 &&
+    !hasDetachedCodeUnit &&
+    allRequiredOraclesFresh &&
+    snapshot.pendingAmendments === 0;
+  const { controlPlaneOk: i2, antiSlopOk: i3, architectureOk: i4, ledgerOk: i5 }: InvariantEvidence =
+    snapshot.invariantEvidence;
   return {
-    i1RequirementToProof: i1, i2NoDrift: i2, i3NoSlop: i3, i4Architecture: i4, i5Sustainability: i5,
-    allClosed: i1 && i2 && i3 && i4 && i5, uncoveredReqIds: uncovered,
+    i1RequirementToProof: i1,
+    i2NoDrift: i2,
+    i3NoSlop: i3,
+    i4Architecture: i4,
+    i5Sustainability: i5,
+    allClosed: i1 && i2 && i3 && i4 && i5,
+    uncoveredReqIds: uncovered,
   };
 }
 
 export interface TruthVerification {
-  readonly verdict: AssessVerdict; readonly declaredVerdict: AssessVerdict; readonly overridden: boolean;
-  readonly blockingGaps: readonly string[]; readonly uncoveredReqIds: readonly string[];
+  readonly verdict: AssessVerdict;
+  readonly declaredVerdict: AssessVerdict;
+  readonly overridden: boolean;
+  readonly blockingGaps: readonly string[];
+  readonly uncoveredReqIds: readonly string[];
+}
+
+function collectOracleTruthGaps(
+  oracles: readonly OracleRecord[],
+  activeIds: ReadonlySet<string>,
+  workspaceTreeEpoch: number,
+): string[] {
+  const gaps: string[] = [];
+  for (const oracle of oracles) {
+    if (!isRequiredOracle(oracle, activeIds)) continue;
+    if (oracle.proofStatus !== 'proven') {
+      gaps.push(`Oracle ${oracle.oracleId} 未 proven（${oracle.proofStatus}）`);
+      continue;
+    }
+    if (oracle.provenEpoch === null || oracle.provenEpoch < Math.max(oracle.dirtyEpoch, workspaceTreeEpoch)) {
+      gaps.push(
+        `Oracle ${oracle.oracleId} 已过期（proven=${oracle.provenEpoch} dirty=${oracle.dirtyEpoch} tree=${workspaceTreeEpoch}）`,
+      );
+    }
+  }
+  return gaps;
+}
+
+function collectReportAuditGaps(report: AssessmentAuditReport): string[] {
+  const gaps: string[] = [];
+  if (report.evidenceAudit?.allOraclesProvenAndFresh === false) gaps.push('evidenceAudit 自报 Oracle 不新鲜');
+  if (report.evidenceAudit?.antiSlopClean === false) gaps.push('evidenceAudit 自报反注水未通过');
+  if (report.architectureHealth?.status === 'DEGRADED') gaps.push('architectureHealth 状态为 DEGRADED');
+  const blocking = report.evidenceAudit?.blockingFindings ?? [];
+  if (blocking.length > 0) gaps.push(`evidenceAudit 阻断项：${blocking.join('; ')}`);
+  if ((report.planMandatedDefects ?? []).length > 0) gaps.push('存在 planMandatedDefects');
+  if ((report.remediationTasks ?? []).length > 0) gaps.push('存在未清 remediationTasks');
+  return gaps;
 }
 
 /**
  * 四重物理证明 P3：以 SQLite 真相覆写 LLM 合成 verdict。
  * 空审计数组、缺项、非 VERIFIED_100、过期 Oracle 与遗留缺陷一律覆写为 REMEDIATION_REQUIRED。
  */
-export function verifyAssessmentTruth(activeReqs: readonly RequirementRecord[], oracles: readonly OracleRecord[], report: AssessmentAuditReport, workspaceTreeEpoch = 0,): TruthVerification {
+export function verifyAssessmentTruth(
+  activeReqs: readonly RequirementRecord[],
+  oracles: readonly OracleRecord[],
+  report: AssessmentAuditReport,
+  workspaceTreeEpoch = 0,
+): TruthVerification {
   const targets = activeReqs.filter((req) => req.status === 'active' && AUDITED_REQ_KINDS.includes(req.kind));
   const activeIds = activeReqIds(activeReqs);
   const gaps: string[] = [];
@@ -174,28 +328,16 @@ export function verifyAssessmentTruth(activeReqs: readonly RequirementRecord[], 
     if (item.status !== 'VERIFIED_100') gaps.push(`${item.reqId} 状态为 ${item.status}`);
   }
 
-  for (const oracle of oracles) {
-    if (!isRequiredOracle(oracle, activeIds)) continue;
-    if (oracle.proofStatus !== 'proven') {
-      gaps.push(`Oracle ${oracle.oracleId} 未 proven（${oracle.proofStatus}）`);
-      continue;
-    }
-    if (oracle.provenEpoch === null || oracle.provenEpoch < Math.max(oracle.dirtyEpoch, workspaceTreeEpoch)) {
-      gaps.push(`Oracle ${oracle.oracleId} 已过期（proven=${oracle.provenEpoch} dirty=${oracle.dirtyEpoch} tree=${workspaceTreeEpoch}）`);
-    }
-  }
-
-  if (report.evidenceAudit?.allOraclesProvenAndFresh === false) gaps.push('evidenceAudit 自报 Oracle 不新鲜');
-  if (report.evidenceAudit?.antiSlopClean === false) gaps.push('evidenceAudit 自报反注水未通过');
-  if (report.architectureHealth?.status === 'DEGRADED') gaps.push('architectureHealth 状态为 DEGRADED');
-  const blocking = report.evidenceAudit?.blockingFindings ?? [];
-  if (blocking.length > 0) gaps.push(`evidenceAudit 阻断项：${blocking.join('; ')}`);
-  if ((report.planMandatedDefects ?? []).length > 0) gaps.push('存在 planMandatedDefects');
-  if ((report.remediationTasks ?? []).length > 0) gaps.push('存在未清 remediationTasks');
+  gaps.push(...collectOracleTruthGaps(oracles, activeIds, workspaceTreeEpoch));
+  gaps.push(...collectReportAuditGaps(report));
 
   const overridden = gaps.length > 0 && report.verdict !== 'PAUSE_FOR_HUMAN';
   return {
-    verdict: overridden ? 'REMEDIATION_REQUIRED' : report.verdict, declaredVerdict: report.verdict, overridden, blockingGaps: gaps, uncoveredReqIds: uncovered,
+    verdict: overridden ? 'REMEDIATION_REQUIRED' : report.verdict,
+    declaredVerdict: report.verdict,
+    overridden,
+    blockingGaps: gaps,
+    uncoveredReqIds: uncovered,
   };
 }
 
@@ -216,15 +358,26 @@ function utf8Bytes(input: string): number[] {
     let code = input.charCodeAt(i);
     if (code >= 0xd800 && code <= 0xdbff) {
       const low = i + 1 < input.length ? input.charCodeAt(i + 1) : 0;
-      if (low >= 0xdc00 && low <= 0xdfff) { code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00); i += 1; }
-      else code = 0xfffd;
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+        i += 1;
+      } else {
+        code = 0xfffd;
+      }
     } else if (code >= 0xdc00 && code <= 0xdfff) {
       code = 0xfffd;
     }
     if (code < 0x80) out.push(code);
     else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
     else if (code < 0x10000) out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
-    else out.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f),);
+    else {
+      out.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      );
+    }
   }
   return out;
 }
@@ -249,7 +402,12 @@ export function sha256Hex(input: string): string {
   for (let offset = 0; offset < bytes.length; offset += 64) {
     for (let i = 0; i < 16; i += 1) {
       const j = offset + i * 4;
-      w[i] = (((bytes[j] as number) << 24) | ((bytes[j + 1] as number) << 16) | ((bytes[j + 2] as number) << 8) | (bytes[j + 3] as number)) >>> 0;
+      w[i] = (
+        ((bytes[j] as number) << 24) |
+        ((bytes[j + 1] as number) << 16) |
+        ((bytes[j + 2] as number) << 8) |
+        (bytes[j + 3] as number)
+      ) >>> 0;
     }
     for (let i = 16; i < 64; i += 1) {
       const w15 = w[i - 15] as number;

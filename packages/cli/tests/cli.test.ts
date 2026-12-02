@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { resolveExternalDbPath, SqliteStateStore } from '@berrycode/engines';
+import { resolveExternalDbPath, SELFTEST_LEG_COUNT, SqliteStateStore } from '@berrycode/engines';
 import { runCli } from '../src/bin.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
@@ -298,10 +298,10 @@ describe('@berrycode/cli runCli', () => {
     expect(noteMatch?.[1] && existsSync(noteMatch[1])).toBe(true);
   });
 
-  it('selftest runs 12/12 passing legs', async () => {
+  it(`selftest runs ${SELFTEST_LEG_COUNT}/${SELFTEST_LEG_COUNT} passing legs`, async () => {
     const res = await runCli(['selftest']);
     expect(res.exitCode).toBe(0);
-    expect(res.stdout).toContain('PASS (12/12)');
+    expect(res.stdout).toContain(`PASS (${SELFTEST_LEG_COUNT}/${SELFTEST_LEG_COUNT})`);
   }, 30_000);
 
   it('bundled lib/bin.js executes --help and selftest with exit code 0', () => {
@@ -310,7 +310,7 @@ describe('@berrycode/cli runCli', () => {
     expect(helpOut).toContain('Usage: berrycode');
 
     const selfOut = execFileSync(process.execPath, [BIN_PATH, 'selftest'], { cwd: REPO_ROOT, encoding: 'utf8' });
-    expect(selfOut).toContain('PASS (12/12)');
+    expect(selfOut).toContain(`PASS (${SELFTEST_LEG_COUNT}/${SELFTEST_LEG_COUNT})`);
   }, 30_000);
 
   it('bundled lib/bin.js has zero static node:sqlite import and never loads node:sqlite for --help, check, or rollback', () => {

@@ -617,6 +617,8 @@ describe("workspace store, sentinel, and ledger canonicalisation", () => {
         baseCommitSha: headSha,
       });
       state.latchSessionRun('sess-1', 'run-g1', repo, 2);
+      store.upsertUnits('run-g1', [{ unitId: 'u-g1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Guard lease', reqIds: [], dependsOn: [], allowedWriteGlobs: ['**'], retryRung: 0, status: 'in_progress', commitSha: null }]);
+      store.updateRunFields('run-g1', { activeUnitId: 'u-g1' });
 
       let evalCount = 0;
       const guard: BerrycodeGuardExt = {

@@ -1012,8 +1012,8 @@ describe('cross-round remediation breaker', () => {
     expect(runAfter.state).toBe('EXECUTING');
     const remUnits = store.runInShortTx((tx) => tx.listUnits(runId)).filter((u) => u.unitId.startsWith('rem-'));
     expect(remUnits).toEqual([
-      expect.objectContaining({ unitId: expect.stringMatching(new RegExp(`^rem-${runId}-2-1-0-[0-9a-f]{6}$`)), kind: 'task', title: 'Add null guard', reqIds: ['REQ-1'], allowedWriteGlobs: [], dependsOn: [], wave: 1, isSketch: false, retryRung: 0, status: 'pending' }),
-      expect.objectContaining({ unitId: expect.stringMatching(new RegExp(`^rem-${runId}-2-1-1-[0-9a-f]{6}$`)), kind: 'task', title: 'Add unit test', reqIds: ['REQ-1'], allowedWriteGlobs: [], dependsOn: [], wave: 1, isSketch: false, retryRung: 0, status: 'pending' }),
+      expect.objectContaining({ unitId: expect.stringMatching(new RegExp(`^rem-${runId}-2-1-0-[0-9a-f]{6}$`)), kind: 'task', title: 'Add null guard', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'], dependsOn: [], wave: 1, isSketch: false, retryRung: 0, status: 'pending' }),
+      expect.objectContaining({ unitId: expect.stringMatching(new RegExp(`^rem-${runId}-2-1-1-[0-9a-f]{6}$`)), kind: 'task', title: 'Add unit test', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'], dependsOn: [], wave: 1, isSketch: false, retryRung: 0, status: 'pending' }),
     ]);
     const trEvs = store.listEvents(runId).filter((e) => e.kind === 'transition');
     expect(JSON.parse(trEvs[trEvs.length - 1]!.payloadJson)).toMatchObject({ event: 'retry_or_advance', from: 'VERIFYING', to: 'EXECUTING' });

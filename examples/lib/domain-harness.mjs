@@ -60,7 +60,6 @@ export const HOST_PKG_JSON = resolve(REPO_ROOT, 'packages/dsh-host/package.json'
 export const CLI_PKG_JSON = resolve(REPO_ROOT, 'packages/cli/package.json');
 export const PACK_RELEASE_SCRIPT = resolve(REPO_ROOT, 'scripts/pack-release.mjs');
 export const MUTATOR_ENTRY = resolve(REPO_ROOT, 'extensions/dsh-berrycode-mutator/src/index.ts');
-export const COCKPIT_ENTRY = resolve(REPO_ROOT, 'extensions/dsh-berrycode-cockpit/src/index.ts');
 export const PARALLEL_ENTRY = resolve(REPO_ROOT, 'extensions/dsh-berrycode-parallel/src/index.ts');
 
 /** Batch size for concurrent file seeding (matches the historic per-demo value). */

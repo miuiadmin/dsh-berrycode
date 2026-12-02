@@ -246,7 +246,7 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
       expect(checkProc.stdout).toContain('PASS');
       expect(existsSync(join(tmpDshHome, 'berrycode'))).toBe(false);
 
-      // 7) Execute unpacked standalone CLI: selftest (12/12 PASS completely outside monorepo)
+      // 7) Execute unpacked standalone CLI: selftest (17/17 PASS completely outside monorepo)
       // Leg 12 validates Curia export against .agents/tools/check-docs.mjs in the target workspace cwd.
       const tmpCuriaCwd = join(tmpRoot, 'curia-workspace');
       const curiaCheckDocsDst = join(tmpCuriaCwd, '.agents', 'tools', 'check-docs.mjs');
@@ -260,7 +260,7 @@ describe('@berrycode/cli standalone tarball pack & execution outside monorepo', 
         timeout: Math.round(harnessBudget(25000)),
       });
       expect(selftestProc.status, `${selftestProc.stdout}\n${selftestProc.stderr}`).toBe(0);
-      expect(selftestProc.stdout).toContain('PASS (12/12)');
+      expect(selftestProc.stdout).toContain('PASS (17/17)');
     } finally {
       if (existsSync(tmpRoot)) {
         rmSync(tmpRoot, { recursive: true, force: true });

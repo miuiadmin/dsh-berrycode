@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-// 机器自适应安全网：每个用例都真的 spawn 子进程跑 12-leg selftest（git/node/tsc），
+// 机器自适应安全网：每个用例都真的 spawn 子进程跑 17-leg selftest（git/node/tsc），
 // 裸 30s 常量在 2 vCPU CI 上不随机器系数放大。统一走 harnessBudget（本地 2x=30s，CI 放大）。
 import { harnessBudget } from '../../../examples/perf-budget.mjs';
 import {
@@ -12,6 +12,7 @@ import {
   runNativeAnalyzers,
   runOracleInPlace,
   runSqliteMigrations,
+  SELFTEST_LEG_COUNT,
   SqliteStateStore,
 } from '../src/index.js';
 
@@ -30,6 +31,11 @@ const EXPECTED_LEG_NAMES = [
   'sqlite_constraints_and_v1_to_v2_migration',
   'anti_shell_assessment_and_ghost_path',
   'curia_export_passes_strict',
+  'v2_five_state_write_lock_and_scoping_allowlist',
+  'v2_shell_interpreter_pipe_and_extended_r1',
+  'v2_empty_test_body_focused_and_monotonic_repair',
+  'v2_dual_track_c5_and_auth_token_atomicity',
+  'v2_diff_coverage_and_offline_chain_tamper',
 ] as const;
 
 function gitStatusPorcelain(): string {
@@ -40,7 +46,7 @@ function gitStatusPorcelain(): string {
   });
 }
 
-describe('packages/engines barrel exports & 12-leg selftest engine', () => {
+describe('packages/engines barrel exports & 17-leg selftest engine', () => {
   it('re-exports all Layer 1 engine entrypoints from src/index.ts', () => {
     expect(typeof runSqliteMigrations).toBe('function');
     expect(typeof SqliteStateStore.open).toBe('function');
@@ -49,38 +55,41 @@ describe('packages/engines barrel exports & 12-leg selftest engine', () => {
     expect(typeof runNativeAnalyzers).toBe('function');
     expect(typeof runOracleInPlace).toBe('function');
     expect(typeof runBerrySelftest).toBe('function');
+    expect(SELFTEST_LEG_COUNT).toBe(17);
   });
 
-  it('passes all 12/12 legs in isolated temp dirs with zero writes to live workspace', async () => {
+  it(`passes all ${SELFTEST_LEG_COUNT}/${SELFTEST_LEG_COUNT} legs in isolated temp dirs with zero writes to live workspace`, async () => {
     const statusBefore = gitStatusPorcelain();
     const report = await runBerrySelftest();
     const statusAfter = gitStatusPorcelain();
 
     expect(statusAfter).toBe(statusBefore);
-    expect(report.total).toBe(12);
-    expect(report.legs).toHaveLength(12);
+    expect(report.total).toBe(SELFTEST_LEG_COUNT);
+    expect(report.legs).toHaveLength(SELFTEST_LEG_COUNT);
     expect(report.legs.map((l) => l.name)).toEqual([...EXPECTED_LEG_NAMES]);
-    expect(report.legs.map((l) => l.leg)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(report.legs.map((l) => l.leg)).toEqual(
+      Array.from({ length: SELFTEST_LEG_COUNT }, (_, i) => i + 1),
+    );
     for (const leg of report.legs) {
       expect(leg.ok, `Leg ${leg.leg} (${leg.name}) failed: ${leg.detail}`).toBe(true);
       expect(leg.durationMs).toBeGreaterThanOrEqual(0);
     }
-    expect(report.passed).toBe(12);
+    expect(report.passed).toBe(SELFTEST_LEG_COUNT);
     expect(report.ok).toBe(true);
   }, Math.round(harnessBudget(15_000)));
 
-  it('turns RED on leg 2 when a sabotaged mute diffGuardFn is injected', async () => {
+  it('turns RED on leg 2 (and leg 15) when a sabotaged mute diffGuardFn is injected', async () => {
     const report = await runBerrySelftest({
       diffGuardFn: () => ({ ok: true, durationMs: 0, findings: [] }),
     });
 
     expect(report.ok).toBe(false);
-    expect(report.total).toBe(12);
-    expect(report.passed).toBe(11);
+    expect(report.total).toBe(SELFTEST_LEG_COUNT);
+    expect(report.passed).toBe(SELFTEST_LEG_COUNT - 2);
     const leg2 = report.legs.find((l) => l.leg === 2);
     expect(leg2?.name).toBe('diff_guard_blocks_slop_and_backdoors');
     expect(leg2?.ok).toBe(false);
-    expect(report.legs.filter((l) => !l.ok).map((l) => l.leg)).toEqual([2]);
+    expect(report.legs.filter((l) => !l.ok).map((l) => l.leg)).toEqual([2, 15]);
   }, Math.round(harnessBudget(15_000)));
 
   it('turns RED on leg 11 when a sabotaged verifyAssessmentHook blindly trusts shell verdicts', async () => {
@@ -93,8 +102,8 @@ describe('packages/engines barrel exports & 12-leg selftest engine', () => {
     });
 
     expect(report.ok).toBe(false);
-    expect(report.total).toBe(12);
-    expect(report.passed).toBe(11);
+    expect(report.total).toBe(SELFTEST_LEG_COUNT);
+    expect(report.passed).toBe(SELFTEST_LEG_COUNT - 1);
     const leg11 = report.legs.find((l) => l.leg === 11);
     expect(leg11?.name).toBe('anti_shell_assessment_and_ghost_path');
     expect(leg11?.ok).toBe(false);

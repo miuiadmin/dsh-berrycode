@@ -1571,7 +1571,8 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     }
     expect(leafExecutions).toBe(0);
 
-    // Sanity check: unrelated command without berrycode/repos is NOT false-positive blocked
+    // Sanity check: resume after C5_DEADLOCK from the 10-attack loop; unrelated command without berrycode/repos is NOT blocked
+    await harness.runCommand('berry', 'resume', execCtx);
     const benign = await harness.dispatchTool('bash', { command: 'echo "berrycode-docs"' }, execCtx, () => ({
       isError: false,
       content: 'berrycode-docs',

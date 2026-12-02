@@ -62,7 +62,7 @@ afterEach(() => {
 });
 
 describe('sqlite-migrations', () => {
-  it('initializes a fresh DB to v1 with all 6+1 tables, indexes, FTS5 sync triggers, PRAGMAs, and CHECK constraints', () => {
+  it('initializes a fresh DB to v2 with all 6+1 tables, indexes, FTS5 sync triggers, PRAGMAs, and CHECK constraints', () => {
     const { dir, dbPath } = createTempDbPath();
     const db = new DatabaseSync(dbPath);
     try {
@@ -70,7 +70,7 @@ describe('sqlite-migrations', () => {
       expect(report).toEqual({
         fromVersion: 0,
         toVersion: CODE_SCHEMA_VERSION,
-        appliedVersions: [1],
+        appliedVersions: [1, 2],
         backupPath: null,
       });
 
@@ -78,7 +78,7 @@ describe('sqlite-migrations', () => {
       const journalMode = db.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
       const foreignKeys = db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number };
       const busyTimeout = db.prepare('PRAGMA busy_timeout').get() as { timeout: number };
-      expect(userVersion.user_version).toBe(1);
+      expect(userVersion.user_version).toBe(CODE_SCHEMA_VERSION);
       expect(journalMode.journal_mode.toLowerCase()).toBe('wal');
       expect(foreignKeys.foreign_keys).toBe(1);
       expect(busyTimeout.timeout).toBe(5000);
@@ -148,7 +148,7 @@ describe('sqlite-migrations', () => {
     }
   });
 
-  it('is idempotent when re-run at v1 and creates no backup', () => {
+  it('is idempotent when re-run at current version and creates no backup', () => {
     const { dir, dbPath } = createTempDbPath();
     const db = new DatabaseSync(dbPath);
     try {
@@ -157,8 +157,8 @@ describe('sqlite-migrations', () => {
 
       const second = runSqliteMigrations(db, { dbPath });
       expect(second).toEqual({
-        fromVersion: 1,
-        toVersion: 1,
+        fromVersion: CODE_SCHEMA_VERSION,
+        toVersion: CODE_SCHEMA_VERSION,
         appliedVersions: [],
         backupPath: null,
       });
@@ -174,7 +174,7 @@ describe('sqlite-migrations', () => {
     const { dir, dbPath } = createTempDbPath();
     const db = new DatabaseSync(dbPath);
     try {
-      runSqliteMigrations(db, { dbPath });
+      runSqliteMigrations(db, { dbPath, targetVersion: 1 });
       const now = Date.now();
       insertSampleRun(db, { runId: 'run-migrate', tier: 3, state: 'EXECUTING' });
       db.prepare(
@@ -315,7 +315,7 @@ describe('sqlite-migrations', () => {
   it('detects foreign key violations after a broken migration and rolls back cleanly', () => {
     const db = new DatabaseSync(':memory:');
     try {
-      runSqliteMigrations(db);
+      runSqliteMigrations(db, { targetVersion: 1 });
       insertSampleRun(db, { runId: 'run-ok' });
       const now = Date.now();
       db.prepare(
@@ -352,7 +352,7 @@ describe('sqlite-migrations', () => {
     const { dbPath } = createTempDbPath('race-skip.db');
     const db = new DatabaseSync(dbPath);
     try {
-      runSqliteMigrations(db, { dbPath });
+      runSqliteMigrations(db, { dbPath, targetVersion: 1 });
       let v2Calls = 0;
       let v3Calls = 0;
       const v2: SchemaMigration = {
@@ -392,7 +392,7 @@ describe('sqlite-migrations', () => {
     const { dbPath: dbPath2 } = createTempDbPath('race-toonew.db');
     const db2 = new DatabaseSync(dbPath2);
     try {
-      runSqliteMigrations(db2, { dbPath: dbPath2 });
+      runSqliteMigrations(db2, { dbPath: dbPath2, targetVersion: 1 });
       let v2Calls = 0;
       const v2: SchemaMigration = {
         toVersion: 2,
@@ -452,7 +452,7 @@ describe('sqlite-migrations', () => {
 
       const rep = runSqliteMigrations(db1, { dbPath: racePath });
       expect(raced).toBe(true);
-      expect(rep.toVersion).toBe(1);
+      expect(rep.toVersion).toBe(CODE_SCHEMA_VERSION);
       const cols = db1.prepare('PRAGMA table_info(oracles)').all() as { name: string }[];
       expect(cols.some((c) => c.name === 'cwd')).toBe(true);
     } finally {
@@ -489,7 +489,7 @@ describe('sqlite-migrations', () => {
     try {
       db3.exec('CREATE TABLE dummy (id INTEGER PRIMARY KEY); PRAGMA user_version = 1;');
       const rep = runSqliteMigrations(db3);
-      expect(rep.toVersion).toBe(1);
+      expect(rep.toVersion).toBe(CODE_SCHEMA_VERSION);
     } finally {
       db3.close();
     }

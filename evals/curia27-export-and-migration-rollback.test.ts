@@ -334,7 +334,7 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     const db = new DatabaseSync(dbPath);
     try {
       // Initialize v1 schema and seed real v1 relational + FTS5 data
-      const r1 = runSqliteMigrations(db, { dbPath });
+      const r1 = runSqliteMigrations(db, { dbPath, targetVersion: 1 });
       expect(r1.toVersion).toBe(1);
       expect(r1.backupPath).toBeNull();
 

@@ -1096,7 +1096,7 @@ try {
   // 5/5: selftest
   const cliSelftest = runCli(['selftest'], repoRoot, dshHome);
   assert.equal(cliSelftest.status, 0, `CLI selftest failed:\n${cliSelftest.stdout}\n${cliSelftest.stderr}`);
-  assert.ok(cliSelftest.stdout.includes('PASS (12/12)'));
+  assert.ok(cliSelftest.stdout.includes('PASS (17/17)'));
   console.log(`CLI 5/5 self   : exit=0 | ${cliSelftest.stdout.split('\n')[0]}`);
 
   // Zero in-repo .dsh state pollution

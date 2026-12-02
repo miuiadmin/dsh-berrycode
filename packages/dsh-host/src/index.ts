@@ -8,259 +8,940 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { globMatches, transitionRun } from '@berrycode/core';
 import {
-  ContextPrewarmerEngine, ControlPlaneTamperedError, exportFlightReport,
-  GitWorkspaceEngine, listDirtyPaths, recoverCrashNonDestructively, runDiffGuard, runNativeAnalyzers,
+  ContextPrewarmerEngine,
+  ControlPlaneTamperedError,
+  exportFlightReport,
+  GitWorkspaceEngine,
+  listDirtyPaths,
+  recoverCrashNonDestructively,
+  runDiffGuard,
+  runNativeAnalyzers,
 } from '@berrycode/engines';
 import { attachFirewallPostExecBridge } from './bridges/firewall-post-exec.js';
-import { clearRunGoalRef, dispatchFreshSubagent, ensureRunGoalDriver, releaseRunGoal } from './bridges/goal-subagent.js';
+import { attachFsIntentGuardBridge } from './bridges/fs-intent-guard.js';
+import {
+  clearRunGoalRef,
+  dispatchFreshSubagent,
+  ensureRunGoalDriver,
+  releaseRunGoal,
+} from './bridges/goal-subagent.js';
 import { acquireRetainedState, attachHmrRetainer } from './bridges/hmr-retainer.js';
+import { attachPreStepGateBridge } from './bridges/pre-step-gate.js';
 import { attachPromptContextBridge } from './bridges/prompt-context.js';
 import { attachStopGateBridge } from './bridges/stop-gate.js';
-import { runHostAssessmentWorkflow, runHostPreflightWorkflow } from './bridges/workflow-assess-gate.js';
+import { attachToolSurfaceRestrictBridge } from './bridges/tool-surface-restrict.js';
+import {
+  runHostAssessmentWorkflow,
+  runHostPreflightWorkflow,
+  type WorkflowGateDeps,
+} from './bridges/workflow-assess-gate.js';
 import type { AssessCheckpoint } from './bridges/workflow-templates.js';
-import { attachSessionEventMeter, mountBundledSkills, probeAskUserTool, probeSubagentsService } from './capabilities.js';
-import { executeBerryCommand, parseBerryCommand, registerBerryCommands } from './commands.js';
-import { disposeDsh, dshAgentSessionId, type DshAgent, type DshContext, type DshDisposable, type DshPluginConfig } from './dsh-types.js';
+import {
+  attachSessionEventMeter,
+  mountBundledSkills,
+  probeAskUserTool,
+  probeSubagentsService,
+  readContextPressure,
+  type RunUsageSnapshot,
+  type SessionEventMeter,
+} from './capabilities.js';
+import {
+  executeBerryCommand,
+  parseBerryCommand,
+  registerBerryCommands,
+  type CommandHostHooks,
+} from './commands.js';
+import {
+  disposeDsh,
+  dshAgentSessionId,
+  type DshAgent,
+  type DshContext,
+  type DshDisposable,
+  type DshPluginConfig,
+  type DshSessionEvent,
+} from './dsh-types.js';
 import { attachSessionProjection, emitProjectionUpdate } from './projection.js';
-import { BerrycodeServiceImpl, buildRunSnapshot } from './service.js';
+import {
+  BerrycodeServiceImpl,
+  buildRunSnapshot,
+  type BerrycodeRuntimeState,
+} from './service.js';
 import { buildHostGitDiff, registerBerryTools } from './tools.js';
 import { fenceUntrusted } from './untrusted-fence.js';
+
 export const name = 'dsh-berrycode';
 export const inject = ['agents', 'tools'] as const;
 export const provide = ['berrycode'] as const;
+
+interface UsageBaseline {
+  readonly tokens: number;
+  readonly usd: number;
+}
+
+interface HostRuntimeHelpers {
+  readonly ctx: DshContext;
+  readonly config: DshPluginConfig;
+  readonly state: BerrycodeRuntimeState;
+  readonly service: BerrycodeServiceImpl;
+  readonly gitEngine: GitWorkspaceEngine;
+  readonly pendingBoots: Map<string, Promise<unknown>>;
+  readonly usageBaselines: Map<string, UsageBaseline>;
+  readonly resolveAgent: (cmdAgent: DshAgent | undefined, sessionId: string) => DshAgent | undefined;
+  readonly emitProj: (sid: string) => void;
+  readonly getCommandHooks: () => CommandHostHooks | undefined;
+}
+
+function handleJobSettledEvent(h: HostRuntimeHelpers, event: DshSessionEvent): void {
+  const jid = event.jobId ?? (typeof event.payload?.jobId === 'string' ? event.payload.jobId : '');
+  const tok = typeof event.payload?.token === 'string' ? event.payload.token : '';
+  const keys = [
+    ...(jid ? [jid, `bg:${jid}`, `pty:${jid}`] : []),
+    ...(tok ? [`bg:${tok}`, `pty:${tok}`] : []),
+  ];
+  for (const key of keys) {
+    const snapEntry = h.state.bgJobSnapshots.get(key);
+    if (!snapEntry) continue;
+    h.state.bgJobSnapshots.delete(key);
+    const store = h.state.stores.get(snapEntry.workspaceRoot);
+    const run = store?.runInShortTx((tx) => tx.getRun(snapEntry.runId));
+    if (!run || run.state === 'IDLE') continue;
+    const denyAll =
+      run.state === 'PAUSED' ||
+      run.state === 'VERIFYING' ||
+      run.state === 'SCOPING' ||
+      run.activeUnitId === null;
+    const activeUnit = run.activeUnitId
+      ? store?.runInShortTx((tx) => tx.listUnits(run.runId)).find((u) => u.unitId === run.activeUnitId)
+      : undefined;
+    void h.gitEngine
+      .reconcilePostDispatch({
+        repoRoot: snapEntry.workspaceRoot,
+        snapshot: snapEntry.snapshot,
+        forbiddenGlobs: [],
+        ...(activeUnit?.allowedWriteGlobs.length
+          ? { allowedWriteGlobs: activeUnit.allowedWriteGlobs }
+          : {}),
+        ...(denyAll ? { denyAllWrites: true } : {}),
+        lockedPaths: [],
+      })
+      .then((rec) => {
+        if (rec.ok && rec.changedPaths.length > 0 && store) {
+          store.invalidateOraclesByPaths(run.runId, rec.changedPaths);
+        }
+      })
+      .catch(() => {
+        // ignore async settle errors
+      });
+  }
+  h.state.settleWriters(keys);
+}
+
+function handleUserMessageBoot(
+  h: HostRuntimeHelpers,
+  first: unknown,
+  ev: DshSessionEvent,
+): void {
+  if (h.state.ablated) return;
+  const sess = first as
+    | { readonly id?: string; readonly header?: { readonly cwd?: string } }
+    | undefined;
+  const content = ev.payload?.content as
+    | readonly { readonly type?: string; readonly text?: string }[]
+    | undefined;
+  const text = (content ?? [])
+    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('\n')
+    .trim();
+  if (
+    !sess?.id ||
+    !/^\/(?:berry|ultracode)(?:\s|$)/i.test(text) ||
+    h.state.sessionToRun.has(h.state.resolveRootSession(sess.id))
+  ) {
+    return;
+  }
+  if (parseBerryCommand(text).kind !== 'start') return;
+  const agent = h.resolveAgent(undefined, sess.id);
+  const workspaceRoot =
+    h.ctx.get?.('workingDirectory')?.get?.(sess) ??
+    sess.header?.cwd ??
+    agent?.workspaceRoot ??
+    agent?.cwd ??
+    process.cwd();
+  const hooks = h.getCommandHooks();
+  const boot = executeBerryCommand(
+    text,
+    { sessionId: sess.id, workspaceRoot, ...(agent ? { agent } : {}) },
+    { state: h.state, service: h.service, config: h.config, ...(hooks ? { hooks } : {}) },
+  ).finally(() => {
+    h.pendingBoots.delete(sess.id!);
+  });
+  h.pendingBoots.set(sess.id, boot);
+}
+
+function checkContextPressureAsync(
+  h: HostRuntimeHelpers,
+  runId: string,
+  sessionId: string,
+  workspaceRoot: string,
+): void {
+  const threshold = h.config.contextPressureHandoffPct ?? 0.7;
+  const ag = h.resolveAgent(undefined, sessionId);
+  const store = h.state.stores.get(workspaceRoot);
+  if (!ag?.session || !store) return;
+  void readContextPressure(h.ctx, ag, ag.session).then((p) => {
+    const ratio =
+      typeof p === 'number'
+        ? p
+        : typeof (p as { ratio?: unknown } | null)?.ratio === 'number'
+          ? Number((p as { ratio: number }).ratio)
+          : 0;
+    if (ratio < threshold) return;
+    try {
+      store.runInShortTx((tx) => {
+        tx.appendEvent(
+          runId,
+          'checkpoint',
+          JSON.stringify({ kind: 'context_pressure_handoff', ratio, threshold }),
+        );
+      });
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+function handleUsageUpdatedEvent(
+  h: HostRuntimeHelpers,
+  runId: string,
+  totals: RunUsageSnapshot,
+): void {
+  const entry = [...h.state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
+  const store = entry ? h.state.stores.get(entry[1].workspaceRoot) : undefined;
+  if (!entry || !store) return;
+
+  try {
+    let base = h.usageBaselines.get(runId);
+    if (!base) {
+      const cur = store.runInShortTx((tx) => tx.getRun(runId));
+      if (!cur) return;
+      base = { tokens: cur.spentTokens, usd: cur.spentUsd };
+      h.usageBaselines.set(runId, base);
+    }
+    const spentTokens = base.tokens + totals.totalTokens;
+    const spentUsd = base.usd + (totals.costUsd ?? 0);
+    store.updateRunFields(runId, { spentTokens, spentUsd });
+
+    const paused = store.runInShortTx((tx) => {
+      const run = tx.getRun(runId);
+      if (!run || run.state === 'IDLE' || run.state === 'PAUSED') return false;
+      const elapsedHours = Math.max(0, (Date.now() - run.startedAt) / 3_600_000);
+      const overUsd = run.maxBudgetUsd !== null && spentUsd >= run.maxBudgetUsd;
+      const overHours = run.maxHours !== null && elapsedHours >= run.maxHours;
+      if (!overUsd && !overHours) return false;
+      const ev =
+        run.state === 'SCOPING'
+          ? ({ type: 'pause_scoping', reason: 'BUDGET_EXCEEDED' } as const)
+          : run.state === 'VERIFYING'
+            ? ({ type: 'breaker_or_redline', reason: 'BUDGET_EXCEEDED' } as const)
+            : ({ type: 'pause_or_stop', reason: 'BUDGET_EXCEEDED' } as const);
+      const snap = buildRunSnapshot(
+        run,
+        tx.listRequirements(runId),
+        tx.listUnits(runId),
+        tx.listOracles(runId),
+        {
+          maxRemediationRounds: h.config.maxRemediationRounds ?? 3,
+          budget: {
+            maxUsd: run.maxBudgetUsd,
+            spentUsd,
+            maxTokens: null,
+            spentTokens,
+            maxHours: run.maxHours,
+            elapsedHours,
+          },
+          invariantEvidence: { attestationOk: false },
+        },
+      );
+      const tr = transitionRun(snap, ev);
+      if (!tr.ok) return false;
+      h.state.pauseReasons.set(runId, 'BUDGET_EXCEEDED');
+      tx.updateRunState(runId, tr.to, tr.outcome);
+      tx.appendEvent(
+        runId,
+        'transition',
+        JSON.stringify({
+          event: tr.event,
+          from: tr.from,
+          to: tr.to,
+          reason: 'BUDGET_EXCEEDED',
+          pauseReason: 'BUDGET_EXCEEDED',
+          spentUsd,
+          elapsedHours,
+        }),
+      );
+      return true;
+    });
+
+    if (paused) {
+      try {
+        store.updateRunFields(runId, { pauseReason: 'BUDGET_EXCEEDED' });
+      } catch {
+        /* ignore */
+      }
+      h.state.notifyRunPaused(runId, 'BUDGET_EXCEEDED');
+      h.emitProj(entry[0]);
+    } else {
+      checkContextPressureAsync(h, runId, entry[0], entry[1].workspaceRoot);
+    }
+  } catch (err) {
+    const isTamper =
+      err instanceof ControlPlaneTamperedError ||
+      (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED';
+    if (isTamper) {
+      h.state.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
+    }
+  }
+}
+
+function buildAgentSessionMaps(
+  ctx: DshContext,
+  state: BerrycodeRuntimeState,
+  sub: NonNullable<ReturnType<typeof probeSubagentsService>>,
+  resolved: DshAgent | undefined,
+): { readonly agentToSess: Map<string, string>; readonly sessToAgent: Map<string, string> } {
+  const agentsSvc = ctx.get?.('agents') ?? ctx.agents;
+  const agentToSess = new Map<string, string>(state.childAgentToSession);
+  const sessToAgent = new Map<string, string>();
+  for (const [aid, sid] of agentToSess) sessToAgent.set(sid, aid);
+
+  const knownAgents = [
+    ...(agentsSvc?.list?.() ?? []),
+    ...(sub.list?.(resolved?.id) ?? []),
+    ...(resolved?.id ? (sub.list?.() ?? []) : []),
+  ];
+  for (const a of knownAgents) {
+    const sid = dshAgentSessionId(a);
+    if (a?.id && sid) {
+      agentToSess.set(a.id, sid);
+      sessToAgent.set(sid, a.id);
+    }
+  }
+  return { agentToSess, sessToAgent };
+}
+
+function collectSubagentCancelTargets(
+  ctx: DshContext,
+  descKeys: readonly string[],
+  agentToSess: Map<string, string>,
+  sessToAgent: Map<string, string>,
+  resolvedId: string | undefined,
+): Map<string, Set<string>> {
+  const agentsSvc = ctx.get?.('agents') ?? ctx.agents;
+  const targets = new Map<string, Set<string>>();
+  for (const k of descKeys) {
+    const unknownKey = !agentToSess.has(k) && !sessToAgent.has(k);
+    const byId = unknownKey ? agentsSvc?.get?.(k) : undefined;
+    const bySess = unknownKey && !byId ? agentsSvc?.bySession?.(k) : undefined;
+    const aid = agentToSess.has(k) ? k : (sessToAgent.get(k) ?? byId?.id ?? bySess?.id ?? k);
+    if (!aid || aid === resolvedId) continue;
+    const keys = targets.get(aid) ?? new Set<string>();
+    keys.add(aid);
+    keys.add(k);
+    const paired = agentToSess.get(aid) ?? dshAgentSessionId(byId) ?? dshAgentSessionId(bySess);
+    if (paired) keys.add(paired);
+    targets.set(aid, keys);
+  }
+  return targets;
+}
+
+async function cancelDescendantSubagents(
+  ctx: DshContext,
+  state: BerrycodeRuntimeState,
+  rootSession: string,
+  resolved: DshAgent | undefined,
+): Promise<number> {
+  const sub = probeSubagentsService(ctx, resolved);
+  if (!sub?.cancel) return 0;
+  const descKeys = [...state.childToRootSession.keys()].filter(
+    (k) => k !== rootSession && state.resolveRootSession(k) === rootSession,
+  );
+  const { agentToSess, sessToAgent } = buildAgentSessionMaps(ctx, state, sub, resolved);
+  const targets = collectSubagentCancelTargets(ctx, descKeys, agentToSess, sessToAgent, resolved?.id);
+
+  let cancelled = 0;
+  for (const [aid, keys] of targets) {
+    try {
+      await sub.cancel(aid, 'superseded_by_amendment');
+      cancelled += 1;
+      state.childAgentToSession.delete(aid);
+      for (const k of keys) {
+        if (k !== rootSession) {
+          state.childToRootSession.delete(k);
+          state.childPolicies.delete(k);
+        }
+      }
+    } catch {
+      /* keep live guard entries */
+    }
+  }
+  for (const k of descKeys) {
+    if (state.childToRootSession.has(k) && state.resolveRootSession(k) !== rootSession) {
+      state.childToRootSession.set(k, rootSession);
+    }
+  }
+  return cancelled;
+}
+
+async function handleReviewCommand(runId: string | null, workspaceRoot: string): Promise<string> {
+  const isGit = existsSync(join(workspaceRoot, '.git'));
+  const dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
+  const diffText = isGit ? await buildHostGitDiff(workspaceRoot, dirty) : '';
+  const changedPaths = dirty
+    .filter((d) => d.status !== '!' && d.status !== 'R_ORIG')
+    .map((d) => d.path);
+  const dg = runDiffGuard({ repoRoot: workspaceRoot, changedPaths, diffText });
+  const na = await runNativeAnalyzers(workspaceRoot, changedPaths);
+  const findings = [
+    ...dg.findings.map((f) => ({
+      source: 'diff-guard',
+      ruleId: f.ruleId,
+      severity: f.severity,
+      path: f.path,
+      ...(f.line !== undefined ? { line: f.line } : {}),
+      message: f.message,
+    })),
+    ...na.findings.map((f) => ({
+      source: f.analyzer,
+      severity: f.severity,
+      path: f.path,
+      ...(f.line !== undefined ? { line: f.line } : {}),
+      message: f.message,
+    })),
+  ];
+  return JSON.stringify({
+    ok: dg.ok && na.ok,
+    runId,
+    changedPaths,
+    analyzersRun: na.analyzersRun,
+    diffGuardOk: dg.ok,
+    nativeAnalyzersOk: na.ok,
+    findings,
+  });
+}
+
+function computeManagedRecoveryPaths(
+  globs: readonly string[],
+  dirty: readonly { readonly status: string; readonly path: string }[],
+): string[] {
+  const normGlobs = globs.map((g) => g.replace(/^(?:\.\/)+/, ''));
+  const literalPaths = normGlobs.filter((g) => !/[*?[\]{}]/.test(g));
+  const matchedDirty = dirty
+    .filter((d) => d.status !== '!')
+    .map((d) => d.path)
+    .filter((p) => normGlobs.some((g) => globMatches(g, p)));
+  return [...new Set([...literalPaths, ...matchedDirty])];
+}
+
+function formatResumeResult(
+  plan: Awaited<ReturnType<typeof recoverCrashNonDestructively>> | null,
+  a4: Awaited<ReturnType<typeof runHostAssessmentWorkflow>> | null,
+): string {
+  return JSON.stringify({
+    briefing: plan?.briefing ?? null,
+    ...(plan?.deletedPaths ? { deletedPaths: plan.deletedPaths } : {}),
+    ...(a4
+      ? {
+          assessment: {
+            ok: a4.ok,
+            verdict: a4.verdict,
+            mode: a4.mode,
+            ...(a4.ok ? {} : { errorCode: a4.errorCode }),
+          },
+        }
+      : {}),
+  });
+}
+
+async function handleResumeCommand(
+  h: HostRuntimeHelpers,
+  meter: SessionEventMeter,
+  gateDeps: WorkflowGateDeps,
+  args: {
+    readonly runId: string;
+    readonly workspaceRoot: string;
+    readonly sessionId: string;
+    readonly agent?: DshAgent;
+  },
+): Promise<string> {
+  const { runId, workspaceRoot, sessionId, agent } = args;
+  meter.resetRun(runId);
+  h.usageBaselines.delete(runId);
+  const store = h.state.stores.get(workspaceRoot);
+  const snap = store?.runInShortTx((tx) => ({ run: tx.getRun(runId), units: tx.listUnits(runId) }));
+  const activeUnit = snap?.run?.activeUnitId
+    ? snap.units.find((u) => u.unitId === snap.run!.activeUnitId)
+    : undefined;
+  const isGit = existsSync(join(workspaceRoot, '.git'));
+  const dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
+  const managedPaths = computeManagedRecoveryPaths(activeUnit?.allowedWriteGlobs ?? [], dirty);
+  const lastEventsSummary = (store?.listEvents(runId) ?? [])
+    .slice(-6)
+    .map((e) => `${e.kind}: ${e.payloadJson.slice(0, 120)}`);
+  const plan = isGit
+    ? await recoverCrashNonDestructively({
+        repoRoot: workspaceRoot,
+        runId,
+        state: snap?.run?.state ?? 'EXECUTING',
+        activeUnitId: snap?.run?.activeUnitId ?? null,
+        managedPaths,
+        ...(h.state.runWipBaselines.has(runId)
+          ? { preRunWipPaths: h.state.runWipBaselines.get(runId)! }
+          : {}),
+        pendingIntegrationTreeSha: snap?.run?.pendingIntegrationTreeSha ?? null,
+        lastEventsSummary,
+      })
+    : null;
+  if (plan?.degraded) {
+    return JSON.stringify({
+      degraded: true,
+      error:
+        'INFRA_UNHEALTHY: crash snapshot failed; refusing to resume with unrecovered dirty state. ' +
+        'Retry after clearing the git lock or opt into manual recovery.',
+      briefing: plan.briefing,
+    });
+  }
+  if (!h.state.reuseCatalogs.has(runId) && store) {
+    const c = new ContextPrewarmerEngine({ store, workspaceRoot }).compileSliceReuseCatalog(runId);
+    if (c) h.state.reuseCatalogs.set(runId, c);
+  }
+  const resolved = h.resolveAgent(agent, sessionId);
+  const catalog = h.state.reuseCatalogs.get(runId);
+  const a4 =
+    snap?.run && snap.run.tier >= 3
+      ? await runHostAssessmentWorkflow(h.ctx, gateDeps, {
+          runId,
+          workspaceRoot,
+          checkpoint: 'recovery',
+          ...(resolved ? { agent: resolved } : {}),
+          ...(plan ? { recoveryDrift: plan.restoredPaths.length > 0 } : {}),
+          ...(catalog ? { reuseCatalog: catalog } : {}),
+        })
+      : null;
+  h.emitProj(sessionId);
+  return formatResumeResult(plan, a4);
+}
+
+function buildCommandHooks(
+  h: HostRuntimeHelpers,
+  meter: SessionEventMeter,
+  gateDeps: WorkflowGateDeps,
+  releaseGoalForRun: (runId: string, agent: DshAgent | undefined, reason: string) => Promise<void>,
+): CommandHostHooks {
+  const finishRun = async (
+    runId: string,
+    sessionId: string,
+    agent: DshAgent | undefined,
+    reason: string,
+  ): Promise<void> => {
+    meter.resetRun(runId);
+    h.usageBaselines.delete(runId);
+    await releaseGoalForRun(runId, h.resolveAgent(agent, sessionId), reason);
+    clearRunGoalRef(runId);
+    h.emitProj(sessionId);
+  };
+
+  return {
+    onStartUltracode: async ({ runId, objective, sessionId, agent }) => {
+      const ws = h.state.sessionToRun.get(sessionId)?.workspaceRoot;
+      if (ws && existsSync(join(ws, '.git'))) {
+        const wip = (await listDirtyPaths(ws))
+          .filter((d) => d.status !== '!')
+          .map((d) => d.path);
+        h.state.runWipBaselines.set(runId, wip);
+      }
+      await ensureRunGoalDriver(h.ctx, h.resolveAgent(agent, sessionId), {
+        runId,
+        objective,
+        sessionId,
+      });
+      h.emitProj(sessionId);
+    },
+    onPause: async ({ runId, sessionId, agent }) => {
+      await releaseGoalForRun(runId, h.resolveAgent(agent, sessionId), 'HUMAN_PAUSE');
+      h.emitProj(sessionId);
+    },
+    onAssess: async ({ runId, workspaceRoot, sessionId, agent }) => {
+      const resolved = h.resolveAgent(agent, sessionId);
+      const catalog = h.state.reuseCatalogs.get(runId);
+      const res = await runHostAssessmentWorkflow(h.ctx, gateDeps, {
+        runId,
+        workspaceRoot,
+        checkpoint: 'manual',
+        ...(resolved ? { agent: resolved } : {}),
+        ...(catalog ? { reuseCatalog: catalog } : {}),
+      });
+      h.emitProj(sessionId);
+      return res.ok
+        ? `评估完成 (${res.verdict})`
+        : `评估未通过 (${res.errorCode ?? 'FAILED'}): ${res.detail ?? ''}`;
+    },
+    onReview: ({ runId, workspaceRoot }) => handleReviewCommand(runId, workspaceRoot),
+    onResume: (args) => handleResumeCommand(h, meter, gateDeps, args),
+    onCancel: ({ runId, sessionId, agent }) => finishRun(runId, sessionId, agent, 'cancelled'),
+    onAbort: ({ runId, sessionId, agent }) => finishRun(runId, sessionId, agent, 'aborted'),
+    onExport: async ({ runId, workspaceRoot, format }) => {
+      const store = h.state.stores.get(workspaceRoot);
+      if (!store) return '无活跃存储实例';
+      const dshHome = h.config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
+      const out = exportFlightReport({
+        store,
+        runId,
+        exportDir: join(dshHome, 'berrycode', 'exports'),
+        ...(format === 'curia' ? { writeCuriaDir: join(workspaceRoot, '.agents') } : {}),
+      });
+      if (format === 'curia') return out.curiaReportPath ?? out.mdPath;
+      return format === 'json' ? out.jsonPath : out.mdPath;
+    },
+  };
+}
+
 export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeServiceImpl {
   const bucket = acquireRetainedState(name);
   const state = bucket.state;
   if (config.ablated !== undefined) state.ablated = config.ablated;
   const service = new BerrycodeServiceImpl(state);
-  if (typeof ctx.provide === 'function') ctx.provide('berrycode', service);
-  else (ctx as unknown as Record<string, unknown>).berrycode = service;
+  if (typeof ctx.provide === 'function') {
+    ctx.provide('berrycode', service);
+  } else {
+    (ctx as unknown as Record<string, unknown>).berrycode = service;
+  }
 
   attachHmrRetainer(ctx, apply, bucket, name);
   const resolveAgent = (cmdAgent: DshAgent | undefined, sessionId: string): DshAgent | undefined => {
     const a = ctx.get?.('agents') ?? ctx.agents;
     return cmdAgent ?? a?.get?.(sessionId) ?? a?.bySession?.(sessionId);
   };
-  const emitProj = (sid: string): void => { void emitProjectionUpdate(ctx, sid, service.getActiveRunSummary(sid), undefined, state, config); };
+  const emitProj = (sid: string): void => {
+    void emitProjectionUpdate(ctx, sid, service.getActiveRunSummary(sid), undefined, state, config);
+  };
   const pendingBoots = new Map<string, Promise<unknown>>();
+  const usageBaselines = new Map<string, UsageBaseline>();
+  const gitEngine = new GitWorkspaceEngine(config.dshHome ? { dshHome: config.dshHome } : {});
+  let sharedCommandHooks: CommandHostHooks | undefined;
+
+  const helpers: HostRuntimeHelpers = {
+    ctx,
+    config,
+    state,
+    service,
+    gitEngine,
+    pendingBoots,
+    usageBaselines,
+    resolveAgent,
+    emitProj,
+    getCommandHooks: () => sharedCommandHooks,
+  };
+
+  const cancelActiveBgWriters = async (runId: string): Promise<void> => {
+    const jobsSvc = ctx.get?.('jobs');
+    const writers = state.activeBackgroundWriters.get(runId);
+    if (!jobsSvc?.cancel || !writers) return;
+    for (const key of [...writers]) {
+      if (!key.startsWith('bg:')) continue;
+      try {
+        await jobsSvc.cancel(key.slice(3), 'berrycode_run_paused_or_ended');
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  const releaseGoalForRun = async (
+    runId: string,
+    agent: DshAgent | undefined,
+    reason: string,
+  ): Promise<void> => {
+    const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
+    const resolved = agent ?? (entry ? resolveAgent(undefined, entry[0]) : undefined);
+    await releaseRunGoal(ctx, resolved, runId, reason);
+    await cancelActiveBgWriters(runId);
+  };
+
   const disposers: DshDisposable[] = [];
-  disposers.push(mountBundledSkills(ctx, { bundledSkillDir: fileURLToPath(new URL('../skills/', import.meta.url)) }));
-  const usageBaselines = new Map<string, { readonly tokens: number; readonly usd: number }>();
+  disposers.push(
+    mountBundledSkills(ctx, {
+      bundledSkillDir: fileURLToPath(new URL('../skills/', import.meta.url)),
+    }),
+  );
+
   const meter = attachSessionEventMeter(ctx, {
     resolveRunId: (sid) => state.sessionToRun.get(state.resolveRootSession(sid))?.runId ?? null,
-    resolveCostUsd: (_b, ev) => (typeof ev.payload?.costUsd === 'number' && Number.isFinite(ev.payload.costUsd) && ev.payload.costUsd >= 0 ? ev.payload.costUsd : null),
-    onUserMessage: (first, ev) => {
-      if (state.ablated) return;
-      const sess = first as { readonly id?: string; readonly header?: { readonly cwd?: string } } | undefined;
-      const content = ev.payload?.content as readonly { readonly type?: string; readonly text?: string }[] | undefined;
-      const text = (content ?? []).filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n').trim();
-      if (!sess?.id || !/^\/(?:berry|ultracode)(?:\s|$)/i.test(text) || state.sessionToRun.has(state.resolveRootSession(sess.id))) return;
-      if (parseBerryCommand(text).kind !== 'start') return;
-      const agent = resolveAgent(undefined, sess.id);
-      const workspaceRoot = ctx.get?.('workingDirectory')?.get?.(sess) ?? sess.header?.cwd ?? agent?.workspaceRoot ?? agent?.cwd ?? process.cwd();
-      const boot = executeBerryCommand(text, { sessionId: sess.id, workspaceRoot, ...(agent ? { agent } : {}) }, { state, service, config }).finally(() => { pendingBoots.delete(sess.id!); });
-      pendingBoots.set(sess.id, boot);
-    },
-    onJobSettled: (event) => {
-      const jid = event.jobId ?? (typeof event.payload?.jobId === 'string' ? event.payload.jobId : '');
-      const tok = typeof event.payload?.token === 'string' ? event.payload.token : '';
-      const keys = [...(jid ? [jid, `bg:${jid}`, `pty:${jid}`] : []), ...(tok ? [`bg:${tok}`, `pty:${tok}`] : [])];
-      state.settleWriters(keys);
-    },
-    onClarificationResolved: (runId, answers) => { if ([...state.sessionToRun.values()].some((b) => b.runId === runId && b.tier === 3)) state.clarificationAnswers.set(runId, answers); },
-    onUsageUpdated: (runId, _deltaTokens, totals) => {
-      const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
-      const store = entry ? state.stores.get(entry[1].workspaceRoot) : undefined;
-      if (!entry || !store) return;
-      try {
-        let base = usageBaselines.get(runId);
-        if (!base) { const cur = store.runInShortTx((tx) => tx.getRun(runId)); if (!cur) return; base = { tokens: cur.spentTokens, usd: cur.spentUsd }; usageBaselines.set(runId, base); }
-        const spentTokens = base.tokens + totals.totalTokens;
-        const spentUsd = base.usd + (totals.costUsd ?? 0);
-        store.updateRunFields(runId, { spentTokens, spentUsd });
-        const paused = store.runInShortTx((tx) => {
-          const run = tx.getRun(runId);
-          if (!run || run.state === 'IDLE' || run.state === 'PAUSED') return false;
-          const elapsedHours = Math.max(0, (Date.now() - run.startedAt) / 3_600_000);
-          if (!((run.maxBudgetUsd !== null && spentUsd >= run.maxBudgetUsd) || (run.maxHours !== null && elapsedHours >= run.maxHours))) return false;
-          const ev = run.state === 'SCOPING' ? ({ type: 'pause_scoping', reason: 'BUDGET_EXCEEDED' } as const) : run.state === 'VERIFYING' ? ({ type: 'breaker_or_redline', reason: 'BUDGET_EXCEEDED' } as const) : ({ type: 'pause_or_stop', reason: 'BUDGET_EXCEEDED' } as const);
-          const tr = transitionRun(buildRunSnapshot(run, tx.listRequirements(runId), tx.listUnits(runId), tx.listOracles(runId), {
-            maxRemediationRounds: config.maxRemediationRounds ?? 3,
-            budget: { maxUsd: run.maxBudgetUsd, spentUsd, maxTokens: null, spentTokens, maxHours: run.maxHours, elapsedHours },
-            invariantEvidence: { attestationOk: false },
-          }), ev);
-          if (!tr.ok) return false;
-          state.pauseReasons.set(runId, 'BUDGET_EXCEEDED');
-          tx.updateRunState(runId, tr.to, tr.outcome);
-          tx.appendEvent(runId, 'transition', JSON.stringify({ event: tr.event, from: tr.from, to: tr.to, reason: 'BUDGET_EXCEEDED', pauseReason: 'BUDGET_EXCEEDED', spentUsd, elapsedHours }));
-          return true;
-        });
-        if (paused) emitProj(entry[0]);
-      } catch (err) {
-        if (err instanceof ControlPlaneTamperedError || (err as { code?: unknown } | null)?.code === 'CONTROL_PLANE_TAMPERED') state.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
+    resolveCostUsd: (_b, ev) =>
+      typeof ev.payload?.costUsd === 'number' &&
+      Number.isFinite(ev.payload.costUsd) &&
+      ev.payload.costUsd >= 0
+        ? ev.payload.costUsd
+        : null,
+    onUserMessage: (first, ev) => handleUserMessageBoot(helpers, first, ev),
+    onJobSettled: (event) => handleJobSettledEvent(helpers, event),
+    onClarificationResolved: (runId, answers) => {
+      if ([...state.sessionToRun.values()].some((b) => b.runId === runId && b.tier === 3)) {
+        state.clarificationAnswers.set(runId, answers);
       }
     },
+    onCompactionEnd: (runId) => {
+      state.compactionReanchorRuns.add(runId);
+    },
+    onUsageUpdated: (runId, _deltaTokens, totals) => handleUsageUpdatedEvent(helpers, runId, totals),
   });
-  disposers.push(() => meter.dispose(), state.onRunCleared((rid) => { usageBaselines.delete(rid); meter.resetRun(rid); queueMicrotask(() => clearRunGoalRef(rid)); }));
+
+  disposers.push(
+    () => meter.dispose(),
+    state.onRunCleared((rid) => {
+      usageBaselines.delete(rid);
+      meter.resetRun(rid);
+      queueMicrotask(() => clearRunGoalRef(rid));
+    }),
+    state.onRunPaused((rid, reason) => {
+      void releaseGoalForRun(rid, undefined, reason);
+    }),
+  );
 
   disposers.push(attachPromptContextBridge(ctx, service, state, config));
-  const gitEngine = new GitWorkspaceEngine(config.dshHome ? { dshHome: config.dshHome } : {});
-  const firewall = attachFirewallPostExecBridge(ctx, { state, service, gitEngine, ...(config.dshHome ? { dshHome: config.dshHome } : {}), ...(config.allowPersistentPtyAsWriter !== undefined ? { allowPersistentPtyAsWriter: config.allowPersistentPtyAsWriter } : {}) });
+  const firewall = attachFirewallPostExecBridge(ctx, {
+    state,
+    service,
+    gitEngine,
+    ...(config.dshHome ? { dshHome: config.dshHome } : {}),
+    ...(config.allowPersistentPtyAsWriter !== undefined
+      ? { allowPersistentPtyAsWriter: config.allowPersistentPtyAsWriter }
+      : {}),
+  });
   disposers.push(() => firewall.dispose());
+  const toolRestrict = attachToolSurfaceRestrictBridge(ctx, state, config);
+  disposers.push(() => toolRestrict.dispose());
+  disposers.push(
+    attachFsIntentGuardBridge(ctx, { state, ...(config.dshHome ? { dshHome: config.dshHome } : {}) }),
+  );
+  disposers.push(
+    attachPreStepGateBridge(ctx, {
+      state,
+      service,
+      config,
+      getCommandHooks: () => sharedCommandHooks,
+      pendingBoots,
+    }),
+  );
   disposers.push(attachStopGateBridge(ctx, state));
   disposers.push(attachSessionProjection(ctx, service, state, config));
-  const gateDeps = { state, meter, ...(config.maxRemediationRounds !== undefined ? { maxRemediationRounds: config.maxRemediationRounds } : {}) };
+
+  const gateDeps: WorkflowGateDeps = {
+    state,
+    meter,
+    config,
+    ...(config.maxRemediationRounds !== undefined
+      ? { maxRemediationRounds: config.maxRemediationRounds }
+      : {}),
+  };
+
   // W110：斜杠命令通道探测。直接在插件作用域裸读未 inject 的服务会抛错，因此用可选注入：
   // 真实 DSH 只有宿主挂载 webApp 才回调；回调内再 get 一次确认（兼容 mock 的无条件回调）。
   // 未观测到 webApp（ACP/headless，或探测不到）时保持自举入口可用。
   let hasWebApp: boolean | undefined;
-  disposers.push(disposeDsh(ctx.inject(['webApp'], (subCtx) => {
-    try { hasWebApp = subCtx.get?.('webApp') !== undefined; } catch { hasWebApp = true; }
-  })));
+  disposers.push(
+    disposeDsh(
+      ctx.inject(['webApp'], (subCtx) => {
+        try {
+          hasWebApp = subCtx.get?.('webApp') !== undefined;
+        } catch {
+          hasWebApp = true;
+        }
+      }),
+    ),
+  );
+
   disposers.push(
     registerBerryTools(ctx, service, state, {
       awaitPendingBoot: (sid) => pendingBoots.get(sid),
       canAskUser: (agent) => !(Boolean(agent?.session) && probeAskUserTool(ctx, agent) === undefined),
-      commandDeps: () => ({ config }),
+      config,
+      commandDeps: () => ({ config, ...(sharedCommandHooks ? { hooks: sharedCommandHooks } : {}) }),
       // W110：斜杠命令通道检测——web/desktop（dsh-web-app）提供 webApp 服务，用户能打 /berry；
       // ACP/headless 没有该服务，模型只能靠 berry_plan(action=start) 自举。显式配置优先。
-      bootstrapPlanTool: () => config.bootstrapPlanTool === 'always' ? true : config.bootstrapPlanTool === 'never' ? false : hasWebApp !== true,
+      bootstrapPlanTool: () =>
+        config.bootstrapPlanTool === 'always'
+          ? true
+          : config.bootstrapPlanTool === 'never'
+            ? false
+            : hasWebApp !== true,
       runPreflightWorkflow: async ({ runId, workspaceRoot, agent }) => {
-        const res = await runHostPreflightWorkflow(ctx, gateDeps, { runId, workspaceRoot, ...(agent ? { agent } : {}) });
-        if (!res.ok) return { ok: false, workflowId: res.workflowId, errorCode: res.errorCode, detail: res.detail };
-        return { ok: true, workflowId: res.workflowId, blockingQuestions: res.blockingQuestions, codebaseSummary: res.codebaseSummary, autoResolvedDecisions: res.report.autoResolvedDecisions };
+        const res = await runHostPreflightWorkflow(ctx, gateDeps, {
+          runId,
+          workspaceRoot,
+          ...(agent ? { agent } : {}),
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            workflowId: res.workflowId,
+            errorCode: res.errorCode,
+            detail: res.detail,
+          };
+        }
+        return {
+          ok: true,
+          workflowId: res.workflowId,
+          blockingQuestions: res.blockingQuestions,
+          codebaseSummary: res.codebaseSummary,
+          autoResolvedDecisions: res.report.autoResolvedDecisions,
+        };
       },
       runAssessmentWorkflow: async ({ runId, workspaceRoot, checkpoint, agent }) => {
         const catalog = state.reuseCatalogs.get(runId);
-        const res = await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: checkpoint as AssessCheckpoint, ...(agent ? { agent } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) });
+        const res = await runHostAssessmentWorkflow(ctx, gateDeps, {
+          runId,
+          workspaceRoot,
+          checkpoint: checkpoint as AssessCheckpoint,
+          ...(agent ? { agent } : {}),
+          ...(catalog ? { reuseCatalog: catalog } : {}),
+        });
         const sid = dshAgentSessionId(agent);
         if (sid) emitProj(sid);
-        if (!res.ok) return { ok: false, verdict: 'REMEDIATION_REQUIRED' as const, workflowId: res.workflowId, errorCode: res.errorCode, detail: res.detail };
-        return { ok: true, verdict: res.verdict, workflowId: res.workflowId, paused: res.paused, ...(res.pauseReason ? { pauseReason: res.pauseReason } : {}), ...(res.remediationTasks ? { remediationTasks: res.remediationTasks } : {}), ...(res.remediationUnitIds ? { remediationUnitIds: res.remediationUnitIds } : {}) };
+        if (!res.ok) {
+          return {
+            ok: false,
+            verdict: 'REMEDIATION_REQUIRED' as const,
+            workflowId: res.workflowId,
+            errorCode: res.errorCode,
+            detail: res.detail,
+          };
+        }
+        return {
+          ok: true,
+          verdict: res.verdict,
+          workflowId: res.workflowId,
+          paused: res.paused,
+          ...(res.pauseReason ? { pauseReason: res.pauseReason } : {}),
+          ...(res.remediationTasks ? { remediationTasks: res.remediationTasks } : {}),
+          ...(res.remediationUnitIds ? { remediationUnitIds: res.remediationUnitIds } : {}),
+        };
       },
       dispatchR2Subagent: async ({ runId, unitId, touchedPaths, failureSummary, agent }) => {
         const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
-        const binding = entry?.[1], store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
-        const prewarmer = binding && store ? new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot }) : undefined;
+        const binding = entry?.[1];
+        const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
+        const prewarmer =
+          binding && store
+            ? new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot })
+            : undefined;
         const parentAgent = agent ?? (entry ? resolveAgent(undefined, entry[0]) : undefined);
         const safeUnit = unitId.replace(/[^\w.:-]/g, '').slice(0, 120);
-        const res = await dispatchFreshSubagent(ctx, { state, config, ...(prewarmer ? { prewarmer } : {}) }, { runId, unitId, phase: 'firefighting', touchedPaths, mechanical: false, prompt: `[R2 FIREFIGHTING] Unit ${safeUnit} failed; diagnose root cause cleanly.\n${fenceUntrusted('test-build-output', failureSummary)}`, ...(parentAgent ? { parentAgent } : {}), ...(binding ? { repoRoot: binding.workspaceRoot } : {}) });
+        const res = await dispatchFreshSubagent(
+          ctx,
+          { state, config, ...(prewarmer ? { prewarmer } : {}) },
+          {
+            runId,
+            unitId,
+            phase: 'firefighting',
+            touchedPaths,
+            mechanical: false,
+            prompt:
+              `[R2 FIREFIGHTING] Unit ${safeUnit} failed; diagnose root cause cleanly.\n` +
+              fenceUntrusted('test-build-output', failureSummary),
+            ...(parentAgent ? { parentAgent } : {}),
+            ...(binding ? { repoRoot: binding.workspaceRoot } : {}),
+          },
+        );
         return { dispatched: res.activation !== undefined, selection: res.route.selection };
       },
       onSliceRefined: (runId) => {
-        const binding = [...state.sessionToRun.values()].find((b) => b.runId === runId), store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
-        if (binding && store) state.reuseCatalogs.set(runId, new ContextPrewarmerEngine({ store, workspaceRoot: binding.workspaceRoot }).compileSliceReuseCatalog(runId));
+        const binding = [...state.sessionToRun.values()].find((b) => b.runId === runId);
+        const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
+        if (binding && store) {
+          const catalog = new ContextPrewarmerEngine({
+            store,
+            workspaceRoot: binding.workspaceRoot,
+          }).compileSliceReuseCatalog(runId);
+          state.reuseCatalogs.set(runId, catalog);
+        }
       },
       onAmended: async ({ runId, workspaceRoot, affectedSlices, agent }) => {
         const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
-        const agentSid = dshAgentSessionId(agent), rootSession = entry?.[0] ?? (agentSid ? state.resolveRootSession(agentSid) : undefined);
+        const agentSid = dshAgentSessionId(agent);
+        const rootSession = entry?.[0] ?? (agentSid ? state.resolveRootSession(agentSid) : undefined);
         const resolved = agent ?? (rootSession ? resolveAgent(undefined, rootSession) : undefined);
-        const sub = probeSubagentsService(ctx, resolved);
-        let cancelledSubagents = 0;
-        if (rootSession && sub?.cancel) {
-          const descKeys = [...state.childToRootSession.keys()].filter((k) => k !== rootSession && state.resolveRootSession(k) === rootSession);
-          const agentsSvc = ctx.get?.('agents') ?? ctx.agents;
-          const agentToSess = new Map<string, string>(state.childAgentToSession), sessToAgent = new Map<string, string>();
-          for (const [aid, sid] of agentToSess) sessToAgent.set(sid, aid);
-          for (const a of [...(agentsSvc?.list?.() ?? []), ...(sub.list?.(resolved?.id) ?? []), ...(resolved?.id ? (sub.list?.() ?? []) : [])]) { const sid = dshAgentSessionId(a); if (a?.id && sid) { agentToSess.set(a.id, sid); sessToAgent.set(sid, a.id); } }
-          const targets = new Map<string, Set<string>>();
-          for (const k of descKeys) {
-            const byId = !agentToSess.has(k) && !sessToAgent.has(k) ? agentsSvc?.get?.(k) : undefined;
-            const bySess = !agentToSess.has(k) && !sessToAgent.has(k) && !byId ? agentsSvc?.bySession?.(k) : undefined;
-            const aid = agentToSess.has(k) ? k : (sessToAgent.get(k) ?? byId?.id ?? bySess?.id ?? k);
-            if (!aid || aid === resolved?.id) continue;
-            const keys = targets.get(aid) ?? new Set<string>();
-            keys.add(aid); keys.add(k);
-            const paired = agentToSess.get(aid) ?? dshAgentSessionId(byId) ?? dshAgentSessionId(bySess);
-            if (paired) keys.add(paired);
-            targets.set(aid, keys);
-          }
-          for (const [aid, keys] of targets) {
-            try { await sub.cancel(aid, 'superseded_by_amendment'); cancelledSubagents += 1; state.childAgentToSession.delete(aid); for (const k of keys) if (k !== rootSession) { state.childToRootSession.delete(k); state.childPolicies.delete(k); } } catch { /* keep live guard entries */ }
-          }
-          for (const k of descKeys) if (state.childToRootSession.has(k) && state.resolveRootSession(k) !== rootSession) state.childToRootSession.set(k, rootSession);
-        }
+        const cancelledSubagents = rootSession
+          ? await cancelDescendantSubagents(ctx, state, rootSession, resolved)
+          : 0;
         const catalog = state.reuseCatalogs.get(runId);
-        const a3 = (entry?.[1].tier ?? 0) >= 3 ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'amendment', affectedSlices, ...(resolved ? { agent: resolved } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
-          : undefined;
+        const a3 =
+          (entry?.[1].tier ?? 0) >= 3
+            ? await runHostAssessmentWorkflow(ctx, gateDeps, {
+                runId,
+                workspaceRoot,
+                checkpoint: 'amendment',
+                affectedSlices,
+                ...(resolved ? { agent: resolved } : {}),
+                ...(catalog ? { reuseCatalog: catalog } : {}),
+              })
+            : undefined;
         if (rootSession) emitProj(rootSession);
-        if (a3 && !a3.ok) return { ok: false, cancelledSubagents, a3Verdict: a3.verdict, errorCode: a3.errorCode, detail: a3.detail };
+        if (a3 && !a3.ok) {
+          return {
+            ok: false,
+            cancelledSubagents,
+            a3Verdict: a3.verdict,
+            errorCode: a3.errorCode,
+            detail: a3.detail,
+          };
+        }
         return { cancelledSubagents, ...(a3 ? { a3Verdict: a3.verdict } : {}) };
+      },
+      onUnitClaimed: async (runId, unitId, workspaceRoot, touchedPaths) => {
+        const store = state.stores.get(workspaceRoot);
+        if (!store) return null;
+        const pack = await new ContextPrewarmerEngine({ store, workspaceRoot }).buildSubagentPack({
+          repoRoot: workspaceRoot,
+          runId,
+          unitId,
+          targetPaths: touchedPaths,
+          maxBytes: 1536,
+        });
+        const parts = [
+          pack.reuseCatalog,
+          pack.neighborExports,
+          pack.coChangeHints.length ? `Co-change: ${pack.coChangeHints.join(', ')}` : '',
+        ].filter((s) => s.trim().length > 0);
+        return parts.length > 0 ? parts.join('\n') : null;
       },
       onUnitVerified: (_runId, _unitId, workspaceRoot, changedPaths) => {
         const store = state.stores.get(workspaceRoot);
-        if (store) new ContextPrewarmerEngine({ store, workspaceRoot }).recordGreenExports(workspaceRoot, changedPaths ?? []);
+        if (store) {
+          new ContextPrewarmerEngine({ store, workspaceRoot }).recordGreenExports(
+            workspaceRoot,
+            changedPaths ?? [],
+          );
+        }
       },
-      onRunClosed: (runId) => { meter.resetRun(runId); usageBaselines.delete(runId); clearRunGoalRef(runId); },
+      onRunClosed: async (runId, agent) => {
+        meter.resetRun(runId);
+        usageBaselines.delete(runId);
+        await releaseGoalForRun(runId, agent, 'completed');
+        clearRunGoalRef(runId);
+      },
       ...(config.runAnalyzers !== undefined ? { runAnalyzers: config.runAnalyzers } : {}),
     }),
   );
 
-  disposers.push(
-    registerBerryCommands(ctx, service, state, config, {
-      onStartUltracode: async ({ runId, objective, sessionId, agent }) => {
-        const ws = state.sessionToRun.get(sessionId)?.workspaceRoot;
-        if (ws && existsSync(join(ws, '.git'))) state.runWipBaselines.set(runId, (await listDirtyPaths(ws)).filter((d) => d.status !== '!').map((d) => d.path));
-        await ensureRunGoalDriver(ctx, resolveAgent(agent, sessionId), { runId, objective, sessionId });
-        emitProj(sessionId);
-      },
-      onAssess: async ({ runId, workspaceRoot, sessionId, agent }) => {
-        const resolved = resolveAgent(agent, sessionId), catalog = state.reuseCatalogs.get(runId);
-        const res = await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'manual', ...(resolved ? { agent: resolved } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) });
-        emitProj(sessionId);
-        return res.ok ? `评估完成 (${res.verdict})` : `评估未通过 (${res.errorCode ?? 'FAILED'}): ${res.detail ?? ''}`;
-      },
-      onReview: async ({ runId, workspaceRoot }) => {
-        const isGit = existsSync(join(workspaceRoot, '.git')), dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
-        const diffText = isGit ? await buildHostGitDiff(workspaceRoot, dirty) : '';
-        const changedPaths = dirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG').map((d) => d.path);
-        const dg = runDiffGuard({ repoRoot: workspaceRoot, changedPaths, diffText }), na = await runNativeAnalyzers(workspaceRoot, changedPaths);
-        const findings = [
-          ...dg.findings.map((f) => ({ source: 'diff-guard', ruleId: f.ruleId, severity: f.severity, path: f.path, ...(f.line !== undefined ? { line: f.line } : {}), message: f.message })),
-          ...na.findings.map((f) => ({ source: f.analyzer, severity: f.severity, path: f.path, ...(f.line !== undefined ? { line: f.line } : {}), message: f.message })),
-        ];
-        return JSON.stringify({ ok: dg.ok && na.ok, runId, changedPaths, analyzersRun: na.analyzersRun, diffGuardOk: dg.ok, nativeAnalyzersOk: na.ok, findings });
-      },
-      onResume: async ({ runId, workspaceRoot, sessionId, agent }) => {
-        meter.resetRun(runId); usageBaselines.delete(runId);
-        const store = state.stores.get(workspaceRoot);
-        const snap = store?.runInShortTx((tx) => ({ run: tx.getRun(runId), units: tx.listUnits(runId) }));
-        const activeUnit = snap?.run?.activeUnitId ? snap.units.find((u) => u.unitId === snap.run!.activeUnitId) : undefined;
-        const globs = activeUnit?.allowedWriteGlobs ?? [];
-        const isGit = existsSync(join(workspaceRoot, '.git'));
-        const dirty = isGit ? await listDirtyPaths(workspaceRoot) : [];
-        const normGlobs = globs.map((g) => g.replace(/^(?:\.\/)+/, ''));
-        const managedPaths = [...new Set([...normGlobs.filter((g) => !/[*?[\]{}]/.test(g)), ...dirty.filter((d) => d.status !== '!').map((d) => d.path).filter((p) => normGlobs.some((g) => globMatches(g, p)))])];
-        const lastEventsSummary = (store?.listEvents(runId) ?? []).slice(-6).map((e) => `${e.kind}: ${e.payloadJson.slice(0, 120)}`);
-        const plan = isGit
-          ? await recoverCrashNonDestructively({ repoRoot: workspaceRoot, runId, state: snap?.run?.state ?? 'EXECUTING', activeUnitId: snap?.run?.activeUnitId ?? null, managedPaths, ...(state.runWipBaselines.has(runId) ? { preRunWipPaths: state.runWipBaselines.get(runId)! } : {}), pendingIntegrationTreeSha: snap?.run?.pendingIntegrationTreeSha ?? null, lastEventsSummary })
-          : null;
-        if (plan?.degraded) return JSON.stringify({ degraded: true, error: 'INFRA_UNHEALTHY: crash snapshot failed; refusing to resume with unrecovered dirty state. Retry after clearing the git lock or opt into manual recovery.', briefing: plan.briefing });
-        if (!state.reuseCatalogs.has(runId) && store) { const c = new ContextPrewarmerEngine({ store, workspaceRoot }).compileSliceReuseCatalog(runId); if (c) state.reuseCatalogs.set(runId, c); }
-        const resolved = resolveAgent(agent, sessionId), catalog = state.reuseCatalogs.get(runId);
-        const a4 = snap?.run && snap.run.tier >= 3 ? await runHostAssessmentWorkflow(ctx, gateDeps, { runId, workspaceRoot, checkpoint: 'recovery', ...(resolved ? { agent: resolved } : {}), ...(plan ? { recoveryDrift: plan.restoredPaths.length > 0 } : {}), ...(catalog ? { reuseCatalog: catalog } : {}) })
-          : null;
-        emitProj(sessionId);
-        return JSON.stringify({ briefing: plan?.briefing ?? null, ...(plan?.deletedPaths ? { deletedPaths: plan.deletedPaths } : {}), ...(a4 ? { assessment: { ok: a4.ok, verdict: a4.verdict, mode: a4.mode, ...(a4.ok ? {} : { errorCode: a4.errorCode }) } } : {}) });
-      },
-      onCancel: ({ runId, sessionId }) => { meter.resetRun(runId); usageBaselines.delete(runId); clearRunGoalRef(runId); emitProj(sessionId); },
-      onAbort: async ({ runId, sessionId, agent }) => {
-        meter.resetRun(runId); usageBaselines.delete(runId);
-        await releaseRunGoal(ctx, resolveAgent(agent, sessionId), runId, 'aborted'); clearRunGoalRef(runId);
-        emitProj(sessionId);
-      },
-      onExport: async ({ runId, workspaceRoot, format }) => {
-        const store = state.stores.get(workspaceRoot);
-        if (!store) return '无活跃存储实例';
-        const dshHome = config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh'), out = exportFlightReport({ store, runId, exportDir: join(dshHome, 'berrycode', 'exports'), ...(format === 'curia' ? { writeCuriaDir: join(workspaceRoot, '.agents') } : {}) });
-        return format === 'curia' ? (out.curiaReportPath ?? out.mdPath) : format === 'json' ? out.jsonPath : out.mdPath;
-      },
-    }),
-  );
+  sharedCommandHooks = buildCommandHooks(helpers, meter, gateDeps, releaseGoalForRun);
+  disposers.push(registerBerryCommands(ctx, service, state, config, sharedCommandHooks));
 
-  ctx.effect?.(() => () => { for (const d of disposers.splice(0)) disposeDsh(d); });
+  ctx.effect?.(() => () => {
+    for (const d of disposers.splice(0)) disposeDsh(d);
+  });
   return service;
 }
+
 export * from './dsh-types.js';
 export * from './capabilities.js';
 export * from './service.js';
@@ -271,6 +952,12 @@ export * from './bridges/prompt-context.js';
 export * from './bridges/hmr-retainer.js';
 export * from './bridges/stop-gate.js';
 export * from './bridges/firewall-post-exec.js';
+export * from './bridges/tool-surface-restrict.js';
+export * from './bridges/fs-intent-guard.js';
+export * from './bridges/pre-step-gate.js';
 export * from './bridges/workflow-templates.js';
 export * from './bridges/workflow-assess-gate.js';
+export * from './bridges/v2-assess-helpers.js';
 export * from './bridges/goal-subagent.js';
+export * from './v2-enforcement.js';
+export * from './v2-tool-gates.js';

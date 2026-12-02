@@ -26,13 +26,122 @@ function roleFor(phase: TaskPhase, mechanical: boolean): ModelRouteDecision['rol
 }
 
 export function routeModelForTask(input: RouteInput): ModelRouteDecision {
-  const role = roleFor(input.phase, input.mechanical), highRisk = input.touchedPaths.some(isHighRiskPath);
-  const frontierLocked = input.phase === 'planning' || input.phase === 'assessment' || input.phase === 'wave0_contract' || input.phase === 'firefighting' || highRisk;
+  const role = roleFor(input.phase, input.mechanical);
+  const highRisk = input.touchedPaths.some(isHighRiskPath);
+  const frontierLocked =
+    input.phase === 'planning' ||
+    input.phase === 'assessment' ||
+    input.phase === 'wave0_contract' ||
+    input.phase === 'firefighting' ||
+    highRisk;
   const reasonParts: string[] = [`phase=${input.phase}`];
   if (highRisk) reasonParts.push('触及高危路径');
   if (input.phase === 'firefighting') reasonParts.push('R2 救火');
-  if (input.availableFamilies <= 1) { reasonParts.push('单模型环境降级 inherit'); return { role, selection: 'inherit', preferOrthogonalFamily: false, reason: reasonParts.join(' · ') }; }
-  if (frontierLocked) return { role: input.phase === 'execution' && highRisk ? 'implementer_high' : role, selection: 'frontier', preferOrthogonalFamily: input.phase === 'firefighting' || input.phase === 'assessment', reason: reasonParts.join(' · ') };
-  if (input.mechanical && input.economyMechanical === true) { reasonParts.push('经济档下放'); return { role: 'implementer_eco', selection: 'fast', preferOrthogonalFamily: false, reason: reasonParts.join(' · ') }; }
-  return { role, selection: 'standard', preferOrthogonalFamily: false, reason: reasonParts.join(' · ') };
+  if (input.availableFamilies <= 1) {
+    reasonParts.push('单模型环境降级 inherit');
+    return {
+      role,
+      selection: 'inherit',
+      preferOrthogonalFamily: false,
+      reason: reasonParts.join(' · '),
+    };
+  }
+  if (frontierLocked) {
+    return {
+      role: input.phase === 'execution' && highRisk ? 'implementer_high' : role,
+      selection: 'frontier',
+      preferOrthogonalFamily: input.phase === 'firefighting' || input.phase === 'assessment',
+      reason: reasonParts.join(' · '),
+    };
+  }
+  if (input.mechanical && input.economyMechanical === true) {
+    reasonParts.push('经济档下放');
+    return {
+      role: 'implementer_eco',
+      selection: 'fast',
+      preferOrthogonalFamily: false,
+      reason: reasonParts.join(' · '),
+    };
+  }
+  return {
+    role,
+    selection: 'standard',
+    preferOrthogonalFamily: false,
+    reason: reasonParts.join(' · '),
+  };
+}
+
+export interface ModelCatalogEntry {
+  readonly provider: string;
+  readonly model: string;
+  readonly family: string;
+}
+
+export interface ModelOverrideSpec {
+  readonly provider: string;
+  readonly model: string;
+  readonly reasoningEffort?: string;
+}
+
+export type ModelOverrideMap = Partial<Record<'frontier' | 'standard' | 'fast' | 'orthogonal', ModelOverrideSpec>>;
+
+export interface ResolvedModelTarget {
+  readonly provider: string;
+  readonly model: string;
+  readonly family: string;
+  readonly reasoningEffort?: string;
+}
+
+/**
+ * Resolve a concrete paired `{ provider, model }` target from overrides or discovered catalog (V2-R09 / F-05).
+ * Returns null when no verified pair is available so callers safely inherit parent routing.
+ */
+export function resolveModelTarget(
+  decision: ModelRouteDecision,
+  catalog: readonly ModelCatalogEntry[],
+  overrides?: ModelOverrideMap,
+  excludeFamily?: string | null,
+): ResolvedModelTarget | null {
+  const defaultEffort =
+    decision.selection === 'frontier' ? 'high' : decision.selection === 'fast' ? 'low' : decision.selection === 'standard' ? 'medium' : undefined;
+  const pickOverride = (): ModelOverrideSpec | undefined => {
+    if (!overrides) return undefined;
+    if (decision.preferOrthogonalFamily && overrides.orthogonal) return overrides.orthogonal;
+    if (decision.selection !== 'inherit') return overrides[decision.selection];
+    return undefined;
+  };
+  const ov = pickOverride();
+  if (ov?.provider && ov.model) {
+    const matched = catalog.find((c) => c.provider === ov.provider && c.model === ov.model);
+    if (catalog.length === 0 || matched) {
+      const effort = ov.reasoningEffort ?? defaultEffort;
+      return {
+        provider: ov.provider,
+        model: ov.model,
+        family: matched?.family ?? ov.provider.toLowerCase(),
+        ...(effort ? { reasoningEffort: effort } : {}),
+      };
+    }
+  }
+  if (catalog.length === 0 || decision.selection === 'inherit') return null;
+  const excl = excludeFamily?.toLowerCase() ?? null;
+  if (decision.preferOrthogonalFamily && excl) {
+    const ortho = catalog.find((c) => c.family.toLowerCase() !== excl);
+    if (ortho) {
+      return {
+        provider: ortho.provider,
+        model: ortho.model,
+        family: ortho.family,
+        ...(defaultEffort ? { reasoningEffort: defaultEffort } : {}),
+      };
+    }
+  }
+  const chosen = catalog[0];
+  if (!chosen) return null;
+  return {
+    provider: chosen.provider,
+    model: chosen.model,
+    family: chosen.family,
+    ...(defaultEffort ? { reasoningEffort: defaultEffort } : {}),
+  };
 }

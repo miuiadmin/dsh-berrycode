@@ -10,8 +10,6 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -21,7 +19,6 @@ import type {
   BerrycodeVerifierExt,
   InPlaceOracleInput,
   OracleExecutionReceipt,
-  RunProjectionSummary,
   WorkspaceSlotPort,
 } from '../packages/core/src/ports.js';
 
@@ -30,7 +27,6 @@ const DSH_HOST_DIR = join(REPO_ROOT, 'packages', 'dsh-host');
 
 const OFFICIAL_EXTENSIONS = [
   { key: 'mutator', name: 'dsh-berrycode-mutator', dir: join(REPO_ROOT, 'extensions', 'dsh-berrycode-mutator') },
-  { key: 'cockpit', name: 'dsh-berrycode-cockpit', dir: join(REPO_ROOT, 'extensions', 'dsh-berrycode-cockpit') },
   { key: 'parallel', name: 'dsh-berrycode-parallel', dir: join(REPO_ROOT, 'extensions', 'dsh-berrycode-parallel') },
 ] as const;
 
@@ -91,42 +87,6 @@ interface LiveCommandDef {
   readonly execute: (execCtx: LiveExecCtx, args: string) => Promise<string>;
 }
 
-interface CockpitRequest {
-  readonly method?: string;
-  readonly path?: string;
-  readonly query?: Readonly<Record<string, string | undefined>>;
-}
-
-interface CockpitResponse {
-  readonly status: number;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly body: string;
-}
-
-type CockpitRouteHandler = (req: CockpitRequest) => CockpitResponse;
-
-interface SidebarDrawerPayload {
-  readonly visible: boolean;
-  readonly endpoint: string;
-  readonly sessionId: string;
-  readonly badge: string;
-  readonly progress: {
-    readonly provenReqs: number;
-    readonly totalReqs: number;
-    readonly percent: number;
-    readonly staleOracles: number;
-  };
-  readonly run: Readonly<RunProjectionSummary> | null;
-  readonly alerts: readonly string[];
-}
-
-interface CockpitHandle {
-  readonly endpoint: string;
-  readonly handleStatusRequest: CockpitRouteHandler;
-  readonly getSidebarDrawer: (sessionId: string) => SidebarDrawerPayload;
-  readonly dispose: () => void;
-}
-
 interface BuiltBerrycodeService extends BerrycodeService {
   readonly getVerifiers: () => readonly BerrycodeVerifierExt[];
   readonly getWorkspaceSlot: () => WorkspaceSlotPort | null;
@@ -150,13 +110,6 @@ interface UnpackedMutatorModule {
   readonly name: string;
   readonly inject: readonly string[];
   readonly apply: (ctx: Record<string, unknown>, config?: Record<string, unknown>) => () => void;
-}
-
-interface UnpackedCockpitModule {
-  readonly name: string;
-  readonly inject: readonly string[];
-  readonly COCKPIT_STATUS_ROUTE: string;
-  readonly apply: (ctx: Record<string, unknown>, config?: Record<string, unknown>) => CockpitHandle;
 }
 
 interface UnpackedParallelModule {
@@ -214,19 +167,6 @@ function findNamedEntriesRecursive(rootDir: string, targetName: string): string[
   return matches;
 }
 
-function buildRawQueryObject(searchParams: URLSearchParams): Record<string, string> {
-  const query: Record<string, string> = {};
-  for (const [key, value] of searchParams.entries()) {
-    Object.defineProperty(query, key, {
-      value,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
-  }
-  return query;
-}
-
 function parseToolJson(res: LiveToolResult): Record<string, unknown> {
   expect(typeof res.content).toBe('string');
   return JSON.parse(res.content) as Record<string, unknown>;
@@ -248,43 +188,9 @@ async function createLiveCordisHost() {
     { readonly def: LiveToolDef; readonly when?: ((agent?: LiveAgent) => boolean) | undefined }
   >();
   const commandsMap = new Map<string, LiveCommandDef>();
-  const routes = new Map<string, CockpitRouteHandler>();
   const guards: Array<(exec: Record<string, unknown>) => { reason?: string; info?: unknown } | undefined> = [];
   const scopeDisposers: Array<() => void> = [];
   let tokenSeq = 0;
-
-  const server: Server = createServer((req, res) => {
-    const rawUrl = req.url ?? '/';
-    const parsed = new URL(rawUrl, 'http://127.0.0.1');
-    const handler = routes.get(parsed.pathname);
-    if (!handler) {
-      res.writeHead(404, {
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff',
-      });
-      res.end(JSON.stringify({ ok: false, error: 'ROUTE_NOT_FOUND' }));
-      return;
-    }
-    const reply = handler({
-      method: req.method ?? 'GET',
-      path: parsed.pathname,
-      query: buildRawQueryObject(parsed.searchParams),
-    });
-    res.writeHead(reply.status, reply.headers);
-    res.end(reply.body);
-  });
-
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', rejectListen);
-      resolveListen();
-    });
-  });
-
-  const addr = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   const services: Record<string, unknown> = {
     agents: {
@@ -307,14 +213,6 @@ async function createLiveCordisHost() {
     sessionProjections: {
       register: () => () => {},
       appendPluginRecord: () => {},
-    },
-    http: {
-      get: (path: string, handler: CockpitRouteHandler) => {
-        routes.set(path, handler);
-        return () => {
-          if (routes.get(path) === handler) routes.delete(path);
-        };
-      },
     },
     commands: {
       register: (def: LiveCommandDef) => {
@@ -463,8 +361,6 @@ async function createLiveCordisHost() {
 
   let closed = false;
   return {
-    baseUrl,
-    routes,
     services,
     mountPlugin,
     visibleToolsFor: (agent: LiveAgent): string[] =>
@@ -497,14 +393,13 @@ async function createLiveCordisHost() {
       while (scopeDisposers.length > 0) {
         scopeDisposers.pop()?.();
       }
-      await new Promise<void>((done) => server.close(() => done()));
     },
   };
 }
 
-describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Collaboration', () => {
+describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 3-Plugin Collaboration', () => {
   it(
-    'Test 1 — Tarball Allowlist Purity Across All 3 Official Extensions',
+    'Test 1 — Tarball Allowlist Purity Across Both Official Extensions',
     () => {
       for (const ext of OFFICIAL_EXTENSIONS) {
         const pkgJsonPath = join(ext.dir, 'package.json');
@@ -553,7 +448,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
   }, Math.round(harnessBudget(30000)));
 
   it(
-    'Test 2 — All 4 Unpacked Tarballs (dsh-berrycode + mutator + cockpit + parallel) Loaded & Collaborating Outside Monorepo (Zero node_modules)',
+    'Test 2 — All 3 Unpacked Tarballs (dsh-berrycode + mutator + parallel) Loaded & Collaborating Outside Monorepo (Zero node_modules)',
     async () => {
       const builtHostIndex = join(DSH_HOST_DIR, 'lib', 'index.js');
       const builtHostClient = join(DSH_HOST_DIR, 'lib', 'client.js');
@@ -573,7 +468,6 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
       let hostMod: UnpackedHostModule | undefined;
       let host: Awaited<ReturnType<typeof createLiveCordisHost>> | undefined;
       let disposeMutator: (() => void) | undefined;
-      let cockpitHandle: CockpitHandle | undefined;
       let disposeParallel: (() => void) | undefined;
 
       try {
@@ -594,7 +488,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
         const beforeMutatorTmpDirs = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('berry-mutator-')));
         const beforeSlotTmpDirs = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('berry-slot-')));
 
-        // 1) Pack dsh-berrycode (--ignore-scripts avoids concurrent build contention) + all 3 official extensions
+        // 1) Pack dsh-berrycode (--ignore-scripts avoids concurrent build contention) + both official extensions
         const packSingle = (pkgDir: string, extraArgs: readonly string[]): string => {
           const proc = spawnSync('npm', ['pack', '--json', ...extraArgs, '--pack-destination', tmpPack], {
             cwd: pkgDir,
@@ -612,10 +506,9 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
 
         const hostTgz = packSingle(DSH_HOST_DIR, ['--ignore-scripts']);
         const mutatorTgz = packSingle(OFFICIAL_EXTENSIONS[0].dir, []);
-        const cockpitTgz = packSingle(OFFICIAL_EXTENSIONS[1].dir, []);
-        const parallelTgz = packSingle(OFFICIAL_EXTENSIONS[2].dir, []);
+        const parallelTgz = packSingle(OFFICIAL_EXTENSIONS[1].dir, []);
 
-        // 2) Extract all 4 tarballs into separate sibling dirs under <tmpUnpack>/ completely outside monorepo
+        // 2) Extract all 3 tarballs into separate sibling dirs under <tmpUnpack>/ completely outside monorepo
         const extractTarball = (tgzPath: string, subdirName: string): string => {
           const destDir = join(tmpUnpack, subdirName);
           mkdirSync(destDir, { recursive: true });
@@ -629,21 +522,19 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
 
         const hostDir = extractTarball(hostTgz, 'host');
         const mutatorDir = extractTarball(mutatorTgz, 'mutator');
-        const cockpitDir = extractTarball(cockpitTgz, 'cockpit');
         const parallelDir = extractTarball(parallelTgz, 'parallel');
 
         const hostEntry = join(hostDir, 'package', 'lib', 'index.js');
         const mutatorEntry = join(mutatorDir, 'package', 'src', 'index.ts');
-        const cockpitEntry = join(cockpitDir, 'package', 'src', 'index.ts');
         const parallelEntry = join(parallelDir, 'package', 'src', 'index.ts');
 
-        for (const entryPath of [hostEntry, mutatorEntry, cockpitEntry, parallelEntry]) {
+        for (const entryPath of [hostEntry, mutatorEntry, parallelEntry]) {
           expect(existsSync(entryPath), `Missing unpacked entrypoint: ${entryPath}`).toBe(true);
         }
 
         // Assert ZERO node_modules anywhere under <tmpUnpack> and zero tsconfig.json in unpacked extensions
         expect(findNamedEntriesRecursive(tmpUnpack, 'node_modules')).toEqual([]);
-        for (const extUnpack of [mutatorDir, cockpitDir, parallelDir]) {
+        for (const extUnpack of [mutatorDir, parallelDir]) {
           expect(existsSync(join(extUnpack, 'package', 'tsconfig.json'))).toBe(false);
           const unpackedManifest = JSON.parse(
             readFileSync(join(extUnpack, 'package', 'package.json'), 'utf8'),
@@ -653,7 +544,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
           assertZeroWorkspaceDeps(unpackedManifest, unpackedManifest.name ?? extUnpack);
         }
 
-        // 3) Verify pure-Node 22+ native ESM + TypeScript type-stripping import of all 4 unpacked entrypoints outside Vitest (zero node_modules)
+        // 3) Verify pure-Node 22+ native ESM + TypeScript type-stripping import of all 3 unpacked entrypoints outside Vitest (zero node_modules)
         const pureNodeProbe = execFileSync(
           process.execPath,
           [
@@ -663,7 +554,6 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
             'const mods = await Promise.all(process.argv.slice(1).map((u) => import(u))); console.log(JSON.stringify(mods.map((m) => m.name)));',
             pathToFileURL(hostEntry).href,
             pathToFileURL(mutatorEntry).href,
-            pathToFileURL(cockpitEntry).href,
             pathToFileURL(parallelEntry).href,
           ],
           { cwd: tmpUnpack, encoding: 'utf8', timeout: Math.round(harnessBudget(15_000)) },
@@ -671,18 +561,14 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
         expect(JSON.parse(pureNodeProbe)).toEqual([
           'dsh-berrycode',
           'dsh-berrycode-mutator',
-          'dsh-berrycode-cockpit',
           'dsh-berrycode-parallel',
         ]);
 
-        // Load all 4 unpacked entrypoints into the test harness for collaborative lifecycle execution
+        // Load all 3 unpacked entrypoints into the test harness for collaborative lifecycle execution
         const cacheBust = `?pack-load=${Date.now()}`;
         hostMod = await nativeDynamicImport<UnpackedHostModule>(`${pathToFileURL(hostEntry).href}${cacheBust}`);
         const mutatorMod = await nativeDynamicImport<UnpackedMutatorModule>(
           `${pathToFileURL(mutatorEntry).href}${cacheBust}`,
-        );
-        const cockpitMod = await nativeDynamicImport<UnpackedCockpitModule>(
-          `${pathToFileURL(cockpitEntry).href}${cacheBust}`,
         );
         const parallelMod = await nativeDynamicImport<UnpackedParallelModule>(
           `${pathToFileURL(parallelEntry).href}${cacheBust}`,
@@ -693,14 +579,11 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
         expect(hostMod.provide).toEqual(['berrycode']);
         expect(mutatorMod.name).toBe('dsh-berrycode-mutator');
         expect(mutatorMod.inject).toEqual(['berrycode']);
-        expect(cockpitMod.name).toBe('dsh-berrycode-cockpit');
-        expect(cockpitMod.inject).toEqual(['berrycode']);
-        expect(cockpitMod.COCKPIT_STATUS_ROUTE).toBe('/api/berrycode.v1/status');
         expect(parallelMod.name).toBe('dsh-berrycode-parallel');
         expect(parallelMod.inject).toEqual(['berrycode']);
 
         // 4) Seed fresh temp Git repo + external $DSH_HOME
-        writeFileSync(join(repoRoot, 'README.md'), '# Unpacked 4-Plugin Collaboration Fixture\n', 'utf8');
+        writeFileSync(join(repoRoot, 'README.md'), '# Unpacked 3-Plugin Collaboration Fixture\n', 'utf8');
         gitSync(repoRoot, ['init', '-b', 'main']);
         gitSync(repoRoot, ['config', 'user.name', 'Berry PackLoad Test']);
         gitSync(repoRoot, ['config', 'user.email', 'packload@berrycode.local']);
@@ -708,21 +591,19 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
         gitSync(repoRoot, ['commit', '-m', 'chore: seed fixture']);
         const headBefore = gitSync(repoRoot, ['rev-parse', 'HEAD']);
 
-        // 5) Mount all 4 unpacked plugins together on a live Cordis mock host
+        // 5) Mount all 3 unpacked plugins together on a live Cordis mock host
         host = await createLiveCordisHost();
         const service = host.mountPlugin(hostMod, { dshHome }).result;
         const runtimeState = hostMod.acquireRetainedState(hostMod.name).state;
         expect(host.services.berrycode).toBe(service);
 
         disposeMutator = host.mountPlugin(mutatorMod, {}).result;
-        cockpitHandle = host.mountPlugin(cockpitMod, {}).result;
         disposeParallel = host.mountPlugin(parallelMod, { repoRoot, baseDir: slotsBaseDir }).result;
 
         expect(service.getVerifiers().map((v) => v.id)).toEqual(['dsh-berrycode-mutator']);
-        expect(host.routes.has(cockpitMod.COCKPIT_STATUS_ROUTE)).toBe(true);
         expect(service.getWorkspaceSlot()).not.toBeNull();
 
-        const sessionId = 'sess-unpacked-4plugins-t2';
+        const sessionId = 'sess-unpacked-3plugins-t2';
         const leadAgent: LiveAgent = { id: 'lead-packload', sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
         const execCtx: LiveExecCtx = { sessionId, workspaceRoot: repoRoot, agent: leadAgent };
 
@@ -742,35 +623,12 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
         expect(store!.dbPath.startsWith(repoRoot)).toBe(false);
         expect(existsSync(join(repoRoot, '.dsh'))).toBe(false);
 
-        // 7) Query unpacked cockpit HTTP GET /api/berrycode.v1/status -> 200, active: true, Cache-Control: no-store
-        const statusRes = await fetch(
-          `${host.baseUrl}${cockpitMod.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
-        );
-        expect(statusRes.status).toBe(200);
-        expect(statusRes.headers.get('cache-control')).toBe('no-store');
-        expect(statusRes.headers.get('x-content-type-options')).toBe('nosniff');
-        expect(statusRes.headers.get('content-type')).toContain('application/json');
-
-        const statusBody = (await statusRes.json()) as {
-          ok: boolean;
-          apiVersion: string;
-          readOnly: boolean;
-          sessionId: string;
-          active: boolean;
-          summary: { runId: string; tier: number; state: string } | null;
-          drawer: SidebarDrawerPayload;
-        };
-        expect(statusBody.ok).toBe(true);
-        expect(statusBody.apiVersion).toBe('berrycode.v1');
-        expect(statusBody.readOnly).toBe(true);
-        expect(statusBody.sessionId).toBe(sessionId);
-        expect(statusBody.active).toBe(true);
-        expect(statusBody.summary).not.toBeNull();
-        expect(statusBody.summary!.tier).toBe(2);
-        expect(statusBody.summary!.state).toBe('SCOPING');
-        expect(statusBody.drawer.visible).toBe(true);
-        expect(statusBody.drawer.badge).toBe('T2 · SCOPING');
-        const runId = statusBody.summary!.runId;
+        // 7) Query BerrycodeService.getActiveRunSummary directly for the active SCOPING run
+        const activeSummary = service.getActiveRunSummary(sessionId);
+        expect(activeSummary).not.toBeNull();
+        expect(activeSummary!.tier).toBe(2);
+        expect(activeSummary!.state).toBe('SCOPING');
+        const runId = activeSummary!.runId;
         expect(runId).toMatch(/^run-/);
 
         // 8) Acquire & verify & integrate & release a parallel worktree slot with mutator killing mutants
@@ -935,7 +793,7 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
 
         const closeRes = await host.callTool(
           'berry_step',
-          { action: 'close', finalSummary: 'Unpacked 4-plugin T2 run verified with 100% mutant kill rate.' },
+          { action: 'close', finalSummary: 'Unpacked 3-plugin T2 run verified with 100% mutant kill rate.' },
           execCtx,
         );
         expect(closeRes.isError).toBe(false);
@@ -946,40 +804,16 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
           outcome: 'completed',
         });
         expect(host.visibleToolsFor(leadAgent)).toEqual(['berry_plan']);
+        expect(service.getActiveRunSummary(sessionId)).toBeNull();
 
-        const postCloseRes = await fetch(
-          `${host.baseUrl}${cockpitMod.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
-        );
-        expect(postCloseRes.status).toBe(200);
-        expect(postCloseRes.headers.get('cache-control')).toBe('no-store');
-        const postCloseBody = (await postCloseRes.json()) as {
-          ok: boolean;
-          active: boolean;
-          summary: unknown;
-          drawer: SidebarDrawerPayload;
-        };
-        expect(postCloseBody.ok).toBe(true);
-        expect(postCloseBody.active).toBe(false);
-        expect(postCloseBody.summary).toBeNull();
-        expect(postCloseBody.drawer.visible).toBe(false);
-        expect(postCloseBody.drawer.badge).toBe('IDLE');
-
-        // 10) Dispose all 4 plugins cleanly and verify zero repo pollution / zero temp leaks
+        // 10) Dispose all 3 plugins cleanly and verify zero repo pollution / zero temp leaks
         disposeMutator();
         disposeMutator = undefined;
-        cockpitHandle.dispose();
-        cockpitHandle = undefined;
         disposeParallel();
         disposeParallel = undefined;
 
         expect(service.getVerifiers()).toEqual([]);
         expect(service.getWorkspaceSlot()).toBeNull();
-        expect(host.routes.has(cockpitMod.COCKPIT_STATUS_ROUTE)).toBe(false);
-
-        const afterUnloadRes = await fetch(
-          `${host.baseUrl}${cockpitMod.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
-        );
-        expect(afterUnloadRes.status).toBe(404);
 
         await host.dispose();
         host = undefined;
@@ -1000,7 +834,6 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 4-Plugin Col
       } finally {
         try {
           disposeMutator?.();
-          cockpitHandle?.dispose();
           disposeParallel?.();
         } finally {
           await host?.dispose();

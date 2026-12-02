@@ -35,7 +35,7 @@ describe('examples/run-storage-resilience-demo.mjs 5-stage storage-resilience sh
       'v1 -> v2 (table-rebuild) -> v3 -> v4 -> v5 | WAL checkpointed',
       'Backups pruned : 3 retained (<= 3), all mode=0600',
       'PRAGMA foreign_key_check=0 violations | rowPreservation=100%',
-      'Future refused : SCHEMA_VERSION_TOO_NEW (diskVersion=99 > codeVersion=1)',
+      'Future refused : SCHEMA_VERSION_TOO_NEW (diskVersion=99 > codeVersion=2)',
       'Byte equality  : identical=true',
       'sidecars=0',
       'OOB SQL tamper : CONTROL_PLANE_TAMPERED',

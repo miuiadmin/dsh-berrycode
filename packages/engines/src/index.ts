@@ -12,3 +12,5 @@ export * from './forensics.js';
 export * from './context-prewarmer.js';
 export * from './flight-exporter.js';
 export * from './selftest.js';
+export * from './coverage-diff.js';
+export * from './auth-token.js';

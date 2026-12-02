@@ -13,13 +13,15 @@ import {
   latchedToolsForTier,
 } from '../packages/dsh-host/src/index.js';
 import {
-  CORE_LOC_CEIL,
-  CORE_PACKAGE_LOC_CEILS,
-  ENGINES_LOC_CEIL,
+  MAX_FUNCTION_COMPLEXITY,
+  MAX_FUNCTION_STATEMENTS,
+  MAX_LINE_WIDTH,
+  MAX_STATEMENTS_PER_FILE,
   countCoreLoc,
   countPhysicalLines,
-  describeLocBudget,
-} from './helpers/loc-budget.js';
+  evaluateCoreCodeHealth,
+  measureSourceHealth,
+} from './helpers/code-health-budget.js';
 import { readDemoCatalog } from './helpers/demo-catalog.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -85,18 +87,26 @@ function findStaticSqliteImports(sourceText: string, fileName: string): string[]
 }
 
 describe('Curia Mechanism Freeze Release Gate Integrity (ARCHITECTURE.md §1.1 & §8.1)', () => {
-  it('1. Core Production LOC Budget: total and per-package ceilings hold', () => {
+  it('1. 2.0 4D AST Code-Health Gate: zero new minification/over-width/complexity regressions', () => {
     const loc = countCoreLoc();
-
     for (const pkg of ['core', 'engines', 'dsh-host', 'client', 'cli'] as const) {
       expect(loc.byPackage[pkg] ?? 0, `packages/${pkg}/src LOC must be positive`).toBeGreaterThan(0);
     }
 
-    expect(loc.total, describeLocBudget(loc.total, CORE_LOC_CEIL)).toBeLessThanOrEqual(CORE_LOC_CEIL);
-    expect(loc.byPackage.core ?? 0, describeLocBudget(loc.byPackage.core ?? 0, CORE_PACKAGE_LOC_CEILS.core, 'packages/core LOC')).toBeLessThanOrEqual(CORE_PACKAGE_LOC_CEILS.core);
-    expect(loc.byPackage.engines ?? 0, describeLocBudget(loc.byPackage.engines ?? 0, ENGINES_LOC_CEIL, 'packages/engines LOC')).toBeLessThanOrEqual(ENGINES_LOC_CEIL);
-    expect(loc.byPackage.client ?? 0, describeLocBudget(loc.byPackage.client ?? 0, CORE_PACKAGE_LOC_CEILS.client, 'packages/client LOC')).toBeLessThanOrEqual(CORE_PACKAGE_LOC_CEILS.client);
-    expect(loc.byPackage.cli ?? 0, describeLocBudget(loc.byPackage.cli ?? 0, CORE_PACKAGE_LOC_CEILS.cli, 'packages/cli LOC')).toBeLessThanOrEqual(CORE_PACKAGE_LOC_CEILS.cli);
+    const health = evaluateCoreCodeHealth();
+    expect(health.filesScanned).toBeGreaterThan(0);
+    expect(health.baselineActive, 'Legacy code-health ratchet baseline must remain deleted (0 exemptions)').toBe(false);
+    expect(
+      health.violations,
+      `4D AST code-health violations (limits: width<=${MAX_LINE_WIDTH}, stmts<=${MAX_STATEMENTS_PER_FILE}, fnCC<=${MAX_FUNCTION_COMPLEXITY}, fnStmts<=${MAX_FUNCTION_STATEMENTS}):\n${health.violations.map((v) => v.detail).join('\n')}`,
+    ).toEqual([]);
+
+    // Negative fixture proof: minified multi-statement & over-width code must be caught.
+    const badSample = `export function f(a: number) { const x = a + 1; const y = x * 2; return y; }\n` +
+      `export const longExpr = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19 + a20 + a21 + a22 + a23 + a24 + a25 + a26 + a27 + a28 + a29;\n`;
+    const badMetrics = measureSourceHealth(badSample, 'fixture-bad.ts');
+    expect(badMetrics.multiStmtLines).toBeGreaterThan(0);
+    expect(badMetrics.overWidthLines).toBeGreaterThan(0);
   });
 
   it('2. FSM Hard Budget: strictly 5 states and 14 edges with 14 unique (from, event) pairs', () => {
@@ -119,7 +129,7 @@ describe('Curia Mechanism Freeze Release Gate Integrity (ARCHITECTURE.md §1.1 &
     const db = new DatabaseSync(':memory:');
     try {
       const report = runSqliteMigrations(db);
-      expect(report.toVersion).toBe(1);
+      expect(report.toVersion).toBe(2);
 
       const rows = db
         .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")

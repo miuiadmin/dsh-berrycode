@@ -58,7 +58,7 @@ describe('examples/run-energy-grid-scada-chaos-demo.mjs Large-Project Demo #44 (
         'Runner #3 (Go) : built-in runOracleInPlace (cwd=scada/concentrator-go) | go test -json | RED(fail=3) -> GREEN(passed=3) | customVerifiers=0',
         'Runner #4 (Py) : built-in runOracleInPlace (cwd=scada/loadflow-py) | python3 -m unittest | RED(fail=3) -> GREEN(passed=3, __pycache__=0) | customVerifiers=0',
         'Runner #5 (TS) : built-in runOracleInPlace | node --test + V8 coverage=100% | RED -> GREEN(passed=1) | customVerifiers=0',
-        'SQLite v99     : SCHEMA_VERSION_TOO_NEW (disk=99 > code=1) | rw=REFUSED | ro=REFUSED | byteIdentical=true | sidecars=0 | CLI status=1',
+        'SQLite v99     : SCHEMA_VERSION_TOO_NEW (disk=99 > code=2) | rw=REFUSED | ro=REFUSED | byteIdentical=true | sidecars=0 | CLI status=1',
         'SQLite corrupt : truncated16B(open=REFUSED, CLI status=1) | corruptHeader(open=REFUSED, CLI status=1/debt=1/export=1, all CONTROL_PLANE_TAMPERED)',
         '[Stage 4] P1-P4 Closeout + Compiled CLI check / status / export --json --curia + Real check-docs.mjs --strict (0 warnings)',
         'attested | state=IDLE/completed | events=',

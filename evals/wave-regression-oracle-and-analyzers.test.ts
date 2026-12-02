@@ -1291,7 +1291,7 @@ describe("tsc digest, analyzer edge cases, prewarm floors, and rollback pathspec
       seedLegacy(db1Path);
       const db1 = new DatabaseSync(db1Path);
       try {
-        const rep1 = runSqliteMigrations(db1, { dbPath: db1Path });
+        const rep1 = runSqliteMigrations(db1, { dbPath: db1Path, targetVersion: 1 });
         expect(rep1.fromVersion).toBe(1);
         expect(rep1.toVersion).toBe(1);
         expect(rep1.backupPath).toBeTruthy();
@@ -1309,7 +1309,7 @@ describe("tsc digest, analyzer edge cases, prewarm floors, and rollback pathspec
 
         // Second boot on already-backfilled v1 DB must NOT create another backup
         const baksBefore = readdirSync(dir).filter((f) => f.startsWith('state-v1.db.') && f.endsWith('.bak')).length;
-        const rep1Again = runSqliteMigrations(db1, { dbPath: db1Path });
+        const rep1Again = runSqliteMigrations(db1, { dbPath: db1Path, targetVersion: 1 });
         expect(rep1Again.backupPath).toBeNull();
         const baksAfter = readdirSync(dir).filter((f) => f.startsWith('state-v1.db.') && f.endsWith('.bak')).length;
         expect(baksAfter).toBe(baksBefore);

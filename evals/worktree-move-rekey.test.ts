@@ -61,7 +61,7 @@ describe('worktree-move re-key bridge (demo #64 deferred bug polish)', () => {
       const res = await runCli([...argv], { cwd: f.wtNew, dshHome: f.dshHome });
       expect(res.exitCode, res.stderr).toBe(1);
       expect(res.stderr).toContain('Read-only state store cannot write');
-      expect(res.stderr).toContain('run from the host or run `berry migrate`');
+      expect(res.stderr).toContain('run from the host or run `berrycode migrate`');
       expect(res.stderr).not.toContain('CONTROL_PLANE_TAMPERED');
     }
 

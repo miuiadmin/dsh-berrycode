@@ -1166,7 +1166,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
         const res = await runCli(['status'], { cwd: wtNew, dshHome });
         expect(res.exitCode).toBe(1);
         expect(res.stderr).toContain('Read-only state store cannot write');
-        expect(res.stderr).toContain('run from the host or run `berry migrate`');
+        expect(res.stderr).toContain('run from the host or run `berrycode migrate`');
         expect(res.stdout).not.toContain('run-w89-move');
         // The row stays at the OLD path until a writable host performs the bridge.
         expect(store.getActiveRun(wtNew)).toBeNull();

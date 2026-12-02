@@ -1017,7 +1017,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
         const selftestCli = invokeUnpackedCli(unpackedCliBin, ['selftest'], repoRoot, dshHome, 25_000);
         expect(selftestCli.status, `${selftestCli.stdout}\n${selftestCli.stderr}`).toBe(0);
         expect(selftestCli.stderr).toBe('');
-        expect(selftestCli.stdout).toContain('PASS (12/12)');
+        expect(selftestCli.stdout).toContain('PASS (17/17)');
         expect(gitSync(repoRoot, ['status', '--porcelain'])).toBe(gitStatusBeforeSelftest);
 
         // 5d. Verify ZERO .dsh/berrycode or .git/hooks/ modifications inside the temp Git repo

@@ -440,7 +440,7 @@ describe('W113: curia-docs discovery across the private/public mirror boundary',
 describe('real integration execution of .agents/tools/check-docs.mjs --strict', () => {
   it('runs the real workspace .agents/tools/check-docs.mjs --strict and passes with ok: true', async () => {
     const report = await runNativeAnalyzers(WORKSPACE_ROOT, ['docs/ARCHITECTURE.md']);
-    if (existsSync(join(WORKSPACE_ROOT, '.agents', 'tools', 'check-docs.mjs'))) expect(report.analyzersRun).toEqual(['curia-docs']);
+    if (existsSync(join(WORKSPACE_ROOT, '.agents', 'tools', 'check-docs.mjs'))) expect(report.analyzersRun).toContain('curia-docs');
     expect(report.ok).toBe(true);
     expect(report.findings).toEqual([]);
   });

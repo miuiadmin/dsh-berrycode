@@ -1529,7 +1529,7 @@ try {
   const cliStatusMoved = runCompiledCli(['status'], wtNew, dshHome);
   assert.equal(cliStatusMoved.status, 1, 'read-only CLI must refuse to re-key a moved worktree');
   assert.ok(cliStatusMoved.stderr.includes('Read-only state store cannot write'), cliStatusMoved.stderr);
-  assert.ok(cliStatusMoved.stderr.includes('run from the host or run `berry migrate`'), cliStatusMoved.stderr);
+  assert.ok(cliStatusMoved.stderr.includes('run from the host or run `berrycode migrate`'), cliStatusMoved.stderr);
   assert.ok(!cliStatusMoved.stdout.includes(`run=${runId}`), `Refused CLI must not surface the moved run: ${cliStatusMoved.stdout}`);
   // Refusal leaves the row keyed by the OLD path. A writable host performs the bridge;
   // that external write makes the host's RAM sentinel stale, so refresh the SAME DB handle.

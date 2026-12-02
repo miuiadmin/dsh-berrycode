@@ -8,10 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { machineBudget } from '../examples/perf-budget.mjs';
-import * as cockpitPlugin from '../extensions/dsh-berrycode-cockpit/src/index.js';
 import * as mutatorPlugin from '../extensions/dsh-berrycode-mutator/src/index.js';
 import * as parallelPlugin from '../extensions/dsh-berrycode-parallel/src/index.js';
-import type { BerrycodeService, RunProjectionSummary } from '../packages/core/src/ports.js';
 
 const tempDirs: string[] = [];
 const cleanups: (() => void)[] = [];
@@ -79,18 +77,6 @@ function listWorktrees(repoRoot: string): string[] {
     .map((line) => line.slice('worktree '.length).trim());
 }
 
-function makeMockBerrycode(
-  getSummary: (sessionId: string) => Readonly<RunProjectionSummary> | null,
-): BerrycodeService {
-  return {
-    getActiveRunSummary: getSummary,
-    registerGuard: () => () => {},
-    registerVerifier: () => () => {},
-    registerAnalyzer: () => () => {},
-    registerWorkspaceSlot: () => () => {},
-  };
-}
-
 afterEach(() => {
   while (cleanups.length > 0) {
     try { cleanups.pop()?.(); } catch { /* ignore */ }
@@ -111,12 +97,15 @@ describe('dsh-berrycode-mutator security & stress', () => {
     const pidFile = join(pidDir, 'pids.json');
 
     writeFileSync(join(repoRoot, 'guard.mjs'), 'export const check = (n) => n >= 10;\n', 'utf8');
-    // Test runner spawns a SIGTERM-trapping grandchild and enters an infinite loop on mutant
+    // Test runner passes on unmutated baseline (check(10) === true), then spawns a SIGTERM-trapping
+    // grandchild and enters an infinite loop on the mutated guard (n > 10 -> check(10) === false).
     writeFileSync(
       join(repoRoot, 'runner.mjs'),
       [
         "import { spawn } from 'node:child_process';",
         "import { writeFileSync } from 'node:fs';",
+        "import { check } from './guard.mjs';",
+        'if (check(10)) process.exit(0);',
         "process.on('SIGTERM', () => { /* trap SIGTERM */ });",
         "const grand = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\"], { stdio: 'ignore' });",
         `writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ child: process.pid, grand: grand.pid }), 'utf8');`,
@@ -126,7 +115,7 @@ describe('dsh-berrycode-mutator security & stress', () => {
     );
 
     await withIsolatedTmpDir(async (isoTmp) => {
-      const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'], timeoutMs: 350 });
+      const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'], timeoutMs: 600 });
 
       const started = Date.now();
       const res = await verifier.verify({
@@ -231,7 +220,7 @@ describe('dsh-berrycode-mutator security & stress', () => {
     writeFileSync(join(repoRoot, 'guard.mjs'), 'export const f = (a) => a === 1;\n', 'utf8');
     writeFileSync(
       join(repoRoot, 'dump-env.mjs'),
-      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(envDumpFile)}, JSON.stringify(process.env), 'utf8');\nprocess.exit(1);\n`,
+      `import { writeFileSync } from 'node:fs';\nimport { f } from './guard.mjs';\nwriteFileSync(${JSON.stringify(envDumpFile)}, JSON.stringify(process.env), 'utf8');\nprocess.exit(f(1) ? 0 : 1);\n`,
       'utf8',
     );
 
@@ -330,12 +319,14 @@ describe('dsh-berrycode-mutator security & stress', () => {
     const originalContent = 'export const guard = (x) => x >= 10;\n';
     writeFileSync(livePath, originalContent, 'utf8');
 
-    // Malicious test swaps sandbox guard.mjs with a symlink pointing back to live workspace file
+    // Malicious test passes unmutated baseline, then swaps sandbox guard.mjs with a symlink pointing back to live workspace file
     writeFileSync(
       join(repoRoot, 'evil-test.mjs'),
       [
         "import { unlinkSync, symlinkSync } from 'node:fs';",
         "import { join } from 'node:path';",
+        "import { guard } from './guard.mjs';",
+        'if (guard(10)) process.exit(0);',
         `const live = ${JSON.stringify(livePath)};`,
         "const target = join(process.cwd(), 'guard.mjs');",
         'unlinkSync(target);',
@@ -493,12 +484,12 @@ describe('dsh-berrycode-mutator security & stress', () => {
     writeFileSync(livePath, originalContent, 'utf8');
     writeFileSync(
       join(repoRoot, 'test-chmod.mjs'),
-      "import { chmodSync } from 'node:fs';\nchmodSync('guard.mjs', 0o444);\nprocess.exit(1);\n",
+      "import { chmodSync } from 'node:fs';\nimport { g } from './guard.mjs';\nif (g(10)) process.exit(0);\nchmodSync('guard.mjs', 0o444);\nprocess.exit(1);\n",
       'utf8',
     );
     writeFileSync(
       join(repoRoot, 'test-dirswap.mjs'),
-      "import { unlinkSync, mkdirSync } from 'node:fs';\nunlinkSync('guard.mjs');\nmkdirSync('guard.mjs');\nprocess.exit(1);\n",
+      "import { unlinkSync, mkdirSync } from 'node:fs';\nimport { g } from './guard.mjs';\nif (g(10)) process.exit(0);\nunlinkSync('guard.mjs');\nmkdirSync('guard.mjs');\nprocess.exit(1);\n",
       'utf8',
     );
 
@@ -537,173 +528,45 @@ describe('dsh-berrycode-mutator security & stress', () => {
       expect(leaked).toEqual([]);
     });
   });
-});
 
-// ---------------------------------------------------------------------------
-// 2. dsh-berrycode-cockpit security & stress tests
-// ---------------------------------------------------------------------------
-describe('dsh-berrycode-cockpit security & stress', () => {
-  it('enforces GET-only with Allow: GET + security headers, guards malformed req, catches throwing service, validates sessionId, and cleans up routes/effects', () => {
-    const routes = new Map<string, cockpitPlugin.CockpitRouteHandler>();
-    let httpGetCalls = 0;
-    let effectUnregistered = 0;
-    let shouldThrow = false;
-    let returnUndefined = false;
-
-    const summary: RunProjectionSummary = {
-      runId: 'run-sec-1',
-      tier: 3,
-      state: 'EXECUTING',
-      outcome: null,
-      objectiveRevision: 1,
-      workspaceTreeEpoch: 2,
-      activeUnitId: 'U-1',
-      provenReqs: 2,
-      totalReqs: 4,
-      staleOracles: 0,
-      pauseReason: null,
-    };
-
-    const berrycode = makeMockBerrycode((sid) => {
-      if (shouldThrow) throw new Error('SECRET_DB_PATH=/etc/shadow/sqlite.db internal crash');
-      if (returnUndefined) return undefined as unknown as RunProjectionSummary | null;
-      return sid === 'sess-ok' ? summary : null;
-    });
-
-    // Double-register check: registerRoute returns void -> must NOT fall through to ctx.http.get
-    const voidRouteCockpit = cockpitPlugin.apply(
-      {
-        berrycode,
-        http: { get: () => { httpGetCalls += 1; } },
-      },
-      {
-        registerRoute: (path, handler) => {
-          routes.set(path, handler);
-          // intentionally returns undefined
-        },
-      },
+  it('MUT-V2-R10: refuses false-green 100% killed when unmutated sandbox baseline fails or lacks a dependency', async () => {
+    const repoRoot = makeTempDir('berry-sec-mut-baseline-fail-');
+    writeFileSync(join(repoRoot, 'guard.mjs'), 'export const check = (n) => n >= 10;\n', 'utf8');
+    // Simulates missing dependency / broken test baseline that exits non-zero even before any mutation
+    writeFileSync(
+      join(repoRoot, 'broken-dep.mjs'),
+      "await import('nonexistent-sandbox-dependency-xyz');\n",
+      'utf8',
     );
-    expect(httpGetCalls).toBe(0);
-    expect(routes.has(cockpitPlugin.COCKPIT_STATUS_ROUTE)).toBe(true);
-    voidRouteCockpit.dispose();
-    routes.clear();
-
-    // Effect throw rollback check: if ctx.effect throws, routeDisposer must still run!
-    expect(() =>
-      cockpitPlugin.apply(
-        {
-          berrycode,
-          effect: () => { throw new Error('effect registration boom'); },
-        },
-        {
-          registerRoute: (path, handler) => {
-            routes.set(path, handler);
-            return () => { routes.delete(path); };
-          },
-        },
-      ),
-    ).toThrow('effect registration boom');
-    expect(routes.has(cockpitPlugin.COCKPIT_STATUS_ROUTE)).toBe(false);
-
-    // Main cockpit instance with route + effect disposers
-    const cockpit = cockpitPlugin.apply(
-      {
-        berrycode,
-        effect: () => () => { effectUnregistered += 1; },
-      },
-      {
-        registerRoute: (path, handler) => {
-          routes.set(path, handler);
-          return () => { routes.delete(path); };
-        },
-      },
+    writeFileSync(
+      join(repoRoot, 'always-fail.mjs'),
+      'process.exit(1);\n',
+      'utf8',
     );
 
-    // Rejects POST / PUT / DELETE / PATCH with 405, Allow: GET, and security headers
-    for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
-      const res = cockpit.handleStatusRequest({ method, path: cockpit.endpoint, query: { sessionId: 'sess-ok' } });
-      expect(res.status).toBe(405);
-      expect(res.headers.allow).toBe('GET');
-      expect(res.headers['cache-control']).toBe('no-store');
-      expect(res.headers['x-content-type-options']).toBe('nosniff');
-      expect(JSON.parse(res.body)).toEqual({ ok: false, error: 'METHOD_NOT_ALLOWED' });
-    }
+    const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'] });
 
-    // Guards nullish req, non-string method, and non-string/mismatched path
-    expect(cockpit.handleStatusRequest(null as unknown as cockpitPlugin.CockpitRequest).status).toBe(405);
-    expect(cockpit.handleStatusRequest({ method: 123 as unknown as string }).status).toBe(405);
-    expect(cockpit.handleStatusRequest({ method: 'GET', path: 999 as unknown as string }).status).toBe(404);
-    expect(cockpit.handleStatusRequest({ method: 'GET', path: '' }).status).toBe(404);
-
-    // Validates and sanitizes sessionId: rejects inherited, non-string, prototype keys, traversal, control chars, oversized
-    const inheritedQuery = Object.create({ sessionId: 'sess-ok' }) as Record<string, string | undefined>;
-    expect(cockpit.handleStatusRequest({ method: 'GET', query: inheritedQuery }).status).toBe(400);
-
-    const invalidSessionPayloads: unknown[] = [
-      ['a', 'b'],
-      { nested: 'x' },
-      42,
-      null,
-      '__proto__',
-      'constructor',
-      'prototype',
-      '../evil',
-      'sess/../../etc',
-      'sess\x00null',
-      'sess\r\ninject',
-      'a'.repeat(129),
-    ];
-    for (const bad of invalidSessionPayloads) {
-      const res = cockpit.handleStatusRequest({
-        method: 'GET',
-        path: cockpit.endpoint,
-        query: { sessionId: bad as string },
+    for (const script of ['broken-dep.mjs', 'always-fail.mjs']) {
+      const res = await verifier.verify({
+        repoRoot,
+        oracleId: `O-MUT-BASE-${script}`,
+        kind: 'unit',
+        argv: [process.execPath, script],
+        timeoutTier: 'fast_30s',
+        lockedClosureHashes: {},
+        candidateTreeDigest: 'd-baseline-fail',
       });
-      expect(res.status).toBe(400);
-      expect(res.headers['cache-control']).toBe('no-store');
-      expect(res.headers['x-content-type-options']).toBe('nosniff');
-      expect(JSON.parse(res.body)).toEqual({ ok: false, error: 'INVALID_SESSION_ID' });
+      expect(res.ok).toBe(false);
+      expect(res.passedCount).toBe(0);
+      expect(res.failureCategory).toBe('ENV_INFRA');
+      expect(res.errorCode).toBe('INFRA_UNHEALTHY');
+      expect(res.summary).toContain('BASELINE_FAILED');
     }
-
-    // Normalizes undefined summary to null (active: false)
-    returnUndefined = true;
-    const undefRes = cockpit.handleStatusRequest({ method: 'GET', path: cockpit.endpoint, query: { sessionId: 'sess-ok' } });
-    expect(undefRes.status).toBe(200);
-    expect(JSON.parse(undefRes.body).active).toBe(false);
-    expect(JSON.parse(undefRes.body).summary).toBeNull();
-    returnUndefined = false;
-
-    // Catches throwing berrycode service without leaking error message, stack trace, or file paths
-    shouldThrow = true;
-    const errRes = cockpit.handleStatusRequest({ method: 'GET', path: cockpit.endpoint, query: { sessionId: 'sess-ok' } });
-    expect(errRes.status).toBe(500);
-    expect(errRes.headers['cache-control']).toBe('no-store');
-    expect(errRes.headers['x-content-type-options']).toBe('nosniff');
-    expect(errRes.body).not.toContain('SECRET_DB_PATH');
-    expect(errRes.body).not.toContain('/etc/shadow');
-    expect(errRes.body).not.toContain('Error:');
-    expect(JSON.parse(errRes.body)).toEqual({ ok: false, error: 'INTERNAL_ERROR' });
-
-    // getSidebarDrawer also degrades gracefully to IDLE on throwing service or invalid sessionId
-    const fallbackDrawer = cockpit.getSidebarDrawer('sess-ok');
-    expect(fallbackDrawer.visible).toBe(false);
-    expect(fallbackDrawer.badge).toBe('IDLE');
-    expect(cockpit.getSidebarDrawer('__proto__').visible).toBe(false);
-    expect(cockpit.getSidebarDrawer('../evil').visible).toBe(false);
-    shouldThrow = false;
-
-    // Cleanly unregisters route and effect on dispose
-    expect(routes.has(cockpit.endpoint)).toBe(true);
-    cockpit.dispose();
-    cockpit.dispose();
-    expect(routes.has(cockpit.endpoint)).toBe(false);
-    expect(effectUnregistered).toBe(1);
-    expect(cockpit.handleStatusRequest({ method: 'GET', query: { sessionId: 'sess-ok' } }).status).toBe(503);
   });
 });
 
 // ---------------------------------------------------------------------------
-// 3. dsh-berrycode-parallel security & concurrency stress tests (PAR-001 .. PAR-008)
+// 2. dsh-berrycode-parallel security & concurrency stress tests (PAR-001 .. PAR-008)
 // ---------------------------------------------------------------------------
 describe('dsh-berrycode-parallel security & stress', () => {
   it('PAR-003 & PAR-008: rejects traversal/control slot IDs and refuses integration when verify() returns non-true or throws', async () => {

@@ -29,6 +29,10 @@
     "./forensics": {
       "types": "./src/forensics.ts",
       "default": "./src/forensics.ts"
+    },
+    "./auth-token": {
+      "types": "./src/auth-token.ts",
+      "default": "./src/auth-token.ts"
     }
   },
   "dependencies": {

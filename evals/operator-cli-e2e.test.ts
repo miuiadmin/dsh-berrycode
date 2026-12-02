@@ -435,12 +435,12 @@ describe('Operator CLI Zero-Mock Subprocess E2E Workflow', () => {
         expect(checkDocsRes.stderr.trim()).toBe('');
         expect(checkDocsRes.stdout).toMatch(/检查\s+2\s+篇\s*\/\s*告警\s+0\s+条/);
 
-        // Run compiled CLI `selftest`: exits 0, PASS (12/12), temp repo git status --porcelain completely unchanged
+        // Run compiled CLI `selftest`: exits 0, PASS (17/17), temp repo git status --porcelain completely unchanged
         const gitStatusBeforeSelftest = gitSync(repoDir, ['status', '--porcelain']);
         const selftestRes = spawnCompiledCli(['selftest'], repoDir, dshHome);
         expect(selftestRes.status, selftestRes.stderr).toBe(0);
         expect(selftestRes.stderr).toBe('');
-        expect(selftestRes.stdout).toContain('PASS (12/12)');
+        expect(selftestRes.stdout).toContain('PASS (17/17)');
         expect(gitSync(repoDir, ['status', '--porcelain'])).toBe(gitStatusBeforeSelftest);
 
         // Zero in-repo .dsh state pollution throughout the entire workflow

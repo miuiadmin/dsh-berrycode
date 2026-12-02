@@ -2228,4 +2228,41 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     expect(oracles.find((o) => o.oracleId === 'O-LINE')?.argv).toEqual(['vitest', 'run', '--includeTaskLocation', 'tests/base.test.ts:2']);
     expect(oracles.find((o) => o.oracleId === 'O-COL')?.argv).toEqual(['vitest', 'run', '--includeTaskLocation', 'tests/base.test.ts:2:10']);
   });
+
+  it('W116: submit_unit keeps GUARD_BLOCKED on a pristine tree when host diff observation returns a Promise', async () => {
+    // The host-observed-diff doctrine lives in `scopedDiffObserved`, an async
+    // seam. If its `await` is dropped, the transition receives a truthy
+    // Promise instead of `false` and the pristine-tree gate disappears. This
+    // used to be caught only by evals/wave103-fsm-hardening.
+    const repoRoot = makeTempDir('berry-w116-host-diff-');
+    const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'W116']);
+    git(['config', 'user.email', 'w116@local']);
+    mkdirSync(join(repoRoot, 'tests'), { recursive: true });
+    // The unit's allowed-write target intentionally does not exist yet: a
+    // pre-existing stub would let the transition pass via hasUnitTargetStub and
+    // mask a dropped await.
+    writeFileSync(join(repoRoot, 'tests', 'feature.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.ok(true));\n");
+    git(['add', '-A']);
+    git(['commit', '-m', 'init']);
+
+    const h = setupHarness({ tier: 2, workspaceRoot: repoRoot, hooks: { runAnalyzers: false } });
+    const disposeVerifier = h.service.registerVerifier({ id: 'w116-pass', verify: async (input) => passReceipt(input.oracleId) });
+    try {
+      const lock = await h.call('berry_plan', {
+        action: 'lock_plan',
+        reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Feature' }],
+        units: [{ unitId: 'U-1', kind: 'task', seq: 1, title: 'Feature', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/feature.mjs'] }],
+        oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'tests/feature.test.mjs'], lockedTestPaths: ['tests/feature.test.mjs'] }],
+      });
+      expect(lock.isError).toBe(false);
+      expect((await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' })).isError).toBe(false);
+
+      // Zero writes at all: the host observes `false`, not a truthy Promise.
+      const pristine = parseBody(await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }));
+      expect(pristine).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+      expect(h.store.getActiveRun(repoRoot)?.state).toBe('EXECUTING');
+    } finally { disposeVerifier(); }
+  });
 });

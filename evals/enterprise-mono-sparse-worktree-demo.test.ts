@@ -14,7 +14,7 @@ const PKG_VERSION = (JSON.parse(readFileSync(resolve(REPO_ROOT, 'packages/dsh-ho
 
 const isDemoTempDir = (name: string): boolean => name.startsWith('dsh-berrycode-sparse-wt-demo-');
 
-describe('examples/run-enterprise-mono-sparse-worktree-demo.mjs Large-Project Demo #41 (4,000-File Enterprise Mega-Repo + Dual Sparse Linked git worktrees + 2x 160000 Submodules + All 4 Plugins + Unpacked v0.1.6 .tgz Interop)', () => {
+describe('examples/run-enterprise-mono-sparse-worktree-demo.mjs Large-Project Demo #41 (4,000-File Enterprise Mega-Repo + Dual Sparse Linked git worktrees + 2x 160000 Submodules + All 3 Plugins + Unpacked v0.1.6 .tgz Interop)', () => {
   it('runs all 4 live stages end-to-end across dual per-worktree sparse-checkout cones within 140s CI timeout with zero temp leakage', async () => {
     const beforeTmp = new Set(readdirSync(tmpdir()).filter(isDemoTempDir));
 
@@ -39,7 +39,7 @@ describe('examples/run-enterprise-mono-sparse-worktree-demo.mjs Large-Project De
 
     expect(status, `Demo stderr:\n${err}\nDemo stdout:\n${out}`).toBe(0);
     for (const marker of [
-      `Large-Project Demo #41: 4,000-File Enterprise Mega-Repo (Dual Linked git worktrees + Per-Worktree git sparse-checkout --cone + 2x 160000 Submodules + All 4 Plugins + Unpacked v${PKG_VERSION} .tgz Interop)`,
+      `Large-Project Demo #41: 4,000-File Enterprise Mega-Repo (Dual Linked git worktrees + Per-Worktree git sparse-checkout --cone + 2x 160000 Submodules + All 3 Plugins + Unpacked v${PKG_VERSION} .tgz Interop)`,
       '[Stage 1] 4,000-File Repo + Dual Linked Worktrees With Independent Per-Worktree git sparse-checkout --cone',
       'Scale verified : 4000 domain files (payments=600, risk=600, legacy=2800;',
       '+ 2x 160000 submodules (iso20022-spec, basel-rules)',
@@ -52,11 +52,11 @@ describe('examples/run-enterprise-mono-sparse-worktree-demo.mjs Large-Project De
       '| inConeTamper(both)=CAUGHT',
       'O(dirty) bench : median=',
       '| lockedRollback=PASS | diffGuardSecret=CAUGHT',
-      `[Stage 2] Unpacked Standalone dsh-berrycode-${PKG_VERSION}.tgz + berrycode-cli-${PKG_VERSION}.tgz + All 4 Plugins Concurrently Across Both Sparse Worktrees`,
+      `[Stage 2] Unpacked Standalone dsh-berrycode-${PKG_VERSION}.tgz + berrycode-cli-${PKG_VERSION}.tgz + All 3 Plugins Concurrently Across Both Sparse Worktrees`,
       `Release unpack : dsh-berrycode-${PKG_VERSION}.tgz + berrycode-cli-${PKG_VERSION}.tgz (v${PKG_VERSION}) | SHA256=OK | node_modules=0 | symlinks=0 | runtimeDeps=0`,
       'Shared state.db: repoHash=',
       '| dualSparseIdentical=true | falseTamperCount=0 | debtIsolated=true (debt-pay-iso-cutover vs debt-risk-basel-floor)',
-      `All 4 plugins  : dsh-berrycode(v${PKG_VERSION} .tgz) + cockpit(GET=200/POST=405/400, proxy=[getActiveRunSummary]) + parallel(dual sparse slots integrated:`,
+      `All 3 plugins  : dsh-berrycode(v${PKG_VERSION} .tgz) + parallel(dual sparse slots integrated:`,
       '+ mutator',
       'Chained Rung-5 : weak=CAUGHT(>= -> >, 1 receipt) -> amend+pin -> PASS | v8DiffCoverage=100% |',
       'Rung 5 fast_30s mutator: killed 1/1 mutants (0 survived)',
@@ -73,7 +73,7 @@ describe('examples/run-enterprise-mono-sparse-worktree-demo.mjs Large-Project De
       'Purity audit   : worktreePruned=true (remaining=1, .git/worktrees=0) | mainHEAD=UNTOUCHED | originHEAD=UNTOUCHED | 2x160000=INTACT | sqliteInRepo=0 | exposedBugs=',
       'Summary        : PASS in ',
       '4000 files (600 pay + 600 risk + 2800 legacy) + 2x 160000 submodules + 2 sparse linked worktrees',
-      `unpacked v${PKG_VERSION} .tgz + 4/4 plugins | Go+Python+TS(100% V8 Rung-5) | Curia 0 warnings | zero repo pollution`,
+      `unpacked v${PKG_VERSION} .tgz + 3/3 plugins | Go+Python+TS(100% V8 Rung-5) | Curia 0 warnings | zero repo pollution`,
     ]) {
       expect(out).toContain(marker);
     }

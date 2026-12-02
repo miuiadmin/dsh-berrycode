@@ -57,117 +57,170 @@ function pauseJustified(snapshot: RunSnapshot, reason: PauseReason): string | nu
 
 /** W103：写型后台任务与未决防火墙回滚对「推进到验证」和「关单」同权。 */
 function writerGate(snapshot: RunSnapshot): TransitionResult | null {
-  if (snapshot.backgroundWriters > 0) return reject('BACKGROUND_JOB_ACTIVE', `存在 ${snapshot.backgroundWriters} 个在途写型后台任务`); return snapshot.pendingFirewallRollbacks > 0 ? reject('FIREWALL_BLOCKED', '存在未决防火墙违规回滚') : null;
+  if (snapshot.backgroundWriters > 0) {
+    return reject('BACKGROUND_JOB_ACTIVE', `存在 ${snapshot.backgroundWriters} 个在途写型后台任务`);
+  }
+  return snapshot.pendingFirewallRollbacks > 0
+    ? reject('FIREWALL_BLOCKED', '存在未决防火墙违规回滚')
+    : null;
+}
+
+function guardPause(
+  snapshot: RunSnapshot,
+  event: RunEvent,
+  from: RunState,
+  reason: PauseReason,
+): TransitionResult {
+  const unjust = pauseJustified(snapshot, reason);
+  return unjust ? reject('GUARD_BLOCKED', unjust) : accept(event, from, 'PAUSED', null);
+}
+
+function guardAmendOrRefine(
+  snapshot: RunSnapshot,
+  event: Extract<RunEvent, { readonly type: 'amend_or_refine' }>,
+): TransitionResult {
+  if (event.mode === 'amend') {
+    if (!snapshot.humanAmendAuthorized) {
+      return reject('GUARD_BLOCKED', 'amend 缺少人类独占令牌 pendingHumanAmendToken');
+    }
+    return accept(event, 'EXECUTING', 'SCOPING', null);
+  }
+  const nextSketch = snapshot.units.some(
+    (unit) => unit.kind === 'slice' && unit.isSketch && unit.status !== 'retired' && unit.status !== 'done',
+  );
+  if (!nextSketch) return reject('GUARD_BLOCKED', '无可细化的 sketch Slice，refine 不成立');
+  return accept(event, 'EXECUTING', 'SCOPING', null);
+}
+
+function guardUnitReady(snapshot: RunSnapshot, event: RunEvent): TransitionResult {
+  if (snapshot.activeUnitId === null) return reject('GUARD_BLOCKED', '无 active_unit_id');
+  const active = snapshot.units.find((unit) => unit.unitId === snapshot.activeUnitId);
+  if (!active || active.status !== 'in_progress') {
+    return reject('GUARD_BLOCKED', '活跃单元不存在、已退役或不是 in_progress');
+  }
+  if (!snapshot.activeUnitHasDiff) return reject('GUARD_BLOCKED', '当前单元无可验证 diff 或目标产物');
+  const blocked = writerGate(snapshot);
+  if (blocked) return blocked;
+  return accept(event, 'EXECUTING', 'VERIFYING', null);
+}
+
+function guardRetryOrAdvance(
+  snapshot: RunSnapshot,
+  event: Extract<RunEvent, { readonly type: 'retry_or_advance' }>,
+): TransitionResult {
+  const active = snapshot.units.find((unit) => unit.unitId === snapshot.activeUnitId);
+  if (event.mode === 'advance') {
+    if (snapshot.activeUnitId !== null && active?.status !== 'done') {
+      return reject('GUARD_BLOCKED', '当前活跃单元不存在或未完成，advance 不成立');
+    }
+    const hasNext = snapshot.units.some((unit) => unit.status === 'pending');
+    if (!hasNext) return reject('GUARD_BLOCKED', '无下一待办单元，advance 不成立');
+    return accept(event, 'VERIFYING', 'EXECUTING', null);
+  }
+  if (!active) return reject('GUARD_BLOCKED', 'retry 需要活跃单元');
+  if (active.retryRung >= 3) {
+    return reject('GUARD_BLOCKED', 'retry_rung 已达 3，应走 breaker_or_redline 熔断');
+  }
+  return accept(event, 'VERIFYING', 'EXECUTING', null);
+}
+
+function guardRefineNextSlice(snapshot: RunSnapshot, event: RunEvent): TransitionResult {
+  if (snapshot.lastAssessVerdict !== 'REFINE_NEXT_SLICE') {
+    return reject('GUARD_BLOCKED', '评估结论不是 REFINE_NEXT_SLICE');
+  }
+  const slice = currentSlice(snapshot);
+  if (!slice || !slice.isSketch) {
+    return reject('GUARD_BLOCKED', '下一 Slice 不是 sketch，无需细化');
+  }
+  return accept(event, 'VERIFYING', 'SCOPING', null);
+}
+
+function checkUltracodeCloseout(snapshot: RunSnapshot): TransitionResult | null {
+  if (snapshot.tier < 3) return null;
+  if (!snapshot.ultracodeClarified) {
+    return reject('ULTRACODE_ASSESSMENT_REQUIRED', 'T3 未完成一次性澄清');
+  }
+  if (snapshot.lastAssessEpoch === null || snapshot.lastAssessEpoch < snapshot.workspaceTreeEpoch) {
+    return reject('ULTRACODE_ASSESSMENT_REQUIRED', '评估回执早于当前工作树代次');
+  }
+  if (snapshot.lastAssessVerdict !== 'READY_FOR_100PCT_CLOSEOUT') {
+    return reject(
+      'ULTRACODE_ASSESSMENT_REQUIRED',
+      `最近评估结论为 ${snapshot.lastAssessVerdict ?? 'null'}`,
+    );
+  }
+  if (!snapshot.invariantEvidence.attestationOk) {
+    return reject('SHELL_WORKFLOW_REJECTED', '四重物理证明未全绿');
+  }
+  return null;
+}
+
+function guardAllInvariantsClosed(snapshot: RunSnapshot, event: RunEvent): TransitionResult {
+  const blocked = writerGate(snapshot);
+  if (blocked) return blocked;
+  const invariants = computeInvariants(snapshot);
+  if (!invariants.allClosed) {
+    const debts: string[] = [];
+    if (!invariants.i1RequirementToProof) {
+      debts.push(`I1 未覆盖：${invariants.uncoveredReqIds.join(', ') || 'pendingAmendments > 0'}`);
+    }
+    if (!invariants.i2NoDrift) debts.push('I2 控制面未通过');
+    if (!invariants.i3NoSlop) debts.push('I3 反屎山未通过');
+    if (!invariants.i4Architecture) debts.push('I4 架构健康未通过');
+    if (!invariants.i5Sustainability) debts.push('I5 可持续性未通过');
+    return reject('GUARD_BLOCKED', `五大不变量未闭合：${debts.join('; ')}`);
+  }
+  const t3Rejection = checkUltracodeCloseout(snapshot);
+  if (t3Rejection) return t3Rejection;
+  return accept(event, 'VERIFYING', 'IDLE', 'completed');
+}
+
+function guardStartRun(snapshot: RunSnapshot, event: RunEvent): TransitionResult {
+  if (snapshot.tier !== 2 && snapshot.tier !== 3) {
+    return reject('INVALID_TRANSITION', 'start_run 仅接受 T2 或 T3');
+  }
+  return accept(event, 'IDLE', 'SCOPING', null);
+}
+
+function guardCancel(snapshot: RunSnapshot, event: RunEvent): TransitionResult {
+  if (!snapshot.cleanWorkspace) {
+    return reject('GUARD_BLOCKED', '存在未回滚脏变更，先回滚再 cancel');
+  }
+  return accept(event, 'SCOPING', 'IDLE', 'cancelled');
+}
+
+function guardPlanLocked(snapshot: RunSnapshot, event: RunEvent): TransitionResult {
+  const gaps = lockPlanGaps(snapshot);
+  if (gaps.length > 0) {
+    return reject('GUARD_BLOCKED', gaps.map((gap) => `${gap.code}: ${gap.detail}`).join('; '));
+  }
+  return accept(event, 'SCOPING', 'EXECUTING', null);
 }
 
 function transitionGuarded(snapshot: RunSnapshot, event: RunEvent): TransitionResult {
-  // 三条暂停边共用同一前置判据（宿主自报原因须被确定性证据支持）与同一落地动作，只差源状态。
-  const pauseTo = (from: RunState, reason: PauseReason): TransitionResult => { const unjust = pauseJustified(snapshot, reason); return unjust ? reject('GUARD_BLOCKED', unjust) : accept(event, from, 'PAUSED', null); };
   switch (event.type) {
-    case 'start_run': {
-      if (snapshot.tier !== 2 && snapshot.tier !== 3) {
-        return reject('INVALID_TRANSITION', 'start_run 仅接受 T2 或 T3');
-      }
-      return accept(event, 'IDLE', 'SCOPING', null);
-    }
-    case 'cancel': {
-      if (!snapshot.cleanWorkspace) {
-        return reject('GUARD_BLOCKED', '存在未回滚脏变更，先回滚再 cancel');
-      }
-      return accept(event, 'SCOPING', 'IDLE', 'cancelled');
-    }
-    case 'pause_scoping': return pauseTo('SCOPING', event.reason);
-    case 'plan_locked': {
-      const gaps = lockPlanGaps(snapshot);
-      if (gaps.length > 0) {
-        return reject('GUARD_BLOCKED', gaps.map((gap) => `${gap.code}: ${gap.detail}`).join('; '));
-      }
-      return accept(event, 'SCOPING', 'EXECUTING', null);
-    }
-    case 'amend_or_refine': {
-      if (event.mode === 'amend') {
-        if (!snapshot.humanAmendAuthorized) {
-          return reject('GUARD_BLOCKED', 'amend 缺少人类独占令牌 pendingHumanAmendToken');
-        }
-        return accept(event, 'EXECUTING', 'SCOPING', null);
-      }
-      const nextSketch = snapshot.units.some(
-        (unit) => unit.kind === 'slice' && unit.isSketch && unit.status !== 'retired' && unit.status !== 'done',
-      );
-      if (!nextSketch) return reject('GUARD_BLOCKED', '无可细化的 sketch Slice，refine 不成立');
-      return accept(event, 'EXECUTING', 'SCOPING', null);
-    }
-    case 'unit_ready': {
-      if (snapshot.activeUnitId === null) return reject('GUARD_BLOCKED', '无 active_unit_id');
-      const active = snapshot.units.find((unit) => unit.unitId === snapshot.activeUnitId);
-      if (!active || active.status !== 'in_progress') return reject('GUARD_BLOCKED', '活跃单元不存在、已退役或不是 in_progress');
-      if (!snapshot.activeUnitHasDiff) return reject('GUARD_BLOCKED', '当前单元无可验证 diff 或目标产物');
-      const blocked = writerGate(snapshot);
-      if (blocked) return blocked;
-      return accept(event, 'EXECUTING', 'VERIFYING', null);
-    }
-    case 'pause_or_stop': return pauseTo('EXECUTING', event.reason);
-    case 'retry_or_advance': {
-      const active = snapshot.units.find((unit) => unit.unitId === snapshot.activeUnitId);
-      if (event.mode === 'advance') {
-        if (snapshot.activeUnitId !== null && active?.status !== 'done') {
-          return reject('GUARD_BLOCKED', '当前活跃单元不存在或未完成，advance 不成立');
-        }
-        const hasNext = snapshot.units.some((unit) => unit.status === 'pending');
-        if (!hasNext) return reject('GUARD_BLOCKED', '无下一待办单元，advance 不成立');
-        return accept(event, 'VERIFYING', 'EXECUTING', null);
-      }
-      if (!active) return reject('GUARD_BLOCKED', 'retry 需要活跃单元');
-      if (active.retryRung >= 3) {
-        return reject('GUARD_BLOCKED', 'retry_rung 已达 3，应走 breaker_or_redline 熔断');
-      }
-      return accept(event, 'VERIFYING', 'EXECUTING', null);
-    }
-    case 'refine_next_slice': {
-      if (snapshot.lastAssessVerdict !== 'REFINE_NEXT_SLICE') {
-        return reject('GUARD_BLOCKED', '评估结论不是 REFINE_NEXT_SLICE');
-      }
-      const slice = currentSlice(snapshot);
-      if (!slice || !slice.isSketch) {
-        return reject('GUARD_BLOCKED', '下一 Slice 不是 sketch，无需细化');
-      }
-      return accept(event, 'VERIFYING', 'SCOPING', null);
-    }
-    case 'breaker_or_redline': return pauseTo('VERIFYING', event.reason);
-    case 'all_invariants_closed': {
-      const blocked = writerGate(snapshot);
-      if (blocked) return blocked;
-      const invariants = computeInvariants(snapshot);
-      if (!invariants.allClosed) {
-        const debts: string[] = [];
-        if (!invariants.i1RequirementToProof) {
-          debts.push(`I1 未覆盖：${invariants.uncoveredReqIds.join(', ') || 'pendingAmendments > 0'}`);
-        }
-        if (!invariants.i2NoDrift) debts.push('I2 控制面未通过');
-        if (!invariants.i3NoSlop) debts.push('I3 反屎山未通过');
-        if (!invariants.i4Architecture) debts.push('I4 架构健康未通过');
-        if (!invariants.i5Sustainability) debts.push('I5 可持续性未通过');
-        return reject('GUARD_BLOCKED', `五大不变量未闭合：${debts.join('; ')}`);
-      }
-      if (snapshot.tier >= 3) {
-        if (!snapshot.ultracodeClarified) {
-          return reject('ULTRACODE_ASSESSMENT_REQUIRED', 'T3 未完成一次性澄清');
-        }
-        if (snapshot.lastAssessEpoch === null || snapshot.lastAssessEpoch < snapshot.workspaceTreeEpoch) {
-          return reject('ULTRACODE_ASSESSMENT_REQUIRED', '评估回执早于当前工作树代次');
-        }
-        if (snapshot.lastAssessVerdict !== 'READY_FOR_100PCT_CLOSEOUT') {
-          return reject(
-            'ULTRACODE_ASSESSMENT_REQUIRED',
-            `最近评估结论为 ${snapshot.lastAssessVerdict ?? 'null'}`,
-          );
-        }
-        if (!snapshot.invariantEvidence.attestationOk) {
-          return reject('SHELL_WORKFLOW_REJECTED', '四重物理证明未全绿');
-        }
-      }
-      return accept(event, 'VERIFYING', 'IDLE', 'completed');
-    }
+    case 'start_run':
+      return guardStartRun(snapshot, event);
+    case 'cancel':
+      return guardCancel(snapshot, event);
+    case 'pause_scoping':
+      return guardPause(snapshot, event, 'SCOPING', event.reason);
+    case 'plan_locked':
+      return guardPlanLocked(snapshot, event);
+    case 'amend_or_refine':
+      return guardAmendOrRefine(snapshot, event);
+    case 'unit_ready':
+      return guardUnitReady(snapshot, event);
+    case 'pause_or_stop':
+      return guardPause(snapshot, event, 'EXECUTING', event.reason);
+    case 'retry_or_advance':
+      return guardRetryOrAdvance(snapshot, event);
+    case 'refine_next_slice':
+      return guardRefineNextSlice(snapshot, event);
+    case 'breaker_or_redline':
+      return guardPause(snapshot, event, 'VERIFYING', event.reason);
+    case 'all_invariants_closed':
+      return guardAllInvariantsClosed(snapshot, event);
     case 'resume_exec':
       return accept(event, 'PAUSED', 'EXECUTING', null);
     case 'resume_replan':

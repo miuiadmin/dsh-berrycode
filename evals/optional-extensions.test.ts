@@ -3,10 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import * as cockpitPlugin from '../extensions/dsh-berrycode-cockpit/src/index.js';
 import * as mutatorPlugin from '../extensions/dsh-berrycode-mutator/src/index.js';
 import * as parallelPlugin from '../extensions/dsh-berrycode-parallel/src/index.js';
-import type { BerrycodeService } from '../packages/core/src/ports.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../packages/dsh-host/src/service.js';
 import { SqliteStateStore } from '../packages/engines/src/sqlite-store.js';
 
@@ -183,67 +181,6 @@ describe('official optional extensions (outside 7,200 LOC core budget)', () => {
     expect(service.getVerifiers()).toEqual([]);
   });
 
-  it('dsh-berrycode-cockpit serves read-only /api/berrycode.v1/status consuming ONLY getActiveRunSummary', () => {
-    expect(cockpitPlugin.name).toBe('dsh-berrycode-cockpit');
-    expect(cockpitPlugin.inject).toEqual(['berrycode']);
-
-    const repoRoot = makeTempDir('berry-ext-cockpit-');
-    const { service } = createHostHarness(repoRoot);
-
-    // Narrow proxy proves cockpit consumes ONLY getActiveRunSummary(sessionId)
-    const readOnlyBerrycode: BerrycodeService = {
-      getActiveRunSummary: (sid) => service.getActiveRunSummary(sid),
-      registerGuard: () => { throw new Error('cockpit must not call registerGuard'); },
-      registerVerifier: () => { throw new Error('cockpit must not call registerVerifier'); },
-      registerAnalyzer: () => { throw new Error('cockpit must not call registerAnalyzer'); },
-      registerWorkspaceSlot: () => { throw new Error('cockpit must not call registerWorkspaceSlot'); },
-    };
-
-    const routes = new Map<string, cockpitPlugin.CockpitRouteHandler>();
-    const cockpit = cockpitPlugin.apply(
-      { berrycode: readOnlyBerrycode },
-      {
-        registerRoute: (path, handler) => {
-          routes.set(path, handler);
-          return () => routes.delete(path);
-        },
-      },
-    );
-
-    expect(cockpit.endpoint).toBe('/api/berrycode.v1/status');
-    expect(routes.has('/api/berrycode.v1/status')).toBe(true);
-
-    const res = cockpit.handleStatusRequest({ method: 'GET', path: cockpit.endpoint, query: { sessionId: 'sess-ext' } });
-    expect(res.status).toBe(200);
-    expect(res.headers['content-type']).toContain('application/json');
-    const body = JSON.parse(res.body) as {
-      ok: boolean;
-      apiVersion: string;
-      readOnly: boolean;
-      active: boolean;
-      summary: { runId: string; provenReqs: number; totalReqs: number; state: string };
-      drawer: cockpitPlugin.SidebarDrawerPayload;
-    };
-    expect(body.ok).toBe(true);
-    expect(body.apiVersion).toBe('berrycode.v1');
-    expect(body.readOnly).toBe(true);
-    expect(body.active).toBe(true);
-    expect(body.summary.runId).toBe('run-ext');
-    expect(body.summary.provenReqs).toBe(1);
-    expect(body.summary.totalReqs).toBe(2);
-    expect(body.drawer.visible).toBe(true);
-    expect(body.drawer.progress.percent).toBe(50);
-
-    // Enforces read-only method, missing sessionId, and idle sessions
-    expect(cockpit.handleStatusRequest({ method: 'POST', query: { sessionId: 'sess-ext' } }).status).toBe(405);
-    expect(cockpit.handleStatusRequest({ method: 'GET', query: {} }).status).toBe(400);
-    expect(cockpit.getSidebarDrawer('unknown-session').visible).toBe(false);
-
-    cockpit.dispose();
-    expect(routes.has('/api/berrycode.v1/status')).toBe(false);
-    expect(cockpit.handleStatusRequest({ method: 'GET', query: { sessionId: 'sess-ext' } }).status).toBe(503);
-  });
-
   it('dsh-berrycode-parallel acquires isolated worktree slot, enforces verify() before integration, and releases cleanly', async () => {
     expect(parallelPlugin.name).toBe('dsh-berrycode-parallel');
     expect(parallelPlugin.inject).toEqual(['berrycode']);
@@ -292,25 +229,21 @@ describe('official optional extensions (outside 7,200 LOC core budget)', () => {
     expect(service.getWorkspaceSlot()).toBeNull();
   });
 
-  it('mounts all 3 optional extensions concurrently on one BerrycodeServiceImpl and cleans up all disposers', () => {
+  it('mounts both optional extensions concurrently on one BerrycodeServiceImpl and cleans up all disposers', () => {
     const repoRoot = makeTempDir('berry-ext-all-');
     const { service, ctx } = createHostHarness(repoRoot);
 
     const disposeMutator = mutatorPlugin.apply(ctx);
-    const cockpit = cockpitPlugin.apply(ctx);
     const disposeParallel = parallelPlugin.apply(ctx, { repoRoot });
 
     expect(service.getVerifiers().map((v) => v.id)).toEqual(['dsh-berrycode-mutator']);
     expect(service.getWorkspaceSlot()).not.toBeNull();
-    expect(cockpit.getSidebarDrawer('sess-ext').visible).toBe(true);
 
     disposeMutator();
-    cockpit.dispose();
     disposeParallel();
 
     expect(service.getVerifiers()).toEqual([]);
     expect(service.getWorkspaceSlot()).toBeNull();
-    expect(cockpit.getSidebarDrawer('sess-ext').visible).toBe(false);
   });
 
   it('dsh-berrycode-mutator enforces strict repo containment and cleans up temp sandbox on failure', async () => {
@@ -399,19 +332,5 @@ describe('official optional extensions (outside 7,200 LOC core budget)', () => {
     const badPort = parallelPlugin.createParallelWorkspaceSlot({ repoRoot: join(outer, 'nonexistent'), baseDir: badBase });
     await expect(badPort.acquireSlot('run-err', 'U-err')).rejects.toThrow();
     expect(readdirSync(badBase)).toEqual([]);
-  });
-
-  it('dsh-berrycode-cockpit rejects mismatched path, clamps percent, and strips control chars in badge', () => {
-    const repoRoot = makeTempDir('berry-ext-cockpit-edge-');
-    const { service } = createHostHarness(repoRoot);
-    const cockpit = cockpitPlugin.apply({ berrycode: service });
-    expect(cockpit.handleStatusRequest({ method: 'GET', path: '/api/other', query: { sessionId: 'sess-ext' } }).status).toBe(404);
-    const drawer = cockpitPlugin.buildSidebarDrawer('sess-ext', {
-      runId: 'r1', tier: 2, state: 'PAUSED', outcome: null, objectiveRevision: 1, workspaceTreeEpoch: 1,
-      activeUnitId: 'U1', provenReqs: 5, totalReqs: 3, staleOracles: 0, pauseReason: 'BAD\nREASON\x00',
-    });
-    expect(drawer.progress.percent).toBe(100);
-    expect(drawer.badge).toBe('T2 · PAUSED (BAD REASON)');
-    cockpit.dispose();
   });
 });

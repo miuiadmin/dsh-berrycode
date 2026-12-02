@@ -103,7 +103,7 @@ function closeVerdict(snapshot: RunSnapshot): string {
 
 describe('Wave 103 FSM hardening', () => {
   it('AUD-01: submit_unit on a pristine git tree is GUARD_BLOCKED; a real scoped diff is required', async () => {
-    const { root, head } = initRepo('wave103-aud01-', { 'tests/feature.test.mjs': "import test from 'node:test';\ntest('ok', () => {});\n" });
+    const { root, head } = initRepo('wave103-aud01-', { 'tests/feature.test.mjs': "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert.ok(true); });\n" });
     const h = host(root);
     h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
     const lock = await h.body('berry_plan', {

@@ -7,4 +7,6 @@ export * from './fsm.js';
 export * from './classifier.js';
 export * from './model-router.js';
 export * from './firewall.js';
+export * from './shell-firewall.js';
+export * from './state-policy.js';
 export type * from './ports.js';

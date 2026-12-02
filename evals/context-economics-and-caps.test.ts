@@ -725,6 +725,7 @@ describe('Suite 2: KV-Cache Prefix Stability Invariant', () => {
 
     // 6. EXECUTING -> VERIFYING (second cycle)
     expect((await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'U2' }, execCtx)).isError).toBe(false);
+    writeFileSync(join(repoRoot, 'src/feature.ts'), 'export const feature = () => "v2";\n', 'utf8');
     const sub2 = await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'U2', changedPaths: ['src/feature.ts'] }, execCtx);
     expect(sub2.isError).toBe(false);
     recordStateCheckpoint('VERIFYING');

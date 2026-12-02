@@ -38,24 +38,40 @@ function utf8Length(text: string): number {
   let bytes = 0;
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) { bytes += 4; i += 1; }
-    else bytes += 3;
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      i + 1 < text.length &&
+      text.charCodeAt(i + 1) >= 0xdc00 &&
+      text.charCodeAt(i + 1) <= 0xdfff
+    ) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
   }
   return bytes;
 }
 
-export function capsuleBytes(text: string): number { return utf8Length(text); }
+export function capsuleBytes(text: string): number {
+  return utf8Length(text);
+}
 
 /** 按 UTF-8 字节上限截断，不切开代理对。 */
 export function truncateUtf8(text: string, maxBytes: number): string {
   if (utf8Length(text) <= maxBytes) return text;
-  let bytes = 0, out = '';
+  let bytes = 0;
+  let out = '';
   for (const char of text) {
     const size = utf8Length(char);
     if (bytes + size > maxBytes) break;
-    bytes += size; out += char;
+    bytes += size;
+    out += char;
   }
   return out;
 }

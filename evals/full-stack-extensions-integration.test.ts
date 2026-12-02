@@ -1,13 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { harnessBudget } from '../examples/perf-budget.mjs';
-import * as cockpitPlugin from '../extensions/dsh-berrycode-cockpit/src/index.js';
 import * as mutatorPlugin from '../extensions/dsh-berrycode-mutator/src/index.js';
 import * as parallelPlugin from '../extensions/dsh-berrycode-parallel/src/index.js';
 import type {
@@ -115,24 +112,10 @@ function parseToolJson(res: LiveToolResult): Record<string, unknown> {
   return JSON.parse(res.content) as Record<string, unknown>;
 }
 
-function buildRawQueryObject(searchParams: URLSearchParams): Record<string, string> {
-  const query: Record<string, string> = {};
-  for (const [key, value] of searchParams.entries()) {
-    Object.defineProperty(query, key, {
-      value,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
-  }
-  return query;
-}
-
 async function createLiveCordisHost() {
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const toolsMap = new Map<string, { readonly def: LiveToolDef; readonly when?: (agent?: LiveAgent) => boolean }>();
   const commandsMap = new Map<string, LiveCommandDef>();
-  const routes = new Map<string, cockpitPlugin.CockpitRouteHandler>();
   const guards: Array<(exec: Record<string, unknown>) => { reason?: string; info?: unknown } | undefined> = [];
   const scopeDisposers: Array<() => void> = [];
   let tokenSeq = 0;
@@ -140,39 +123,6 @@ async function createLiveCordisHost() {
   let workflowHandler: (opts: WorkflowStartOpts) => Promise<WorkflowRunHandle> | WorkflowRunHandle = () => {
     throw new Error('Unexpected workflowEngine.start() invocation');
   };
-
-  const server: Server = createServer((req, res) => {
-    const rawUrl = req.url ?? '/';
-    const parsed = new URL(rawUrl, 'http://127.0.0.1');
-    const handler = routes.get(parsed.pathname);
-    if (!handler) {
-      res.writeHead(404, {
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff',
-      });
-      res.end(JSON.stringify({ ok: false, error: 'ROUTE_NOT_FOUND' }));
-      return;
-    }
-    const reply = handler({
-      method: req.method ?? 'GET',
-      path: parsed.pathname,
-      query: buildRawQueryObject(parsed.searchParams),
-    });
-    res.writeHead(reply.status, reply.headers);
-    res.end(reply.body);
-  });
-
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', rejectListen);
-      resolveListen();
-    });
-  });
-
-  const addr = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   const services: Record<string, unknown> = {
     agents: {
@@ -198,14 +148,6 @@ async function createLiveCordisHost() {
     sessionProjections: {
       register: () => () => {},
       appendPluginRecord: () => {},
-    },
-    http: {
-      get: (path: string, handler: cockpitPlugin.CockpitRouteHandler) => {
-        routes.set(path, handler);
-        return () => {
-          if (routes.get(path) === handler) routes.delete(path);
-        };
-      },
     },
     commands: {
       register: (def: LiveCommandDef) => {
@@ -353,8 +295,6 @@ async function createLiveCordisHost() {
   }
 
   return {
-    baseUrl,
-    routes,
     services,
     mountPlugin,
     setWorkflowHandler: (fn: (opts: WorkflowStartOpts) => Promise<WorkflowRunHandle> | WorkflowRunHandle) => {
@@ -393,7 +333,6 @@ async function createLiveCordisHost() {
       while (scopeDisposers.length > 0) {
         scopeDisposers.pop()?.();
       }
-      await new Promise<void>((done) => server.close(() => done()));
     },
   };
 }
@@ -405,7 +344,7 @@ async function createLiveCordisHost() {
 // suite's "ONE live Cordis host" contract. The genuine defect (a test that performed
 // global setup) is fixed by hoisting that setup into `beforeAll` below, so every
 // stage can also be run on its own (e.g. `-t 'Test 2'`).
-describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + cockpit + parallel on ONE live Cordis host)', { shuffle: false }, () => {
+describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + parallel on ONE live Cordis host)', { shuffle: false }, () => {
   const sessionId = 'sess-fullstack-e2e';
 
   let tmpRoot = '';
@@ -417,7 +356,6 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
   let service: BuiltBerrycodeService | undefined;
   let runtimeState: ReturnType<BuiltHostBundleModule['acquireRetainedState']>['state'] | undefined;
   let disposeMutator: (() => void) | undefined;
-  let cockpitHandle: cockpitPlugin.CockpitHandle | undefined;
   let disposeParallel: (() => void) | undefined;
   let runId = '';
   let leadAgent: LiveAgent;
@@ -429,7 +367,6 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
   afterAll(async () => {
     try {
       disposeMutator?.();
-      cockpitHandle?.dispose();
       disposeParallel?.();
     } finally {
       await host?.dispose();
@@ -453,10 +390,8 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
   // captured rather than asserted inline because later stages mutate the run.
   let startReply = '';
   let visibleToolsAtStart: string[] = [];
-  let t1Status:
-    | { status: number; headers: Record<string, string>; json: Record<string, unknown> }
-    | undefined;
-  let t1Wiring: { verifierIds: string[]; cockpitRoute: boolean; slotPresent: boolean } | undefined;
+  let t1Summary: ReturnType<BerrycodeService['getActiveRunSummary']> = null;
+  let t1Wiring: { verifierIds: string[]; slotPresent: boolean } | undefined;
   let t1Store:
     | { defined: boolean; underDshHome: boolean; outsideRepo: boolean; repoDshAbsent: boolean }
     | undefined;
@@ -495,20 +430,18 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
       `${pathToFileURL(BUILT_HOST_BUNDLE).href}?fullstack-ext=${Date.now()}`
     )) as BuiltHostBundleModule;
 
-    // Boot ONE live Cordis host and mount dsh-berrycode + all 3 optional extensions simultaneously
+    // Boot ONE live Cordis host and mount dsh-berrycode + both optional extensions simultaneously
     host = await createLiveCordisHost();
     service = host.mountPlugin(hostMod, { dshHome }).result;
     runtimeState = hostMod.acquireRetainedState(hostMod.name).state;
 
     disposeMutator = host.mountPlugin(mutatorPlugin, {}).result;
-    cockpitHandle = host.mountPlugin(cockpitPlugin, {}).result;
     disposeParallel = host.mountPlugin(parallelPlugin, { repoRoot, baseDir: slotsBaseDir }).result;
 
     // Snapshot the live wiring at boot time; Test 1 asserts it. Captured here so the
     // assertion keeps its meaning even though Test 4 later unloads the extensions.
     t1Wiring = {
       verifierIds: service.getVerifiers().map((v) => v.id),
-      cockpitRoute: host.routes.has(cockpitPlugin.COCKPIT_STATUS_ROUTE),
       slotPresent: service.getWorkspaceSlot() !== null,
     };
 
@@ -528,37 +461,25 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
       repoDshAbsent: !existsSync(join(repoRoot, '.dsh')),
     };
 
-    // 1) GET /api/berrycode.v1/status?sessionId=... -> 200, active: true, state: "SCOPING", security headers
-    const statusRes = await fetch(
-      `${host.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
-    );
-    const statusJson = (await statusRes.json()) as Record<string, unknown>;
-    t1Status = {
-      status: statusRes.status,
-      headers: Object.fromEntries(statusRes.headers) as Record<string, string>,
-      json: statusJson,
-    };
-    runId = String((statusJson.summary as { runId?: string } | null | undefined)?.runId ?? '');
+    t1Summary = service.getActiveRunSummary(sessionId);
+    runId = String(t1Summary?.runId ?? '');
   }, Math.round(harnessBudget(30_000)));
 
-  it('Test 1 — Live 4-Plugin Boot & cockpit Real-Time HTTP Telemetry', async () => {
+  it('Test 1 — Live 3-Plugin Boot & BerrycodeService Run Summary Telemetry', async () => {
     expect(hostMod!.name).toBe('dsh-berrycode');
     expect(hostMod!.inject).toEqual(['agents', 'tools']);
     expect(hostMod!.provide).toEqual(['berrycode']);
 
-    // Verify all 3 optional extensions declare Cordis inject = ['berrycode']
+    // Verify both optional extensions declare Cordis inject = ['berrycode']
     expect(mutatorPlugin.name).toBe('dsh-berrycode-mutator');
     expect(mutatorPlugin.inject).toEqual(['berrycode']);
-    expect(cockpitPlugin.name).toBe('dsh-berrycode-cockpit');
-    expect(cockpitPlugin.inject).toEqual(['berrycode']);
     expect(parallelPlugin.name).toBe('dsh-berrycode-parallel');
     expect(parallelPlugin.inject).toEqual(['berrycode']);
 
     expect(host!.services.berrycode).toBe(service);
 
-    // Confirm all 3 optional extensions are simultaneously wired onto the live service
+    // Confirm both optional extensions are simultaneously wired onto the live service
     expect(t1Wiring!.verifierIds).toEqual(['dsh-berrycode-mutator']);
-    expect(t1Wiring!.cockpitRoute).toBe(true);
     expect(t1Wiring!.slotPresent).toBe(true);
 
     // The built /berry ultracode command really started a T3 run in SCOPING
@@ -569,51 +490,10 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
     // Store lives outside the repo, under $DSH_HOME
     expect(t1Store).toEqual({ defined: true, underDshHome: true, outsideRepo: true, repoDshAbsent: true });
 
-    expect(t1Status!.status).toBe(200);
-    expect(t1Status!.headers['cache-control']).toBe('no-store');
-    expect(t1Status!.headers['x-content-type-options']).toBe('nosniff');
-    expect(t1Status!.headers['content-type']).toContain('application/json');
-
-    const statusJson = t1Status!.json as unknown as {
-      ok: boolean;
-      apiVersion: string;
-      readOnly: boolean;
-      sessionId: string;
-      active: boolean;
-      summary: { runId: string; tier: number; state: string } | null;
-      drawer: cockpitPlugin.SidebarDrawerPayload;
-    };
-    expect(statusJson.ok).toBe(true);
-    expect(statusJson.apiVersion).toBe('berrycode.v1');
-    expect(statusJson.readOnly).toBe(true);
-    expect(statusJson.sessionId).toBe(sessionId);
-    expect(statusJson.active).toBe(true);
-    expect(statusJson.summary).not.toBeNull();
-    expect(statusJson.summary!.tier).toBe(3);
-    expect(statusJson.summary!.state).toBe('SCOPING');
-    expect(statusJson.drawer.visible).toBe(true);
-    expect(statusJson.drawer.badge).toBe('T3 · SCOPING');
+    expect(t1Summary).not.toBeNull();
+    expect(t1Summary!.tier).toBe(3);
+    expect(t1Summary!.state).toBe('SCOPING');
     expect(runId).toMatch(/^run-/);
-
-    // 2) POST /api/berrycode.v1/status?sessionId=... -> 405 with Allow: GET
-    const postRes = await fetch(
-      `${host!.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
-      { method: 'POST' },
-    );
-    expect(postRes.status).toBe(405);
-    expect(postRes.headers.get('allow')).toBe('GET');
-    expect(postRes.headers.get('cache-control')).toBe('no-store');
-    expect(postRes.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(await postRes.json()).toEqual({ ok: false, error: 'METHOD_NOT_ALLOWED' });
-
-    // 3) GET /api/berrycode.v1/status?sessionId=__proto__ -> 400
-    const protoRes = await fetch(
-      `${host!.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=__proto__`,
-    );
-    expect(protoRes.status).toBe(400);
-    expect(protoRes.headers.get('cache-control')).toBe('no-store');
-    expect(protoRes.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(await protoRes.json()).toEqual({ ok: false, error: 'INVALID_SESSION_ID' });
   });
 
   it('Test 2 — parallel Isolated Worktree Slot + mutator Rung-5 Survival Catch -> Fix -> Clean --only Commit Integration', async () => {
@@ -756,10 +636,10 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
     expect(listWorktrees(repoRoot)).toEqual([realpathSync(repoRoot)]);
   });
 
-  it('Test 3 — Full Host Closeout (berry_step(submit_unit) -> P1-P4 assess -> close) & cockpit Post-Close IDLE Telemetry', async () => {
+  it('Test 3 — Full Host Closeout (berry_step(submit_unit) -> P1-P4 assess -> close) & Post-Close IDLE Telemetry', async () => {
     expect(host).toBeDefined();
     expect(hostMod).toBeDefined();
-    expect(cockpitHandle).toBeDefined();
+    expect(service).toBeDefined();
     expect(runtimeState).toBeDefined();
 
     // 1) T3 Preflight (host-direct 3-agent workflow) + record_clarification
@@ -857,19 +737,9 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
     expect(submitBody.receipts[0]).toMatchObject({ ok: true, passedCount: 1, failedCount: 0 });
     expect(submitBody.receipts[0]!.summary).toContain('Rung 5 fast_30s mutator: killed 1/1 mutants (0 survived)');
 
-    // Cockpit live HTTP telemetry tracks VERIFYING + 100% requirement coverage before close
-    const verifyingHttp = await fetch(
-      `${host!.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
-    );
-    expect(verifyingHttp.status).toBe(200);
-    const verifyingJson = (await verifyingHttp.json()) as {
-      active: boolean;
-      summary: { state: string; provenReqs: number; totalReqs: number };
-      drawer: cockpitPlugin.SidebarDrawerPayload;
-    };
-    expect(verifyingJson.active).toBe(true);
-    expect(verifyingJson.summary).toMatchObject({ state: 'VERIFYING', provenReqs: 1, totalReqs: 1 });
-    expect(verifyingJson.drawer.progress.percent).toBe(100);
+    // BerrycodeService summary tracks VERIFYING + 100% requirement coverage before close
+    const verifyingSummary = service!.getActiveRunSummary(sessionId);
+    expect(verifyingSummary).toMatchObject({ state: 'VERIFYING', provenReqs: 1, totalReqs: 1 });
 
     // 4) Host-direct P1-P4 final_100pct assessment
     host!.setWorkflowHandler(async (opts) => {
@@ -931,41 +801,13 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
     });
     expect(host!.visibleToolsFor(leadAgent)).toEqual(['berry_plan']);
 
-    // 6) Verify cockpit HTTP GET immediately flips to active: false, summary: null and getSidebarDrawer returns IDLE
-    const postCloseHttp = await fetch(
-      `${host!.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
-    );
-    expect(postCloseHttp.status).toBe(200);
-    expect(postCloseHttp.headers.get('cache-control')).toBe('no-store');
-    expect(postCloseHttp.headers.get('x-content-type-options')).toBe('nosniff');
-    const postCloseJson = (await postCloseHttp.json()) as {
-      ok: boolean;
-      active: boolean;
-      summary: unknown;
-      drawer: cockpitPlugin.SidebarDrawerPayload;
-    };
-    expect(postCloseJson.ok).toBe(true);
-    expect(postCloseJson.active).toBe(false);
-    expect(postCloseJson.summary).toBeNull();
-    expect(postCloseJson.drawer.visible).toBe(false);
-    expect(postCloseJson.drawer.badge).toBe('IDLE');
-
-    const drawer = cockpitHandle!.getSidebarDrawer(sessionId);
-    expect(drawer).toEqual({
-      visible: false,
-      endpoint: cockpitPlugin.COCKPIT_STATUS_ROUTE,
-      sessionId,
-      badge: 'IDLE',
-      progress: { provenReqs: 0, totalReqs: 0, percent: 0, staleOracles: 0 },
-      run: null,
-      alerts: [],
-    });
+    // 6) Verify BerrycodeService.getActiveRunSummary immediately flips to null after close
+    expect(service!.getActiveRunSummary(sessionId)).toBeNull();
   });
 
-  it('Test 4 — Clean Unload of All 3 Optional Extensions Without Disturbing Core Host', async () => {
+  it('Test 4 — Clean Unload of Both Optional Extensions Without Disturbing Core Host', async () => {
     expect(host).toBeDefined();
     expect(service).toBeDefined();
-    expect(cockpitHandle).toBeDefined();
 
     // Acquire a live worktree slot right before unloading parallel to verify cleanupAll() detaches & prunes it cleanly
     const slotPortBeforeUnload = service!.getWorkspaceSlot();
@@ -974,38 +816,22 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
     expect(existsSync(activeSlot.slotPath)).toBe(true);
     expect(listWorktrees(repoRoot)).toHaveLength(2);
 
-    // Dispose all 3 optional extensions (idempotent double-dispose verified as well)
+    // Dispose both optional extensions (idempotent double-dispose verified as well)
     disposeMutator!();
     disposeMutator!();
-    cockpitHandle!.dispose();
-    cockpitHandle!.dispose();
     disposeParallel!();
     disposeParallel!();
 
     // 1) mutator verifier removed from core service
     expect(service!.getVerifiers()).toEqual([]);
 
-    // 2) cockpit HTTP route unregistered from live HTTP host + direct handle returns 503
-    expect(host!.routes.has(cockpitPlugin.COCKPIT_STATUS_ROUTE)).toBe(false);
-    const unregisteredRes = await fetch(
-      `${host!.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
-    );
-    expect(unregisteredRes.status).toBe(404);
-    expect(
-      cockpitHandle!.handleStatusRequest({
-        method: 'GET',
-        path: cockpitPlugin.COCKPIT_STATUS_ROUTE,
-        query: { sessionId },
-      }).status,
-    ).toBe(503);
-
-    // 3) parallel workspace slot detached & git worktree list completely clean
+    // 2) parallel workspace slot detached & git worktree list completely clean
     expect(service!.getWorkspaceSlot()).toBeNull();
     expect(existsSync(activeSlot.slotPath)).toBe(false);
     expect(listWorktrees(repoRoot)).toEqual([realpathSync(repoRoot)]);
     expect(readdirSync(slotsBaseDir)).toEqual([]);
 
-    // 4) Core berrycode /berry status remains 100% functional after unloading all 3 optional extensions
+    // 3) Core berrycode /berry status remains 100% functional after unloading both optional extensions
     const statusReply = await host!.runCommand('berry', 'status', execCtx);
     expect(statusReply).toContain('BerryCode status: IDLE (no active run)');
     expect(statusReply).toContain('sentinel=OK');

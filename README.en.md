@@ -45,7 +45,7 @@ After restarting, use these slash commands in chat:
 - **Start a run**: `/berry <objective>`, `/berry ultracode <objective>` (alias `/ultracode`)
 - **Inspect & report**: `/berry status`, `/berry review`, `/berry export`
 - **Steer a run**: `/berry assess`, `/berry pause`, `/berry resume`, `/berry amend`
-- **Health check**: `/berry selftest` (runs a 12-part protection self-test in seconds)
+- **Health check**: `/berry selftest` (runs a 17-part protection self-test in seconds)
 
 To uninstall:
 

@@ -1008,11 +1008,10 @@ describe('Suite 3: Real DSH 0.2.2-rc.5 Hook & Event Payload Compatibility (Built
 // ============================================================================
 
 describe('Suite 4: Release Version & Semver Prerelease Range Consistency', () => {
-  it('verifies consistent release version across dsh-host, cli, and all 3 extensions, and engines.dsh strictly satisfies 0.2.2-rc.5', () => {
+  it('verifies consistent release version across dsh-host, cli, and both extensions, and engines.dsh strictly satisfies 0.2.2-rc.5', () => {
     const manifestRelPaths = [
       'packages/dsh-host/package.json',
       'packages/cli/package.json',
-      'extensions/dsh-berrycode-cockpit/package.json',
       'extensions/dsh-berrycode-mutator/package.json',
       'extensions/dsh-berrycode-parallel/package.json',
     ] as const;

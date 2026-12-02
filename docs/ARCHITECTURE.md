@@ -1,13 +1,13 @@
-# 《`dsh-berrycode` 终极架构白皮书（v1.2）》
+# 《`dsh-berrycode` 终极架构白皮书（v2.0）》
 
 Type: standard
 Status: current
 Updated: 2026-12-02
-Version: 1.2.0
+Version: 2.0.0
 
-> **版本状态**：`v1.2.0`（经两轮 18-Agent 深度对抗审计与本机 DSH `0.2.2-rc.5` 源码实测收敛定版，唯一权威架构标准）  
-> **系统定位**：面向 DeepSeek Harness（DSH）的**原生进程内工程自治控制面微内核**  
-> **核心预算**：**5 态 14 边 FSM × 6+1 强类型仓外 SQLite 表 × ≤ 3 按需锁存工具 × ≤ 4 按需 Skill × 核心生产源码初版设计目标 ≤ 7,200、硬红线 ≤ 7,500 LOC（实测为易变计数，见 §8.1 现场 `wc -l` 命令）× T0/T1 严格 0 B 隐身**  
+> **版本状态**：`v2.0.0`（在 v1.2.0 基础上经两轮真机 DSH `0.2.2-rc.5` 源码对抗与 M4–M7 实施验收升版，唯一权威架构标准；决策因果见 `2026-12-02-architecture-v2-zero-trust-dsh-native.md`）
+> **系统定位**：面向 DeepSeek Harness（DSH）的**原生进程内零信任工程自治控制面微内核**
+> **核心预算**：**5 态 14 边 FSM × 6+1 强类型仓外 SQLite 表（Schema v2）× ≤ 3 按需锁存工具 × ≤ 4 按需 Skill（零安全托底职责）× 四维 AST 代码健康门禁（取代压缩式物理 LOC 硬卡）× T0/T1 严格 0 B 隐身**
 > **适用边界**：从 10 秒日常问答（零感知）到 10 万+ LOC Monorepo、50+ 原子任务、20 小时+ 无人值守超长开发（**100% 不遗漏、不走偏、不屎山、架构优秀、可持续发展**，崩溃 < 10s 无损续跑）
 
 ---
@@ -19,7 +19,7 @@ Version: 1.2.0
 1. **真极简，非折叠式伪极简**：凡仓内成熟工具链（`tsc`/`oxlint`/`biome`/`eslint`/`ruff`/`cargo clippy`）与 DSH 原语（`ctx.goals`、`ctx.subagents`、`workflowEngine`、`dsh-token-meter`、`dsh-spill`、`compaction`、`Cordis`）已达工业级的部分，一律薄适配复用，零重复造轮子。
 2. **信任锚点必须物理不可绕过**：唯一信任根 = **仓外宿主独占 SQLite（`$DSH_HOME/berrycode/repos/<hash>/` + RAM `data_version` 哨兵 fail-closed）+ 全非只读工具 O(dirty) 对账 + 加固 Git 控制面 + 传递式测试底座闭包原地验证 + 宿主直调 `workflowEngine` 四重物理证明**。
 3. **零思考税是端到端成本指标**：写前物理拦截死守 **4 条零误报硬红线（R1–R4）**；T2/T3 默认全模型统一输出 **≤ 260 B 纯数据态微胶囊**（可选 verbose ≤ 420 B）；关键评估分层去噪，长跑综合成本受风险分级动态模型路由保护。
-4. **先稳串行，并发外置**：核心单工作树串行主路径砍掉极脆的裁判 Worktree 与并发槽位池，专注 100% 精确验证与极速推进；多槽并发与重型驾驶舱整体外置为可选扩展包（`dsh-berrycode-parallel`、`dsh-berrycode-cockpit`、`dsh-berrycode-mutator`）。
+4. **先稳串行，并发外置**：核心单工作树串行主路径砍掉极脆的裁判 Worktree 与并发槽位池，专注 100% 精确验证与极速推进；微变异校验与多槽并发外置为两大可选扩展包（`dsh-berrycode-mutator`、`dsh-berrycode-parallel`；v2.0 已退场无 UI 占位的 `cockpit` 壳）。
 5. **正向无摩擦 DX，绝不绑架人类**：绝不篡改仓库 `.git/hooks/pre-commit` 或 `.gitignore`；Run 期间人类普通插话默认走轻量 `steering` 热生效；`arch-manifest.yaml` 与 `.berrycode/specs/` 缺省零配置静默。
 
 **v1.2.0 Curia 机制冻结五道闸门（后续演进铁律）**：① 硬预算红线（5 态、6+1 表、≤3 工具、≤4 Skill、≤7,500 LOC）只减不破；② 实证触发律（只在真实漏检或流程税过高时动机制，拒绝「还能更好」式加码）；③ 以简代脆置换律（新增机制须先清理被替代旧机制）；④ 物理确定性优先律（凡能用运行时/静态确定性验证的绝不靠堆 Prompt）；⑤ 一事实一归属 + 消融门禁（No Positive Delta, No Ship）。
@@ -60,7 +60,7 @@ Version: 1.2.0
 ┌───────────────────────────────────────────────────────────────────────────────────────┐
 │   Layer 3: Progressive DX Surface (skills/ ≤4 | client ≤250 | cli ≤450 LOC)           │
 │  [skills/ ≤4 按需技能]     [client/ 单行 Dock 胶囊]           [cli/ opt-in CLI]        │
-│  仅消费 SessionProjection；零 Node 依赖；Headless 零加载；重型抽屉外置 cockpit 扩展       │
+│  仅消费 SessionProjection；零 Node 依赖；Headless 零加载；严格只留单行 Dock 胶囊            │
 └──────────────────────────────────────────┬────────────────────────────────────────────┘
                                            │
 ┌──────────────────────────────────────────▼────────────────────────────────────────────┐
@@ -453,7 +453,7 @@ END;
 | **关单兜底与续跑** | 拦截 `update_goal(complete)` + `agent/turn-stopping` 受控 `agent.inject()`（达 2 次强制 `PAUSED`）+ 唯一复用 `ctx.goals` | `ctx.get('goals')` / `typeof agent.inject === 'function'` | 无 `goals` 启轻量 `agent.followup` 续跑器 |
 | **子代理与模型发现** | `ctx.subagents.startActivation({ maxDepth, agentOptions: { provider, model } })` + `ctx.get('llm')?.listModels(provider)` | `ctx.inject(['subagents'], ...)` + 异步探测可用模型 | 单模型家族返回 `inherit`，单家族对抗复审切隔离上下文 |
 | **计量与水位复用** | 单一全局 `ctx.on('session/event')` 采 `assistant/message`、`assistant/attempt` 四互斥桶与 `job/settled` + `ctx.get('tokenMeter')?.contextPressure(session)` | 探测 `tokenMeter` 服务 | 无价格表以 `runs.spent_tokens` 记账并显式标注 `cost_pricing_unavailable` |
-| **Session 投影与 Dock** | `await ctx.sessionProjections.register({...})` + `appendPluginRecord(...)` + `conversation.input.dock` | `ctx.inject(['sessionProjections'], ...)` | 缺失时退化为 `/berry status` 与 `/berry export`（重型侧栏与 RPC 外置 `dsh-berrycode-cockpit`） |
+| **Session 投影与 Dock** | `await ctx.sessionProjections.register({...})` + `appendPluginRecord(...)` + `conversation.input.dock` | `ctx.inject(['sessionProjections'], ...)` | 缺失时退化为 `/berry status` 与 `/berry export` |
 | **HMR 保活与大输出** | `internal/plugin` 区分 `'replacement'` vs `'removal'` + 复用 `ctx.get('spillStore')` | 特征探测 | 仅 `'removal'` 释放槽位/子代理/哨兵状态 |
 
 ### 6.2 自包含 Bundle 打包规约
@@ -490,9 +490,9 @@ END;
 
 ## 八、工程目录结构与四阶段零倒挂落地路线图
 
-### 8.1 Monorepo 目录结构（核心生产源码红线 ≤ 7,500 LOC；实测为易变计数，见下方现场命令）
+### 8.1 Monorepo 目录结构（v2.0 四维 AST 代码健康门禁；实测为易变计数，见下方现场命令）
 
-> 实测 LOC 是易变计数，不手抄进标准正文：现场执行 `wc -l packages/{core,engines,dsh-host,client,cli}/src/*.ts packages/dsh-host/src/bridges/*.ts`。合计硬红线由 `CORE_LOC_CEIL = 7500`（≤ 7,500）单一常量定义、engines 单包由 `ENGINES_LOC_CEIL = 2950`（≤ 2,950）定义，二者统一来自 [evals/helpers/loc-budget.ts](../evals/helpers/loc-budget.ts)，并由 [evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts) 静态禁止在 `evals/` / `examples/` 手抄上限。示例与回归套件计数亦单源：示例见 [examples/README.md](../examples/README.md)，测试分层与套件清单以 [evals/helpers/test-tiers.ts](../evals/helpers/test-tiers.ts) 为唯一真源、由 `pnpm run test:all` 现场执行（`fast ∪ heavy = 全量` 由 [evals/test-tier-integrity.test.ts](../evals/test-tier-integrity.test.ts) 静态守住），不在此手抄文件数或用例数。演示标记与 eval 断言的一致性由 [evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts) 静态校验。
+> v2.0.0 起废除逼出水平压行的单一物理行数硬卡，改由 [evals/helpers/code-health-budget.ts](../evals/helpers/code-health-budget.ts) 统一执行零豁免四维 AST 代码健康门禁（单行宽度 ≤ 160、禁单物理行多语句、单文件 ≤ 600 语句、函数圈复杂度 ≤ 20 且 ≤ 120 语句），并由 [evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts) 静态禁止手抄上限。自检升级为单源 `SELFTEST_LEG_COUNT = 17` 腿（`packages/engines/src/selftest.ts`），SQLite 升至 `CODE_SCHEMA_VERSION = 2`（保持 6+1 表零新增，仅增 `runs.pause_reason` / `work_units.sketch_req_ids_json` / `oracles.baseline_failure_sig` 三列）。示例见 [examples/README.md](../examples/README.md)，测试分层与套件清单以 [evals/helpers/test-tiers.ts](../evals/helpers/test-tiers.ts) 为唯一真源、由 `pnpm run test:all` 现场执行（`fast ∪ heavy = 全量` 由 [evals/test-tier-integrity.test.ts](../evals/test-tier-integrity.test.ts) 静态守住）。演示标记与 eval 断言的一致性由 [evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts) 静态校验。
 >
 > **静态门禁的变异证据**：这些静态门禁都经过注入其所禁止的确切违规、确认确实转红的审计，且各自携带负例夹具以防空洞通过（[evals/assertion-shape-integrity.test.ts](../evals/assertion-shape-integrity.test.ts)、[evals/latency-budget-integrity.test.ts](../evals/latency-budget-integrity.test.ts)、[evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts)、[evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts)、[evals/diff-guard-and-analyzers-adversarial.test.ts](../evals/diff-guard-and-analyzers-adversarial.test.ts)），证明门禁不是只会在绿态下沉默的装饰。
 
@@ -517,8 +517,8 @@ dsh-berrycode/
 │   │   ├── skills/                     #   严格 ≤ 4 按需 Skill (berry-scope / berry-execute / berry-review / berry-debug)
 │   │   └── src/{index,dsh-types,capabilities,service,tools,commands,projection}.ts + bridges/{prompt-context,firewall-post-exec,stop-gate,workflow-assess-gate,workflow-templates,goal-subagent,hmr-retainer}.ts
 │   ├── client/                         # 【Layer 3a】纯浏览器极简前端 (设计预算 ≤ 250 LOC, 仅 Dock 胶囊, 编入 dsh-host/lib/client.js)
-│   └── cli/                            # 【Layer 3b】opt-in CLI (设计预算 ≤ 450 LOC, scripts/build.mjs esbuild 打包, check/status/debt/rollback/selftest/export)
-├── extensions/                         # 三大独立可选扩展示范（dsh-berrycode-mutator / cockpit / parallel，独立计账）
+│   └── cli/                            # 【Layer 3b】opt-in CLI (设计预算 ≤ 450 LOC, scripts/build.mjs esbuild 打包, check/status/debt/rollback/selftest/export/migrate/auth-token)
+├── extensions/                         # 两大独立可选扩展示范（dsh-berrycode-mutator / parallel，独立计账；v2.0 已退场 cockpit）
 └── evals/                              # 消融基准与依赖方向/金丝雀 CI 门禁（不计入核心 ≤ 7,500 LOC 红线）
 ```
 

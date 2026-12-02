@@ -87,7 +87,7 @@ jobs:
           BERRY_E2E_MACHINE_BUDGET: '10'
         run: pnpm run test
 
-      - name: Run 12-leg CLI selftest
+      - name: Run 17-leg CLI selftest
         run: node --no-warnings packages/cli/lib/bin.js selftest
 
       # ablation 从 heavy 关键路径折进 fast：整个 ablation 是单个 test 文件、96 次串行执行
