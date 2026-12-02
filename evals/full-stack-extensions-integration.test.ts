@@ -5,7 +5,8 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import * as cockpitPlugin from '../extensions/dsh-berrycode-cockpit/src/index.js';
 import * as mutatorPlugin from '../extensions/dsh-berrycode-mutator/src/index.js';
 import * as parallelPlugin from '../extensions/dsh-berrycode-parallel/src/index.js';
@@ -397,7 +398,14 @@ async function createLiveCordisHost() {
   };
 }
 
-describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + cockpit + parallel on ONE live Cordis host)', () => {
+// `shuffle: false`: this suite is ONE live-host lifecycle (boot → mutate/commit →
+// closeout → unload). Stages 2→3→4 are inherently ordered and share the same host
+// and run, so reordering them is not a meaningful perturbation — making each stage
+// standalone would require booting a fresh Cordis host per stage and would break the
+// suite's "ONE live Cordis host" contract. The genuine defect (a test that performed
+// global setup) is fixed by hoisting that setup into `beforeAll` below, so every
+// stage can also be run on its own (e.g. `-t 'Test 2'`).
+describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + cockpit + parallel on ONE live Cordis host)', { shuffle: false }, () => {
   const sessionId = 'sess-fullstack-e2e';
 
   let tmpRoot = '';
@@ -441,7 +449,19 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
     }
   });
 
-  it('Test 1 — Live 4-Plugin Boot & cockpit Real-Time HTTP Telemetry', async () => {
+  // Boot-time facts captured by `beforeAll` and asserted by Test 1. They are
+  // captured rather than asserted inline because later stages mutate the run.
+  let startReply = '';
+  let visibleToolsAtStart: string[] = [];
+  let t1Status:
+    | { status: number; headers: Record<string, string>; json: Record<string, unknown> }
+    | undefined;
+  let t1Wiring: { verifierIds: string[]; cockpitRoute: boolean; slotPresent: boolean } | undefined;
+  let t1Store:
+    | { defined: boolean; underDshHome: boolean; outsideRepo: boolean; repoDshAbsent: boolean }
+    | undefined;
+
+  beforeAll(async () => {
     expect(existsSync(BUILT_HOST_BUNDLE), `Missing built host bundle at ${BUILT_HOST_BUNDLE}`).toBe(true);
 
     // Seed isolated temp Git repo + external $DSH_HOME + parallel slot base dir + isolated TMPDIR
@@ -474,9 +494,57 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
     hostMod = (await import(
       `${pathToFileURL(BUILT_HOST_BUNDLE).href}?fullstack-ext=${Date.now()}`
     )) as BuiltHostBundleModule;
-    expect(hostMod.name).toBe('dsh-berrycode');
-    expect(hostMod.inject).toEqual(['agents', 'tools']);
-    expect(hostMod.provide).toEqual(['berrycode']);
+
+    // Boot ONE live Cordis host and mount dsh-berrycode + all 3 optional extensions simultaneously
+    host = await createLiveCordisHost();
+    service = host.mountPlugin(hostMod, { dshHome }).result;
+    runtimeState = hostMod.acquireRetainedState(hostMod.name).state;
+
+    disposeMutator = host.mountPlugin(mutatorPlugin, {}).result;
+    cockpitHandle = host.mountPlugin(cockpitPlugin, {}).result;
+    disposeParallel = host.mountPlugin(parallelPlugin, { repoRoot, baseDir: slotsBaseDir }).result;
+
+    // Snapshot the live wiring at boot time; Test 1 asserts it. Captured here so the
+    // assertion keeps its meaning even though Test 4 later unloads the extensions.
+    t1Wiring = {
+      verifierIds: service.getVerifiers().map((v) => v.id),
+      cockpitRoute: host.routes.has(cockpitPlugin.COCKPIT_STATUS_ROUTE),
+      slotPresent: service.getWorkspaceSlot() !== null,
+    };
+
+    // Start T3 UltraCode run via real built /berry ultracode command
+    startReply = await host.runCommand(
+      'berry',
+      'ultracode "Implement threshold boundary guard with mutation-proof tests" --budget 15 --hours 2',
+      execCtx,
+    );
+    visibleToolsAtStart = host.visibleToolsFor(leadAgent);
+
+    const store = runtimeState.stores.get(repoRoot);
+    t1Store = {
+      defined: store !== undefined,
+      underDshHome: Boolean(store?.dbPath.startsWith(dshHome)),
+      outsideRepo: Boolean(store && !store.dbPath.startsWith(repoRoot)),
+      repoDshAbsent: !existsSync(join(repoRoot, '.dsh')),
+    };
+
+    // 1) GET /api/berrycode.v1/status?sessionId=... -> 200, active: true, state: "SCOPING", security headers
+    const statusRes = await fetch(
+      `${host.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
+    );
+    const statusJson = (await statusRes.json()) as Record<string, unknown>;
+    t1Status = {
+      status: statusRes.status,
+      headers: Object.fromEntries(statusRes.headers) as Record<string, string>,
+      json: statusJson,
+    };
+    runId = String((statusJson.summary as { runId?: string } | null | undefined)?.runId ?? '');
+  }, Math.round(harnessBudget(30_000)));
+
+  it('Test 1 — Live 4-Plugin Boot & cockpit Real-Time HTTP Telemetry', async () => {
+    expect(hostMod!.name).toBe('dsh-berrycode');
+    expect(hostMod!.inject).toEqual(['agents', 'tools']);
+    expect(hostMod!.provide).toEqual(['berrycode']);
 
     // Verify all 3 optional extensions declare Cordis inject = ['berrycode']
     expect(mutatorPlugin.name).toBe('dsh-berrycode-mutator');
@@ -486,47 +554,27 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
     expect(parallelPlugin.name).toBe('dsh-berrycode-parallel');
     expect(parallelPlugin.inject).toEqual(['berrycode']);
 
-    // Boot ONE live Cordis host and mount dsh-berrycode + all 3 optional extensions simultaneously
-    host = await createLiveCordisHost();
-    service = host.mountPlugin(hostMod, { dshHome }).result;
-    runtimeState = hostMod.acquireRetainedState(hostMod.name).state;
-    expect(host.services.berrycode).toBe(service);
-
-    disposeMutator = host.mountPlugin(mutatorPlugin, {}).result;
-    cockpitHandle = host.mountPlugin(cockpitPlugin, {}).result;
-    disposeParallel = host.mountPlugin(parallelPlugin, { repoRoot, baseDir: slotsBaseDir }).result;
+    expect(host!.services.berrycode).toBe(service);
 
     // Confirm all 3 optional extensions are simultaneously wired onto the live service
-    expect(service.getVerifiers().map((v) => v.id)).toEqual(['dsh-berrycode-mutator']);
-    expect(host.routes.has(cockpitPlugin.COCKPIT_STATUS_ROUTE)).toBe(true);
-    expect(service.getWorkspaceSlot()).not.toBeNull();
+    expect(t1Wiring!.verifierIds).toEqual(['dsh-berrycode-mutator']);
+    expect(t1Wiring!.cockpitRoute).toBe(true);
+    expect(t1Wiring!.slotPresent).toBe(true);
 
-    // Start T3 UltraCode run via real built /berry ultracode command
-    const startReply = await host.runCommand(
-      'berry',
-      'ultracode "Implement threshold boundary guard with mutation-proof tests" --budget 15 --hours 2',
-      execCtx,
-    );
+    // The built /berry ultracode command really started a T3 run in SCOPING
     expect(startReply).toContain('Started T3 run');
     expect(startReply).toContain('(SCOPING)');
-    expect(host.visibleToolsFor(leadAgent)).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
+    expect(visibleToolsAtStart).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
 
-    const store = runtimeState.stores.get(repoRoot);
-    expect(store).toBeDefined();
-    expect(store!.dbPath.startsWith(dshHome)).toBe(true);
-    expect(store!.dbPath.startsWith(repoRoot)).toBe(false);
-    expect(existsSync(join(repoRoot, '.dsh'))).toBe(false);
+    // Store lives outside the repo, under $DSH_HOME
+    expect(t1Store).toEqual({ defined: true, underDshHome: true, outsideRepo: true, repoDshAbsent: true });
 
-    // 1) GET /api/berrycode.v1/status?sessionId=... -> 200, active: true, state: "SCOPING", security headers
-    const statusRes = await fetch(
-      `${host.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
-    );
-    expect(statusRes.status).toBe(200);
-    expect(statusRes.headers.get('cache-control')).toBe('no-store');
-    expect(statusRes.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(statusRes.headers.get('content-type')).toContain('application/json');
+    expect(t1Status!.status).toBe(200);
+    expect(t1Status!.headers['cache-control']).toBe('no-store');
+    expect(t1Status!.headers['x-content-type-options']).toBe('nosniff');
+    expect(t1Status!.headers['content-type']).toContain('application/json');
 
-    const statusJson = (await statusRes.json()) as {
+    const statusJson = t1Status!.json as unknown as {
       ok: boolean;
       apiVersion: string;
       readOnly: boolean;
@@ -545,12 +593,11 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
     expect(statusJson.summary!.state).toBe('SCOPING');
     expect(statusJson.drawer.visible).toBe(true);
     expect(statusJson.drawer.badge).toBe('T3 · SCOPING');
-    runId = statusJson.summary!.runId;
     expect(runId).toMatch(/^run-/);
 
     // 2) POST /api/berrycode.v1/status?sessionId=... -> 405 with Allow: GET
     const postRes = await fetch(
-      `${host.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
+      `${host!.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`,
       { method: 'POST' },
     );
     expect(postRes.status).toBe(405);
@@ -561,7 +608,7 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + coc
 
     // 3) GET /api/berrycode.v1/status?sessionId=__proto__ -> 400
     const protoRes = await fetch(
-      `${host.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=__proto__`,
+      `${host!.baseUrl}${cockpitPlugin.COCKPIT_STATUS_ROUTE}?sessionId=__proto__`,
     );
     expect(protoRes.status).toBe(400);
     expect(protoRes.headers.get('cache-control')).toBe('no-store');

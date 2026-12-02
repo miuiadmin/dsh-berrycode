@@ -1,41 +1,76 @@
 import { defineConfig } from 'vitest/config';
-import { BASE_TEST_INCLUDE, fastExcludes, heavyIncludes } from './evals/helpers/test-tiers.js';
+import {
+  BASE_TEST_INCLUDE,
+  fastExcludes,
+  heavyIncludes,
+  heavyShard,
+  type HeavyShardName,
+} from './evals/helpers/test-tiers.js';
 
 /**
- * Test tiers (Wave 105). The single source of truth for tier membership is
- * `evals/helpers/test-tiers.ts`; this file only maps the env var onto vitest.
+ * Test tiers (Wave 105; two-way heavy split since Wave 111). The single source
+ * of truth for tier membership is `evals/helpers/test-tiers.ts`; this file only
+ * maps the env var onto vitest.
  *
  *   BERRY_TEST_TIER unset / "all" -> full current suite (unchanged behaviour)
  *   BERRY_TEST_TIER=fast          -> full suite minus HEAVY_TEST_FILES
- *   BERRY_TEST_TIER=heavy         -> ONLY HEAVY_TEST_FILES
+ *   BERRY_TEST_TIER=heavy         -> ONLY HEAVY_TEST_FILES (full heavy tier)
+ *   BERRY_TEST_TIER=heavy-a       -> heavyShard('a') only (half of heavy)
+ *   BERRY_TEST_TIER=heavy-b       -> heavyShard('b') only (the other half)
+ *
+ * `heavy-a` and `heavy-b` are a derived partition of `heavy`: run as two
+ * parallel CI jobs with 2 forks each, they cover the full heavy tier with no
+ * coverage change. The two shards are NOT perfectly balanced — see the
+ * measured-balance note on `heavyShard`; the slower shard contains the 100k
+ * single-file demo, which is that shard's floor. `heavy` itself is untouched so
+ * `test:heavy` keeps its original behaviour.
+ *
+ * Local Wave 111 measurement (this host, 2 forks): 489s full heavy -> 253s on the
+ * slower shard (a) and 142s on b.
  *
  * The ablation suite is orthogonal: it stays excluded in every tier unless
  * `BERRY_INCLUDE_ABLATION=1` (its own explicit gate, as before).
  *
  * NOTE: `pnpm test` intentionally means the FAST tier now. CI must call
- * `pnpm run test:all` (or run fast+heavy in parallel), never bare `pnpm test`,
- * if it wants the full suite. `pnpm run verify` was updated accordingly.
+ * `pnpm run test:all` (or run fast + heavy-a + heavy-b as parallel jobs, which
+ * is what .github/workflows/ci.yml does), never bare `pnpm test`, if it wants the
+ * full suite. `pnpm run verify` was updated accordingly.
  */
 const ABLATION_EXCLUDE = 'evals/ablation-suite/**/*.test.ts';
-const VALID_TIERS = new Set(['all', 'fast', 'heavy']);
+const VALID_TIERS = new Set(['all', 'fast', 'heavy', 'heavy-a', 'heavy-b']);
 
-function resolveTier(): 'all' | 'fast' | 'heavy' {
+type TestTier = 'all' | 'fast' | 'heavy' | 'heavy-a' | 'heavy-b';
+
+function resolveTier(): TestTier {
   const raw = process.env.BERRY_TEST_TIER;
   const tier = (raw ?? '').trim().toLowerCase() || 'all';
   if (!VALID_TIERS.has(tier)) {
     throw new Error(
-      `BERRY_TEST_TIER must be one of "fast", "heavy", "all" (or unset), got ${JSON.stringify(raw)}`,
+      `BERRY_TEST_TIER must be one of "fast", "heavy", "heavy-a", "heavy-b", "all" (or unset), ` +
+        `got ${JSON.stringify(raw)}`,
     );
   }
-  return tier as 'all' | 'fast' | 'heavy';
+  return tier as TestTier;
+}
+
+/** Map a heavy-split tier onto its shard, leaving the other tiers alone. */
+function shardForTier(tier: TestTier): HeavyShardName | undefined {
+  if (tier === 'heavy-a') return 'a';
+  if (tier === 'heavy-b') return 'b';
+  return undefined;
 }
 
 const tier = resolveTier();
+const shard = shardForTier(tier);
 const includeAblation = process.env.BERRY_INCLUDE_ABLATION === '1';
 
 export default defineConfig({
   test: {
-    include: tier === 'heavy' ? heavyIncludes() : [...BASE_TEST_INCLUDE],
+    include: shard
+      ? [...heavyShard(shard)]
+      : tier === 'heavy'
+        ? heavyIncludes()
+        : [...BASE_TEST_INCLUDE],
     exclude: [...(tier === 'fast' ? fastExcludes() : []), ...(includeAblation ? [] : [ABLATION_EXCLUDE])],
     environment: 'node',
     globals: false,

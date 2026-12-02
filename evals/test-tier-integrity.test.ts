@@ -23,23 +23,33 @@
  * to fast therefore requires deleting its comment — a dangling justification is
  * a guard failure, not a harmless leftover, because it would let the next
  * reviewer believe a heavy entry still protects the invariant.
+ *
+ * Wave 111 splits the heavy tier into two derived CI shards (`heavy-a`,
+ * `heavy-b`) by index parity over the measured cost order. The same set equation
+ * is asserted one level down — shardA ⊎ shardB == HEAVY_TEST_FILES — plus the
+ * balance proxy (the two most expensive entries must not share a shard), so the
+ * parallel CI pair can never drift into overlapping or truncated coverage.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   ABLATION_TEST_DIR,
+  HEAVY_SHARD_NAMES,
   HEAVY_TEST_FILES,
   REPO_ROOT,
   describeTiers,
   fastExcludes,
   heavyIncludes,
+  heavyShard,
   isSecurityCriticalTest,
   listAllTestFiles,
+  type HeavyShardName,
 } from './helpers/test-tiers.js';
 
 const HELPER_PATH = join(REPO_ROOT, 'evals/helpers/test-tiers.ts');
 const CONFIG_PATH = join(REPO_ROOT, 'vitest.config.ts');
+const PACKAGE_JSON_PATH = join(REPO_ROOT, 'package.json');
 const SECURITY_MARKER = 'SECURITY-JUSTIFICATION:';
 const SANE_TEST_PATH = /^(?:packages\/[^/]+\/tests\/|evals\/).+\.test\.ts$/;
 
@@ -184,5 +194,132 @@ describe('test tier integrity (fast ⊎ heavy == full suite)', () => {
       expect(heavySet.has(file), `${invariant}: ${file} was relegated to the heavy tier`).toBe(false);
       expect(inventory.fast, `${invariant}: ${file} is not in the fast tier`).toContain(file);
     }
+  });
+});
+
+/**
+ * Wave 111: CI runs the heavy tier as TWO parallel jobs (`BERRY_TEST_TIER=heavy-a`
+ * and `heavy-b`, 2 forks each) so the heavy-bound critical path drops by roughly
+ * half (locally 489s full heavy -> 253s on the slower shard). That is only
+ * zero-coverage-change if the shards are a true partition of
+ * `HEAVY_TEST_FILES`, so the set equation above is restated one level down:
+ *   shardA ⊎ shardB == HEAVY_TEST_FILES   and   shardA ∩ shardB == ∅
+ *
+ * Chosen balance invariant: index parity over the measured cost order. The list
+ * is ordered by descending measured cost, so "entry 0 and entry 1 are in
+ * different shards" is the cheap proxy for "the two worst suites never serialise
+ * behind each other in one job". Parity (not contiguous halves) is pinned so a
+ * future refactor cannot silently concentrate cost in one shard while the
+ * partition assertions above still pass.
+ */
+describe('heavy tier shards (heavy-a ⊎ heavy-b == HEAVY_TEST_FILES)', () => {
+  const shardA = heavyShard('a');
+  const shardB = heavyShard('b');
+  const heavySet = new Set(HEAVY_TEST_FILES);
+
+  it('declares exactly the two shard names a and b', () => {
+    expect([...HEAVY_SHARD_NAMES]).toEqual(['a', 'b']);
+    expect(new Set(HEAVY_SHARD_NAMES).size, 'duplicate heavy shard name').toBe(
+      HEAVY_SHARD_NAMES.length,
+    );
+  });
+
+  it('shard a ∪ shard b equals HEAVY_TEST_FILES, with no unknown entry', () => {
+    const union = [...shardA, ...shardB];
+    // Same multiset as the heavy tier: a heavy file cannot be lost, and a shard
+    // cannot invent a file that is not in the heavy list (the `heavy` tier is
+    // the sole source of shard membership).
+    expect([...union].sort(), 'the two shards do not add up to the heavy tier').toEqual(
+      [...HEAVY_TEST_FILES].sort(),
+    );
+    expect(union.length, 'a heavy entry appears in both shards').toBe(HEAVY_TEST_FILES.length);
+    const unknown = union.filter((file) => !heavySet.has(file));
+    expect(unknown, 'a shard contains a file outside HEAVY_TEST_FILES').toEqual([]);
+  });
+
+  it('the shards are disjoint', () => {
+    const overlap = shardA.filter((file) => shardB.includes(file));
+    expect(overlap, 'a heavy file is claimed by both shards').toEqual([]);
+    expect(new Set([...shardA, ...shardB]).size, 'duplicate entry within a shard').toBe(
+      HEAVY_TEST_FILES.length,
+    );
+  });
+
+  it('assigns by index parity, not contiguous halves', () => {
+    // Pins the balancing scheme itself: first-half/second-half would partition
+    // just as correctly while putting every expensive suite in shard a.
+    expect(shardA).toEqual(HEAVY_TEST_FILES.filter((_, index) => index % 2 === 0));
+    expect(shardB).toEqual(HEAVY_TEST_FILES.filter((_, index) => index % 2 === 1));
+  });
+
+  it('both shards are non-empty and carry a substantial share (explicit floor)', () => {
+    // An empty or token shard would make the CI pair look balanced while one
+    // job does all the work, and would make the disjointness proof vacuous.
+    const MIN_SHARD_FILES = 4;
+    const MIN_SHARD_SHARE = 0.4;
+    expect(
+      shardA.length,
+      'shard a must carry a real share of the heavy tier, not a token file',
+    ).toBeGreaterThanOrEqual(MIN_SHARD_FILES);
+    expect(
+      shardB.length,
+      'shard b must carry a real share of the heavy tier, not a token file',
+    ).toBeGreaterThanOrEqual(MIN_SHARD_FILES);
+    expect(shardA.length / HEAVY_TEST_FILES.length, 'shard a is a token slice').toBeGreaterThanOrEqual(
+      MIN_SHARD_SHARE,
+    );
+    expect(shardB.length / HEAVY_TEST_FILES.length, 'shard b is a token slice').toBeGreaterThanOrEqual(
+      MIN_SHARD_SHARE,
+    );
+    expect(shardA.length + shardB.length).toBe(HEAVY_TEST_FILES.length);
+  });
+
+  it('puts the two most expensive entries in different shards (indices 0 and 1)', () => {
+    // Invariant proxy for balance: HEAVY_TEST_FILES is ordered by measured
+    // descending cost, so indices 0 and 1 are the two worst suites. Parity must
+    // separate them; if a re-measure reorders the list, this assertion is the
+    // one that should force a look at the shard split.
+    expect(HEAVY_TEST_FILES.length, 'need at least two heavy files to split').toBeGreaterThan(1);
+    expect(shardA, 'the most expensive entry must open shard a').toContain(HEAVY_TEST_FILES[0]!);
+    expect(shardB, 'the second most expensive entry must be in shard b').toContain(
+      HEAVY_TEST_FILES[1]!,
+    );
+    expect(shardA, 'the second most expensive entry leaked into shard a').not.toContain(
+      HEAVY_TEST_FILES[1]!,
+    );
+    expect(shardB, 'the most expensive entry leaked into shard b').not.toContain(
+      HEAVY_TEST_FILES[0]!,
+    );
+  });
+
+  it('rejects an unknown shard name instead of silently running nothing', () => {
+    expect(() => heavyShard('c' as HeavyShardName)).toThrow(/unknown heavy shard/);
+    expect(() => heavyShard('' as HeavyShardName)).toThrow(/unknown heavy shard/);
+    // Case-sensitive: the config lowercases BERRY_TEST_TIER before matching.
+    expect(() => heavyShard('A' as HeavyShardName)).toThrow(/unknown heavy shard/);
+  });
+
+  it('wires both shard tiers into vitest.config.ts and the package scripts', () => {
+    const config = readFileSync(CONFIG_PATH, 'utf8');
+    expect(config).toContain('heavyShard(');
+    for (const name of HEAVY_SHARD_NAMES) {
+      expect(config, `vitest.config.ts does not accept BERRY_TEST_TIER=heavy-${name}`).toContain(
+        `'heavy-${name}'`,
+      );
+    }
+    const pkg = JSON.parse(readFileSync(PACKAGE_JSON_PATH, 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    for (const name of HEAVY_SHARD_NAMES) {
+      const script = pkg.scripts?.[`test:heavy-${name}`];
+      expect(script, `package.json is missing the test:heavy-${name} alias`).toBeDefined();
+      expect(script, `test:heavy-${name} does not select its shard tier`).toContain(
+        `BERRY_TEST_TIER=heavy-${name}`,
+      );
+    }
+    // `test:heavy` stays the full heavy tier so existing callers keep working.
+    expect(pkg.scripts?.['test:heavy'], 'test:heavy must remain the full heavy tier').toContain(
+      'BERRY_TEST_TIER=heavy ',
+    );
   });
 });

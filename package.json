@@ -28,6 +28,8 @@
     "typecheck": "pnpm -r run typecheck",
     "test": "BERRY_TEST_TIER=${BERRY_TEST_TIER:-fast} vitest run",
     "test:heavy": "BERRY_TEST_TIER=heavy vitest run",
+    "test:heavy-a": "BERRY_TEST_TIER=heavy-a vitest run",
+    "test:heavy-b": "BERRY_TEST_TIER=heavy-b vitest run",
     "test:all": "BERRY_TEST_TIER=all vitest run",
     "test:boundaries": "vitest run evals/arch-boundaries.test.ts",
     "test:ablation": "BERRY_INCLUDE_ABLATION=1 vitest run evals/ablation-suite/ablation.test.ts",

@@ -7,6 +7,11 @@
  *   for existing callers.
  * - `BERRY_TEST_TIER=fast` -> the full suite MINUS `HEAVY_TEST_FILES`.
  * - `BERRY_TEST_TIER=heavy` -> ONLY `HEAVY_TEST_FILES`.
+ * - `BERRY_TEST_TIER=heavy-a` / `heavy-b` -> one half of `HEAVY_TEST_FILES`,
+ *   derived by {@link heavyShard} (index parity over the measured cost order).
+ *   The two shards are a true partition, so `a ⊎ b == heavy` and a CI job pair
+ *   can run them in parallel with no coverage change. `heavy` itself stays the
+ *   full list: anything calling `test:heavy` keeps the old behaviour.
  *
  * The union of fast + heavy is exactly the full suite: nothing is deleted and
  * no test can silently fall out of both tiers. `evals/ablation-suite/**` is a
@@ -184,6 +189,65 @@ export function heavyIncludes(): string[] {
 /** `exclude` for the fast tier: exactly the measured slow files. */
 export function fastExcludes(): string[] {
   return [...HEAVY_TEST_FILES];
+}
+
+/**
+ * The two heavy-tier shards, in declaration order.
+ *
+ * Shard "a" takes even indices of `HEAVY_TEST_FILES`, shard "b" takes odd ones.
+ * The list is ordered by measured descending cost, so parity interleaves the
+ * expensive files across the shards instead of concentrating them: the single
+ * most expensive suite (the 100k scale demo, ~147s) never shares a shard with
+ * the second most expensive one, and every cheap tail file likewise lands on
+ * the opposite side of its neighbour.
+ *
+ * MEASURED BALANCE (Wave 111, this repo's dev host, 2 forks, both shards run
+ * back-to-back on a quiet machine, per-file wall clock from the vitest summary):
+ *   shard a: 21 files /  90 tests / 253.3s wall (sum of per-file 498.6s)
+ *   shard b: 21 files / 162 tests / 142.4s wall (sum of per-file 279.5s)
+ * A second Wave 111 re-measurement reproduced the same shape (249.4s / 489.5s
+ * vs 153.1s / 299.3s); the range is quoted so a single noisy run is not frozen.
+ * The two sides are green with zero retries, and the union is the whole heavy
+ * tier, but parity is NOT well balanced: a is ~63–78% slower than b (489.5–498.6s
+ * vs 279.5–299.3s of test time, i.e. ~62–64% of the heavy cost), above the ~25%
+ * tolerance this split was meant to hold.
+ * The cause is the cost order itself: index 0 (166s) and index 2 (68s) both land
+ * in a, while b's most expensive entry is 59.6s. Parity is kept as the shipped
+ * scheme because that is the Wave 111 decision (deterministic, trivially
+ * auditable, no per-file weights to drift); a cost-aware greedy (LPT) split
+ * would be the way to fix the skew if CI shows it matters, and it must be done
+ * deliberately: `evals/test-tier-integrity.test.ts` pins parity so an accidental
+ * rebalance cannot pass as a refactor.
+ */
+export const HEAVY_SHARD_NAMES = ['a', 'b'] as const;
+
+/** One of the heavy-tier shard names. */
+export type HeavyShardName = (typeof HEAVY_SHARD_NAMES)[number];
+
+/**
+ * Derive one heavy shard by index parity over `HEAVY_TEST_FILES`.
+ *
+ * `a` is every even index (0, 2, 4, …), `b` every odd index (1, 3, 5, …).
+ * The result is derived, never hand-listed: adding, removing or re-measuring a
+ * heavy file automatically re-shards it, and `evals/test-tier-integrity.test.ts`
+ * guards that the two shards stay a partition of the full heavy tier.
+ *
+ * Throws on an unknown shard name rather than silently returning an empty list:
+ * a typo in CI must fail loudly, not run zero tests and report green.
+ */
+export function heavyShard(name: HeavyShardName): readonly string[] {
+  const shardIndex = HEAVY_SHARD_NAMES.indexOf(name);
+  if (shardIndex < 0) {
+    throw new Error(
+      `unknown heavy shard ${JSON.stringify(name)}; expected one of ${HEAVY_SHARD_NAMES.join(', ')}`,
+    );
+  }
+  const files: string[] = [];
+  for (let index = 0; index < HEAVY_TEST_FILES.length; index += 1) {
+    // Index parity: even index -> shard "a" (0), odd index -> shard "b" (1).
+    if (index % HEAVY_SHARD_NAMES.length === shardIndex) files.push(HEAVY_TEST_FILES[index]!);
+  }
+  return files;
 }
 
 export interface TestTierInventory {

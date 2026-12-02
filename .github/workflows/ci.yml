@@ -6,25 +6,38 @@ on:
   pull_request:
     branches: [main]
 
-# 两个 job 并行：`fast` 承载开发循环的全部门禁（docs/typecheck/boundaries/build/快层测试/selftest），
-# `heavy` 只跑重层 evals + ablation。两者都是必需检查、都无条件执行（没有 if、没有 continue-on-error）：
-# 任何一个失败，本次 CI 即失败。分层由 BERRY_TEST_TIER 选择——fast | heavy | all/未设置（=全量，即分层前的整套）。
-# 硬约束：fast ∪ heavy 恒等于分层前的整套用例，不删任何测试（由 evals/test-tier-integrity.test.ts 守住）。
-# 维护注记：`pnpm test` 现在默认 fast 层，所以两层都必须显式传 BERRY_TEST_TIER，绝不裸跑 `pnpm run test`；
-# 且 BERRY_TEST_TIER 只注入"跑测试"那一步（step 级），不要提到 job 级——否则 `test:ablation`
-# （显式筛 evals/ablation-suite/ablation.test.ts）在 heavy 层下会因 include 只有 HEAVY_TEST_FILES 而筛不到文件。
-# 测试并发（BERRY_TEST_FORKS）同样按层在 step 级设置：fast=4（用满 runner），heavy=2（vitest 默认值），
-# 两者都以公开 CI 实测为准：fast 1m42s -> 1m27s；heavy 3 forks 反而 3m44s -> 5m25s，理由见各 step 注释。
+# 三个并行 job：`fast`（内循环全部门禁 + ablation）、`heavy-a` / `heavy-b`（重层的两个互补分片）。
+# 全部无条件执行（没有 if、没有 continue-on-error、没有 skip）：任何一个失败，本次 CI 即失败。
+# 关键路径从此是 max(fast, heavy-a, heavy-b)，而不是一条串行的 heavy 腿。
+#
+# 分层由 **step 级** `BERRY_TEST_TIER` 选择：fast | heavy-a | heavy-b。
+# `heavy-a ⊎ heavy-b` 恒等于分层前的 heavy 全集（不删、不跳过任何用例），分片由
+# `evals/helpers/test-tiers.ts` 的 `heavyShard()` 从同一份 measured-cost 列表派生，
+# 由 `evals/test-tier-integrity.test.ts` 守住分区；`evals/ablation-suite/**` 是这两维之外的第三维，
+# 由 `BERRY_INCLUDE_ABLATION=1` 单独门控（`pnpm run test:ablation` 自己带上）。
+#
+# 维护注记（必须保留）：BERRY_TEST_TIER 只注入"跑测试"那一步，绝不提到 job 级。
+# `test:ablation` 显式只筛 `evals/ablation-suite/ablation.test.ts` 一个文件；job 级 tier 会把它的
+# include 过滤成该层文件列表，筛不到 ablation 文件，于是"零文件、静默空跑、还显示绿色"。
+# 分层前这套 CI 在 job 级踩过这个坑，注释留在这里防止复发。
+#
+# 并发度（BERRY_TEST_FORKS）同样按层在 step 级设置，且只在有公开 CI 实测依据时设置：
+#   fast      = 4  （实测 2 forks 1m42s -> 4 forks 1m27s，真收益）
+#   heavy-a/b = 不设（沿用 vitest 默认 2；实测 2 forks 3m44s -> 3 forks 5m25s，反而慢 100s）
+# 两层相反方向的理由都写在各自测试 step 的注释里；依据是公开 CI run 的实测，不是本机外推。
 jobs:
   fast:
-    name: "Fast correctness (tier: fast)"
+    name: "Fast correctness + ablation (tier: fast)"
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # 公开 CI 实测（fast 层）：2 forks 1m42s（run 46778076338），4 forks 1m27s（run 46788246960，快 15s）；
-    # 当前树 fast 层 90 文件 / 1331 用例（Wave 109 新增 1 个 guard，比当时的测速树多 1 文件）。测试 step 之外还有 docs/typecheck/boundaries/build/selftest；
-    # 25 分钟上限对 CI 实测约 2 分钟的 fast job 余量充足。
-    timeout-minutes: 25
+    # 公开 CI 实测：fast 层 2 forks 1m42s（run 46778076338）、4 forks 1m27s（run 46788246960，快 15s），
+    # 当前树 fast 层 90 文件。本 job 现在把 ablation（约 63s）从 heavy 关键路径折进来：
+    # 1m27s + 约 1m03s ≈ 2m30s（**估算**：ablation 的 63s 是它在 heavy job 里的实测贡献，折到 fast
+    # 后并不改变它自身耗时；fast 与 ablation 之间没有共享状态）。fast 的测试段约 2m30s，但它不一定
+    # 是最长的一条腿——heavy-a 含 100k 单文件，其下限是该文件自身的运行时间（见 heavy-a 注记）。
+    # 20 分钟 = 该估算的 8 倍，覆盖冷 pnpm store 安装、慢 runner 日与 build 抖动；整数上限是仓库契约要求。
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,8 +48,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          # pnpm store 缓存，key = pnpm-lock.yaml 的哈希（lockfile 不变即命中）。heavy job 用同一个 key：
-          # 两条 job 恢复同一份 store，重层 job 不必整份重下（仅 lockfile 变更或缓存首次建立时才会冷装）。
+          # pnpm store 缓存，key = pnpm-lock.yaml 的哈希。三个并行 job 用同一个 key：
+          # 任一 job 先完成就会把同一份 store 存进缓存，其余两条腿后续命中后不再整份重下。
           cache: 'pnpm'
           cache-dependency-path: pnpm-lock.yaml
 
@@ -45,6 +58,11 @@ jobs:
 
       - name: Check Curia docs (--strict)
         run: pnpm run check:docs
+
+      # 只读工作区体检（上游载荷/桥、AGENTS.md 体量与占位符、生命周期腐烂、影子目录），正常退出 0、
+      # 不修改任何文件；与 --strict 分开跑，避免把"结构告警"和"体检观察"混进同一个退出码。
+      - name: Workspace health (check-docs --health, read-only)
+        run: node .agents/tools/check-docs.mjs --health
 
       - name: Typecheck workspace
         run: pnpm run typecheck
@@ -69,16 +87,30 @@ jobs:
       - name: Run 12-leg CLI selftest
         run: node --no-warnings packages/cli/lib/bin.js selftest
 
-  heavy:
-    name: "Heavy evals and ablation (tier: heavy)"
+      # ablation 从 heavy 关键路径折进 fast：整个 ablation 是单个 test 文件、96 次串行执行
+      # （16 任务 × n=3），vitest 只会起一个 fork，调并发度没有任何收益。因此这一整步不注入
+      # BERRY_TEST_TIER / BERRY_TEST_FORKS / 性能预算，与它在旧 heavy job 里的严格度逐字一致
+      # （旧 CI 的这一行同样没有任何 env），只是位置从 heavy 移到了 fast。
+      - name: Run 16-task n=3 ablation suite (4 ship redlines)
+        run: pnpm run test:ablation
+
+  heavy-a:
+    name: "Heavy evals shard a (tier: heavy-a)"
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # 公开 CI 实测（当前树，heavy 层 42 文件 / 251 用例）：2 forks 3m44s（run 46778076338），
-    # 3 forks 5m25s（run 46788246960，慢 100s）。本机低负载窗口的 334.8s -> 291.9s 不能外推到 CI。
-    # 机制见测试 step 注释；45 分钟上限对约 4 分钟测试 + build + 16×n=3 ablation 仍有余量。
-    # 注意：BERRY_TEST_TIER 若被漏掉，`pnpm test` 会退回 fast 层（不是全量）——本 job 的 env 是必需项而非优化项。
-    timeout-minutes: 45
+    # 分片由 `heavyShard('a')` 派生：measured-cost 降序列表的偶数下标（21 文件）。
+    # 注意 parity 分片不是按成本精确对半（那会是 50/50）：它优先保证"最贵的两个文件不同腿"，
+    # 代价是本腿偏重。Wave 111 本机实测：a = 21 文件 / 90 用例 / 253.3s 墙钟（逐文件测试时间合计
+    # 498.6s），b = 21 / 162 / 142.4s（合计 279.5s），即 a 约占 heavy 测试成本的 62–64%，不是 57%。
+    # 本腿包含全层最贵的单个文件（100k 规模演示，本机 175s；历史测量 147.5s）。单文件内部无法再并行，
+    # 它就是这条腿的地板——分片能把 4 分钟级的 heavy 压到接近 100k 单文件自身耗时，但压不到其下。
+    # 公开 CI 实测（未分片的 heavy 全腿，2 forks）：3m44s（run 46778076338）；该数字同时是 100k
+    # 演示在 CI 上的观测上限。按本机分片实测（a 253s vs 全 heavy 489s）外推，本腿在 CI 上约
+    # 2.5–3.5 分钟（**估算**，未在 CI 验证）。因此"fast 2m30s 一定是关键路径"并不成立：若 100k
+    # 在 CI 上接近全 heavy 的 3m44s，本腿会重新成为关键路径。只有 CI 能确认。
+    # 15 分钟 = 估算上限的 4 倍以上，同时是"100k 在 CI 上按本机速度跑"这一最坏情况的 5 倍；整数上限是契约要求。
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,7 +121,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          # 与 fast job 同一个 store key：锁定文件未变时直接 restore，不冷装。
+          # 与 fast / heavy-b 同一个 store key（lockfile 哈希）：三条腿恢复同一份 pnpm store。
           cache: 'pnpm'
           cache-dependency-path: pnpm-lock.yaml
 
@@ -99,20 +131,56 @@ jobs:
       - name: Build self-contained DSH bundle and CLI
         run: pnpm run build
 
-      - name: Run heavy test tier
+      - name: Run heavy shard a
         env:
-          BERRY_TEST_TIER: heavy
-          # 回退到 2 forks（vitest 默认）：该层跑真实 100k 文件演示，每个 fork 都在 tmp 里物化一个大仓。
-          # 公开 CI 实测：2 forks 3m44s（run 46778076338）vs 3 forks 5m25s（run 46788246960，慢 100s）。
-          # 机制：4 vCPU/16GB runner 上多个 fork 同时物化 100k 文件仓，会争内存与 CPU；而 heavy 层由
-          # 单个大文件主导，多 fork 加的是争用而不是并行。显式写 '2' 只是让策略可见，等价于不设。
-          BERRY_TEST_FORKS: '2'
-          # 与 fast 层同一套机器自适应预算（只放大不缩小）；ablation 步骤保持不注入，与旧 CI 的严格度一致。
+          BERRY_TEST_TIER: heavy-a
+          # 刻意不设 BERRY_TEST_FORKS：沿用 vitest 默认 2 forks。公开 CI 实测 2 forks 3m44s
+          # （run 46778076338）vs 3 forks 5m25s（run 46788246960，慢 100s）。机制：4 vCPU/16GB runner 上
+          # 多个 fork 同时物化 100k 文件仓，争的是内存与 CPU；而 heavy 层由单个大文件主导，多 fork
+          # 加的是争用而不是并行。分片不改变这个结论——每条腿仍是 2 forks、跑的是同一批 tmp 大仓，
+          # 把 forks 提上去只会让两条腿一起变慢。
+          # 性能预算与 fast 层同一套（只放大不缩小）；ablation 已移到 fast，这一层不再有任何 ablation 专属 env。
           BERRY_E2E_PERF_BUDGET: '5'
           BERRY_E2E_MACHINE_BUDGET: '10'
         run: pnpm run test
 
-      - name: Run 16-task n=3 ablation suite (4 ship redlines)
-        # 不设 BERRY_TEST_FORKS：整个 ablation 是单个 test 文件（96 次串行执行），
-        # vitest 只会起一个 fork，调并发度没有任何收益，因此沿用默认值。
-        run: pnpm run test:ablation
+  heavy-b:
+    name: "Heavy evals shard b (tier: heavy-b)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # 互补分片：`heavyShard('b')` = 奇数下标（21 文件；Wave 111 本机实测 142.4s 墙钟 / 279.5s
+    # 逐文件测试时间，约占 heavy 测试成本的 36–38%），不含 100k 演示；本腿最贵的文件是
+    # wave-regression-control-plane-digest（历史约 75.7s；Wave 111 复测 54.5s）。
+    # 按 heavy-a 同一口径估算：本腿在 CI 上约 1.5–2 分钟（**估算**，未在 CI 验证）。
+    # 与 heavy-a 取同一个 15 分钟上限：两条腿对称才不会被误读成"一条腿更重要"，也避免慢 runner 上
+    # 只掐死其中一条。
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          # 与 fast / heavy-a 同一个 store key（lockfile 哈希）：三条腿恢复同一份 pnpm store。
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Build self-contained DSH bundle and CLI
+        run: pnpm run build
+
+      - name: Run heavy shard b
+        env:
+          BERRY_TEST_TIER: heavy-b
+          # 同 heavy-a：不设 BERRY_TEST_FORKS，沿用默认 2。公开 CI 实测 2 forks 3m44s vs 3 forks
+          # 5m25s（慢 100s）——heavy 层多 fork 加的是内存/CPU 争用，不是并行。
+          BERRY_E2E_PERF_BUDGET: '5'
+          BERRY_E2E_MACHINE_BUDGET: '10'
+        run: pnpm run test

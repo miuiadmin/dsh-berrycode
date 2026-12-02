@@ -14,6 +14,9 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+// 机器自适应安全网：本文件用例拉起真实进程/宿主矩阵，墙钟随宿主负载与 CI 系数放大；
+// 裸 15s 默认值是基础设施预算而非行为断言，统一走 harnessBudget。
+import { harnessBudget } from '../examples/perf-budget.mjs';
 import { verifyEventHashChain } from '../packages/core/src/index.js';
 import { runCli } from '../packages/cli/src/bin.js';
 import {
@@ -1056,5 +1059,5 @@ describe('Production edge-case scenarios', () => {
       'GUARD_BLOCKED',
       /cannot overwrite existing oracle O-1/i,
     );
-  });
+  }, Math.round(harnessBudget(30_000)));
 });

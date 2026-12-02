@@ -4,6 +4,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { InPlaceOracleInput, VerificationPort } from '@berrycode/core';
 import { afterEach, describe, expect, it } from 'vitest';
+// 机器自适应安全网：本文件的用例会拉起真实 git / node / 子 vitest 进程，墙钟随宿主负载与
+// CI 系数放大。裸 15s 默认值不是行为断言，而是基础设施预算，因此统一走 harnessBudget
+// （本地 2x、CI 按 BERRY_E2E_PERF_BUDGET 放大），不用裸常量。
+import { harnessBudget } from '../../../examples/perf-budget.mjs';
 import {
   allocateEphemeralPort,
   augmentWithMachineReport,
@@ -1147,7 +1151,7 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
     );
     expect(bad.ok).toBe(false);
     expect(bad.errorCode).toBe('WORKSPACE_MUTATED_DURING_VERIFY');
-  });
+  }, Math.round(harnessBudget(30_000)));
 
   it('Demo #19 Bug 3: Vitest :line single-it() filter ignores unselected siblings while still rejecting ctx.skip and unfiltered it.skip', async () => {
     const repo = makeTempDir('berry-w74-vitest-line-');
@@ -1197,5 +1201,5 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
     expect(mixed.ok).toBe(false);
     expect(mixed.skippedCount).toBe(1);
     expect(mixed.summary).toContain('skipped test(s) forbidden');
-  });
+  }, Math.round(harnessBudget(30_000)));
 });

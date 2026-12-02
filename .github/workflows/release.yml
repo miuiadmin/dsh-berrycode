@@ -10,30 +10,29 @@ permissions:
   contents: read
 
 jobs:
-  # 与 CI 同一套分层（BERRY_TEST_TIER）：fast / heavy 两条腿并行，不再串行重跑整套。
-  # Tag 打在已推送到 main 的同一提交上时，CI 已经跑过同一套双 job 验证：这里只等那次结果，
-  # 不重复跑测试；只有找不到对应 CI run（如手动触发、独立提交）时才各自跑本层。
+  # 与 CI 同一套分层：fast / heavy-a / heavy-b 三条腿并行（heavy-a ⊎ heavy-b == heavy，不丢用例、
+  # 不跳过），不再有单条串行的 heavy 腿。Tag 打在已推送到 main 的同一提交上时，CI 已经跑过同一套
+  # 三 job 验证：这里只等那次结果，不重复跑测试；只有找不到对应 CI run（如手动触发、独立提交）
+  # 时才各自跑本层。
   verify:
     name: "Verify (tier: ${{ matrix.tier }})"
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
-    # 复用路径下本 job 的主体是"等 CI run 跑完"（CI 的 heavy job 上限 45 分钟）再验证，因此超时
-    # 必须按 CI 上限 + 安装余量给（50），而不是按本层测试耗时给；否则 CI 偏慢时会把等结果的发版腿掐死。
-    # 回退路径（找不到 CI run）下则只跑本层测试，同样在这个预算内。
-    timeout-minutes: 50
+    # 复用路径下本 job 的主体是"等 CI run 跑完"：发现 run 最多 30×10s，CI 三条腿里最长的是 fast
+    # （新的 timeout-minutes 上限 20 分钟），再加安装/构建余量，因此给 30 而不是按本层测试耗时给；
+    # 否则 CI 偏慢时会把等结果的发版腿掐死。回退路径（找不到 CI run）只跑本层，预算远大于其耗时。
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
+          # 三条腿与 CI 的三个 job 一一对应：分片名必须与 BERRY_TEST_TIER 的合法值一致，
+          # 拼错会让 vitest 在 resolveTier() 里直接抛错（fail-closed，不会静默零用例）。
           - tier: fast
-            # 与 CI 同一公开实测口径：2 forks 1m42s -> 4 forks 1m27s（run 46778076338 / 46788246960）。
-            forks: '4'
-          - tier: heavy
-            # heavy 层的 100k 演示各自在 tmp 物化大仓；公开 CI 实测 2 forks 3m44s vs 3 forks 5m25s，
-            # 多 fork 在 4 vCPU/16GB runner 上只增加内存/CPU 争用，因此保持默认 2。
-            forks: '2'
+          - tier: heavy-a
+          - tier: heavy-b
     env:
       BERRY_E2E_PERF_BUDGET: '5'
       BERRY_E2E_MACHINE_BUDGET: '10'
@@ -47,7 +46,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          # 与 CI 相同 lockfile-keyed pnpm store 缓存：两条腿命中同一份 store。
+          # 与 CI 相同 lockfile-keyed pnpm store 缓存：三条腿命中同一份 store。
           cache: 'pnpm'
           cache-dependency-path: pnpm-lock.yaml
 
@@ -90,16 +89,27 @@ jobs:
         if: steps.ci.outputs.reused != 'true'
         run: pnpm run build
 
-      - name: Run ${{ matrix.tier }} test tier (no CI run to reuse)
-        if: steps.ci.outputs.reused != 'true'
+      # 只有 fast 腿设置 BERRY_TEST_FORKS=4（公开 CI 实测 2 forks 1m42s -> 4 forks 1m27s）。
+      # 两条 heavy 腿刻意不设，沿用 vitest 默认 2：实测 2 forks 3m44s vs 3 forks 5m25s（慢 100s）。
+      # 分叉策略拆成两个 step 而不是用矩阵值绑 env，是为了让"heavy 不覆盖 fork"在 YAML 里可读，
+      # 而不是一个空字符串环境变量。
+      - name: Run fast test tier (4 forks) (no CI run to reuse)
+        if: steps.ci.outputs.reused != 'true' && matrix.tier == 'fast'
         env:
-          BERRY_TEST_TIER: ${{ matrix.tier }}
-          # 与 CI 相同的按层 fork 策略（经 env: 绑定，不在 run: 里插值）：fast=4，heavy=2。
-          BERRY_TEST_FORKS: ${{ matrix.forks }}
+          BERRY_TEST_TIER: fast
+          BERRY_TEST_FORKS: '4'
         run: pnpm run test
 
-      - name: Run 16-task n=3 ablation suite (4 ship redlines)
-        if: steps.ci.outputs.reused != 'true' && matrix.tier == 'heavy'
+      - name: Run heavy shard at default forks (no CI run to reuse)
+        if: steps.ci.outputs.reused != 'true' && matrix.tier != 'fast'
+        env:
+          # 分片名经 env 绑定注入，不在 run: 里插值。合法值只有 heavy-a / heavy-b，拼错即 fail-closed。
+          BERRY_TEST_TIER: ${{ matrix.tier }}
+        run: pnpm run test
+
+      # ablation 随 fast 腿走（与 CI 一致：它已从 heavy 关键路径折进 fast），同样不注入任何 fork/tier。
+      - name: Run 16-task n=3 ablation suite (4 ship redlines) (no CI run to reuse)
+        if: steps.ci.outputs.reused != 'true' && matrix.tier == 'fast'
         run: pnpm run test:ablation
 
   release:
@@ -109,7 +119,7 @@ jobs:
     permissions:
       contents: write
       actions: read
-    # 旧单 job 为 50 分钟（验证+构建+打包）；验证拆到 verify 两条并行腿后，本 job 只剩
+    # 旧单 job 为 50 分钟（验证+构建+打包）；验证拆到 verify 三条并行腿后，本 job 只剩
     # 安装/构建/selftest/打包/发布，30 分钟足够且仍有大量余量。
     timeout-minutes: 30
     steps:
