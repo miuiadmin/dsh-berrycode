@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { harnessBudget } from '../examples/perf-budget.mjs';
+import { PUBLIC_STRIP_PATHS } from '../scripts/public-mirror.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -316,34 +317,62 @@ describe('release workflow security & checksum pack contract', () => {
       ).toBe(true);
     }
 
-    // (vi) PUBLICATION-BLINDNESS GUARD (W113): every `run:` block must be executable in the PUBLIC
-    // mirror, where scripts/publish-public.mjs strips .agents/, AGENTS.md, CLAUDE.md, .claude/, .codex/.
-    // A step referencing a stripped path passes locally and fails on the very first public CI run —
-    // which is exactly how the Wave-111 `check-docs --health` step broke run 46817561341.
-    // The guard's source of truth (publish-public.mjs) is itself stripped from the public mirror, so this
-    // sub-check runs in the private repo only. It cannot go silently vacuous there: with .agents/ present the
-    // script must exist. In the public mirror (no .agents/, no script) the check has already run before publishing.
-    const publishScript = join(REPO_ROOT, 'scripts', 'publish-public.mjs');
-    const isPrivateRepo = existsSync(join(REPO_ROOT, '.agents'));
-    if (isPrivateRepo) expect(existsSync(publishScript), 'private repo must contain scripts/publish-public.mjs').toBe(true);
-    const stripMatch = existsSync(publishScript) ? /const STRIP_PATHS = \[([\s\S]*?)\]/.exec(readFileSync(publishScript, 'utf8')) : null;
-    if (isPrivateRepo) expect(stripMatch, "scripts/publish-public.mjs must declare STRIP_PATHS (the guard's source of truth)").toBeTruthy();
-    const stripPaths = stripMatch ? [...stripMatch[1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!) : [];
-    if (isPrivateRepo) expect(stripPaths.length, 'STRIP_PATHS must not be empty, or this guard becomes vacuous').toBeGreaterThan(0);
+    // (v) PUBLICATION-BLINDNESS GUARD (W113): every `run:` block must be executable in the PUBLIC
+    // mirror, where the publisher removes PUBLIC_STRIP_PATHS (.agents/, AGENTS.md, ...). The boundary is
+    // imported from `scripts/public-mirror.mjs`, a PUBLISHED module, because `scripts/publish-public.mjs`
+    // itself is stripped: reading the publisher here threw ENOENT on every public fast-tier run, i.e. the
+    // guard was blind in exactly the tree it existed to protect. A step referencing a stripped path passes
+    // locally and fails on the very first public CI run — which is exactly how the Wave-111
+    // `check-docs --health` step broke run 46817561341.
+    const stripPaths: readonly string[] = PUBLIC_STRIP_PATHS;
+    expect(
+      stripPaths.length,
+      'the published mirror boundary must not be empty, or this guard becomes vacuous',
+    ).toBeGreaterThan(0);
+    // 非空哨兵：`.agents` 是私有工作区根。若它从边界里消失，整个 Curia 产物都会被发布出去，
+    // 因此必须显式变红，而不是让守卫无声地缩小检查范围。
+    expect(stripPaths, 'the mirror boundary must still strip the private workspace root (.agents)').toContain('.agents');
+    for (const stripped of stripPaths) {
+      expect(stripped, `mirror boundary entry '${stripped}' must be repo-relative`).not.toMatch(/^(?:\/|[A-Za-z]:\\|\.\.)/);
+    }
     for (const [name, raw] of [['ci.yml', ciRaw], ['release.yml', releaseRaw]] as const) {
       for (const block of extractRunBlocks(raw)) {
         for (const stripped of stripPaths) {
           const escaped = stripped.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           expect(
             new RegExp(`(?:^|[\\s\"'=/])${escaped}(?:[/\\s\"']|$)`).test(block.script),
-            `${name} run: block references '${stripped}', which publish-public.mjs strips from the public mirror; ` +
+            `${name} run: block references '${stripped}', which the public mirror strips; ` +
               'this step would fail on the first public CI run. Keep it local-only.',
           ).toBe(false);
         }
       }
     }
 
-    // (v) a tier value that the config does not know must fail closed rather than run zero tests.
+    // (vi) SINGLE-SOURCE-OF-TRUTH GUARD: the publisher must consume the published boundary instead of
+    // keeping a private copy. A copy would let this test validate a boundary that is not the one being
+    // enforced — the same blindness in another shape. Private workspace only: the mirror deliberately has
+    // no publisher (that absence IS the reason the boundary was published), so gate on `.agents`, which
+    // exists exactly in the private tree.
+    if (existsSync(join(REPO_ROOT, '.agents'))) {
+      const publisherPath = join(REPO_ROOT, 'scripts', 'publish-public.mjs');
+      expect(existsSync(publisherPath), 'the private tree must keep scripts/publish-public.mjs').toBe(true);
+      const publisherRaw = readFileSync(publisherPath, 'utf8');
+      expect(
+        publisherRaw,
+        'publish-public.mjs must import PUBLIC_STRIP_PATHS from ./public-mirror.mjs (published single source of truth)',
+      ).toMatch(/import\s*\{[^}]*\bPUBLIC_STRIP_PATHS\b[^}]*\}\s*from\s*'\.\/public-mirror\.mjs'/);
+      const publisherCode = publisherRaw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+      expect(
+        publisherCode,
+        'publish-public.mjs must not redeclare STRIP_PATHS; a private copy silently blinds the guard',
+      ).not.toMatch(/\b(?:const|let|var)\s+STRIP_PATHS\b/);
+      expect(
+        publisherCode,
+        'publish-public.mjs must not inline a duplicate of the boundary contents',
+      ).not.toMatch(/['"]\.agents['"]\s*,\s*['"]AGENTS\.md['"]/);
+    }
+
+    // (vii) a tier value that the config does not know must fail closed rather than run zero tests.
     const configRaw = readFileSync(join(REPO_ROOT, 'vitest.config.ts'), 'utf8');
     expect(configRaw, 'vitest.config.ts must reject unknown tier values').toMatch(/throw new Error/);
     expect(configRaw, 'the accepted tier list must include the shards').toMatch(/heavy-a/);
