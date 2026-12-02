@@ -265,7 +265,8 @@ describe('DSH 0.2.2-rc.5 built bundle & dsh-tools contract (portable)', () => {
 
     const host = createValidatorMockHost();
     try {
-      const svc = mod.apply(host.ctx, {});
+      // 该宿主模拟有斜杠命令通道的部署（Web/Desktop）：显式关闭自举入口，断言其 schema 不含 action=start。
+      const svc = mod.apply(host.ctx, { bootstrapPlanTool: 'never' });
       expect(svc).toBeDefined();
       expect(host.provided.get('berrycode')).toBe(svc);
 
@@ -294,8 +295,8 @@ describe('DSH 0.2.2-rc.5 built bundle & dsh-tools contract (portable)', () => {
         expect(isPlainObject(options), `${toolName} must pass 2nd-arg options object`).toBe(true);
         expect(typeof options?.when, `${toolName} 2nd-arg options.when must be a function`).toBe('function');
         const whenFn = options?.when as (agent?: { readonly id: string; readonly sessionId?: string }) => boolean;
-        // 无 run 的会话只看到自举入口 berry_plan（5628c44），其余工具仍需锁存
-        expect(whenFn({ id: 'agent-t0', sessionId: 'unlatched-t0-session' })).toBe(toolName === 'berry_plan');
+        // 有斜杠命令通道的宿主（此处 bootstrapPlanTool=never）T0 保持零工具：三个工具全部不可见。
+        expect(whenFn({ id: 'agent-t0', sessionId: 'unlatched-t0-session' })).toBe(false);
 
         // 3. Rich JSON Schema parameters.properties matching dsh-tools validator
         expect(isPlainObject(def.parameters), `${toolName}.parameters must be an object`).toBe(true);
