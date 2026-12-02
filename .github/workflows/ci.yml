@@ -11,10 +11,11 @@ on:
 # 关键路径从此是 max(fast, heavy-a, heavy-b)，而不是一条串行的 heavy 腿。
 #
 # 分层由 **step 级** `BERRY_TEST_TIER` 选择：fast | heavy-a | heavy-b。
-# `heavy-a ⊎ heavy-b` 恒等于分层前的 heavy 全集（不删、不跳过任何用例），分片由
-# `evals/helpers/test-tiers.ts` 的 `heavyShard()` 从同一份 measured-cost 列表派生，
-# 由 `evals/test-tier-integrity.test.ts` 守住分区；`evals/ablation-suite/**` 是这两维之外的第三维，
-# 由 `BERRY_INCLUDE_ABLATION=1` 单独门控（`pnpm run test:ablation` 自己带上）。
+# `heavy-a ⊎ heavy-b` 恒等于分层前的 heavy 全集（不删、不跳过任何用例）。分片是
+# `evals/helpers/test-tiers.ts` 的 `heavyShard()` 返回的**静态 LPT 分配表**（按 measured-cost 降序，
+# 每项放进当前声明成本较轻的一侧），由 `evals/test-tier-integrity.test.ts` 按成本重算 LPT、
+# 钉住分区、并要求关键分片不超过真实下界 `max(最大单文件, 总成本/2)` 的 15%；`evals/ablation-suite/**`
+# 是这两维之外的第三维，由 `BERRY_INCLUDE_ABLATION=1` 单独门控（`pnpm run test:ablation` 自己带上）。
 #
 # 维护注记（必须保留）：BERRY_TEST_TIER 只注入"跑测试"那一步，绝不提到 job 级。
 # `test:ablation` 显式只筛 `evals/ablation-suite/ablation.test.ts` 一个文件；job 级 tier 会把它的
@@ -32,11 +33,11 @@ jobs:
     permissions:
       contents: read
     # 公开 CI 实测：fast 层 2 forks 1m42s（run 46778076338）、4 forks 1m27s（run 46788246960，快 15s），
-    # 当前树 fast 层 90 文件。本 job 现在把 ablation（约 63s）从 heavy 关键路径折进来：
-    # 1m27s + 约 1m03s ≈ 2m30s（**估算**：ablation 的 63s 是它在 heavy job 里的实测贡献，折到 fast
-    # 后并不改变它自身耗时；fast 与 ablation 之间没有共享状态）。fast 的测试段约 2m30s，但它不一定
-    # 是最长的一条腿——heavy-a 含 100k 单文件，其下限是该文件自身的运行时间（见 heavy-a 注记）。
-    # 20 分钟 = 该估算的 8 倍，覆盖冷 pnpm store 安装、慢 runner 日与 build 抖动；整数上限是仓库契约要求。
+    # 当前树 fast 层 90 文件。本 job 把 ablation 从 heavy 关键路径折进来。公开 CI 实测（run 46824536763，
+    # commit ec79345）：fast 测试步 59s（26:07→27:06）+ selftest 0s + ablation 34s（27:06→27:40），
+    # 加上 setup/install/build，整个 job = 2m03s（25:41→27:44）。此前注释里的 2m30s 是估算，实测更接近 2m03s。
+    # 但 fast 不一定是关键路径——heavy-a 含 100k 单文件，其下限是该文件自身的运行时间（见 heavy-a 注记）。
+    # 20 分钟 = 实测的 10 倍，覆盖冷 pnpm store 安装、慢 runner 日与 build 抖动；整数上限是仓库契约要求。
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -101,16 +102,21 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # 分片由 `heavyShard('a')` 派生：measured-cost 降序列表的偶数下标（21 文件）。
-    # 注意 parity 分片不是按成本精确对半（那会是 50/50）：它优先保证"最贵的两个文件不同腿"，
-    # 代价是本腿偏重。Wave 111 本机实测：a = 21 文件 / 90 用例 / 253.3s 墙钟（逐文件测试时间合计
-    # 498.6s），b = 21 / 162 / 142.4s（合计 279.5s），即 a 约占 heavy 测试成本的 62–64%，不是 57%。
-    # 本腿包含全层最贵的单个文件（100k 规模演示，本机 175s；历史测量 147.5s）。单文件内部无法再并行，
+    # 分片由 `heavyShard('a')` 返回：静态 LPT 分配的 20 个文件（声明成本合计 345.8s，与 b 的 345.9s
+    # 相差 0.03%）。Wave 111 的索引奇偶分配在这里是 2.1:1 偏斜（公开 CI 实测 run 46824536763：
+    # heavy-a job 3m10s / 测试步 172s vs heavy-b job 1m31s / 测试步 72s；而两者的声明成本只差 56.1% : 43.9%，
+    # 说明墙钟被 100k 单文件主导），所以改成按实测单文件成本的 LPT——它把贵文件分散到两侧，而不是靠下标交错。
+    # 本腿包含全层最贵的单个文件（100k 规模演示，声明成本 135.7s）。单文件内部无法再并行，
     # 它就是这条腿的地板——分片能把 4 分钟级的 heavy 压到接近 100k 单文件自身耗时，但压不到其下。
-    # 公开 CI 实测（未分片的 heavy 全腿，2 forks）：3m44s（run 46778076338）；该数字同时是 100k
-    # 演示在 CI 上的观测上限。按本机分片实测（a 253s vs 全 heavy 489s）外推，本腿在 CI 上约
-    # 2.5–3.5 分钟（**估算**，未在 CI 验证）。因此"fast 2m30s 一定是关键路径"并不成立：若 100k
-    # 在 CI 上接近全 heavy 的 3m44s，本腿会重新成为关键路径。只有 CI 能确认。
+    # 本机实测（02 Dec 2026，2 forks，两片背靠背、无其它套件同时跑）：a = 184.9–198.9s（20 文件 / 175 用例），
+    # b = 161.8–167.0s（22 / 77），完整 heavy 背靠背约 352–364s，即分片把本地关键路径从 ~355s 降到 ~185–200s。
+    # 四对测量，环境有并发 agent 会话（10 核负载 2.5–7.9），所以记区间不记单点。
+    # 公开 CI 实测（未分片的 heavy 全腿，2 forks，run 46807129991）：测试步 273s / job 339s；
+    # 该数字同时是 100k 演示在 CI 上的观测上限。新 LPT 分配的估算（**只有 CI 能确认**）：把 41.9s
+    # 声明成本从 a 挪到 b，按奇偶实测的差分速率 (172-72)/(387.7-304.0)=1.20 s 墙钟/声明秒 折算，
+    # 两片测试步都应落在 ~122s，job 约 2m20s；另一种按"100k 为 a 的下限"的模型给 a≈153s。
+    # 即本腿预期 2m20s–2m35s，比奇偶的 3m10s 降 ~35–45s，并与 fast 的 2m03s 接近。
+    # 因此"哪条腿是关键路径"仍会随 runner 与 100k 抖动而翻转：只有 CI 能确认。
     # 15 分钟 = 估算上限的 4 倍以上，同时是"100k 在 CI 上按本机速度跑"这一最坏情况的 5 倍；整数上限是契约要求。
     timeout-minutes: 15
     steps:
@@ -151,10 +157,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # 互补分片：`heavyShard('b')` = 奇数下标（21 文件；Wave 111 本机实测 142.4s 墙钟 / 279.5s
-    # 逐文件测试时间，约占 heavy 测试成本的 36–38%），不含 100k 演示；本腿最贵的文件是
-    # wave-regression-control-plane-digest（历史约 75.7s；Wave 111 复测 54.5s）。
-    # 按 heavy-a 同一口径估算：本腿在 CI 上约 1.5–2 分钟（**估算**，未在 CI 验证）。
+    # 互补分片：`heavyShard('b')` = 静态 LPT 分配的另外 22 个文件（声明成本合计 345.9s，与 a 的
+    # 345.8s 相差 0.03%），不含 100k 演示；本腿最贵的文件是 wave-regression-control-plane-digest
+    # （声明成本 69.2s）。本机实测（与 a 同一口径）：161.8–167.0s / 22 文件 / 77 用例。
+    # 这也是本片墙钟的区间：a 的墙钟会随等待 100k 文件而波动，b 不依赖它。
+    # 公开 CI 实测（奇偶分配，run 46824536763）：测试步 72s / job 1m31s。新 LPT 分配把 41.9s 声明
+    # 成本从 a 挪进本片，按同一差分速率估算测试步 ~122s / job 约 2m20s（**估算**，只有 CI 能确认）。
     # 与 heavy-a 取同一个 15 分钟上限：两条腿对称才不会被误读成"一条腿更重要"，也避免慢 runner 上
     # 只掐死其中一条。
     timeout-minutes: 15

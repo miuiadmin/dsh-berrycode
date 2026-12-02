@@ -24,19 +24,26 @@
  * a guard failure, not a harmless leftover, because it would let the next
  * reviewer believe a heavy entry still protects the invariant.
  *
- * Wave 111 splits the heavy tier into two derived CI shards (`heavy-a`,
- * `heavy-b`) by index parity over the measured cost order. The same set equation
- * is asserted one level down — shardA ⊎ shardB == HEAVY_TEST_FILES — plus the
- * balance proxy (the two most expensive entries must not share a shard), so the
- * parallel CI pair can never drift into overlapping or truncated coverage.
+ * Wave 111 split the heavy tier into two derived CI shards (`heavy-a`,
+ * `heavy-b`). Wave 113's CI run showed its index-parity assignment was 2.1:1
+ * unbalanced (the single most expensive file and the two next-costliest all
+ * landed in `a`), so the shards are now a STATIC cost-aware (LPT) assignment
+ * declared in the helper. The same set equation is asserted one level down —
+ * shardA ⊎ shardB == HEAVY_TEST_FILES — plus the balance invariant that parity
+ * lacked: the declared shard cost sums must be within 15% of the true lower
+ * bound on the critical shard, `max(largest single file, total/2)`. That turns
+ * a silent re-shard regression into a red test instead of a slow CI leg.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   ABLATION_TEST_DIR,
+  HEAVY_SHARD_FILES,
   HEAVY_SHARD_NAMES,
+  HEAVY_TEST_ENTRIES,
   HEAVY_TEST_FILES,
+  HEAVY_TOTAL_COST_SECONDS,
   REPO_ROOT,
   describeTiers,
   fastExcludes,
@@ -52,6 +59,51 @@ const CONFIG_PATH = join(REPO_ROOT, 'vitest.config.ts');
 const PACKAGE_JSON_PATH = join(REPO_ROOT, 'package.json');
 const SECURITY_MARKER = 'SECURITY-JUSTIFICATION:';
 const SANE_TEST_PATH = /^(?:packages\/[^/]+\/tests\/|evals\/).+\.test\.ts$/;
+
+/**
+ * Declared measured cost per heavy file. `costSeconds` in the helper is the
+ * single source of truth; this map only exists so the shard arithmetic below
+ * reads like the balance statement it checks.
+ */
+const COST_SECONDS = new Map(HEAVY_TEST_ENTRIES.map((entry) => [entry.file, entry.costSeconds]));
+
+/** Tolerance between the declared critical shard and the true lower bound. */
+const BALANCE_TOLERANCE = 0.15;
+
+/** Round to the 0.1s precision the costs are declared at. */
+function round1(seconds: number): number {
+  return Math.round(seconds * 10) / 10;
+}
+
+function sumCostSeconds(files: readonly string[]): number {
+  return round1(files.reduce((sum, file) => sum + (COST_SECONDS.get(file) ?? Number.NaN), 0));
+}
+
+/**
+ * Recompute LPT (longest-processing-time-first) from the declared cost order:
+ * most expensive first, each file to the currently lighter shard, ties to `a`.
+ * Compared against the static `HEAVY_SHARD_FILES` table so the hardcoded split
+ * stays a faithful, reproducible record of the algorithm rather than a tuned
+ * list that happens to balance today.
+ */
+function lptAssignment(): Record<'a' | 'b', string[]> {
+  const shards: Record<'a' | 'b', string[]> = { a: [], b: [] };
+  let costA = 0;
+  let costB = 0;
+  for (const entry of HEAVY_TEST_ENTRIES) {
+    if (costA <= costB) {
+      shards.a.push(entry.file);
+      costA += entry.costSeconds;
+    } else {
+      shards.b.push(entry.file);
+      costB += entry.costSeconds;
+    }
+  }
+  return shards;
+}
+
+/** One `'path', // ~Xs` line inside `HEAVY_SHARD_FILES`. */
+const SHARD_ENTRY_LINE = /^\s*'([^']+\.test\.ts)',\s*\/\/ ~([0-9]+(?:\.[0-9]+)?)s$/;
 
 /**
  * Representative fast-tier owners for the security invariants that must never
@@ -198,30 +250,58 @@ describe('test tier integrity (fast ⊎ heavy == full suite)', () => {
 });
 
 /**
- * Wave 111: CI runs the heavy tier as TWO parallel jobs (`BERRY_TEST_TIER=heavy-a`
- * and `heavy-b`, 2 forks each) so the heavy-bound critical path drops by roughly
- * half (locally 489s full heavy -> 253s on the slower shard). That is only
- * zero-coverage-change if the shards are a true partition of
- * `HEAVY_TEST_FILES`, so the set equation above is restated one level down:
+ * Wave 111 split the heavy tier into TWO parallel CI jobs (`BERRY_TEST_TIER=heavy-a`
+ * and `heavy-b`, 2 forks each). That is only zero-coverage-change if the shards
+ * are a true partition of `HEAVY_TEST_FILES`, so the set equation above is
+ * restated one level down:
  *   shardA ⊎ shardB == HEAVY_TEST_FILES   and   shardA ∩ shardB == ∅
  *
- * Chosen balance invariant: index parity over the measured cost order. The list
- * is ordered by descending measured cost, so "entry 0 and entry 1 are in
- * different shards" is the cheap proxy for "the two worst suites never serialise
- * behind each other in one job". Parity (not contiguous halves) is pinned so a
- * future refactor cannot silently concentrate cost in one shard while the
- * partition assertions above still pass.
+ * Wave 113 CI evidence: index parity produced a 2.1:1 split (heavy-a 3m10s vs
+ * heavy-b 1m31s) because the measured cost order is heavy-tailed — parity put
+ * the 100k demo (the single most expensive file) and the next two costliest in
+ * one shard, while the other shard's worst file was far cheaper. The scheme is
+ * therefore now a static LPT assignment, and balance is no longer a proxy
+ * ("the two most expensive files are in different shards") but a measured-cost
+ * assertion:
+ *
+ *   total   = Σ declared cost over HEAVY_TEST_FILES
+ *   bound   = max(largest single file, total / 2)     <- TRUE lower bound
+ *   critical= max(Σ cost(shardA), Σ cost(shardB))
+ *   require critical <= bound * (1 + 15%)
+ *
+ * The `max(...)` matters: one indivisible file above half the total makes a
+ * 50/50 split arithmetically impossible, so comparing against total/2 alone
+ * would demand the impossible on exactly the CI shape that motivated the split.
+ * Both shard sums must also add back up to the declared total, so a shard that
+ * loses or invents a file cannot pass by making its own denominator smaller.
  */
 describe('heavy tier shards (heavy-a ⊎ heavy-b == HEAVY_TEST_FILES)', () => {
   const shardA = heavyShard('a');
   const shardB = heavyShard('b');
   const heavySet = new Set(HEAVY_TEST_FILES);
+  const allOnDisk = listAllTestFiles();
+  const totalSeconds = round1(
+    HEAVY_TEST_ENTRIES.reduce((sum, entry) => sum + entry.costSeconds, 0),
+  );
+  const shardSecondsA = sumCostSeconds(shardA);
+  const shardSecondsB = sumCostSeconds(shardB);
+  const criticalSeconds = Math.max(shardSecondsA, shardSecondsB);
+  const lighterSeconds = Math.min(shardSecondsA, shardSecondsB);
+  const largestFileSeconds = Math.max(...HEAVY_TEST_ENTRIES.map((entry) => entry.costSeconds));
+  const lowerBoundSeconds = Math.max(largestFileSeconds, totalSeconds / 2);
 
   it('declares exactly the two shard names a and b', () => {
     expect([...HEAVY_SHARD_NAMES]).toEqual(['a', 'b']);
     expect(new Set(HEAVY_SHARD_NAMES).size, 'duplicate heavy shard name').toBe(
       HEAVY_SHARD_NAMES.length,
     );
+    // The accessor must be a pure projection of the static table, so a caller
+    // can never observe a different split than the one guarded here.
+    for (const name of HEAVY_SHARD_NAMES) {
+      expect(heavyShard(name), `heavyShard('${name}') diverges from the static table`).toEqual(
+        HEAVY_SHARD_FILES[name],
+      );
+    }
   });
 
   it('shard a ∪ shard b equals HEAVY_TEST_FILES, with no unknown entry', () => {
@@ -245,11 +325,11 @@ describe('heavy tier shards (heavy-a ⊎ heavy-b == HEAVY_TEST_FILES)', () => {
     );
   });
 
-  it('assigns by index parity, not contiguous halves', () => {
-    // Pins the balancing scheme itself: first-half/second-half would partition
-    // just as correctly while putting every expensive suite in shard a.
-    expect(shardA).toEqual(HEAVY_TEST_FILES.filter((_, index) => index % 2 === 0));
-    expect(shardB).toEqual(HEAVY_TEST_FILES.filter((_, index) => index % 2 === 1));
+  it('every shard entry is a real test file on disk', () => {
+    const missing = [...shardA, ...shardB].filter((file) => !existsSync(join(REPO_ROOT, file)));
+    expect(missing, 'a shard points at a test file that does not exist').toEqual([]);
+    const notOnDisk = [...shardA, ...shardB].filter((file) => !allOnDisk.includes(file));
+    expect(notOnDisk, 'a shard entry is not part of the include globs').toEqual([]);
   });
 
   it('both shards are non-empty and carry a substantial share (explicit floor)', () => {
@@ -274,22 +354,99 @@ describe('heavy tier shards (heavy-a ⊎ heavy-b == HEAVY_TEST_FILES)', () => {
     expect(shardA.length + shardB.length).toBe(HEAVY_TEST_FILES.length);
   });
 
-  it('puts the two most expensive entries in different shards (indices 0 and 1)', () => {
-    // Invariant proxy for balance: HEAVY_TEST_FILES is ordered by measured
-    // descending cost, so indices 0 and 1 are the two worst suites. Parity must
-    // separate them; if a re-measure reorders the list, this assertion is the
-    // one that should force a look at the shard split.
-    expect(HEAVY_TEST_FILES.length, 'need at least two heavy files to split').toBeGreaterThan(1);
-    expect(shardA, 'the most expensive entry must open shard a').toContain(HEAVY_TEST_FILES[0]!);
-    expect(shardB, 'the second most expensive entry must be in shard b').toContain(
-      HEAVY_TEST_FILES[1]!,
+  it('declares a positive measured cost for every heavy file, ordered most to least expensive', () => {
+    // Explicit non-empty floor: without costs the balance assertions below
+    // reduce to NaN comparisons that never fail.
+    expect(HEAVY_TEST_ENTRIES.length, 'HEAVY_TEST_ENTRIES must not be empty').toBeGreaterThan(0);
+    const files = HEAVY_TEST_ENTRIES.map((entry) => entry.file);
+    expect(new Set(files).size, 'HEAVY_TEST_ENTRIES contains a duplicate path').toBe(files.length);
+    // `HEAVY_TEST_FILES` is derived from the cost table; this pins that the two
+    // public surfaces cannot drift apart.
+    expect(files, 'HEAVY_TEST_ENTRIES and HEAVY_TEST_FILES disagree').toEqual([...HEAVY_TEST_FILES]);
+    const malformed = HEAVY_TEST_ENTRIES.filter(
+      (entry) => !Number.isFinite(entry.costSeconds) || entry.costSeconds <= 0,
     );
-    expect(shardA, 'the second most expensive entry leaked into shard a').not.toContain(
-      HEAVY_TEST_FILES[1]!,
+    expect(malformed.map((entry) => entry.file), 'cost must be a positive number of seconds').toEqual(
+      [],
     );
-    expect(shardB, 'the most expensive entry leaked into shard b').not.toContain(
-      HEAVY_TEST_FILES[0]!,
+    for (let index = 1; index < HEAVY_TEST_ENTRIES.length; index += 1) {
+      const previous = HEAVY_TEST_ENTRIES[index - 1]!.costSeconds;
+      const current = HEAVY_TEST_ENTRIES[index]!.costSeconds;
+      expect(
+        previous,
+        `HEAVY_TEST_ENTRIES is not ordered by descending cost at ${HEAVY_TEST_ENTRIES[index]!.file}`,
+      ).toBeGreaterThanOrEqual(current);
+    }
+  });
+
+  it('the declared costs and the two shard sums add up to HEAVY_TOTAL_COST_SECONDS', () => {
+    expect(totalSeconds, 'declared per-file costs do not add up to HEAVY_TOTAL_COST_SECONDS').toBe(
+      HEAVY_TOTAL_COST_SECONDS,
     );
+    expect(
+      round1(shardSecondsA + shardSecondsB),
+      'the two shard sums do not add up to the declared heavy total',
+    ).toBe(HEAVY_TOTAL_COST_SECONDS);
+  });
+
+  it('the static assignment is exactly the LPT result of the declared cost order', () => {
+    const lpt = lptAssignment();
+    expect([...shardA].sort(), 'shard a is not the LPT assignment of the declared costs').toEqual(
+      [...lpt.a].sort(),
+    );
+    expect([...shardB].sort(), 'shard b is not the LPT assignment of the declared costs').toEqual(
+      [...lpt.b].sort(),
+    );
+  });
+
+  it('the critical shard is within the stated tolerance of the true lower bound', () => {
+    // A shard that loses a file makes its own sum smaller and could fake
+    // balance; the total assertion above already forbids that, and this check
+    // states the bound explicitly so the failure message carries the numbers.
+    const tolerance = BALANCE_TOLERANCE;
+    expect(
+      criticalSeconds,
+      `critical shard ${criticalSeconds}s exceeds the true lower bound ${lowerBoundSeconds}s ` +
+        `(largest file ${largestFileSeconds}s, total ${totalSeconds}s, bound = max(largest, total/2)) ` +
+        `by more than ${tolerance * 100}%`,
+    ).toBeLessThanOrEqual(round1(lowerBoundSeconds * (1 + tolerance)));
+
+    // Balanced sums stated the way the split is normally discussed. When one
+    // file exceeds half the total the best achievable ratio is bound/(total-bound),
+    // so the comparison is against that feasible optimum with the same tolerance
+    // (and, when the distribution does allow a true 15% split, against 15%).
+    const bestFeasibleRatio = lowerBoundSeconds / (totalSeconds - lowerBoundSeconds);
+    expect(
+      criticalSeconds / lighterSeconds,
+      `shard sums ${shardSecondsA}s vs ${shardSecondsB}s are more than ` +
+        `${tolerance * 100}% apart beyond what the cost distribution allows ` +
+        `(feasible optimum ratio ${bestFeasibleRatio.toFixed(4)})`,
+    ).toBeLessThanOrEqual(bestFeasibleRatio * (1 + tolerance) + 1e-9);
+    if (totalSeconds / 2 >= largestFileSeconds) {
+      expect(
+        criticalSeconds / lighterSeconds,
+        `shard sums ${shardSecondsA}s vs ${shardSecondsB}s are more than ${tolerance * 100}% apart`,
+      ).toBeLessThanOrEqual(1 + tolerance);
+    }
+  });
+
+  it('the per-entry cost comments match the declared costs', () => {
+    const commented = new Map<string, number>();
+    for (const line of helperSourceLines()) {
+      const match = line.match(SHARD_ENTRY_LINE);
+      if (!match) continue;
+      const [, file, cost] = match;
+      expect(commented.has(file!), `duplicate shard cost comment for ${file}`).toBe(false);
+      commented.set(file!, Number(cost));
+    }
+    expect(commented.size, 'no `// ~Ns` shard cost comments found').toBeGreaterThan(0);
+    const mismatched = HEAVY_TEST_FILES.filter(
+      (file) => commented.get(file) !== COST_SECONDS.get(file),
+    );
+    expect(
+      mismatched,
+      'a shard `// ~Ns` comment disagrees with HEAVY_TEST_ENTRIES.costSeconds',
+    ).toEqual([]);
   });
 
   it('rejects an unknown shard name instead of silently running nothing', () => {

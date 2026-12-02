@@ -27,6 +27,8 @@ const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/^(?:\.\/)
 const localBin = (repoRoot: string, tool: string): string => join(repoRoot, 'node_modules', '.bin', tool);
 const hasAnyFile = (repoRoot: string, names: readonly string[]): boolean => names.some((n) => existsSync(join(repoRoot, n)));
 const isCuriaPath = (p: string): boolean => p === 'AGENTS.md' || p.startsWith('.agents/') || p.startsWith('docs/');
+/** Curia `check-docs.mjs` 候选位，按优先级：私有工作区 `.agents/tools/` → 公开镜像 `evals/fixtures/`（publish-public 的落点）。 */
+const CURIA_DOCS_PATHS = ['.agents/tools/check-docs.mjs', 'evals/fixtures/check-docs.mjs'] as const;
 const isCancelSignal = (v: NativeAnalyzerOptions | CancelSignal | undefined): v is CancelSignal => v !== undefined && 'aborted' in v && typeof v.aborted === 'boolean';
 const realNative = (p: string): string => { try { return realpathSync.native(p); } catch { return resolve(p); } };
 const isSafeTsconfig = (repoRoot: string, cfg: string): boolean => { const s = resolveSafePath(repoRoot, cfg); try { return s.insideRepo && !s.nestedSubmodule && statSync(s.resolvedPath).isFile(); } catch { return false; } };
@@ -105,13 +107,19 @@ function findNearestTsconfigs(repoRoot: string, tsPaths: readonly string[]): str
   }
   return [...found].sort();
 }
+/** 按 CURIA_DOCS_PATHS 顺序 + 两者 cwd 相对变体取首个仍过 isSafeTsconfig 的候选（仓内、非嵌套子模块、真实文件；symlink 逃逸不选），返回仓内相对路径；全不命中为 null（按「缺工具」契约不注册）。 */
+function findCuriaDocsChecker(repoRoot: string): string | null {
+  const realRoot = resolveSafePath(repoRoot, '.').resolvedPath, cands = [...CURIA_DOCS_PATHS, ...CURIA_DOCS_PATHS.map((p) => resolve(process.cwd(), p))];
+  for (const c of cands) if (isSafeTsconfig(repoRoot, c)) { const rel = normPath(relative(realRoot, resolveSafePath(repoRoot, c).resolvedPath)); if (rel) return rel; }
+  return null;
+}
 export function detectNativeAnalyzers(repoRoot: string, changedPaths: readonly string[], options?: DetectAnalyzersOptions): AnalyzerCommandSpec[] {
   const allMode = changedPaths.length === 0;
   const normalized = allMode ? [] : filterSafePaths(repoRoot, changedPaths).map((p) => p.rel);
   const hasMatch = (re: RegExp): boolean => allMode || normalized.some((p) => re.test(p));
   const hasBin = options?.hasBinary ?? ((name: string) => isBinaryOnPath(name));
   const specs: AnalyzerCommandSpec[] = [];
-  if (isSafeTsconfig(repoRoot, '.agents/tools/check-docs.mjs') && (allMode || normalized.some(isCuriaPath))) specs.push({ name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] });
+  const curiaDocs = findCuriaDocsChecker(repoRoot); if (curiaDocs !== null && (allMode || normalized.some(isCuriaPath))) specs.push({ name: 'curia-docs', command: 'node', args: [curiaDocs, '--strict'] });
   const tscBin = localBin(repoRoot, 'tsc');
   if (existsSync(tscBin) && hasMatch(TS_RE)) {
     if (isSafeTsconfig(repoRoot, 'tsconfig.json')) specs.push(hasTsRefs(join(repoRoot, 'tsconfig.json')) ? { name: 'tsc', command: 'node', args: ['-e', TS_VFS_BUILD_SCRIPT, '--', 'tsconfig.json'] } : { name: 'tsc', command: tscBin, args: ['--noEmit'] });
@@ -209,5 +217,8 @@ export async function runNativeAnalyzers(repoRoot: string, changedPaths: readonl
     if (signal?.aborted) aborted = true;
   }
   if (!aborted && !signal?.aborted && findArchManifestPath(repoRoot) !== null) { analyzersRun.push('arch-manifest'); findings.push(...runArchFitnessCheck(repoRoot, changedPaths)); }
+  // 缺工具与其它分析器一致：不注册、不失败（空仓契约要求 ok: true）；但 Curia 工作区（有 `.agents/`）少了检查器 = 文档验证能力静默消失，用 warn 把原因写进报告。
+  // 顺序即成本：`.agents` 与检查器解析都只碰几个 stat，全量 changedPaths 的边界扫描放在最后，正常仓（含公开树）永不触发。
+  if (!aborted && !signal?.aborted && existsSync(join(repoRoot, '.agents')) && findCuriaDocsChecker(repoRoot) === null && (changedPaths.length === 0 || filterSafePaths(repoRoot, changedPaths).some((p) => isCuriaPath(p.rel)))) findings.push({ analyzer: 'curia-docs', severity: 'warn', path: '.', message: 'curia-docs did not run: no check-docs.mjs at .agents/tools/ or evals/fixtures/ (Curia workspace present)' });
   return { ok: !aborted && findings.every((f) => f.severity !== 'error'), analyzersRun, cachedAnalyzers, durationMs: Math.round(performance.now() - start), findings };
 }

@@ -88,7 +88,7 @@ pnpm run verify      # 完整验证门禁：docs + typecheck + build + test:all 
 node packages/cli/lib/bin.js selftest
 ```
 
-测试分两层：`fast` 是默认内循环，`heavy` 是真实大规模集成；两层并集恒等于全量、不删任何测试。CI 是三个无条件并行 job——`fast`（额外执行消融套件）、`heavy-a`、`heavy-b`；后两者是 `heavy` 按成本序列表索引奇偶派生的互补分片，并集仍等于完整 `heavy`。层清单、分片规则与漂移守卫的唯一归属分别是 [evals/helpers/test-tiers.ts](./evals/helpers/test-tiers.ts) 与 [evals/test-tier-integrity.test.ts](./evals/test-tier-integrity.test.ts)，完整口径见[架构文档](./docs/ARCHITECTURE.md) §8.3。平衡原则：正确性与安全不变量留在 `fast` 层，让坏构建或安全回归在内循环就被抓住；昂贵的真实尺度证明留在 `heavy` 层，让它们服务发版而不拖累每次编辑。
+测试分两层：`fast` 是默认内循环，`heavy` 是真实大规模集成；两层并集恒等于全量、不删任何测试。CI 是三个无条件并行 job——`fast`（额外执行消融套件）、`heavy-a`、`heavy-b`；后两者是 `heavy` 按实测单文件成本做 LPT（最长优先）静态分配的两条互补分片，并集仍等于完整 `heavy`，守卫会按成本重算并对照理论下界 `max(最大单文件, 总成本/2)` 校验平衡。层清单、分片规则与漂移守卫的唯一归属分别是 [evals/helpers/test-tiers.ts](./evals/helpers/test-tiers.ts) 与 [evals/test-tier-integrity.test.ts](./evals/test-tier-integrity.test.ts)，完整口径见[架构文档](./docs/ARCHITECTURE.md) §8.3。平衡原则：正确性与安全不变量留在 `fast` 层，让坏构建或安全回归在内循环就被抓住；昂贵的真实尺度证明留在 `heavy` 层，让它们服务发版而不拖累每次编辑。
 
 > ⚠️ 注意：**裸 `pnpm test` 已不等同于全量**——它只跑 `fast` 层。要全量请用 `pnpm run test:all`，脚本与 CI 也不得依赖裸 `pnpm test` 拿全量覆盖。
 

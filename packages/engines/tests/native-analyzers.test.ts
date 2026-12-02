@@ -329,6 +329,114 @@ describe('output parsing & tsc / linter execution', () => {
   });
 });
 
+describe('W113: curia-docs discovery across the private/public mirror boundary', () => {
+  it('registers and actually RUNS curia-docs when the checker exists only at the published evals/fixtures location', async () => {
+    const repo = makeTempRepo();
+    const marker = join(repo, 'checker-ran.txt');
+    writeRepoFile(repo, 'evals/fixtures/check-docs.mjs', `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\n`);
+    writeRepoFile(repo, 'docs/ARCHITECTURE.md', '# Architecture\n');
+    writeRepoFile(repo, 'src/app.ts', 'export const a = 1;\n');
+
+    // The published mirror strips `.agents/`: this temp repo is the public layout, checker only under evals/fixtures.
+    expect(existsSync(join(repo, '.agents'))).toBe(false);
+    const expected = [{ name: 'curia-docs', command: 'node', args: ['evals/fixtures/check-docs.mjs', '--strict'] }];
+    expect(detectNativeAnalyzers(repo, ['docs/ARCHITECTURE.md'])).toEqual(expected);
+    expect(detectNativeAnalyzers(repo, [])).toEqual(expected);
+    expect(detectNativeAnalyzers(repo, ['src/app.ts'])).toEqual([]);
+
+    const report = await runNativeAnalyzers(repo, ['docs/ARCHITECTURE.md']);
+    expect(report.analyzersRun).toEqual(['curia-docs']);
+    expect(report.ok).toBe(true);
+    // Proof of real execution, not just registration: the published checker wrote its marker.
+    expect(readFileSync(marker, 'utf8')).toBe('ran');
+  });
+
+  it('prefers the private .agents/tools location when both layouts exist', () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, '.agents/tools/check-docs.mjs', '');
+    writeRepoFile(repo, 'evals/fixtures/check-docs.mjs', '');
+    writeRepoFile(repo, 'docs/guide.md', '# Guide\n');
+
+    expect(detectNativeAnalyzers(repo, ['docs/guide.md'])).toEqual([
+      { name: 'curia-docs', command: 'node', args: ['.agents/tools/check-docs.mjs', '--strict'] },
+    ]);
+  });
+
+  it('keeps the existing containment contract for the published location (escaping symlink / nested submodule rejected)', async () => {
+    const repo = makeTempRepo(), outside = makeTempRepo(), marker = join(outside, 'pwned.txt');
+    writeRepoFile(outside, 'evil-check-docs.mjs', `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'pwned');\n`);
+    writeRepoFile(repo, 'docs/guide.md', '# Guide\n');
+    mkdirSync(join(repo, 'evals/fixtures'), { recursive: true });
+    symlinkSync(join(outside, 'evil-check-docs.mjs'), join(repo, 'evals/fixtures/check-docs.mjs'));
+
+    expect(detectNativeAnalyzers(repo, ['docs/guide.md'])).toEqual([]);
+    const report = await runNativeAnalyzers(repo, ['docs/guide.md']);
+    expect(report.analyzersRun).toEqual([]);
+    expect(() => readFileSync(marker, 'utf8')).toThrow();
+
+    const subRepo = makeTempRepo();
+    writeRepoFile(subRepo, 'vendor/sub/.git', 'gitdir: ../../.git/modules/sub\n');
+    writeRepoFile(subRepo, 'vendor/sub/check-docs.mjs', 'process.exit(1);\n');
+    writeRepoFile(subRepo, 'docs/guide.md', '# Guide\n');
+    mkdirSync(join(subRepo, 'evals/fixtures'), { recursive: true });
+    symlinkSync(join(subRepo, 'vendor/sub/check-docs.mjs'), join(subRepo, 'evals/fixtures/check-docs.mjs'));
+    expect(detectNativeAnalyzers(subRepo, ['docs/guide.md'])).toEqual([]);
+  });
+
+  it('public layout without AGENTS.md (stripped in the mirror) still triggers on docs/ changes', () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, 'evals/fixtures/check-docs.mjs', '');
+    writeRepoFile(repo, 'docs/ARCHITECTURE.md', '# Architecture\n');
+    writeRepoFile(repo, 'docs/nested/deep/doc.md', '# Deep\n');
+
+    expect(existsSync(join(repo, 'AGENTS.md'))).toBe(false);
+    expect(detectNativeAnalyzers(repo, ['docs/ARCHITECTURE.md']).map((s) => s.name)).toEqual(['curia-docs']);
+    expect(detectNativeAnalyzers(repo, ['docs/nested/deep/doc.md']).map((s) => s.name)).toEqual(['curia-docs']);
+    expect(detectNativeAnalyzers(repo, ['src/index.ts'])).toEqual([]);
+  });
+
+  it('resolves cwd-relative candidates inside repoRoot and never adopts a foreign cwd repo checker', () => {
+    const repo = makeTempRepo(), foreign = makeTempRepo(), prev = process.cwd();
+    writeRepoFile(repo, 'nested/evals/fixtures/check-docs.mjs', '');
+    writeRepoFile(repo, 'docs/guide.md', '# Guide\n');
+    writeRepoFile(foreign, 'evals/fixtures/check-docs.mjs', '');
+    try {
+      process.chdir(join(repo, 'nested'));
+      expect(detectNativeAnalyzers(repo, ['docs/guide.md'])).toEqual([
+        { name: 'curia-docs', command: 'node', args: ['nested/evals/fixtures/check-docs.mjs', '--strict'] },
+      ]);
+      process.chdir(foreign);
+      expect(detectNativeAnalyzers(repo, ['docs/guide.md'])).toEqual([]);
+    } finally {
+      process.chdir(prev);
+    }
+  });
+
+  it('records an explicit reason instead of silently skipping when a Curia workspace has no checker anywhere', async () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, 'docs/guide.md', '# Guide\n');
+    mkdirSync(join(repo, '.agents'), { recursive: true });
+    writeRepoFile(repo, 'src/app.ts', 'export const a = 1;\n');
+
+    expect(detectNativeAnalyzers(repo, ['docs/guide.md'])).toEqual([]);
+    const report = await runNativeAnalyzers(repo, ['docs/guide.md']);
+    // Missing tool => not registered and NOT a failure (same contract as a missing oxlint/ruff binary), but no longer silent.
+    expect(report.ok).toBe(true);
+    expect(report.analyzersRun).toEqual([]);
+    expect(report.findings).toEqual([
+      { analyzer: 'curia-docs', severity: 'warn', path: '.', message: expect.stringContaining('curia-docs did not run') },
+    ]);
+    expect(report.findings[0]?.message).toContain('evals/fixtures');
+
+    // No false positive for a repo that is not a Curia workspace (no `.agents/` marker) and has no checker.
+    const plain = makeTempRepo();
+    writeRepoFile(plain, 'docs/guide.md', '# Guide\n');
+    expect((await runNativeAnalyzers(plain, ['docs/guide.md'])).findings).toEqual([]);
+    // ...and non-Curia changes never emit the diagnostic even inside a Curia workspace.
+    expect((await runNativeAnalyzers(repo, ['src/app.ts'])).findings).toEqual([]);
+  });
+});
+
 describe('real integration execution of .agents/tools/check-docs.mjs --strict', () => {
   it('runs the real workspace .agents/tools/check-docs.mjs --strict and passes with ok: true', async () => {
     const report = await runNativeAnalyzers(WORKSPACE_ROOT, ['docs/ARCHITECTURE.md']);

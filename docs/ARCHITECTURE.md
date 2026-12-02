@@ -533,17 +533,17 @@ dsh-berrycode/
 
 ### 8.3 测试分层：`fast` / `heavy`（CI 再拆 `heavy-a` / `heavy-b`）/ `all`（并集恒等于全量，CI 三路并行）
 
-测试不再是一次单体长跑，而是两层互不重叠、且**并集恰等于全量**的集合；`heavy` 在 CI 上再按索引奇偶派生为 `heavy-a` / `heavy-b` 两个**真分区**分片（`a ⊎ b == heavy`，不删、不跳过任何用例）。层清单与分片规则唯一归属 [evals/helpers/test-tiers.ts](../evals/helpers/test-tiers.ts)，漂移守卫为 [evals/test-tier-integrity.test.ts](../evals/test-tier-integrity.test.ts)（漏项、重复、未归类文件一律判红），因此本文不手抄文件名、用例数或实测耗时。
+测试不再是一次单体长跑，而是两层互不重叠、且**并集恰等于全量**的集合；`heavy` 在 CI 上再按实测单文件成本做**静态 LPT（最长优先）双路分配**，得到 `heavy-a` / `heavy-b` 两个**真分区**分片（`a ⊎ b == heavy`，不删、不跳过任何用例）。层清单与分片归属唯一归属 [evals/helpers/test-tiers.ts](../evals/helpers/test-tiers.ts)，漂移守卫为 [evals/test-tier-integrity.test.ts](../evals/test-tier-integrity.test.ts)（漏项、重复、未归类文件一律判红；分片按成本重算比对、并要求关键分片不超过真实下界 `max(最大单文件, 总成本/2)` 的 15%），因此本文不手抄文件名、用例数或实测耗时。
 
 | 层 / 选择器 | 目的 | 命令 | 边界 |
 | --- | --- | --- | --- |
 | `fast`（默认） | 日常开发内循环，目标几分钟内给出反馈 | `pnpm test`（等价 `BERRY_TEST_TIER=fast pnpm run test`） | **必须**承载全部正确性与安全不变量：R1 凭据、R2 逃逸/符号链接/嵌套子模块、R4 硬链接与测试锁定、控制面篡改、防火墙围栏、租约归属、哨兵完整性、提示词围栏 |
 | `heavy` | 完整重层：真实大规模集成证明 | `pnpm run test:heavy` | 只放昂贵但真实的尺度证据；不得成为某条正确性/安全断言的唯一居所 |
-| `heavy-a` / `heavy-b` | 重层在 CI 上的两个互补分片（按成本序列表的索引奇偶派生） | `pnpm run test:heavy-a` / `pnpm run test:heavy-b` | 二者是 `heavy` 的真分区，并集恒等于 `heavy`；单独跑任一分片都不等于完整重层 |
+| `heavy-a` / `heavy-b` | 重层在 CI 上的两个互补分片（按实测成本静态 LPT 分配，两片声明成本差 ≤ 1%） | `pnpm run test:heavy-a` / `pnpm run test:heavy-b` | 二者是 `heavy` 的真分区，并集恒等于 `heavy`；单独跑任一分片都不等于完整重层 |
 | `all` | 全量，即 `fast ∪ heavy` | `pnpm run test:all`（等价未设置 `BERRY_TEST_TIER`） | 与分层前的完整套件逐项相等，不删任何测试 |
 
 `BERRY_TEST_TIER` 的合法值是 `fast`、`heavy`、`heavy-a`、`heavy-b`、`all`（未设置等同 `all`）；未知值直接报错，不会静默跑零个文件。
 
-**平衡原则**：正确性与安全不变量放在 fast 层，让坏构建或安全回归在内循环就被抓住；昂贵的真实尺度证明放在 heavy 层，让它们服务发版而不拖慢每次编辑。CI 是**三个无条件并行 job**：`fast`（内循环门禁，并额外执行消融套件）、`heavy-a`、`heavy-b`；任何一条失败本次 CI 即失败，墙钟取决于最慢的一条腿而非三路之和。两个重层分片由 `heavyShard()` 从同一份成本序列表派生，`heavy` 本身仍是完整重层，所以本地与脚本用 `pnpm run test:heavy` 的行为不变。`pnpm run verify` 固定走 `test:all`，不会因默认命令变快而丢掉 heavy 证明。
+**平衡原则**：正确性与安全不变量放在 fast 层，让坏构建或安全回归在内循环就被抓住；昂贵的真实尺度证明放在 heavy 层，让它们服务发版而不拖慢每次编辑。CI 是**三个无条件并行 job**：`fast`（内循环门禁，并额外执行消融套件）、`heavy-a`、`heavy-b`；任何一条失败本次 CI 即失败，墙钟取决于最慢的一条腿而非三路之和。两个重层分片由 `heavyShard()` 返回**静态 LPT 分配表**（数据而非派生：CI 必须确定性，守卫按声明成本重算 LPT 并与该表逐项比对），`heavy` 本身仍是完整重层，所以本地与脚本用 `pnpm run test:heavy` 的行为不变。`pnpm run verify` 固定走 `test:all`，不会因默认命令变快而丢掉 heavy 证明。
 
 > ⚠️ **语义变更**：裸 `pnpm test` 自本条起只跑 fast 层，**不再等同于全量**。需要全量覆盖的脚本与发版检查必须显式使用 `pnpm run test:all`；CI 则以 `fast` + `heavy-a` + `heavy-b` 三个并行 job 覆盖同一全集，不依赖裸 `pnpm test`。显式导出的 `BERRY_TEST_TIER` 始终优先于脚本默认值。消融套件是第三维，在任意层下都需 `BERRY_INCLUDE_ABLATION=1` 才纳入（CI 的 `fast` job 通过 `pnpm run test:ablation` 单独执行）。
