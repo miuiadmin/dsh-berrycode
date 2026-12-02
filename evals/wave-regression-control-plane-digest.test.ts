@@ -1127,7 +1127,11 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
         expect(enumerated).toBe(FILE_COUNT);
         await controlPlaneOk('healthy world: pre-rebuild');
         const dirty = await listDirtyPaths(repo);
-        expect(dirty.filter((d) => d.untracked && d.status === '?').length, 'healthy world: no phantom untracked entries').toBe(0);
+        const phantom = dirty.filter((d) => d.untracked && d.status === '?');
+        // Diagnostics on failure: a sample of phantom entries plus git's own view, so a runner-only git behaviour can be diagnosed from the log.
+        const sample = JSON.stringify(phantom.slice(0, 3).map((d) => ({ path: d.path, status: d.status, raw: (d as { raw?: string }).raw })));
+        const gitView = gitProbe(repo, ['status', '--porcelain=v2', '-z', '-uall', '--ignored=matching']).stdout.split('\0').filter(Boolean).slice(0, 3);
+        expect(phantom.length, `healthy world: no phantom untracked entries (sample=${sample} git=${gitView.join(' | ')})`).toBe(0);
         expect(dirty, 'healthy world: engine must report the repo clean').toEqual([]);
       }
 

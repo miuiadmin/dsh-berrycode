@@ -136,13 +136,13 @@ describe('R5 — MCP read-write tools', () => {
   });
 
   describe('parity with the built-in read tool', () => {
-    it('a read-only MCP tool naming a forbidden path is denied exactly like the built-in read tool (pre-existing rule, pinned)', async () => {
+    it('a read-only MCP tool naming a forbidden path behaves exactly like the built-in read tool: allowed (forbidden globs are write-only zones; R1 governs reads)', async () => {
       const h = setupActiveRun({ state: 'PAUSED' });
       const mcp = await h.pre('mcp__x__read_file', { path: 'forbidden/secret.ts' });
       const builtin = await h.pre('read', { file_path: 'forbidden/secret.ts' });
-      expect(mcp?.kind).toBe('deny');
+      expect(builtin?.kind, 'built-in read of a forbidden path').toBeUndefined();
       expect(mcp?.kind).toBe(builtin?.kind);
-      expect(mcp?.reason).toMatch(/R2_NON_GOAL/);
+      expect(mcp?.kind).toBe(builtin?.kind);
     });
 
     it('a read-only MCP tool naming an R1 path is denied (R1 applies to reads)', async () => {

@@ -683,7 +683,25 @@ export async function listDirtyInternal(repoRoot: string): Promise<DirtyListDeta
   const heavyDirs = new Map<string, string>();
   const ignoredTruncated = parsePorcelainV2Records(repoRoot, res.stdout, out, indexEntries, renames, heavyDirs);
   await appendDirtyGitlinks(realRoot, gitlinks, fallback, out);
+  await dropPhantomUntracked(repoRoot, out);
   return { dirty: out, gitlinks: new Set(gitlinks.keys()), indexEntries, renames, ignoredTruncated, heavyDirs };
+}
+
+/**
+ * R5 (seen on CI with git 2.56 + split-index + core.untrackedCache): `status --porcelain=v2 -uall` listed every tracked
+ * path as `?`. A path present in the index is tracked by definition, so such entries are dropped. The cross-check runs one
+ * `ls-files -z` only when the status output contains untracked entries.
+ */
+export async function dropPhantomUntracked(repoRoot: string, out: DirtyPathEntry[]): Promise<void> {
+  if (!out.some((e) => e.untracked && e.status === '?')) return;
+  const res = await execHardenedGit(repoRoot, ['ls-files', '-z']);
+  if (res.exitCode !== 0) return;
+  const tracked = new Set(res.stdout.split('\0').filter(Boolean));
+  if (tracked.size === 0) return;
+  for (let i = out.length - 1; i >= 0; i -= 1) {
+    const e = out[i]!;
+    if (e.untracked && e.status === '?' && tracked.has(e.path)) out.splice(i, 1);
+  }
 }
 
 export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPathEntry[]> {

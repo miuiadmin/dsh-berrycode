@@ -752,7 +752,8 @@ function evaluateSingleTargetPath(
 /** 与本次写相关的违规：无边界检查时只看 R1；否则全部，并在大小写不敏感文件系统上并入折叠比较命中。 */
 function writeViolationsFor(fw: FirewallDecision, resolvedTarget: string, c: PathCheckContext): FirewallDecision['violations'] {
   const relevant = c.needsBoundaryCheck ? fw.violations : fw.violations.filter((v) => R1_CODES.has(v.code));
-  const folded = relevant.length === 0 && isCaseInsensitiveFs(c.realRepoRoot) ? foldedLockViolations(resolvedTarget, c) : [];
+  // R5: the folded re-check is for write targets only — forbidden/locked zones are write zones, reads stay R1-only on every filesystem.
+  const folded = c.needsBoundaryCheck && relevant.length === 0 && isCaseInsensitiveFs(c.realRepoRoot) ? foldedLockViolations(resolvedTarget, c) : [];
   return [...relevant, ...folded];
 }
 
