@@ -316,6 +316,27 @@ describe('release workflow security & checksum pack contract', () => {
       ).toBe(true);
     }
 
+    // (vi) PUBLICATION-BLINDNESS GUARD (W113): every `run:` block must be executable in the PUBLIC
+    // mirror, where scripts/publish-public.mjs strips .agents/, AGENTS.md, CLAUDE.md, .claude/, .codex/.
+    // A step referencing a stripped path passes locally and fails on the very first public CI run —
+    // which is exactly how the Wave-111 `check-docs --health` step broke run 46817561341.
+    const stripMatch = /const STRIP_PATHS = \[([\s\S]*?)\]/.exec(readFileSync(join(REPO_ROOT, 'scripts', 'publish-public.mjs'), 'utf8'));
+    expect(stripMatch, "scripts/publish-public.mjs must declare STRIP_PATHS (the guard's source of truth)").toBeTruthy();
+    const stripPaths = [...stripMatch![1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!);
+    expect(stripPaths.length, 'STRIP_PATHS must not be empty, or this guard becomes vacuous').toBeGreaterThan(0);
+    for (const [name, raw] of [['ci.yml', ciRaw], ['release.yml', releaseRaw]] as const) {
+      for (const block of extractRunBlocks(raw)) {
+        for (const stripped of stripPaths) {
+          const escaped = stripped.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          expect(
+            new RegExp(`(?:^|[\\s\"'=/])${escaped}(?:[/\\s\"']|$)`).test(block.script),
+            `${name} run: block references '${stripped}', which publish-public.mjs strips from the public mirror; ` +
+              'this step would fail on the first public CI run. Keep it local-only.',
+          ).toBe(false);
+        }
+      }
+    }
+
     // (v) a tier value that the config does not know must fail closed rather than run zero tests.
     const configRaw = readFileSync(join(REPO_ROOT, 'vitest.config.ts'), 'utf8');
     expect(configRaw, 'vitest.config.ts must reject unknown tier values').toMatch(/throw new Error/);

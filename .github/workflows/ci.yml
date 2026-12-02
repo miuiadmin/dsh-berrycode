@@ -61,8 +61,10 @@ jobs:
 
       # 只读工作区体检（上游载荷/桥、AGENTS.md 体量与占位符、生命周期腐烂、影子目录），正常退出 0、
       # 不修改任何文件；与 --strict 分开跑，避免把"结构告警"和"体检观察"混进同一个退出码。
-      - name: Workspace health (check-docs --health, read-only)
-        run: node .agents/tools/check-docs.mjs --health
+      # 注意：`check-docs --health` 是**私有工作区**检查（.agents 载荷完整性、CLAUDE/.claude/.codex 软链、
+      # plans 生命周期）。公开镜像发布时会剥离 .agents/、AGENTS.md、CLAUDE.md、.claude/、.codex/
+      # （见 scripts/publish-public.mjs 的 STRIP_PATHS），因此该步骤在公开仓必然 `Cannot find module`。
+      # 本地/私有工作区可手动跑；CI 只跑 --strict，它已被发布脚本重写到 evals/fixtures/check-docs.mjs。
 
       - name: Typecheck workspace
         run: pnpm run typecheck
