@@ -1,5 +1,5 @@
 /**
- * Single source of truth for the test tiers (Wave 105).
+ * Single source of truth for the test tiers (Wave 105; rebalanced in Wave 107).
  *
  * Contract (also encoded in `vitest.config.ts`):
  * - `BERRY_TEST_TIER` unset or `all` -> the full current suite; this is the
@@ -16,15 +16,28 @@
  * ablation file).
  *
  * `HEAVY_TEST_FILES` is measured, not guessed. Two classes belong here:
- * 1. measured slow files (Wave 105 baseline, re-measured in Wave 106 with
- *    2 forks on the reference host);
+ * 1. measured slow files, re-measured in Wave 107 on the reference host
+ *    (02 Dec 2026, default 2 forks, one suite at a time, per-file wall clock
+ *    from the vitest JSON reporter);
  * 2. real end-to-end demos, long scenario/integration suites and
  *    release-readiness suites whose runtime belongs on the release loop, not
  *    the edit loop.
- * The trailing `~Ns` comments are the fast-tier measurement, not a budget;
+ * The trailing `~Ns` comments are the per-file measurement, not a budget;
  * re-measure and update both list and comments when a file moves. A suite is
  * only eligible for class 2 when it carries no security invariant, or when
  * that invariant has a named fast-tier owner left behind (see comments).
+ *
+ * Wave 107 budget rule: a cheap heavy file may move back to fast only while the
+ * resulting fast wall clock stays <= 110s. Measured on the frozen Wave 107 tree
+ * (one suite at a time, repo-default 2 forks): fast went 81 files / 1393 tests
+ * / 113.55s -> 93 files / 1429 tests / 123.70s when the 12 cheapest heavy files
+ * (18.4s of test time) moved in, i.e. +10.2s wall, which is 106.3s on the
+ * recorded 97.6s reference host — inside budget. The 15 cheap files left in this
+ * list total ~58s more test time (~32s wall at the measured 1.8x fork
+ * throughput) and would land fast near 138s reference-equivalent, so they stay
+ * until the fast tier itself gets cheaper. 13 or 14 files would have been
+ * ~107.6s / ~109.0s: inside the 110s cap but inside the +/-2s measurement
+ * noise, so the move stops at 12.
  *
  * Curia rule 1: the count is derived from this list and from disk, never
  * hand-copied into a second place. `evals/test-tier-integrity.test.ts` guards
@@ -33,7 +46,8 @@
  * SECURITY REDLINE: a suite covering a security invariant (everything under
  * `packages/*\/tests` plus the `evals/wave10x-*` hardening files) may only be
  * relegated to the slow tier with a one-line `SECURITY-JUSTIFICATION:` comment
- * directly above its entry. The guard test fails otherwise.
+ * directly above its entry. The guard test fails otherwise (and fails on a
+ * comment that no longer justifies a live heavy entry).
  */
 import { readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -47,69 +61,66 @@ export const ABLATION_TEST_DIR = 'evals/ablation-suite';
 /**
  * Slow test files, repo-relative, ordered by measured descending cost.
  *
- * Wave 106 re-measurement (2 forks, quiet host): the 22 Wave-105 entries plus
- * the non-security E2E/demo/release suites below. Security-critical suites stay
- * in fast; where an E2E suite also touches a security boundary, the comment
- * names the surviving fast-tier owner of that invariant.
+ * Wave 107 re-measurement (2 forks, one suite at a time): 22 accumulated
+ * per-wave audit/demo suites were consolidated in Wave 107 into
+ * `evals/wave-regression-*.test.ts` (assertions preserved), so this list keeps
+ * only the merged poor cousins that are genuinely slow, plus the demo/E2E files
+ * that belong on the release loop. Security-critical suites stay in fast; where
+ * an E2E suite also touches a security boundary, the comment names the
+ * surviving fast-tier owner of that invariant.
  */
 export const HEAVY_TEST_FILES: readonly string[] = [
-  'evals/planetary-space-ground-100k-scale-demo.test.ts', // ~160s
-  'evals/planetary-telco-50k-scale-demo.test.ts', // ~104s
-  'evals/global-erp-10k-scale-demo.test.ts', // ~38s
-  'evals/bundle-partial-clone-demo.test.ts', // ~27s
-  'evals/mega-diff-rename-linearity-demo.test.ts', // ~27s
-  'evals/wave89-audit-and-demo64-66-regression.test.ts', // ~25s
-  'evals/enterprise-mono-sparse-worktree-demo.test.ts', // ~23s
-  'evals/worktree-move-indexv4-demo.test.ts', // ~22s
-  'evals/energy-grid-scada-chaos-demo.test.ts', // ~22s
-  'evals/attributes-filters-encoding-demo.test.ts', // ~20s
-  'evals/automotive-adas-safety-monorepo-demo.test.ts', // ~16s
-  'evals/stress-and-endurance.test.ts', // ~14s
-  'evals/memory-and-long-session-endurance.test.ts', // ~14s
+  'evals/planetary-space-ground-100k-scale-demo.test.ts', // ~147.5s
+  'evals/wave-regression-control-plane-digest.test.ts', // ~75.7s; merged wave86+87+89 audit
+  'evals/global-erp-10k-scale-demo.test.ts', // ~37.0s
+  'evals/mega-diff-rename-linearity-demo.test.ts', // ~29.1s
+  'evals/bundle-partial-clone-demo.test.ts', // ~27.1s
+  'evals/wave-regression-control-plane-spawn-and-object-store.test.ts', // ~24.5s; merged wave77+85 audit
+  // 历史回归考古（wave 累积断言，已由当前安全所有者 token 化覆盖）：合并后是单个大文件、无法内部并行，
+  // 放在快层会拖慢内循环。当前安全所有者（wave10x hardening + packages/*/tests）仍留在快层。
+  'evals/wave-regression-oracle-and-analyzers.test.ts', // ~21.4s; merged wave73+75+76+82 audit
+  'evals/wave-regression-rollback-and-bytes.test.ts', // ~14.8s; merged wave88+92+93+94+95+96 audit
+  'evals/wave-regression-store-sentinel-and-lock.test.ts', // ~9.3s; merged wave78+79+80+99 audit
+  'evals/wave-regression-path-guards-and-vfs.test.ts', // ~7.7s; merged wave81+83+84 audit
+  'evals/worktree-move-indexv4-demo.test.ts', // ~23.6s
+  'evals/enterprise-mono-sparse-worktree-demo.test.ts', // ~22.5s
+  'evals/energy-grid-scada-chaos-demo.test.ts', // ~21.0s
+  'evals/attributes-filters-encoding-demo.test.ts', // ~18.5s
+  'evals/automotive-adas-safety-monorepo-demo.test.ts', // ~17.2s
+  'evals/stress-and-endurance.test.ts', // ~16.6s
+  'evals/memory-and-long-session-endurance.test.ts', // ~16.6s
   // SECURITY-JUSTIFICATION: git-workspace.test.ts exercises real git binaries, not a security invariant itself; the security invariants live in firewall/fsm/ported-domain-security-invariants/selftest and stay in fast.
-  'packages/engines/tests/git-workspace.test.ts', // ~13s
-  'evals/wave87-audit-and-demo58-60-regression.test.ts', // ~13s
-  'evals/wave86-audit-and-demo55-57-regression.test.ts', // ~13s
-  'evals/cybersecurity-siem-soar-demo.test.ts', // ~12s
-  'evals/rebase-rerere-recovery-demo.test.ts', // ~12s
-  'evals/real-world-scenarios.test.ts', // ~11s
-  'evals/edtech-lms-monorepo-i18n-demo.test.ts', // ~10s
-  'evals/wave77-audit-and-demo28-30-regression.test.ts', // ~10s
-  'evals/wave85-audit-and-demo52-54-regression.test.ts', // ~10s
-  'evals/dogfood-self-hosting.test.ts', // ~8.5s; R4 locked-test rollback still owned by selftest.test.ts (fast)
-  'evals/t3-multi-slice-vitest-real-world.test.ts', // ~8.0s; closure lock owned by judge-oracle-edge-cases #3, firewall by firewall*.test.ts
+  'packages/engines/tests/git-workspace.test.ts', // ~14.8s
+  'evals/rebase-rerere-recovery-demo.test.ts', // ~13.5s
+  'evals/real-world-scenarios.test.ts', // ~12.0s
+  'evals/cybersecurity-siem-soar-demo.test.ts', // ~12.0s
+  'evals/edtech-lms-monorepo-i18n-demo.test.ts', // ~11.7s
+  'evals/t3-multi-slice-vitest-real-world.test.ts', // ~10.1s; closure lock owned by judge-oracle-edge-cases #3, firewall by firewall*.test.ts
   // SECURITY-JUSTIFICATION: ultracode-e2e.test.ts is a lifecycle/endurance E2E over built bundles; the security invariants (R1/R2/R4, firewall, lease, sentinel) are owned by packages/engines/tests/selftest.test.ts, packages/core/tests/firewall.test.ts and evals/wave102-trust-p2.test.ts, all fast.
-  'packages/dsh-host/tests/ultracode-e2e.test.ts', // ~7.2s
-  'evals/breakers-demo.test.ts', // ~6.0s; no security invariant
-  'evals/monorepo-scale-50tasks.test.ts', // ~4.6s; no security invariant
-  'evals/config-matrix-and-ablation-mode.test.ts', // ~4.4s; firewall re-enable owned by core/firewall.test.ts + firewall-post-exec.test.ts
-  'evals/context-economics-and-caps.test.ts', // ~4.1s; resource caps only
-  'evals/end-to-end-release-artifact-smoke.test.ts', // ~4.0s; binary purity owned by cli.test.ts (zero static node:sqlite)
-  'evals/polyglot-demo.test.ts', // ~3.9s; demo only
-  'evals/nested-worktree-bisect-demo.test.ts', // ~3.6s; demo only
-  'evals/amend-flaky-demo.test.ts', // ~3.6s; demo only
-  'evals/dsh-live-host.test.ts', // ~3.5s; DSH host contract smoke, no security invariant
-  'evals/cross-unit-integration-oracle.test.ts', // ~3.5s; deferred-oracle integration only
-  'evals/monorepo-demo.test.ts', // ~3.4s; demo only
-  'evals/dsh-live-slash-and-health-gate.test.ts', // ~3.2s; live slash/health-gate smoke
+  'packages/dsh-host/tests/ultracode-e2e.test.ts', // ~8.6s
+  'evals/dogfood-self-hosting.test.ts', // ~7.7s; R4 locked-test rollback still owned by selftest.test.ts (fast)
+  'evals/breakers-demo.test.ts', // ~6.9s; no security invariant
+  'evals/monorepo-scale-50tasks.test.ts', // ~5.5s; no security invariant
+  // Wave 107: the cheap tail below (15 files, ~58s of test time) is what the
+  // 110s fast-tier budget could not absorb; the 12 cheapest heavy files moved
+  // back to fast instead (18.4s of test time, +10.2s measured wall). If a
+  // future wave makes the fast tier cheaper, redo that arithmetic before
+  // promoting any of these.
+  'evals/config-matrix-and-ablation-mode.test.ts', // ~5.0s; firewall re-enable owned by core/firewall.test.ts + firewall-post-exec.test.ts
+  'evals/context-economics-and-caps.test.ts', // ~4.7s; resource caps only
+  'evals/end-to-end-release-artifact-smoke.test.ts', // ~4.6s; binary purity owned by cli.test.ts (zero static node:sqlite)
+  'evals/dsh-live-slash-and-health-gate.test.ts', // ~4.4s; live slash/health-gate smoke
+  'evals/amend-flaky-demo.test.ts', // ~4.2s; demo only
+  'evals/polyglot-demo.test.ts', // ~4.1s; demo only but carries the real cargo/go oracle
+  'evals/cross-unit-integration-oracle.test.ts', // ~4.1s; deferred-oracle integration only
+  'evals/nested-worktree-bisect-demo.test.ts', // ~4.1s; demo only
+  'evals/monorepo-demo.test.ts', // ~3.9s; demo only
+  'evals/dsh-live-host.test.ts', // ~3.6s; DSH host contract smoke, no security invariant
+  'evals/concurrent-multi-session-and-hmr.test.ts', // ~3.1s; concurrency/lifecycle, no security invariant
   'evals/cli-standalone-pack.test.ts', // ~3.1s; packaging E2E
-  'evals/marketplace-and-release-contract.test.ts', // ~2.9s; release metadata/allowlist contract
-  'evals/concurrent-multi-session-and-hmr.test.ts', // ~2.7s; concurrency/lifecycle, no security invariant
-  'evals/full-release-smoke.test.ts', // ~2.5s; hidden-ref isolation owned by forensics.test.ts + cli-host-crash-recovery-interop.test.ts
-  'evals/operator-cli-e2e.test.ts', // ~2.5s; operator CLI E2E
-  // SECURITY-JUSTIFICATION: bundle-and-host.test.ts is a packaging/host-wiring contract over built bundles; security invariants (R1/R2/R4, firewall, lease) are owned by selftest.test.ts, core/firewall.test.ts and wave102-trust-p2.test.ts, all fast.
-  'packages/dsh-host/tests/bundle-and-host.test.ts', // ~2.4s
-  'evals/concurrent-build-and-pack-stress.test.ts', // ~2.2s; build/pack concurrency
-  'evals/casefold-unicode-normalization-demo.test.ts', // ~2.1s; demo only
-  'evals/extensions-demo.test.ts', // ~1.9s; demo only
-  'evals/subagent-demo.test.ts', // ~1.7s; demo only
-  'evals/demo-script.test.ts', // ~1.5s; developer demo
-  'evals/t0-to-t3-demo.test.ts', // ~1.5s; lifecycle demo
-  'evals/storage-demo.test.ts', // ~1.4s; demo only
-  'evals/v011-dsh-runtime-compat.test.ts', // ~1.3s; DSH runtime compat matrix
-  'evals/crash-demo.test.ts', // ~1.1s; crash-recovery demo
-  'evals/fuzz-dock-demo.test.ts', // ~0.5s; demo only
-  'evals/demo-eval-marker-parity.test.ts', // ~0.4s; demo/eval marker parity
+  'evals/marketplace-and-release-contract.test.ts', // ~3.0s; release metadata/allowlist contract
+  'evals/operator-cli-e2e.test.ts', // ~2.9s; operator CLI E2E
+  'evals/full-release-smoke.test.ts', // ~2.8s; hidden-ref isolation owned by forensics.test.ts + cli-host-crash-recovery-interop.test.ts
 ];
 
 /** `include` patterns for the full suite (unchanged from Wave 104). */

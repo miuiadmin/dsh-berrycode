@@ -2,9 +2,8 @@
 /**
  * Shared parameterized SCALE-LADDER harness (SLIM-DOWN wave).
  *
- * One real end-to-end pipeline, three surviving tiers:
+ * One real end-to-end pipeline, two surviving tiers:
  *   entry  ~10k files  (25 layers, 5-language polyglot, index-format characterization)
- *   mid    ~50k files  (100 layers, multi-million layer-file pairs)
  *   extreme ~100k files (200 layers, packed midx/commit-graph, mega-diff linearity)
  *
  * Every tier performs the SAME real product work against compiled bundles:

@@ -17,6 +17,12 @@
  * helper directly above its entry. The named invariants below additionally pin
  * representative fast-tier owners so a security regression can never be
  * quietly pushed into heavy wholesale.
+ *
+ * Wave 107 added the other half of that rule: a `SECURITY-JUSTIFICATION:`
+ * comment must still justify a live heavy entry. Moving a justified suite back
+ * to fast therefore requires deleting its comment — a dangling justification is
+ * a guard failure, not a harmless leftover, because it would let the next
+ * reviewer believe a heavy entry still protects the invariant.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -136,6 +142,15 @@ describe('test tier integrity (fast ⊎ heavy == full suite)', () => {
       unjustified,
       `security-critical heavy entries need a "${SECURITY_MARKER}" comment directly above them`,
     ).toEqual([]);
+
+    // The inverse: no dangling justification. Every `// SECURITY-JUSTIFICATION:`
+    // line must still sit directly above a security-critical heavy entry, so a
+    // suite moved back to fast cannot leave its old justification behind.
+    const markerLines = lines.filter((line) => /^\s*\/\/.*SECURITY-JUSTIFICATION:/.test(line));
+    expect(
+      markerLines.length,
+      `a "${SECURITY_MARKER}" comment no longer justifies a heavy entry (delete it when moving to fast)`,
+    ).toBe(securityHeavy.filter((file) => justificationFor(file, lines) !== undefined).length);
 
     // Every security-critical file on disk is either fast or explicitly justified.
     const justified = new Set(securityHeavy);

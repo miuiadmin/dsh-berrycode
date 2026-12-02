@@ -100,7 +100,9 @@ describe('examples/run-planetary-space-ground-100k-scale-demo.mjs Scale-Ladder E
     const medianMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(medianMs)).toBe(true);
     expect(medianMs).toBeGreaterThan(0);
-    expect(medianMs).toBeLessThan(evalPerfBudget(5000));
+    // Mirrors the demo's dirtyMedianMaxMs: the 50k tier's 4000ms bound, carried
+    // into the extreme tier where it must hold at 2x the file count.
+    expect(medianMs).toBeLessThan(evalPerfBudget(4000));
 
     const tscMatch = /100k tscDigest\s+:\s+cold=([\d.]+)ms.*cached=([\d.]+)ms.*speedup=([\d.]+)x/.exec(out);
     expect(tscMatch).toBeTruthy();

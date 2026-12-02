@@ -8,7 +8,7 @@
  *
  * 用法：
  *   node tools/run-mega-demos.mjs --min-files 50000
- *   node tools/run-mega-demos.mjs --min-files 50000 --max-files 100000 --only run-planetary-telco
+ *   node tools/run-mega-demos.mjs --min-files 100000 --only run-planetary
  *
  * 判定：任一演示非 0 退出即整体失败；末尾输出汇总表（通过/失败/耗时）。
  * 性能断言走 `examples/perf-budget.mjs` 的机器预算，CI 侧用环境变量放大（只放大不缩小）。

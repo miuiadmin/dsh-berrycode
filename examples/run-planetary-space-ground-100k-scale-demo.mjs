@@ -26,8 +26,12 @@ await runScaleTier({
   packedExtras: true,
   indexFormatsProbe: false,
   megaDiffProbe: true,
-  scanIndexCleanMaxMs: 300,
-  dirtyMedianMaxMs: 5000,
+  // Tightest clean-control-plane / O(dirty) redlines in the ladder.  Both are
+  // ported from the retired 50k tier (which enforced 120ms / 4000ms on half the
+  // files); the extreme tier carries them at 2x scale, so they are strictly
+  // harder there, not weaker.
+  scanIndexCleanMaxMs: 120,
+  dirtyMedianMaxMs: 4000,
   domain: {
     dir: 'space',
     serviceNoun: 'service',
