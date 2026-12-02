@@ -16,6 +16,7 @@ import {
   ASSESSMENT_WORKFLOW_SCRIPT,
   PREFLIGHT_WORKFLOW_META,
   PREFLIGHT_WORKFLOW_SCRIPT,
+  projectAssessmentRolePayloads,
   type AssessCheckpoint,
 } from '../src/bridges/workflow-templates.js';
 import { attachSessionEventMeter, READ_ONLY_AUDIT_TOOLS } from '../src/capabilities.js';
@@ -227,6 +228,36 @@ describe('workflow templates', () => {
     const reqPrompt = prompts.get('requirement-100pct-auditor') ?? '';
     expect(reqPrompt).toContain('^[^:]+:\\d+$');
     expect(reqPrompt).not.toContain('^[^:]+:d+$');
+  });
+
+  it('V2-R11: each auditor receives only its projected fields; host fallback mirror matches the script payload', async () => {
+    const args = {
+      runId: 'run-x', workspaceRoot: '/abs/secret-root', checkpoint: 'final_100pct', workspaceTreeEpoch: 7, remediationRound: 0,
+      requirements: [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Do A', revisionIntroduced: 1, forbiddenGlobs: [] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], proofStatus: 'proven', dirtyEpoch: 2, provenEpoch: 7, lastExitCode: 0 }],
+      units: [{ unitId: 'u-1', kind: 'task', seq: 1, wave: 1, title: 'T-TITLE', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/a.ts'], retryRung: 0, status: 'done', commitSha: null }],
+      priorRulings: [{ noteId: 'rule-1' }],
+      baseDiffStat: '1 file changed\nsrc/a.ts',
+    };
+    const prompts = new Map<string, string>();
+    const run = new Function('args', 'phase', 'parallel', 'agent', `return (async () => {\n${ASSESSMENT_WORKFLOW_SCRIPT}\n})();`);
+    await run(args, () => {}, async (fns: Array<() => Promise<unknown>>) => Promise.all(fns.map((fn) => fn())),
+      async (prompt: string, opts: { label?: string }) => { prompts.set(opts.label ?? '', prompt); return null; });
+    const body = (label: string): unknown => {
+      const m = /<<<UNTRUSTED:assessment-plan:\w+>>>\n([\s\S]*)\n<<<END_UNTRUSTED/.exec(prompts.get(label) ?? '');
+      return JSON.parse(m?.[1] ?? 'null');
+    };
+    const mirror = projectAssessmentRolePayloads(args);
+    expect(body('requirement-100pct-auditor')).toEqual(mirror.req);
+    expect(body('evidence-architecture-examiner')).toEqual(mirror.ev);
+    expect(mirror.req).toEqual({ checkpoint: 'final_100pct', requirements: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Do A', files: ['src/a.ts'] }] });
+    expect(mirror.ev).toMatchObject({ epoch: 7, remediationRound: 0, baseDiffStat: '1 file changed\nsrc/a.ts' });
+    for (const p of prompts.values()) {
+      for (const dropped of ['run-x', '/abs/secret-root', 'rule-1', 'T-TITLE', 'revisionIntroduced', 'retryRung']) expect(p).not.toContain(dropped);
+    }
+    expect(projectAssessmentRolePayloads({ ...args, remediationRound: 1 }).ev.units).toEqual([
+      { unitId: 'u-1', status: 'done', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] },
+    ]);
   });
 });
 

@@ -29,13 +29,13 @@ Requires **DeepSeek Harness `0.2.x`** and **Node.js `>= 22.19.0`**. Install the 
 
 ```bash
 # DeepSeek Harness Desktop app (recommended; includes the single-line progress bar)
-dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.1/dsh-berrycode-2.0.1.tgz
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.2/dsh-berrycode-2.0.2.tgz
 
 # Web profile (includes the single-line progress bar above the input box)
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.1/dsh-berrycode-2.0.1.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.2/dsh-berrycode-2.0.2.tgz
 
 # Headless or TUI profile
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.1/dsh-berrycode-2.0.1.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.2/dsh-berrycode-2.0.2.tgz
 ```
 
 > For DeepSeek Harness Desktop, launch the app at least once (so `~/.dsh/profiles/desktop` is initialized) with the `dsh` CLI installed, run the `--profile desktop` command above, and **restart DeepSeek Harness Desktop** (or restart `dsh web`).

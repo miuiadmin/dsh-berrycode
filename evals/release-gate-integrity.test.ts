@@ -17,8 +17,10 @@ import {
   MAX_FUNCTION_STATEMENTS,
   MAX_LINE_WIDTH,
   MAX_STATEMENTS_PER_FILE,
+  BUNDLE_BYTE_CEILINGS,
   countCoreLoc,
   countPhysicalLines,
+  evaluateBundleSizes,
   evaluateCoreCodeHealth,
   measureSourceHealth,
 } from './helpers/code-health-budget.js';
@@ -224,6 +226,23 @@ describe('Curia Mechanism Freeze Release Gate Integrity (ARCHITECTURE.md §1.1 &
       expect(findStaticSqliteImports(cliBinSource, 'packages/cli/lib/bin.js')).toEqual([]);
       expect(cliBinSource).not.toMatch(/^\s*import\b[^;\n]*['"]node:sqlite['"]/m);
     }
+  });
+
+  it('5b. Bundle Byte Cap (V2-R11 dim 2): every shipped bundle exists and stays under its ceiling', () => {
+    const report = evaluateBundleSizes();
+    const table = report.entries.map((e) => `${e.label}: ${e.actualBytes ?? 'MISSING'} / ${e.maxBytes} B`).join('\n');
+    expect(report.entries).toHaveLength(BUNDLE_BYTE_CEILINGS.length + 1);
+    expect(report.violations, `Bundle byte cap violations:\n${table}`).toEqual([]);
+    for (const e of report.entries) {
+      expect(e.actualBytes, `${e.label} must be measured`).not.toBeNull();
+      expect(e.actualBytes ?? 0).toBeGreaterThan(0);
+    }
+
+    // Negative fixture proofs: a missing bundle and an over-ceiling bundle must both be caught.
+    const missing = evaluateBundleSizes(join(REPO_ROOT, 'evals', '__no_such_build__'));
+    expect(missing.violations.filter((v) => v.includes('missing'))).toHaveLength(BUNDLE_BYTE_CEILINGS.length + 1);
+    const tight = evaluateBundleSizes(REPO_ROOT, BUNDLE_BYTE_CEILINGS.map((c) => ({ ...c, maxBytes: 1 })), 1);
+    expect(tight.violations.filter((v) => v.includes('> ceiling'))).toHaveLength(BUNDLE_BYTE_CEILINGS.length + 1);
   });
 
   it('6. Demo Catalog Integrity: demo:all, single-run scripts and examples/README.md cover every examples/run-*.mjs bidirectionally', () => {

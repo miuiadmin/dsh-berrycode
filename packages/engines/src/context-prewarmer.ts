@@ -62,6 +62,16 @@ const STOP_WORDS = new Set([
 
 const cleanWs = (s: string): string => s.replace(/\s+/g, ' ').trim();
 
+/**
+ * Meaningful path tokens for bm25 relevance. Generic tokens (src, ts, ...) are dropped: they match nearly every note,
+ * and bm25 length normalization would then reorder an otherwise tied catalog, breaking L1 prefix stability.
+ */
+const relevanceTokens = (paths: readonly string[]): string[] =>
+  paths
+    .flatMap((p) => p.split(/[^\p{L}\p{M}\p{N}]+/u))
+    .map((t) => t.toLowerCase())
+    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+
 const safeRead = (abs: string): string | null => {
   try {
     const st = fs.statSync(abs);
@@ -488,22 +498,28 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
 
   /**
    * Orders active shared primitives by import distance from the touched files (relative-import graph,
-   * undirected, bounded BFS), then directory affinity, then path/title. Budget stays REUSE_CATALOG_MAX_BYTES.
+   * undirected, bounded BFS), then FTS5 bm25 relevance of the touched-path tokens (OR query over ledger_notes_fts),
+   * then directory affinity, then path/title. Budget stays REUSE_CATALOG_MAX_BYTES.
    */
   compileSliceReuseCatalog(_runId: string, targetPaths: readonly string[] = []): string {
     const rows = this.#store
       .listLedgerNotes(this.#workspaceRoot, 'shared_primitive')
       .filter((n) => n.status === 'active');
     const targets = targetPaths.map((p) => normalizePosixPath(p));
-    const importDist =
-      targets.length > 0
-        ? computeImportDistances(this.#workspaceRoot, targets, [...new Set(rows.map((r) => r.scopePath))])
-        : new Map<string, number>();
+    const hasTargets = targets.length > 0;
+    const importDist = hasTargets
+      ? computeImportDistances(this.#workspaceRoot, targets, [...new Set(rows.map((r) => r.scopePath))])
+      : new Map<string, number>();
+    const bm25 = hasTargets
+      ? this.#store.rankLedgerNotesByRelevance(relevanceTokens(targets), this.#workspaceRoot, 'shared_primitive')
+      : new Map<string, number>();
     const affinity = directoryAffinity(targets);
     const rank = (scopePath: string): number => importDist.get(scopePath) ?? Number.MAX_SAFE_INTEGER;
+    const relevance = (noteId: string): number => bm25.get(noteId) ?? Number.MAX_SAFE_INTEGER;
     rows.sort(
       (a, b) =>
         rank(a.scopePath) - rank(b.scopePath) ||
+        relevance(a.noteId) - relevance(b.noteId) ||
         affinity(a.scopePath) - affinity(b.scopePath) ||
         a.scopePath.localeCompare(b.scopePath) ||
         a.title.localeCompare(b.title) ||

@@ -1046,6 +1046,93 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     expect(r2.body).toMatchObject({ ok: false, code: 'SHELL_WORKFLOW_REJECTED' });
   });
 
+  async function setupConcludeTurnHost(sid: string) {
+    const repo = makeTmpGitRepo('berry-conclude-');
+    const dshHome = mkdtempSync(join(tmpdir(), 'berry-conclude-home-'));
+    tempDirs.push(dshHome);
+    writeFileSync(join(repo, 't.test.mjs'), 'export {};\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+    const order: string[] = [];
+    const host = createMockDshHost({
+      extraServices: {
+        goals: {
+          create: vi.fn(async () => ({ id: `goal-${sid}`, revision: 1 })),
+          update: vi.fn(async () => { order.push('releaseRunGoal'); }),
+        },
+      },
+    });
+    apply(host.ctx, { dshHome });
+    const bucket = acquireRetainedState(name);
+    const berryCmd = host.registeredCommandDefs.find((c) => c.name === 'berry') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
+    expect(await berryCmd.execute({ sessionId: sid, workspaceRoot: repo }, 'Conclude turn run')).toContain('Started T2 run');
+    const runId = bucket.state.sessionToRun.get(sid)!.runId;
+    const store = bucket.state.stores.get(repo)!;
+    const makeClosable = () => {
+      store.upsertRequirements(runId, [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Ship', revisionIntroduced: 1 }]);
+      store.upsertUnits(runId, [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'T1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], retryRung: 0, status: 'done', commitSha: null }]);
+      store.upsertOracles(runId, [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'], proofStatus: 'proven', dirtyEpoch: 0, provenEpoch: 0, lastExitCode: 0 }]);
+      store.updateRunFields(runId, { state: 'VERIFYING' });
+    };
+    // concludeTurn is a method on the DSH tool-run context: it must be invoked with its receiver intact.
+    const receivers: unknown[] = [];
+    const close = async (finalSummary: string) => {
+      const def = host.registeredTools.find((t) => t.name === 'berry_step')!;
+      const args = { action: 'close', finalSummary };
+      const exec = {
+        token: 't', name: 'berry_step', sessionId: sid, arguments: args,
+        agent: { id: `a-${sid}`, sessionId: sid, workspaceRoot: repo },
+        concludeTurn(this: unknown) {
+          receivers.push(this === exec ? 'exec' : this);
+          order.push(bucket.state.sessionToRun.has(sid) ? 'concludeTurn(run-still-bound)' : 'concludeTurn');
+        },
+      };
+      const res = await def.execute(args, exec as unknown as Parameters<typeof def.execute>[1]);
+      return { isError: Boolean(res.isError), body: JSON.parse(String(res.content)) as Record<string, unknown> };
+    };
+    const emitSession = (e: DshSessionEvent) => host.emit('session/event', e);
+    return { order, receivers, close, makeClosable, runId, emitSession };
+  }
+
+  it('M5 concludeTurn: a successful close calls exec.concludeTurn() once, as a method, after releaseRunGoal and clearSessionRun', async () => {
+    const h = await setupConcludeTurnHost('s-ct-ok');
+    h.makeClosable();
+    const res = await h.close('All green');
+    expect(res.body).toMatchObject({ ok: true, runId: h.runId, state: 'IDLE' });
+    // Receiver must be preserved: `this` inside concludeTurn is the exec object DSH passed in.
+    expect(h.receivers).toEqual(['exec']);
+    expect(h.order).toEqual(['releaseRunGoal', 'concludeTurn']);
+  });
+
+  it('M5 concludeTurn: not called when the close transition fails', async () => {
+    const h = await setupConcludeTurnHost('s-ct-fail');
+    const res = await h.close('Too early');
+    expect(res.isError).toBe(true);
+    expect(h.order).not.toContain('concludeTurn');
+    expect(h.order.some((e) => e.startsWith('concludeTurn'))).toBe(false);
+  });
+
+  it('M5 concludeTurn: not called when the closing summary is empty', async () => {
+    const h = await setupConcludeTurnHost('s-ct-empty');
+    h.makeClosable();
+    const res = await h.close('   ');
+    expect(res.body).toMatchObject({ ok: true, state: 'IDLE' });
+    expect(h.order).toEqual(['releaseRunGoal']);
+  });
+
+  it('M5 re-anchor wiring: session compaction/end marks the run once, an error payload does not, clearing the run drops the mark', async () => {
+    const h = await setupConcludeTurnHost('s-compact');
+    const bucket = acquireRetainedState(name);
+    const ev = (payload: Record<string, unknown>) =>
+      ({ type: 'compaction/end', sessionId: 's-compact', payload }) as unknown as DshSessionEvent;
+    h.emitSession(ev({ error: 'summarizer failed' }));
+    expect(bucket.state.compactionReanchorRuns.has(h.runId)).toBe(false);
+    h.emitSession(ev({}));
+    expect(bucket.state.compactionReanchorRuns.has(h.runId)).toBe(true);
+    expect(bucket.state.clearSessionRun('s-compact')).toBe(true);
+    expect(bucket.state.compactionReanchorRuns.has(h.runId)).toBe(false);
+  });
+
   it('zero-leak cleanup: berry_step(close) & clearSessionRun reclaim meter dedup/usageBaselines and clearRunGoalRef frees stale goal refs', async () => {
     const repo = makeTmpGitRepo('berry-zero-leak-');
     const dshHome = mkdtempSync(join(tmpdir(), 'berry-zero-leak-home-'));

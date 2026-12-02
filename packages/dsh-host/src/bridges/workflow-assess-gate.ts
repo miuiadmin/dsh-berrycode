@@ -56,6 +56,7 @@ import {
   PREFLIGHT_ROLE_SPECS,
   PREFLIGHT_WORKFLOW_META,
   PREFLIGHT_WORKFLOW_SCRIPT,
+  projectAssessmentRolePayloads,
   type AssessCheckpoint,
   type AuditRoleSpec,
   type BlockingQuestion,
@@ -1577,6 +1578,7 @@ export async function runHostAssessmentWorkflow(
     scopedOracles,
   );
 
+  const rolePayloads = projectAssessmentRolePayloads(wfArgs);
   const exec = await executeHostAudit(ctx, deps, {
     prefix: 'assess',
     script: ASSESSMENT_WORKFLOW_SCRIPT,
@@ -1588,12 +1590,12 @@ export async function runHostAssessmentWorkflow(
       {
         name: 'requirement-100pct-auditor',
         description: 'Audit requirements 100%',
-        prompt: `READ-ONLY requirement-100pct-auditor\n${fenceUntrusted('assessment-plan', JSON.stringify(wfArgs))}`,
+        prompt: `READ-ONLY requirement-100pct-auditor\n${fenceUntrusted('assessment-plan', JSON.stringify(rolePayloads.req))}`,
       },
       {
         name: 'evidence-architecture-examiner',
         description: 'Audit evidence & architecture',
-        prompt: `READ-ONLY evidence-architecture-examiner\n${fenceUntrusted('assessment-plan', JSON.stringify(wfArgs))}`,
+        prompt: `READ-ONLY evidence-architecture-examiner\n${fenceUntrusted('assessment-plan', JSON.stringify(rolePayloads.ev))}`,
       },
     ],
     mergeFallback: ([p1 = {}, p2 = {}]) => ({

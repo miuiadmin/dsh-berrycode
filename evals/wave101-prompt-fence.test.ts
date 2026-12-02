@@ -86,7 +86,8 @@ describe('prompt-site inventory', () => {
     ['packages/dsh-host/src/bridges/stop-gate.ts', "fenceUntrusted('tamper-detail'"],
     ['packages/dsh-host/src/bridges/workflow-templates.ts', "fence('objective', args.objective)"],
     ['packages/dsh-host/src/bridges/workflow-templates.ts', "fence('discovery'"],
-    ['packages/dsh-host/src/bridges/workflow-templates.ts', "fence('assessment-plan', payload)"],
+    ['packages/dsh-host/src/bridges/workflow-templates.ts', "fence('assessment-plan', reqPayload)"],
+    ['packages/dsh-host/src/bridges/workflow-templates.ts', "fence('assessment-plan', evPayload)"],
   ] as const;
 
   it('routes every discovered untrusted prompt site through the nonce fence', () => {

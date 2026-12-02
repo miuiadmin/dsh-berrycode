@@ -386,6 +386,72 @@ describe('Gap 7 — symbol tokens get a stable per-execution C5 dedup id', () =>
     expect(state.c5Tracks.get(runId)?.firewallWindow).toHaveLength(1);
     dispose();
   });
+
+  it('M5: repeated fs intents of one string-token execution count once; a new execution counts again', () => {
+    const { repoRoot, sessionId, runId, state, dshHome } = setupActiveRun();
+    const host = createMockHostCtx();
+    const dispose = attachFsIntentGuardBridge(host.ctx, { state, dshHome });
+    const handler = host.listeners.get('fs/write-intent')![0] as unknown as (t: unknown, a: unknown, n: () => unknown) => unknown;
+    const agent = { id: 'a-1', sessionId, workspaceRoot: repoRoot };
+    const target = { targetKey: 'k', displayPath: path.join(repoRoot, 'forbidden', 'secret.ts') };
+    const execA = { agent, token: 'tok-A', name: 'apply_patch', arguments: {} };
+    for (let i = 0; i < 3; i += 1) expect(() => handler(target, execA, () => 'ok')).toThrow();
+    expect(state.c5Tracks.get(runId)?.firewallWindow).toHaveLength(1);
+    expect(() => handler(target, { ...execA, token: 'tok-B' }, () => 'ok')).toThrow();
+    expect(state.c5Tracks.get(runId)?.firewallWindow).toHaveLength(2);
+    dispose();
+  });
+
+  it('M5: denials throw the FsError class captured from ctx.fs when available', async () => {
+    const { repoRoot, sessionId, state, dshHome } = setupActiveRun();
+    const host = createMockHostCtx();
+    class HostFsError extends Error {
+      readonly code: string;
+      constructor(message: string, code: string) {
+        super(message);
+        this.name = 'FsError';
+        this.code = code;
+      }
+    }
+    const fsSvc = {
+      processPath: (t: { displayPath: string }) => t.displayPath,
+      resolve: async (_p: string, opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal?.aborted) throw new HostFsError('resolve aborted', 'FS_ABORTED');
+        throw new Error('probe must use an aborted signal');
+      },
+    };
+    const ctx = { ...host.ctx, get: (n: string) => (n === 'fs' ? fsSvc : undefined) } as unknown as DshContext;
+    const dispose = attachFsIntentGuardBridge(ctx, { state, dshHome });
+    await new Promise((r) => setTimeout(r, 0));
+    const handler = host.listeners.get('fs/write-intent')![0] as unknown as (t: unknown, a: unknown, n: () => unknown) => unknown;
+    const exec = { agent: { id: 'a-1', sessionId, workspaceRoot: repoRoot }, token: 't-real', name: 'write', arguments: {} };
+    let thrown: unknown;
+    try {
+      handler({ targetKey: 'k', displayPath: path.join(repoRoot, 'forbidden', 'secret.ts') }, exec, () => 'ok');
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(HostFsError);
+    expect(thrown).toMatchObject({ name: 'FsError', code: 'FS_PERMISSION_DENIED' });
+    dispose();
+  });
+
+  it('M5: the guard checks the path from ctx.fs.processPath(target), not target.displayPath', () => {
+    const { repoRoot, sessionId, state, dshHome } = setupActiveRun();
+    const host = createMockHostCtx();
+    const processed = new Map<string, string>([
+      ['alias/benign.ts', path.join(repoRoot, 'forbidden', 'secret.ts')],
+      ['alias/forbidden.ts', path.join(repoRoot, 'src', 'app.ts')],
+    ]);
+    const fsSvc = { processPath: (t: { displayPath: string }) => processed.get(t.displayPath) ?? t.displayPath };
+    const ctx = { ...host.ctx, get: (n: string) => (n === 'fs' ? fsSvc : undefined) } as unknown as DshContext;
+    const dispose = attachFsIntentGuardBridge(ctx, { state, dshHome });
+    const handler = host.listeners.get('fs/write-intent')![0] as unknown as (t: unknown, a: unknown, n: () => unknown) => unknown;
+    const exec = (token: string) => ({ agent: { id: 'a-1', sessionId, workspaceRoot: repoRoot }, token, name: 'write', arguments: {} });
+    expect(() => handler({ targetKey: 'k1', displayPath: 'alias/benign.ts' }, exec('t1'), () => 'ok')).toThrow(/forbidden/);
+    expect(handler({ targetKey: 'k2', displayPath: 'alias/forbidden.ts' }, exec('t2'), () => 'ok')).toBe('ok');
+    dispose();
+  });
 });
 
 describe('Gap 8 — interpreter heredocs are blocked like shell heredocs', () => {

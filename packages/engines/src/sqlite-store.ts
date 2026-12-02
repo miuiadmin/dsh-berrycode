@@ -40,6 +40,7 @@ import {
   resolveExternalDbPath,
   RunLockedError,
   sanitizeFtsQuery,
+  buildFtsOrQuery,
   sha256of,
   toSnake,
   UNIT_COLS,
@@ -58,6 +59,7 @@ import {
 } from './sqlite-store-codec.js';
 
 export {
+  buildFtsOrQuery,
   canonWs,
   ControlPlaneTamperedError,
   ReadOnlyStoreWriteError,
@@ -963,6 +965,28 @@ export class SqliteStateStore implements StateStorePort {
       used += size;
     }
     return out;
+  }
+
+  /**
+   * OR-relevance over ledger_notes_fts (any sanitized token may match), bm25-ordered. Returns noteId → bm25 score
+   * (lower = more relevant). Unlike searchLedgerNotes (AND, used by recall/CLI), this is a ranking signal only.
+   */
+  rankLedgerNotesByRelevance(texts: readonly string[], workspaceRoot?: string, kind?: LedgerNoteKind, limit = 200): Map<string, number> {
+    if (!this.#inTx) this.verifyBeforeWrite();
+    const orQuery = buildFtsOrQuery(texts);
+    const scores = new Map<string, number>();
+    if (!orQuery) return scores;
+    const ks = workspaceRoot !== undefined ? this.#expandWs(workspaceRoot) : [];
+    const wsFilter = ks.length > 0 ? ` AND n.workspace_root IN (${ks.map(() => '?').join(',')})` : '';
+    const kindFilter = kind ? ' AND n.kind=?' : '';
+    const sql =
+      'SELECT n.note_id AS id,bm25(ledger_notes_fts) AS score FROM ledger_notes_fts f INNER JOIN ledger_notes n ON n.rowid=f.rowid ' +
+      `WHERE ledger_notes_fts MATCH ?${wsFilter}${kindFilter} ORDER BY score,n.note_id ASC LIMIT ?`;
+    const params = [orQuery, ...ks, ...(kind ? [kind] : []), Math.max(1, Math.min(limit, 1000))];
+    for (const row of this.#db.prepare(sql).all(...params) as DbRow[]) {
+      scores.set(String(row['id']), Number(row['score']));
+    }
+    return scores;
   }
 
   upsertRequirements(runId: string, reqs: readonly UpsertRequirementInput[]): void {

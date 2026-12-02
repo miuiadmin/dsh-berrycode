@@ -346,6 +346,28 @@ export const sanitizeFtsQuery = (query: string): string | null => {
   return tokens.length === 0 ? null : tokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
 };
 
+export const FTS_OR_MAX_TOKENS = 16;
+export const FTS_OR_MAX_TOKEN_CHARS = 48;
+
+/**
+ * Relevance (OR) query for path/title fragments. Splits on every non letter/mark/number code point, so FTS5
+ * operators (`"`, `*`, `:`, `^`, `(`, `)`, `+`, `-`) can never survive; each token is also double-quoted, so bare
+ * words such as NEAR / AND / OR / NOT are phrase literals rather than operators. Capped in count and length.
+ */
+export const buildFtsOrQuery = (texts: readonly string[]): string | null => {
+  const tokens = [
+    ...new Set(
+      texts
+        .join(' ')
+        .slice(0, 4096)
+        .split(/[^\p{L}\p{M}\p{N}]+/u)
+        .map((t) => t.toLowerCase().slice(0, FTS_OR_MAX_TOKEN_CHARS))
+        .filter((t) => t.length >= 2),
+    ),
+  ].slice(0, FTS_OR_MAX_TOKENS);
+  return tokens.length === 0 ? null : tokens.map((t) => `"${t}"`).join(' OR ');
+};
+
 export const matchesScopePrefix = (noteScope: string, scopePath: string): boolean => {
   const norm = scopePath.replace(/\/+$/, '');
   if (norm === '') return true;

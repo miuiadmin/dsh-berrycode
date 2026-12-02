@@ -180,6 +180,83 @@ export const ASSESSMENT_WORKFLOW_META = Object.freeze({
   description: 'Host-owned 2-way orthogonal read-only progress, evidence, and architecture auditor.',
 });
 
+/**
+ * Per-role projection of assessment args (shared verbatim by the workflow script and the host fallback path).
+ * Each auditor gets only the fields its prompt reads; null/empty values are omitted.
+ * - requirement-100pct-auditor: checkpoint, pendingSketchSlices, requirements[{reqId, kind, statement,
+ *   forbiddenGlobs, files}] where `files` = allowedWriteGlobs of the task units covering that requirement
+ *   (replaces the full units[] dump as the "where to look" hint).
+ * - evidence-architecture-examiner: checkpoint, epoch, remediationRound, pendingSketchSlices, requirements
+ *   [{reqId, statement}] (for planMandatedDefects / remediation reqIds), oracles (freshness fields only),
+ *   reuseCatalog, baseDiffStat; units[{unitId, status, reqIds, allowedWriteGlobs}] only when remediationRound > 0
+ *   (Scope Freeze). Never forwarded: runId, workspaceRoot, priorRulings, auditorRoutes (model routing only),
+ *   requirement status/revisionIntroduced (host pre-filters to active), unit seq/wave/title/dependsOn/retryRung/
+ *   commitSha/lastFailureSig/sketchReqIds/parentId/isSketch (no prompt reads them).
+ */
+export const ASSESSMENT_PROJECTION_JS = `
+const compact = (o) => {
+  const out = {};
+  for (const k of Object.keys(o)) {
+    const v = o[k];
+    if (v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0)) continue;
+    out[k] = v;
+  }
+  return out;
+};
+const projectRoles = (a) => {
+  const units = Array.isArray(a.units) ? a.units : [];
+  const filesFor = (reqId) => {
+    const set = new Set();
+    for (const u of units) {
+      if (u && u.kind !== 'slice' && Array.isArray(u.reqIds) && u.reqIds.includes(reqId)) {
+        for (const g of u.allowedWriteGlobs || []) set.add(g);
+      }
+    }
+    return [...set];
+  };
+  const reqs = Array.isArray(a.requirements) ? a.requirements : [];
+  const base = { checkpoint: a.checkpoint, pendingSketchSlices: a.pendingSketchSlices || [] };
+  const req = compact({
+    ...base,
+    requirements: reqs.map((r) => compact({
+      reqId: r.reqId, kind: r.kind, statement: r.statement, forbiddenGlobs: r.forbiddenGlobs, files: filesFor(r.reqId),
+    })),
+  });
+  const round = a.remediationRound || 0;
+  const ev = compact({
+    ...base,
+    epoch: a.workspaceTreeEpoch,
+    remediationRound: round,
+    requirements: reqs.map((r) => compact({ reqId: r.reqId, statement: r.statement })),
+    oracles: (Array.isArray(a.oracles) ? a.oracles : []).map((o) => compact({
+      oracleId: o.oracleId, kind: o.kind, mode: o.mode, reqIds: o.reqIds, argv: o.argv, proofStatus: o.proofStatus,
+      dirtyEpoch: o.dirtyEpoch, provenEpoch: o.provenEpoch, lastExitCode: o.lastExitCode, baselineFailureSig: o.baselineFailureSig,
+    })),
+    units: round > 0
+      ? units.map((u) => compact({ unitId: u.unitId, status: u.status, reqIds: u.reqIds, allowedWriteGlobs: u.allowedWriteGlobs }))
+      : [],
+    reuseCatalog: a.reuseCatalog || '',
+    baseDiffStat: a.baseDiffStat || '',
+  });
+  return { req, ev };
+};
+`.trim();
+
+export interface AssessmentRolePayloads {
+  readonly req: Record<string, unknown>;
+  readonly ev: Record<string, unknown>;
+}
+
+// Static host-owned code (no untrusted input in the source), compiled once so host fallback and script never drift.
+const projectRolesImpl = new Function('args', `${ASSESSMENT_PROJECTION_JS}\nreturn projectRoles(args);`) as (
+  args: Record<string, unknown>,
+) => AssessmentRolePayloads;
+
+/** Host-side mirror of the script's per-role projection (used by fallbackRoles prompts). */
+export function projectAssessmentRolePayloads(args: Record<string, unknown>): AssessmentRolePayloads {
+  return projectRolesImpl(args);
+}
+
 export const ASSESSMENT_WORKFLOW_SCRIPT = `
 phase('orthogonal-audit');
 const clean = (v) => String(v || '').replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f]/g, '');
@@ -193,17 +270,11 @@ const fence = (label, v) => {
     '\\n<<<END_UNTRUSTED:' + label + ':' + n + '>>>'
   );
 };
-const payload = JSON.stringify({
-  checkpoint: args.checkpoint,
-  epoch: args.workspaceTreeEpoch,
-  remediationRound: args.remediationRound || 0,
-  pendingSketchSlices: args.pendingSketchSlices || [],
-  requirements: args.requirements || [],
-  oracles: args.oracles || [],
-  units: args.units || [],
-  reuseCatalog: args.reuseCatalog || '',
-  baseDiffStat: args.baseDiffStat || '',
-}).replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f]/g, '');
+${ASSESSMENT_PROJECTION_JS}
+const enc = (v) => JSON.stringify(v).replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f]/g, '');
+const rolePayloads = projectRoles(args);
+const reqPayload = enc(rolePayloads.req);
+const evPayload = enc(rolePayloads.ev);
 const reqSchema = {
   type: 'object',
   additionalProperties: false,
@@ -297,7 +368,7 @@ const [reqRes, evRes] = await parallel([
     '(example: src/app.ts:42) with NO absolute path, NO commas, NO line ranges, NO semicolons, and NO parenthetical notes; ' +
     'every VERIFIED_100 item MUST include evidenceSymbol: a non-keyword literal identifier (>=4 chars) copied from the file ' +
     'within +-3 lines of evidenceRef; VERIFIED_100 without it is rejected (use empty string for other statuses).\\n' +
-    fence('assessment-plan', payload),
+    fence('assessment-plan', reqPayload),
     { label: 'requirement-100pct-auditor', phase: 'orthogonal-audit', schema: reqSchema, ...reqRoute },
   ),
   () => agent(
@@ -308,7 +379,7 @@ const [reqRes, evRes] = await parallel([
     '(if checkpoint is slice_closeout and pendingSketchSlices is non-empty, ' +
     'do NOT add remediationTasks for unrefined future sketch slices). ' +
     'Enforce Scope Freeze when remediationRound > 0.\\n' +
-    fence('assessment-plan', payload),
+    fence('assessment-plan', evPayload),
     { label: 'evidence-architecture-examiner', phase: 'orthogonal-audit', schema: evSchema, ...evRoute },
   ),
 ]);

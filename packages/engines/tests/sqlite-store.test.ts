@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { verifyEventHashChain, type LedgerNote } from '@berrycode/core';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  buildFtsOrQuery,
   ControlPlaneTamperedError,
   resolveExternalDbPath,
   RunLockedError,
@@ -421,6 +422,52 @@ describe('sqlite-store', () => {
     for (const q of ['', '   ', '***', '---', 'NOT (foo:bar) * "unclosed ^ + -', 'packages/engines:src', 'OR AND NEAR']) {
       expect(() => store.searchLedgerNotes(q)).not.toThrow();
     }
+  });
+
+  it('M6.2: rankLedgerNotesByRelevance ORs sanitized path tokens with bm25 ordering, and resists FTS5 syntax injection', () => {
+    const store = trackStore(SqliteStateStore.open({ dbPath: ':memory:' }));
+    const ws = '/tmp/repo';
+    const mk = (noteId: string, scopePath: string, title: string, summary: string, kind: LedgerNote['kind'] = 'shared_primitive'): LedgerNote => ({
+      noteId, kind, scopePath, title, summary, status: 'active',
+    });
+    store.upsertLedgerNote(ws, mk('p-1', 'src/billing/invoice.ts', 'issueInvoice', 'export function issueInvoice(): void'));
+    store.upsertLedgerNote(ws, mk('p-2', 'src/billing/tax.ts', 'computeTax', 'export function computeTax(): number'));
+    store.upsertLedgerNote(ws, mk('p-3', 'lib/unrelated/zeta.rb', 'zeta', 'def zeta'));
+    store.upsertLedgerNote(ws, mk('d-1', 'src/billing/invoice.ts', 'Invoice decision', 'billing invoice ruling', 'decision'));
+
+    // A single path shares only some tokens with each note: AND search finds nothing, OR relevance finds partial matches.
+    expect(store.searchLedgerNotes('src/billing/invoice-v2.ts')).toEqual([]);
+    const scores = store.rankLedgerNotesByRelevance(['src/billing/invoice-v2.ts'], ws, 'shared_primitive');
+    expect([...scores.keys()]).toEqual(['p-1', 'p-2']);
+    expect(scores.get('p-1')!).toBeLessThan(scores.get('p-2')!);
+    expect(scores.has('p-3')).toBe(false);
+    expect(scores.has('d-1')).toBe(false);
+    expect(store.rankLedgerNotesByRelevance(['src/billing/invoice.ts'], ws).has('d-1')).toBe(true);
+    expect(store.rankLedgerNotesByRelevance(['src/billing/invoice.ts'], '/tmp/other-repo').size).toBe(0);
+
+    // Sanitizer: quoted OR of word tokens only, capped in count and length.
+    expect(buildFtsOrQuery(['src/billing/invoice.ts'])).toBe('"src" OR "billing" OR "invoice" OR "ts"');
+    expect(buildFtsOrQuery(['', '  ', '***', '"', 'a'])).toBeNull();
+    const many = buildFtsOrQuery([Array.from({ length: 40 }, (_, i) => `tok${i}`).join('/')]) ?? '';
+    expect(many.split(' OR ')).toHaveLength(16);
+    expect(buildFtsOrQuery(['x'.repeat(500)])).toBe(`"${'x'.repeat(48)}"`);
+
+    // Injection: operators are stripped and keywords become quoted literals, so semantics stay a plain OR of words.
+    const hostile = [
+      'title:zeta', 'NEAR(src billing, 1)', 'src* OR NOT billing', '"unclosed ^ + - ( )', "'; SELECT 1; --",
+      '{title scope_path}: zeta', 'AND OR NOT NEAR', '\0\x07zeta\x1f',
+    ];
+    for (const q of hostile) {
+      const built = buildFtsOrQuery([q]) ?? '';
+      expect(built).toMatch(/^("[\p{L}\p{M}\p{N}]+")( OR "[\p{L}\p{M}\p{N}]+")*$|^$/u);
+      expect(() => store.rankLedgerNotesByRelevance([q], ws)).not.toThrow();
+    }
+    // `title:zeta` must not act as a column filter: it is "title" OR "zeta", matching zeta in any column.
+    expect([...store.rankLedgerNotesByRelevance(['title:zeta'], ws).keys()]).toEqual(['p-3']);
+    // NOT is a literal: `src NOT billing` still matches billing notes instead of excluding them.
+    expect(store.rankLedgerNotesByRelevance(['src NOT billing'], ws, 'shared_primitive').has('p-1')).toBe(true);
+    expect(store.rankLedgerNotesByRelevance([], ws).size).toBe(0);
+    expect(store.listLedgerNotes(ws)).toHaveLength(4);
   });
 
   it('detects external tampering of dep_index and ledger_notes, and guards mid-tx file replacement', () => {

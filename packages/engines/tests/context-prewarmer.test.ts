@@ -573,4 +573,35 @@ describe('compileSliceReuseCatalog import-distance ordering (M6)', () => {
       REUSE_CATALOG_MAX_BYTES,
     );
   });
+
+  it('breaks equal import-distance ties by FTS5 bm25 relevance before directory affinity and alphabetical order (M6.2)', () => {
+    const repo = makeTempDir('berry-prewarm-bm25-');
+    const store = openTempStore(makeTempDir('berry-prewarm-bm25-db-'));
+    const engine = new ContextPrewarmerEngine({ store, workspaceRoot: repo });
+    writeFile(repo, 'src/billing/invoice.ts', "import { depStep } from '../core/dep.js';\nexport function issue(): void { depStep(); }\n");
+    writeFile(repo, 'src/core/dep.ts', 'export function depStep(): void {}\n');
+    writeFile(repo, 'src/aa/helper.ts', 'export function alphaHelper(): void {}\n');
+    writeFile(repo, 'src/zz/invoice.ts', 'export function zetaTotals(): void {}\n');
+    engine.recordGreenExports(repo, ['src/core/dep.ts', 'src/aa/helper.ts', 'src/zz/invoice.ts']);
+
+    const targets = ['src/billing/invoice.ts'];
+    const scores = store.rankLedgerNotesByRelevance(targets, repo, 'shared_primitive');
+    const scoreOf = (scope: string): number => {
+      const note = store.listLedgerNotes(repo, 'shared_primitive').find((n) => n.scopePath === scope);
+      return scores.get(note?.noteId ?? '') ?? Number.NaN;
+    };
+    // zz/invoice shares the extra "invoice" token, so bm25 ranks it more relevant (lower score) than aa/helper.
+    expect(scoreOf('src/zz/invoice.ts')).toBeLessThan(scoreOf('src/aa/helper.ts'));
+
+    const order = engine
+      .compileSliceReuseCatalog('run-1', targets)
+      .split('\n')
+      .map((l) => l.split(':')[0]);
+    // dep is import distance 1 (wins despite weaker relevance); the two unreachable notes share affinity 2,
+    // so bm25 relevance (not alphabetical) decides zz/invoice ahead of aa/helper.
+    expect(order).toEqual(['src/core/dep.ts', 'src/zz/invoice.ts', 'src/aa/helper.ts']);
+    expect(engine.compileSliceReuseCatalog('run-1', targets)).toBe(engine.compileSliceReuseCatalog('run-1', targets));
+    // Overlap on generic tokens only (src, ts) must not reorder: same catalog as the untargeted slice catalog.
+    expect(engine.compileSliceReuseCatalog('run-1', ['src/other/thing.ts'])).toBe(engine.compileSliceReuseCatalog('run-1'));
+  });
 });

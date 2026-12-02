@@ -36,6 +36,11 @@ import {
 } from '../dsh-types.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../service.js';
 
+/**
+ * PAUSED diagnostic budget under DSH 0.2.x 1-based step numbering (see `isFirstPreStep`):
+ * step 1 runs with read-only tools, step 2 runs with every tool denied so the model writes its summary,
+ * and any step > 2 is rejected. That is exactly two model steps.
+ */
 export const MAX_PAUSED_DIAG_STEPS = 2;
 
 export interface PreStepGateDeps {
@@ -262,14 +267,22 @@ function isControlBearing(m: DshUserMessage): boolean {
 /**
  * Plan §4.1: the first pre-step of a turn closes a pure control command with `enter []` (0-Token).
  * Mid-turn (steered) control input is handled the same way but the step continues without the control message.
- * The first step is tracked per turn so the guard holds whether DSH numbers steps from 0 or 1.
+ *
+ * DSH 0.2.x numbers pre-steps from 1: dsh-agent-loop keeps `phase.step` at 0 before the first step and
+ * dispatches `agent/pre-step` with `step = phase.step + 1`; `enter` with zero messages while
+ * `phase.step === 0` ends the turn as completed with no LLM call. So the first step is `step === 1`.
+ * `step === 0` stays accepted for older hosts, and the per-turn tracker covers hosts with other numbering.
  */
+function isFirstPreStep(step: number, firstStepOfTurn: boolean): boolean {
+  return step <= 1 || firstStepOfTurn;
+}
+
 async function closeControlStep(
   payload: DshPreStepPayload,
   next: () => Promise<DshPreStepDecision>,
   firstStep: boolean,
 ): Promise<DshPreStepDecision> {
-  if (payload.step === 0 || firstStep) return { kind: 'enter', messages: [] };
+  if (isFirstPreStep(payload.step, firstStep)) return { kind: 'enter', messages: [] };
   const decision = await next();
   if (decision.kind !== 'enter') return decision;
   return { ...decision, messages: decision.messages.filter((m) => !isControlBearing(m)) };

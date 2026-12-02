@@ -11,7 +11,6 @@ import * as path from 'node:path';
 import {
   DEFAULT_PROTECTED_GOVERNANCE_GLOBS,
   evaluateWrite,
-  normalizePosixPath,
   resolveStateWritePolicy,
 } from '@berrycode/core';
 import { ControlPlaneTamperedError, resolveSafePath } from '@berrycode/engines';
@@ -27,15 +26,11 @@ import {
 } from '../dsh-types.js';
 import type { BerrycodeRuntimeState } from '../service.js';
 import { execTokenKey, listBaseCommitFiles, recordFirewallBlock, toCanonicalBaseRelPath } from './firewall-post-exec.js';
+import { resolveRootRealpath } from './firewall-helpers.js';
+import { createFsErrorFactory, type FsErrorFactory } from './fs-error-capture.js';
 import { readOracleLocksViaStore, validateScopingTargetPath } from '../v2-enforcement.js';
 
-export class BerryFsPermissionError extends Error {
-  readonly code = 'FS_PERMISSION_DENIED';
-  override readonly name = 'FsError';
-  constructor(message: string) {
-    super(message);
-  }
-}
+export { BerryFsPermissionError } from './fs-error-capture.js';
 
 export interface FsIntentGuardDeps {
   readonly state: BerrycodeRuntimeState;
@@ -62,6 +57,7 @@ function resolveBindingForActor(state: BerrycodeRuntimeState, agent?: DshAgent, 
 function loadFsRunSnapshot(
   store: NonNullable<ReturnType<BerrycodeRuntimeState['stores']['get']>>,
   runId: string,
+  errors: FsErrorFactory,
 ) {
   try {
     return store.runInShortTx((tx) => ({
@@ -72,7 +68,7 @@ function loadFsRunSnapshot(
     }));
   } catch (err) {
     if (err instanceof ControlPlaneTamperedError) {
-      throw new BerryFsPermissionError(`CONTROL_PLANE_TAMPERED: ${err.message}`);
+      throw errors.denied(`CONTROL_PLANE_TAMPERED: ${err.message}`);
     }
     throw err;
   }
@@ -103,10 +99,11 @@ function evaluateFsRunWrite(
   store: NonNullable<ReturnType<BerrycodeRuntimeState['stores']['get']>>,
   deps: FsIntentGuardDeps,
   deny: (reason: string) => never,
+  errors: FsErrorFactory,
 ): void {
   const homeDir = deps.homeDir ?? process.env.HOME ?? homedir();
   const dshHome = deps.dshHome ?? process.env.DSH_HOME ?? path.join(homeDir, '.dsh');
-  const snap = loadFsRunSnapshot(store, binding.runId);
+  const snap = loadFsRunSnapshot(store, binding.runId, errors);
   if (!snap.run || snap.run.state === 'IDLE') return;
 
   const activeUnit = snap.run.activeUnitId
@@ -131,13 +128,15 @@ function evaluateFsRunWrite(
   if (!safe.insideRepo || safe.nestedSubmodule) {
     deny(safe.nestedSubmodule ? `R2_ESCAPE(${rawPath}): nested git submodule` : `R2_ESCAPE(${rawPath} -> ${safe.resolvedPath})`);
   }
-  const normRoot = normalizePosixPath(binding.workspaceRoot.replace(/\\/g, '/'));
+  // `safe.resolvedPath` is a realpath, so every root it is compared against must be a realpath too
+  // (same as firewall-post-exec); otherwise a workspace under a symlink (macOS /tmp, /var) reads as R2_ESCAPE.
+  const normRoot = resolveRootRealpath(binding.workspaceRoot);
   const fw = evaluateWrite(
     { paths: [safe.resolvedPath], tool: 'fs-intent' },
     {
       repoRoot: normRoot,
-      dshHome: normalizePosixPath(dshHome.replace(/\\/g, '/')),
-      homeDir: normalizePosixPath(homeDir.replace(/\\/g, '/')),
+      dshHome: resolveRootRealpath(dshHome),
+      homeDir: resolveRootRealpath(homeDir),
       lockedTestPaths: locks.lockedTestPaths,
       lockedClosurePaths: [...locks.lockedClosurePaths, ...DEFAULT_PROTECTED_GOVERNANCE_GLOBS],
       forbiddenGlobs: snap.requirements.filter((r) => r.status === 'active').flatMap((r) => r.forbiddenGlobs ?? []),
@@ -156,6 +155,7 @@ function checkFsIntentPath(
   target: DshFsTarget,
   actor: unknown,
   deps: FsIntentGuardDeps,
+  errors: FsErrorFactory,
 ): void {
   if (deps.state.ablated || deps.state.sessionToRun.size === 0) return;
   const { agent, exec } = resolveActor(actor);
@@ -165,7 +165,7 @@ function checkFsIntentPath(
     (childId ? deps.state.childPolicies.get(childId) : undefined) ??
     (childSid ? deps.state.childPolicies.get(childSid) : undefined);
   if (childPolicy === 'readonly') {
-    throw new BerryFsPermissionError(`Read-only subagent cannot mutate filesystem path "${target.displayPath}"`);
+    throw errors.denied(`Read-only subagent cannot mutate filesystem path "${target.displayPath}"`);
   }
   const binding = resolveBindingForActor(deps.state, agent, exec);
   if (!binding) return;
@@ -178,14 +178,17 @@ function checkFsIntentPath(
   const deny = (reason: string): never => {
     const tokKey = exec ? execTokenKey(exec) : undefined;
     recordFirewallBlock(undefined, deps.state, store, binding.runId, reason, tokKey);
-    throw new BerryFsPermissionError(reason);
+    throw errors.denied(reason);
   };
-  evaluateFsRunWrite(rawPath, safe, binding, store, deps, deny);
+  evaluateFsRunWrite(rawPath, safe, binding, store, deps, deny, errors);
 }
 
 export function attachFsIntentGuardBridge(ctx: DshContext, deps: FsIntentGuardDeps): () => void {
+  // Real DSH FsError constructor, captured from ctx.fs without I/O; local look-alike until then or on failure.
+  const errors = createFsErrorFactory(() => ctx.get?.('fs'));
+  void errors.prime();
   const handler = (target: DshFsTarget, actor: unknown, next: () => unknown): unknown => {
-    checkFsIntentPath(ctx, target, actor, deps);
+    checkFsIntentPath(ctx, target, actor, deps, errors);
     return next();
   };
   const disposers: DshDisposable[] = [

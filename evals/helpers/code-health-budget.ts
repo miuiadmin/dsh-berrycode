@@ -6,7 +6,7 @@
  * thresholds, ratcheted against `code-health-baseline.json` during M4–M6 and enforced at
  * zero-exemption strictness once legacy files are formatted in M7.
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import ts from 'typescript';
 
@@ -236,6 +236,78 @@ export function listCoreSourceFiles(repoRoot = REPO_ROOT): string[] {
     }
   }
   return files.sort();
+}
+
+/**
+ * V2-R11 dimension 2: shipped bundle byte caps, measured after `pnpm run build`.
+ * Ceilings = measured size + ~12% headroom, rounded up. Raising a ceiling is a reviewed decision:
+ * re-measure, update the size/date comment, and keep the headroom modest.
+ */
+export const BUNDLE_BYTE_CEILINGS = [
+  // dsh-host plugin entry (server side). Measured 825,854 B on 2026-12-02.
+  { label: 'dsh-host index.js', relPath: 'packages/dsh-host/lib/index.js', maxBytes: 920_000 },
+  // dsh-host web client bundle. Measured 8,178 B on 2026-12-02.
+  { label: 'dsh-host client.js', relPath: 'packages/dsh-host/lib/client.js', maxBytes: 9_200 },
+  // CLI entry chunk. Measured 23,492 B on 2026-12-02.
+  { label: 'cli bin.js', relPath: 'packages/cli/lib/bin.js', maxBytes: 26_500 },
+] as const;
+
+/** All `*.js` in the code-split CLI lib/ (bin.js + hashed chunks). Measured 467,629 B on 2026-12-02. */
+export const CLI_LIB_TOTAL_JS_MAX_BYTES = 520_000;
+export const CLI_LIB_DIR = 'packages/cli/lib';
+
+export interface BundleSizeEntry {
+  readonly label: string;
+  readonly relPath: string;
+  readonly actualBytes: number | null;
+  readonly maxBytes: number;
+}
+
+export interface BundleSizeReport {
+  readonly entries: readonly BundleSizeEntry[];
+  readonly violations: readonly string[];
+}
+
+export interface BundleCeiling {
+  readonly label: string;
+  readonly relPath: string;
+  readonly maxBytes: number;
+}
+
+function measureCliLibTotal(repoRoot: string): number | null {
+  const absDir = join(repoRoot, CLI_LIB_DIR);
+  if (!existsSync(absDir)) return null;
+  const jsFiles = readdirSync(absDir).filter((name) => name.endsWith('.js'));
+  if (jsFiles.length === 0) return null;
+  return jsFiles.reduce((sum, name) => sum + statSync(join(absDir, name)).size, 0);
+}
+
+/** Missing bundles are violations (never skipped): the gate is meaningless without a build. */
+export function evaluateBundleSizes(
+  repoRoot = REPO_ROOT,
+  ceilings: readonly BundleCeiling[] = BUNDLE_BYTE_CEILINGS,
+  cliTotalMax = CLI_LIB_TOTAL_JS_MAX_BYTES,
+): BundleSizeReport {
+  const entries: BundleSizeEntry[] = ceilings.map((c) => {
+    const abs = join(repoRoot, c.relPath);
+    const actualBytes = existsSync(abs) ? statSync(abs).size : null;
+    return { label: c.label, relPath: c.relPath, actualBytes, maxBytes: c.maxBytes };
+  });
+  entries.push({
+    label: 'cli lib total *.js',
+    relPath: `${CLI_LIB_DIR}/*.js`,
+    actualBytes: measureCliLibTotal(repoRoot),
+    maxBytes: cliTotalMax,
+  });
+  const violations: string[] = [];
+  for (const e of entries) {
+    if (e.actualBytes === null) {
+      violations.push(`${e.label}: missing ${e.relPath} (run \`pnpm run build\` first)`);
+    } else if (e.actualBytes > e.maxBytes) {
+      violations.push(`${e.label}: ${e.actualBytes} B > ceiling ${e.maxBytes} B (${e.relPath})`);
+    }
+  }
+  return { entries, violations };
 }
 
 export function evaluateCoreCodeHealth(
