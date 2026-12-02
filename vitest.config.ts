@@ -46,7 +46,9 @@ export default defineConfig({
     retry: 1,
     poolOptions: {
       forks: {
-        // 本机常有多个并行 agent 会话，默认 2；CI 由 BERRY_TEST_FORKS 设为 runner 实际核数。
+        // 未设置 BERRY_TEST_FORKS 时默认 2（本机常开多个并行 agent 会话，避免互相抢核）。
+        // CI 按层在测试 step 上显式设置（fast=4 用满 4 vCPU runner；heavy=3，因为 100k 演示各自
+        // 在 tmp 物化大仓，4 路并发对 16GB runner 有内存压力），不是无条件取 runner 核数。
         maxForks: Math.max(1, Number(process.env.BERRY_TEST_FORKS) || 2),
       },
     },

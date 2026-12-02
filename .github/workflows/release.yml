@@ -28,7 +28,11 @@ jobs:
       matrix:
         include:
           - tier: fast
+            # 与 CI 同一实测口径：fast 层 4 forks 比 2 forks 快 17%（82.1s -> 68.5s）。
+            forks: '4'
           - tier: heavy
+            # heavy 层的 100k 演示各自在 tmp 物化大仓；3 forks（实测 -13%）避免 16GB runner 内存压力。
+            forks: '3'
     env:
       BERRY_E2E_PERF_BUDGET: '5'
       BERRY_E2E_MACHINE_BUDGET: '10'
@@ -89,6 +93,8 @@ jobs:
         if: steps.ci.outputs.reused != 'true'
         env:
           BERRY_TEST_TIER: ${{ matrix.tier }}
+          # 与 CI 相同的按层 fork 策略（经 env: 绑定，不在 run: 里插值）：fast=4，heavy=3。
+          BERRY_TEST_FORKS: ${{ matrix.forks }}
         run: pnpm run test
 
       - name: Run 16-task n=3 ablation suite (4 ship redlines)

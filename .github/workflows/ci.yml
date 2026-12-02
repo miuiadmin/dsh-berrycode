@@ -13,14 +13,15 @@ on:
 # 维护注记：`pnpm test` 现在默认 fast 层，所以两层都必须显式传 BERRY_TEST_TIER，绝不裸跑 `pnpm run test`；
 # 且 BERRY_TEST_TIER 只注入"跑测试"那一步（step 级），不要提到 job 级——否则 `test:ablation`
 # （显式筛 evals/ablation-suite/ablation.test.ts）在 heavy 层下会因 include 只有 HEAVY_TEST_FILES 而筛不到文件。
+# 测试并发（BERRY_TEST_FORKS）同样按层在 step 级设置：fast=4（用满 runner），heavy=3（内存余量），理由见各 step 注释。
 jobs:
   fast:
     name: "Fast correctness (tier: fast)"
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # 分层实测（Wave 104 基线，2 forks）：fast 层 126 文件 ≈ 298s 测试时间（本机墙钟约 2.5 分钟，2 vCPU runner 约 3–4.5 分钟）；
-    # 再加 docs/typecheck/boundaries/build/selftest，整个 job 约 9–15 分钟。25 分钟留约 1.7–2.7 倍余量，仍远低于旧的 45 分钟单 job。
+    # 分层实测（当前树，fast 层 89 文件 / 1320 用例）：2 forks 墙钟 82.1s，4 forks 68.5s（本机，4 路并发）。
+    # 测试 step 之外还有 docs/typecheck/boundaries/build/selftest；25 分钟上限对 CI 实测约 2 分钟的 fast job 余量充足。
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -55,6 +56,9 @@ jobs:
       - name: Run fast test tier
         env:
           BERRY_TEST_TIER: fast
+          # 用满 4 vCPU runner：本机同树实测 4 forks 比 2 forks 快 17%（82.1s -> 68.5s）。
+          # fast 层不含 heavy 的 100k 演示，4 路并发没有 tmp 大仓内存压力。
+          BERRY_TEST_FORKS: '4'
           # 机器自适应性能预算：本仓耗时红线按开发机实测记录，GitHub runner 需按实测系数放大（只放大不缩小）。
           BERRY_E2E_PERF_BUDGET: '5'
           BERRY_E2E_MACHINE_BUDGET: '10'
@@ -68,8 +72,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # 重层实测：22 文件 / 91 用例 ≈ 616s 测试时间（100k 单文件 160s；2 forks 下本机墙钟约 5 分钟、2 vCPU runner 约 7–9 分钟），
-    # 再加 16 tasks × n=3 ablation 与 build。沿用旧单 job 的 45 分钟上限，给 100k 在 2 vCPU 满载留足 headroom。
+    # 重层实测（当前树，heavy 层 42 文件 / 251 用例）：2 forks 墙钟 334.8s，3 forks 291.9s（-13%）。
+    # 只设 3 forks 而非 4（内存理由见测试 step 注释）；45 分钟上限对约 5 分钟测试 + build + 16×n=3 ablation 仍有余量。
     # 注意：BERRY_TEST_TIER 若被漏掉，`pnpm test` 会退回 fast 层（不是全量）——本 job 的 env 是必需项而非优化项。
     timeout-minutes: 45
     steps:
@@ -95,12 +99,15 @@ jobs:
       - name: Run heavy test tier
         env:
           BERRY_TEST_TIER: heavy
+          # 3 forks 而不是 4：该层跑真实 100k 文件演示，每个 fork 都会在 tmp 里物化一个大仓，
+          # 4 路并发在 16GB runner 上有内存压力。3 路是本机实测的 334.8s -> 291.9s（-13%），仍有 headroom。
+          BERRY_TEST_FORKS: '3'
           # 与 fast 层同一套机器自适应预算（只放大不缩小）；ablation 步骤保持不注入，与旧 CI 的严格度一致。
           BERRY_E2E_PERF_BUDGET: '5'
           BERRY_E2E_MACHINE_BUDGET: '10'
-        # 实测 4 核 runner 上 4 路并行比 2 路慢（556s vs 461s）：大型演示会起 git/tsc 子进程互相抢 CPU，
-        # 因此不设 BERRY_TEST_FORKS，沿用 vitest.config.ts 的默认 2 forks。
         run: pnpm run test
 
       - name: Run 16-task n=3 ablation suite (4 ship redlines)
+        # 不设 BERRY_TEST_FORKS：整个 ablation 是单个 test 文件（96 次串行执行），
+        # vitest 只会起一个 fork，调并发度没有任何收益，因此沿用默认值。
         run: pnpm run test:ablation

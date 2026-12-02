@@ -13,7 +13,15 @@
  * weakened or removed); only the shared harness was unified. Two seeding helpers are kept
  * side by side (seedPackedRepo86 / seedPackedRepo87) because the two waves emitted the
  * fast-import "from" command in a different position and the commit-graph/midx assertions
- * were written against those exact object-store shapes.
+ * were written against those exact object-store shapes. (Wave 108 measured both emissions
+ * to be bit-identical — same HEAD, same object list, same config — and the shared 40x5
+ * template is built with the wave87 shape.)
+ *
+ * WAVE 108 FIXTURE SHARING: the provably identical repo shapes (the `{src/a.ts}` base, the
+ * packed 40x5 midx+commit-graph repo, and the pre-conflict cherry-pick / stash graphs) are
+ * seeded once per worker and handed to each test as a private `cp -a` copy, because every
+ * consumer mutates its repo. See the `Wave 108 fixture sharing` block below for exactly
+ * which sites share, and which near-identical repos are deliberately left separate.
  *
  * SECURITY: these are fail-closed control-plane invariants (CONTROL_PLANE_TAMPERED). The
  * group is heavy-tier because of measured cost, exactly as the five absorbed suites were;
@@ -39,7 +47,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { harnessBudget, machineBudget as evalMachineBudget, perfBudget as evalPerfBudget } from '../examples/perf-budget.mjs';
 import { runCli } from '../packages/cli/src/bin.js';
 import {
@@ -143,6 +151,82 @@ function seedPackedRepo86(root: string, fileCount: number, commits = 1): string 
 function seedPackedRepo87(root: string, fileCount: number, commits = 1): string {
   return seedPackedRepoImpl(root, fileCount, commits, true);
 }
+
+/**
+ * Wave 108 fixture sharing (measured optimisation; no assertion changed).
+ *
+ * Several describes below seed repositories that are identical where it matters
+ * (verified by object-list / tree / config / status / conflict-marker equality,
+ * not by eyeballing the recipes): the `{src/a.ts}` control-plane base, the packed
+ * 40-files/5-commits midx+commit-graph repo, the branch graph immediately before
+ * the conflicting cherry-pick, and the stash graph immediately before the
+ * conflicting stash pop. Seeding each shape once per worker and handing every
+ * consumer its own `cp -a` copy starts those tests from a byte-for-byte identical
+ * state while spawning git far fewer times (measured on this file: 629 -> 580 real
+ * git spawns, ~35.2s -> ~34.7s isolated on the default 2-fork host).
+ *
+ * Isolation is mandatory, not an optimisation: every consumer mutates its
+ * repository (whole-file `.git/config` rewrites, merge/cherry-pick markers,
+ * grafted commit-graph/midx bytes, `gc`), so a shared MUTABLE repo would let one
+ * test corrupt another's fixture. The templates are therefore never given to a
+ * test; only disposable copies are. Each copy lives in the test's own temp dir
+ * and is removed by the existing afterEach; the templates are removed once in
+ * the afterAll below.
+ *
+ * Deliberately NOT unified (their difference is load-bearing):
+ * - W86-01 (24 files / 5 commits) vs W86-01b (16 files / 4 commits): both seed
+ *   fast-import chain-graft repos of a DIFFERENT shape; the size difference is
+ *   not asserted, but unifying them would change one test's seeded content, so
+ *   it is out of scope for "share an identical fixture".
+ * - W86-04 / W87-02 / EXPOSED-1: ~5,000-file repos whose exact paths and
+ *   layouts ARE the subject (ignored-walk enumeration, split-index corruption),
+ *   so nothing is shareable.
+ * - W86-REBASE_UU (extra `other.ts`) vs W87-01b (single `policy.ts`): the trees
+ *   differ, and the firewall allowed-glob shape depends on it.
+ * - Everything that mutates the control plane before the assertions (config
+ *   rewrites, grafts, fifos) still receives its own repo, never a template.
+ */
+const sharedFixtures = new Map<string, string>();
+let sharedFixtureRoot: string | undefined;
+
+function sharedFixturePath(name: string, build: (root: string) => void): string {
+  const existing = sharedFixtures.get(name);
+  if (existing !== undefined) return existing;
+  sharedFixtureRoot ??= realpathSync(mkdtempSync(join(tmpdir(), 'berry-wave-shared-')));
+  const root = join(sharedFixtureRoot, name);
+  mkdirSync(root, { recursive: true });
+  build(root);
+  sharedFixtures.set(name, root);
+  return root;
+}
+
+/** Lazily seed `name` once, then copy it into a fresh mutable temp dir for this test. */
+function copySharedFixture(name: string, prefix: string, build: (root: string) => void): string {
+  const dest = makeTempDir(prefix);
+  execFileSync('cp', ['-a', `${sharedFixturePath(name, build)}/.`, dest]);
+  return dest;
+}
+
+/** The `{src/a.ts}` base: W86-03, promisor, W87-03/04b, W89-F2a/F2b/F2c, F3b (repo3). */
+const seedBaseSrcRepo = (root: string): void => initRepo(root, { 'src/a.ts': 'export const a = 1;\n' });
+/** Packed 40-files/5-commits repo with midx + reachable commit-graph: W86-02 and W87-04. */
+const seedPacked40x5 = (root: string): void => { seedPackedRepo87(root, 40, 5); };
+/** Branch graph immediately before the conflicting cherry-pick: W87-01b (repo2) and W89-F1b. */
+const seedPreCherryPickConflict = (root: string): void => {
+  initRepo(root, { 'policy.ts': 'BASE\n' });
+  git(root, ['checkout', '-b', 'feature']); writeFiles(root, { 'policy.ts': 'FEATURE\n' }); git(root, ['commit', '-am', 'feature']);
+  git(root, ['checkout', 'main']); writeFiles(root, { 'policy.ts': 'MAIN\n' }); git(root, ['commit', '-am', 'main']);
+};
+/** Stash graph immediately before the conflicting stash pop: W89-F1a (repo2) and W89-F1c (repo2). */
+const seedPreStashPopConflict = (root: string): void => {
+  initRepo(root, { 'policy.ts': 'BASE\n' });
+  writeFiles(root, { 'policy.ts': 'STASHED\n' }); git(root, ['stash', 'push', '-m', 'wip']);
+  writeFiles(root, { 'policy.ts': 'WORKTREE\n' }); git(root, ['add', 'policy.ts']);
+};
+
+afterAll(() => {
+  if (sharedFixtureRoot !== undefined) rmSync(sharedFixtureRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
 
 /** Append one commit (root-level tip.txt) and split-write so git 2.54 materializes a commit-graphs/ CHAIN. */
 function forceCommitGraphChain(root: string): void {
@@ -339,8 +423,7 @@ describe("commit-graph / multi-pack-index cache health and config security view"
     }, Math.round(harnessBudget(60000)));
 
   it('W86-02 legitimate git gc / midx rewrite between capture and reconcile is NOT a false CONTROL_PLANE_TAMPERED', async () => {
-      const repo = makeTempDir('berry-w86-gc-');
-      seedPackedRepo86(repo, 40, 5);
+      const repo = copySharedFixture('packed-40x5', 'berry-w86-gc-', seedPacked40x5);
       expect(existsSync(join(repo, '.git', 'objects', 'pack', 'multi-pack-index'))).toBe(true);
       expect(existsSync(join(repo, '.git', 'objects', 'info', 'commit-graph'))).toBe(true);
       const engine = new GitWorkspaceEngine({ dshHome: makeTempDir('berry-w86-gc-dsh-') });
@@ -363,8 +446,7 @@ describe("commit-graph / multi-pack-index cache health and config security view"
     }, Math.round(harnessBudget(60000)));
 
   it('W86-03 security config view honors git parser: continuations, escaped-quote subsections, valueless booleans, and include targets are all digest-visible', async () => {
-      const repo = makeTempDir('berry-w86-cfg-');
-      initRepo(repo, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo = copySharedFixture('base-src-a', 'berry-w86-cfg-', seedBaseSrcRepo);
       const cfg = join(repo, '.git', 'config');
       const digest = async (): Promise<string> => (await verifyGitControlPlane(repo)).digest!;
 
@@ -422,8 +504,7 @@ describe("commit-graph / multi-pack-index cache health and config security view"
     }, Math.round(harnessBudget(90000)));
 
   it('Exposed BUG-PROMISOR-SEMANTICS-UNCOVERED fixed: remote.origin.promisor / partialclonefilter flips move the control-plane digest', async () => {
-      const repo = makeTempDir('berry-w86-promisor-');
-      initRepo(repo, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo = copySharedFixture('base-src-a', 'berry-w86-promisor-', seedBaseSrcRepo);
       git(repo, ['config', 'remote.origin.url', '/tmp/origin']);
       git(repo, ['config', 'remote.origin.promisor', 'true']);
       git(repo, ['config', 'remote.origin.partialclonefilter', 'blob:none']);
@@ -579,14 +660,7 @@ describe("merge-state markers, include budgets, and verify memoization", () => {
       expect(existsSync(join(repo, '.git', 'rebase-merge'))).toBe(true);
 
       // Real cherry-pick: CHERRY_PICK_HEAD exists -> resolution preserved.
-      const repo2 = makeTempDir('berry-w87-cherry-');
-      initRepo(repo2, { 'policy.ts': 'BASE\n' });
-      git(repo2, ['checkout', '-b', 'feature']);
-      writeFiles(repo2, { 'policy.ts': 'FEATURE\n' });
-      git(repo2, ['commit', '-am', 'feature']);
-      git(repo2, ['checkout', 'main']);
-      writeFiles(repo2, { 'policy.ts': 'MAIN\n' });
-      git(repo2, ['commit', '-am', 'main']);
+      const repo2 = copySharedFixture('pre-cherry-pick-conflict', 'berry-w87-cherry-', seedPreCherryPickConflict);
       expect(gitProbe(repo2, ['cherry-pick', 'feature']).status).not.toBe(0);
       expect(existsSync(join(repo2, '.git', 'CHERRY_PICK_HEAD'))).toBe(true);
       const engine2 = new GitWorkspaceEngine({ dshHome: makeTempDir('berry-w87-cherry-dsh-') });
@@ -637,8 +711,7 @@ describe("merge-state markers, include budgets, and verify memoization", () => {
     }, Math.round(harnessBudget(90000)));
 
   it('W87-03 worktree-config include targets are digest-visible: flipping core.hooksPath inside config.wt-extra is CONTROL_PLANE_TAMPERED', async () => {
-      const repo = makeTempDir('berry-w87-wtcfg-');
-      initRepo(repo, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo = copySharedFixture('base-src-a', 'berry-w87-wtcfg-', seedBaseSrcRepo);
       git(repo, ['config', 'extensions.worktreeConfig', 'true']);
       writeFileSync(join(repo, '.git', 'config.worktree'), '[include]\n\tpath = config.wt-extra\n');
       writeFileSync(join(repo, '.git', 'config.wt-extra'), '[core]\n\thooksPath = /tmp/benign\n');
@@ -658,8 +731,7 @@ describe("merge-state markers, include budgets, and verify memoization", () => {
     }, Math.round(harnessBudget(60000)));
 
   it('W87-04 steady-state verifyGitControlPlane is memoized (warm verify spawns ZERO tracked git, digest stable) on a packed midx+commit-graph repo', async () => {
-      const repo = makeTempDir('berry-w87-perf-');
-      seedPackedRepo87(repo, 40, 5);
+      const repo = copySharedFixture('packed-40x5', 'berry-w87-perf-', seedPacked40x5);
       expect(existsSync(join(repo, '.git', 'objects', 'pack', 'multi-pack-index'))).toBe(true);
       expect(existsSync(join(repo, '.git', 'objects', 'info', 'commit-graph'))).toBe(true);
 
@@ -725,8 +797,7 @@ describe("merge-state markers, include budgets, and verify memoization", () => {
     }, Math.round(harnessBudget(60000)));
 
   it('W87-04b hostile include.path -> fifo is bounded to the tight config timeout (fail-closed raw fallback), not the 15s execFile timeout', async () => {
-      const repo = makeTempDir('berry-w87-fifo-');
-      initRepo(repo, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo = copySharedFixture('base-src-a', 'berry-w87-fifo-', seedBaseSrcRepo);
       execFileSync('mkfifo', [join(repo, '.git', 'config.fifo')]);
       writeFileSync(join(repo, '.git', 'config'), '[include]\n\tpath = config.fifo\n');
       const t0 = performance.now();
@@ -763,10 +834,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
       expect(rec.ok, rec.detail ?? '').toBe(true);
 
       // (B) Disappearance: baseline stash-pop conflict (AUTO_MERGE + UU), human reset --hard clears it.
-      const repo2 = makeTempDir('berry-w89-clear-');
-      initRepo(repo2, { 'policy.ts': 'BASE\n' });
-      writeFiles(repo2, { 'policy.ts': 'STASHED\n' }); git(repo2, ['stash', 'push', '-m', 'wip']);
-      writeFiles(repo2, { 'policy.ts': 'WORKTREE\n' }); git(repo2, ['add', 'policy.ts']);
+      const repo2 = copySharedFixture('pre-stash-pop-conflict', 'berry-w89-clear-', seedPreStashPopConflict);
       expect(gitProbe(repo2, ['stash', 'pop']).status).not.toBe(0);
       expect(existsSync(join(repo2, '.git', 'AUTO_MERGE'))).toBe(true);
       const engine2 = new GitWorkspaceEngine({ dshHome: makeTempDir('berry-w89-clear-dsh-') });
@@ -784,10 +852,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
     }, 60_000);
 
   it('W89-F1b UU-preservation is gated on BASELINE markers: cherry-pick --quit clears markers but baseline conflict resolution stays PRESERVED (not tampered)', async () => {
-      const repo = makeTempDir('berry-w89-basegate-');
-      initRepo(repo, { 'policy.ts': 'BASE\n' });
-      git(repo, ['checkout', '-b', 'feature']); writeFiles(repo, { 'policy.ts': 'FEATURE\n' }); git(repo, ['commit', '-am', 'feature']);
-      git(repo, ['checkout', 'main']); writeFiles(repo, { 'policy.ts': 'MAIN\n' }); git(repo, ['commit', '-am', 'main']);
+      const repo = copySharedFixture('pre-cherry-pick-conflict', 'berry-w89-basegate-', seedPreCherryPickConflict);
       expect(gitProbe(repo, ['cherry-pick', 'feature']).status).not.toBe(0);
       expect(existsSync(join(repo, '.git', 'CHERRY_PICK_HEAD'))).toBe(true);
       const engine = new GitWorkspaceEngine({ dshHome: makeTempDir('berry-w89-basegate-dsh-') });
@@ -823,10 +888,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
       expect(rec.detail ?? '').toContain('AUTO_MERGE');
 
       // Forged MERGE_HEAD on top of a baseline AUTO_MERGE cannot widen the preservation gate.
-      const repo2 = makeTempDir('berry-w89-forge-');
-      initRepo(repo2, { 'policy.ts': 'BASE\n' });
-      writeFiles(repo2, { 'policy.ts': 'STASHED\n' }); git(repo2, ['stash', 'push', '-m', 'wip']);
-      writeFiles(repo2, { 'policy.ts': 'WORKTREE\n' }); git(repo2, ['add', 'policy.ts']);
+      const repo2 = copySharedFixture('pre-stash-pop-conflict', 'berry-w89-forge-', seedPreStashPopConflict);
       expect(gitProbe(repo2, ['stash', 'pop']).status).not.toBe(0);
       const engine2 = new GitWorkspaceEngine({ dshHome: makeTempDir('berry-w89-forge-dsh-') });
       const snap2 = await engine2.capturePreDispatchSnapshot(repo2, []);
@@ -840,8 +902,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
     }, 60_000);
 
   it('W89-F2a include fanout DoS is bounded: 4-ary depth-8 include graph (4^8 paths, 9 unique files) converges via realpath dedup in <2s, leaf tamper still flips the digest', async () => {
-      const repo = makeTempDir('berry-w89-incfan-');
-      initRepo(repo, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo = copySharedFixture('base-src-a', 'berry-w89-incfan-', seedBaseSrcRepo);
       // layer N includes layer N+1 FOUR times: 4^8 walk paths but only 9 unique files (diamond).
       for (let n = 0; n < 8; n += 1) writeFileSync(join(repo, '.git', `config.l${n}`), `[include]\n\tpath = config.l${n + 1}\n`.repeat(4));
       writeFileSync(join(repo, '.git', 'config.l8'), '[core]\n\thooksPath = /tmp/benign\n');
@@ -859,8 +920,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
 
   it('W89-F2b include budgets fail CLOSED: >32 per-file fanout, >512 global nodes, and >8MB bytes each return ok:false (no unbounded synchronous walk)', async () => {
       // Fanout cap: one include file with 33 include directives.
-      const repo = makeTempDir('berry-w89-fanout-');
-      initRepo(repo, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo = copySharedFixture('base-src-a', 'berry-w89-fanout-', seedBaseSrcRepo);
       let fan = '';
       for (let i = 0; i < 33; i += 1) { writeFileSync(join(repo, '.git', `config.f${i}`), '[core]\n\thooksPath = /tmp/benign\n'); fan += `[include]\n\tpath = config.f${i}\n`; }
       writeFileSync(join(repo, '.git', 'config.fan'), fan);
@@ -870,8 +930,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
       expect(r1.ok ? '' : r1.detail).toContain('include walk truncated');
 
       // Node cap: 30 mid files x 30 distinct leaves = 931 unique nodes > 512.
-      const repo2 = makeTempDir('berry-w89-nodecap-');
-      initRepo(repo2, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo2 = copySharedFixture('base-src-a', 'berry-w89-nodecap-', seedBaseSrcRepo);
       let top = '';
       for (let i = 0; i < 30; i += 1) {
         let mid = '';
@@ -887,8 +946,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
       expect(r2.ok ? '' : r2.detail).toContain('include walk truncated');
 
       // Byte budget: a single >8MB include target.
-      const repo3 = makeTempDir('berry-w89-bytecap-');
-      initRepo(repo3, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo3 = copySharedFixture('base-src-a', 'berry-w89-bytecap-', seedBaseSrcRepo);
       writeFileSync(join(repo3, '.git', 'config.big'), `${'# pad\n'.repeat(1_500_000)}[core]\n\thooksPath = /tmp/benign\n`);
       writeFileSync(join(repo3, '.git', 'config'), '[include]\n\tpath = config.big\n');
       const r3 = await verifyGitControlPlane(repo3);
@@ -897,8 +955,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
     }, 60_000);
 
   it('W89-F2c symlink include referent CONTENT is digest-visible (referent tamper + retarget flip); symlink->fifo never blocks', async () => {
-      const repo = makeTempDir('berry-w89-symlink-');
-      initRepo(repo, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo = copySharedFixture('base-src-a', 'berry-w89-symlink-', seedBaseSrcRepo);
       writeFileSync(join(repo, '.git', 'config.real'), '[core]\n\thooksPath = /tmp/benign\n');
       symlinkSync('config.real', join(repo, '.git', 'config.link'));
       writeFileSync(join(repo, '.git', 'config'), '[include]\n\tpath = config.link\n');
@@ -914,8 +971,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
       rmSync(join(repo, '.git', 'config.link')); symlinkSync('config.other', join(repo, '.git', 'config.link'));
       expect((await verifyGitControlPlane(repo)).digest).not.toBe(d1);
       // Symlink -> fifo: referent stat gate prevents a blocking read; tight config timeout fallback keeps it bounded.
-      const repo2 = makeTempDir('berry-w89-symfifo-');
-      initRepo(repo2, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo2 = copySharedFixture('base-src-a', 'berry-w89-symfifo-', seedBaseSrcRepo);
       execFileSync('mkfifo', [join(repo2, '.git', 'config.fifo')]);
       symlinkSync('config.fifo', join(repo2, '.git', 'config.linkf'));
       writeFileSync(join(repo2, '.git', 'config'), '[include]\n\tpath = config.linkf\n');
@@ -981,8 +1037,7 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
       expect(runDiffGuard({ repoRoot: repo2, changedPaths: ['legacy.ts'], diffText: modDiff }).findings.some((f) => f.ruleId === 'TEST_SNIFF_BACKDOOR')).toBe(true);
 
       // Born HEAD regression guard: staged slop still detected via diff HEAD.
-      const repo3 = makeTempDir('berry-w89-born-');
-      initRepo(repo3, { 'src/a.ts': 'export const a = 1;\n' });
+      const repo3 = copySharedFixture('base-src-a', 'berry-w89-born-', seedBaseSrcRepo);
       writeFiles(repo3, { 'slop.ts': SLOP }); git(repo3, ['add', 'slop.ts']);
       const bornDiff = await buildHostGitDiff(repo3);
       expect(runDiffGuard({ repoRoot: repo3, changedPaths: ['slop.ts'], diffText: bornDiff }).findings.length).toBe(2);
