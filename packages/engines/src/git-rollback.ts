@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { normalizePosixPath } from '@berrycode/core';
+import { evaluateWrite, normalizePosixPath } from '@berrycode/core';
 import {
   execHardenedGit,
   HARDENED_PREFIX,
@@ -18,6 +18,7 @@ import {
   type ExecGitResult,
 } from './git-exec.js';
 import { inspectSubmodulePtr, loadSubmoduleMeta } from './git-status.js';
+import type { WorktreeAdminFingerprint } from './git-workspace.js';
 
 export interface FileSnap {
   readonly existed: boolean;
@@ -48,6 +49,10 @@ export interface SnapshotMirror {
   readonly escapingSymlinks?: ReadonlySet<string>;
   /** R3-F2：派发前已跟踪文件的 `dev:ino` 集合；nlink>1 且不在其中 = 仓外硬链接别名。 */
   readonly baseInodes?: ReadonlySet<string>;
+  /** R4-G1/F7：派发前解析出的 HEAD oid；派发内 HEAD 被 commit / reset 移动后，回滚仍以该树为准。 */
+  readonly headOid?: string;
+  /** R4-G3：`<commonDir>/worktrees` 管理目录指纹（fingerprint null = 遍历超预算，失败关闭）；派发内变化 = 控制面篡改。 */
+  readonly worktreeAdmin?: WorktreeAdminFingerprint;
 }
 
 export interface RollbackResult {
@@ -83,6 +88,8 @@ interface RollbackContext {
   readonly idxLock: () => boolean;
   readonly execRetry: (args: readonly string[]) => Promise<ExecGitResult>;
   readonly attrsTrusted: (rel: string) => Promise<boolean>;
+  /** 回滚依据的树：派发前 HEAD（派发内 HEAD 可能已被移动）。 */
+  readonly treeRef: string;
 }
 
 function readGitBlob(realRoot: string, oid: string): Promise<Buffer | null> {
@@ -198,7 +205,7 @@ async function restoreIndexEntry(
 ): Promise<boolean> {
   if (preIdx === curIdx && (!staged || preIdx !== undefined)) return true;
   if (preIdx === undefined) {
-    return (await ctx.execRetry(['--literal-pathspecs', 'reset', 'HEAD', '--', rel])).exitCode === 0;
+    return (await ctx.execRetry(['--literal-pathspecs', 'reset', ctx.treeRef, '--', rel])).exitCode === 0;
   }
   const [mI, hI] = preIdx.split(',');
   const args =
@@ -246,7 +253,7 @@ async function rollbackHeadBlobEntry(
       return true;
     }
     fs.rmSync(fullPath, { recursive: true, force: true });
-    return (await ctx.execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode === 0;
+    return (await ctx.execRetry(['--literal-pathspecs', 'checkout', ctx.treeRef, '--', rel])).exitCode === 0;
   }
   const locked = ctx.idxLock();
   const hit = locked ? ctx.headMirror?.get(rel) : undefined;
@@ -258,7 +265,7 @@ async function rollbackHeadBlobEntry(
   }
   if (!(await ctx.attrsTrusted(rel))) return false;
   fs.rmSync(fullPath, { recursive: true, force: true });
-  return (await ctx.execRetry(['--literal-pathspecs', 'checkout', 'HEAD', '--', rel])).exitCode === 0;
+  return (await ctx.execRetry(['--literal-pathspecs', 'checkout', ctx.treeRef, '--', rel])).exitCode === 0;
 }
 
 async function rollbackFallbackCheckout(ctx: RollbackContext, rel: string, fullPath: string): Promise<boolean> {
@@ -292,7 +299,7 @@ async function rollbackFromGitHead(ctx: RollbackContext, rel: string, fullPath: 
   if (!(ctx.idxLock() && !staged && preIdx === curIdx)) {
     if (!(await restoreIndexEntry(ctx, rel, preIdx, curIdx, staged))) ok = false;
   }
-  const ls = (await execHardenedGit(ctx.realRoot, ['--literal-pathspecs', 'ls-tree', '-z', 'HEAD', '--', rel])).stdout;
+  const ls = (await execHardenedGit(ctx.realRoot, ['--literal-pathspecs', 'ls-tree', '-z', ctx.treeRef, '--', rel])).stdout;
   const gl = /^160000 commit ([0-9a-f]{40,64})\t/i.exec(ls)?.[1];
   const bm = !gl && !ctx.mirror.dirty.has(rel) ? /^(100644|100755|120000)\s+blob\s+([0-9a-f]{40,64})\t/i.exec(ls) : null;
   if (gl) {
@@ -407,6 +414,7 @@ export async function rollbackUnauthorizedPaths(
     idxLock: () => (idxLocked ??= computeIdxLock()),
     execRetry,
     attrsTrusted: createAttrsTrustedChecker(realRoot, attrPaths),
+    treeRef: mirror.headOid ?? 'HEAD',
   };
 
   for (const rel of ordered) {
@@ -424,4 +432,118 @@ export async function rollbackUnauthorizedPaths(
     (ok ? rolledBack : failed).push(rel);
   }
   return { rolledBack: rolledBack.sort(), failed: failed.sort(), preserved: preserved.sort() };
+}
+
+/* ------------------------------------------------------------------ F7：派发内 commit 的守卫式撤销 ------------------------------------------- */
+
+export interface PendingGitUndoRecord {
+  /** 派发前解析出的 HEAD（mirror.headOid）。 */
+  readonly capturedHead: string;
+  /** 派发内产生的 commit（当前 HEAD）。 */
+  readonly head: string;
+  /** 新 HEAD 树里仍含越权改动（锁定 / 禁区）的仓内相对路径。 */
+  readonly offenders: readonly string[];
+  readonly reason: string;
+}
+
+export type GitUndoOutcome =
+  | { readonly ok: true; readonly undoneHead: string; readonly restoredIndex: readonly string[] }
+  | { readonly ok: false; readonly reason: string };
+
+const GIT_OID_RE = /^[0-9a-f]{40,64}$/;
+/** 记录落在既有 `checkpoint` 事件族（events.kind 有 CHECK 约束，新增 kind 需 sqlite-store 迁移）；payload.action 区分。 */
+export const PENDING_GIT_UNDO_EVENT = 'checkpoint';
+export const PENDING_GIT_UNDO_ACTION = 'pending_git_undo';
+export const PENDING_GIT_UNDO_RESOLVED_ACTION = 'pending_git_undo_resolved';
+
+async function gitLines(realRoot: string, args: readonly string[]): Promise<readonly string[] | null> {
+  const r = await execHardenedGit(realRoot, args);
+  return r.exitCode === 0 ? r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : null;
+}
+
+/** 两个提交树之间有差异的仓内相对路径。 */
+async function committedDiffPaths(realRoot: string, from: string, to: string): Promise<readonly string[] | null> {
+  const r = await execHardenedGit(realRoot, ['diff', '--name-only', '-z', from, to, '--']);
+  return r.exitCode === 0 ? r.stdout.split('\0').filter(Boolean).map((p) => normalizePosixPath(p)) : null;
+}
+
+/** 不依赖租约 / 状态的越权判定：R1、越界、活跃 NG 禁区、锁定测试与闭包。 */
+function committedOffenders(
+  realRoot: string,
+  paths: readonly string[],
+  policy: Readonly<{ readonly lockedPaths: readonly string[]; readonly forbiddenGlobs: readonly string[]; readonly dshHome: string; readonly homeDir: string }>,
+): readonly string[] {
+  const fw = evaluateWrite(
+    { paths: paths.map((p) => path.join(realRoot, p)), tool: 'pending-git-undo' },
+    {
+      repoRoot: realRoot,
+      dshHome: policy.dshHome,
+      homeDir: policy.homeDir,
+      lockedTestPaths: policy.lockedPaths,
+      lockedClosurePaths: [],
+      forbiddenGlobs: policy.forbiddenGlobs,
+    },
+  );
+  const bad = new Set(fw.violations.map((v) => normalizePosixPath(path.relative(realRoot, v.path))));
+  return paths.filter((p) => bad.has(p));
+}
+
+/**
+ * F7：派发把 HEAD 移到了 capturedHead 的**直接子提交**，且新树仍含锁定 / 禁区改动 → 生成可撤销记录。
+ * HEAD 未动、不是直接子提交（rebase / reset --hard 到更远的提交）、或提交树干净（只含租约内改动）→ null。
+ */
+export async function inspectCommittedOffenders(
+  realRoot: string,
+  capturedHead: string | undefined,
+  head: string | undefined,
+  policy: Readonly<{ readonly lockedPaths: readonly string[]; readonly forbiddenGlobs: readonly string[]; readonly dshHome: string; readonly homeDir: string }>,
+): Promise<PendingGitUndoRecord | null> {
+  if (!capturedHead || !head || !GIT_OID_RE.test(capturedHead) || !GIT_OID_RE.test(head) || capturedHead === head) return null;
+  const parent = await gitLines(realRoot, ['rev-parse', '--verify', `${head}^`]);
+  if (!parent || parent[0] !== capturedHead) return null;
+  const changed = await committedDiffPaths(realRoot, capturedHead, head);
+  if (!changed) return null;
+  const offenders = committedOffenders(realRoot, changed, policy);
+  if (offenders.length === 0) return null;
+  return {
+    capturedHead,
+    head,
+    offenders,
+    reason: `commit ${head.slice(0, 12)} made inside a dispatch carries locked/forbidden changes: ${offenders.join(', ')}`,
+  };
+}
+
+/**
+ * F7 守卫式撤销（只由 `handleResume` 在 `berrycode rollback --reanchor` 清除 TAMPERED 之后调用）：
+ * 当前 HEAD 必须仍是记录里的那个 commit、仍是 capturedHead 的直接子提交、树里仍含记录的越权改动；
+ * 满足则 `git reset --soft <capturedHead>`（工作区不动）再把越权路径的暂存项对齐到 capturedHead。永不 `--hard`。
+ */
+export async function applyGuardedGitUndo(realRoot: string, rec: PendingGitUndoRecord): Promise<GitUndoOutcome> {
+  const cur = await gitLines(realRoot, ['rev-parse', 'HEAD']);
+  if (!cur || cur[0] !== rec.head) {
+    return {
+      ok: false,
+      reason: `refused: HEAD is ${cur?.[0]?.slice(0, 12) ?? 'unknown'}, not the recorded offending commit ${rec.head.slice(0, 12)}`,
+    };
+  }
+  const parent = await gitLines(realRoot, ['rev-parse', '--verify', `${rec.head}^`]);
+  if (!parent || parent[0] !== rec.capturedHead) {
+    return {
+      ok: false,
+      reason: `refused: ${rec.head.slice(0, 12)} is no longer a direct child of the captured HEAD ${rec.capturedHead.slice(0, 12)}`,
+    };
+  }
+  // 树里仍含记录的越权改动：每个 offender 仍须是 capturedHead → head 之间的差异路径。
+  const changed = await committedDiffPaths(realRoot, rec.capturedHead, rec.head);
+  if (!changed || !rec.offenders.every((p) => changed.includes(p))) {
+    return { ok: false, reason: `refused: the commit no longer contains the recorded offending changes (${rec.offenders.join(', ')})` };
+  }
+  const soft = await execHardenedGit(realRoot, ['reset', '--soft', rec.capturedHead, '--']);
+  if (soft.exitCode !== 0) return { ok: false, reason: `refused: git reset --soft failed: ${soft.stderr.trim()}` };
+  // 只动暂存区：越权路径回到 capturedHead 的条目；工作区文件已由对账按派发前树复原，合法的租约内改动仍留在暂存区 / 工作区。
+  const idx = await execHardenedGit(realRoot, ['--literal-pathspecs', 'reset', '-q', rec.capturedHead, '--', ...rec.offenders]);
+  if (idx.exitCode !== 0) return { ok: false, reason: `HEAD undone to ${rec.capturedHead} but index realignment failed: ${idx.stderr.trim()}` };
+  const now = await gitLines(realRoot, ['rev-parse', 'HEAD']);
+  if (!now || now[0] !== rec.capturedHead) return { ok: false, reason: `refused: HEAD did not land on ${rec.capturedHead}: ${now?.[0] ?? 'unknown'}` };
+  return { ok: true, undoneHead: rec.capturedHead, restoredIndex: rec.offenders };
 }

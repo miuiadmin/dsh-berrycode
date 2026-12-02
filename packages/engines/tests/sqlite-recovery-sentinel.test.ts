@@ -6,6 +6,35 @@ import { computeEventHash, GENESIS_HASH } from '@berrycode/core';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SqliteStateStore, type CreateRunInput } from '../src/index.js';
 
+interface RecoveryPayload {
+  prevOwnerSessionId: string;
+  prevOwnerPid: number;
+  prevLeaseExpiresAt: number;
+  newOwnerSessionId: string;
+  newOwnerPid: number;
+  newLeaseExpiresAt: number;
+}
+
+/** Takeover by `sess-2` through the real API, then rewrite the newest recovery event so exactly one field disagrees with `runs`. */
+function takeoverThenForge(dbPath: string, forge: (payload: RecoveryPayload) => RecoveryPayload): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    const row = db.prepare("SELECT event_hash,payload_json FROM events WHERE run_id='run-1' AND kind='recovery' ORDER BY seq DESC LIMIT 1").get() as {
+      event_hash: string;
+      payload_json: string;
+    };
+    const prev = db
+      .prepare("SELECT event_hash FROM events WHERE run_id='run-1' AND kind<>'recovery' ORDER BY seq DESC LIMIT 1")
+      .get() as { event_hash: string } | undefined;
+    const payload = JSON.stringify(forge(JSON.parse(row.payload_json) as RecoveryPayload));
+    // The event stays last in the chain, so re-chaining it from its predecessor keeps the hash chain intact.
+    const hash = computeEventHash(prev?.event_hash ?? GENESIS_HASH, 'recovery', payload);
+    db.prepare("UPDATE events SET event_hash=?,payload_json=? WHERE run_id='run-1' AND kind='recovery'").run(hash, payload);
+  } finally {
+    db.close();
+  }
+}
+
 const temps: string[] = [];
 const stores: SqliteStateStore[] = [];
 afterEach(() => {
@@ -30,14 +59,15 @@ function openPair() {
   temps.push(dir);
   const dbPath = join(dir, 'state.db');
   let clock = 10_000;
-  const opts = { dbPath, now: () => clock, isPidAlive: () => true };
+  let deadPid = -1;
+  const opts = { dbPath, now: () => clock, isPidAlive: (pid: number) => pid !== deadPid };
   const a = SqliteStateStore.open(opts);
   stores.push(a);
   a.createRun(runInput());
   // V2-R3 S1: a reopened store requires every non-IDLE run to carry a matching transition event.
   a.runInShortTx((tx) => tx.appendEvent('run-1', 'transition', JSON.stringify({ event: 'start_run', from: 'IDLE', to: 'SCOPING' })));
   clock = 2_000_000; // lease expired (the transition append above renewed it to 10_000 + 1_800_000)
-  return { dbPath, a, opts, setClock: (v: number) => (clock = v) };
+  return { dbPath, a, opts, setClock: (v: number) => (clock = v), killPid: (pid: number) => (deadPid = pid) };
 }
 
 function lastRecovery(dbPath: string): Record<string, unknown> {
@@ -51,6 +81,46 @@ function lastRecovery(dbPath: string): Record<string, unknown> {
 }
 
 describe('V2-R08 recovery sentinel', () => {
+  it.each([
+    ['newOwnerSessionId', (p: RecoveryPayload) => ({ ...p, newOwnerSessionId: 'sess-other' })],
+    ['newOwnerPid', (p: RecoveryPayload) => ({ ...p, newOwnerPid: 9999 })],
+    ['newLeaseExpiresAt', (p: RecoveryPayload) => ({ ...p, newLeaseExpiresAt: p.newLeaseExpiresAt + 1 })],
+  ])('refuses a takeover whose newest recovery event mismatches the runs row on %s alone', (_field, forge) => {
+    const { dbPath, a, opts } = openPair();
+    const b = SqliteStateStore.open(opts);
+    stores.push(b);
+    b.takeoverRunLease('run-1', 'sess-2', 2002, 30_000);
+    expect(lastRecovery(dbPath)).toEqual({
+      prevOwnerSessionId: 'sess-1',
+      prevOwnerPid: 1001,
+      prevLeaseExpiresAt: expect.any(Number),
+      newOwnerSessionId: 'sess-2',
+      newOwnerPid: 2002,
+      newLeaseExpiresAt: expect.any(Number),
+    });
+    takeoverThenForge(dbPath, forge);
+    expect(a.assertIntegritySentinel().ok).toBe(false);
+  });
+
+  it('refuses a row rolled back to an older recovery owner: a stale matching recovery event does not rescue it', () => {
+    const { dbPath, a, opts, killPid } = openPair();
+    const b = SqliteStateStore.open(opts);
+    stores.push(b);
+    const takenByB = b.takeoverRunLease('run-1', 'sess-2', 2002, 30_000);
+    killPid(2002);
+    const c = SqliteStateStore.open(opts);
+    stores.push(c);
+    c.takeoverRunLease('run-1', 'sess-3', 3003, 30_000);
+    expect(lastRecovery(dbPath)).toMatchObject({ prevOwnerSessionId: 'sess-2', newOwnerSessionId: 'sess-3' });
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare("UPDATE runs SET owner_session_id='sess-2',owner_pid=2002,lease_expires_at=? WHERE run_id='run-1'").run(takenByB.leaseExpiresAt);
+    } finally {
+      db.close();
+    }
+    expect(a.assertIntegritySentinel().ok).toBe(false);
+  });
+
   it('takeover writes a recovery event with (session, pid, lease) and the old owner accepts it', () => {
     const { dbPath, a, opts } = openPair();
     const b = SqliteStateStore.open(opts);

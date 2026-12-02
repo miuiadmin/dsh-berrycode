@@ -3,7 +3,6 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { verifyEventHashChain, type DiffGuardReport, type LedgerNote, type RunRecord } from '@berrycode/core';
-import { collectPpidChain, runCmdAuthToken, runCmdMigrate } from './v2-commands.js';
 
 export interface CliOptions {
   readonly cwd?: string;
@@ -333,7 +332,7 @@ async function cmdDebt(cwd: string, args: readonly string[], dshHome?: string): 
 async function cmdRollback(cwd: string, args: readonly string[], dshHome?: string, options?: CliOptions): Promise<CliResult> {
   const reanchorIdx = args.indexOf('--reanchor');
   if (reanchorIdx !== -1) {
-    const { runCmdReanchor } = await import('./reanchor.js');
+    const [{ runCmdReanchor }, { collectPpidChain }] = await Promise.all([import('./reanchor.js'), import('./v2-commands.js')]);
     const re = await runCmdReanchor({
       collectPpidChain,
       cwd,
@@ -477,8 +476,13 @@ export async function runCli(argv: readonly string[], options?: CliOptions): Pro
   if (badFlag) return fail(`Unknown option: ${badFlag}\n${USAGE}`);
   const noArgCmds = ['check', 'status', 'selftest', 'migrate'];
   if (noArgCmds.includes(cmd) && rest.length > 0) return fail(`Unexpected argument: ${rest[0]}\n${USAGE}`);
-  if (cmd === 'migrate') return runCmdMigrate({ cwd, ...(dshHome ? { dshHome } : {}), resolveGitInfo, mapStoreError });
+  // Lazy: keeps the auth-token / migrate code (and its chunk) out of the entry bundle.
+  if (cmd === 'migrate') {
+    const { runCmdMigrate } = await import('./v2-commands.js');
+    return runCmdMigrate({ cwd, ...(dshHome ? { dshHome } : {}), resolveGitInfo, mapStoreError });
+  }
   if (cmd === 'auth-token') {
+    const { runCmdAuthToken } = await import('./v2-commands.js');
     return runCmdAuthToken(rest, {
       cwd,
       ...(dshHome ? { dshHome } : {}),

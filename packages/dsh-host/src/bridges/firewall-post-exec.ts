@@ -7,7 +7,6 @@ import { homedir } from 'node:os';
 import * as path from 'node:path';
 import {
   createC5TrackState,
-  evaluateShell,
   evaluateWrite,
   normalizePosixPath,
   recordC5FirewallBlock,
@@ -48,6 +47,7 @@ import {
   type BerrycodeRuntimeState,
   type BerrycodeServiceImpl,
   type SessionRunBinding,
+  type WriterScope,
 } from '../service.js';
 import {
   buildV2StateWritePolicy,
@@ -58,6 +58,7 @@ import {
   validateScopingTargetPath,
 } from '../v2-enforcement.js';
 import { checkDraftRepairWrites } from './draft-repair-gate.js';
+import { recordPendingGitUndo } from './firewall-git-undo.js';
 import {
   detectShellR1,
   expandEnvPath,
@@ -75,7 +76,7 @@ import {
   snapArgs,
   toCanonicalBaseRelPath,
 } from './firewall-helpers.js';
-import { checkShellResolvedPaths } from './firewall-shell-paths.js';
+import { checkDetachedForegroundJob, checkShellExecution } from './firewall-shell-gates.js';
 
 export { listBaseCommitFiles, toCanonicalBaseRelPath };
 
@@ -595,64 +596,6 @@ function checkActivePolicyRestrictions(
   return undefined;
 }
 
-function checkShellExecution(
-  exec: DshToolExecution,
-  activePolicy: ActiveRunPolicy | null,
-  dshHome: string,
-  homeDir: string,
-  shellCwd: string,
-  realRepoRoot: string,
-  deps: FirewallBridgeDeps,
-  mkBlock: MakeBlockFn,
-): DshToolGuardDecision {
-  const argv = extractShellArgv(exec);
-  if (argv.length === 0) {
-    return mkBlock('R1_CONTROL_PLANE: shell argv cannot be extracted', 'FIREWALL_BLOCKED', {
-      tool: exec.name,
-      violationCode: 'R1_CONTROL_PLANE',
-    });
-  }
-  const r1 = detectShellR1(argv, dshHome, homeDir, shellCwd);
-  if (r1) {
-    return mkBlock(`${r1}: Shell command references restricted R1 path`, 'FIREWALL_BLOCKED', {
-      tool: exec.name,
-      violationCode: r1,
-    });
-  }
-  // R3-F1：每个路径位置的词与写目标 realpath（逐段 lstat）后再判 R1 / R2——预存符号链接不再能把写入落到仓外或控制平面。
-  const resolvedHit = checkShellResolvedPaths({
-    script: argv.join(' '),
-    cwd: shellCwd,
-    realRepoRoot,
-    dshHome,
-    homeDir,
-    activeRun: activePolicy !== null,
-  });
-  if (resolvedHit) {
-    return mkBlock(`${resolvedHit.code}: ${resolvedHit.detail}`, 'FIREWALL_BLOCKED', {
-      tool: exec.name,
-      violationCode: resolvedHit.code,
-    });
-  }
-  const sh = evaluateShell(
-    {
-      argv,
-      weakSandbox: isWeakSandbox(exec.agent, deps.ctx),
-      activeRun: activePolicy !== null,
-      ...(exec.arguments?.createsLocalScript === true ? { createsLocalScript: true } : {}),
-    },
-    { repoRoot: realRepoRoot },
-  );
-  if (!sh.ok) {
-    return mkBlock(`${sh.code}: ${sh.detail}`, 'FIREWALL_BLOCKED', {
-      tool: exec.name,
-      violationCode: sh.code,
-      requiresConfirmation: sh.requiresConfirmation,
-    });
-  }
-  return undefined;
-}
-
 interface PathCheckContext {
   readonly exec: DshToolExecution;
   readonly activePolicy: ActiveRunPolicy | null;
@@ -913,14 +856,18 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   );
 
   if (SHELL_TOOLS.test(exec.name)) {
+    // berry-allow: SECURITY_GUARD_REGRESSION shell gates (R1 / R2_ESCAPE / R4-G2 / evaluateShell) moved to firewall-shell-gates.ts — same checks, one home.
     const shellDecision = checkShellExecution(
-      exec,
-      activePolicy,
-      dshHome,
-      homeDir,
-      shellCwd,
-      realRepoRoot,
-      deps,
+      {
+        exec,
+        argv: extractShellArgv(exec),
+        activeRun: activePolicy !== null,
+        weakSandbox: isWeakSandbox(exec.agent, deps.ctx),
+        homeDir,
+        dshHome,
+        shellCwd,
+        realRepoRoot,
+      },
       mkBlock,
     );
     if (shellDecision) return out(shellDecision, activePolicy);
@@ -1170,7 +1117,9 @@ async function reconcileDispatchedTool(
   if (tampered) {
     const detail = !sentinel.ok ? sentinel.detail : (reconcile.detail ?? 'Git control plane tampered');
     pauseRunTampered(deps.state, policy.store, policy.runId, detail);
-    postErr = `[CONTROL_PLANE_TAMPERED] ${detail}`;
+    // F7：派发内 commit 带走锁定 / 禁区改动 → 记 pending_git_undo（人工 reanchor 后由 handleResume 守卫式撤销）。
+    const undo = await recordPendingGitUndo(policy.store, deps, policy.runId, policy.workspaceRoot, snap.mirrorId, allLockedPaths, policy.forbiddenGlobs);
+    postErr = `[CONTROL_PLANE_TAMPERED] ${detail}${undo ? ` | pending git undo: ${undo.reason}` : ''}`;
     postCode = 'CONTROL_PLANE_TAMPERED';
   } else if (!reconcile.ok) {
     postErr = handleFailedReconcile(exec, policy, reconcile, deps);
@@ -1200,6 +1149,23 @@ async function reconcileDispatchedTool(
   return { postErr, postCode };
 }
 
+/**
+ * tools/execute 是无条件层（不经 pre-execute 的调用也在这里）：§3.2 禁后台写者的状态拒绝 `run_in_background`（R4-G4），
+ * 前台 shell 不得派发活过本次派发的进程（R4-G2）。返回即应直接回给模型的失败结果。
+ */
+const dispatchGateFailure = (exec: DshToolExecution, policy: ActiveRunPolicy): DshToolResult | undefined => {
+  if (policy.denyBackgroundWriters && exec.arguments?.run_in_background === true) {
+    return makeToolFailure(
+      `[FIREWALL_BLOCKED] Background execution forbidden in current state (${policy.stateBlockReason ?? 'restricted'})`,
+      'FIREWALL_BLOCKED',
+      isRealDshExec(exec),
+    );
+  }
+  if (!SHELL_TOOLS.test(exec.name)) return undefined;
+  const gate = checkDetachedForegroundJob(exec, true, extractShellArgv(exec), (r, c, e) => block(r, c, e, isRealDshExec(exec)));
+  return gate ? makeToolFailure(gate.reason ?? 'R2_OUT_OF_LEASE', 'FIREWALL_BLOCKED', isRealDshExec(exec)) : undefined;
+};
+
 export async function wrapToolExecution(
   exec: DshToolExecution,
   next: () => Promise<DshToolResult>,
@@ -1224,6 +1190,9 @@ export async function wrapToolExecution(
   }
   const linkGate = await checkEscapingSymlinksForWriter(deps, policy, exec);
   if (linkGate) return makeToolFailure(linkGate.reason ?? 'R2_ESCAPE', 'FIREWALL_BLOCKED', isRealDshExec(exec));
+  // tools/execute 是无条件层：未经 pre-execute 直达的 shell 同样不得派发活过本次派发的前台写者。
+  const gateFailure = dispatchGateFailure(exec, policy);
+  if (gateFailure) return gateFailure;
   const snapshots = deps.dispatchedSnapshots ?? new Map<string | symbol, PreDispatchSnapshot>();
   const allLockedPaths = [...new Set([...policy.lockedTestPaths, ...policy.lockedClosurePaths])];
   const preSnap = await deps.gitEngine.capturePreDispatchSnapshot(
@@ -1352,13 +1321,25 @@ async function settleOneBackgroundJob(deps: FirewallBridgeDeps, key: string): Pr
  * job/settled 写后对账（V2-R04）：与前台同一完整策略（forbidden + 治理 globs、锁定测试与闭包、状态写锁、
  * 篡改哨兵、C5、未决回滚）。写者在对账结束前保持登记，期间 unit_ready / close 被 BACKGROUND_JOB_ACTIVE 拦截。
  */
-export async function settleBackgroundJobs(deps: FirewallBridgeDeps, keys: readonly string[]): Promise<void> {
-  const pending = keys.filter((k) => deps.state.bgJobSnapshots.has(k));
-  deps.state.settleWriters(keys.filter((k) => !pending.includes(k)));
-  await Promise.all(pending.map((key) => settleAndRelease(deps, key)));
+export async function settleBackgroundJobs(
+  deps: FirewallBridgeDeps,
+  keys: readonly string[],
+  scope?: WriterScope,
+): Promise<void> {
+  // V2-R4 item 4: a scoped settle never touches another run's snapshot (neither reconcile nor plain-writer release).
+  const scoped = keys.filter((k) => {
+    const entry = deps.state.bgJobSnapshots.get(k);
+    return !entry || !scope || entry.runId === scope.runId;
+  });
+  const pending = scoped.filter((k) => deps.state.bgJobSnapshots.has(k));
+  deps.state.settleWriters(
+    scoped.filter((k) => !pending.includes(k)),
+    scope,
+  );
+  await Promise.all(pending.map((key) => settleAndRelease(deps, key, scope)));
 }
 
-async function settleAndRelease(deps: FirewallBridgeDeps, key: string): Promise<void> {
+async function settleAndRelease(deps: FirewallBridgeDeps, key: string, scope?: WriterScope): Promise<void> {
   const runId = deps.state.bgJobSnapshots.get(key)?.runId ?? '';
   try {
     await settleOneBackgroundJob(deps, key);
@@ -1367,7 +1348,7 @@ async function settleAndRelease(deps: FirewallBridgeDeps, key: string): Promise<
     deps.state.pendingFirewallRollbacks.set(runId, (deps.state.pendingFirewallRollbacks.get(runId) ?? 0) + 1);
     return;
   }
-  deps.state.settleWriters([key]);
+  deps.state.settleWriters([key], scope);
 }
 
 function resolveChildRootSession(

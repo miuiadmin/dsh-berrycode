@@ -384,6 +384,30 @@ export function shellPathUses(tokens: readonly ShellToken[], baseCwd: string): S
   return uses;
 }
 
+const DETACHED_LAUNCHERS = new Set(['setsid', 'disown']);
+
+/**
+ * R4-G2：前台 shell 里会活过本次派发的进程——未加引号的 job-control `&`（含 `( … & )` 子壳）、`setsid` / `disown`，
+ * 以及藏在 `$( … & )` / 反引号里的 `&`。对账只在 `next()` 返回时执行一次，这类写者在它之后才落盘，看不见；
+ * 宿主据此要求改用 `run_in_background: true`（有登记写者 + job/settled 对账）。脚本里有裸 `wait` 的 `&` 视为同步。
+ */
+export function detectDetachedJob(script: string, env: Readonly<Record<string, string>> = {}): string | null {
+  const tokens = tokenizeShell(script, env);
+  if (tokens.some((t) => t.kind === 'op' && t.text === '&')) {
+    const waited = tokens.some((t) => t.kind === 'word' && t.text === 'wait');
+    if (!waited) return 'job-control `&`';
+  }
+  for (const cmd of splitShellCommands(tokens)) {
+    const hit = cmd
+      .filter((t) => t.kind === 'word')
+      .map((w) => w.text.replace(/^.*\//, ''))
+      .find((w) => DETACHED_LAUNCHERS.has(w));
+    if (hit) return `\`${hit}\` (detaches from the dispatch)`;
+  }
+  if (/`[^`]*&(?!&)/.test(script) || /\$\([^)]*&(?!&)/.test(script)) return 'job-control `&` inside a command substitution';
+  return null;
+}
+
 /**
  * True when a simple command invokes the berrycode CLI (berrycode / berry / .../bin.js) with an
  * `auth-token` word after quote removal and expansion, or with an argument that cannot be resolved.

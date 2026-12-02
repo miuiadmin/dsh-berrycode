@@ -10,9 +10,12 @@
  * Exceptions (fail-closed by construction, resume is refused under CONTROL_PLANE_TAMPERED):
  *   - `PAUSED` + `pause_reason = CONTROL_PLANE_TAMPERED`: the direct-SQL fallback pause in the host writes no
  *     transition event, so its shape (any last transition, outcome NULL) is accepted.
- *   - a run without any transition event: `createRun` / `appendEvent` legitimately produce such rows (the host promotes
- *     IDLE->SCOPING in the start_run tx, but the store API itself does not require a transition). Evidence deletion is
- *     caught by the anchor (c).
+ *   - a run without any transition event is only skipped when the row is still in its `createRun` shape (pause_reason
+ *     NULL, progress counters at their default). The store API does not require a transition: `createRun` accepts any
+ *     creation state and `updateRunFields` / `updateRunState` legitimately set `state`, `outcome`, `active_unit_id` and
+ *     `workspace_tree_epoch` on event-less rows (store contract pinned by evals), so those columns are not compared.
+ *     A pause reason or assess/spend progress on a run that never left its creation state has no legitimate writer.
+ *     Deletion of a whole transition history is additionally caught by the anchor (c).
  *   - Stale `pause_reason` on a non-PAUSED run is not checked: `plan-handlers` amend-resume leaves it in place and a
  *     non-PAUSED state can only be reached through a hash-chained resume transition, which `to === state` already pins.
  */
@@ -57,9 +60,9 @@ function consistencyDetail(run: RunConsistencyRow, events: readonly EventRow[]):
   const pauseReason = run.pause_reason;
   if (state === 'PAUSED' && pauseReason === TAMPERED) return null;
   const last = lastTransition(events);
-  // No transition at all: `createRun` / `appendEvent` do not require one. Nothing to compare the row against; a deleted
-  // transition history is what the rollback anchor (c) detects.
-  if (last === null) return null;
+  // No transition at all: only a row still in its createRun shape may have none. Anything else on such a row was written
+  // outside the hash chain (deleted history + edited row, or an edited fresh row).
+  if (last === null) return creationShapeDetail(run);
   if (last === 'unparseable') return `Run/event consistency tamper detected on open for ${id}: last transition payload is not a JSON object`;
   const to = typeof last['to'] === 'string' ? last['to'] : null;
   if (to !== state) return stateDetail(id, state, to);
@@ -84,6 +87,17 @@ const pauseReasonDetail = (id: string, pauseReason: string | null, eventReason: 
   eventReason === null || eventReason === pauseReason
     ? null
     : tamper(id, `runs.pause_reason=${pauseReason ?? 'NULL'} but the pause transition event says ${eventReason}`);
+
+/**
+ * Only `pause_reason` can be cross-checked on a transition-less row: V2-R3 already requires a matching pause transition
+ * for it (fixtures were amended then). Every other column is settable through `updateRunFields` / `updateRunState`
+ * without any event by the store contract (pinned by evals: state/outcome, active_unit_id, workspace_tree_epoch,
+ * ultracode_clarified, units_done_since_assess), so flagging them here would refuse legitimate `createRun` + reopen flows.
+ */
+const creationShapeDetail = (run: RunConsistencyRow): string | null =>
+  run.pause_reason === null
+    ? null
+    : tamper(run.run_id, `runs.pause_reason=${run.pause_reason} on a run without any transition event`);
 
 /** Returns the first tamper detail, or null when every run is consistent with its events. */
 export function verifyRunsEventConsistency(db: ReadDb): string | null {

@@ -145,7 +145,7 @@ export class StateAnchorTracker {
     entry.s = Number(row.seq);
     entry.h = String(row.event_hash);
   }
-  if (cur) cur.hash.update(buf);
+    if (cur) cur.hash.update(buf);
   }
 
   /** (c) Returns a tamper detail when the DB is behind / diverged from the anchor, else null. */

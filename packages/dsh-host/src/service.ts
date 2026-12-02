@@ -37,6 +37,11 @@ export const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() :
 export const asRec = (v: unknown): Record<string, unknown> =>
   typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {};
 
+/** V2-R4 item 4: which run a writer settle is allowed to touch (`runId: null` = session without a binding: workspace set only). */
+export interface WriterScope {
+  readonly runId: string | null;
+}
+
 export interface SessionRunBinding {
   readonly runId: string;
   readonly workspaceRoot: string;
@@ -396,9 +401,14 @@ export class BerrycodeRuntimeState {
     this.liveWorkspaceWriters.set(k, s);
   }
 
-  /** job/settled 以同一身份键从全部 Run 与工作区活跃写者集移除；结算后不再阻塞后续 Run。 */
-  settleWriters(keys: readonly string[]): void {
-    for (const writers of this.activeBackgroundWriters.values()) {
+  /**
+   * job/settled 以同一身份键从 Run 与工作区活跃写者集移除；结算后不再阻塞后续 Run。
+   * V2-R4 item 4：带 `scope` 时只动「发出事件的 Run」的写者集与工作区集；不带 scope（Run 释放对账）才作用于全部 Run。
+   */
+  settleWriters(keys: readonly string[], scope?: WriterScope): void {
+    const own = scope?.runId ? this.activeBackgroundWriters.get(scope.runId) : undefined;
+    const runs = scope?.runId ? (own ? [own] : []) : [...this.activeBackgroundWriters.values()];
+    for (const writers of runs) {
       for (const k of keys) {
         writers.delete(k);
       }
@@ -521,13 +531,17 @@ export class BerrycodeRuntimeState {
   }
 
   /**
-   * F4：Run 释放前不得直接丢弃其后台写者登记与 job 快照。仍有登记者先走同一条 settle/reconcile 路径；
-   * 没有注册路径、路径拒绝或抛错 = 无法对账 → 把 Run 标为 PAUSED(CONTROL_PLANE_TAMPERED)（IDLE 亦覆盖），然后释放。
+   * F4 / V2-R4 §3.2：Run 释放前不得直接丢弃其后台写者登记与 job 快照。写者登记保留到对账结束：注册的对账路径收到
+   * 「快照键 ∪ 仍登记的写者键」，路径负责结算；仍残留快照或写者 = 无法对账 → 把 Run 标为
+   * PAUSED(CONTROL_PLANE_TAMPERED)（IDLE 亦覆盖），然后释放。没有注册路径、路径返回 false 或抛错同样视为无法对账。
    * 对账是异步的，快照与写者在对账结束后才删除；`awaitRunReleased` 可等待其完成。
    */
-  #releaseRunBackgroundJobs(runId: string, workspaceRoot: string, hadWriters: boolean): Promise<void> {
-    const keys = [...this.bgJobSnapshots].filter(([, v]) => v.runId === runId).map(([k]) => k);
-    if (keys.length === 0 && !hadWriters) return Promise.resolve();
+  async #releaseRunBackgroundJobs(runId: string, workspaceRoot: string, writerIds: readonly string[]): Promise<void> {
+    const keys = [
+      ...[...this.bgJobSnapshots].filter(([, v]) => v.runId === runId).map(([k]) => k),
+      ...writerIds.filter((k) => !this.bgJobSnapshots.has(k)),
+    ];
+    if (keys.length === 0) return;
     const releasers = [...this.#runReleasers];
     const settled = releasers.length === 0 ? Promise.resolve(false) : Promise.all(releasers.map((cb) => cb(runId, keys))).then((rs) => rs.every(Boolean));
     const release = settled.then(
@@ -547,6 +561,10 @@ export class BerrycodeRuntimeState {
 
   #dropRunBackgroundJobs(runId: string, keys: readonly string[], workspaceRoot: string, tamperDetail: string | null): void {
     for (const k of keys) this.bgJobSnapshots.delete(k);
+    for (const writers of this.activeBackgroundWriters.values()) {
+      for (const k of keys) writers.delete(k);
+    }
+    this.activeBackgroundWriters.delete(runId);
     if (tamperDetail === null) return;
     this.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
     const store = this.stores.get(workspaceRoot);
@@ -558,15 +576,12 @@ export class BerrycodeRuntimeState {
   }
 
   #releaseUnreferencedRunState(runId: string, workspaceRoot: string): void {
-    const writers = this.activeBackgroundWriters.get(runId);
-    const hadWriters = (writers?.size ?? 0) > 0;
+    const writerIds = [...(this.activeBackgroundWriters.get(runId) ?? [])];
     const seeded = this.seededWriters.get(runId);
-    if (writers) {
-      for (const id of writers) {
-        if (!seeded?.has(id)) {
-          for (const live of this.liveWorkspaceWriters.values()) {
-            live.delete(id);
-          }
+    for (const id of writerIds) {
+      if (!seeded?.has(id)) {
+        for (const live of this.liveWorkspaceWriters.values()) {
+          live.delete(id);
         }
       }
     }
@@ -575,7 +590,6 @@ export class BerrycodeRuntimeState {
       this.pendingHumanDebtTokens,
       this.preflightReceipts,
       this.clarificationAnswers,
-      this.activeBackgroundWriters,
       this.turnStopInterventions,
       this.pauseReasons,
       this.reuseCatalogs,
@@ -591,7 +605,9 @@ export class BerrycodeRuntimeState {
     }
     this.compactionReanchorRuns.delete(runId);
     this.contextPressureLatched.delete(runId);
-    void this.#releaseRunBackgroundJobs(runId, workspaceRoot, hadWriters);
+    // The writer registration (`activeBackgroundWriters`) outlives the maps above until the reconcile has settled it.
+    if (writerIds.length === 0) this.activeBackgroundWriters.delete(runId);
+    void this.#releaseRunBackgroundJobs(runId, workspaceRoot, writerIds);
     for (const cb of [...this.#runClearedListeners]) {
       try {
         cb(runId);

@@ -2,8 +2,8 @@
 
 Type: standard
 Status: current
-Updated: 2026-12-02
-Version: 2.0.0
+Updated: 2026-12-03
+Version: 2.1.0
 
 > **所属体系**：`dsh-berrycode` 旗舰自治档位（**T3: UltraCode Mode**）  
 > **权威归属**：本文是 UltraCode 协议、强制 Workflow 结构与四重物理证明的唯一权威标准（v2.0 新增：只读审计子代理一次性 `tools.restrict()` 物理裁剪、paired `{ provider, model }` 跨模型异构审计且强剥 `reasoningEffort`、P1 `parent` 隔离、P2 按人头校验与 `preflight-synthesizer` 豁免、P4 `VERIFIED_100` 非关键字字面量 `evidenceSymbol` 校验及 `BASE..HEAD` 精简 diffstat）；宿主代码实现与工具契约见 `dsh-host/design.md`，总体架构与数据库 DDL 见 [ARCHITECTURE.md](./ARCHITECTURE.md)。  
@@ -169,7 +169,7 @@ Version: 2.0.0
 | **A1** | `slice_closeout` | 当前 Slice 全部原子任务绿灯完成，准备收口或细化下一 Slice | **强制同步前台 LLM Workflow**（含对抗质询） | 阻塞 Slice 标 `done` 与下一 Sketch 细化 |
 | **A2** | `periodic` | `runs.units_done_since_assess >= N`（默认 `4`） | **`<50ms` 0-Token 确定性 SQLite+Git 门** | 若存在 `stale_by_ripple` / 异常重试 / 连续 ≥ 12 单元未跑 LLM，自动升档同步 LLM Workflow |
 | **A3** | `amendment` | 人类 `/berry amend` 执行 `reconcileAmendment` 后 | **`<50ms` 0-Token 确定性波及面门** | 若波及 ≥ 2 个 Slice 或核心公开契约，升档同步 LLM Workflow |
-| **A4** | `recovery` | 进程崩溃重启或 `PAUSED → resume` 后 | **`<50ms` 0-Token 确定性对账门**（保 `MTTR < 10s`） | 若检测工作树漂移或恢复冲突，升档同步 LLM Workflow |
+| **A4** | `recovery` | 进程崩溃重启或 `PAUSED → resume` 后 | **`<50ms` 0-Token 确定性对账门**（保 `MTTR < 10s`） | 若检测工作树漂移或恢复冲突，升档同步 LLM Workflow。`PAUSED(CONTROL_PLANE_TAMPERED)` 例外：`/berry resume` 一律拒绝（会话内仅放行 `/berry status\|abort`），只能离线 `berrycode status` / `berrycode rollback [runId] [--reanchor]` 处置后由人类恢复，见 [ARCHITECTURE.md](./ARCHITECTURE.md) §4.2 |
 | **A5** | `manual` | 人类显式执行 `/berry assess`（`/berry status` 恒为 0-Token 瞬查） | **强制同步前台 LLM Workflow** | 返回定量进度大盘并落库回执 |
 | **A6** | `final_100pct` | 准备宣称 100% 完工关闭 Run（`outcome = 'completed'`）前 | **强制同步前台 LLM Workflow** | **硬门禁阻断**：无最新四重物理证明回执且全绿，物理禁止关单 |
 

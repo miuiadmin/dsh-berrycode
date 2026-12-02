@@ -56,7 +56,7 @@ describe('BerrycodeRuntimeState', () => {
     expect(state.consumeHumanAmendToken('run-1')).toBe(false);
   });
 
-  it('enforces one-way latched tools by tier until the session run clears', () => {
+  it('enforces one-way latched tools by tier until the session run clears', async () => {
     const state = createState();
 
     expect(latchedToolsForTier(0)).toEqual([]);
@@ -100,6 +100,8 @@ describe('BerrycodeRuntimeState', () => {
 
     expect(state.clearSessionRun('s2')).toBe(true);
     expect(state.clearSessionRun('s2')).toBe(false);
+    // V2-R4: the writer registration outlives the clear until the (here unregistered, hence fail-closed) reconcile ran.
+    await state.awaitRunReleased('run-2');
     expect(state.getLatchedTools('s2')).toEqual([]);
     expect(state.hasHumanAmendToken('run-2')).toBe(false);
     expect(state.turnStopInterventions.has('run-2')).toBe(false);

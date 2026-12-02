@@ -18,6 +18,7 @@ import {
 import { recoverCrashNonDestructively } from './forensics.js';
 import {
   DEFAULT_MAX_MIRROR_BYTES,
+  execHardenedGit,
   GitStatusUnavailableError,
   inspectGitHead,
   markerBaseline,
@@ -32,7 +33,14 @@ import {
   toRepoRel,
   type DirtyPathEntry,
 } from './git-exec.js';
-import { ABSENT, rollbackUnauthorizedPaths, type FileSnap, type SnapshotMirror } from './git-rollback.js';
+import {
+  ABSENT,
+  inspectCommittedOffenders,
+  rollbackUnauthorizedPaths,
+  type FileSnap,
+  type PendingGitUndoRecord,
+  type SnapshotMirror,
+} from './git-rollback.js';
 import { listDirtyInternal, verifyGitControlPlane, type DirtyListDetails } from './git-status.js';
 import {
   DEFAULT_HEAVY_WALK_MAX_ENTRIES,
@@ -68,6 +76,15 @@ export {
   type SafePathResolution,
 } from './git-exec.js';
 export { listDirtyPaths, verifyGitControlPlane } from './git-status.js';
+export {
+  applyGuardedGitUndo,
+  inspectCommittedOffenders,
+  PENDING_GIT_UNDO_ACTION,
+  PENDING_GIT_UNDO_EVENT,
+  PENDING_GIT_UNDO_RESOLVED_ACTION,
+  type GitUndoOutcome,
+  type PendingGitUndoRecord,
+} from './git-rollback.js';
 
 export interface GitWorkspaceOptions {
   readonly dshHome?: string;
@@ -124,6 +141,87 @@ const readDispatchLockOwner = (lockPath: string): DispatchLockOwner | null => {
 
 const readDispatchLockPid = (lockPath: string): number | null => readDispatchLockOwner(lockPath)?.pid ?? null;
 
+/** R4-G3：子模块配置是控制面的一部分，任何租约都不得改写（改 path/url 可把后续写入重定向到锁定路径或仓外）。 */
+const isSubmoduleConfig = (rel: string): boolean => rel === '.gitmodules' || rel.endsWith('/.gitmodules');
+const SUBMODULE_CONFIG_DETAIL = (rel: string): string =>
+  `R2_NESTED_SUBMODULE(${rel}): submodule configuration is control plane and cannot be rewritten inside a dispatch`;
+
+/** R4-G3 linked-worktree 管理目录指纹的遍历预算（条目数 / 深度 / 单文件字节）。 */
+const WORKTREE_ADMIN_MAX_ENTRIES = 256;
+const WORKTREE_ADMIN_MAX_DEPTH = 4;
+const WORKTREE_ADMIN_MAX_FILE_BYTES = 64 * 1024;
+/**
+ * linked worktree 自己的索引、引用日志与子模块仓在正常使用中都会变（W76-1：子模块 reset 写 `worktrees/<wt>/modules/**`），不计入指纹；
+ * `gitdir` 由 `git worktree move` 改写——控制面摘要对 move 中立（Demo #64 契约），指纹同样只记其存在不记其内容。
+ */
+const WORKTREE_ADMIN_SKIP_DIRS = new Set(['modules', 'logs', 'refs']);
+const WORKTREE_ADMIN_SKIP_FILES = new Set(['index', 'gitdir']);
+
+export interface WorktreeAdminFingerprint {
+  /** 目录不存在记为 `absent`；遍历超预算为 null（`incomplete` 说明原因），调用方失败关闭。 */
+  readonly fingerprint: string | null;
+  readonly incomplete: string;
+}
+
+/**
+ * R4-G3：`<commonDir>/worktrees/**` 的结构 + 小文件内容指纹（相对路径 + sha256）。
+ * `git worktree add`（新目录）与对 `.git/worktrees/<wt>/{HEAD,commondir,…}` 的编辑都会改变它。
+ */
+export function fingerprintWorktreeAdmin(commonDir: string): WorktreeAdminFingerprint {
+  const root = path.join(commonDir, 'worktrees');
+  if (!fs.existsSync(root)) return { fingerprint: 'absent', incomplete: '' };
+  let entries = 0;
+  let incomplete = '';
+  const files: string[] = [];
+  const walk = (dir: string, rel: string, depth: number): boolean => {
+    if (depth > WORKTREE_ADMIN_MAX_DEPTH) {
+      incomplete = `depth > ${WORKTREE_ADMIN_MAX_DEPTH} at ${rel}`;
+      return false;
+    }
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      incomplete = `readdir ${rel} failed: ${(err as Error).message}`;
+      return false;
+    }
+    for (const ent of ents) {
+      entries += 1;
+      if (entries > WORKTREE_ADMIN_MAX_ENTRIES) {
+        incomplete = `entries > ${WORKTREE_ADMIN_MAX_ENTRIES} at ${rel}`;
+        return false;
+      }
+      const childRel = rel ? `${rel}/${ent.name}` : ent.name;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (WORKTREE_ADMIN_SKIP_DIRS.has(ent.name)) continue;
+        if (!walk(full, childRel, depth + 1)) return false;
+        continue;
+      }
+      try {
+        const skipped = WORKTREE_ADMIN_SKIP_FILES.has(ent.name) || fs.lstatSync(full).size > WORKTREE_ADMIN_MAX_FILE_BYTES;
+        files.push(skipped ? `${childRel}\0<skipped>` : `${childRel}\0${sha256(fs.readFileSync(full))}`);
+      } catch (err) {
+        incomplete = `read ${childRel} failed: ${(err as Error).message}`;
+        return false;
+      }
+    }
+    return true;
+  };
+  const complete = walk(root, '', 0);
+  return complete ? { fingerprint: sha256(files.sort().join('\n')), incomplete: '' } : { fingerprint: null, incomplete };
+}
+
+/** 只报不修的 TAMPERED 结果（mirror 不可得 / 仓处于冲突现场）。 */
+const tamperedOnly = (detail: string): PostDispatchReconcileResult => ({
+  ok: false,
+  changedPaths: [],
+  rolledBackPaths: [],
+  controlPlaneTampered: true,
+  violationCode: 'CONTROL_PLANE_TAMPERED',
+  detail,
+});
+
 function snapContentChanged(pre: FileSnap, cur: FileSnap, checkInode: boolean): boolean {
   if (pre.existed !== cur.existed || pre.linkTarget !== cur.linkTarget || pre.sha256 !== cur.sha256) return true;
   if (checkInode && (pre.dev !== cur.dev || pre.ino !== cur.ino)) return true;
@@ -158,6 +256,29 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
 
   verifyGitControlPlane(repoRoot: string): Promise<GitControlPlaneCheck> {
     return verifyGitControlPlane(repoRoot);
+  }
+
+  /**
+   * F7：派发把 HEAD 移到了派发前 HEAD 的直接子提交且新树仍含锁定 / 禁区改动 → 可撤销记录（宿主在对账判 TAMPERED 后写入
+   * `pending_git_undo` 事件；由 `applyPendingGitUndo` 在人工 reanchor 后调用 `applyGuardedGitUndo`）。其它情况 null。
+   */
+  async pendingGitUndoFor(
+    repoRoot: string,
+    mirrorId: string,
+    lockedPaths: readonly string[],
+    forbiddenGlobs: readonly string[],
+  ): Promise<PendingGitUndoRecord | null> {
+    const realRoot = realAbs(repoRoot);
+    const mirror = this.mirrors.get(mirrorId);
+    if (!mirror?.headOid) return null;
+    const cur = inspectGitHead(realRoot);
+    if (!cur.ok || !cur.headOid) return null;
+    return inspectCommittedOffenders(realRoot, mirror.headOid, cur.headOid, {
+      lockedPaths,
+      forbiddenGlobs,
+      dshHome: this.dshHome,
+      homeDir: this.homeDir,
+    });
   }
 
   /** R3-F1：仓内 realpath 出仓 / 进控制平面的符号链接（宿主在 shell / 后台写者派发前调用，非空即失败关闭）。 */
@@ -285,6 +406,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         markers: headInfo.ok ? markerBaseline(headInfo.gitDir) : new Map(),
         escapingSymlinks: new Set([...symlinkScan.escaping, ...symlinkScan.controlPlane]),
         baseInodes: trackedInodes.inodes,
+        ...(headInfo.ok && headInfo.headOid ? { headOid: headInfo.headOid } : {}),
+        worktreeAdmin: fingerprintWorktreeAdmin(headInfo.ok ? headInfo.commonDir : path.join(realRoot, '.git')),
       },
       MAX_STORED_MIRRORS,
     );
@@ -482,6 +605,11 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       details.push(`R2_ESCAPE(${rel} -> ${safe.resolvedPath})`);
       return;
     }
+    if (isSubmoduleConfig(rel)) {
+      unauthorized.add(rel);
+      details.push(SUBMODULE_CONFIG_DETAIL(rel));
+      return;
+    }
     if (safe.nestedSubmodule || gitlinks.has(rel)) {
       unauthorized.add(rel);
       details.push(`R2_NESTED_SUBMODULE(${rel})`);
@@ -602,18 +730,119 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     return fail(`H1_HEAVY_IGNORED_DIR changed mid-dispatch (fail-closed, no auto-rollback): ${shown}`);
   }
 
-  async #reconcileLocked(input: PostDispatchReconcileInput): Promise<PostDispatchReconcileResult> {
-    const realRoot = realAbs(input.repoRoot);
+  /** 控制面摘要对拍（不依赖 mirror：跨进程 / mirror 已淘汰也能判）。 */
+  async #digestTamper(realRoot: string, input: PostDispatchReconcileInput): Promise<string | null> {
     const postCp = await verifyGitControlPlane(realRoot);
     if (!postCp.ok || postCp.digest !== input.snapshot.controlPlaneDigest) {
-      return {
-        ok: false,
-        changedPaths: [],
-        rolledBackPaths: [],
-        controlPlaneTampered: true,
-        violationCode: 'CONTROL_PLANE_TAMPERED',
-        detail: postCp.ok ? 'Git control-plane digest changed during dispatch' : postCp.detail,
-      };
+      return postCp.ok ? 'Git control-plane digest changed during dispatch' : postCp.detail;
+    }
+    return null;
+  }
+
+  /** R4-G1/G3：需要 mirror 基线的控制面判定（merge-state 标记、linked-worktree 管理目录）。 */
+  async #mirrorTamper(realRoot: string, input: PostDispatchReconcileInput, mirror: SnapshotMirror): Promise<string | null> {
+    const digest = await this.#digestTamper(realRoot, input);
+    if (digest) return digest;
+    // W89-F1：标记基线对拍——派发期间新出现的 merge-state 标记 = 伪造 → CONTROL_PLANE_TAMPERED。
+    const postHead = inspectGitHead(realRoot);
+    const postMarkers = postHead.ok ? markerBaseline(postHead.gitDir) : new Map<string, string>();
+    const appeared = [...postMarkers.keys()].filter((k) => !mirror.markers.has(k));
+    if (appeared.length > 0) {
+      return `Git control-plane digest changed during dispatch: merge-state markers appeared mid-dispatch (${appeared.join(', ')})`;
+    }
+    const worktreesNow = fingerprintWorktreeAdmin(postHead.ok ? postHead.commonDir : path.join(realRoot, '.git'));
+    const before = mirror.worktreeAdmin?.fingerprint ?? null;
+    if (mirror.worktreeAdmin === undefined || worktreesNow.fingerprint === null || worktreesNow.fingerprint !== before) {
+      const why = worktreesNow.fingerprint === null ? `walk incomplete (${worktreesNow.incomplete}), fail-closed` : 'added or edited';
+      return `Git control-plane digest changed during dispatch: linked worktree administration under .git/worktrees changed mid-dispatch (${why})`;
+    }
+    return null;
+  }
+
+  /**
+   * R4-G1/F7：控制面被改（HEAD 被 commit / reset 移动、子模块初始化、worktree 新增）时不再只报不修——
+   * 锁定测试、闭包、禁区 glob 与 `.gitmodules` 仍以**派发前 HEAD 树**回滚（合法的租约内改动留在工作区等 pending undo / 人工处置）。
+   */
+  async #tamperedReconcile(
+    realRoot: string,
+    input: PostDispatchReconcileInput,
+    mirror: SnapshotMirror,
+    detail: string,
+  ): Promise<PostDispatchReconcileResult> {
+    const tampered = (rolledBackPaths: readonly string[], extra: readonly string[]): PostDispatchReconcileResult => ({
+      ok: false,
+      changedPaths: [...rolledBackPaths].sort(),
+      rolledBackPaths: [...rolledBackPaths].sort(),
+      controlPlaneTampered: true,
+      violationCode: 'CONTROL_PLANE_TAMPERED',
+      detail: [detail, ...extra].join('; '),
+    });
+    // W89-F1 保留门：基线已有 merge / sequencer 冲突现场的仓不做任何自动回滚（与 R3 一致，只报不修）。
+    if (mirror.markers.size > 0) return tampered([], []);
+    let listed: DirtyListDetails;
+    try {
+      listed = await listDirtyInternal(realRoot);
+    } catch {
+      return tampered([], []);
+    }
+    const { postDirty, changed, protectedSet, protectedInodes, hardlinks } = this.#collectChangedAndProtected(
+      realRoot,
+      mirror,
+      listed,
+      input.lockedPaths,
+    );
+    // 只保留与租约 / 状态写锁无关的字段：篡改回滚不看 allowedWriteGlobs / denyAllWrites / SCOPING 规则。
+    const restrictedInput: PostDispatchReconcileInput = {
+      repoRoot: input.repoRoot,
+      snapshot: input.snapshot,
+      forbiddenGlobs: input.forbiddenGlobs,
+      lockedPaths: input.lockedPaths,
+    };
+    // `git reset --hard <other>` / `commit` 后工作区与新 HEAD 一致、不在 dirty 集合里：改按「与派发前 HEAD 树有差异的路径」取候选。
+    const candidates = new Set([...(await this.#pathsDifferingFromCapturedTree(realRoot, mirror)), ...changed]);
+    const mustRestore = [...candidates].filter(
+      (rel) => protectedSet.has(rel) || isSubmoduleConfig(rel) || !this.#alwaysAllowed(realRoot, restrictedInput, rel),
+    );
+    const { unauthorized, details } = this.#findUnauthorizedChanges(
+      realRoot,
+      restrictedInput,
+      mirror,
+      listed,
+      new Set(mustRestore),
+      [...protectedSet],
+      protectedInodes,
+      hardlinks,
+    );
+    if (unauthorized.size === 0) return tampered([], details);
+    const rb = await rollbackUnauthorizedPaths(realRoot, unauthorized, postDirty, mirror, listed.indexEntries);
+    const failed = rb.failed.length > 0 ? [`rollback failed: ${rb.failed.join(', ')}`] : [];
+    const preserved = rb.preserved.length > 0 ? [`conflict-state preserved (fail-closed): ${rb.preserved.join(', ')}`] : [];
+    return tampered(rb.rolledBack, [...details, ...failed, ...preserved]);
+  }
+
+  /** 与派发前 HEAD 树有差异的已跟踪路径（工作区 + 暂存区）；git 失败返回空集（dirty 集合仍作候选）。 */
+  async #pathsDifferingFromCapturedTree(realRoot: string, mirror: SnapshotMirror): Promise<readonly string[]> {
+    if (!mirror.headOid) return [];
+    const r = await execHardenedGit(realRoot, ['--literal-pathspecs', 'diff', '--name-only', '-z', mirror.headOid, '--']);
+    return r.exitCode === 0
+      ? r.stdout.split('\0').filter((p) => p && !p.startsWith('\0')).map((p) => toRepoRel(realRoot, p))
+      : [];
+  }
+
+  /** 不依赖租约的写禁区：R1 / 仓边界 + 活跃 NG glob（篡改回滚只修这些路径，租约内合法改动不动）。 */
+  #alwaysAllowed(realRoot: string, input: PostDispatchReconcileInput, rel: string): boolean {
+    return evaluateWrite(
+      { paths: [path.join(realRoot, rel)], tool: 'post-dispatch-tamper' },
+      { repoRoot: realRoot, dshHome: this.dshHome, homeDir: this.homeDir, lockedTestPaths: [], lockedClosurePaths: [], forbiddenGlobs: input.forbiddenGlobs },
+    ).ok;
+  }
+
+  async #reconcileLocked(input: PostDispatchReconcileInput): Promise<PostDispatchReconcileResult> {
+    const realRoot = realAbs(input.repoRoot);
+    const digest = await this.#digestTamper(realRoot, input);
+    if (digest) {
+      const live = this.mirrors.get(input.snapshot.mirrorId);
+      return live ? this.#tamperedReconcile(realRoot, input, live, digest) : tamperedOnly(digest);
     }
     const mirror = this.mirrors.get(input.snapshot.mirrorId);
     if (!mirror) {
@@ -626,20 +855,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         detail: 'Pre-dispatch mirror missing/evicted',
       };
     }
-    // W89-F1：标记基线对拍——派发期间新出现的 merge-state 标记 = 伪造 → CONTROL_PLANE_TAMPERED。
-    const postHead = inspectGitHead(realRoot);
-    const postMarkers = postHead.ok ? markerBaseline(postHead.gitDir) : new Map<string, string>();
-    const appeared = [...postMarkers.keys()].filter((k) => !mirror.markers.has(k));
-    if (appeared.length > 0) {
-      return {
-        ok: false,
-        changedPaths: [],
-        rolledBackPaths: [],
-        controlPlaneTampered: true,
-        violationCode: 'CONTROL_PLANE_TAMPERED',
-        detail: `Git control-plane digest changed during dispatch: merge-state markers appeared mid-dispatch (${appeared.join(', ')})`,
-      };
-    }
+    const tampered = await this.#mirrorTamper(realRoot, input, mirror);
+    if (tampered) return this.#tamperedReconcile(realRoot, input, mirror, tampered);
     let listed: DirtyListDetails;
     try {
       listed = await listDirtyInternal(realRoot);

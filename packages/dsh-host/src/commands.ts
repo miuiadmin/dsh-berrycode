@@ -43,6 +43,7 @@ import {
   type SessionRunBinding,
 } from './service.js';
 import { fenceUntrusted } from './untrusted-fence.js';
+import { applyPendingGitUndo, type PendingGitUndoOutcome } from './bridges/firewall-git-undo.js';
 import { resetC5IfPositiveTransition } from './v2-tool-gates.js';
 
 export interface StartRunHookArgs {
@@ -668,6 +669,9 @@ async function handleResume(
   rc.deps.state.latchSessionRun(rc.rootSessionId, taken.runId, taken.workspaceRoot, taken.tier);
   rc.deps.state.pauseReasons.delete(taken.runId);
   rc.deps.state.turnStopInterventions.delete(taken.runId);
+  // R4-F7: a commit made inside a flagged dispatch is undone softly (captured HEAD, direct child only) before the run continues.
+  const undo = await applyPendingGitUndo(taken.runId, store);
+  if (undo && !undo.ok) return fail('CONTROL_PLANE_TAMPERED', undo.text);
   const extra = await rc.deps.hooks?.onResume?.({
     runId: taken.runId,
     workspaceRoot: taken.workspaceRoot,
@@ -675,9 +679,47 @@ async function handleResume(
     mode,
     ...rc.agentOpt,
   });
-  const pathStr = crashed ? `${run.state} -> PAUSED -> ${tr.to}` : `PAUSED -> ${tr.to}`;
-  const base = `Resumed run ${taken.runId} (${pathStr}).`;
-  return { ok: true, text: typeof extra === 'string' && extra ? `${base}\n${extra}` : base };
+  return { ok: true, text: resumeText(taken.runId, run.state, crashed, tr.to, undo, extra) };
+}
+
+function resumeText(
+  runId: string,
+  fromState: string,
+  crashed: boolean,
+  to: string,
+  undo: PendingGitUndoOutcome | null,
+  extra: unknown,
+): string {
+  const pathStr = crashed ? `${fromState} -> PAUSED -> ${to}` : `PAUSED -> ${to}`;
+  const base = `Resumed run ${runId} (${pathStr}).`;
+  const undoNote = undo && undo.ok && undo.text ? `\n${undo.text}` : '';
+  const extraNote = typeof extra === 'string' && extra ? `\n${extra}` : '';
+  return `${base}${undoNote}${extraNote}`;
+}
+
+/** §3.2: a close-shaped command may not proceed past in-flight background writers or a pending firewall rollback. */
+function inFlightWriterGate(state: BerrycodeRuntimeState, runId: string): CommandResult | null {
+  const writers = state.activeBackgroundWriters.get(runId);
+  if (writers && writers.size > 0) {
+    return fail(
+      'BACKGROUND_JOB_ACTIVE',
+      `Active background writers block the close: ${[...writers].join(', ')} (wait for them, or /berry pause cancels them)`,
+    );
+  }
+  const pending = state.pendingFirewallRollbacks.get(runId) ?? 0;
+  if (pending > 0) return fail('FIREWALL_BLOCKED', `${pending} pending firewall rollback(s) block the close`);
+  return null;
+}
+
+/** Bounded wait for cancelled jobs to report `job/settled` so the final reconcile sees them gone (abort must not hang). */
+const WRITER_DRAIN_MS = 1_500;
+const WRITER_DRAIN_TICK_MS = 25;
+
+async function awaitWritersDrained(state: BerrycodeRuntimeState, runId: string): Promise<void> {
+  const deadline = Date.now() + WRITER_DRAIN_MS;
+  while ((state.activeBackgroundWriters.get(runId)?.size ?? 0) > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, WRITER_DRAIN_TICK_MS));
+  }
 }
 
 async function handleStopLifecycle(
@@ -686,6 +728,11 @@ async function handleStopLifecycle(
   run: RunRecord,
   rc: ResolvedExecContext,
 ): Promise<CommandResult> {
+  // cancel is a close: it is gated like berry_step close. abort is the human escape hatch and never is.
+  if (kind === 'cancel') {
+    const gate = inFlightWriterGate(rc.deps.state, run.runId);
+    if (gate) return gate;
+  }
   let clean = true;
   if (kind === 'cancel') {
     try {
@@ -698,32 +745,21 @@ async function handleStopLifecycle(
   const meta = kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {};
   const tr = applyFsmTransition(store, run.runId, ev, clean, meta, kind === 'pause' ? { pauseReason: 'HUMAN_PAUSE' } : undefined);
   if (!tr.ok) return fail(tr.code, tr.reason);
+  const hookArgs = { runId: run.runId, sessionId: rc.rootSessionId, ...rc.agentOpt };
   if (kind === 'pause') {
     rc.deps.state.pauseReasons.set(run.runId, 'HUMAN_PAUSE');
-    await rc.deps.hooks?.onPause?.({
-      runId: run.runId,
-      sessionId: rc.rootSessionId,
-      ...rc.agentOpt,
-    });
+    await rc.deps.hooks?.onPause?.(hookArgs);
   } else {
+    // §3.2 / V2-R4: the hook cancels the run's background writers, so it must run while they are still registered;
+    // the release below then reconciles their snapshots and is awaited before the command reports success.
+    if (kind === 'cancel') await rc.deps.hooks?.onCancel?.(hookArgs);
+    else await rc.deps.hooks?.onAbort?.(hookArgs);
+    await awaitWritersDrained(rc.deps.state, run.runId);
     rc.deps.state.clearSessionRun(rc.rootSessionId);
     for (const [sid, b] of [...rc.deps.state.sessionToRun]) {
       if (b.runId === run.runId) rc.deps.state.clearSessionRun(sid);
     }
-  }
-  if (kind === 'cancel') {
-    await rc.deps.hooks?.onCancel?.({
-      runId: run.runId,
-      sessionId: rc.rootSessionId,
-      ...rc.agentOpt,
-    });
-  }
-  if (kind === 'abort') {
-    await rc.deps.hooks?.onAbort?.({
-      runId: run.runId,
-      sessionId: rc.rootSessionId,
-      ...rc.agentOpt,
-    });
+    await rc.deps.state.awaitRunReleased(run.runId);
   }
   const outcomeSuffix = tr.outcome ? ` (${tr.outcome})` : '';
   return {

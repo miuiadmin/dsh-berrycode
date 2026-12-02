@@ -252,16 +252,20 @@ export function listCoreSourceFiles(repoRoot = REPO_ROOT): string[] {
  * re-measure, update the size/date comment, and keep the headroom modest.
  */
 export const BUNDLE_BYTE_CEILINGS = [
-  // dsh-host plugin entry (server side). Measured 825,854 B on 2026-12-02.
-  { label: 'dsh-host index.js', relPath: 'packages/dsh-host/lib/index.js', maxBytes: 920_000 },
+  // dsh-host plugin entry (server side). Measured 825,854 B on 2026-12-02; re-measured 926,851 B on 2026-12-03 after the R3/R4
+  // firewall, git-undo and releaser additions (see notes 2026-12-03-v2-r4-*), ceiling reviewed and raised 920_000 -> 1_000_000.
+  { label: 'dsh-host index.js', relPath: 'packages/dsh-host/lib/index.js', maxBytes: 1_000_000 },
   // dsh-host web client bundle. Measured 8,178 B on 2026-12-02.
   { label: 'dsh-host client.js', relPath: 'packages/dsh-host/lib/client.js', maxBytes: 9_200 },
   // CLI entry chunk. Measured 23,492 B on 2026-12-02.
   { label: 'cli bin.js', relPath: 'packages/cli/lib/bin.js', maxBytes: 26_500 },
 ] as const;
 
-/** All `*.js` in the code-split CLI lib/ (bin.js + hashed chunks). Measured 467,629 B on 2026-12-02. */
-export const CLI_LIB_TOTAL_JS_MAX_BYTES = 520_000;
+/**
+ * All `*.js` in the code-split CLI lib/ (bin.js + hashed chunks). Measured 467,629 B on 2026-12-02; re-measured 525,574 B on
+ * 2026-12-03 after `rollback --reanchor` and the open-time consistency/anchor checks; ceiling reviewed and raised 520_000 -> 560_000.
+ */
+export const CLI_LIB_TOTAL_JS_MAX_BYTES = 560_000;
 export const CLI_LIB_DIR = 'packages/cli/lib';
 
 export interface BundleSizeEntry {

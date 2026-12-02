@@ -103,14 +103,21 @@ interface HostRuntimeHelpers {
   readonly getCommandHooks: () => CommandHostHooks | undefined;
 }
 
-function handleJobSettledEvent(h: HostRuntimeHelpers, event: DshSessionEvent): void {
+/** A `job/settled` event is only trusted for the run bound to its (root) session; unknown or foreign jobIds are ignored. */
+export function handleJobSettledEvent(h: HostRuntimeHelpers, event: DshSessionEvent): void {
   const jid = event.jobId ?? (typeof event.payload?.jobId === 'string' ? event.payload.jobId : '');
   const tok = typeof event.payload?.token === 'string' ? event.payload.token : '';
   const keys = [
     ...(jid ? [jid, `bg:${jid}`, `pty:${jid}`] : []),
     ...(tok ? [`bg:${tok}`, `pty:${tok}`] : []),
   ];
-  void settleBackgroundJobs({ state: h.state, service: h.service, gitEngine: h.gitEngine, ctx: h.ctx }, keys);
+  if (keys.length === 0) return;
+  // V2-R4 item 4: scope to the emitting run. Without a binding only workspace-level writers may settle; another run's
+  // writer / snapshot is never touched from this event.
+  const sid = event.sessionId;
+  const root = sid ? h.state.resolveRootSession(sid) : undefined;
+  const runId = root ? (h.state.sessionToRun.get(root)?.runId ?? null) : null;
+  void settleBackgroundJobs({ state: h.state, service: h.service, gitEngine: h.gitEngine, ctx: h.ctx }, keys, { runId });
 }
 
 function handleUserMessageBoot(
@@ -637,6 +644,9 @@ function buildCommandHooks(
  * Cancels in-flight background writers for a run. V2-R01: the jobs service is resolved through
  * `resolveAgentService` for the run's root agent, because Desktop presets isolate services per agent.
  */
+/** Upper bound on one `jobs.cancel` call; a job service that never answers must not hang pause/abort. */
+const CANCEL_JOB_TIMEOUT_MS = 2_000;
+
 export async function cancelRunBackgroundWriters(
   ctx: DshContext,
   state: BerrycodeRuntimeState,
@@ -647,13 +657,19 @@ export async function cancelRunBackgroundWriters(
   const ownerAgent = owner ? resolveAgent(undefined, owner[0]) : undefined;
   const jobsSvc = resolveAgentService<DshJobsService>(ctx, 'jobs', ownerAgent);
   const writers = state.activeBackgroundWriters.get(runId);
-  if (!jobsSvc?.cancel || !writers) return;
+  const cancel = jobsSvc?.cancel;
+  if (!cancel || !writers) return;
   for (const key of [...writers]) {
     if (!key.startsWith('bg:')) continue;
+    // V2-R4 item 5: a failed / timed-out cancel leaves the writer and its snapshot registered; the job's own
+    // job/settled event (or the run releaser) reconciles it later. Nothing is dropped here.
     try {
-      await jobsSvc.cancel(key.slice(3), 'berrycode_run_paused_or_ended');
+      await Promise.race([
+        Promise.resolve().then(() => cancel.call(jobsSvc, key.slice(3), 'berrycode_run_paused_or_ended')),
+        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('cancel timed out')), CANCEL_JOB_TIMEOUT_MS)),
+      ]);
     } catch {
-      /* ignore */
+      /* ignore: fail closed, the registration stays */
     }
   }
 }
