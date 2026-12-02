@@ -134,7 +134,6 @@ const noteLiveWriter = (state: BerrycodeRuntimeState, exec: DshToolExecution): v
   for (const sid of [exec.sessionId, dshAgentSessionId(exec.agent)]) if (sid) { const b = state.sessionToRun.get(state.resolveRootSession(sid)); if (b) { state.noteWorkspaceWriter(b.workspaceRoot, id); return; } }
   state.noteWorkspaceWriter(exec.agent?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? exec.agent?.cwd ?? exec.cwd, id);
 };
-const normShell = (s: string): string => s.replace(/\\+/g, '/').replace(/\/{2,}/g, '/').replace(/\/(?:\.\/)+/g, '/');
 function shellWords(script: string): string[] {
   const words: string[] = []; let cur = '', quote = '';
   for (let i = 0; i < script.length; i += 1) {

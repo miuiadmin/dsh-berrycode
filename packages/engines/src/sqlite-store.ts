@@ -219,7 +219,7 @@ export class SqliteStateStore implements StateStorePort {
       const ws = canonWs(input.workspaceRoot), existing = this.getActiveRun(ws);
       if (existing) {
         this.#assertLeaseFree(existing, input.ownerSessionId, input.isPidAlive);
-        throw new Error(`Active run ${existing.runId} already exists for ${input.workspaceRoot}; use takeoverRunLease or close it first`);
+        throw new Error(`Active run ${existing.runId} (${existing.state}) already exists for ${input.workspaceRoot}; run /berry resume to take it over, or /berry abort to clear it`);
       }
       const now = this.#now();
       this.#db.prepare('INSERT INTO runs (run_id,workspace_root,owner_session_id,owner_pid,lease_expires_at,tier,state,outcome,original_objective,current_objective,base_commit_sha,max_budget_usd,max_hours,started_at,updated_at) VALUES (?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)')

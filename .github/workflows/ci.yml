@@ -13,15 +13,17 @@ on:
 # 维护注记：`pnpm test` 现在默认 fast 层，所以两层都必须显式传 BERRY_TEST_TIER，绝不裸跑 `pnpm run test`；
 # 且 BERRY_TEST_TIER 只注入"跑测试"那一步（step 级），不要提到 job 级——否则 `test:ablation`
 # （显式筛 evals/ablation-suite/ablation.test.ts）在 heavy 层下会因 include 只有 HEAVY_TEST_FILES 而筛不到文件。
-# 测试并发（BERRY_TEST_FORKS）同样按层在 step 级设置：fast=4（用满 runner），heavy=3（内存余量），理由见各 step 注释。
+# 测试并发（BERRY_TEST_FORKS）同样按层在 step 级设置：fast=4（用满 runner），heavy=2（vitest 默认值），
+# 两者都以公开 CI 实测为准：fast 1m42s -> 1m27s；heavy 3 forks 反而 3m44s -> 5m25s，理由见各 step 注释。
 jobs:
   fast:
     name: "Fast correctness (tier: fast)"
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # 分层实测（当前树，fast 层 89 文件 / 1320 用例）：2 forks 墙钟 82.1s，4 forks 68.5s（本机，4 路并发）。
-    # 测试 step 之外还有 docs/typecheck/boundaries/build/selftest；25 分钟上限对 CI 实测约 2 分钟的 fast job 余量充足。
+    # 公开 CI 实测（fast 层）：2 forks 1m42s（run 46778076338），4 forks 1m27s（run 46788246960，快 15s）；
+    # 当前树 fast 层 90 文件 / 1331 用例（Wave 109 新增 1 个 guard，比当时的测速树多 1 文件）。测试 step 之外还有 docs/typecheck/boundaries/build/selftest；
+    # 25 分钟上限对 CI 实测约 2 分钟的 fast job 余量充足。
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -56,8 +58,8 @@ jobs:
       - name: Run fast test tier
         env:
           BERRY_TEST_TIER: fast
-          # 用满 4 vCPU runner：本机同树实测 4 forks 比 2 forks 快 17%（82.1s -> 68.5s）。
-          # fast 层不含 heavy 的 100k 演示，4 路并发没有 tmp 大仓内存压力。
+          # 用满 4 vCPU runner：公开 CI 实测 2 forks 1m42s（run 46778076338）-> 4 forks 1m27s
+          # （run 46788246960），因为 fast 层不含 heavy 的 100k 演示，4 路并发没有 tmp 大仓内存压力。
           BERRY_TEST_FORKS: '4'
           # 机器自适应性能预算：本仓耗时红线按开发机实测记录，GitHub runner 需按实测系数放大（只放大不缩小）。
           BERRY_E2E_PERF_BUDGET: '5'
@@ -72,8 +74,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # 重层实测（当前树，heavy 层 42 文件 / 251 用例）：2 forks 墙钟 334.8s，3 forks 291.9s（-13%）。
-    # 只设 3 forks 而非 4（内存理由见测试 step 注释）；45 分钟上限对约 5 分钟测试 + build + 16×n=3 ablation 仍有余量。
+    # 公开 CI 实测（当前树，heavy 层 42 文件 / 251 用例）：2 forks 3m44s（run 46778076338），
+    # 3 forks 5m25s（run 46788246960，慢 100s）。本机低负载窗口的 334.8s -> 291.9s 不能外推到 CI。
+    # 机制见测试 step 注释；45 分钟上限对约 4 分钟测试 + build + 16×n=3 ablation 仍有余量。
     # 注意：BERRY_TEST_TIER 若被漏掉，`pnpm test` 会退回 fast 层（不是全量）——本 job 的 env 是必需项而非优化项。
     timeout-minutes: 45
     steps:
@@ -99,9 +102,11 @@ jobs:
       - name: Run heavy test tier
         env:
           BERRY_TEST_TIER: heavy
-          # 3 forks 而不是 4：该层跑真实 100k 文件演示，每个 fork 都会在 tmp 里物化一个大仓，
-          # 4 路并发在 16GB runner 上有内存压力。3 路是本机实测的 334.8s -> 291.9s（-13%），仍有 headroom。
-          BERRY_TEST_FORKS: '3'
+          # 回退到 2 forks（vitest 默认）：该层跑真实 100k 文件演示，每个 fork 都在 tmp 里物化一个大仓。
+          # 公开 CI 实测：2 forks 3m44s（run 46778076338）vs 3 forks 5m25s（run 46788246960，慢 100s）。
+          # 机制：4 vCPU/16GB runner 上多个 fork 同时物化 100k 文件仓，会争内存与 CPU；而 heavy 层由
+          # 单个大文件主导，多 fork 加的是争用而不是并行。显式写 '2' 只是让策略可见，等价于不设。
+          BERRY_TEST_FORKS: '2'
           # 与 fast 层同一套机器自适应预算（只放大不缩小）；ablation 步骤保持不注入，与旧 CI 的严格度一致。
           BERRY_E2E_PERF_BUDGET: '5'
           BERRY_E2E_MACHINE_BUDGET: '10'

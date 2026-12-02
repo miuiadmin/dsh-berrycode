@@ -49,6 +49,7 @@ describe('examples/run-planetary-space-ground-100k-scale-demo.mjs Scale-Ladder E
       '| 2 worktrees (main, wt-ground) | tsconfigs=200 (no root) | layers=200 (20000000 pairs)',
       'Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=',
       '| memoization=HOLD(warmTrackedGitSpawns=main:0,wt:0',
+      '| digestSensitivity=PROVEN key=core.hooksPath',
       'O(dirty) bench : median=',
       '| atomicCatFileRollback=PASS (',
       '[Stage 2] 200-service allMode + 100000-File tscRepoDigest + 20000000-Pair arch-fitness',
@@ -96,6 +97,24 @@ describe('examples/run-planetary-space-ground-100k-scale-demo.mjs Scale-Ladder E
     ]) {
       expect(out).toContain(marker);
     }
+
+    // Control-plane digest SENSITIVITY (Wave 109 audit residual). The stability
+    // and format-only assertions above would ALSO pass for a digest hard-wired
+    // to a constant, so the harness mutates a covered security key
+    // (core.hooksPath) in a copy of the packed fixture and proves the digest
+    // moves, then returns when the key is restored.
+    const sens = /digestSensitivity=PROVEN key=core\.hooksPath base=([0-9a-f]{12}) mutated=([0-9a-f]{12}) restored=([0-9a-f]{12}) copyMs=([\d.]+) probeMs=([\d.]+)/.exec(out);
+    expect(sens, `Missing/malformed control-plane digest sensitivity line in:\n${out}`).toBeTruthy();
+    const sensBase = sens![1];
+    const sensMutated = sens![2];
+    const sensRestored = sens![3];
+    expect(sensMutated).not.toBe(sensBase);
+    expect(sensRestored).toBe(sensBase);
+    expect(Number(sens![4])).toBeGreaterThanOrEqual(0);
+    // Copy-on-write of `.git` + three verifies is milliseconds; a regression that
+    // copies the 100k worktree (or re-verifies in a loop) must trip this bound.
+    expect(Number(sens![5])).toBeGreaterThan(0);
+    expect(Number(sens![5])).toBeLessThan(evalPerfBudget(2000));
 
     const medianMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(medianMs)).toBe(true);

@@ -8,7 +8,9 @@
  *
  * Every tier performs the SAME real product work against compiled bundles:
  *   git fast-import seeding -> git gc (+ midx + commit-graph) -> linked git worktree ->
- *   verifyGitControlPlane (pure-Node scanIndexClean + memoization probe) ->
+ *   verifyGitControlPlane (pure-Node scanIndexClean + memoization probe +
+ *   copy-on-write digest SENSITIVITY probe: mutate core.hooksPath -> digest moves,
+ *   restore -> digest returns, shared fixture untouched) ->
  *   O(dirty) capture/reconcile with byte-exact firewall rollback -> real tsc digest ->
  *   arch-manifest fitness over N x layers pairs -> dual-worktree T3/T2 UltraCode with
  *   real node --test / go test -json / python3 -m unittest / cargo-json / C++ contract ->
@@ -25,6 +27,7 @@ import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -1649,6 +1652,83 @@ function gitTry(cwd, args) {
   return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
 
+// ============================================================================
+// Control-plane digest SENSITIVITY probe (Wave 109 audit residual).
+//
+// The audit proved the digest is STABLE across format-only changes (index
+// encoding, skipHash trailers, hostile format downgrades). Stable-is-not-
+// sensitive: a digest hard-wired to a constant, while still spawning every real
+// git command, would satisfy every one of those assertions. This probe closes
+// that hole in the SCALE harness itself, so both surviving tiers (10k and 100k
+// packed repos) prove the digest is a real function of security-relevant state
+// in BOTH directions: mutate -> digest MUST change, restore -> digest MUST
+// return.
+//
+// Coverage choice is deliberate, not incidental: `core.hooksPath` is one of the
+// keys `packages/engines/src/git-workspace.ts verifyGitControlPlane` documents
+// and implements (SECURITY_CONFIG_KEY_RE core.hookspath + the hooks-dir walk),
+// because it redirects the hook execution chain. The probe mutates through
+// `git config` (the resolved view the digest hashes), not by editing bytes.
+//
+// Isolation: the mutation happens in a COPY of the fixture's `.git`. The digest
+// is defined over `<repo>/.git` (inspectGitHead/HEAD chain/security config/
+// hooks/objects caches/index flags); verifyGitControlPlane never reads worktree
+// file contents, so copying the control plane is a faithful copy at O(.git)
+// bytes instead of O(tracked files). The shared fixture's own digest is
+// re-checked afterwards and MUST be untouched.
+// ============================================================================
+
+const EVIL_HOOKS_PATH = '.evil-hooks';
+
+async function runControlPlaneDigestSensitivityProbe({ repoRoot, fixtureDigest, probeRoot, verifyGitControlPlane }) {
+  const tProbe0 = performance.now();
+  const tCopy0 = performance.now();
+  mkdirSync(probeRoot, { recursive: true });
+  cpSync(join(repoRoot, '.git'), join(probeRoot, '.git'), { recursive: true, force: true });
+  const copyMs = performance.now() - tCopy0;
+
+  const readDigest = async (state) => {
+    const cp = await verifyGitControlPlane(probeRoot);
+    assert.equal(cp.ok, true, `Control-plane sensitivity probe: ${state} copy must be verifiable, got: ${cp.ok ? '' : cp.detail}`);
+    assert.match(cp.digest, /^[0-9a-f]{64}$/, `Control-plane sensitivity probe: malformed ${state} digest`);
+    return cp.digest;
+  };
+
+  const baseDigest = await readDigest('baseline');
+
+  // Direction 1 — a security-relevant config change MUST move the digest.
+  gitSync(probeRoot, ['config', 'core.hooksPath', EVIL_HOOKS_PATH], {}, 30_000);
+  const mutatedReadback = gitTry(probeRoot, ['config', '--get', 'core.hooksPath']);
+  assert.equal(mutatedReadback.status, 0, `Control-plane sensitivity probe: mutation did not land (git config --get core.hooksPath exited ${mutatedReadback.status})`);
+  assert.equal(mutatedReadback.stdout.trim(), EVIL_HOOKS_PATH, 'Control-plane sensitivity probe: mutation did not land (unexpected core.hooksPath value)');
+  const mutatedDigest = await readDigest('mutated');
+  assert.notEqual(
+    mutatedDigest,
+    baseDigest,
+    `CONTROL-PLANE DIGEST IS INSENSITIVE to a security-relevant git config: setting core.hooksPath=${EVIL_HOOKS_PATH} left the digest unchanged (${baseDigest}). A stale/constant digest cannot detect a hostile hook path, so every "stable across format-only changes" assertion is vacuous.`,
+  );
+
+  // Direction 2 — restoring the config MUST return the original digest. Restore
+  // semantically (`--unset`), not by writing saved bytes back, so the return is
+  // proven to be a function of state rather than of file identity.
+  gitSync(probeRoot, ['config', '--unset', 'core.hooksPath'], {}, 30_000);
+  assert.equal(gitTry(probeRoot, ['config', '--get', 'core.hooksPath']).status, 1, 'Control-plane sensitivity probe: restore left core.hooksPath behind');
+  const restoredDigest = await readDigest('restored');
+  assert.equal(
+    restoredDigest,
+    baseDigest,
+    `CONTROL-PLANE DIGEST DID NOT RETURN after core.hooksPath was restored: ${restoredDigest} != ${baseDigest} (the digest must be a deterministic function of security-relevant state).`,
+  );
+
+  // Isolation proof: the copy never leaked into the shared fixture.
+  const fixtureAfter = await verifyGitControlPlane(repoRoot);
+  assert.equal(fixtureAfter.ok, true, `Control-plane sensitivity probe corrupted the shared fixture: ${fixtureAfter.ok ? '' : fixtureAfter.detail}`);
+  assert.equal(fixtureAfter.digest, fixtureDigest, 'Control-plane sensitivity probe must never mutate the shared fixture control plane');
+
+  const probeMs = performance.now() - tProbe0;
+  return { key: 'core.hooksPath', baseDigest, mutatedDigest, restoredDigest, copyMs, probeMs };
+}
+
 async function runIndexFormatCharacterization({ mainRepo, cfg, firstSvc, exposedBugs }) {
   const { verifyGitControlPlane, listDirtyPaths, GitWorkspaceEngine } = await import(pathToFileURL(ENGINES_ENTRY).href);
   const engine = new GitWorkspaceEngine({ dshHome: join(mainRepo, '..', 'dsh-home') });
@@ -2142,6 +2222,16 @@ export async function runScaleTier(options) {
     assert.deepEqual(await listDirtyPaths(mainRepo), [], 'Expected clean packed main-repo');
     assert.deepEqual(await listDirtyPaths(worktree), [], `Expected clean packed ${cfg.worktreeName}`);
 
+    // The control-plane verify passed above; prove here that what passed is a
+    // real digest of security-relevant state, not a constant that happens to be
+    // recomputed. Runs on a copy, so the shared fixture stays byte-identical.
+    const cpSensitivity = await runControlPlaneDigestSensitivityProbe({
+      repoRoot: mainRepo,
+      fixtureDigest: [...cpMainDigests][0],
+      probeRoot: join(sandbox.root, 'cp-digest-sensitivity-probe'),
+      verifyGitControlPlane,
+    });
+
     const gitEngine = new GitWorkspaceEngine({ dshHome });
     const benchRel = `${cfg.dir}/${firstSvc}/src/handlers/handler-001.ts`;
     const benchOrig = readFileSync(join(mainRepo, benchRel), 'utf8');
@@ -2232,7 +2322,7 @@ export async function runScaleTier(options) {
     console.log(`maxBuffer watch: peakGitStdout=${Math.round(peakGitStdoutBytes / 1024)}KB / 65536KB | lsTreeHead=${Math.round(lsTreeHeadBytes / 1024)}KB / 16384KB | ENOBUFS=0`);
     console.log(`Shared state.db: repoHash=${dbMain.repoHash} | dualWorktreeIdentical=true | inspectGitHead(main&wt)=PASS | .dshInCheckouts=0`);
     console.log(
-      `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< ${scanIndexCleanBudgetMs}ms) | memoization=HOLD(warmTrackedGitSpawns=main:${cpMainWarmMemoSpawns.length},wt:${cpWtWarmMemoSpawns.length}, coldTrackedGitSpawns=main:${cpMainColdMemoSpawns.length},wt:${cpWtColdMemoSpawns.length}, warmMain=${cpMainWarmMs.toFixed(1)}ms/first=${cpMainFirstMs.toFixed(1)}ms, warmWt=${cpWtWarmMs.toFixed(1)}ms/first=${cpWtFirstMs.toFixed(1)}ms) | ENOBUFS=0`,
+      `Control plane  : verifyGitControlPlane=PASS | scanIndexClean main=${cpMainMedianMs.toFixed(1)}ms (first=${cpMainFirstMs.toFixed(1)}ms) wt=${cpWtMedianMs.toFixed(1)}ms (< ${scanIndexCleanBudgetMs}ms) | memoization=HOLD(warmTrackedGitSpawns=main:${cpMainWarmMemoSpawns.length},wt:${cpWtWarmMemoSpawns.length}, coldTrackedGitSpawns=main:${cpMainColdMemoSpawns.length},wt:${cpWtColdMemoSpawns.length}, warmMain=${cpMainWarmMs.toFixed(1)}ms/first=${cpMainFirstMs.toFixed(1)}ms, warmWt=${cpWtWarmMs.toFixed(1)}ms/first=${cpWtFirstMs.toFixed(1)}ms) | ENOBUFS=0 | digestSensitivity=PROVEN key=${cpSensitivity.key} base=${cpSensitivity.baseDigest.slice(0, 12)} mutated=${cpSensitivity.mutatedDigest.slice(0, 12)} restored=${cpSensitivity.restoredDigest.slice(0, 12)} copyMs=${cpSensitivity.copyMs.toFixed(1)} probeMs=${cpSensitivity.probeMs.toFixed(1)}`,
     );
     console.log(
       `O(dirty) bench : median=${medianDirtyMs.toFixed(1)}ms | max=${maxDirtyMs.toFixed(1)}ms | cold=${coldDirtyMs.toFixed(1)}ms | wt=${wtDirtyMs.toFixed(1)}ms (< ${dirtyBudget}ms on ${totalFiles} packed files) | atomicCatFileRollback=PASS (${rollbackMs.toFixed(1)}ms, leftovers=0)`,
