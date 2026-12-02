@@ -503,8 +503,8 @@ dsh-berrycode/
 ├── tsconfig.base.json
 ├── .github/workflows/ci.yml            # CI 门禁流水线（check-docs / typecheck / build / fast（含 ablation）与 heavy-a、heavy-b 三个 job 并行 / selftest）
 ├── docs/                               # Curia 现行标准根
-│   ├── ARCHITECTURE.md                 # 本架构白皮书（Type: standard, v1.2.0）
-│   └── ULTRACODE_SPEC.md               # UltraCode 协议唯一标准（Type: standard, v1.2.0）
+│   ├── ARCHITECTURE.md                 # 本架构白皮书（Type: standard, v2.0.0）
+│   └── ULTRACODE_SPEC.md               # UltraCode 协议唯一标准（Type: standard, v2.0.0）
 ├── packages/
 │   ├── core/                           # 【Layer 0】@berrycode/core (设计预算 ≤ 1,900 LOC, 0 Node/DSH 依赖)
 │   │   └── src/{index,types,fsm,coverage-graph,classifier,model-router,firewall,ports}.ts
