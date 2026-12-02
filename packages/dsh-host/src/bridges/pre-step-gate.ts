@@ -32,8 +32,10 @@ import {
   type DshPluginConfig,
   type DshPreStepDecision,
   type DshPreStepPayload,
+  type DshServiceMap,
   type DshUserMessage,
 } from '../dsh-types.js';
+import { resolveAgentService } from '../capabilities.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../service.js';
 
 /**
@@ -67,7 +69,8 @@ function extractUserText(messages: readonly DshUserMessage[]): string {
 function resolveWorkspaceRoot(ctx: DshContext, agent: DshAgent, state: BerrycodeRuntimeState, sid: string): string {
   const existing = state.sessionToRun.get(state.resolveRootSession(sid));
   if (existing) return existing.workspaceRoot;
-  const wd = agent.session ? ctx.get?.('workingDirectory')?.get?.(agent.session) : undefined;
+  const wdSvc = resolveAgentService<DshServiceMap['workingDirectory']>(ctx, 'workingDirectory', agent);
+  const wd = agent.session ? wdSvc?.get?.(agent.session) : undefined;
   return wd ?? agent.session?.header?.cwd ?? agent.workspaceRoot ?? agent.cwd ?? process.cwd();
 }
 

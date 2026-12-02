@@ -29,13 +29,13 @@ Requires **DeepSeek Harness `0.2.x`** and **Node.js `>= 22.19.0`**. Install the 
 
 ```bash
 # DeepSeek Harness Desktop app (recommended; includes the single-line progress bar)
-dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.2/dsh-berrycode-2.0.2.tgz
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.3/dsh-berrycode-2.0.3.tgz
 
 # Web profile (includes the single-line progress bar above the input box)
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.2/dsh-berrycode-2.0.2.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.3/dsh-berrycode-2.0.3.tgz
 
 # Headless or TUI profile
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.2/dsh-berrycode-2.0.2.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.3/dsh-berrycode-2.0.3.tgz
 ```
 
 > For DeepSeek Harness Desktop, launch the app at least once (so `~/.dsh/profiles/desktop` is initialized) with the `dsh` CLI installed, run the `--profile desktop` command above, and **restart DeepSeek Harness Desktop** (or restart `dsh web`).
@@ -83,7 +83,7 @@ Set these in the plugin config of your DSH profile. All are optional; the table 
 | `runBuildBeforeTest` | `true` | Build before running tests |
 | `autoFlakyProbe` | `true` | Probe for flakiness when an unrelated test fails for the first time |
 | `runAnalyzers` | `true` | Run native static analyzers on the changed files (TS / Go / Rust / Python) |
-| `baselineAttribution` | `false` | Opt-in: attribute pre-existing failures to the base commit |
+| `baselineAttribution` | `false` | Opt-in: at `lock_plan`, on a clean tree, record failure signatures of pre-existing regression tests (`existing_regression`); at `submit_unit`, a failure with the same signature whose tests and closure do not overlap the unit's changed paths is listed in `baselineAttributed` instead of failing the unit (the oracle stays `failed`, visible to the assessor). New TDD tests are never attributed |
 | `archFitnessMode` | `'warn'` | Architecture checks: `warn` / `strict` (blocking) / `off` |
 | `nativeToolRestrict` | `true` | Restrict tools for read-only review subagents at creation |
 | `enablePreStepGate` | `true` | Stop and command interception before each model step |

@@ -9,9 +9,24 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { sha256Hex, type OracleExecutionReceipt, type TimeoutTier, type WorkUnitRecord } from '@berrycode/core';
-import { findEmptyTestBodiesInSource, runOracleInPlace, type SqliteStateStore, type UpsertOracleInput } from '@berrycode/engines';
+import {
+  normalizePosixPath,
+  sha256Hex,
+  type OracleExecutionReceipt,
+  type OracleRecord,
+  type TimeoutTier,
+  type WorkUnitRecord,
+} from '@berrycode/core';
+import {
+  findEmptyTestBodiesInSource,
+  listDirtyPaths,
+  runOracleInPlace,
+  type SqliteStateStore,
+  type UpsertOracleInput,
+} from '@berrycode/engines';
+import { listBaseCommitFiles } from './bridges/firewall-post-exec.js';
 import type { DshPluginConfig } from './dsh-types.js';
+import { classifyOracleForRedReceipt } from './v2-enforcement.js';
 import { unitDependsOnWave0Setup } from './v2-tool-gates.js';
 
 export const CHARACTERIZATION_PREFIX = 'characterization:';
@@ -126,4 +141,102 @@ export async function rerunDeferredWave0Oracles(input: {
       tx.appendEvent(input.runId, 'checkpoint', JSON.stringify(payload), input.unit.unitId);
     });
   }
+}
+
+/**
+ * V2-R10 baseline failure signature. Same inputs as the passive red receipt (`runId:oracleId:exit:summary`) plus the
+ * error code, under its own `baseline:` domain so the two hashes can never be confused.
+ */
+export function baselineFailureSignature(runId: string, oracleId: string, r: OracleExecutionReceipt): string {
+  const code = r.errorCode ?? 'ORACLE_FAILED';
+  return `baseline:${sha256Hex(`${runId}:${oracleId}:${code}:${r.exitCode ?? 'null'}:${r.summary}`)}`;
+}
+
+/** Pre-run WIP never counts as pre-existing here: only files in baseCommitSha make an oracle a regression oracle. */
+function isExistingRegression(
+  kind: OracleRecord['kind'],
+  wave: number,
+  lockedTestPaths: readonly string[],
+  baseFiles: ReadonlySet<string> | null,
+): boolean {
+  const cls = classifyOracleForRedReceipt({ kind, wave, lockedTestPaths, baseFiles, preRunWip: new Set<string>() });
+  return cls === 'existing_regression';
+}
+
+function ownedOnlyByRegressionUnits(
+  o: UpsertOracleInput,
+  units: readonly WorkUnitRecord[],
+  baseFiles: ReadonlySet<string> | null,
+): boolean {
+  const owners = units.filter((u) => u.kind === 'task' && u.status !== 'retired' && u.reqIds.some((id) => o.reqIds.includes(id)));
+  if (owners.length === 0) return false;
+  return owners.every((u) => isExistingRegression(o.kind, u.wave, o.lockedTestPaths ?? [], baseFiles));
+}
+
+async function trackedTreeIsClean(repoRoot: string): Promise<boolean> {
+  try {
+    return (await listDirtyPaths(repoRoot)).every((d) => d.untracked);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * lock_plan (opt-in `baselineAttribution`): on a clean tracked tree, run existing_regression oracles silently and record
+ * the failure signature of the ones already red on the baseline. new_behavioral oracles are never captured; off = no-op.
+ */
+export async function captureBaselineFailureSigs(input: {
+  readonly runId: string;
+  readonly repoRoot: string;
+  readonly baseCommitSha: string | null;
+  readonly oracles: readonly UpsertOracleInput[];
+  readonly units: readonly WorkUnitRecord[];
+  readonly config: DshPluginConfig | undefined;
+}): Promise<UpsertOracleInput[]> {
+  if (input.config?.baselineAttribution !== true) return [...input.oracles];
+  const baseFiles = listBaseCommitFiles(input.repoRoot, input.baseCommitSha);
+  if (!baseFiles || !(await trackedTreeIsClean(input.repoRoot))) return [...input.oracles];
+  const out: UpsertOracleInput[] = [];
+  for (const o of input.oracles) {
+    const eligible = isBehavioral(o) && o.mode !== 'characterization' && ownedOnlyByRegressionUnits(o, input.units, baseFiles);
+    if (!eligible) {
+      out.push({ ...o, baselineFailureSig: null });
+      continue;
+    }
+    const r = await runSilently(input.repoRoot, o, o.lockedClosureHashes ?? {}, input.config);
+    const deterministic = (r.failureCategory ?? 'DETERMINISTIC_CODE_DEFECT') === 'DETERMINISTIC_CODE_DEFECT';
+    const red = !r.ok && (r.errorCode ?? 'ORACLE_FAILED') === 'ORACLE_FAILED' && deterministic;
+    out.push({ ...o, baselineFailureSig: red ? baselineFailureSignature(input.runId, o.oracleId, r) : null });
+  }
+  return out;
+}
+
+/**
+ * submit_unit: a failure is attributed to the baseline only when ALL hold: option on, oracle has a captured signature,
+ * it is still existing_regression for this unit, the unit's changedPaths are known and disjoint from the oracle's locked
+ * tests, closure and covered paths, the failure is deterministic, and the signature is identical.
+ */
+export function isBaselineAttributedFailure(input: {
+  readonly config: DshPluginConfig | undefined;
+  readonly runId: string;
+  readonly oracle: OracleRecord;
+  readonly unitWave: number;
+  readonly lockedTestPaths: readonly string[];
+  readonly closurePaths: readonly string[];
+  readonly baseFiles: ReadonlySet<string> | null;
+  readonly changedPaths: readonly string[];
+  readonly receipt: OracleExecutionReceipt;
+  readonly failCode: string;
+  readonly failCat: string;
+  readonly chainFailed: boolean;
+}): boolean {
+  const captured = input.oracle.baselineFailureSig;
+  if (input.config?.baselineAttribution !== true || !captured || input.chainFailed) return false;
+  if (input.failCode !== 'ORACLE_FAILED' || input.failCat !== 'DETERMINISTIC_CODE_DEFECT') return false;
+  if (!isExistingRegression(input.oracle.kind, input.unitWave, input.lockedTestPaths, input.baseFiles)) return false;
+  if (input.changedPaths.length === 0) return false;
+  const surfaceList = [...input.lockedTestPaths, ...input.closurePaths, ...input.receipt.coveredPaths];
+  const surface = new Set(surfaceList.map(normalizePosixPath));
+  if (input.changedPaths.some((p) => surface.has(normalizePosixPath(p)))) return false;
+  return baselineFailureSignature(input.runId, input.oracle.oracleId, input.receipt) === captured;
 }

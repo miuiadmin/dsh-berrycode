@@ -32,7 +32,9 @@ import {
   type DshCommandsService,
   type DshContext,
   type DshPluginConfig,
+  type DshServiceMap,
 } from './dsh-types.js';
+import { resolveAgentService } from './capabilities.js';
 import {
   buildRunSnapshot,
   type BerrycodeRuntimeState,
@@ -885,7 +887,8 @@ function buildCommandHandler(
       'default',
     );
     const liveSess = agent?.session ?? session;
-    const wdCwd = liveSess ? cmdCtx.get?.('workingDirectory')?.get?.(liveSess) : undefined;
+    const wdSvc = resolveAgentService<DshServiceMap['workingDirectory']>(cmdCtx, 'workingDirectory', agent);
+    const wdCwd = liveSess ? wdSvc?.get?.(liveSess) : undefined;
     const workspaceRoot = pickFirstString(
       [
         inv.cwd,

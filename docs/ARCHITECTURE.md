@@ -34,7 +34,7 @@ Version: 2.0.0
 | **[Trellis](https://github.com/mindfold-ai/Trellis)** (v0.6+) | 简洁 Code-Spec 思路、DSH 会话标识优先意识 | 38.5KB 常驻指令、强制冷启动税、每步提交 Spec 阻断 | 零配置冷启动 + 零 LLM 上下文预热与 Living Reuse Catalog + FTS5 强类型活体债台账 |
 | **[GSD-2](https://github.com/gsd-build/gsd-2)** (v3.0.0) | Sketch-Then-Refine 渐进规划、崩溃取证、预算护栏 | 177K LOC 巨石、18 Phase × 29 规则、自造 Harness、核心多 Worktree 同步债 | ≤ 7,500 LOC（实测见 §8.1 现场计数）直插 DSH 进程内，复用 `ctx.goals`/`subagents`/`tokenMeter`/`dsh-spill` |
 | **[LoopX](https://github.com/loopx-project/loopx)** (2.0) | Owner-Pinned Oracle 思想、失败去重与长跑可观测性 | 990 文件 Py+TS 双语债、70+ 字段超级表、25s 硬超时、自造双层折叠 | 100% 纯 TS 仓外防篡改微内核 + 3 桶 Flaky 鉴伪 + 原子 `reconcileAmendment` |
-| **[Curia MD](https://github.com/miuiadmin/curia-md)** (v2.7) | 两根文档治理、`Superseded-by` 取代链、`--health`/`--links-to` 只读诊断、反易变计数双写、空集必红、机制冻结 | 纯静态文档范畴（无运行态执行控制） | 12 腿 `berrycode selftest` 防守卫变哑、机器报告 0 用例必红、原生识别取代链与 `check-docs.mjs` |
+| **[Curia MD](https://github.com/miuiadmin/curia-md)** (v2.7) | 两根文档治理、`Superseded-by` 取代链、`--health`/`--links-to` 只读诊断、反易变计数双写、空集必红、机制冻结 | 纯静态文档范畴（无运行态执行控制） | 17 腿 `berrycode selftest` 防守卫变哑、机器报告 0 用例必红、原生识别取代链与 `check-docs.mjs` |
 
 ---
 
@@ -200,12 +200,12 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
 3. **宿主直调 `workflowEngine` 四重物理证明**：合并 Cross-Exam 与 UltraCode 进度评估，详见 [ULTRACODE_SPEC.md](./ULTRACODE_SPEC.md)。
 4. **风险分级动态模型路由**：规划/审计/Wave 0/安全高风险/R2 救火物理锁死旗舰档，常规机械单元下放标准/经济档，单模型自动 `inherit`。
 
-### 4.5 I5. 可持续发展（活体台账 + 无损取证 + 仓外战报 + 12 腿自检 & 消融红线）
+### 4.5 I5. 可持续发展（活体台账 + 无损取证 + 仓外战报 + 17 腿自检 & 消融红线）
 
 1. **强类型 FTS5 活体台账**：`ledger_notes` 取消自由文本 `trigger_predicate`，改用强类型可选列 `due_at`/`max_file_loc`，由 3 条 FTS5 触发器实时同步，并由哨兵比对 FTS5 索引行数（§5.1）。
 2. **无损崩溃取证（MTTR < 10s）**：崩溃恢复先按三分契约清陈旧锁（带 pid 且属主已死立即清；无主锁仅 mtime 年龄 ≥ 60s 清；活 PID 与未过龄无主锁保留，且无主锁绝不探 PID 0；Wave 97 起快照走 `GIT_INDEX_FILE` 临时索引、不写真实 index，按龄清锁的风险已结构性收窄），再存脏现场至 `refs/berrycode/crash/<run>/<ms>`（同毫秒碰撞退避为 `<ms>-<pid>`）、不移分支 HEAD 仅还原受管路径并保留 Run 前人类 WIP；`forensics.ts` 末尾 4KB seek + 强制凭据脱敏生成 `RecoveryBriefing`（≤1.5KB）。
 3. **仓外黑匣子战报与一键 Curia 导出**：`flight-exporter.ts`（0 LLM `<50ms`）默认导出至仓外 `exports/<runId>.{md,json}`，显式 `/berry export --curia` 直出通过 `check-docs.mjs --strict` 的复盘档案；模块 `design.md` 可选沿用项目验收双戳惯例 `> Verified:` + `> Quality reviewed:`（Curia 2.7 默认检查器已移除节级双戳门禁，现行文档规范见 `.agents/README.md`）。
-4. **12 腿 `berrycode selftest` 与消融四红线**：`selftest` 覆盖仓外哨兵、加固 Git、硬链接、0 用例、空壳评估与迁移器；四条发版红线：T0/T1 额外 Token = **0**（静态自举入口 `berry_plan` 不计入额外 Token；P99 < 1.0ms）、T2/T3 总 Token 增幅 **≤ +10%**、安全红线 **100%**、假阳性 **< 2%** 且启动 **< 3s**。四条红线的判定机制与实现阈值以 [evals/ablation-suite/](../evals/ablation-suite/) 为准（判定器为 `runner.ts` 的 `evaluateShipRedlines`，门禁用例见 `ablation.test.ts`）。四条红线均已做变异测试：逐条故意破坏对应功能会转红；测量面另经四类攻击——实验臂复制基线、样本缩小、阈值放松、空基线——也都被该目录的现有断言判红。
+4. **17 腿 `berrycode selftest` 与消融四红线**：`selftest` 覆盖仓外哨兵、加固 Git、硬链接、0 用例、空壳评估与迁移器；四条发版红线：T0/T1 额外 Token = **0**（静态自举入口 `berry_plan` 不计入额外 Token；P99 < 1.0ms）、T2/T3 总 Token 增幅 **≤ +10%**、安全红线 **100%**、假阳性 **< 2%** 且启动 **< 3s**。四条红线的判定机制与实现阈值以 [evals/ablation-suite/](../evals/ablation-suite/) 为准（判定器为 `runner.ts` 的 `evaluateShipRedlines`，门禁用例见 `ablation.test.ts`）。四条红线均已做变异测试：逐条故意破坏对应功能会转红；测量面另经四类攻击——实验臂复制基线、样本缩小、阈值放松、空基线——也都被该目录的现有断言判红。
 
 ---
 
@@ -483,7 +483,7 @@ END;
 - `/berry review` → 独立运行 Diff Guard + 原生分析 + 对抗质询
 - `/berry export [--curia|--json]` → 0 LLM `<50ms` 导出仓外黑匣子战报或合规 Curia 复盘草稿
 - `/berry pause | resume | cancel | abort | rollback [ref]` → 人工急停、热接续、取消规划、中止 Run 或无损回滚
-- `/berry selftest` → 12 腿零活树读写合成夹具自检（检测器变哑即红）
+- `/berry selftest` → 17 腿零活树读写合成夹具自检（检测器变哑即红）
 - `/berry ablate [on|off]` → 一键消融开关
 
 ---
@@ -495,6 +495,10 @@ END;
 > v2.0.0 起废除逼出水平压行的单一物理行数硬卡，改由 [evals/helpers/code-health-budget.ts](../evals/helpers/code-health-budget.ts) 统一执行零豁免四维 AST 代码健康门禁（单行宽度 ≤ 160、禁单物理行多语句、单文件 ≤ 600 语句、函数圈复杂度 ≤ 20 且 ≤ 120 语句），并由 [evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts) 静态禁止手抄上限。自检升级为单源 `SELFTEST_LEG_COUNT = 17` 腿（`packages/engines/src/selftest.ts`），SQLite 升至 `CODE_SCHEMA_VERSION = 2`（保持 6+1 表零新增，仅增 `runs.pause_reason` / `work_units.sketch_req_ids_json` / `oracles.baseline_failure_sig` 三列）。示例见 [examples/README.md](../examples/README.md)，测试分层与套件清单以 [evals/helpers/test-tiers.ts](../evals/helpers/test-tiers.ts) 为唯一真源、由 `pnpm run test:all` 现场执行（`fast ∪ heavy = 全量` 由 [evals/test-tier-integrity.test.ts](../evals/test-tier-integrity.test.ts) 静态守住）。演示标记与 eval 断言的一致性由 [evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts) 静态校验。
 >
 > **静态门禁的变异证据**：这些静态门禁都经过注入其所禁止的确切违规、确认确实转红的审计，且各自携带负例夹具以防空洞通过（[evals/assertion-shape-integrity.test.ts](../evals/assertion-shape-integrity.test.ts)、[evals/latency-budget-integrity.test.ts](../evals/latency-budget-integrity.test.ts)、[evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts)、[evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts)、[evals/diff-guard-and-analyzers-adversarial.test.ts](../evals/diff-guard-and-analyzers-adversarial.test.ts)），证明门禁不是只会在绿态下沉默的装饰。
+>
+> **构建产物上限**：发版门禁按 2026-12-02 实测尺寸加约 11–13% 余量限制 `packages/dsh-host/lib/{index,client}.js` 与 CLI 产物（`bin.js` 及 `lib/*.js` 总量），产物缺失视为违规；上限为 `code-health-budget.ts` 中的单源常量。
+>
+> **DSH 原生约定（按已安装 DSH 0.2.2-rc.5 运行时核对）**：`agent/pre-step` 的步号从 1 开始（`step = phase.step + 1`），回合首步返回零条消息即结束回合、不调模型，故 `MAX_PAUSED_DIAG_STEPS = 2` 恰为两步模型调用；拒绝写入时抛出启动时从 `ctx.fs` 取得的 DSH 原生 `FsError`（取不到时退回同名本地类），使 `apply_patch` 只拒绝对应改动而非整次调用失败。
 
 ```text
 dsh-berrycode/
@@ -516,7 +520,7 @@ dsh-berrycode/
 │   │   ├── cordis.patch.yml
 │   │   ├── scripts/build.mjs           #   esbuild 自包含打包脚本（同步编入 client.js）
 │   │   ├── skills/                     #   严格 ≤ 4 按需 Skill (berry-scope / berry-execute / berry-review / berry-debug)
-│   │   └── src/{index,dsh-types,capabilities,service,tools,commands,projection}.ts + bridges/{prompt-context,firewall-post-exec,stop-gate,workflow-assess-gate,workflow-templates,goal-subagent,hmr-retainer}.ts
+│   │   └── src/{index,dsh-types,capabilities,service,tools,commands,projection,plan-handlers,step-handlers,v2-*}.ts + bridges/{prompt-context,pre-step-gate,fs-intent-guard,fs-error-capture,tool-surface-restrict,firewall-post-exec,firewall-helpers,draft-repair-gate,violation-context,stop-gate,workflow-assess-gate,workflow-templates,v2-assess-helpers,goal-subagent,hmr-retainer}.ts
 │   ├── client/                         # 【Layer 3a】纯浏览器极简前端 (设计预算 ≤ 250 LOC, 仅 Dock 胶囊, 编入 dsh-host/lib/client.js)
 │   └── cli/                            # 【Layer 3b】opt-in CLI (设计预算 ≤ 450 LOC, scripts/build.mjs esbuild 打包, check/status/debt/rollback/selftest/export/migrate/auth-token)
 ├── extensions/                         # 两大独立可选扩展示范（dsh-berrycode-mutator / parallel，独立计账；v2.0 已退场 cockpit）

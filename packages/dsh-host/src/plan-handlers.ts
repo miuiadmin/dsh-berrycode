@@ -62,7 +62,7 @@ import {
   resetC5IfPositiveTransition,
   validateLockPlanTestsWithDiffGuard,
 } from './v2-tool-gates.js';
-import { characterizeOraclesAtLock, markDeferredWave0Oracles } from './v2-oracle-baseline.js';
+import { captureBaselineFailureSigs, characterizeOraclesAtLock, markDeferredWave0Oracles } from './v2-oracle-baseline.js';
 
 export interface ToolHostHooks {
   readonly runPreflightWorkflow?: (args: {
@@ -928,14 +928,22 @@ async function handleLockPlanAction(
     listBaseCommitFiles(binding.workspaceRoot, run.baseCommitSha),
   );
   if (testGuardErr) return errRes('FIREWALL_BLOCKED', testGuardErr);
+  const lockCfg = hooks?.config ?? hooks?.commandDeps?.()?.config;
   const baseline = await characterizeOraclesAtLock({
     runId: run.runId,
     repoRoot: binding.workspaceRoot,
     oracles: parsed.oracles,
-    config: hooks?.config ?? hooks?.commandDeps?.()?.config,
+    config: lockCfg,
   });
   if (!baseline.ok) return errRes('GUARD_BLOCKED', baseline.reason);
-  const oracles = markDeferredWave0Oracles(baseline.oracles, allUnits);
+  const oracles = await captureBaselineFailureSigs({
+    runId: run.runId,
+    repoRoot: binding.workspaceRoot,
+    baseCommitSha: run.baseCommitSha,
+    oracles: markDeferredWave0Oracles(baseline.oracles, allUnits),
+    units: allUnits,
+    config: lockCfg,
+  });
   const metas = syncMetaRedReceipts(parsed.metas, oracles, run.runId);
 
   const cand = buildSnapshot(rc, state, mem, {
@@ -1035,6 +1043,9 @@ function handleRefineSketchAction(
   const existingO = new Set(rc.oracles.map((o) => o.oracleId));
   const dupO = oracles.find((o) => existingO.has(o.oracleId));
   if (dupO) return errRes('GUARD_BLOCKED', `refine_sketch cannot overwrite existing oracle ${dupO.oracleId}`);
+  const baseFiles = listBaseCommitFiles(binding.workspaceRoot, run.baseCommitSha);
+  const testGuardErr = validateLockPlanTestsWithDiffGuard(binding.workspaceRoot, oracles, baseFiles);
+  if (testGuardErr) return errRes('FIREWALL_BLOCKED', testGuardErr);
 
   const sketchReqs = mem.sketchReqIds.get(`${run.runId}:${sliceId}`) ?? slice.reqIds;
   const refined = new Set([...asArr(args.reqIds), ...tasks.flatMap((t) => t.reqIds)]);

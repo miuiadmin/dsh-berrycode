@@ -21,9 +21,11 @@ import {
   type DshAgent,
   type DshContext,
   type DshDisposable,
+  type DshServiceMap,
   type DshFsTarget,
   type DshToolExecution,
 } from '../dsh-types.js';
+import { resolveAgentService } from '../capabilities.js';
 import type { BerrycodeRuntimeState } from '../service.js';
 import { execTokenKey, listBaseCommitFiles, recordFirewallBlock, toCanonicalBaseRelPath } from './firewall-post-exec.js';
 import { resolveRootRealpath } from './firewall-helpers.js';
@@ -172,7 +174,7 @@ function checkFsIntentPath(
   const store = deps.state.stores.get(binding.workspaceRoot);
   if (!store) return;
 
-  const fsSvc = ctx.get?.('fs') ?? ctx.fs;
+  const fsSvc = resolveAgentService<DshServiceMap['fs']>(ctx, 'fs', agent) ?? ctx.fs;
   const rawPath = fsSvc?.processPath ? fsSvc.processPath(target) : target.displayPath;
   const safe = resolveSafePath(binding.workspaceRoot, rawPath);
   const deny = (reason: string): never => {

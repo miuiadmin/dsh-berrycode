@@ -3,9 +3,10 @@
  */
 import { execFileSync } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { types } from 'node:util';
-import { normalizePosixPath, type FirewallViolationCode } from '@berrycode/core';
+import { findUnresolvedPathWord, normalizePosixPath, tokenizeShell, type FirewallViolationCode } from '@berrycode/core';
 import { resolveSafePath } from '@berrycode/engines';
 import { isBenignNonRecursiveHomeList } from '../v2-enforcement.js';
 
@@ -189,6 +190,58 @@ function shellWords(script: string): string[] {
   return words;
 }
 
+const GLOB_CHARS_RE = /[*?[{]/;
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+
+/** Shell glob -> RegExp source: `*`, `?`, `[...]` / `[!...]` classes and `{a,b}` alternation. */
+function shellGlobSource(glob: string): string {
+  let out = '';
+  for (let i = 0; i < glob.length; i += 1) {
+    const c = glob[i]!;
+    const close = c === '[' ? glob.indexOf(']', i + 2) : c === '{' ? glob.indexOf('}', i + 1) : -1;
+    const inner = close === -1 ? '' : glob.slice(i + 1, close);
+    if (c === '*') out += '[^/]*';
+    else if (c === '?') out += '[^/]';
+    else if (c === '[' && close !== -1) out += `[${inner.replace(/^!/, '^').replace(/\\/g, '\\\\')}]`;
+    else if (c === '{' && inner.includes(',')) out += `(?:${inner.split(',').map(escapeRe).join('|')})`;
+    else out += escapeRe(c);
+    if (close !== -1 && (c === '[' || inner.includes(','))) i = close;
+  }
+  return out;
+}
+
+function compileShellGlob(glob: string): RegExp | null {
+  try {
+    return new RegExp(`^${shellGlobSource(glob)}$`, 'i');
+  } catch {
+    return null;
+  }
+}
+
+/** Path segment names that make a path R1 (alone or with a neighbour); USER-TOKEN.txt is covered by the full-path test. */
+const PROTECTED_SEGMENT_NAMES = [
+  '.ssh', '.aws', '.oppo-agent', '.kube', '.docker', '.gnupg', '.config', '.npmrc', '.pypirc', '.netrc',
+  '.git-credentials', '.env', '.dsh', 'berrycode', 'repos', 'auth-tokens', 'gh',
+];
+
+/**
+ * Replace one wildcard segment at a time by each protected name it can match (bash dotglob-off rule:
+ * a dot name only matches a segment that itself starts with `.` or `{`), so `.s[s]h` becomes `.ssh`.
+ */
+function concretizeWildSegments(candidate: string): string[] {
+  const segs = candidate.split('/');
+  const out: string[] = [];
+  segs.forEach((seg, idx) => {
+    const re = GLOB_CHARS_RE.test(seg) ? compileShellGlob(seg) : null;
+    if (!re) return;
+    for (const name of PROTECTED_SEGMENT_NAMES) {
+      if (name.startsWith('.') && !/^[.{]/.test(seg)) continue;
+      if (re.test(name)) out.push([...segs.slice(0, idx), name, ...segs.slice(idx + 1)].join('/'));
+    }
+  });
+  return out;
+}
+
 function checkShellCandidateR1(
   candidate: string,
   dshHome: string,
@@ -196,6 +249,7 @@ function checkShellCandidateR1(
   roots: readonly string[],
   normHome: string,
   allowHomeListing: boolean,
+  concretize = true,
 ): FirewallViolationCode | null {
   const low = candidate.toLowerCase();
   if (allowHomeListing && low === normHome) return null;
@@ -211,15 +265,7 @@ function checkShellCandidateR1(
     `${homeDir}/.env`,
     `${homeDir}/USER-TOKEN.txt`,
   ];
-  const wild = /[*?]/.test(candidate)
-    ? new RegExp(
-        `^${candidate
-          .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-          .replace(/\*/g, '[^/]*')
-          .replace(/\?/g, '[^/]')}$`,
-        'i',
-      )
-    : null;
+  const wild = GLOB_CHARS_RE.test(candidate) ? compileShellGlob(candidate) : null;
   const isCp =
     R1_CP_RES.some((re) => re.test(candidate)) ||
     roots.some((r) => low === r || low.startsWith(`${r}/`) || r.startsWith(`${low}/`)) ||
@@ -228,7 +274,18 @@ function checkShellCandidateR1(
   const isCred =
     R1_CRED_RES.some((re) => re.test(candidate)) ||
     Boolean(wild && credPaths.some((p) => wild.test(p)));
-  return isCred ? 'R1_CREDENTIAL' : null;
+  if (isCred) return 'R1_CREDENTIAL';
+  if (!wild || !concretize) return null;
+  for (const literal of concretizeWildSegments(candidate)) {
+    const hit = checkShellCandidateR1(literal, dshHome, homeDir, roots, normHome, allowHomeListing, false);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function hasUnresolvedPathWord(script: string, homeDir: string, dshHome: string, cwd: string): boolean {
+  const knownEnv = { HOME: homeDir, DSH_HOME: dshHome, PWD: cwd, TMPDIR: process.env.TMPDIR ?? tmpdir() };
+  return findUnresolvedPathWord(tokenizeShell(script, knownEnv)) !== null;
 }
 
 /** F1/F2 + RT-03：先按 shell 词法展开（去引号、变量、~、cd/pushd 有效 cwd、通配符），再按路径判定 R1；放行非递归 ls $HOME。 */
@@ -273,6 +330,9 @@ export function detectShellR1(
     allowHomeListing,
   );
   if (cwdHit) return cwdHit;
+  // Fail closed: a path-position word (redirect target, cp/mv/tee/install/dd of= destination, cd target)
+  // that still depends on $(...), a backtick or an unknown variable cannot be checked statically.
+  if (hasUnresolvedPathWord(scriptBody, homeDir, dshHome, baseCwd)) return 'R1_CONTROL_PLANE';
 
   for (const raw of words) {
     const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(raw);

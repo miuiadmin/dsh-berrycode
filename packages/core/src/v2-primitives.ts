@@ -37,6 +37,49 @@ export function evaluateP2ReadEvidence(input: {
   return { ok: true };
 }
 
+/** Generic keywords that can never serve as a P4 `evidenceSymbol` (they match almost any window). */
+export const EVIDENCE_SYMBOL_KEYWORDS: ReadonlySet<string> = new Set([
+  'import', 'export', 'const', 'let', 'var', 'function', 'return', 'class', 'type', 'interface',
+  'def', 'pass', 'true', 'false', 'null', 'undefined', 'async', 'await', 'from', 'else',
+]);
+
+/** Symbol-only part of the P4 check: present, >= 4 chars after whitespace collapse, not a generic keyword. */
+export function normalizeEvidenceSymbol(
+  rawSymbol: string | undefined,
+  reqId: string,
+): { readonly ok: true; readonly symbol: string } | { readonly ok: false; readonly failure: string } {
+  if (rawSymbol === undefined || rawSymbol.trim() === '') {
+    return { ok: false, failure: `P4: ${reqId} VERIFIED_100 requires a literal evidenceSymbol near its evidenceRef` };
+  }
+  const symbol = rawSymbol.replace(/\s+/g, ' ').trim();
+  if (symbol.length < 4) return { ok: false, failure: `P4: ${reqId} evidenceSymbol "${symbol}" must be >= 4 non-whitespace chars` };
+  if (EVIDENCE_SYMBOL_KEYWORDS.has(symbol.toLowerCase())) {
+    return { ok: false, failure: `P4: ${reqId} evidenceSymbol "${symbol}" is a generic language keyword` };
+  }
+  return { ok: true, symbol };
+}
+
+/**
+ * P4 literal `evidenceSymbol` check (V2-R09), pure core: the symbol must be present, at least 4 chars after
+ * whitespace collapse, not a generic keyword, and appear within `[line - 3, line + 3]` of `fileText`.
+ * Returns null when the symbol is accepted, else the failure message. File reading stays in the host.
+ */
+export function checkEvidenceSymbolInText(
+  fileText: string,
+  line: number,
+  rawSymbol: string | undefined,
+  reqId: string,
+  location: string,
+): string | null {
+  const norm = normalizeEvidenceSymbol(rawSymbol, reqId);
+  if (!norm.ok) return norm.failure;
+  const symbol = norm.symbol;
+  const lines = fileText.split(/\r?\n/);
+  const windowText = lines.slice(Math.max(0, line - 4), Math.min(lines.length, line + 3)).join('\n').replace(/\s+/g, ' ');
+  if (windowText.includes(symbol)) return null;
+  return `P4: ${reqId} evidenceSymbol "${symbol}" not found near ${location}:${line} (±3 lines)`;
+}
+
 const RECURSIVE_OR_SCRIPT_RE =
   /\b(?:grep|rg|find|tar|zip|cp|rsync|scp|du|tree|python3?|node|bun|deno|perl|ruby|sqlite3)\b/i;
 

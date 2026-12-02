@@ -19,6 +19,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import {
   C5_SAME_VIOLATION_LIMIT,
+  checkEvidenceSymbolInText,
   createC5TrackState,
   evaluateP2ReadEvidence,
   evaluateShell,
@@ -128,13 +129,14 @@ function defaultVerifyAssessment(
     const m = /^([^:\s]+):(\d+)$/.exec(item.evidenceRef.trim());
     if (!m?.[1] || !m[2]) continue;
     const target = resolve(repoRoot, m[1]);
-    const validLine =
-      resolveSafePath(repoRoot, m[1]).insideRepo &&
-      existsSync(target) &&
-      readFileSync(target, 'utf8').split(/\r?\n/).length >= Number(m[2]);
-    if (!validLine) {
+    const text = resolveSafePath(repoRoot, m[1]).insideRepo && existsSync(target) ? readFileSync(target, 'utf8') : null;
+    if (text === null || text.split(/\r?\n/).length < Number(m[2])) {
       gaps.push(`Ghost evidenceRef: ${item.evidenceRef}`);
+      continue;
     }
+    if (item.status !== 'VERIFIED_100') continue;
+    const symbolErr = checkEvidenceSymbolInText(text, Number(m[2]), item.evidenceSymbol, item.reqId, m[1]);
+    if (symbolErr) gaps.push(symbolErr);
   }
   const overridden = gaps.length > 0;
   return { verdict: overridden ? 'REMEDIATION_REQUIRED' : report.verdict, overridden, blockingGaps: gaps };
@@ -555,7 +557,7 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
     legs.push(
       await runLeg(11, 'anti_shell_assessment_and_ghost_path', async () => {
         const dir = join(root, 'leg11');
-        writeFiles(dir, { 'src/real.ts': 'export const a = 1;\nexport const b = 2;\n' });
+        writeFiles(dir, { 'src/real.ts': `export const a = 1;\nexport const b = 2;\n${'\n'.repeat(6)}export const farAwaySymbol = 3;\n` });
         const reqs: readonly RequirementRecord[] = [
           { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'real', revisionIntroduced: 1 },
         ];
@@ -581,13 +583,23 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
           requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/ghost.ts:999', gap: '' }],
         });
         assert(ghostRes.overridden && ghostRes.verdict === 'REMEDIATION_REQUIRED', 'ghost src/ghost.ts:999 not rejected');
-        const validRes = await verifyAssess(dir, reqs, oracles, {
-          verdict: 'READY_FOR_100PCT_CLOSEOUT',
-          requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:2', gap: '' }],
-        });
+        const withSymbol = async (evidenceRef: string, evidenceSymbol?: string) =>
+          verifyAssess(dir, reqs, oracles, {
+            verdict: 'READY_FOR_100PCT_CLOSEOUT',
+            requirementAudit: [
+              { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef, ...(evidenceSymbol !== undefined ? { evidenceSymbol } : {}), gap: '' },
+            ],
+          });
+        const noSymbol = await withSymbol('src/real.ts:2');
+        assert(noSymbol.overridden, 'VERIFIED_100 without evidenceSymbol accepted');
+        const keywordSymbol = await withSymbol('src/real.ts:2', 'export');
+        assert(keywordSymbol.overridden, 'keyword evidenceSymbol "export" accepted');
+        const farSymbol = await withSymbol('src/real.ts:2', 'farAwaySymbol');
+        assert(farSymbol.overridden, 'evidenceSymbol outside ±3 lines accepted');
+        const validRes = await withSymbol('src/real.ts:2', 'const b = 2');
         assert(
           !validRes.overridden && validRes.verdict === 'READY_FOR_100PCT_CLOSEOUT',
-          'valid evidenceRef falsely rejected',
+          'valid evidenceRef + evidenceSymbol falsely rejected',
         );
         // 2.0 P2 per-head: 3 of 4 preflight roles must read; the synthesizer is exempt.
         const roles = [
@@ -600,7 +612,7 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
         assert(!oneReader.ok, 'P2 accepted one auditor doing all the reads');
         const threeReaders = evaluateP2ReadEvidence({ minAgents: 4, minReadAgents: 3, roles, readOnlyToolCalls: 3, perAgentReadCounts: [1, 1, 1, 0] });
         assert(threeReaders.ok, 'P2 rejected three distinct readers with exempt synthesizer');
-        return 'overrode empty shell, rejected src/ghost.ts:999, P2 per-head enforced';
+        return 'overrode empty shell, rejected src/ghost.ts:999 and missing/keyword/far evidenceSymbol, P2 per-head enforced';
       }),
     );
 

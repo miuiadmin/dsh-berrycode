@@ -348,11 +348,14 @@ export function collectOracleCoverageSummary(input: {
   };
 }
 
-/** Count net added executable production lines from a unified diff for `< 10` line exemption (V2-R13 / P-10). */
-export function countNetAddedExecutableLines(diffText: string, scopedProdPaths: ReadonlySet<string>): number {
+/**
+ * Count added executable production lines from a unified diff for the `< 10` line exemption (V2-R13 / P-10).
+ * Each file's added lines count on their own: removed lines never offset additions, in the same file or
+ * another one, so a rewrite of N lines counts N. A new file counts all of its executable lines.
+ */
+export function countAddedExecutableLines(diffText: string, scopedProdPaths: ReadonlySet<string>): number {
   let currentPath: string | null = null;
-  let addedExec = 0;
-  let removedExec = 0;
+  const addedByFile = new Map<string, number>();
   for (const line of diffText.split(/\r?\n/)) {
     if (line.startsWith('+++ ')) {
       const raw = line.slice(4).trim();
@@ -360,11 +363,12 @@ export function countNetAddedExecutableLines(diffText: string, scopedProdPaths: 
       currentPath = clean && scopedProdPaths.has(clean) ? clean : null;
       continue;
     }
-    if (!currentPath || line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) continue;
-    if (line.startsWith('+') && !NON_EXEC_LINE_RE.test(line.slice(1))) addedExec += 1;
-    else if (line.startsWith('-') && !NON_EXEC_LINE_RE.test(line.slice(1))) removedExec += 1;
+    if (!currentPath || !line.startsWith('+') || NON_EXEC_LINE_RE.test(line.slice(1))) continue;
+    addedByFile.set(currentPath, (addedByFile.get(currentPath) ?? 0) + 1);
   }
-  return Math.max(0, addedExec - removedExec);
+  let total = 0;
+  for (const n of addedByFile.values()) total += n;
+  return total;
 }
 
 const TYPE_BLOCK_OPEN_RE = /^\s*(?:export\s+)?(?:declare\s+)?(?:interface\b|type\s+[A-Za-z_$][\w$]*\s*(?:<[^>]*>)?\s*=)/;
@@ -528,7 +532,7 @@ export function evaluateAggregatedUnitCoverage(input: AggregatedCoverageInput): 
   if (input.wave === 0 && typeOnlyDiff) {
     return { ok: true, enforcement: input.enforcement, exempted: true, degradedReason: 'wave0_contract_exempt' };
   }
-  if (input.diffText.trim().length > 0 && countNetAddedExecutableLines(input.diffText, new Set(prodFiles)) < 10) {
+  if (input.diffText.trim().length > 0 && countAddedExecutableLines(input.diffText, new Set(prodFiles)) < 10) {
     return { ok: true, enforcement: input.enforcement, exempted: true, degradedReason: 'small_diff_under_10_exec_lines' };
   }
   const merged = mergeReceiptCoverage(input.receipts);

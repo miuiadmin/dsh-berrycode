@@ -38,6 +38,8 @@ export interface FirewallContext {
   readonly denyAllWrites?: boolean;
   /** 2.0：SCOPING 禁止修改既有路径列表。 */
   readonly denyExistingPaths?: readonly string[];
+  /** 2.0：SCOPING 仅允许全新严格测试文件（isScopingAllowedTestPath + 配置黑名单）。 */
+  readonly scopingNewTestsOnly?: boolean;
   /** 引擎实测的 POSIX 硬链接违规（nlink !== 1）。 */
   readonly hardlinkViolations?: readonly { readonly path: string; readonly nlink: number }[];
 }

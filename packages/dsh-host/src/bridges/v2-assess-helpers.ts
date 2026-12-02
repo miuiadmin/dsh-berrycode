@@ -5,33 +5,16 @@
  * - Compact `BASE..HEAD` changed-file list + shortstat collector (<= 600 B,防 Token 膨胀)
  */
 import { readFileSync } from 'node:fs';
-import { resolveModelTarget, routeModelForTask, truncateUtf8 } from '@berrycode/core';
+import {
+  checkEvidenceSymbolInText,
+  normalizeEvidenceSymbol,
+  resolveModelTarget,
+  routeModelForTask,
+  truncateUtf8,
+} from '@berrycode/core';
 import { execHardenedGit } from '@berrycode/engines';
 import { discoverModelCatalog, extractModelFamily } from '../capabilities.js';
 import type { DshAgent, DshContext, DshPluginConfig } from '../dsh-types.js';
-
-const KEYWORD_BLACKLIST: ReadonlySet<string> = new Set([
-  'import',
-  'export',
-  'const',
-  'let',
-  'var',
-  'function',
-  'return',
-  'class',
-  'type',
-  'interface',
-  'def',
-  'pass',
-  'true',
-  'false',
-  'null',
-  'undefined',
-  'async',
-  'await',
-  'from',
-  'else',
-]);
 
 export interface WorkflowAuditorRoutes {
   readonly reqAuditor?: { readonly provider: string; readonly model: string };
@@ -117,31 +100,25 @@ export function verifyEvidenceSymbolInWindow(
   rawSymbol: string | undefined,
   reqId: string,
 ): string | null {
-  if (rawSymbol === undefined || rawSymbol.trim() === '') {
-    return `P4: ${reqId} VERIFIED_100 requires a literal evidenceSymbol near its evidenceRef`;
-  }
-  const symbol = rawSymbol.replace(/\s+/g, ' ').trim();
-  if (symbol.length < 4) {
-    return `P4: ${reqId} evidenceSymbol "${symbol}" must be >= 4 non-whitespace chars`;
-  }
-  if (KEYWORD_BLACKLIST.has(symbol.toLowerCase())) {
-    return `P4: ${reqId} evidenceSymbol "${symbol}" is a generic language keyword`;
-  }
+  const norm = normalizeEvidenceSymbol(rawSymbol, reqId);
+  if (!norm.ok) return norm.failure;
+  let text: string;
   try {
-    const lines = readFileSync(resolvedFilePath, 'utf8').split(/\r?\n/);
-    const lo = Math.max(0, line - 4);
-    const hi = Math.min(lines.length, line + 3);
-    const windowText = lines.slice(lo, hi).join('\n').replace(/\s+/g, ' ');
-    if (!windowText.includes(symbol)) {
-      return `P4: ${reqId} evidenceSymbol "${symbol}" not found near ${resolvedFilePath}:${line} (±3 lines)`;
-    }
-    return null;
+    text = readFileSync(resolvedFilePath, 'utf8');
   } catch {
     return `P4: ${reqId} unable to read file for evidenceSymbol check`;
   }
+  return checkEvidenceSymbolInText(text, line, norm.symbol, reqId, resolvedFilePath);
 }
 
-export { evaluateP2ReadEvidence, requiredP2Readers, type P2RoleFlag } from '@berrycode/core';
+export {
+  checkEvidenceSymbolInText,
+  EVIDENCE_SYMBOL_KEYWORDS,
+  evaluateP2ReadEvidence,
+  normalizeEvidenceSymbol,
+  requiredP2Readers,
+  type P2RoleFlag,
+} from '@berrycode/core';
 
 const BASE_DIFF_MAX_BYTES = 600;
 

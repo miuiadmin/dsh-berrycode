@@ -62,6 +62,7 @@ import {
   type DshDisposable,
   type DshJobsService,
   type DshPluginConfig,
+  type DshServiceMap,
   type DshSessionEvent,
 } from './dsh-types.js';
 import { attachSessionProjection, emitProjectionUpdate } from './projection.js';
@@ -132,7 +133,7 @@ function handleUserMessageBoot(
   if (parseBerryCommand(text).kind !== 'start') return;
   const agent = h.resolveAgent(undefined, sess.id);
   const workspaceRoot =
-    h.ctx.get?.('workingDirectory')?.get?.(sess) ??
+    resolveAgentService<DshServiceMap['workingDirectory']>(h.ctx, 'workingDirectory', agent)?.get?.(sess) ??
     sess.header?.cwd ??
     agent?.workspaceRoot ??
     agent?.cwd ??

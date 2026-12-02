@@ -81,6 +81,7 @@ export interface PostDispatchReconcileInput {
   readonly allowedWriteGlobs?: readonly string[]; readonly lockedPaths: readonly string[];
   readonly denyExistingPaths?: readonly string[];
   readonly denyAllWrites?: boolean;
+  readonly scopingNewTestsOnly?: boolean;
 }
 export interface PostDispatchReconcileResult {
   readonly ok: boolean; readonly changedPaths: readonly string[]; readonly rolledBackPaths: readonly string[];

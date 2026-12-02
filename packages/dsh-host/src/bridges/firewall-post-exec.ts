@@ -18,6 +18,7 @@ import {
   type FirewallDecision,
   type FirewallViolationCode,
   type PauseReason,
+  type PostDispatchReconcileInput,
   type PostDispatchReconcileResult,
   type PreDispatchSnapshot,
   type WorkspaceGitPort,
@@ -28,7 +29,7 @@ import {
   resolveSafePath,
   type SqliteStateStore,
 } from '@berrycode/engines';
-import { isWeakSandbox } from '../capabilities.js';
+import { isWeakSandbox, resolveAgentService } from '../capabilities.js';
 import {
   dshAgentParentId,
   dshAgentSessionId,
@@ -37,6 +38,7 @@ import {
   type DshContext,
   type DshDisposable,
   type DshPreExecuteDecision,
+  type DshServiceMap,
   type DshToolExecution,
   type DshToolGuardDecision,
   type DshToolResult,
@@ -97,8 +99,10 @@ const isPersistentPtyTool = (n: string): boolean => PERSISTENT_PTY_TOOLS.some((r
 const isHighRiskRceMcpTool = (n: string): boolean =>
   /^mcp__/i.test(n) && HIGH_RISK_RCE_MCP_TOOLS.some((re) => re.test(n));
 
+// The verb must open the tool-name segment (after the last `__`) and end at `_` or end of name;
+// substring hits such as "get" in write_target or "list" in update_blacklist are not read-only.
 const SAFE_READ_ONLY_MCP_RE =
-  /^mcp__.*(?:read|get|list|search|query|find|fetch|describe|inspect|stat|view|show|status)/i;
+  /^mcp__(?:.+__)?(?:read|get|list|search|query|find|fetch|describe|inspect|stat|view|show|status)(?:_[a-z0-9-]+)*$/i;
 
 const NON_FS_CONTROL_TOOLS = new Set(['update_goal', 'create_goal', 'todo_write']);
 
@@ -737,9 +741,9 @@ function resolveExecutionRoots(
 ) {
   const homeDir = deps.homeDir ?? process.env.HOME ?? homedir();
   const dshHome = deps.dshHome ?? process.env.DSH_HOME ?? path.join(homeDir, '.dsh');
-  const wdCwd = exec.agent?.session
-    ? (deps.ctx ?? exec.agent.ctx)?.get?.('workingDirectory')?.get?.(exec.agent.session)
-    : undefined;
+  const wdCtx = deps.ctx ?? exec.agent?.ctx;
+  const wdSvc = wdCtx ? resolveAgentService<DshServiceMap['workingDirectory']>(wdCtx, 'workingDirectory', exec.agent) : undefined;
+  const wdCwd = exec.agent?.session ? wdSvc?.get?.(exec.agent.session) : undefined;
   const rawRepoRoot =
     firstNonEmptyStr([
       activePolicy?.workspaceRoot,
@@ -1012,6 +1016,14 @@ function recordNoProgressResult(
     : null;
 }
 
+/** State write-lock flags for post-dispatch reconcile: deny-all, or the SCOPING new-test-file allowlist. */
+function stateLockReconcileFlags(policy: ActiveRunPolicy): Partial<PostDispatchReconcileInput> {
+  if (policy.denyAllWrites) return { denyAllWrites: true };
+  if (!policy.scopingNewTestsOnly) return {};
+  const existing = policy.denyExistingPaths.size > 0 ? { denyExistingPaths: [...policy.denyExistingPaths] } : {};
+  return { ...existing, scopingNewTestsOnly: true };
+}
+
 async function reconcileDispatchedTool(
   exec: DshToolExecution,
   policy: ActiveRunPolicy,
@@ -1025,10 +1037,7 @@ async function reconcileDispatchedTool(
     snapshot: snap,
     forbiddenGlobs: policy.forbiddenGlobs,
     ...(policy.allowedWriteGlobs.length > 0 ? { allowedWriteGlobs: policy.allowedWriteGlobs } : {}),
-    ...(policy.denyAllWrites ? { denyAllWrites: true } : {}),
-    ...(policy.scopingNewTestsOnly && policy.denyExistingPaths.size > 0
-      ? { denyExistingPaths: [...policy.denyExistingPaths] }
-      : {}),
+    ...stateLockReconcileFlags(policy),
     lockedPaths: allLockedPaths,
   });
   const sentinel = policy.store ? policy.store.assertIntegritySentinel() : ({ ok: true } as const);

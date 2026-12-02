@@ -34,6 +34,14 @@ import {
 } from './git-exec.js';
 import { ABSENT, rollbackUnauthorizedPaths, type FileSnap, type SnapshotMirror } from './git-rollback.js';
 import { listDirtyInternal, verifyGitControlPlane, type DirtyListDetails } from './git-status.js';
+import {
+  DEFAULT_HEAVY_WALK_MAX_ENTRIES,
+  DEFAULT_HEAVY_WALK_MAX_MS,
+  diffHeavyWalks,
+  walkHeavyDirs,
+  type HeavyWalkBudget,
+  type HeavyWalkResult,
+} from './heavy-dir-walk.js';
 import { boundedSet, isPidAlive } from './internal.js';
 
 export {
@@ -62,7 +70,13 @@ export interface GitWorkspaceOptions {
   readonly dispatchLockMaxWaitMs?: number;
   /** W100：持有者心跳超过该时长未更新即判定为疑似挂死并可回收（ms，默认 5s）。 */
   readonly dispatchLockStaleMs?: number;
+  /** Heavy ignored-dir stat walk budget (entries / ms); exceeding it fails reconcile closed. */
+  readonly heavyWalkMaxEntries?: number;
+  readonly heavyWalkMaxMs?: number;
 }
+
+/** Vitest's run-order cache is rewritten by every test run and only affects ordering, not results. */
+const VOLATILE_HEAVY_RE = /(?:^|\/)node_modules\/\.vite\/vitest\/[^/]+\/results\.json$/;
 
 interface DispatchLockOwner {
   readonly pid: number;
@@ -120,6 +134,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
   private readonly fileCache = new Map<string, FileSnap>();
   private readonly mirrors = new Map<string, SnapshotMirror>();
   private readonly dispatchLocks = new Map<string, string>();
+  private readonly heavyWalks = new Map<string, HeavyWalkResult>();
+  private readonly heavyBudget: HeavyWalkBudget;
 
   constructor(options: GitWorkspaceOptions = {}) {
     this.homeDir = options.homeDir ?? process.env.HOME ?? '/';
@@ -127,6 +143,10 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     this.maxMirrorBytes = options.maxMirrorBytes ?? DEFAULT_MAX_MIRROR_BYTES;
     this.dispatchLockMaxWaitMs = Math.max(0, options.dispatchLockMaxWaitMs ?? DEFAULT_DISPATCH_LOCK_MAX_WAIT_MS);
     this.dispatchLockStaleMs = Math.max(1_000, options.dispatchLockStaleMs ?? DEFAULT_DISPATCH_LOCK_STALE_MS);
+    this.heavyBudget = {
+      maxEntries: options.heavyWalkMaxEntries ?? DEFAULT_HEAVY_WALK_MAX_ENTRIES,
+      maxMs: options.heavyWalkMaxMs ?? DEFAULT_HEAVY_WALK_MAX_MS,
+    };
   }
 
   verifyGitControlPlane(repoRoot: string): Promise<GitControlPlaneCheck> {
@@ -226,6 +246,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       }
     }
     const mirrorId = randomUUID();
+    boundedSet(this.heavyWalks, mirrorId, walkHeavyDirs(realRoot, preInfo.heavyDirs.keys(), this.heavyBudget), MAX_STORED_MIRRORS);
     const headInfo = inspectGitHead(realRoot);
     scheduleHeadBlobSeed(realRoot, headInfo.ok ? headInfo.headOid : null);
     const lockPath = await this.#acquireDispatchLock(realRoot, mirrorId);
@@ -473,6 +494,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         ...(input.allowedWriteGlobs ? { allowedWriteGlobs: input.allowedWriteGlobs } : {}),
         ...(input.denyAllWrites ? { denyAllWrites: true } : {}),
         ...(input.denyExistingPaths ? { denyExistingPaths: input.denyExistingPaths } : {}),
+        ...(input.scopingNewTestsOnly ? { scopingNewTestsOnly: true } : {}),
         hardlinkViolations: hardlinks,
       },
     );
@@ -515,6 +537,38 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       }
     }
     return { unauthorized, details };
+  }
+
+  /** P0: per-file stat diff under heavy ignored dirs (in-place overwrites keep the top dir mtime). Fails closed, no auto-rollback. */
+  #checkHeavyWalk(
+    realRoot: string,
+    mirrorId: string,
+    mirror: SnapshotMirror,
+    listed: DirtyListDetails,
+    changed: ReadonlySet<string>,
+    protectedSet: ReadonlySet<string>,
+  ): PostDispatchReconcileResult | null {
+    // Kept (bounded by MAX_STORED_MIRRORS): job/settle re-reconciles the same mirror after the foreground pass.
+    const pre = this.heavyWalks.get(mirrorId);
+    const dirs = new Set([...mirror.heavyDirs.keys(), ...listed.heavyDirs.keys()]);
+    const post = walkHeavyDirs(realRoot, dirs, this.heavyBudget);
+    const fail = (detail: string): PostDispatchReconcileResult => ({
+      ok: false,
+      changedPaths: [...changed].sort(),
+      rolledBackPaths: [],
+      controlPlaneTampered: false,
+      violationCode: 'FIREWALL_BLOCKED',
+      detail,
+    });
+    if (!pre || pre.truncated || post.truncated) {
+      const why = pre ? `exceeded ${this.heavyBudget.maxEntries}-entry / ${this.heavyBudget.maxMs}ms budget` : 'pre-dispatch walk missing';
+      return fail(`H1_HEAVY_WALK_BUDGET: heavy ignored-dir stat walk incomplete (fail-closed): ${why}`);
+    }
+    // Protected (locked) paths are compared and rolled back by the protected-snapshot path instead.
+    const diff = diffHeavyWalks(pre.entries, post.entries).filter((p) => !VOLATILE_HEAVY_RE.test(p) && !protectedSet.has(p));
+    if (diff.length === 0) return null;
+    const shown = diff.slice(0, 10).join(', ') + (diff.length > 10 ? ` (+${diff.length - 10} more)` : '');
+    return fail(`H1_HEAVY_IGNORED_DIR changed mid-dispatch (fail-closed, no auto-rollback): ${shown}`);
   }
 
   async #reconcileLocked(input: PostDispatchReconcileInput): Promise<PostDispatchReconcileResult> {
@@ -601,6 +655,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         detail: `H1_HEAVY_IGNORED_DIR changed mid-dispatch (fail-closed, no auto-rollback): ${heavyChanged.join(', ')}`,
       };
     }
+    const heavyFail = this.#checkHeavyWalk(realRoot, input.snapshot.mirrorId, mirror, listed, changed, protectedSet);
+    if (heavyFail) return heavyFail;
     const { unauthorized, details } = this.#findUnauthorizedChanges(
       realRoot,
       input,

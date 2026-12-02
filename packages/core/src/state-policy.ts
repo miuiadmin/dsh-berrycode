@@ -2,6 +2,7 @@
  * BerryCode 2.0 pure state write-lock policy, SCOPING test allowlist,
  * dual-track C5_DEADLOCK reducer, and extended R1/R3 checks (Layer 0, zero I/O).
  */
+import { invokesAuthTokenCli } from './shell-words.js';
 import type { PauseReason, RunEventType, RunState, WorkUnitRecord } from './types.js';
 
 export type WriteLockMode =
@@ -227,17 +228,26 @@ export function shouldRecordRedReceipt(input: RedReceiptInput): boolean {
   );
 }
 
+const EMPTY_PATH_SET: ReadonlySet<string> = new Set();
+
 export function checkStateWriteBlock(
   rel: string,
-  opts: { readonly denyAllWrites?: boolean; readonly denyExistingPaths?: readonly string[] },
+  opts: {
+    readonly denyAllWrites?: boolean;
+    readonly denyExistingPaths?: readonly string[];
+    readonly scopingNewTestsOnly?: boolean;
+  },
 ): string | null {
   if (opts.denyAllWrites) return '当前状态禁止一切工作区写入';
   if (opts.denyExistingPaths?.includes(rel)) return 'SCOPING 禁止修改既有路径';
-  return null;
+  if (!opts.scopingNewTestsOnly) return null;
+  const scoping = isScopingAllowedTestPath(rel, EMPTY_PATH_SET);
+  return scoping.ok ? null : scoping.reason;
 }
 
 export function checkV2ShellRestrictions(rawScriptOrCmd: string, activeRun = false): V2ShellCheckResult {
-  if (activeRun && AUTH_TOKEN_CLI_RE.test(rawScriptOrCmd)) {
+  // Raw-text regex plus a word-level check after quote removal and variable expansion.
+  if (activeRun && (AUTH_TOKEN_CLI_RE.test(rawScriptOrCmd) || invokesAuthTokenCli(rawScriptOrCmd))) {
     return {
       ok: false,
       code: 'R1_CONTROL_PLANE',

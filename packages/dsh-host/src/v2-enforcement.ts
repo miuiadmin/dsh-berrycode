@@ -26,6 +26,7 @@ import {
   type SqliteStateStore,
 } from '@berrycode/engines';
 import type { DshToolExecution } from './dsh-types.js';
+import { resolveOracleRunnerClosure } from './oracle-runner-closure.js';
 
 export { expandPathTokens, isBenignNonRecursiveHomeList } from '@berrycode/core';
 
@@ -147,6 +148,8 @@ export function readOracleLocksViaStore(input: {
     for (const k of Object.keys(meta?.lockedClosureHashes ?? {})) {
       if (k && !draftSet?.has(normalizePosixPath(k))) closure.add(k);
     }
+    // P0: the runner binary/package the oracle argv resolves to is part of the locked test closure.
+    if (input.repoRoot) for (const r of resolveOracleRunnerClosure(input.repoRoot, oracle.argv)) closure.add(r);
   }
   return {
     lockedTestPaths: [...tests],

@@ -59,7 +59,7 @@ import {
 } from './plan-handlers.js';
 import { asStr, type BerrycodeRuntimeState, type BerrycodeServiceImpl } from './service.js';
 import { classifyOracleForRedReceipt } from './v2-enforcement.js';
-import { rerunDeferredWave0Oracles } from './v2-oracle-baseline.js';
+import { isBaselineAttributedFailure, rerunDeferredWave0Oracles } from './v2-oracle-baseline.js';
 import {
   checkHostRedReceiptRequirement,
   evaluateHostRung4Coverage,
@@ -134,6 +134,8 @@ interface VerificationOutcome {
   readonly isGitRepo: boolean;
   /** Rung 4 degraded/advisory reason (V2-R13), surfaced in submit_unit and the verification event. */
   readonly coverageDegradedReason?: string;
+  /** V2-R10: oracles whose failure matched the lock-time baseline signature (still proofStatus=failed). */
+  readonly baselineAttributed?: readonly string[];
 }
 
 async function runPreOracleAnalyzers(
@@ -270,6 +272,7 @@ interface OracleExecutionContext {
   readonly chainVerifiers: readonly BerrycodeVerifierExt[];
   readonly dbMeta: ReturnType<RunContext['store']['getOracleMetaMap']>;
   readonly receipts: OracleExecutionReceipt[];
+  readonly baselineAttributed: string[];
 }
 
 function computeActiveClosureHashes(
@@ -348,7 +351,7 @@ async function handleFailedOracleReceipt(
   receipt: OracleExecutionReceipt,
   chainFailed: boolean,
   ec: OracleExecutionContext,
-): Promise<VerificationOutcome> {
+): Promise<VerificationOutcome | null> {
   const { run, store, binding } = ec.rc;
   let failCat: FailureCategory = receipt.failureCategory ?? 'DETERMINISTIC_CODE_DEFECT';
   const failCode: BerryErrorCode = receipt.errorCode ?? 'ORACLE_FAILED';
@@ -377,6 +380,20 @@ async function handleFailedOracleReceipt(
   }
 
   updateRedReceiptOnOracleFailure(o, meta, receipt, failCode, failCat, ec);
+  const attributed = isBaselineAttributedFailure({
+    config: ec.cfg,
+    runId: run.runId,
+    oracle: o,
+    unitWave: ec.unit.wave,
+    lockedTestPaths: meta.lockedTestPaths,
+    closurePaths: Object.keys(meta.lockedClosureHashes),
+    baseFiles: ec.baseFiles,
+    changedPaths: ec.unitPaths,
+    receipt,
+    failCode,
+    failCat,
+    chainFailed,
+  });
   store.upsertOracles(run.runId, [
     {
       ...o,
@@ -401,9 +418,14 @@ async function handleFailedOracleReceipt(
       errorCode: failCode,
       failureCategory: failCat,
       redReceiptSha: meta.redReceiptSha,
+      ...(attributed ? { baselineAttributed: true } : {}),
     },
     ec.unit.unitId,
   );
+  if (attributed) {
+    ec.baselineAttributed.push(o.oracleId);
+    return null;
+  }
   return {
     failCode,
     failCat,
@@ -581,6 +603,7 @@ async function runVerification(
     chainVerifiers,
     dbMeta: store.getOracleMetaMap(run.runId),
     receipts,
+    baselineAttributed: [],
   };
 
   for (const o of runOracles) {
@@ -597,11 +620,12 @@ async function runVerification(
     diffText: pre.diffText,
   });
   const degraded = covRes.degradedReason ? { coverageDegradedReason: covRes.degradedReason } : {};
+  const attributed = ec.baselineAttributed.length > 0 ? { baselineAttributed: [...ec.baselineAttributed] } : {};
   logEv(
     store,
     run.runId,
     'verification',
-    { phase: 'rung4_coverage', ok: covRes.ok, enforcement: covRes.enforcement, exempted: covRes.exempted, ...degraded },
+    { phase: 'rung4_coverage', ok: covRes.ok, enforcement: covRes.enforcement, exempted: covRes.exempted, ...degraded, ...attributed },
     unit.unitId,
   );
   return {
@@ -612,6 +636,7 @@ async function runVerification(
     changedPaths: pre.unitPaths,
     isGitRepo: pre.isGitRepo,
     ...degraded,
+    ...attributed,
   };
 }
 
@@ -782,6 +807,7 @@ async function handleSubmitUnitVerified(
     ...(sliceCloseoutRequired ? { sliceCloseoutRequired } : {}),
     ...(a2Verdict ? { periodicAssessVerdict: a2Verdict } : {}),
     ...(ver.coverageDegradedReason ? { coverageDegradedReason: ver.coverageDegradedReason } : {}),
+    ...(ver.baselineAttributed ? { baselineAttributed: ver.baselineAttributed } : {}),
     receipts: ver.receipts,
   });
 }
