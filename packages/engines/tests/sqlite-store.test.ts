@@ -683,4 +683,69 @@ describe('sqlite-store', () => {
     expect(() => reader.runInShortTx((tx) => tx.getRun('run-ro-1'))).toThrow(ControlPlaneTamperedError);
     expect(() => reader.listRuns()).toThrow(ControlPlaneTamperedError);
   });
+
+  // W116: these three invariants used to live only in the heavy evals tier
+  // (evals/wave101-sqlite-fencing, evals/wave102-trust-p2,
+  // evals/sqlite-sentinel-and-forensics-adversarial). They are module
+  // invariants of the store, so they belong in its own suite: the evals tier
+  // may be skipped in the inner loop, deleted during a slimming pass, or point
+  // its failure at the eval instead of at the store.
+  it('W116: fencing rejects a run-scoped write after lease expiry without renewing the lease', () => {
+    let clock = 1_000_000;
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'fenced-expiry.db');
+    const store = trackStore(SqliteStateStore.open({ dbPath, now: () => clock }));
+    store.createRun(sampleRunInput({ runId: 'run-exp', workspaceRoot: '/tmp/fake-expired', leaseMs: 100 }));
+    // Move past the leased window while keeping the owner's PID alive: only the
+    // `lease_expires_at > now` predicate (not PID death) can authorise the write.
+    clock += 10_000;
+    let caught: unknown;
+    try { store.updateRunFields('run-exp', { spentTokens: 1 }); } catch (err) { caught = err; }
+    expect(caught).toBeInstanceOf(RunLockedError);
+    expect((caught as RunLockedError).code).toBe('RUN_LOCKED_BY_OTHER_SESSION');
+    // The rejected write must not have silently extended the stale lease.
+    const raw = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect((raw.prepare('SELECT lease_expires_at FROM runs WHERE run_id=?').get('run-exp') as { lease_expires_at: number }).lease_expires_at).toBe(1_000_100);
+    } finally { raw.close(); }
+  });
+
+  it('W116: sentinel reacts to a trigger/view schema projection tamper on an owned run', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'aux-projection.db');
+    // A run makes the projection owner-scoped: run/ledger hashes are unchanged
+    // by this DDL, so only the sqlite_master aux projection can see the tamper.
+    const store = trackStore(SqliteStateStore.open({ dbPath }));
+    store.createRun(sampleRunInput({ runId: 'run-aux', workspaceRoot: '/tmp/fake-aux' }));
+    expect(store.assertIntegritySentinel()).toEqual({ ok: true });
+    const attacker = new DatabaseSync(dbPath);
+    try {
+      attacker.exec("CREATE TRIGGER w116_wedge BEFORE INSERT ON events BEGIN SELECT 1; END;");
+    } finally { attacker.close(); }
+    const check = store.assertIntegritySentinel();
+    expect(check).toMatchObject({ ok: false, code: 'CONTROL_PLANE_TAMPERED' });
+    expect((check as { detail: string }).detail).toContain('schema trigger/view projection mismatch');
+  });
+
+  it('W116: per-run sentinel projection hashes events so a non-head payload rewrite is tamper', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'events-projection.db');
+    const store = trackStore(SqliteStateStore.open({ dbPath }));
+    store.createRun(sampleRunInput({ runId: 'run-evt', workspaceRoot: '/tmp/fake-evt' }));
+    store.runInShortTx((tx) => { tx.appendEvent('run-evt', 'transition', JSON.stringify({ from: 'SCOPING', to: 'EXECUTING' })); });
+    store.runInShortTx((tx) => { tx.appendEvent('run-evt', 'checkpoint', JSON.stringify({ step: 1 })); });
+    const eventsBefore = store.listEvents('run-evt');
+    expect(eventsBefore).toHaveLength(2);
+    // Rewrite the first (non-head) event payload out-of-band. seq/sqlite_sequence
+    // and every other table stay identical, so only hashing `events` in the
+    // per-run projection can notice this.
+    const attacker = new DatabaseSync(dbPath);
+    try {
+      attacker.prepare('UPDATE events SET payload_json = ? WHERE run_id = ? AND seq = ?')
+        .run(JSON.stringify({ from: 'SCOPING', to: 'EXECUTING', forged: true }), 'run-evt', eventsBefore[0]!.seq);
+    } finally { attacker.close(); }
+    const check = store.assertIntegritySentinel();
+    expect(check).toMatchObject({ ok: false, code: 'CONTROL_PLANE_TAMPERED' });
+    expect(() => store.listEvents('run-evt')).toThrow(ControlPlaneTamperedError);
+  });
 });

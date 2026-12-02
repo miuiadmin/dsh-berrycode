@@ -898,4 +898,37 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     expect(fs.existsSync(path.join(subPath, 'fake.ts'))).toBe(false);
     expect(fs.readFileSync(subLib, 'utf8')).toBe('export const SUB = "v1";\n');
   });
+
+  // W116: these two fail-closed guards were only exercised by cross-cutting
+  // evals, so a mutation survived the module suite. They are cheap to trigger
+  // directly and belong with the engine that implements them.
+  it('W116: fails closed when the security-ignored walk truncates on the pre-dispatch side only', async () => {
+    // The 32MB security-ignored CONTENT budget is enforced while building the
+    // pre-dispatch mirror, whereas the post-dispatch walk only counts files.
+    // One >32MB ignored `.env` therefore truncates the mirror but not the post
+    // walk: `mirror.ignoredTruncated || postTruncated` must still fail closed,
+    // and collapsing that guard to `&&` would let the run through.
+    const repo = initRepo({ '.gitignore': '.env\n' });
+    fs.writeFileSync(path.join(repo, '.env'), Buffer.alloc(33 * 1024 * 1024, 0x61));
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, []);
+    expect(snap.dirtyPaths).toContain('.env');
+    const res = await engine.reconcilePostDispatch({ repoRoot: repo, snapshot: snap, forbiddenGlobs: [], lockedPaths: [] });
+    expect(res.ok).toBe(false);
+    expect(res.violationCode).toBe('FIREWALL_BLOCKED');
+    expect(res.detail).toContain('security-ignored walk truncated');
+  });
+
+  it('W116: rejects a 41-hop symlink cycle as out-of-repo instead of trusting the resolved path', () => {
+    const repo = initRepo();
+    // hop0 -> hop1 -> ... -> hop40 -> hop0. Segment-by-segment resolution
+    // exhausts the 40-hop budget exactly on the 41st link; the syntactic
+    // resolved path is still inside the repo, so the `!loop` term is the only
+    // thing that keeps this from being accepted as an in-repo write.
+    for (let i = 0; i < 41; i += 1) fs.symlinkSync(`hop${(i + 1) % 41}`, path.join(repo, `hop${i}`));
+    const res = resolveSafePath(repo, 'hop0');
+    expect(path.basename(res.resolvedPath)).toBe('hop40');
+    expect(res.insideRepo).toBe(false);
+    expect(res.nestedSubmodule).toBe(false);
+  });
 });
