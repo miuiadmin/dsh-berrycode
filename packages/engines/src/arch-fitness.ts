@@ -1,9 +1,15 @@
-/** Opt-in 架构适应度校验器（.berrycode/arch-manifest.yaml，Layer 1，零外部依赖）。契约见 docs/ARCHITECTURE.md §4.4 (I4)：缺省静默，存在即校验 Layer 矩阵、Canonical Owner 与 Public API。 */
+/**
+ * 架构适应度校验器（Layer 1，零外部依赖）。契约见 docs/ARCHITECTURE.md §4.4 (I4) 与 V2-R10：
+ * - 无 `.berrycode/arch-manifest.yaml`：对 changedPaths 运行零配置内置检查（生产禁引测试、跨包相对越界、相对 import 环），
+ *   默认 `warn`，`strict` 升级为 `error`，`off` 关闭；
+ * - 有 manifest：校验 Layer 矩阵、Canonical Owner 与 Public API（一律 `error`）；manifest 格式错误（未知键/畸形行）同样报 `error`。
+ */
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { globMatches, type AnalyzerFinding } from '@berrycode/core';
 import { inspectGitHead, realInside as insideRoot, sanitizeChildEnv, toPosixPath as norm } from './git-workspace.js';
+import { findImportCycle } from './import-graph.js';
 
 export interface ArchLayerRule {
   readonly name: string;
@@ -39,7 +45,16 @@ interface YamlParseState {
   readonly layers: MutableLayer[];
   readonly canonicalOwners: Record<string, string>;
   readonly publicApi: Record<string, string[]>;
+  readonly errors: string[];
+  lineNo: number;
 }
+
+export interface ArchManifestParseResult {
+  readonly manifest: ArchManifest;
+  readonly errors: readonly string[];
+}
+
+const LAYER_FIELD_KEYS = new Set(['name', 'globs', 'forbid_imports', 'forbidImports']);
 
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'lib', '.git']);
 const SRC_RE = /\.[cm]?[jt]sx?$/i;
@@ -271,6 +286,27 @@ function applyLayerField(state: YamlParseState, l: MutableLayer, k: string, v: s
   }
 }
 
+const yamlError = (state: YamlParseState, msg: string): void => {
+  state.errors.push(`line ${state.lineNo}: ${msg}`);
+};
+
+function startListLayer(state: YamlParseState, item: string, ind: number): void {
+  const kv = splitKV(item);
+  if (!kv) {
+    yamlError(state, `layer list item must be a "key: value" mapping, got "${item}"`);
+    return;
+  }
+  state.cur = { name: '', globs: [], forbidImports: [] };
+  state.layers.push(state.cur);
+  state.layerInd = ind;
+  state.field = '';
+  if (!LAYER_FIELD_KEYS.has(kv[0])) {
+    yamlError(state, `unknown layer key "${kv[0]}" (allowed: name, globs, forbid_imports)`);
+    return;
+  }
+  applyLayerField(state, state.cur, kv[0], kv[1], ind + 2);
+}
+
 function parseLayerYamlLine(state: YamlParseState, t: string, ind: number): void {
   if (t.startsWith('- ')) {
     const item = t.slice(2).trim();
@@ -278,24 +314,23 @@ function parseLayerYamlLine(state: YamlParseState, t: string, ind: number): void
       (state.field === 'globs' ? state.cur.globs : state.cur.forbidImports).push(unquote(item));
       return;
     }
-    state.cur = { name: '', globs: [], forbidImports: [] };
-    state.layers.push(state.cur);
-    state.layerInd = ind;
-    state.field = '';
-    const kv = splitKV(item);
-    if (kv) applyLayerField(state, state.cur, kv[0], kv[1], ind + 2);
+    startListLayer(state, item, ind);
     return;
   }
   const kv = splitKV(t);
-  if (!kv) return;
-  if (state.cur && ind > state.layerInd && ['name', 'globs', 'forbid_imports', 'forbidImports'].includes(kv[0])) {
-    applyLayerField(state, state.cur, kv[0], kv[1], ind);
-  } else {
-    state.cur = { name: kv[0], globs: [], forbidImports: [] };
-    state.layers.push(state.cur);
-    state.layerInd = ind;
-    state.field = '';
+  if (!kv) {
+    yamlError(state, `malformed layers line "${t}"`);
+    return;
   }
+  if (state.cur && ind > state.layerInd) {
+    if (LAYER_FIELD_KEYS.has(kv[0])) applyLayerField(state, state.cur, kv[0], kv[1], ind);
+    else yamlError(state, `unknown layer key "${kv[0]}" (allowed: name, globs, forbid_imports)`);
+    return;
+  }
+  state.cur = { name: kv[0], globs: [], forbidImports: [] };
+  state.layers.push(state.cur);
+  state.layerInd = ind;
+  state.field = '';
 }
 
 function resolveManifestSection(k: string): YamlParseState['sec'] {
@@ -306,22 +341,46 @@ function resolveManifestSection(k: string): YamlParseState['sec'] {
 }
 
 function parsePublicYamlLine(state: YamlParseState, t: string): void {
-  if (t.startsWith('- ') && state.curApi) {
-    state.publicApi[state.curApi]?.push(unquote(t.slice(2)));
+  if (t.startsWith('- ')) {
+    if (state.curApi) state.publicApi[state.curApi]?.push(unquote(t.slice(2)));
+    else yamlError(state, `public_api list item "${t}" has no entry file key`);
     return;
   }
   const kv = splitKV(t);
-  if (kv?.[0]) {
-    state.curApi = kv[0];
-    state.publicApi[state.curApi] = kv[1] ? parseList(kv[1]) : [];
+  if (!kv?.[0]) {
+    yamlError(state, `malformed public_api line "${t}"`);
+    return;
   }
+  state.curApi = kv[0];
+  state.publicApi[state.curApi] = kv[1] ? parseList(kv[1]) : [];
+}
+
+function parseCanonicalYamlLine(state: YamlParseState, t: string): void {
+  const kv = splitKV(t);
+  if (kv?.[0] && kv[1]) state.canonicalOwners[kv[0]] = unquote(kv[1]);
+  else yamlError(state, `canonical_owners line must be "Symbol: owner/path", got "${t}"`);
+}
+
+function enterTopLevelSection(state: YamlParseState, t: string): void {
+  state.cur = null;
+  state.field = '';
+  state.curApi = '';
+  const kv = splitKV(t);
+  state.sec = resolveManifestSection(kv?.[0] ?? '');
+  if (!kv) yamlError(state, `malformed top-level line "${t}"`);
+  else if (!state.sec && kv[0] !== 'version') yamlError(state, `unknown top-level key "${kv[0]}" (allowed: layers, canonical_owners, public_api)`);
 }
 
 export function parseArchManifest(raw: string): ArchManifest {
+  return parseArchManifestStrict(raw).manifest;
+}
+
+/** Parses the manifest and reports unknown keys / malformed lines instead of silently dropping them. */
+export function parseArchManifestStrict(raw: string): ArchManifestParseResult {
   const src = raw.replace(/^\uFEFF/, '');
   const trimmed = src.trim();
-  if (!trimmed) return { layers: [], canonicalOwners: {}, publicApi: {} };
-  if (trimmed.startsWith('{')) return parseJsonArchManifest(trimmed);
+  if (!trimmed) return { manifest: { layers: [], canonicalOwners: {}, publicApi: {} }, errors: [] };
+  if (trimmed.startsWith('{')) return { manifest: parseJsonArchManifest(trimmed), errors: [] };
 
   const state: YamlParseState = {
     sec: '',
@@ -333,30 +392,23 @@ export function parseArchManifest(raw: string): ArchManifest {
     layers: [],
     canonicalOwners: {},
     publicApi: {},
+    errors: [],
+    lineNo: 0,
   };
 
   for (const line of src.split(/\r?\n/)) {
+    state.lineNo += 1;
     const clean = stripYaml(line);
     const t = clean.trim();
     if (!t) continue;
     const ind = clean.search(/\S/);
-    if (ind === 0) {
-      state.cur = null;
-      state.field = '';
-      state.curApi = '';
-      state.sec = resolveManifestSection(splitKV(t)?.[0] ?? '');
-      continue;
-    }
-    if (state.sec === 'layers') {
-      parseLayerYamlLine(state, t, ind);
-    } else if (state.sec === 'canonical') {
-      const kv = splitKV(t);
-      if (kv?.[0] && kv[1]) state.canonicalOwners[kv[0]] = unquote(kv[1]);
-    } else if (state.sec === 'public') {
-      parsePublicYamlLine(state, t);
-    }
+    if (ind === 0) enterTopLevelSection(state, t);
+    else if (state.sec === 'layers') parseLayerYamlLine(state, t, ind);
+    else if (state.sec === 'canonical') parseCanonicalYamlLine(state, t);
+    else if (state.sec === 'public') parsePublicYamlLine(state, t);
   }
-  return { layers: state.layers, canonicalOwners: state.canonicalOwners, publicApi: state.publicApi };
+  const manifest = { layers: state.layers, canonicalOwners: state.canonicalOwners, publicApi: state.publicApi };
+  return { manifest, errors: state.errors };
 }
 
 function collectFiles(root: string, dir: string, out: string[]): void {
@@ -557,6 +609,30 @@ function runZeroConfigArchChecks(
       }
     }
   }
+  findings.push(...findChangedImportCycles(realRoot, changedPaths, severity));
+  return findings;
+}
+
+/** Zero-config import-cycle check: bounded DFS from each changed production file; each cycle is reported once. */
+function findChangedImportCycles(
+  realRoot: string,
+  changedPaths: readonly string[],
+  severity: 'warn' | 'error',
+): AnalyzerFinding[] {
+  const findings: AnalyzerFinding[] = [];
+  const seen = new Set<string>();
+  for (const raw of changedPaths) {
+    const real = insideRoot(realRoot, isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw));
+    if (!real) continue;
+    const rel = norm(relative(realRoot, real));
+    if (!SRC_RE.test(rel) || TEST_SELF_PATH_RE.test(rel) || rel.split('/').some((seg) => SKIP_DIRS.has(seg))) continue;
+    const cycle = findImportCycle(realRoot, rel);
+    if (!cycle) continue;
+    const key = [...new Set(cycle)].sort().join('\0');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    findings.push({ analyzer: 'arch-builtin', severity, path: rel, message: `Import cycle: ${cycle.join(' -> ')}` });
+  }
   return findings;
 }
 
@@ -663,7 +739,9 @@ export function runArchFitnessCheck(
     return runZeroConfigArchChecks(realRoot, changedPaths, mode === 'strict' ? 'error' : 'warn');
   }
   if (!insideRoot(realRoot, manifestPath)) return [];
-  const manifest = parseArchManifest(readFileSync(manifestPath, 'utf8'));
+  const parsed = parseArchManifestStrict(readFileSync(manifestPath, 'utf8'));
+  const manifest = parsed.manifest;
+  const manifestRel = norm(relative(realRoot, realpathSync(manifestPath)));
   const compiledLayers: CompiledLayer[] = manifest.layers.map((l) => ({
     name: l.name,
     globs: l.globs.map(compileGlob),
@@ -682,6 +760,7 @@ export function runArchFitnessCheck(
   const add = (p: string, message: string, line?: number): void => {
     findings.push({ analyzer: 'arch-manifest', severity: 'error', path: p, ...(line !== undefined ? { line } : {}), message });
   };
+  for (const err of parsed.errors) add(manifestRel, `Malformed arch manifest: ${err}`);
   for (const relPath of targets) {
     checkTargetFileManifest(realRoot, relPath, compiledLayers, ownerMap, ownerRe, add);
   }

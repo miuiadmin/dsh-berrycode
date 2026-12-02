@@ -58,6 +58,8 @@ import {
   type ToolHostHooks,
 } from './plan-handlers.js';
 import { asStr, type BerrycodeRuntimeState, type BerrycodeServiceImpl } from './service.js';
+import { classifyOracleForRedReceipt } from './v2-enforcement.js';
+import { rerunDeferredWave0Oracles } from './v2-oracle-baseline.js';
 import {
   checkHostRedReceiptRequirement,
   evaluateHostRung4Coverage,
@@ -130,6 +132,8 @@ interface VerificationOutcome {
   readonly receipts: OracleExecutionReceipt[];
   readonly changedPaths: readonly string[];
   readonly isGitRepo: boolean;
+  /** Rung 4 degraded/advisory reason (V2-R13), surfaced in submit_unit and the verification event. */
+  readonly coverageDegradedReason?: string;
 }
 
 async function runPreOracleAnalyzers(
@@ -151,6 +155,7 @@ async function runPreOracleAnalyzers(
     explicitPaths,
     '',
     store,
+    cfg?.archFitnessMode,
   );
   const diffText = isGitRepo && cp.ok ? await buildHostGitDiff(binding.workspaceRoot) : '';
   const scopeDirty =
@@ -187,7 +192,7 @@ async function runPreOracleAnalyzers(
     return { isGitRepo, diffText, unitPaths, failure: makeFail('ORACLE_FAILED', detail) };
   }
   if ((hooks?.runAnalyzers ?? cfg?.runAnalyzers) !== false) {
-    const rep = await runNativeAnalyzers(binding.workspaceRoot, unitPaths);
+    const rep = await runNativeAnalyzers(binding.workspaceRoot, unitPaths, { archFitnessMode: cfg?.archFitnessMode });
     if (!rep.ok) {
       const detail = rep.findings.map((f) => `${f.analyzer}: ${f.message}`).join('; ');
       return { isGitRepo, diffText, unitPaths, failure: makeFail('ORACLE_FAILED', detail) };
@@ -308,8 +313,13 @@ function updateRedReceiptOnOracleFailure(
   if (failCode !== 'ORACLE_FAILED') return;
   const isSyntaxErr = SYNTAX_ERR_RE.test(receipt.summary);
   const isNewOracle =
-    ec.baseFiles === null ||
-    meta.lockedTestPaths.some((p) => !ec.baseFiles!.has(normalizePosixPath(p)));
+    classifyOracleForRedReceipt({
+      kind: o.kind,
+      wave: ec.unit.wave,
+      lockedTestPaths: meta.lockedTestPaths,
+      baseFiles: ec.baseFiles,
+      preRunWip: ec.preRunWip,
+    }) === 'new_behavioral';
   const recordRed = shouldRecordRedReceipt({
     oracleKind: o.kind,
     wave: ec.unit.wave,
@@ -586,23 +596,22 @@ async function runVerification(
     baseFiles,
     diffText: pre.diffText,
   });
-  if (!covRes.ok) {
-    return {
-      failCode: 'ORACLE_FAILED',
-      failCat: 'DETERMINISTIC_CODE_DEFECT',
-      failDetail: covRes.detail ?? 'Rung 4 diff coverage threshold not met',
-      receipts,
-      changedPaths: pre.unitPaths,
-      isGitRepo: pre.isGitRepo,
-    };
-  }
+  const degraded = covRes.degradedReason ? { coverageDegradedReason: covRes.degradedReason } : {};
+  logEv(
+    store,
+    run.runId,
+    'verification',
+    { phase: 'rung4_coverage', ok: covRes.ok, enforcement: covRes.enforcement, exempted: covRes.exempted, ...degraded },
+    unit.unitId,
+  );
   return {
-    failCode: null,
+    failCode: covRes.ok ? null : 'ORACLE_FAILED',
     failCat: 'DETERMINISTIC_CODE_DEFECT',
-    failDetail: '',
+    failDetail: covRes.ok ? '' : (covRes.detail ?? 'Rung 4 diff coverage threshold not met'),
     receipts,
     changedPaths: pre.unitPaths,
     isGitRepo: pre.isGitRepo,
+    ...degraded,
   };
 }
 
@@ -632,6 +641,14 @@ async function handleClaimUnitAction(
   store.updateRunFields(run.runId, { activeUnitId: unitId });
   store.upsertUnits(run.runId, [{ ...unit, status: 'in_progress' }]);
   logEv(store, run.runId, 'checkpoint', { action: 'claim_unit', unitId }, unitId);
+  await rerunDeferredWave0Oracles({
+    store,
+    runId: run.runId,
+    repoRoot: binding.workspaceRoot,
+    unit,
+    oracles: rc.oracles,
+    config: hooks?.config ?? hooks?.commandDeps?.()?.config,
+  });
   state.turnStopInterventions.delete(run.runId);
   const prewarm = hooks?.onUnitClaimed
     ? await hooks.onUnitClaimed(run.runId, unitId, binding.workspaceRoot, unit.allowedWriteGlobs)
@@ -764,6 +781,7 @@ async function handleSubmitUnitVerified(
     unitsDoneSinceAssess: nextCount,
     ...(sliceCloseoutRequired ? { sliceCloseoutRequired } : {}),
     ...(a2Verdict ? { periodicAssessVerdict: a2Verdict } : {}),
+    ...(ver.coverageDegradedReason ? { coverageDegradedReason: ver.coverageDegradedReason } : {}),
     receipts: ver.receipts,
   });
 }
@@ -1158,6 +1176,7 @@ async function handleAssessAction(
     if (refTr.ok) {
       applyTr(store, run.runId, refTr, { checkpoint, workflowId });
       nextState = refTr.to;
+      resetC5IfPositiveTransition(state, run.runId, refTr.event, undefined, post.run.workspaceTreeEpoch);
     }
   }
   logEv(store, run.runId, 'assessment', {
@@ -1192,7 +1211,8 @@ async function handleCloseAction(
   hooks?: ToolHostHooks,
 ): Promise<DshToolResult> {
   const { run, store, binding } = rc;
-  const { cp, dg, arch, ledgerOk } = await checkHostGuards(binding.workspaceRoot, [], '', store);
+  const archMode = (hooks?.config ?? hooks?.commandDeps?.()?.config)?.archFitnessMode;
+  const { cp, dg, arch, ledgerOk } = await checkHostGuards(binding.workspaceRoot, [], '', store, archMode);
   const tr = transitionRun(
     buildSnapshot(rc, state, mem, {
       invariantEvidence: {

@@ -216,8 +216,8 @@ export function checkHostRedReceiptRequirement(input: {
     preRunWip: input.preRunWip,
   });
   if (cls !== 'new_behavioral') return { ok: true };
+  // A `deferred:wave0_setup` marker (written at lock_plan, re-run at claim_unit) or a real red satisfies the gate.
   if (input.redReceiptSha !== null && input.redReceiptSha.length > 0) return { ok: true };
-  if (unitDependsOnWave0Setup(input.unit, input.allUnits)) return { ok: true };
   return {
     ok: false,
     reason: `Red Receipt required for new behavioral oracle ${input.oracle.oracleId} (observe failing red test or deferred:missing_symbol before passing green)`,

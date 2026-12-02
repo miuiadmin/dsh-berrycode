@@ -884,7 +884,7 @@ describe('Chaos & Fault-Injection E2E Scenarios', () => {
                 result: {
                   verdict: 'READY_FOR_100PCT_CLOSEOUT',
                   requirementAudit: [
-                    { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/engine.ts:2', gap: '' },
+                    { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/engine.ts:2', evidenceSymbol: 'compute', gap: '' },
                   ],
                 },
               };
@@ -1100,7 +1100,7 @@ describe('Chaos & Fault-Injection E2E Scenarios', () => {
         emitAttestedAgents(3, id);
         return {
           id,
-          agentsStarted: 3,
+          agentsStarted: 4,
           result: Promise.resolve({
             codebaseSummary: 'Invoice calculator module in src/calc.mjs',
             candidateRequirements: [{ reqId: 'REQ-1', statement: 'Compute invoice total with tax' }],
@@ -1171,7 +1171,7 @@ describe('Chaos & Fault-Injection E2E Scenarios', () => {
           result: Promise.resolve({
             verdict: 'READY_FOR_100PCT_CLOSEOUT',
             requirementAudit: [
-              { reqId: 'AMD-1', status: 'VERIFIED_100', evidenceRef: 'src/calc.mjs:1', gap: '' },
+              { reqId: 'AMD-1', status: 'VERIFIED_100', evidenceRef: 'src/calc.mjs:1', evidenceSymbol: 'invoiceTotal', gap: '' },
             ],
             evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
             architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },

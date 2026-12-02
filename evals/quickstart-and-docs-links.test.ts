@@ -245,17 +245,6 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
     expect(demoAllRefs).toEqual(diskDemos);
   });
   it('4. Strict Curia Check Across All Public Entry Docs: check-docs.mjs --strict passes with exit 0 and 告警 0 条', () => {
-    const publicCheck = spawnSync(
-      process.execPath,
-      ['evals/fixtures/check-docs.mjs', '--strict', 'README.md', 'README.en.md', 'examples/README.md'],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
-    );
-
-    expect(publicCheck.error).toBeUndefined();
-    expect(publicCheck.status, `check-docs.mjs failed:\nstdout:\n${publicCheck.stdout}\nstderr:\n${publicCheck.stderr}`).toBe(0);
-    expect(publicCheck.stdout).toContain('检查 3 篇');
-    expect(publicCheck.stdout).toContain('告警 0 条');
-
     const allDocsCheck = spawnSync(
       process.execPath,
       ['evals/fixtures/check-docs.mjs', '--strict', ...VERIFIED_DOCS],
@@ -264,7 +253,7 @@ describe('Developer Quickstart, Script References & Docs Link Integrity', () => 
 
     expect(allDocsCheck.error).toBeUndefined();
     expect(allDocsCheck.status, `check-docs.mjs on verified docs failed:\nstdout:\n${allDocsCheck.stdout}\nstderr:\n${allDocsCheck.stderr}`).toBe(0);
-    expect(allDocsCheck.stdout).toContain('检查 5 篇');
+    expect(allDocsCheck.stdout).toContain(`检查 ${VERIFIED_DOCS.length} 篇`);
     expect(allDocsCheck.stdout).toContain('告警 0 条');
   });
 

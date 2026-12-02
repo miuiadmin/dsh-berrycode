@@ -561,18 +561,23 @@ describe('Subagent Isolation, Human Steering vs /berry amend, and Subprocess/TOC
     expect(store).toBeDefined();
     const runId = store.getActiveRun(repoRoot)!.runId;
 
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-preflight-hier',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Core module with unit oracle tests/core.test.mjs.',
-        candidateRequirements: [
-          { id: 'REQ-1', kind: 'REQ', statement: 'Implement core computation in src/core.mjs', source: 'objective' },
-        ],
-        autoResolvedDecisions: [],
-        blockingQuestions: [],
-      }),
-    }));
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-subagentis566-reader-${i}`, toolName: 'read', payload: { callId: `pf-subagentis566-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-hier',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Core module with unit oracle tests/core.test.mjs.',
+          candidateRequirements: [
+            { id: 'REQ-1', kind: 'REQ', statement: 'Implement core computation in src/core.mjs', source: 'objective' },
+          ],
+          autoResolvedDecisions: [],
+          blockingQuestions: [],
+        }),
+      };
+    });
 
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, leadExec)).isError).toBe(false);
     expect(

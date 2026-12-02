@@ -32,6 +32,7 @@ export interface CoverageSummary {
   readonly coveredPaths: readonly string[];
   readonly lineRate: number | null;
   readonly fileCoverage?: Readonly<Record<string, FileCoverageEntry>>;
+  readonly degradedReason?: string;
 }
 
 interface V8Range {

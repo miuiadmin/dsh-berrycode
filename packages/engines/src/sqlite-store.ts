@@ -114,6 +114,7 @@ export class SqliteStateStore implements StateStorePort {
     now: () => number,
     readOnly = false,
     workspaceRoot?: string,
+    forensic = false,
   ) {
     this.#db = db;
     this.dbPath = dbPath;
@@ -122,7 +123,7 @@ export class SqliteStateStore implements StateStorePort {
     this.#readOnly = readOnly;
     this.#workspaces = new Set(workspaceRoot ? this.#expandWs(workspaceRoot) : []);
     this.#assertSchemaInventory();
-    this.#assertEventChainsOnOpen();
+    if (!(readOnly && forensic)) this.#assertEventChainsOnOpen();
     this.#sentinel = this.#captureSentinel();
   }
 
@@ -141,7 +142,7 @@ export class SqliteStateStore implements StateStorePort {
     const launch = (db: DatabaseSync, readOnly: boolean, setup: () => void): SqliteStateStore => {
       try {
         setup();
-        return new SqliteStateStore(db, file, pidAlive, clock, readOnly, options.workspaceRoot);
+        return new SqliteStateStore(db, file, pidAlive, clock, readOnly, options.workspaceRoot, options.forensic === true);
       } catch (err) {
         db.close();
         throw err;
@@ -217,8 +218,8 @@ export class SqliteStateStore implements StateStorePort {
     this.#ownerMeta.delete(runId);
   }
 
+  /** V2-R08: verification only reads, so it runs for read-only opens (CLI status/export) as well. */
   #assertEventChainsOnOpen(): void {
-    if (this.#readOnly) return;
     const rows = this.#db
       .prepare(
         "SELECT run_id FROM runs WHERE state != 'IDLE' " +
@@ -415,14 +416,29 @@ export class SqliteStateStore implements StateStorePort {
     };
   }
 
-  #hasValidRecoveryEvent(runId: string, expectedSessionId: string): boolean {
+  /**
+   * V2-R08: the newest recovery event must name the exact (sessionId, ownerPid, leaseExpiresAt) now in `runs`.
+   * Events written before `newLeaseExpiresAt` existed do not verify, so the sentinel fails closed for them.
+   */
+  #hasValidRecoveryEvent(
+    runId: string,
+    row: { readonly sessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number },
+  ): boolean {
     const lastRec = this.#db
       .prepare("SELECT payload_json FROM events WHERE run_id=? AND kind='recovery' ORDER BY seq DESC LIMIT 1")
       .get(runId) as { payload_json?: string } | undefined;
     if (!lastRec?.payload_json) return false;
     try {
-      const parsed = JSON.parse(lastRec.payload_json) as { newOwnerSessionId?: unknown };
-      return parsed.newOwnerSessionId === expectedSessionId;
+      const parsed = JSON.parse(lastRec.payload_json) as {
+        newOwnerSessionId?: unknown;
+        newOwnerPid?: unknown;
+        newLeaseExpiresAt?: unknown;
+      };
+      return (
+        parsed.newOwnerSessionId === row.sessionId &&
+        parsed.newOwnerPid === row.ownerPid &&
+        parsed.newLeaseExpiresAt === row.leaseExpiresAt
+      );
     } catch {
       return false;
     }
@@ -439,7 +455,12 @@ export class SqliteStateStore implements StateStorePort {
       const prev = this.#ownerMeta.get(runId);
       const leaseExpired = prev ? prev.leaseExpiresAt <= this.#now() : false;
       const pidDead = prev ? !this.#isPidAlive(prev.ownerPid) : false;
-      if ((leaseExpired || pidDead) && this.#hasValidRecoveryEvent(runId, String(row.owner_session_id))) {
+      const current = {
+        sessionId: String(row.owner_session_id),
+        ownerPid: Number(row.owner_pid),
+        leaseExpiresAt: Number(row.lease_expires_at),
+      };
+      if ((leaseExpired || pidDead) && this.#hasValidRecoveryEvent(runId, current)) {
         this.#clearOwner(runId);
         pruned = true;
       }
@@ -747,6 +768,7 @@ export class SqliteStateStore implements StateStorePort {
           prevLeaseExpiresAt: prevLease,
           newOwnerSessionId: sessionId,
           newOwnerPid: pid,
+          newLeaseExpiresAt: nextLease,
         });
         const prevEv = this.#db
           .prepare('SELECT event_hash FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 1')
@@ -1149,7 +1171,8 @@ export class SqliteStateStore implements StateStorePort {
   updateRunFields(runId: string, patch: RunFieldPatch): void {
     const entries = Object.entries(patch).filter(([k, v]) => v !== undefined && PATCH_KEYS.has(k));
     if (entries.length === 0) return;
-    this.runInShortTx(() => {
+    // Inside an open runInShortTx (e.g. pause transition) the patch joins that transaction instead of nesting.
+    const apply = (): void => {
       this.#touchLease(runId);
       const sets = entries.map(([k]) => `${toSnake(k)}=?`);
       const vals: SQLInputValue[] = entries.map(([, v]) => (typeof v === 'boolean' ? (v ? 1 : 0) : (v as SQLInputValue)));
@@ -1157,6 +1180,12 @@ export class SqliteStateStore implements StateStorePort {
       vals.push(this.#now(), runId);
       const res = this.#db.prepare(`UPDATE runs SET ${sets.join(',')} WHERE run_id=?`).run(...vals);
       if (Number(res.changes) === 0) throw new Error(`Run not found: ${runId}`);
-    });
+    };
+    if (this.#inTx) {
+      if (this.#readOnly) throw new ReadOnlyStoreWriteError(`run field patch on ${runId}`);
+      apply();
+      return;
+    }
+    this.runInShortTx(apply);
   }
 }

@@ -513,3 +513,64 @@ describe('buildSubagentPack', () => {
     }
   });
 });
+
+describe('multi-line signatures (M6)', () => {
+  it('joins TS, Python and Rust parameter lists that span several lines', () => {
+    const ts = [
+      'export async function createSession(',
+      '  userId: string, // owner',
+      '  ttlMs: number,',
+      '): Promise<Session> {',
+      '  return null as never;',
+      '}',
+      'export function after(x: number): number { return x; }',
+    ].join('\n');
+    expect(extractPublicExports(ts)).toEqual([
+      'export async function createSession(userId: string, ttlMs: number): Promise<Session>',
+      'export function after(x: number): number',
+    ]);
+    const rs = [
+      'pub fn verify_token(',
+      '    token: &str,',
+      '    now: u64,',
+      ') -> bool {',
+      '    !token.is_empty()',
+      '}',
+      'pub struct Claims {',
+    ].join('\n');
+    expect(extractPublicExports(rs)).toEqual(['pub fn verify_token(token: &str, now: u64)', 'pub struct Claims']);
+    const py = ['def compute_score(', '    items: list[str],', '    weight: float = 1.0,', ') -> float:', '    return 1.0'].join('\n');
+    expect(extractPublicExports(py)).toEqual(['def compute_score(items: list[str], weight: float = 1.0) -> float']);
+  });
+});
+
+describe('compileSliceReuseCatalog import-distance ordering (M6)', () => {
+  it('ranks primitives by relative-import distance from touched files ahead of alphabetical/directory order', () => {
+    const repo = makeTempDir('berry-prewarm-imports-');
+    const store = openTempStore(makeTempDir('berry-prewarm-imports-db-'));
+    const engine = new ContextPrewarmerEngine({ store, workspaceRoot: repo });
+    writeFile(repo, 'src/feature/handler.ts', "import { midStep } from '../core/mid.js';\nexport function handle(): void { midStep(); }\n");
+    writeFile(repo, 'src/core/mid.ts', "import { zetaLeaf } from '../zz/leaf';\nexport function midStep(): void { zetaLeaf(); }\n");
+    writeFile(repo, 'src/zz/leaf.ts', 'export function zetaLeaf(): void {}\n');
+    writeFile(repo, 'src/aa/unrelated.ts', 'export function alphaUnrelated(): void {}\n');
+    writeFile(repo, 'src/feature/sibling.ts', 'export function siblingHelper(): void {}\n');
+    writeFile(repo, 'src/app.ts', "import { handle } from './feature/handler';\nexport function bootApp(): void { handle(); }\n");
+    engine.recordGreenExports(repo, [
+      'src/zz/leaf.ts',
+      'src/aa/unrelated.ts',
+      'src/core/mid.ts',
+      'src/feature/sibling.ts',
+      'src/app.ts',
+    ]);
+
+    const order = engine
+      .compileSliceReuseCatalog('run-1', ['src/feature/handler.ts'])
+      .split('\n')
+      .map((l) => l.split(':')[0]);
+    // distance 1: mid (dependency) and app (dependent); distance 2: leaf; then unreachable by directory affinity
+    expect(order).toEqual(['src/app.ts', 'src/core/mid.ts', 'src/zz/leaf.ts', 'src/feature/sibling.ts', 'src/aa/unrelated.ts']);
+    expect(Buffer.byteLength(engine.compileSliceReuseCatalog('run-1', ['src/feature/handler.ts']), 'utf8')).toBeLessThanOrEqual(
+      REUSE_CATALOG_MAX_BYTES,
+    );
+  });
+});

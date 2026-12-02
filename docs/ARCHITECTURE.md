@@ -22,7 +22,7 @@ Version: 2.0.0
 4. **先稳串行，并发外置**：核心单工作树串行主路径砍掉极脆的裁判 Worktree 与并发槽位池，专注 100% 精确验证与极速推进；微变异校验与多槽并发外置为两大可选扩展包（`dsh-berrycode-mutator`、`dsh-berrycode-parallel`；v2.0 已退场无 UI 占位的 `cockpit` 壳）。
 5. **正向无摩擦 DX，绝不绑架人类**：绝不篡改仓库 `.git/hooks/pre-commit` 或 `.gitignore`；Run 期间人类普通插话默认走轻量 `steering` 热生效；`arch-manifest.yaml` 与 `.berrycode/specs/` 缺省零配置静默。
 
-**v1.2.0 Curia 机制冻结五道闸门（后续演进铁律）**：① 硬预算红线（5 态、6+1 表、≤3 工具、≤4 Skill、≤7,500 LOC）只减不破；② 实证触发律（只在真实漏检或流程税过高时动机制，拒绝「还能更好」式加码）；③ 以简代脆置换律（新增机制须先清理被替代旧机制）；④ 物理确定性优先律（凡能用运行时/静态确定性验证的绝不靠堆 Prompt）；⑤ 一事实一归属 + 消融门禁（No Positive Delta, No Ship）。
+**v1.2.0 Curia 机制冻结五道闸门（后续演进铁律）**：① 硬预算红线（5 态、6+1 表、≤3 工具、≤4 Skill、≤7,500 LOC；v2.0.0 起行数红线由 §8.1 四维代码健康门禁取代）只减不破；② 实证触发律（只在真实漏检或流程税过高时动机制，拒绝「还能更好」式加码）；③ 以简代脆置换律（新增机制须先清理被替代旧机制）；④ 物理确定性优先律（凡能用运行时/静态确定性验证的绝不靠堆 Prompt）；⑤ 一事实一归属 + 消融门禁（No Positive Delta, No Ship）。
 
 ### 1.2 博览众长 × 人无我有 × 人有我强总览矩阵
 
@@ -48,13 +48,13 @@ Version: 2.0.0
   - **D-22（宿主直调 `workflowEngine.start()`）**：彻底封死模型自传 3 行傀儡脚本绕过 UltraCode 门禁；`berry_step(assess)` 与 `berry_plan(preflight)` 宿主内直调原生 `workflowEngine.start()` 同步拿回执，砍掉后台 `job_output`/正则剥壳双通道；合并 Cross-Exam，A1/A5/A6 走同步 LLM、A2/A3/A4 默认走 `<50ms` 0-Token 确定性门。
   - **D-23（DSH 0.2.2-rc.5 API 精准校准）**：Preset 工具按 `agent` 动态调用 `ctx.tools.get(name, agent)`；技能挂载改用 `skillCtx.plugin(skillFilesystem, ...)`（无 `applyFilesystemProvider`）；单一全局 `session/event` 采四互斥桶与 `job/settled`；复用原生 `dsh-token-meter` 与 `llm.listModels(provider)`；自包含打包收口于 `packages/dsh-host/`；`amend` 改人类独占内存令牌。
   - **D-24（大仓战力升维）**：新增 3 桶 Flaky 鉴伪、`context-prewarmer` + L1 冻结 Living Reuse Catalog、`model-router` 风险分级路由、`flight-exporter` 仓外战报与一键 `--curia` 导出、敏感凭据并入 R1、12 腿 `selftest`。
-  - **D-25（去重瘦身）**：外置侧栏抽屉与 `/api/berrycode.v1` 至可选 `dsh-berrycode-cockpit`，核心前端仅留 `conversation.input.dock`（≤ 250 LOC）；翻 `plans/ultracode/design.md` 为 `superseded` 归并协议至 `ULTRACODE_SPEC.md`、代码实现至 `dsh-host/design.md`；初版核心设计预算净收拢至 **≤ 7,200 LOC**（硬红线 ≤ 7,500 LOC，实测见 §8.1 现场计数）。
+  - **D-25（去重瘦身）**：外置侧栏抽屉与 `/api/berrycode.v1` 至可选 `dsh-berrycode-cockpit`（v2.0.0 已退场），核心前端仅留 `conversation.input.dock`（≤ 250 LOC）；翻 `plans/ultracode/design.md` 为 `superseded` 归并协议至 `ULTRACODE_SPEC.md`、代码实现至 `dsh-host/design.md`；初版核心设计预算净收拢至 **≤ 7,200 LOC**（硬红线 ≤ 7,500 LOC，实测见 §8.1 现场计数）。
 
 ---
 
 ## 三、优雅微内核与四层严格解耦架构
 
-### 3.1 四层六边形微内核拓扑（核心生产源码硬红线 ≤ 7,500 LOC，实测见 §8.1 现场计数）
+### 3.1 四层六边形微内核拓扑（核心生产源码受 §8.1 四维代码健康门禁约束）
 
 ```text
 ┌───────────────────────────────────────────────────────────────────────────────────────┐
@@ -501,7 +501,8 @@ dsh-berrycode/
 ├── LICENSE                             # MIT 开源许可证
 ├── package.json                        # pnpm workspaces
 ├── tsconfig.base.json
-├── .github/workflows/ci.yml            # CI 门禁流水线（check-docs / typecheck / build / fast（含 ablation）与 heavy-a、heavy-b 三个 job 并行 / selftest）
+├── .github/workflows/ci.yml            # CI 门禁流水线（check-docs / typecheck / build / fast（含 ablation、AST 依赖边界与 bundled CLI selftest）与 heavy-a、heavy-b 三个 job 并行；PR 新提交自动取消同 PR 旧跑）
+├── .github/workflows/release.yml       # 发版门禁：优先按 SHA 复用该提交的 CI 全绿结果，查不到才以 workflow_call 调 ci.yml 兜底重跑同一套门禁
 ├── docs/                               # Curia 现行标准根
 │   ├── ARCHITECTURE.md                 # 本架构白皮书（Type: standard, v2.0.0）
 │   └── ULTRACODE_SPEC.md               # UltraCode 协议唯一标准（Type: standard, v2.0.0）
@@ -519,17 +520,17 @@ dsh-berrycode/
 │   ├── client/                         # 【Layer 3a】纯浏览器极简前端 (设计预算 ≤ 250 LOC, 仅 Dock 胶囊, 编入 dsh-host/lib/client.js)
 │   └── cli/                            # 【Layer 3b】opt-in CLI (设计预算 ≤ 450 LOC, scripts/build.mjs esbuild 打包, check/status/debt/rollback/selftest/export/migrate/auth-token)
 ├── extensions/                         # 两大独立可选扩展示范（dsh-berrycode-mutator / parallel，独立计账；v2.0 已退场 cockpit）
-└── evals/                              # 消融基准与依赖方向/金丝雀 CI 门禁（不计入核心 ≤ 7,500 LOC 红线）
+└── evals/                              # 消融基准与依赖方向/金丝雀 CI 门禁（不受核心代码健康门禁约束）
 ```
 
-### 8.2 四阶段零倒挂路线图（设计预算 `1,900 + 3,550 + 1,300 + 450 = 7,200 LOC`，严守 `≤ 7,500 LOC` 硬红线；实际落盘见 §8.1 现场计数）
+### 8.2 四阶段零倒挂路线图（v1.x 历史记录：设计预算 `1,900 + 3,550 + 1,300 + 450 = 7,200 LOC`、当时 `≤ 7,500 LOC` 红线；v2.0.0 起改由 §8.1 代码健康门禁约束，M4–M7 见 2.0 实施计划）
 
 | 阶段 | 核心源码预算 | 核心交付物 | 硬性验收门禁 |
 | --- | ---: | --- | --- |
 | **M0：纯内核与契约骨架** | ~1,900 LOC | Monorepo 脚手架 + `@berrycode/core`（5 态 14 边 FSM、覆盖图、`verifyAssessmentTruth`、`event_hash`、`model-router`、R1–R4、3 桶 Flaky 分诊、Ports）+ CI 依赖方向 AST 门禁 | 100% 离线单测覆盖全部 14 边与异常分支；Layer 0 严格 0 Node I/O / 0 `@deepseek-ai/*` |
 | **M1：最小闭环引擎 + DSH MVP（T0–T2）** | ~3,550 LOC<br>(M1a 2,400 + M1b 1,150) | `engines` 底座（仓外 SQLite + RAM 哨兵 + 迁移器、O(dirty) 对账 + `execHardenedGit`、传递测试闭包原地验证 + 机器报告 0 用例必红 + V8/LCOV + Flaky 2 探针、扩展 `diff-guard`、`native-analyzers`、`selftest` 12 腿）+ `dsh-host` MVP（自包含打包、Preset 动态探测、`skillCtx.plugin`、2 工具锁存、`tools/execute` 无条件对账、PTY/MCP 管控、`tokenMeter`、HMR） | 本机 DSH `0.2.2-rc.5` 隔离 Profile 实测：T0/T1 严格 0 B / P99 < 1.0ms；实拦仓外 DB 篡改、`bash` 抛错逃逸、硬链接穿透、0 用例假绿与 `update_goal(complete)` 绕过；12 腿 `selftest` 全绿 |
 | **M2：UltraCode T3 引擎 + 极简 Dock** | ~1,300 LOC<br>(engines 550 + host 500 + client 250) | `forensics`（无损崩溃恢复 + 脱敏 `RecoveryBriefing`）+ `context-prewarmer`（L1 Living Reuse Catalog + 子代理预热包）+ `flight-exporter`（仓外战报 + `--curia`）+ `workflow-templates` & `workflow-assess-gate`（宿主直调 `workflowEngine.start()` + 四重物理证明 + 检查点分层 + 跨轮熔断）+ `goal-subagent`（动态模型路由）+ `packages/client` 单行 Dock | 实测 `/berry ultracode` 跑通预研 → 一次性澄清 → 15+ 原子任务 → 分层评估；实拦空壳评估、模型自调 `amend` 与未评估关单；模拟 `SIGKILL` / `compaction` / `/berry amend` 在 **< 10s** 内无损续跑 |
-| **M3：CLI、消融基准与可选扩展** | ~450 LOC | `packages/cli` + `/berry ablate` + 10–20 跨仓评测基准 + 独立可选扩展包示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`、`dsh-berrycode-parallel`，独立计账不占核心 ≤ 7,500 LOC 红线） | 通过 4 条发版红线：T0/T1 0 Token（`berry_plan` 自举入口不计）、T2/T3 总 Token 增幅 ≤ +10%、安全 100%、假阳性 < 2%、启动 < 3s |
+| **M3：CLI、消融基准与可选扩展** | ~450 LOC | `packages/cli` + `/berry ablate` + 10–20 跨仓评测基准 + 独立可选扩展包示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`（v2.0.0 已退场）、`dsh-berrycode-parallel`，独立计账） | 通过 4 条发版红线：T0/T1 0 Token（`berry_plan` 自举入口不计）、T2/T3 总 Token 增幅 ≤ +10%、安全 100%、假阳性 < 2%、启动 < 3s |
 
 ### 8.3 测试分层：`fast` / `heavy`（CI 再拆 `heavy-a` / `heavy-b`）/ `all`（并集恒等于全量，CI 三路并行）
 
@@ -544,6 +545,6 @@ dsh-berrycode/
 
 `BERRY_TEST_TIER` 的合法值是 `fast`、`heavy`、`heavy-a`、`heavy-b`、`all`（未设置等同 `all`）；未知值直接报错，不会静默跑零个文件。
 
-**平衡原则**：正确性与安全不变量放在 fast 层，让坏构建或安全回归在内循环就被抓住；昂贵的真实尺度证明放在 heavy 层，让它们服务发版而不拖慢每次编辑。CI 是**三个无条件并行 job**：`fast`（内循环门禁，并额外执行消融套件）、`heavy-a`、`heavy-b`；任何一条失败本次 CI 即失败，墙钟取决于最慢的一条腿而非三路之和。两个重层分片由 `heavyShard()` 返回**静态 LPT 分配表**（数据而非派生：CI 必须确定性，守卫按声明成本重算 LPT 并与该表逐项比对），`heavy` 本身仍是完整重层，所以本地与脚本用 `pnpm run test:heavy` 的行为不变。`pnpm run verify` 固定走 `test:all`，不会因默认命令变快而丢掉 heavy 证明。
+**平衡原则**：正确性与安全不变量放在 fast 层，让坏构建或安全回归在内循环就被抓住；昂贵的真实尺度证明放在 heavy 层，让它们服务发版而不拖慢每次编辑。CI 是**三个无条件并行 job**：`fast`（内循环门禁，其 vitest 套件内已含 AST 依赖边界与 bundled CLI selftest，并额外执行消融套件）、`heavy-a`、`heavy-b`；任何一条失败本次 CI 即失败，墙钟取决于最慢的一条腿而非三路之和。同一 PR 的新提交会自动取消旧跑（`concurrency` 只按 PR 分组、`push`/`release` 不受影响），不让过时提交继续占用 runner。发版只做**一次**查证：`release.yml` 先按 `$GITHUB_SHA` 复用该提交已全绿的 CI 运行（`gh run watch`），仅在查不到时才以 `workflow_call` 调用同一份 `ci.yml` 兜底——发版验证与主 CI 永远是同一套门禁，不再维护两份步骤副本。两个重层分片由 `heavyShard()` 返回**静态 LPT 分配表**（数据而非派生：CI 必须确定性，守卫按声明成本重算 LPT 并与该表逐项比对），`heavy` 本身仍是完整重层，所以本地与脚本用 `pnpm run test:heavy` 的行为不变。`pnpm run verify` 固定走 `test:all`，不会因默认命令变快而丢掉 heavy 证明。
 
 > ⚠️ **语义变更**：裸 `pnpm test` 自本条起只跑 fast 层，**不再等同于全量**。需要全量覆盖的脚本与发版检查必须显式使用 `pnpm run test:all`；CI 则以 `fast` + `heavy-a` + `heavy-b` 三个并行 job 覆盖同一全集，不依赖裸 `pnpm test`。显式导出的 `BERRY_TEST_TIER` 始终优先于脚本默认值。消融套件是第三维，在任意层下都需 `BERRY_INCLUDE_ABLATION=1` 才纳入（CI 的 `fast` job 通过 `pnpm run test:ablation` 单独执行）。

@@ -16,7 +16,10 @@ export interface V2CliDeps {
   readonly loadActiveOwnerPids: (
     cwd: string,
     dshHome?: string,
-  ) => Promise<{ readonly status: 'ok'; readonly pids: ReadonlySet<number> } | { readonly status: 'tampered'; readonly detail: string }>;
+  ) => Promise<
+    | { readonly status: 'ok'; readonly pids: ReadonlySet<number> }
+    | { readonly status: 'tampered'; readonly detail: string }
+  >;
 }
 
 export interface V2CliResult {
@@ -65,9 +68,16 @@ function parseAuthTokenFlags(
   return { ok: true, ...(note ? { note } : {}), ...(noteId ? { noteId } : {}) };
 }
 
-export async function runCmdMigrate(deps: Pick<V2CliDeps, 'cwd' | 'dshHome' | 'resolveGitInfo'>): Promise<V2CliResult> {
+export type MigrateErrorMapper = (
+  err: unknown,
+) => { readonly status: string; readonly detail?: string };
+
+export async function runCmdMigrate(
+  deps: Pick<V2CliDeps, 'cwd' | 'dshHome' | 'resolveGitInfo'> & { readonly mapStoreError?: MigrateErrorMapper },
+): Promise<V2CliResult> {
+  let sqlite: typeof import('node:sqlite');
   try {
-    await import('node:sqlite');
+    sqlite = await import('node:sqlite');
   } catch {
     return fail('Migrate requires node:sqlite support');
   }
@@ -75,12 +85,54 @@ export async function runCmdMigrate(deps: Pick<V2CliDeps, 'cwd' | 'dshHome' | 'r
   const { gitCommonDir } = await deps.resolveGitInfo(deps.cwd);
   const { dbPath } = engines.resolveExternalDbPath(gitCommonDir, deps.dshHome);
   if (!existsSync(dbPath)) return ok(`No BerryCode state DB found for workspace: ${deps.cwd}`);
-  const store = engines.SqliteStateStore.open({ dbPath });
   try {
-    return ok(`Migrated BerryCode state DB to v${engines.CODE_SCHEMA_VERSION}: ${dbPath}`);
-  } finally {
-    store.close();
+    const db = new sqlite.DatabaseSync(dbPath);
+    let report: ReturnType<typeof engines.runSqliteMigrations>;
+    try {
+      report = engines.runSqliteMigrations(db, { dbPath });
+    } finally {
+      db.close();
+    }
+    // Full open re-checks schema inventory, sentinel and event hash chains after migrating.
+    engines.SqliteStateStore.open({ dbPath }).close();
+    if (report.appliedVersions.length === 0 && report.fromVersion === report.toVersion) {
+      return ok(`BerryCode state DB already at v${report.toVersion}; nothing to migrate: ${dbPath}`);
+    }
+    const backup = report.backupPath ? `\nbackup: ${report.backupPath}` : '';
+    return ok(`Migrated BerryCode state DB v${report.fromVersion} -> v${report.toVersion}: ${dbPath}${backup}`);
+  } catch (err) {
+    const mapped = deps.mapStoreError?.(err);
+    const detail = mapped?.detail ?? (err instanceof Error ? err.message : String(err));
+    return fail(mapped?.status === 'tampered' ? `CONTROL_PLANE_TAMPERED: ${detail}` : detail);
   }
+}
+
+/**
+ * V2-R14 / item 16: a tampered store is refused by the sentinel, but its recorded owner pids are still read raw
+ * (read-only, lazy node:sqlite) so the ppid-chain owner check is never skipped. Unreadable -> empty set.
+ */
+async function readRawOwnerPids(deps: V2CliDeps): Promise<Set<number>> {
+  const pids = new Set<number>();
+  try {
+    const sqlite = await import('node:sqlite');
+    const engines = await import('@berrycode/engines');
+    const { gitCommonDir } = await deps.resolveGitInfo(deps.cwd);
+    const { dbPath } = engines.resolveExternalDbPath(gitCommonDir, deps.dshHome);
+    if (!existsSync(dbPath)) return pids;
+    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT owner_pid FROM runs WHERE state != 'IDLE'").all() as { owner_pid?: unknown }[];
+      for (const r of rows) {
+        const pid = Number(r.owner_pid);
+        if (Number.isSafeInteger(pid) && pid > 1) pids.add(pid);
+      }
+    } finally {
+      db.close();
+    }
+  } catch {
+    /* unreadable store: TTY + ppid=1 checks still apply */
+  }
+  return pids;
 }
 
 export async function runCmdAuthToken(args: readonly string[], deps: V2CliDeps): Promise<V2CliResult> {
@@ -100,7 +152,7 @@ export async function runCmdAuthToken(args: readonly string[], deps: V2CliDeps):
   const callerCheck = authMod.assertHumanCliCaller({
     isTty: deps.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
     ppidChain: deps.ppidChain ?? collectPpidChain(),
-    activeOwnerPids: pidsRes.status === 'ok' ? pidsRes.pids : new Set<number>(),
+    activeOwnerPids: pidsRes.status === 'ok' ? pidsRes.pids : await readRawOwnerPids(deps),
   });
   if (!callerCheck.ok) return fail(callerCheck.reason);
   const { gitCommonDir } = await deps.resolveGitInfo(deps.cwd);

@@ -571,9 +571,9 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
           }
           return {
             id: 'wf-headless-preflight-1',
-            agentsStarted: 3,
+            agentsStarted: 4,
             result: Promise.resolve({
-              agentsStarted: 3,
+              agentsStarted: 4,
               stopReason: 'completed',
               structured: {
                 codebaseSummary: 'ESM Node project with tests/ledger.test.mjs using node:test',
@@ -801,10 +801,10 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
             structured: {
               verdict: 'READY_FOR_100PCT_CLOSEOUT',
               requirementAudit: [
-                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', gap: '' },
-                { reqId: 'EDGE-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:7', gap: '' },
-                { reqId: 'CLAR-2', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:16', gap: '' },
+                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', evidenceSymbol: 'computeInvoiceTotals', gap: '' },
+                { reqId: 'EDGE-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', evidenceSymbol: 'subtotalCents', gap: '' },
+                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:7', evidenceSymbol: 'subtotalCents', gap: '' },
+                { reqId: 'CLAR-2', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:16', evidenceSymbol: 'formatLedgerLine', gap: '' },
               ],
               evidenceAudit: {
                 allOraclesProvenAndFresh: true,
@@ -1253,7 +1253,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
         expect(res.signal, `${label} terminated by signal`).toBeNull();
         expect(combined, `${label} hit SQLITE_BUSY`).not.toMatch(/SQLITE_BUSY|database is locked/i);
         expect(combined, `${label} hit SQLITE_CORRUPT`).not.toMatch(/SQLITE_CORRUPT|database disk image is malformed/i);
-        expect(combined, `${label} hit broken hash chain`).not.toMatch(/broken event chain/i);
+        expect(combined, `${label} hit broken hash chain`).not.toMatch(/broken event chain|event hash chain tamper/i);
         expect(res.exitCode, `${label} failed:\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`).toBe(0);
 
         if (res.args[0] === 'status') {

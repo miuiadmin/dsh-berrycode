@@ -1313,7 +1313,7 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
       }
       return {
         id: 'wf-preflight-adv8',
-        agentsStarted: 3,
+        agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: 'Two slices plus global nongoal guard.',
           candidateRequirements: [
@@ -1422,7 +1422,7 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
         result: Promise.resolve({
           completionPct: 100,
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
-          requirementAudit: [{ reqId: 'REQ-S1', status: 'VERIFIED_100', evidenceRef: 'src/slice1.mjs:1', gap: '' }],
+          requirementAudit: [{ reqId: 'REQ-S1', status: 'VERIFIED_100', evidenceRef: 'src/slice1.mjs:1', evidenceSymbol: 'function s1()', gap: '' }],
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
           planMandatedDefects: [],
@@ -1493,7 +1493,7 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
         result: Promise.resolve({
           completionPct: 100,
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
-          requirementAudit: [{ reqId: 'REQ-S1', status: 'VERIFIED_100', evidenceRef: 'src/slice1.mjs:1', gap: '' }],
+          requirementAudit: [{ reqId: 'REQ-S1', status: 'VERIFIED_100', evidenceRef: 'src/slice1.mjs:1', evidenceSymbol: 'function s1()', gap: '' }],
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
           planMandatedDefects: [],
@@ -1611,7 +1611,7 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
       }
       return {
         id: 'wf-preflight-headless-adv10',
-        agentsStarted: 3,
+        agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: 'Formatter module.',
           candidateRequirements: [{ reqId: 'REQ-FMT', statement: 'Format values consistently' }],

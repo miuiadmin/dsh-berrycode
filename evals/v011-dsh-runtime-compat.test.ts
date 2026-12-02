@@ -627,7 +627,9 @@ describe('Suite 3: Real DSH 0.2.2-rc.5 Hook & Event Payload Compatibility (Built
         workflowInvocationCount += 1;
         const wfId = `wf-rc5-${workflowInvocationCount}`;
         const parentId = typeof parent?.id === 'string' ? parent.id : 'parent-rc5';
-        const auditorCount = meta.name.includes('preflight') ? 3 : 2;
+        // Preflight: 3 read-only discovery roles + preflight-synthesizer (requiresReadEvidence: false, no reads)
+        const isPreflight = meta.name.includes('preflight');
+        const auditorCount = isPreflight ? 4 : 2;
 
         // Emit REAL DSH 0.2.2-rc.5 wrapped `{ agent }` events with ONLY nested `session: { id }`
         for (let i = 1; i <= auditorCount; i += 1) {
@@ -637,6 +639,7 @@ describe('Suite 3: Real DSH 0.2.2-rc.5 Hook & Event Payload Compatibility (Built
             session: { id: `${wfId}-auditor-sess-${i}`, header: { cwd: repoDir } },
           };
           await emit('agent/created', { agent: childAgent });
+          if (isPreflight && i === 4) continue;
           await emit('session/event', {
             type: 'tool/completed',
             agentId: childAgent.id,
@@ -964,8 +967,8 @@ describe('Suite 3: Real DSH 0.2.2-rc.5 Hook & Event Payload Compatibility (Built
       { runId: binding!.runId, workspaceRoot: repoDir, agent: rootAgent },
     );
     expect(preflightRes.ok).toBe(true);
-    expect(preflightRes.agentsStarted).toBe(3);
-    for (let i = 1; i <= 3; i += 1) {
+    expect(preflightRes.agentsStarted).toBe(4);
+    for (let i = 1; i <= 4; i += 1) {
       const aid = `${preflightRes.workflowId}-auditor-${i}`;
       const asid = `${preflightRes.workflowId}-auditor-sess-${i}`;
       expect(retained.childPolicies.get(aid)).toBe('readonly');

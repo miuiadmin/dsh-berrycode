@@ -218,6 +218,10 @@ async function importBuiltClient(_tag: string): Promise<BundledClientModule> {
   return loaded!.factory(() => { throw new Error('unexpected external require'); });
 }
 
+
+/** Mock DSH llm provider of a listed model (real DSH: listProviders() then listModels(provider)). */
+const mockProviderOf = (m: string | { readonly provider?: string }): string => (typeof m === 'string' ? 'mock' : (m.provider ?? 'mock'));
+
 function gitSync(cwd: string, args: readonly string[]): string {
   return execFileSync('git', [...args], {
     cwd,
@@ -370,7 +374,8 @@ function createLiveCordisHost(opts: { readonly llmModels?: readonly (string | { 
     ...(currentModels !== null
       ? {
           llm: {
-            listModels: async () => currentModels ?? [],
+            listProviders: async () => [...new Set((currentModels ?? []).map(mockProviderOf))],
+            listModels: async (p?: string) => (currentModels ?? []).filter((m) => mockProviderOf(m) === p),
           },
         }
       : {}),
@@ -449,7 +454,10 @@ function createLiveCordisHost(opts: { readonly llmModels?: readonly (string | { 
         delete services.llm;
         delete ctx.llm;
       } else {
-        const llmSvc = { listModels: async () => currentModels ?? [] };
+        const llmSvc = {
+          listProviders: async () => [...new Set((currentModels ?? []).map(mockProviderOf))],
+          listModels: async (p?: string) => (currentModels ?? []).filter((m) => mockProviderOf(m) === p),
+        };
         services.llm = llmSvc;
         ctx.llm = llmSvc;
       }
@@ -1068,7 +1076,7 @@ describe('Suite 3: maxRemediationRounds Override (1 vs 3) via Built lib/index.js
         }
         return {
           id: `wf-pf-${tag}`,
-          agentsStarted: 3,
+          agentsStarted: 4,
           result: Promise.resolve({
             codebaseSummary: 'Fixture repo',
             candidateRequirements: [],
@@ -1456,6 +1464,8 @@ describe('Suite 5: economyMechanical: true vs false + Single-Family Degradation 
     expect(ecoOn.route.role).toBe('implementer_eco');
     expect(ecoOn.route.preferOrthogonalFamily).toBe(false);
     expect(host.subagentActivations.at(-1)?.agentOptions).toEqual({
+      provider: 'mock',
+      model: 'claude-opus-4-6',
       selection: 'fast',
       preferOrthogonalFamily: false,
     });
@@ -1479,6 +1489,8 @@ describe('Suite 5: economyMechanical: true vs false + Single-Family Degradation 
     expect(ecoOff.route.role).toBe('implementer_std');
     expect(ecoOff.route.preferOrthogonalFamily).toBe(false);
     expect(host.subagentActivations.at(-1)?.agentOptions).toEqual({
+      provider: 'mock',
+      model: 'claude-opus-4-6',
       selection: 'standard',
       preferOrthogonalFamily: false,
     });
@@ -1502,6 +1514,8 @@ describe('Suite 5: economyMechanical: true vs false + Single-Family Degradation 
     expect(highRisk.route.role).toBe('implementer_high');
     expect(highRisk.route.preferOrthogonalFamily).toBe(false);
     expect(host.subagentActivations.at(-1)?.agentOptions).toEqual({
+      provider: 'mock',
+      model: 'claude-opus-4-6',
       selection: 'frontier',
       preferOrthogonalFamily: false,
     });
@@ -1525,6 +1539,8 @@ describe('Suite 5: economyMechanical: true vs false + Single-Family Degradation 
     expect(r2Fire.route.role).toBe('implementer_high');
     expect(r2Fire.route.preferOrthogonalFamily).toBe(true);
     expect(host.subagentActivations.at(-1)?.agentOptions).toEqual({
+      provider: 'mock',
+      model: 'claude-opus-4-6',
       selection: 'frontier',
       preferOrthogonalFamily: true,
     });

@@ -33,6 +33,7 @@ import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  createFastImportStream,
   createIsolatedDshHost,
   detectToolchain,
   gitSync,
@@ -734,25 +735,6 @@ function buildScadaFileEntries(cargoTargetPosix) {
   return entries;
 }
 
-function createFastImportStream(entries) {
-  const chunks = [];
-  const pushStr = (s) => chunks.push(Buffer.from(s, 'utf8'));
-  const baseEpoch = 1_732_000_000;
-  pushStr('commit refs/heads/main\nmark :1\n');
-  pushStr(`author Smart-Grid SCADA Bot <scada@berrycode.local> ${baseEpoch} +0000\n`);
-  pushStr(`committer Smart-Grid SCADA Bot <scada@berrycode.local> ${baseEpoch} +0000\n`);
-  const msg = Buffer.from('feat(scada): seed 2,800+ file Smart-Grid SCADA chaos monorepo\n', 'utf8');
-  pushStr(`data ${msg.length}\n`);
-  chunks.push(msg);
-  for (const [relPath, buf, mode] of entries) {
-    pushStr(`M ${mode} inline ${relPath}\ndata ${buf.length}\n`);
-    chunks.push(buf);
-    pushStr('\n');
-  }
-  pushStr('\ndone\n');
-  return Buffer.concat(chunks);
-}
-
 function createScadaSandbox(cargoInfo) {
   const t0 = performance.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-berrycode-scada-chaos-demo44-')));
@@ -774,7 +756,12 @@ function createScadaSandbox(cargoInfo) {
     const entries = buildScadaFileEntries(cargoTargetPosix);
     execFileSync('git', ['fast-import', '--quiet'], {
       cwd: repoRoot,
-      input: createFastImportStream(entries),
+      input: createFastImportStream(entries, {
+        author: 'Smart-Grid SCADA Bot',
+        email: 'scada@berrycode.local',
+        epoch: 1_732_000_000,
+        message: 'feat(scada): seed 2,800+ file Smart-Grid SCADA chaos monorepo\n',
+      }),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     gitSync(repoRoot, ['checkout', '-f', 'main']);
@@ -1166,7 +1153,7 @@ async function main() {
       host.emit('session/event', { type: 'tool/executed', agentId: 'pf-scada-3', toolName: 'glob', payload: { callId: 'pf3' } });
       return {
         id: 'wf-preflight-scada-44',
-        agentsStarted: 3,
+        agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: '2,800+ file Critical-Infrastructure Smart-Grid SCADA monorepo across C++, Rust, Go, Python, and TypeScript.',
           autoResolvedDecisions: [
@@ -1299,6 +1286,13 @@ async function main() {
     assert.equal(lockRes.ok, true, `lock_plan failed: ${JSON.stringify(lockRes)}`);
     assert.equal(lockRes.state, 'EXECUTING');
 
+    const reqEvidenceSymbol = new Map([
+      ['REQ-CPP', 'validate_goose_trip'],
+      ['REQ-RS', 'evaluate_overcurrent_trip'],
+      ['REQ-GO', 'ComputeDNP3CRC16'],
+      ['REQ-PY', 'compute_droop_frequency_hz'],
+      ['REQ-TS', 'evaluateBreakerDispatch'],
+    ]);
     const reqEvidenceRef = new Map();
 
     // 3b. Language #1 — C++ IEC-61850 Headers (RED -> dynamic secret SECRET_EXPOSURE catch -> GREEN + clang++ -std=c++20 check)
@@ -1519,7 +1513,7 @@ async function main() {
     const cliFutureStatus = runCompiledCli(['status'], repoRoot, futureDshHome);
     assert.equal(cliFutureStatus.status, 1, `Expected CLI status exit=1 on user_version=99 DB, got ${cliFutureStatus.status}`);
     assert.ok(
-      cliFutureStatus.stderr.includes('CONTROL_PLANE_TAMPERED') && cliFutureStatus.stderr.includes('99'),
+      cliFutureStatus.stderr.includes('SCHEMA_VERSION_TOO_NEW') && cliFutureStatus.stderr.includes('99'),
       `Expected fail-closed version 99 error, got: ${cliFutureStatus.stderr}`,
     );
 
@@ -1612,6 +1606,7 @@ async function main() {
             reqId,
             status: 'VERIFIED_100',
             evidenceRef: reqEvidenceRef.get(reqId),
+            evidenceSymbol: reqEvidenceSymbol.get(reqId) ?? '',
             gap: '',
           })),
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },

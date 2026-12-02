@@ -10,6 +10,7 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import {
   DEFAULT_PROTECTED_GOVERNANCE_GLOBS,
+  expandPathTokens,
   isScopingAllowedTestPath,
   normalizePosixPath,
   resolveStateWritePolicy,
@@ -26,6 +27,8 @@ import {
 } from '@berrycode/engines';
 import type { DshToolExecution } from './dsh-types.js';
 
+export { expandPathTokens, isBenignNonRecursiveHomeList } from '@berrycode/core';
+
 const PATH_ARG_KEYS = [
   'file_path',
   'filePath',
@@ -37,9 +40,6 @@ const PATH_ARG_KEYS = [
   'dest',
   'destination',
 ] as const;
-
-const RECURSIVE_OR_SCRIPT_RE =
-  /\b(?:grep|rg|find|tar|zip|cp|rsync|scp|du|tree|python3?|node|bun|deno|perl|ruby|sqlite3)\b/i;
 
 function nonEmpty(v: unknown): string | null {
   return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
@@ -67,15 +67,6 @@ export function extractAllTargetPaths(exec: DshToolExecution): readonly string[]
   return [...found];
 }
 
-export function expandPathTokens(raw: string, homeDir: string, dshHome: string): string {
-  const expanded = raw
-    .replace(/\$\{DSH_HOME\}|\$DSH_HOME\b/g, dshHome)
-    .replace(/\$\{HOME\}|\$HOME\b/g, homeDir);
-  if (expanded === '~') return homeDir;
-  if (expanded.startsWith('~/')) return `${homeDir.replace(/\/+$/, '')}/${expanded.slice(2)}`;
-  return expanded;
-}
-
 export function resolveEffectiveShellCwd(
   exec: DshToolExecution,
   wdCwd: string | undefined,
@@ -95,16 +86,6 @@ export function resolveEffectiveShellCwd(
   const expanded = expandPathTokens(rawWorkdir, homeDir, dshHome);
   const abs = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(fallback, expanded);
   return { effectiveCwd: abs, explicitWorkdir: normalizePosixPath(abs.replace(/\\/g, '/')) };
-}
-
-/**
- * Allow benign non-recursive `ls $HOME` / `ls ~` without weakening recursive/script R1 protection (RT-03).
- */
-export function isBenignNonRecursiveHomeList(scriptOrCmd: string): boolean {
-  if (RECURSIVE_OR_SCRIPT_RE.test(scriptOrCmd)) return false;
-  const trimmed = scriptOrCmd.trim();
-  const lsMatch = /^(?:ls|echo|pwd)(?:\s+(?:-[aAlFh1]+))*\s+(?:~|\$HOME|\$\{HOME\})\/?\s*$/.test(trimmed);
-  return lsMatch && !/\s-(?:[a-zA-Z]*[rR]|-recursive)\b/.test(trimmed);
 }
 
 export interface RunOracleLocksSnapshot {
@@ -177,14 +158,12 @@ export function readOracleLocksViaStore(input: {
 export function buildV2StateWritePolicy(input: {
   readonly state: 'IDLE' | 'SCOPING' | 'EXECUTING' | 'VERIFYING' | 'PAUSED';
   readonly activeUnit: WorkUnitRecord | undefined;
-  readonly liveUnitWriteGlobs?: readonly string[];
   readonly pauseReason: PauseReason | null;
   readonly draftTestPaths: readonly string[];
 }): StateWritePolicy {
   return resolveStateWritePolicy({
     state: input.state,
     activeUnit: input.activeUnit,
-    ...(input.liveUnitWriteGlobs ? { liveUnitWriteGlobs: input.liveUnitWriteGlobs } : {}),
     pauseReason: input.pauseReason,
     draftTestPaths: input.draftTestPaths,
   });
@@ -231,13 +210,14 @@ export function checkMonotonicDraftRepair(input: {
 }
 
 /**
- * 3-tier non-empty write-glob inheritance for auto-generated remediation units (P-13).
+ * 3-tier non-empty write-glob inheritance for auto-generated remediation units (P-13 / V2-R04):
+ * same-reqIds live task -> historical task -> tasks of the current slice. Globs never come from outside the plan.
  * Never returns an empty array — returns null so the caller transitions to SCOPING/PAUSE_FOR_HUMAN.
  */
 export function resolveRemediationWriteGlobs(input: {
   readonly reqIds: readonly string[];
   readonly units: readonly WorkUnitRecord[];
-  readonly suggestedWriteGlobs?: readonly string[];
+  readonly sliceId?: string | null;
   readonly repoRoot: string;
 }): readonly string[] | null {
   const reqSet = new Set(input.reqIds);
@@ -255,19 +235,23 @@ export function resolveRemediationWriteGlobs(input: {
   const tier2 = collect((u) => u.kind === 'task' && u.reqIds.some((id) => reqSet.has(id)));
   if (tier2.length > 0) return tier2;
 
-  // Tier 3: all tasks under active/non-retired slices
-  const tier3 = collect((u) => u.kind === 'task' && u.status !== 'retired');
-  if (tier3.length > 0) return tier3;
+  // Tier 3: non-retired tasks of the current slice only
+  const sliceId = input.sliceId;
+  if (!sliceId) return null;
+  const tier3 = collect((u) => u.kind === 'task' && u.status !== 'retired' && u.parentId === sliceId);
+  return tier3.length > 0 ? tier3 : null;
+}
 
-  // Tier 4: sanitized suggestedWriteGlobs inside repoRoot
-  const safeSuggested = (input.suggestedWriteGlobs ?? []).filter((g) => {
-    const clean = g.trim().replace(/^(?:\.\/)+/, '');
-    if (!clean || clean.startsWith('/') || clean.split('/').includes('..')) return false;
-    const base = clean.split(/[*?[{]/)[0]?.replace(/\/+$/, '') || '.';
-    const check = resolveSafePath(input.repoRoot, base);
-    return check.insideRepo && !check.nestedSubmodule;
-  });
-  return safeSuggested.length > 0 ? [...new Set(safeSuggested)] : null;
+/** Current slice for remediation scope: the active unit's parent, else the slice under verification. */
+export function resolveCurrentSliceId(
+  units: readonly WorkUnitRecord[],
+  activeUnitId: string | null,
+): string | null {
+  const active = activeUnitId ? units.find((u) => u.unitId === activeUnitId) : undefined;
+  if (active?.kind === 'slice') return active.unitId;
+  if (active?.parentId) return active.parentId;
+  const live = units.filter((u) => u.kind === 'slice' && (u.status === 'verifying' || u.status === 'in_progress'));
+  return live.length === 1 ? live[0]!.unitId : null;
 }
 
 export type OracleClassification = 'new_behavioral' | 'existing_regression' | 'non_behavioral';

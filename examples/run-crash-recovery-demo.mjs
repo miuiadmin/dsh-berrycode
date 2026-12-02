@@ -244,18 +244,23 @@ try {
   const runId = crashedStore.getActiveRun(repoRoot).runId;
   assert.equal(crashedStore.dbPath.startsWith(repoRoot), false);
 
-  crashedHost.setWorkflowHandler(async () => ({
-    id: 'wf-crash-preflight',
-    agentsStarted: 3,
-    result: Promise.resolve({
-      codebaseSummary: 'ESM ledger module with node --test oracle in tests/ledger.test.mjs.',
-      candidateRequirements: [
-        { id: 'REQ-1', kind: 'REQ', statement: 'Implement summarizeLedger in src/ledger.mjs', source: 'objective' },
-      ],
-      autoResolvedDecisions: [{ topic: 'Test runner', decision: 'Use node --test', evidence: 'tests/ledger.test.mjs:1' }],
-      blockingQuestions: [],
-    }),
-  }));
+  crashedHost.setWorkflowHandler(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      crashedHost.emit('session/event', { type: 'tool/executed', agentId: `pf-runcrashre249-reader-${i}`, toolName: 'read', payload: { callId: `pf-runcrashre249-read-${i}` } });
+    }
+    return {
+      id: 'wf-crash-preflight',
+      agentsStarted: 4,
+      result: Promise.resolve({
+        codebaseSummary: 'ESM ledger module with node --test oracle in tests/ledger.test.mjs.',
+        candidateRequirements: [
+          { id: 'REQ-1', kind: 'REQ', statement: 'Implement summarizeLedger in src/ledger.mjs', source: 'objective' },
+        ],
+        autoResolvedDecisions: [{ topic: 'Test runner', decision: 'Use node --test', evidence: 'tests/ledger.test.mjs:1' }],
+        blockingQuestions: [],
+      }),
+    };
+  });
   const preflight = parseJson(await crashedHost.callTool('berry_plan', { action: 'preflight' }, crashedExec));
   assert.equal(preflight.ok, true);
 
@@ -485,7 +490,7 @@ try {
       result: Promise.resolve({
         verdict: 'READY_FOR_100PCT_CLOSEOUT',
         requirementAudit: [
-          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', gap: '' },
+          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', evidenceSymbol: 'summarizeLedger', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
         planMandatedDefects: [],

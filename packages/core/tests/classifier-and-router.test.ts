@@ -686,3 +686,20 @@ describe('routeModelForTask', () => {
     }
   });
 });
+
+describe('resolveModelTarget override validation (V2-R09)', () => {
+  it('rejects overrides that the discovered catalog cannot confirm, including when the catalog is empty', async () => {
+    const { resolveModelTarget, routeModelForTask } = await import('../src/model-router.js');
+    const decision = routeModelForTask({ phase: 'assessment', touchedPaths: [], mechanical: false, availableFamilies: 2 });
+    const overrides = { orthogonal: { provider: 'openai', model: 'gpt-5' }, frontier: { provider: 'openai', model: 'gpt-5' } };
+    const orthoDecision = { ...decision, preferOrthogonalFamily: true };
+    expect(resolveModelTarget(orthoDecision, [], overrides, 'claude')).toBeNull();
+    const catalog = [
+      { provider: 'anthropic', model: 'claude-opus-4', family: 'claude' },
+      { provider: 'openai', model: 'gpt-5', family: 'openai' },
+    ];
+    expect(resolveModelTarget(orthoDecision, catalog, overrides, 'claude')).toMatchObject({ provider: 'openai', model: 'gpt-5', family: 'openai' });
+    const typo = { orthogonal: { provider: 'openai', model: 'gpt-55' } };
+    expect(resolveModelTarget(orthoDecision, catalog, typo, 'claude')).toMatchObject({ provider: 'openai', model: 'gpt-5' });
+  });
+});

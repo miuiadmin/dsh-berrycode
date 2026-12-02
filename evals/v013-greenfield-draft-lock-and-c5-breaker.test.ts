@@ -636,6 +636,11 @@ describe('v0.1.3 E2E: greenfield draft-test first-green lock, prod closure exclu
     expect(existingBlockBody.reason).toContain('R4_LOCKED_TEST');
     expect(existingBlockBody.info?.violations?.[0]?.code).toBe('R4_LOCKED_TEST');
 
+    // Claim T-NEW first: without a lease a pathless bash is pre-denied (R2_OUT_OF_LEASE, V2-R04) and never reaches reconcile.
+    const claimNew = parseJson<{ ok: boolean; unitId: string }>(
+      await harness.callTool('berry_step', { action: 'claim_unit', unitId: 'T-NEW' }, execCtx),
+    );
+    expect(claimNew).toMatchObject({ ok: true, unitId: 'T-NEW' });
     // Even if an indirect bash command mutates tests/existing.test.mjs on disk, post-dispatch reconcile rolls it back!
     const bashTamperExisting = await harness.dispatchTool(
       'bash',
@@ -653,10 +658,6 @@ describe('v0.1.3 E2E: greenfield draft-test first-green lock, prod closure exclu
     // ------------------------------------------------------------------------
     // Part B: Untracked draft test CAN be edited before first green pass (provenEpoch === null)
     // ------------------------------------------------------------------------
-    const claimNew = parseJson<{ ok: boolean; unitId: string }>(
-      await harness.callTool('berry_step', { action: 'claim_unit', unitId: 'T-NEW' }, execCtx),
-    );
-    expect(claimNew).toMatchObject({ ok: true, unitId: 'T-NEW' });
 
     const refinedDraftTest = [
       `import test from 'node:test';`,
@@ -1121,7 +1122,7 @@ describe('v0.1.3 E2E: greenfield draft-test first-green lock, prod closure exclu
       }
       return {
         id: 'wf-preflight-v013-t4',
-        agentsStarted: 3,
+        agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: 'Two modules: src/billing.mjs (Slice 1) and src/invoice.mjs (Slice 2).',
           candidateRequirements: [
@@ -1361,7 +1362,7 @@ describe('v0.1.3 E2E: greenfield draft-test first-green lock, prod closure exclu
           verdict: 'REFINE_NEXT_SLICE',
           // Audits ONLY Slice 1 (REQ-S1); omits unrefined Slice 2 (REQ-S2) completely
           requirementAudit: [
-            { reqId: 'REQ-S1', status: 'VERIFIED_100', evidenceRef: 'src/billing.mjs:1', gap: '' },
+            { reqId: 'REQ-S1', status: 'VERIFIED_100', evidenceRef: 'src/billing.mjs:1', evidenceSymbol: 'calcTotal', gap: '' },
           ],
           evidenceAudit: {
             allOraclesProvenAndFresh: true,

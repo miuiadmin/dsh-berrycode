@@ -29,13 +29,13 @@
 
 ```bash
 # DeepSeek Harness Desktop 桌面客户端（推荐，带输入框上方单行进度条）
-dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.0/dsh-berrycode-2.0.0.tgz
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.1/dsh-berrycode-2.0.1.tgz
 
 # Web 版（带输入框上方单行进度条）
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.0/dsh-berrycode-2.0.0.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.1/dsh-berrycode-2.0.1.tgz
 
 # Headless 或 TUI 版
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.0/dsh-berrycode-2.0.0.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.1/dsh-berrycode-2.0.1.tgz
 ```
 
 > 使用 Desktop 桌面客户端时，先启动过一次客户端（自动初始化 `~/.dsh/profiles/desktop`），在终端执行上面的 `--profile desktop` 命令后，**完全退出并重启 DeepSeek Harness Desktop** 即可生效（Web 版重启 `dsh web`）。
@@ -72,6 +72,26 @@ dsh plugin --profile headless remove dsh-berrycode
 3. 中途你想加需求或改方案，发一句 `/berry amend <新要求>` 即可；临时要停下来，发 `/berry pause`，下次 `/berry resume` 从断点无缝接着干。
 4. 全部通过并收口后，你可以用 `/berry export` 拿到一份带改动清单、测试结果和审计链的交付报告。
 
+## 配置项
+
+在 DSH profile 的插件配置里设置（全部可选，下表为默认值）：
+
+| 字段 | 默认值 | 作用 |
+| --- | --- | --- |
+| `bootstrapPlanTool` | `'auto'` | 无运行中 run 时是否露出 `berry_plan(start)`：`auto` 只在没有斜杠命令的宿主（ACP、Headless）露出，也可设 `always` / `never` |
+| `minDiffCoverage` | `0.8` | 新建生产文件的最低覆盖率；`false` 关闭 |
+| `coverageEnforcement` | `'strict'` | 覆盖率门禁级别：`strict` / `warn` / `off` |
+| `requireRedReceipt` | `'passive'` | 先红后绿要求：`passive` 首次失败即记红；`always` / `t3-only` 强制先提交红再提交绿；`never` 关闭 |
+| `runBuildBeforeTest` | `true` | 跑测试前先构建 |
+| `autoFlakyProbe` | `true` | 改动面以外首次失败时自动做不稳定测试探测 |
+| `runAnalyzers` | `true` | 对改动范围跑原生静态分析器（TS / Go / Rust / Python） |
+| `baselineAttribution` | `false` | 可选：按基线提交归因既有失败 |
+| `archFitnessMode` | `'warn'` | 架构检查：`warn` / `strict`（阻断）/ `off` |
+| `nativeToolRestrict` | `true` | 只读审计子代理创建时裁剪工具 |
+| `enablePreStepGate` | `true` | 模型每步执行前的停机与指令拦截 |
+| `contextPressureHandoffPct` | `0.7` | 上下文占用达到该比例时落盘交接检查点 |
+| `modelOverrides` | 无 | 按档位指定 `{ provider, model }`，用于跨模型审计 |
+
 ## 本地开发与命令行
 
 如果你想从源码运行测试，或给仓库提 PR：
@@ -79,6 +99,7 @@ dsh plugin --profile headless remove dsh-berrycode
 ```bash
 pnpm install
 pnpm run build
+pnpm test packages/core  # 改一个包时，只跑该目录的 fast 测试；把路径换成你改的包
 pnpm test            # 默认 fast 层：日常开发内循环，覆盖全部正确性与安全不变量
 pnpm run test:heavy  # 完整 heavy 层（CI 与发版走 heavy-a + heavy-b 两个分片；本地要整层时用这条）
 pnpm run test:heavy-a  # heavy 的 CI 分片 a（与 b 互补，并集等于完整 heavy）
@@ -94,11 +115,7 @@ node packages/cli/lib/bin.js selftest
 
 仓库自带独立命令行工具（`packages/cli`），提供 `check / status / debt / rollback / selftest / export / migrate / auth-token` 八个子命令，方便在终端或 CI 里直接查看状态、跑检查、升级数据库、签发带外授权令牌和导出报告。
 
-如果你想看它在真实多语言项目、大仓库、崩溃恢复或红队攻防里的运行效果，仓库准备了完整的可运行示例集，说明见 [`examples/README.md`](./examples/README.md)，也可以一键全跑：
-
-```bash
-pnpm run demo:all
-```
+构建后先运行 `pnpm run demo:core`，看一次完整的核心流程。要看中断后如何恢复，运行 `pnpm run demo:crash`。其他场景见[示例目录](./examples/README.md)；需要按顺序运行全部示例时，再用 `pnpm run demo:all`。
 
 本机联调开发插件时，可用隔离 Profile 挂载本地构建目录：
 

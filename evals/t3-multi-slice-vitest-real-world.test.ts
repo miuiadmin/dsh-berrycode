@@ -732,29 +732,34 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
         const runId = activeRun!.runId;
 
         // Preflight workflow (3 read-only agents)
-        harness.setWorkflowHandler(async () => ({
-          id: 'wf-preflight-commerce',
-          agentsStarted: 3,
-          result: Promise.resolve({
-            codebaseSummary: 'Vitest ESM commerce repo with setupFiles and multi-slice test oracles.',
-            candidateRequirements: [
-              { id: 'REQ-1', kind: 'REQ', statement: 'Implement currency conversion and rounding in src/currency.mjs', source: 'objective' },
-              { id: 'REQ-2', kind: 'REQ', statement: 'Implement multi-currency cart subtotal in src/cart.mjs', source: 'objective' },
-              { id: 'REQ-3', kind: 'REQ', statement: 'Implement promo discount rules in src/discount.mjs', source: 'objective' },
-              { id: 'REQ-4', kind: 'REQ', statement: 'Implement checkout receipt builder in src/checkout.mjs', source: 'objective' },
-            ],
-            autoResolvedDecisions: [{ topic: 'Test runner', decision: 'vitest', evidence: 'vitest.config.mjs:1' }],
-            blockingQuestions: [
-              {
-                id: 'Q1',
-                header: 'Currency rounding',
-                question: 'Round all converted USD totals to 2 decimal places?',
-                multi_select: false,
-                options: [{ label: '2 decimals USD (Recommended)', description: 'Standard minor-unit USD rounding' }],
-              },
-            ],
-          }),
-        }));
+        harness.setWorkflowHandler(async () => {
+          for (let i = 1; i <= 3; i += 1) {
+            harness.emit('session/event', { type: 'tool/executed', agentId: `pf-t3multisli737-reader-${i}`, toolName: 'read', payload: { callId: `pf-t3multisli737-read-${i}` } });
+          }
+          return {
+            id: 'wf-preflight-commerce',
+            agentsStarted: 4,
+            result: Promise.resolve({
+              codebaseSummary: 'Vitest ESM commerce repo with setupFiles and multi-slice test oracles.',
+              candidateRequirements: [
+                { id: 'REQ-1', kind: 'REQ', statement: 'Implement currency conversion and rounding in src/currency.mjs', source: 'objective' },
+                { id: 'REQ-2', kind: 'REQ', statement: 'Implement multi-currency cart subtotal in src/cart.mjs', source: 'objective' },
+                { id: 'REQ-3', kind: 'REQ', statement: 'Implement promo discount rules in src/discount.mjs', source: 'objective' },
+                { id: 'REQ-4', kind: 'REQ', statement: 'Implement checkout receipt builder in src/checkout.mjs', source: 'objective' },
+              ],
+              autoResolvedDecisions: [{ topic: 'Test runner', decision: 'vitest', evidence: 'vitest.config.mjs:1' }],
+              blockingQuestions: [
+                {
+                  id: 'Q1',
+                  header: 'Currency rounding',
+                  question: 'Round all converted USD totals to 2 decimal places?',
+                  multi_select: false,
+                  options: [{ label: '2 decimals USD (Recommended)', description: 'Standard minor-unit USD rounding' }],
+                },
+              ],
+            }),
+          };
+        });
         const preflight = parseJson<{ ok: boolean; workflowId: string; blockingQuestions: unknown[] }>(
           await harness.callTool('berry_plan', { action: 'preflight' }, execCtx),
         );
@@ -988,9 +993,9 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
             result: Promise.resolve({
               verdict: 'REFINE_NEXT_SLICE',
               requirementAudit: [
-                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:1', gap: '' },
-                { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/cart.mjs:1', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', gap: '' },
+                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:1', evidenceSymbol: 'roundMoney', gap: '' },
+                { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/cart.mjs:1', evidenceSymbol: 'createCart', gap: '' },
+                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', evidenceSymbol: 'convertToBaseCurrency', gap: '' },
               ],
               evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
               planMandatedDefects: [],
@@ -1165,25 +1170,82 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
         );
 
         // =====================================================================
-        // 6. Legal edit of src/currency.mjs -> cross-slice stale_by_ripple ->
-        //    premature close BLOCKED -> re-verify orc-cart-int via REAL Vitest
+        // 6. Change request on src/currency.mjs. VERIFYING denies every workspace write (V2-R04), so the
+        //    legal path is: assess -> REMEDIATION_REQUIRED -> EXECUTING -> claim rem-* -> edit under its lease
+        //    -> cross-slice stale_by_ripple -> premature close BLOCKED -> submit re-verifies via REAL Vitest
         //    -> P1-P4 final_100pct -> close (IDLE / completed) -> CLI export --json
         // =====================================================================
-        const epochBeforeEdit = store!.getActiveRun(repoRoot)!.workspaceTreeEpoch;
+        const editArgs = {
+          file_path: 'src/currency.mjs',
+          old_string: 'const rate = rates?.[currency];',
+          new_string: 'const normalized = String(currency ?? "").trim().toUpperCase();\n  const rate = rates?.[normalized];',
+        };
+        const applyCurrencyEdit = async () => {
+          writeFiles(repoRoot, { 'src/currency.mjs': CURRENCY_IMPL_V2 });
+          return { isError: false, content: 'edited src/currency.mjs' };
+        };
 
-        const legalEdit = await harness.dispatchTool(
-          'edit',
-          {
-            file_path: 'src/currency.mjs',
-            old_string: 'const rate = rates?.[currency];',
-            new_string: 'const normalized = String(currency ?? "").trim().toUpperCase();\n  const rate = rates?.[normalized];',
-          },
-          execCtx,
-          async () => {
-            writeFiles(repoRoot, { 'src/currency.mjs': CURRENCY_IMPL_V2 });
-            return { isError: false, content: 'edited src/currency.mjs' };
-          },
+        // A direct edit while VERIFYING is denied (R2_OUT_OF_LEASE) and changes nothing on disk
+        expect(store!.getActiveRun(repoRoot)?.state).toBe('VERIFYING');
+        const currencyBeforeChange = readFileSync(join(repoRoot, 'src/currency.mjs'), 'utf8');
+        const epochAtVerifying = store!.getActiveRun(repoRoot)!.workspaceTreeEpoch;
+        const verifyingEdit = await harness.dispatchTool('edit', editArgs, execCtx, applyCurrencyEdit);
+        expect(verifyingEdit.isError).toBe(true);
+        expect(String(verifyingEdit.content)).toContain('R2_OUT_OF_LEASE');
+        expect(readFileSync(join(repoRoot, 'src/currency.mjs'), 'utf8')).toBe(currencyBeforeChange);
+        expect(store!.getActiveRun(repoRoot)!.workspaceTreeEpoch).toBe(epochAtVerifying);
+
+        // Change-request assessment returns REMEDIATION_REQUIRED, injects the L1 Reuse Catalog,
+        // and creates a remediation unit transitioning VERIFYING -> EXECUTING
+        const seenAssessWfArgs: Array<Record<string, unknown>> = [];
+        harness.setWorkflowHandler(async (opts) => {
+          seenAssessWfArgs.push(opts.args ?? {});
+          harness!.emit('session/event', { type: 'tool/executed', agentId: 'aud-req-change', toolName: 'read', payload: { callId: 'change-read-1' } });
+          harness!.emit('session/event', { type: 'tool/executed', agentId: 'aud-ev-change', toolName: 'grep', payload: { callId: 'change-grep-1' } });
+          return {
+            id: 'wf-currency-change-request',
+            agentsStarted: 2,
+            result: Promise.resolve({
+              verdict: 'REMEDIATION_REQUIRED',
+              requirementAudit: [
+                { reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/currency.mjs:1', evidenceSymbol: 'roundMoney', gap: 'currency codes are not normalized before rate lookup' },
+                { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/cart.mjs:1', evidenceSymbol: 'createCart', gap: '' },
+                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', evidenceSymbol: 'convertToBaseCurrency', gap: '' },
+                { reqId: 'REQ-3', status: 'VERIFIED_100', evidenceRef: 'src/discount.mjs:1', evidenceSymbol: 'PROMO_RULES', gap: '' },
+                { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/checkout.mjs:1', evidenceSymbol: 'roundMoney', gap: '' },
+              ],
+              evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
+              planMandatedDefects: [],
+              remediationTasks: [
+                {
+                  title: 'Normalize currency codes in src/currency.mjs before rate lookup',
+                  reason: 'mixed-case currency codes miss the rate table',
+                  reqIds: ['REQ-1'],
+                  priority: 'P0',
+                },
+              ],
+            }),
+          };
+        });
+        const changeAssess = parseJson<AssessBody>(
+          await harness.callTool('berry_step', { action: 'assess', checkpoint: 'manual' }, execCtx),
         );
+        expect(changeAssess).toMatchObject({ ok: true, verdict: 'REMEDIATION_REQUIRED', state: 'EXECUTING' });
+        expect(seenAssessWfArgs.length).toBeGreaterThanOrEqual(1);
+        expect(String(seenAssessWfArgs[0]?.reuseCatalog ?? '')).toBe(reuseCatalog);
+
+        const remUnit = store!
+          .runInShortTx((tx) => tx.listUnits(runId))
+          .find((u) => u.unitId.startsWith('rem-') && u.status === 'pending');
+        expect(remUnit, 'Expected remediation unit created for the currency change request').toBeDefined();
+        expect(remUnit!.allowedWriteGlobs).toContain('src/currency.mjs');
+
+        const claimRem = await harness.callTool('berry_step', { action: 'claim_unit', unitId: remUnit!.unitId }, execCtx);
+        expect(claimRem.isError, claimRem.content).toBe(false);
+
+        // Legal edit of src/currency.mjs under the remediation lease
+        const epochBeforeEdit = store!.getActiveRun(repoRoot)!.workspaceTreeEpoch;
+        const legalEdit = await harness.dispatchTool('edit', editArgs, execCtx, applyCurrencyEdit);
         expect(legalEdit.isError, legalEdit.content).toBe(false);
 
         const epochAfterEdit = store!.getActiveRun(repoRoot)!.workspaceTreeEpoch;
@@ -1197,7 +1259,8 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
         expect(statesAfterRipple.get('orc-checkout')?.proofStatus).toBe('stale_by_ripple');
         expect(statesAfterRipple.get('orc-discount')?.proofStatus).toBe('proven');
 
-        // Premature close MUST be BLOCKED while orc-cart-int is stale_by_ripple
+        // Premature close MUST be BLOCKED while orc-cart-int is stale_by_ripple. On the legal path the stale
+        // proofs exist only while EXECUTING, where the FSM refuses close (all_invariants_closed) outright.
         const prematureClose = await harness.callTool(
           'berry_step',
           { action: 'close', finalSummary: 'Premature close attempt with stale cross-slice oracle' },
@@ -1206,75 +1269,15 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
         expect(prematureClose.isError).toBe(true);
         const prematureBody = parseJson<CloseBody>(prematureClose);
         expect(prematureBody.ok).toBe(false);
-        expect(prematureBody.code).toBe('GUARD_BLOCKED');
-        expect(store!.getActiveRun(repoRoot)?.state).toBe('VERIFYING');
+        expect(prematureBody.code).toBe('INVALID_TRANSITION');
+        expect(String(prematureBody.detail)).toContain('all_invariants_closed');
+        expect(queryOracleStates(store!.dbPath, runId).get('orc-cart-int')?.proofStatus).toBe('stale_by_ripple');
+        expect(store!.getActiveRun(repoRoot)?.state).toBe('EXECUTING');
 
-        // Escalated assessment catches stale_by_ripple via P3, injects L1 Reuse Catalog,
-        // and creates a remediation unit transitioning VERIFYING -> EXECUTING
-        const seenAssessWfArgs: Array<Record<string, unknown>> = [];
-        harness.setWorkflowHandler(async (opts) => {
-          seenAssessWfArgs.push(opts.args ?? {});
-          harness!.emit('session/event', {
-            type: 'tool/executed',
-            agentId: 'aud-req-ripple',
-            toolName: 'read',
-            payload: { callId: 'ripple-read-1' },
-          });
-          harness!.emit('session/event', {
-            type: 'tool/executed',
-            agentId: 'aud-ev-ripple',
-            toolName: 'grep',
-            payload: { callId: 'ripple-grep-1' },
-          });
-          return {
-            id: 'wf-ripple-remediation',
-            agentsStarted: 2,
-            result: Promise.resolve({
-              verdict: 'READY_FOR_100PCT_CLOSEOUT',
-              requirementAudit: [
-                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:1', gap: '' },
-                { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/cart.mjs:1', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', gap: '' },
-                { reqId: 'REQ-3', status: 'VERIFIED_100', evidenceRef: 'src/discount.mjs:1', gap: '' },
-                { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/checkout.mjs:1', gap: '' },
-              ],
-              evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
-              planMandatedDefects: [],
-              remediationTasks: [
-                {
-                  title: 'Re-verify stale cross-slice oracles after src/currency.mjs edit',
-                  reason: 'orc-currency, orc-cart-int, and orc-checkout invalidated by ripple',
-                  reqIds: ['REQ-1', 'REQ-2', 'CLAR-1', 'REQ-4'],
-                  priority: 'P0',
-                },
-              ],
-            }),
-          };
-        });
-
-        const rippleAssess = parseJson<AssessBody>(
-          await harness.callTool('berry_step', { action: 'assess', checkpoint: 'periodic' }, execCtx),
-        );
-        expect(rippleAssess).toMatchObject({
-          ok: true,
-          verdict: 'REMEDIATION_REQUIRED',
-          state: 'EXECUTING',
-        });
-        expect(seenAssessWfArgs.length).toBeGreaterThanOrEqual(1);
-        expect(String(seenAssessWfArgs[0]?.reuseCatalog ?? '')).toBe(reuseCatalog);
-
-        const remUnit = store!
-          .runInShortTx((tx) => tx.listUnits(runId))
-          .find((u) => u.unitId.startsWith('rem-') && u.status === 'pending');
-        expect(remUnit, 'Expected remediation unit created for stale cross-slice oracles').toBeDefined();
-
-        // Claim & submit remediation unit -> re-verifies orc-cart-int (and orc-currency, orc-checkout) via REAL Vitest
-        const claimRem = await harness.callTool('berry_step', { action: 'claim_unit', unitId: remUnit!.unitId }, execCtx);
-        expect(claimRem.isError, claimRem.content).toBe(false);
-
+        // Submit remediation unit -> re-verifies orc-cart-int (and orc-currency, orc-checkout) via REAL Vitest
         const submitRem = await harness.callTool(
           'berry_step',
-          { action: 'submit_unit', unitId: remUnit!.unitId, summary: 'Re-verified stale oracles after currency normalization' },
+          { action: 'submit_unit', unitId: remUnit!.unitId, summary: 'Normalized currency codes and re-verified rippled oracles' },
           execCtx,
         );
         expect(submitRem.isError, submitRem.content).toBe(false);
@@ -1316,11 +1319,11 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
             result: Promise.resolve({
               verdict: 'READY_FOR_100PCT_CLOSEOUT',
               requirementAudit: [
-                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:1', gap: '' },
-                { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/cart.mjs:1', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', gap: '' },
-                { reqId: 'REQ-3', status: 'VERIFIED_100', evidenceRef: 'src/discount.mjs:1', gap: '' },
-                { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/checkout.mjs:1', gap: '' },
+                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:1', evidenceSymbol: 'roundMoney', gap: '' },
+                { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/cart.mjs:1', evidenceSymbol: 'createCart', gap: '' },
+                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', evidenceSymbol: 'convertToBaseCurrency', gap: '' },
+                { reqId: 'REQ-3', status: 'VERIFIED_100', evidenceRef: 'src/discount.mjs:1', evidenceSymbol: 'PROMO_RULES', gap: '' },
+                { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/checkout.mjs:1', evidenceSymbol: 'roundMoney', gap: '' },
               ],
               evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
               planMandatedDefects: [],

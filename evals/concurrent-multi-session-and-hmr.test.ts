@@ -908,9 +908,12 @@ async function startOwnerT3IntoExecuting(
   // Stage 0: host-direct Preflight with 3 read-only agents
   host.setWorkflowHandler(async (opts) => {
     expect(opts.script).toBe(host.getActiveMod().PREFLIGHT_WORKFLOW_SCRIPT);
+    for (let i = 1; i <= 3; i += 1) {
+      host.emit('session/event', { type: 'tool/executed', agentId: `pf-concurrent913-reader-${i}`, toolName: 'read', payload: { callId: `pf-concurrent913-read-${i}` } });
+    }
     return {
       id: 'wf-preflight-owner',
-      agentsStarted: 3,
+      agentsStarted: 4,
       result: Promise.resolve({
         codebaseSummary: 'Order service repo with src/calculator.mjs and tests/calculator.test.mjs.',
         candidateRequirements: [
@@ -1104,8 +1107,8 @@ async function finishOwnerUnitAssessAndClose(
         verdict: 'READY_FOR_100PCT_CLOSEOUT',
         // P3 + P4: verified disk evidenceRef lines inside repoRoot
         requirementAudit: [
-          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/calculator.mjs:3', gap: '' },
-          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/calculator.mjs:2', gap: '' },
+          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/calculator.mjs:3', evidenceSymbol: 'computeOrderTotal', gap: '' },
+          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/calculator.mjs:2', evidenceSymbol: 'computeOrderTotal', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
         architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },

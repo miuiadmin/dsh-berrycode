@@ -62,6 +62,7 @@ import {
   resetC5IfPositiveTransition,
   validateLockPlanTestsWithDiffGuard,
 } from './v2-tool-gates.js';
+import { characterizeOraclesAtLock, markDeferredWave0Oracles } from './v2-oracle-baseline.js';
 
 export interface ToolHostHooks {
   readonly runPreflightWorkflow?: (args: {
@@ -337,6 +338,7 @@ export async function checkHostGuards(
   changedPaths?: readonly string[],
   fallbackDiff = '',
   store?: SqliteStateStore,
+  archMode: 'warn' | 'strict' | 'off' = 'warn',
 ) {
   const localRoot = resolveSafePath(root, '.').resolvedPath;
   const repoRoot = await gitTopLevel(localRoot);
@@ -360,6 +362,8 @@ export async function checkHostGuards(
   const resolvedPaths = [...new Set([...dirtyPaths.map(toWs), ...(changedPaths ?? [])])];
   const guardPaths = [...new Set([...dirtyPaths, ...(changedPaths ?? []).map(toGuard)])];
   const diffText = isGitRepo ? (cp.ok ? await buildHostGitDiff(guardRoot, dirty) : '') : fallbackDiff;
+  // V2-R10: zero-config findings are `warn` by default (reported, non-blocking); only `error` findings block.
+  const archAll = runArchFitnessCheck(guardRoot, guardPaths, { mode: archMode });
   return {
     repoRoot: guardRoot,
     isGitRepo,
@@ -368,7 +372,8 @@ export async function checkHostGuards(
     dg: diffText.trim()
       ? runDiffGuard({ repoRoot: guardRoot, changedPaths: guardPaths, diffText })
       : null,
-    arch: runArchFitnessCheck(guardRoot, guardPaths),
+    arch: archAll.filter((f) => f.severity === 'error'),
+    archWarnings: archAll.filter((f) => f.severity !== 'error'),
     ledgerOk: store ? evaluateDebtLedger(store, root) : true,
   };
 }
@@ -681,6 +686,7 @@ export function parseOracles(
       throw new Error(`Behavioral oracle ${oracleId} produced empty lockedClosureHashes`);
     }
     const timeoutTier = (asStr(o.timeoutTier) || 'fast_30s') as TimeoutTier;
+    const mode = asStr(o.mode) === 'characterization' ? ({ mode: 'characterization' } as const) : {};
     metas.push([
       `${runId}:${oracleId}`,
       { lockedTestPaths, lockedClosureHashes, timeoutTier, redReceiptSha: null, ...(cwd ? { cwd } : {}), runCount: 0 },
@@ -689,6 +695,7 @@ export function parseOracles(
       oracleId,
       reqIds: asArr(o.reqIds),
       kind,
+      ...mode,
       argv: canonArgv,
       lockedTestPaths,
       lockedClosureHashes,
@@ -702,6 +709,16 @@ export function parseOracles(
     });
   }
   return { oracles, metas };
+}
+
+/** Copies lock-time red receipt markers (characterization / deferred) into the in-memory oracle metas. */
+function syncMetaRedReceipts(
+  metas: readonly [string, OracleMeta][],
+  oracles: readonly UpsertOracleInput[],
+  runId: string,
+): [string, OracleMeta][] {
+  const byKey = new Map(oracles.map((o) => [`${runId}:${o.oracleId}`, o.redReceiptSha ?? null]));
+  return metas.map(([k, m]) => [k, { ...m, redReceiptSha: byKey.get(k) ?? m.redReceiptSha }]);
 }
 
 async function handlePreflightAction(
@@ -886,18 +903,19 @@ function handleRecordClarificationAction(
   });
 }
 
-function handleLockPlanAction(
+async function handleLockPlanAction(
   args: Record<string, unknown>,
   rc: RunContext,
   state: BerrycodeRuntimeState,
   mem: HostMem,
-): DshToolResult {
+  hooks?: ToolHostHooks,
+): Promise<DshToolResult> {
   const { run, store, binding } = rc;
   const reqs = parseReqs(args.reqs, run.objectiveRevision);
   const units = parseUnits(args.units, run.objectiveRevision);
   const allUnits = mergeBy(rc.units, units, (u) => u.unitId);
   const prodGlobs = allUnits.filter((u) => u.status !== 'retired').flatMap((u) => u.allowedWriteGlobs);
-  const { oracles, metas } = parseOracles(
+  const parsed = parseOracles(
     args.oracles,
     binding.workspaceRoot,
     run.runId,
@@ -906,10 +924,19 @@ function handleLockPlanAction(
   );
   const testGuardErr = validateLockPlanTestsWithDiffGuard(
     binding.workspaceRoot,
-    oracles,
+    parsed.oracles,
     listBaseCommitFiles(binding.workspaceRoot, run.baseCommitSha),
   );
   if (testGuardErr) return errRes('FIREWALL_BLOCKED', testGuardErr);
+  const baseline = await characterizeOraclesAtLock({
+    runId: run.runId,
+    repoRoot: binding.workspaceRoot,
+    oracles: parsed.oracles,
+    config: hooks?.config ?? hooks?.commandDeps?.()?.config,
+  });
+  if (!baseline.ok) return errRes('GUARD_BLOCKED', baseline.reason);
+  const oracles = markDeferredWave0Oracles(baseline.oracles, allUnits);
+  const metas = syncMetaRedReceipts(parsed.metas, oracles, run.runId);
 
   const cand = buildSnapshot(rc, state, mem, {
     requirements: mergeBy(rc.requirements, reqs, (r) => r.reqId),
@@ -1075,6 +1102,7 @@ async function handleAmendAction(
         : ({ type: 'amend_or_refine', mode: 'amend' } as const);
     tr = transitionRun(buildSnapshot(rc, state, mem, { humanAmendAuthorized: true }), ev);
     if (!tr.ok) return errRes(tr.code, tr.reason);
+    resetC5IfPositiveTransition(state, run.runId, tr.event, undefined, run.workspaceTreeEpoch);
   }
   const addedReqs = parseReqs(args.addedReqs, run.objectiveRevision + 1).map(
     ({ reqId, kind, statement, forbiddenGlobs }) => ({
@@ -1151,7 +1179,7 @@ export async function handlePlan(
   if (action === 'record_clarification') {
     return handleRecordClarificationAction(args, exec, rc, state, hooks);
   }
-  if (action === 'lock_plan') return handleLockPlanAction(args, rc, state, mem);
+  if (action === 'lock_plan') return handleLockPlanAction(args, rc, state, mem, hooks);
   if (action === 'refine_sketch') return handleRefineSketchAction(args, rc, state, mem, hooks);
   if (action === 'amend') return handleAmendAction(args, exec, rc, state, mem, hooks);
   return errRes('GUARD_BLOCKED', `Unknown berry_plan action: ${action}`);

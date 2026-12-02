@@ -16,8 +16,9 @@ import {
   recoverCrashNonDestructively,
   runDiffGuard,
   runNativeAnalyzers,
+  type SqliteStateStore,
 } from '@berrycode/engines';
-import { attachFirewallPostExecBridge } from './bridges/firewall-post-exec.js';
+import { attachFirewallPostExecBridge, settleBackgroundJobs } from './bridges/firewall-post-exec.js';
 import { attachFsIntentGuardBridge } from './bridges/fs-intent-guard.js';
 import {
   clearRunGoalRef,
@@ -27,6 +28,7 @@ import {
 } from './bridges/goal-subagent.js';
 import { acquireRetainedState, attachHmrRetainer } from './bridges/hmr-retainer.js';
 import { attachPreStepGateBridge } from './bridges/pre-step-gate.js';
+import { attachViolationContextBridge } from './bridges/violation-context.js';
 import { attachPromptContextBridge } from './bridges/prompt-context.js';
 import { attachStopGateBridge } from './bridges/stop-gate.js';
 import { attachToolSurfaceRestrictBridge } from './bridges/tool-surface-restrict.js';
@@ -42,6 +44,7 @@ import {
   probeAskUserTool,
   probeSubagentsService,
   readContextPressure,
+  resolveAgentService,
   type RunUsageSnapshot,
   type SessionEventMeter,
 } from './capabilities.js';
@@ -57,6 +60,7 @@ import {
   type DshAgent,
   type DshContext,
   type DshDisposable,
+  type DshJobsService,
   type DshPluginConfig,
   type DshSessionEvent,
 } from './dsh-types.js';
@@ -98,42 +102,7 @@ function handleJobSettledEvent(h: HostRuntimeHelpers, event: DshSessionEvent): v
     ...(jid ? [jid, `bg:${jid}`, `pty:${jid}`] : []),
     ...(tok ? [`bg:${tok}`, `pty:${tok}`] : []),
   ];
-  for (const key of keys) {
-    const snapEntry = h.state.bgJobSnapshots.get(key);
-    if (!snapEntry) continue;
-    h.state.bgJobSnapshots.delete(key);
-    const store = h.state.stores.get(snapEntry.workspaceRoot);
-    const run = store?.runInShortTx((tx) => tx.getRun(snapEntry.runId));
-    if (!run || run.state === 'IDLE') continue;
-    const denyAll =
-      run.state === 'PAUSED' ||
-      run.state === 'VERIFYING' ||
-      run.state === 'SCOPING' ||
-      run.activeUnitId === null;
-    const activeUnit = run.activeUnitId
-      ? store?.runInShortTx((tx) => tx.listUnits(run.runId)).find((u) => u.unitId === run.activeUnitId)
-      : undefined;
-    void h.gitEngine
-      .reconcilePostDispatch({
-        repoRoot: snapEntry.workspaceRoot,
-        snapshot: snapEntry.snapshot,
-        forbiddenGlobs: [],
-        ...(activeUnit?.allowedWriteGlobs.length
-          ? { allowedWriteGlobs: activeUnit.allowedWriteGlobs }
-          : {}),
-        ...(denyAll ? { denyAllWrites: true } : {}),
-        lockedPaths: [],
-      })
-      .then((rec) => {
-        if (rec.ok && rec.changedPaths.length > 0 && store) {
-          store.invalidateOraclesByPaths(run.runId, rec.changedPaths);
-        }
-      })
-      .catch(() => {
-        // ignore async settle errors
-      });
-  }
-  h.state.settleWriters(keys);
+  void settleBackgroundJobs({ state: h.state, service: h.service, gitEngine: h.gitEngine, ctx: h.ctx }, keys);
 }
 
 function handleUserMessageBoot(
@@ -196,19 +165,31 @@ function checkContextPressureAsync(
         : typeof (p as { ratio?: unknown } | null)?.ratio === 'number'
           ? Number((p as { ratio: number }).ratio)
           : 0;
-    if (ratio < threshold) return;
-    try {
-      store.runInShortTx((tx) => {
-        tx.appendEvent(
-          runId,
-          'checkpoint',
-          JSON.stringify({ kind: 'context_pressure_handoff', ratio, threshold }),
-        );
-      });
-    } catch {
-      /* ignore */
-    }
+    recordContextPressureHandoff(h.state, store, runId, ratio, threshold);
   });
+}
+
+/**
+ * Writes the context-pressure handoff checkpoint at most once per run per compaction epoch.
+ * The latch is cleared on `compaction/end` and when the run is cleared. Returns true when a checkpoint was written.
+ */
+export function recordContextPressureHandoff(
+  state: BerrycodeRuntimeState,
+  store: Pick<SqliteStateStore, 'runInShortTx'>,
+  runId: string,
+  ratio: number,
+  threshold: number,
+): boolean {
+  if (ratio < threshold || state.contextPressureLatched.has(runId)) return false;
+  try {
+    store.runInShortTx((tx) => {
+      tx.appendEvent(runId, 'checkpoint', JSON.stringify({ kind: 'context_pressure_handoff', ratio, threshold }));
+    });
+  } catch {
+    return false;
+  }
+  state.contextPressureLatched.add(runId);
+  return true;
 }
 
 function handleUsageUpdatedEvent(
@@ -532,6 +513,16 @@ async function handleResumeCommand(
   return formatResumeResult(plan, a4);
 }
 
+/** StartRunHooks step shared by every tier: snapshot pre-existing dirty paths so they are not blamed on the run. */
+export async function recordRunWipBaseline(state: BerrycodeRuntimeState, runId: string, sessionId: string): Promise<void> {
+  const ws = state.sessionToRun.get(sessionId)?.workspaceRoot;
+  if (!ws || !existsSync(join(ws, '.git'))) return;
+  const wip = (await listDirtyPaths(ws))
+    .filter((d) => d.status !== '!')
+    .map((d) => d.path);
+  state.runWipBaselines.set(runId, wip);
+}
+
 function buildCommandHooks(
   h: HostRuntimeHelpers,
   meter: SessionEventMeter,
@@ -552,14 +543,11 @@ function buildCommandHooks(
   };
 
   return {
+    onStartRun: async ({ runId, sessionId }) => {
+      await recordRunWipBaseline(h.state, runId, sessionId);
+      h.emitProj(sessionId);
+    },
     onStartUltracode: async ({ runId, objective, sessionId, agent }) => {
-      const ws = h.state.sessionToRun.get(sessionId)?.workspaceRoot;
-      if (ws && existsSync(join(ws, '.git'))) {
-        const wip = (await listDirtyPaths(ws))
-          .filter((d) => d.status !== '!')
-          .map((d) => d.path);
-        h.state.runWipBaselines.set(runId, wip);
-      }
       await ensureRunGoalDriver(h.ctx, h.resolveAgent(agent, sessionId), {
         runId,
         objective,
@@ -606,6 +594,31 @@ function buildCommandHooks(
   };
 }
 
+/**
+ * Cancels in-flight background writers for a run. V2-R01: the jobs service is resolved through
+ * `resolveAgentService` for the run's root agent, because Desktop presets isolate services per agent.
+ */
+export async function cancelRunBackgroundWriters(
+  ctx: DshContext,
+  state: BerrycodeRuntimeState,
+  runId: string,
+  resolveAgent: (agent: DshAgent | undefined, sessionId: string) => DshAgent | undefined,
+): Promise<void> {
+  const owner = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
+  const ownerAgent = owner ? resolveAgent(undefined, owner[0]) : undefined;
+  const jobsSvc = resolveAgentService<DshJobsService>(ctx, 'jobs', ownerAgent);
+  const writers = state.activeBackgroundWriters.get(runId);
+  if (!jobsSvc?.cancel || !writers) return;
+  for (const key of [...writers]) {
+    if (!key.startsWith('bg:')) continue;
+    try {
+      await jobsSvc.cancel(key.slice(3), 'berrycode_run_paused_or_ended');
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeServiceImpl {
   const bucket = acquireRetainedState(name);
   const state = bucket.state;
@@ -643,19 +656,8 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
     getCommandHooks: () => sharedCommandHooks,
   };
 
-  const cancelActiveBgWriters = async (runId: string): Promise<void> => {
-    const jobsSvc = ctx.get?.('jobs');
-    const writers = state.activeBackgroundWriters.get(runId);
-    if (!jobsSvc?.cancel || !writers) return;
-    for (const key of [...writers]) {
-      if (!key.startsWith('bg:')) continue;
-      try {
-        await jobsSvc.cancel(key.slice(3), 'berrycode_run_paused_or_ended');
-      } catch {
-        /* ignore */
-      }
-    }
-  };
+  const cancelActiveBgWriters = (runId: string): Promise<void> =>
+    cancelRunBackgroundWriters(ctx, state, runId, resolveAgent);
   const releaseGoalForRun = async (
     runId: string,
     agent: DshAgent | undefined,
@@ -691,6 +693,7 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
     },
     onCompactionEnd: (runId) => {
       state.compactionReanchorRuns.add(runId);
+      state.contextPressureLatched.delete(runId);
     },
     onUsageUpdated: (runId, _deltaTokens, totals) => handleUsageUpdatedEvent(helpers, runId, totals),
   });
@@ -702,13 +705,14 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
       meter.resetRun(rid);
       queueMicrotask(() => clearRunGoalRef(rid));
     }),
-    state.onRunPaused((rid, reason) => {
-      void releaseGoalForRun(rid, undefined, reason);
-    }),
+    state.onRunPaused((rid, reason) => releaseGoalForRun(rid, undefined, reason)),
   );
 
   disposers.push(attachPromptContextBridge(ctx, service, state, config));
+  const violationCtx = attachViolationContextBridge(ctx);
+  disposers.push(() => violationCtx.dispose());
   const firewall = attachFirewallPostExecBridge(ctx, {
+    onReconciled: violationCtx.onReconciled,
     state,
     service,
     gitEngine,
@@ -955,6 +959,7 @@ export * from './bridges/firewall-post-exec.js';
 export * from './bridges/tool-surface-restrict.js';
 export * from './bridges/fs-intent-guard.js';
 export * from './bridges/pre-step-gate.js';
+export * from './bridges/violation-context.js';
 export * from './bridges/workflow-templates.js';
 export * from './bridges/workflow-assess-gate.js';
 export * from './bridges/v2-assess-helpers.js';

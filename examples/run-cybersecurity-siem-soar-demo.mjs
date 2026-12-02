@@ -37,6 +37,7 @@ import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { machineBudget, perfBudget } from './perf-budget.mjs';
 import {
+  createFastImportStream,
   createIsolatedDshHost,
   detectToolchain,
   gitSync,
@@ -942,25 +943,6 @@ function buildSiemFileEntries(cargoTargetPosix, benignCorpus) {
   return entries;
 }
 
-function createFastImportStream(entries) {
-  const chunks = [];
-  const pushStr = (s) => chunks.push(Buffer.from(s, 'utf8'));
-  const baseEpoch = 1_732_500_000;
-  pushStr('commit refs/heads/main\nmark :1\n');
-  pushStr(`author SIEM SOAR Bot <secops@berrycode.local> ${baseEpoch} +0000\n`);
-  pushStr(`committer SIEM SOAR Bot <secops@berrycode.local> ${baseEpoch} +0000\n`);
-  const msg = Buffer.from('feat(siem): seed 3,600+ file enterprise SIEM/SOAR detection platform\n', 'utf8');
-  pushStr(`data ${msg.length}\n`);
-  chunks.push(msg);
-  for (const [relPath, buf, mode] of entries) {
-    pushStr(`M ${mode} inline ${relPath}\ndata ${buf.length}\n`);
-    chunks.push(buf);
-    pushStr('\n');
-  }
-  pushStr('\ndone\n');
-  return Buffer.concat(chunks);
-}
-
 function createSiemSandbox(cargoInfo, benignCorpus) {
   const t0 = performance.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-berrycode-siem-soar-demo47-')));
@@ -984,7 +966,12 @@ function createSiemSandbox(cargoInfo, benignCorpus) {
     const entries = buildSiemFileEntries(cargoTargetPosix, benignCorpus);
     execFileSync('git', ['fast-import', '--quiet'], {
       cwd: repoRoot,
-      input: createFastImportStream(entries),
+      input: createFastImportStream(entries, {
+        author: 'SIEM SOAR Bot',
+        email: 'secops@berrycode.local',
+        epoch: 1_732_500_000,
+        message: 'feat(siem): seed 3,600+ file enterprise SIEM/SOAR detection platform\n',
+      }),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     gitSync(repoRoot, ['checkout', '-f', 'main']);
@@ -1210,7 +1197,7 @@ async function main() {
       hostStage2.emit('session/event', { type: 'tool/executed', agentId: 'pf-s2-3', toolName: 'glob', payload: { callId: 'pf-s2-3' } });
       return {
         id: 'wf-preflight-s2-47',
-        agentsStarted: 3,
+        agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: '3,600+ file Enterprise Cybersecurity SIEM/SOAR platform with locked detection rules and security guards.',
           autoResolvedDecisions: [
@@ -1624,7 +1611,7 @@ async function main() {
       hostMain.emit('session/event', { type: 'tool/executed', agentId: 'pf-siem-3', toolName: 'glob', payload: { callId: 'pf3' } });
       return {
         id: 'wf-preflight-siem-47',
-        agentsStarted: 3,
+        agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: '3,600+ file Enterprise Cybersecurity SIEM/SOAR Detection Platform across Go, Python, Rust, and TypeScript.',
           autoResolvedDecisions: [
@@ -1737,6 +1724,12 @@ async function main() {
     assert.equal(lockRes.ok, true, `Stage 3 lock_plan failed: ${JSON.stringify(lockRes)}`);
     assert.equal(lockRes.state, 'EXECUTING');
 
+    const reqEvidenceSymbol = new Map([
+      ['REQ-GO', 'ParseCefLine'],
+      ['REQ-PY', 'plan_containment'],
+      ['REQ-RS', 'inspect_frame'],
+      ['REQ-TS', 'classifyIncident'],
+    ]);
     const reqEvidenceRef = new Map();
 
     // 3a. Language #1 — Real Go SIEM Collector (`go test -json`) RED -> GREEN
@@ -1886,6 +1879,7 @@ async function main() {
             reqId,
             status: 'VERIFIED_100',
             evidenceRef: reqEvidenceRef.get(reqId),
+            evidenceSymbol: reqEvidenceSymbol.get(reqId) ?? '',
             gap: '',
           })),
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },

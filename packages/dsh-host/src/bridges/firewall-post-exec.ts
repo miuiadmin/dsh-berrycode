@@ -11,6 +11,7 @@ import {
   evaluateWrite,
   normalizePosixPath,
   recordC5FirewallBlock,
+  recordC5NoProgress,
   resetC5FirewallOnPositiveProgress,
   sha256Hex,
   type BerryErrorCode,
@@ -54,6 +55,7 @@ import {
   resolveEffectiveShellCwd,
   validateScopingTargetPath,
 } from '../v2-enforcement.js';
+import { checkDraftRepairWrites } from './draft-repair-gate.js';
 import {
   detectShellR1,
   expandEnvPath,
@@ -171,6 +173,8 @@ interface ActiveRunPolicy {
   readonly denyBackgroundWriters: boolean;
   readonly scopingNewTestsOnly: boolean;
   readonly denyExistingPaths: ReadonlySet<string>;
+  /** Pre-red draft tests editable by the active unit; writes go through the bounded repair gate. */
+  readonly draftTestPaths?: readonly string[];
   readonly stateBlockReason?: string;
   readonly tampered?: string;
   readonly noLease?: boolean;
@@ -218,8 +222,32 @@ const makeToolFailure = (
   error: { message: text, info: { name: 'BerrycodeFirewallError', code } },
 });
 
-const execIdStr = (exec: DshToolExecution): string =>
-  nonEmpty(exec.callId) ?? (typeof exec.token === 'string' ? exec.token : 'exec');
+const SYMBOL_TOKEN_IDS = new Map<symbol, string>();
+const SYMBOL_TOKEN_ID_CAP = 1024;
+let symbolTokenSeq = 0;
+
+/** Stable per-execution id for symbol tokens; never collapses distinct executions to a constant. */
+const symbolTokenId = (tok: symbol): string => {
+  const known = SYMBOL_TOKEN_IDS.get(tok);
+  if (known) return known;
+  symbolTokenSeq += 1;
+  const id = `sym:${symbolTokenSeq}`;
+  if (SYMBOL_TOKEN_IDS.size >= SYMBOL_TOKEN_ID_CAP) {
+    SYMBOL_TOKEN_IDS.delete(SYMBOL_TOKEN_IDS.keys().next().value!);
+  }
+  SYMBOL_TOKEN_IDS.set(tok, id);
+  return id;
+};
+
+/** C5 dedup key for one tool execution: callId, then string token, then a stable id per symbol token. */
+export function execTokenKey(exec: { readonly callId?: string; readonly token?: string | symbol }): string | undefined {
+  const call = nonEmpty(exec.callId);
+  if (call) return call;
+  if (typeof exec.token === 'string' && exec.token.length > 0) return exec.token;
+  return typeof exec.token === 'symbol' ? symbolTokenId(exec.token) : undefined;
+}
+
+const execIdStr = (exec: DshToolExecution): string => execTokenKey(exec) ?? `anon:${(symbolTokenSeq += 1)}`;
 
 const decisionFromExt = (
   extId: string,
@@ -341,7 +369,7 @@ const pauseRunTampered = (
 
 function buildStoredRunPolicy(
   deps: FirewallBridgeDeps,
-  binding: SessionRunBinding,
+  binding: Pick<SessionRunBinding, 'runId' | 'workspaceRoot'>,
   store: SqliteStateStore,
   ov: LockedPathsOverride | undefined,
 ): ActiveRunPolicy | null {
@@ -375,7 +403,6 @@ function buildStoredRunPolicy(
   const stPol = buildV2StateWritePolicy({
     state: snap.run.state,
     activeUnit,
-    liveUnitWriteGlobs: liveUnits.flatMap((u) => u.allowedWriteGlobs),
     pauseReason: snap.run.pauseReason ?? deps.state.pauseReasons.get(binding.runId) ?? null,
     draftTestPaths: locks.draftTestPaths,
   });
@@ -397,6 +424,7 @@ function buildStoredRunPolicy(
     denyBackgroundWriters: stPol.denyBackgroundWriters,
     scopingNewTestsOnly: stPol.scopingNewTestsOnly,
     denyExistingPaths: denyExisting,
+    draftTestPaths: locks.draftTestPaths,
     ...(stPol.reason ? { stateBlockReason: stPol.reason } : {}),
     ...(stPol.mode === 'executing_no_lease' ? { noLease: true } : {}),
   };
@@ -500,8 +528,7 @@ function checkActivePolicyRestrictions(
     );
   }
   const blockedOpaqueWrite =
-    activePolicy.denyAllWrites &&
-    !activePolicy.noLease &&
+    (activePolicy.denyAllWrites || activePolicy.noLease === true) &&
     !isReadOnlyToolName(exec.name) &&
     !HOST_INTERNAL_TOOLS.has(exec.name) &&
     extractTargetPaths(exec).length === 0;
@@ -818,7 +845,7 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
       if (decision) return out(decision, activePolicy, resolvedPaths);
     }
   }
-  return out(undefined, activePolicy, resolvedPaths);
+  return out(checkDraftRepairWrites(exec, activePolicy, resolvedPaths, mkBlock), activePolicy, resolvedPaths);
 }
 
 interface GuardEvalCacheEntry {
@@ -961,6 +988,30 @@ function handleFailedReconcile(
   return c5 ? `${c5} (${baseErr})` : baseErr;
 }
 
+/**
+ * V2-R07 no-progress track: identical (tool, normalizedArgsHash, workspaceTreeEpoch, resultErrorHash)
+ * error results trip C5_DEADLOCK. Only error results count; any legitimate write bumps the epoch and resets.
+ */
+function recordNoProgressResult(
+  exec: DshToolExecution,
+  policy: ActiveRunPolicy,
+  result: DshToolResult,
+  deps: FirewallBridgeDeps,
+): string | null {
+  if (!policy.store) return null;
+  const epoch = policy.store.runInShortTx((tx) => tx.getRun(policy.runId))?.workspaceTreeEpoch ?? 0;
+  const argsHash = sha256Hex(snapArgs(exec.arguments) ?? String(exec.arguments)).slice(0, 16);
+  const errHash = sha256Hex(extractResultText(result.content).slice(0, 4096)).slice(0, 16);
+  const key = `${exec.name}:${argsHash}:${epoch}:${errHash}`;
+  const res = recordC5NoProgress(deps.state.c5Tracks.get(policy.runId) ?? createC5TrackState(epoch), key, epoch);
+  deps.state.c5Tracks.set(policy.runId, res.next);
+  if (!res.tripped) return null;
+  const msg = `Paused after ${res.count} identical failing ${exec.name} results with no workspace progress (epoch ${epoch})`;
+  return pauseRunWithReason(deps.state, policy.store, policy.runId, 'C5_DEADLOCK', msg)
+    ? `[C5_DEADLOCK] Run ${policy.runId} paused: ${msg}. Stop retrying and wait for human /berry status, /berry amend, or /berry resume.`
+    : null;
+}
+
 async function reconcileDispatchedTool(
   exec: DshToolExecution,
   policy: ActiveRunPolicy,
@@ -1091,6 +1142,10 @@ export async function wrapToolExecution(
     }
   }
   if (didThrow) throw thrown;
+  if (!postErr && result?.isError) {
+    const c5 = recordNoProgressResult(exec, policy, result, deps);
+    if (c5) return makeToolFailure(`${c5}\n${extractResultText(result.content)}`, 'FIREWALL_BLOCKED', isRealDshExec(exec));
+  }
   if (!postErr) return result as DshToolResult;
   const prevErr = result?.isError ? extractResultText(result.content) : '';
   return makeToolFailure(
@@ -1098,6 +1153,54 @@ export async function wrapToolExecution(
     postCode,
     isRealDshExec(exec),
   );
+}
+
+function loadSettlePolicy(
+  deps: FirewallBridgeDeps,
+  entry: { readonly runId: string; readonly workspaceRoot: string },
+): ActiveRunPolicy | null {
+  const store = deps.state.stores.get(entry.workspaceRoot);
+  if (!store) return null;
+  try {
+    return buildStoredRunPolicy(deps, entry, store, deps.getLockedPaths?.(entry.runId));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    pauseRunTampered(deps.state, store, entry.runId, msg);
+    return null;
+  }
+}
+
+async function settleOneBackgroundJob(deps: FirewallBridgeDeps, key: string): Promise<void> {
+  const entry = deps.state.bgJobSnapshots.get(key);
+  if (!entry) return;
+  deps.state.bgJobSnapshots.delete(key);
+  const policy = loadSettlePolicy(deps, entry);
+  if (!policy) return;
+  const locked = [...new Set([...policy.lockedTestPaths, ...policy.lockedClosurePaths])];
+  const exec: DshToolExecution = { token: key, callId: key, name: 'job/settled', arguments: {} };
+  await reconcileDispatchedTool(exec, policy, entry.snapshot, locked, false, deps);
+}
+
+/**
+ * job/settled 写后对账（V2-R04）：与前台同一完整策略（forbidden + 治理 globs、锁定测试与闭包、状态写锁、
+ * 篡改哨兵、C5、未决回滚）。写者在对账结束前保持登记，期间 unit_ready / close 被 BACKGROUND_JOB_ACTIVE 拦截。
+ */
+export async function settleBackgroundJobs(deps: FirewallBridgeDeps, keys: readonly string[]): Promise<void> {
+  const pending = keys.filter((k) => deps.state.bgJobSnapshots.has(k));
+  deps.state.settleWriters(keys.filter((k) => !pending.includes(k)));
+  await Promise.all(pending.map((key) => settleAndRelease(deps, key)));
+}
+
+async function settleAndRelease(deps: FirewallBridgeDeps, key: string): Promise<void> {
+  const runId = deps.state.bgJobSnapshots.get(key)?.runId ?? '';
+  try {
+    await settleOneBackgroundJob(deps, key);
+  } catch {
+    // Fail closed: keep the writer registered and latch a pending rollback so unit_ready / close stay blocked.
+    deps.state.pendingFirewallRollbacks.set(runId, (deps.state.pendingFirewallRollbacks.get(runId) ?? 0) + 1);
+    return;
+  }
+  deps.state.settleWriters([key]);
 }
 
 function resolveChildRootSession(

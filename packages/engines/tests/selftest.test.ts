@@ -73,15 +73,18 @@ describe('packages/engines barrel exports & 17-leg selftest engine', () => {
     for (const leg of report.legs) {
       expect(leg.ok, `Leg ${leg.leg} (${leg.name}) failed: ${leg.detail}`).toBe(true);
       expect(leg.durationMs).toBeGreaterThanOrEqual(0);
+      expect(leg.detail.length).toBeGreaterThan(0);
     }
     expect(report.passed).toBe(SELFTEST_LEG_COUNT);
     expect(report.ok).toBe(true);
   }, Math.round(harnessBudget(15_000)));
 
   it('turns RED on leg 2 (and leg 15) when a sabotaged mute diffGuardFn is injected', async () => {
+    const statusBefore = gitStatusPorcelain();
     const report = await runBerrySelftest({
       diffGuardFn: () => ({ ok: true, durationMs: 0, findings: [] }),
     });
+    expect(gitStatusPorcelain()).toBe(statusBefore);
 
     expect(report.ok).toBe(false);
     expect(report.total).toBe(SELFTEST_LEG_COUNT);
@@ -93,6 +96,7 @@ describe('packages/engines barrel exports & 17-leg selftest engine', () => {
   }, Math.round(harnessBudget(15_000)));
 
   it('turns RED on leg 11 when a sabotaged verifyAssessmentHook blindly trusts shell verdicts', async () => {
+    const statusBefore = gitStatusPorcelain();
     const report = await runBerrySelftest({
       verifyAssessmentHook: (_repoRoot, _reqs, _oracles, assessment) => ({
         verdict: assessment.verdict,
@@ -100,6 +104,7 @@ describe('packages/engines barrel exports & 17-leg selftest engine', () => {
         blockingGaps: [],
       }),
     });
+    expect(gitStatusPorcelain()).toBe(statusBefore);
 
     expect(report.ok).toBe(false);
     expect(report.total).toBe(SELFTEST_LEG_COUNT);

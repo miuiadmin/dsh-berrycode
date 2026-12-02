@@ -751,19 +751,24 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
     expect(scopingGoalDeny?.reason).toContain('berry_step(close)');
 
     // 2. Drive SCOPING -> EXECUTING cleanly via preflight + record_clarification + lock_plan
-    harness.setWorkflowHandler(async () => ({
-      id: 'wf-preflight-s1',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Billing module at src/billing.mjs.',
-        candidateRequirements: [
-          { id: 'REQ-1', kind: 'REQ', statement: 'Compute subtotal accurately', source: 'objective' },
-          { id: 'REQ-2', kind: 'EDGE', statement: 'Reject negative billing amounts', source: 'objective' },
-        ],
-        autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/billing.test.mjs:1' }],
-        blockingQuestions: [],
-      }),
-    }));
+    harness.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        harness.emit('session/event', { type: 'tool/executed', agentId: `pf-stopgatean756-reader-${i}`, toolName: 'read', payload: { callId: `pf-stopgatean756-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-s1',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Billing module at src/billing.mjs.',
+          candidateRequirements: [
+            { id: 'REQ-1', kind: 'REQ', statement: 'Compute subtotal accurately', source: 'objective' },
+            { id: 'REQ-2', kind: 'EDGE', statement: 'Reject negative billing amounts', source: 'objective' },
+          ],
+          autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/billing.test.mjs:1' }],
+          blockingQuestions: [],
+        }),
+      };
+    });
     expect((await harness.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
     expect((await harness.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
     const lockRes = await harness.callBerryTool(
@@ -1064,21 +1069,26 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
     });
 
     // Preflight + record_clarification + lock_plan (4 reqs, 4 units, 2 behavioral oracles)
-    harness.setWorkflowHandler(async () => ({
-      id: 'wf-preflight-s3',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Two modules src/a.mjs and src/b.mjs with locked tests.',
-        candidateRequirements: [
-          { id: 'REQ-1', kind: 'REQ', statement: 'Implement modA', source: 'objective' },
-          { id: 'REQ-2', kind: 'REQ', statement: 'Implement modA2', source: 'objective' },
-          { id: 'REQ-3', kind: 'REQ', statement: 'Implement modA3', source: 'objective' },
-          { id: 'REQ-4', kind: 'REQ', statement: 'Implement modB', source: 'objective' },
-        ],
-        autoResolvedDecisions: [{ topic: 'Tests', decision: 'node --test', evidence: 'tests/a.test.mjs:1' }],
-        blockingQuestions: [],
-      }),
-    }));
+    harness.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        harness.emit('session/event', { type: 'tool/executed', agentId: `pf-stopgatean1069-reader-${i}`, toolName: 'read', payload: { callId: `pf-stopgatean1069-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-s3',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Two modules src/a.mjs and src/b.mjs with locked tests.',
+          candidateRequirements: [
+            { id: 'REQ-1', kind: 'REQ', statement: 'Implement modA', source: 'objective' },
+            { id: 'REQ-2', kind: 'REQ', statement: 'Implement modA2', source: 'objective' },
+            { id: 'REQ-3', kind: 'REQ', statement: 'Implement modA3', source: 'objective' },
+            { id: 'REQ-4', kind: 'REQ', statement: 'Implement modB', source: 'objective' },
+          ],
+          autoResolvedDecisions: [{ topic: 'Tests', decision: 'node --test', evidence: 'tests/a.test.mjs:1' }],
+          blockingQuestions: [],
+        }),
+      };
+    });
     expect((await harness.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
     expect((await harness.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
     const lockRes = await harness.callBerryTool(
@@ -1188,7 +1198,7 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
             { reqId: 'REQ-1', status: 'DRIFTED', evidenceRef: 'src/a.mjs:1', gap: 'orc-a stale after ripple' },
             { reqId: 'REQ-2', status: 'DRIFTED', evidenceRef: 'src/a.mjs:2', gap: 'orc-a stale after ripple' },
             { reqId: 'REQ-3', status: 'DRIFTED', evidenceRef: 'src/a.mjs:3', gap: 'orc-a stale after ripple' },
-            { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/b.mjs:1', gap: '' },
+            { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/b.mjs:1', evidenceSymbol: 'MOD_B', gap: '' },
           ],
           remediationTasks: [{ title: 'Re-verify stale oracles at the new tree epoch', reqIds: ['REQ-1', 'REQ-2', 'REQ-3', 'REQ-4'], priority: 'P0' }],
         }),
@@ -1255,10 +1265,10 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
           requirementAudit: [
-            { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/a.mjs:1', gap: '' },
-            { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/a.mjs:2', gap: '' },
-            { reqId: 'REQ-3', status: 'VERIFIED_100', evidenceRef: 'src/a.mjs:3', gap: '' },
-            { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/b.mjs:1', gap: '' },
+            { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/a.mjs:1', evidenceSymbol: 'MOD_A', gap: '' },
+            { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/a.mjs:2', evidenceSymbol: 'MOD_A', gap: '' },
+            { reqId: 'REQ-3', status: 'VERIFIED_100', evidenceRef: 'src/a.mjs:3', evidenceSymbol: 'MOD_A', gap: '' },
+            { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/b.mjs:1', evidenceSymbol: 'MOD_B', gap: '' },
           ],
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
         }),

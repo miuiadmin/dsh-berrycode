@@ -817,8 +817,11 @@ export async function detectAvailableModelFamilies(
       models = settled.flatMap((r) =>
         r.status === 'fulfilled' && Array.isArray(r.value) ? r.value : [],
       );
-    } else {
+    } else if (provider !== undefined) {
       models = await llm.listModels(provider);
+    } else {
+      // No listProviders and no explicit provider: never call listModels(undefined) (DSH throws NO_ADAPTER).
+      return 1;
     }
     if (!Array.isArray(models) || models.length === 0) return 1;
     const families = models.map(extractModelFamily).filter((f): f is string => f !== null);

@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  FSM_EDGES,
   HIGH_RISK_SEGMENTS,
   MAX_FLAKE_ISOLATIONS,
   MAX_INFRA_RETRIES,
@@ -771,14 +770,9 @@ describe('Matrix 4 — FSM Purity & Immutability Matrix (transitionRun)', () => 
     expect(evaluated).toBe(RUN_STATES.length * CANONICAL_ALL_EVENTS.length);
   });
 
-  it('keeps FSM_EDGES exact (14 edges covering all 5 RUN_STATES) and consistent with allowedEventsFrom', () => {
-    expect(FSM_EDGES).toHaveLength(14);
-    for (const state of RUN_STATES) {
-      const expected = FSM_EDGES.filter((e) => e.from === state).map((e) => e.event);
-      expect(allowedEventsFrom(state)).toEqual(expected);
-      expect(expected.length).toBeGreaterThan(0);
-    }
-  });
+  // 注：FSM_EDGES 元数据一致性（14 边 / allowedEventsFrom 派生）已由
+  // packages/core/tests/fsm.test.ts 的逐边精确表 + allowedEventsFrom 精确表覆盖
+  // （更强断言、同层 fast），此处不再保留弱化副本。
 });
 
 // =============================================================================

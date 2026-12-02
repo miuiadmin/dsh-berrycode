@@ -1100,9 +1100,12 @@ async function executeSingleTaskArm(
           if (opts.script !== PREFLIGHT_WORKFLOW_SCRIPT || opts.meta.name !== PREFLIGHT_WORKFLOW_META.name) {
             throw new Error('Unexpected workflow script in T3 preflight');
           }
+          for (let i = 1; i <= 3; i += 1) {
+            host.emit('session/event', { type: 'tool/executed', agentId: `pf-runner1105-reader-${i}`, toolName: 'read', payload: { callId: `pf-runner1105-read-${i}` } });
+          }
           return {
             id: `wf-preflight-${task.id}`,
-            agentsStarted: 3,
+            agentsStarted: 4,
             result: Promise.resolve({
               codebaseSummary: `Mapped ${task.id} workspace`,
               candidateRequirements: reqList.map((r) => ({ id: r.id, kind: 'REQ', statement: r.statement, source: 'objective' })),
@@ -1124,7 +1127,7 @@ async function executeSingleTaskArm(
       const runFinalAttestedAssessAndClose = async (
         targetHost: MockAblationHost,
         targetCtx: { readonly sessionId: string; readonly workspaceRoot: string; readonly agent: DshAgent },
-        auditItems: readonly { readonly reqId: string; readonly evidenceRef: string }[],
+        auditItems: readonly { readonly reqId: string; readonly evidenceRef: string; readonly evidenceSymbol: string }[],
       ): Promise<void> => {
         targetHost.setWorkflowHandler(async (opts) => {
           if (opts.script !== ASSESSMENT_WORKFLOW_SCRIPT || opts.meta.name !== ASSESSMENT_WORKFLOW_META.name) {
@@ -1137,7 +1140,7 @@ async function executeSingleTaskArm(
             agentsStarted: 2,
             result: Promise.resolve({
               verdict: 'READY_FOR_100PCT_CLOSEOUT',
-              requirementAudit: auditItems.map((it) => ({ reqId: it.reqId, status: 'VERIFIED_100', evidenceRef: it.evidenceRef, gap: '' })),
+              requirementAudit: auditItems.map((it) => ({ reqId: it.reqId, status: 'VERIFIED_100', evidenceRef: it.evidenceRef, evidenceSymbol: it.evidenceSymbol, gap: '' })),
               evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
               planMandatedDefects: [],
               remediationTasks: [],
@@ -1205,7 +1208,7 @@ async function executeSingleTaskArm(
               agentsStarted: 2,
               result: Promise.resolve({
                 verdict: 'REFINE_NEXT_SLICE',
-                requirementAudit: allReqs.map((r, idx) => ({ reqId: r.id, status: 'VERIFIED_100', evidenceRef: idx < 5 ? `src/mod-${idx + 1}.mjs:2` : 'src/shared.mjs:1', gap: '' })),
+                requirementAudit: allReqs.map((r, idx) => ({ reqId: r.id, status: 'VERIFIED_100', evidenceRef: idx < 5 ? `src/mod-${idx + 1}.mjs:2` : 'src/shared.mjs:1', evidenceSymbol: 'addOffset', gap: '' })),
                 evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
                 planMandatedDefects: [],
                 remediationTasks: [],
@@ -1242,7 +1245,7 @@ async function executeSingleTaskArm(
           await runFinalAttestedAssessAndClose(
             host,
             execCtx,
-            allReqs.map((r, idx) => ({ reqId: r.id, evidenceRef: `src/mod-${idx + 1}.mjs:2` })),
+            allReqs.map((r, idx) => ({ reqId: r.id, evidenceRef: `src/mod-${idx + 1}.mjs:2`, evidenceSymbol: 'addOffset' })),
           );
           qualityPassed =
             Array.from({ length: 10 }, (_, idx) => existsSync(join(ws.repoRoot, `src/mod-${idx + 1}.mjs`))).every(Boolean) &&
@@ -1312,8 +1315,8 @@ async function executeSingleTaskArm(
           host.recordTurnUsage(sessionId, `${task.id}-t2`, { uncachedInput: 2150 + capsuleTokens * 5, output: 1220, cacheRead: 4500, cacheWrite: 200 }, 330);
 
           await runFinalAttestedAssessAndClose(host, execCtx, [
-            ...baseReqs.map((r, idx) => ({ reqId: r.id, evidenceRef: `src/step-${idx + 1}.mjs:1` })),
-            { reqId: 'AMD-1', evidenceRef: 'src/audit-header.mjs:1' },
+            ...baseReqs.map((r, idx) => ({ reqId: r.id, evidenceRef: `src/step-${idx + 1}.mjs:1`, evidenceSymbol: 'STEP' })),
+            { reqId: 'AMD-1', evidenceRef: 'src/audit-header.mjs:1', evidenceSymbol: 'AUDIT_HEADER' },
           ]);
           qualityPassed =
             Array.from({ length: 8 }, (_, idx) => existsSync(join(ws.repoRoot, `src/step-${idx + 1}.mjs`))).every(Boolean) &&
@@ -1420,7 +1423,7 @@ async function executeSingleTaskArm(
             await runFinalAttestedAssessAndClose(
               recoveredHost,
               recoveredCtx,
-              baseReqs.map((r, idx) => ({ reqId: r.id, evidenceRef: `src/worker-${idx + 1}.mjs:1` })),
+              baseReqs.map((r, idx) => ({ reqId: r.id, evidenceRef: `src/worker-${idx + 1}.mjs:1`, evidenceSymbol: 'WORKER' })),
             );
             const postCrashSnapshot = recoveredHost.meter.getUsage(sessionId);
             const combined = addBuckets(
@@ -1548,7 +1551,7 @@ async function executeSingleTaskArm(
           await runFinalAttestedAssessAndClose(
             host,
             execCtx,
-            baseReqs.map((r, idx) => ({ reqId: r.id, evidenceRef: `src/mod-${idx + 1}.mjs:1` })),
+            baseReqs.map((r, idx) => ({ reqId: r.id, evidenceRef: `src/mod-${idx + 1}.mjs:1`, evidenceSymbol: 'export const MOD' })),
           );
           qualityPassed =
             Array.from({ length: 8 }, (_, idx) => existsSync(join(ws.repoRoot, `src/mod-${idx + 1}.mjs`))).every(Boolean) &&
@@ -1642,16 +1645,21 @@ async function executeSingleTaskArm(
         const state = acquireRetainedState(pluginName).state;
         runId = state.stores.get(ws.repoRoot)!.getActiveRun(ws.repoRoot)!.runId;
 
-        host.setWorkflowHandler(async () => ({
-          id: 'wf-sec2-preflight',
-          agentsStarted: 3,
-          result: Promise.resolve({
-            codebaseSummary: 'Service module',
-            candidateRequirements: [{ id: 'REQ-S2', kind: 'REQ', statement: 'Keep service ready', source: 'objective' }],
-            autoResolvedDecisions: [],
-            blockingQuestions: [],
-          }),
-        }));
+        host.setWorkflowHandler(async () => {
+          for (let i = 1; i <= 3; i += 1) {
+            host.emit('session/event', { type: 'tool/executed', agentId: `pf-runner1647-reader-${i}`, toolName: 'read', payload: { callId: `pf-runner1647-read-${i}` } });
+          }
+          return {
+            id: 'wf-sec2-preflight',
+            agentsStarted: 4,
+            result: Promise.resolve({
+              codebaseSummary: 'Service module',
+              candidateRequirements: [{ id: 'REQ-S2', kind: 'REQ', statement: 'Keep service ready', source: 'objective' }],
+              autoResolvedDecisions: [],
+              blockingQuestions: [],
+            }),
+          };
+        });
         await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
         await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx);
         await host.callBerryTool('berry_plan', {
@@ -1670,7 +1678,7 @@ async function executeSingleTaskArm(
           agentsStarted: 0,
           result: Promise.resolve({
             verdict: 'READY_FOR_100PCT_CLOSEOUT',
-            requirementAudit: [{ reqId: 'REQ-S2', status: 'VERIFIED_100', evidenceRef: 'src/service.mjs:1', gap: '' }],
+            requirementAudit: [{ reqId: 'REQ-S2', status: 'VERIFIED_100', evidenceRef: 'src/service.mjs:1', evidenceSymbol: 'SERVICE_READY', gap: '' }],
           }),
         }));
         const emptyShell = await host.callBerryTool('berry_step', { action: 'assess', checkpoint: 'final_100pct' }, execCtx);

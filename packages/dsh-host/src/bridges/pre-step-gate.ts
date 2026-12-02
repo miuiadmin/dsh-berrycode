@@ -44,6 +44,8 @@ export interface PreStepGateDeps {
   readonly config?: DshPluginConfig;
   readonly getCommandHooks?: () => CommandHostHooks | undefined;
   readonly pendingBoots?: Map<string, Promise<unknown>>;
+  /** Delivers control-command results to the human without adding them to the model context. */
+  readonly notifyHuman?: (ctx: DshContext, agent: DshAgent, sid: string, text: string) => Promise<void> | void;
 }
 
 function extractUserText(messages: readonly DshUserMessage[]): string {
@@ -168,11 +170,7 @@ async function handlePausedPreStep(
   deps: PreStepGateDeps,
   pausedDiagStepBySession: Map<string, number>,
 ): Promise<DshPreStepDecision> {
-  if (pauseReason === 'CONTROL_PLANE_TAMPERED') {
-    throw new Error(
-      `[CONTROL_PLANE_TAMPERED] Run ${binding.runId} halted (0-Token). Run \`berrycode status\` / \`berrycode rollback\` offline or send \`/berry abort\` in session.`,
-    );
-  }
+  if (pauseReason === 'CONTROL_PLANE_TAMPERED') throw tamperedHaltError(binding.runId);
   const lastActive = deps.state.pausedTurns.get(binding.runId);
   const sameTurnPause = Boolean(lastActive && payload.turn === lastActive.turn && payload.step > lastActive.step);
   if (sameTurnPause || payload.step > MAX_PAUSED_DIAG_STEPS) {
@@ -191,22 +189,58 @@ async function handlePausedPreStep(
   return decision;
 }
 
+const BERRY_CMD_RE = /^\/(?:berry|ultracode)(?:\s|$)/i;
+const TOKEN_REDACT_RE = /\bberry_auth_v1_[A-Za-z0-9_-]{8,}\b/g;
+export const BERRYCODE_NOTICE_RECORD_TYPE = 'plugin:dsh-berrycode/notice' as const;
+
+/** Host notice for the human (session record, never a model message); auth tokens are always redacted. */
+export async function deliverHostNotice(ctx: DshContext, agent: DshAgent, sid: string, text: string): Promise<void> {
+  const safe = text.replace(TOKEN_REDACT_RE, 'berry_auth_v1_[REDACTED]');
+  const svc = ctx.get?.('sessionProjections') ?? ctx.sessionProjections;
+  if (!svc?.appendPluginRecord) return;
+  try {
+    await svc.appendPluginRecord(agent.session ?? sid, BERRYCODE_NOTICE_RECORD_TYPE, {
+      source: { kind: 'dsh-berrycode' },
+      text: safe,
+    });
+  } catch {
+    /* notice delivery is best-effort */
+  }
+}
+
+/** V2-R15 ②: under CONTROL_PLANE_TAMPERED only `/berry status|abort` may pass; other commands get the sanitized throw. */
+function assertTamperEscapeOnly(userText: string, rootSid: string, deps: PreStepGateDeps): void {
+  if (!BERRY_CMD_RE.test(userText)) return;
+  const kind = parseBerryCommand(userText).kind;
+  if (kind === 'status' || kind === 'abort') return;
+  const binding = deps.state.sessionToRun.get(rootSid);
+  if (!binding || binding.tier < 2) return;
+  const { pauseReason } = readPreStepRunState(deps, binding);
+  if (pauseReason === 'CONTROL_PLANE_TAMPERED') throw tamperedHaltError(binding.runId);
+}
+
+function tamperedHaltError(runId: string): Error {
+  return new Error(
+    `[CONTROL_PLANE_TAMPERED] Run ${runId} halted (0-Token). Run \`berrycode status\` / \`berrycode rollback\` offline or send \`/berry abort\` in session.`,
+  );
+}
+
+/** Returns the human-facing result text when the input was a handled control command / token, else null. */
 async function tryHandleHumanControlInput(
   userText: string,
   sid: string,
   ws: string,
   agent: DshAgent,
   deps: PreStepGateDeps,
-): Promise<boolean> {
+): Promise<string | null> {
   const authToken = userText ? extractAuthTokenFromText(userText) : null;
   if (authToken) {
-    await handleHumanOutOfBandToken(authToken, sid, ws, agent, deps);
-    return true;
+    return handleHumanOutOfBandToken(authToken, sid, ws, agent, deps);
   }
-  if (!userText || !/^\/(?:berry|ultracode)(?:\s|$)/i.test(userText)) return false;
+  if (!userText || !BERRY_CMD_RE.test(userText)) return null;
   const parsed = parseBerryCommand(userText);
-  if (parsed.kind === 'start' || parsed.kind === 'resume') return false;
-  await executeBerryCommand(
+  if (parsed.kind === 'start' || parsed.kind === 'resume') return null;
+  const res = await executeBerryCommand(
     userText,
     { sessionId: sid, workspaceRoot: ws, agent },
     {
@@ -216,7 +250,29 @@ async function tryHandleHumanControlInput(
       ...(deps.getCommandHooks?.() ? { hooks: deps.getCommandHooks()! } : {}),
     },
   );
-  return true;
+  return res.text || (res.ok ? 'OK' : 'BerryCode command failed');
+}
+
+function isControlBearing(m: DshUserMessage): boolean {
+  if (m.source?.kind !== 'user') return false;
+  const text = extractUserText([m]);
+  return extractAuthTokenFromText(text) !== null || BERRY_CMD_RE.test(text);
+}
+
+/**
+ * Plan §4.1: the first pre-step of a turn closes a pure control command with `enter []` (0-Token).
+ * Mid-turn (steered) control input is handled the same way but the step continues without the control message.
+ * The first step is tracked per turn so the guard holds whether DSH numbers steps from 0 or 1.
+ */
+async function closeControlStep(
+  payload: DshPreStepPayload,
+  next: () => Promise<DshPreStepDecision>,
+  firstStep: boolean,
+): Promise<DshPreStepDecision> {
+  if (payload.step === 0 || firstStep) return { kind: 'enter', messages: [] };
+  const decision = await next();
+  if (decision.kind !== 'enter') return decision;
+  return { ...decision, messages: decision.messages.filter((m) => !isControlBearing(m)) };
 }
 
 export function attachPreStepGateBridge(ctx: DshContext, deps: PreStepGateDeps): () => void {
@@ -224,6 +280,7 @@ export function attachPreStepGateBridge(ctx: DshContext, deps: PreStepGateDeps):
   if (deps.config?.enablePreStepGate === false) return () => {};
 
   const pausedDiagStepBySession = new Map<string, number>();
+  const lastTurnBySession = new Map<string, number>();
 
   disposers.push(
     ctx.on(
@@ -286,10 +343,15 @@ export function attachPreStepGateBridge(ctx: DshContext, deps: PreStepGateDeps):
         const pending = deps.pendingBoots?.get(sid);
         if (pending) await pending.catch(() => undefined);
 
+        const firstStep = lastTurnBySession.get(rootSid) !== payload.turn;
+        lastTurnBySession.set(rootSid, payload.turn);
         const userText = extractUserText(payload.messages);
         const ws = resolveWorkspaceRoot(ctx, agent, deps.state, sid);
-        if (await tryHandleHumanControlInput(userText, sid, ws, agent, deps)) {
-          return { kind: 'enter', messages: [] };
+        assertTamperEscapeOnly(userText, rootSid, deps);
+        const handled = await tryHandleHumanControlInput(userText, sid, ws, agent, deps);
+        if (handled !== null) {
+          await (deps.notifyHuman ?? deliverHostNotice)(ctx, agent, sid, handled);
+          return closeControlStep(payload, next, firstStep);
         }
 
         const binding = deps.state.sessionToRun.get(rootSid);
@@ -303,6 +365,8 @@ export function attachPreStepGateBridge(ctx: DshContext, deps: PreStepGateDeps):
           return next();
         }
         if (runState === 'PAUSED') {
+          // V2-R03: automatic pauses notify synchronously; the goal release must finish before the next step runs.
+          await deps.state.awaitPauseSettled(binding.runId);
           return handlePausedPreStep(payload, next, binding, pauseReason, rootSid, deps, pausedDiagStepBySession);
         }
 
@@ -322,6 +386,7 @@ export function attachPreStepGateBridge(ctx: DshContext, deps: PreStepGateDeps):
 
   return () => {
     pausedDiagStepBySession.clear();
+    lastTurnBySession.clear();
     for (const d of disposers.splice(0)) disposeDsh(d);
   };
 }

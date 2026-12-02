@@ -274,7 +274,6 @@ function buildBerryTools(
     };
 
   const isBootstrapEnabled = (): boolean => hooks?.bootstrapPlanTool?.() === true;
-  const bootstrapInitial = isBootstrapEnabled();
 
   const visibleFor =
     (toolName: string) =>
@@ -307,15 +306,20 @@ function buildBerryTools(
     return executeBootstrapPlanStart(a, e, service, state, hooks);
   };
 
-  const planDesc = bootstrapInitial
+  // V2-R03: `hasWebApp` is resolved asynchronously, so description/schema are evaluated at read time.
+  const planDesc = (withStart: boolean): string => withStart
     ? 'BerryCode planning tool. action="start" begins a run when none is active (T2; tier=3 UltraCode); else preflight, record_clarification, lock_plan, refine_sketch, amend. Create lockedTestPaths files before lock_plan; do not run git commit during an active run.'
     : 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend). Create lockedTestPaths files before lock_plan; do not run git commit during an active run.';
 
   const defs: readonly DshToolDefinition[] = [
     {
       name: 'berry_plan',
-      description: planDesc,
-      parameters: planParams(bootstrapInitial),
+      get description() {
+        return planDesc(isBootstrapEnabled());
+      },
+      get parameters() {
+        return planParams(isBootstrapEnabled());
+      },
       output: BERRY_TOOL_OUTPUT,
       when: visibleFor('berry_plan'),
       execute: planExecute,

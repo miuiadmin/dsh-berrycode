@@ -12,7 +12,7 @@ import { findArchManifestPath, runArchFitnessCheck } from './arch-fitness.js';
 import { execHardenedGit, inspectGitHead, resolveSafePath, sanitizeChildEnv } from './git-workspace.js';
 import { boundedSet } from './internal.js';
 
-export type NativeAnalyzerName = 'curia-docs' | 'tsc' | 'oxlint' | 'biome' | 'eslint' | 'ruff' | 'cargo-clippy';
+export type NativeAnalyzerName = 'curia-docs' | 'tsc' | 'oxlint' | 'biome' | 'eslint' | 'ruff' | 'cargo-clippy' | 'go-vet';
 
 export interface AnalyzerCommandSpec {
   readonly name: NativeAnalyzerName;
@@ -47,6 +47,8 @@ export interface NativeAnalyzerOptions extends DetectAnalyzersOptions {
   readonly retiredSymbols?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
   readonly execCommand?: CommandExecutor | undefined;
+  /** V2-R10 `archFitnessMode`: `off` skips arch-fitness, `strict`/`warn` are forwarded to runArchFitnessCheck. */
+  readonly archFitnessMode?: 'warn' | 'strict' | 'off' | undefined;
 }
 
 type SpecExecOutcome = readonly [string, readonly AnalyzerFinding[], boolean, boolean];
@@ -58,6 +60,7 @@ const TS_RE = /\.[cm]?tsx?$/i;
 const JS_TS_RE = /\.[cm]?[jt]sx?$/i;
 const PY_RE = /\.pyi?$/i;
 const RS_RE = /\.rs$/i;
+const GO_RE = /\.go$/i;
 const BIOME_CONFIGS = ['biome.json', 'biome.jsonc'] as const;
 const RUFF_CONFIGS = ['pyproject.toml', 'ruff.toml', '.ruff.toml'] as const;
 const ESLINT_CONFIGS = [
@@ -617,7 +620,16 @@ export function detectNativeAnalyzers(
   if (existsSync(join(repoRoot, 'Cargo.toml')) && hasBin('cargo') && hasMatch(RS_RE)) {
     specs.push({ name: 'cargo-clippy', command: 'cargo', args: ['clippy', '--message-format=short'] });
   }
+  if (existsSync(join(repoRoot, 'go.mod')) && hasBin('go') && hasMatch(GO_RE)) {
+    specs.push({ name: 'go-vet', command: 'go', args: ['vet', ...goVetPackages(normalized)] });
+  }
   return specs;
+}
+
+/** Diff-scoped `go vet` targets: the package directory of each changed `.go` file, or `./...` in all-mode. */
+function goVetPackages(normalized: readonly string[]): string[] {
+  const dirs = [...new Set(normalized.filter((p) => GO_RE.test(p)).map((p) => posix.dirname(p)))].sort();
+  return dirs.length > 0 ? dirs.map((d) => (d === '.' ? '.' : `./${d}`)) : ['./...'];
 }
 
 export function parseAnalyzerOutput(analyzer: string, output: string, repoRoot: string): AnalyzerFinding[] {
@@ -854,6 +866,7 @@ export async function runNativeAnalyzers(
   const start = performance.now();
   const opts: NativeAnalyzerOptions = isCancelSignal(optionsOrSignal) ? { signal: optionsOrSignal } : (optionsOrSignal ?? {});
   const { signal, retiredSymbols, timeoutMs = DEFAULT_TIMEOUT_MS, execCommand = defaultExecCommand, hasBinary } = opts;
+  const archMode = opts.archFitnessMode ?? 'warn';
   if (signal?.aborted) {
     return { ok: false, analyzersRun: [], durationMs: Math.round(performance.now() - start), findings: [] };
   }
@@ -874,9 +887,9 @@ export async function runNativeAnalyzers(
     findings.push(...scanRetiredSymbols(repoRoot, changedPaths, activeRetired, signal));
     if (signal?.aborted) aborted = true;
   }
-  if (!aborted && !signal?.aborted && findArchManifestPath(repoRoot) !== null) {
+  if (!aborted && !signal?.aborted && archMode !== 'off' && findArchManifestPath(repoRoot) !== null) {
     analyzersRun.push('arch-manifest');
-    findings.push(...runArchFitnessCheck(repoRoot, changedPaths));
+    findings.push(...runArchFitnessCheck(repoRoot, changedPaths, { mode: archMode }));
   }
   // 缺工具与其它分析器一致：不注册、不失败（空仓契约要求 ok: true）；但 Curia 工作区（有 `.agents/`）少了检查器 = 文档验证能力静默消失，用 warn 把原因写进报告。
   // 顺序即成本：`.agents` 与检查器解析都只碰几个 stat，全量 changedPaths 的边界扫描放在最后，正常仓（含公开树）永不触发。

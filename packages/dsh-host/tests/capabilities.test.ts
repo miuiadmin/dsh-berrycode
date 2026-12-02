@@ -650,3 +650,19 @@ describe('Live ask_user_question clarification extraction & capture', () => {
     expect(captured).toHaveLength(3);
   });
 });
+
+describe('detectAvailableModelFamilies without listProviders (V2-R09)', () => {
+  it('never calls listModels(undefined) when listProviders is missing and no provider is given', async () => {
+    const calls: unknown[] = [];
+    const listModels = async (p?: string) => {
+      calls.push(p);
+      if (p === undefined) throw new Error('NO_ADAPTER');
+      return ['gpt-5', 'claude-opus-4'];
+    };
+    const { ctx } = createMockContext({ services: { llm: { listModels } } });
+    expect(await detectAvailableModelFamilies(ctx)).toBe(1);
+    expect(calls).toEqual([]);
+    expect(await detectAvailableModelFamilies(ctx, 'openai')).toBe(2);
+    expect(calls).toEqual(['openai']);
+  });
+});

@@ -20,8 +20,11 @@ import { fileURLToPath } from 'node:url';
 import {
   C5_SAME_VIOLATION_LIMIT,
   createC5TrackState,
+  evaluateP2ReadEvidence,
   evaluateShell,
   evaluateWrite,
+  expandPathTokens,
+  isBenignNonRecursiveHomeList,
   isExtendedCredentialPath,
   isScopingAllowedTestPath,
   recordC5FirewallBlock,
@@ -586,7 +589,18 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
           !validRes.overridden && validRes.verdict === 'READY_FOR_100PCT_CLOSEOUT',
           'valid evidenceRef falsely rejected',
         );
-        return 'overrode empty shell & rejected src/ghost.ts:999';
+        // 2.0 P2 per-head: 3 of 4 preflight roles must read; the synthesizer is exempt.
+        const roles = [
+          { name: 'a', requiresReadEvidence: true },
+          { name: 'b', requiresReadEvidence: true },
+          { name: 'c', requiresReadEvidence: true },
+          { name: 'preflight-synthesizer', requiresReadEvidence: false },
+        ];
+        const oneReader = evaluateP2ReadEvidence({ minAgents: 4, minReadAgents: 3, roles, readOnlyToolCalls: 9, perAgentReadCounts: [9, 0, 0, 0] });
+        assert(!oneReader.ok, 'P2 accepted one auditor doing all the reads');
+        const threeReaders = evaluateP2ReadEvidence({ minAgents: 4, minReadAgents: 3, roles, readOnlyToolCalls: 3, perAgentReadCounts: [1, 1, 1, 0] });
+        assert(threeReaders.ok, 'P2 rejected three distinct readers with exempt synthesizer');
+        return 'overrode empty shell, rejected src/ghost.ts:999, P2 per-head enforced';
       }),
     );
 
@@ -714,7 +728,15 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
         assert(isExtendedCredentialPath('/Users/alice/.SSH/id_rsa', '/Users/alice'), 'case-insensitive .SSH missed');
         assert(isExtendedCredentialPath('/Users/alice/.kube/config', '/Users/alice'), '.kube/config missed');
         assert(isExtendedCredentialPath('/Users/alice/.npmrc', '/Users/alice'), '.npmrc missed');
-        return 'interpreter pipe, active-run auth-token & extended R1 verified';
+        // 2.0 workdir 0-day: tokens in workdir/cwd expand to the real control-plane path before R1 checks.
+        const home = '/Users/alice';
+        const dshHome = '/Users/alice/.dsh';
+        assert(expandPathTokens('$DSH_HOME/berrycode', home, dshHome) === '/Users/alice/.dsh/berrycode', '$DSH_HOME workdir not expanded');
+        assert(expandPathTokens('~/.ssh', home, dshHome) === '/Users/alice/.ssh', '~ workdir not expanded');
+        assert(isBenignNonRecursiveHomeList('ls $HOME'), 'plain ls $HOME wrongly blocked');
+        assert(!isBenignNonRecursiveHomeList('ls -R ~'), 'recursive home listing allowed');
+        assert(!isBenignNonRecursiveHomeList('grep -r token ~'), 'recursive grep of home allowed');
+        return 'interpreter pipe, active-run auth-token, extended R1 & workdir expansion verified';
       }),
     );
 

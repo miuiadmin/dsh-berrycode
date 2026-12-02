@@ -258,12 +258,13 @@ describe('runDiffGuard (Rung 1)', () => {
       ]);
     });
 
-    it('allows refactoring guards when a replacement guard check is added in the same security file', () => {
-      const diffText = makeDiff('src/firewall/policy.ts', '@@ -10,5 +10,4 @@', [
+    it('allows refactoring guards when replacement guard checks are added in the same security file', () => {
+      const diffText = makeDiff('src/firewall/policy.ts', '@@ -10,5 +10,5 @@', [
         ' export function enforce(req: Req) {',
         '-  if (!req.user) throw new Error("no user");',
         '-  if (!req.role) deny(req);',
         '+  authorizeRequest(req);',
+        '+  validateRole(req);',
         '   return true;',
         ' }',
       ]);

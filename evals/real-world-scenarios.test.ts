@@ -186,11 +186,13 @@ function createRealWorldHost(): RealWorldHost {
   };
 
   // Expose 2 distinct model families so orthogonal frontier routing activates for R2 firefighting
+  const llmModels = [
+    { id: 'claude-sonnet-4-5', family: 'claude', provider: 'anthropic' },
+    { id: 'deepseek-reasoner', family: 'deepseek', provider: 'deepseek' },
+  ];
   const llm: DshLlmService = {
-    listModels: async () => [
-      { id: 'claude-sonnet-4-5', family: 'claude', provider: 'anthropic' },
-      { id: 'deepseek-reasoner', family: 'deepseek', provider: 'deepseek' },
-    ],
+    listProviders: async () => [...new Set(llmModels.map((m) => m.provider))],
+    listModels: async (provider?: string) => llmModels.filter((m) => m.provider === provider),
   };
 
   const systemPrompt: DshSystemPromptService = {
@@ -706,19 +708,24 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     const runId = store.getActiveRun(repoRoot)!.runId;
 
     // Stage 0 preflight (0 blocking questions) -> Stage 1 record_clarification -> Stage 2 lock_plan
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-preflight-s2',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Gauntlet repo with flaky and deterministic targets.',
-        candidateRequirements: [
-          { id: 'REQ-1', kind: 'REQ', statement: 'Stabilize allowed module', source: 'objective' },
-          { id: 'REQ-2', kind: 'REQ', statement: 'Fix failing module health check', source: 'objective' },
-        ],
-        autoResolvedDecisions: [],
-        blockingQuestions: [],
-      }),
-    }));
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-realworlds711-reader-${i}`, toolName: 'read', payload: { callId: `pf-realworlds711-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-s2',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Gauntlet repo with flaky and deterministic targets.',
+          candidateRequirements: [
+            { id: 'REQ-1', kind: 'REQ', statement: 'Stabilize allowed module', source: 'objective' },
+            { id: 'REQ-2', kind: 'REQ', statement: 'Fix failing module health check', source: 'objective' },
+          ],
+          autoResolvedDecisions: [],
+          blockingQuestions: [],
+        }),
+      };
+    });
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
     expect((await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
 
@@ -880,7 +887,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     expect(host.subagentsStartSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         prompt: expect.stringContaining('[R2 FIREFIGHTING]'),
-        agentOptions: { selection: 'frontier', preferOrthogonalFamily: true },
+        agentOptions: { provider: 'anthropic', model: 'claude-sonnet-4-5', selection: 'frontier', preferOrthogonalFamily: true },
       }),
     );
 
@@ -1540,21 +1547,26 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     expect(scopingDock!.viewModel.actions.map((a) => a.id)).toEqual(['pause', 'status']);
 
     // Stage 0 -> Stage 1 -> Stage 2 (4 units so completing all 4 lands in VERIFYING with unitsDoneSinceAssess=4 => assessDue=true!)
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-preflight-s5',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Four module repo.',
-        candidateRequirements: [1, 2, 3, 4].map((i) => ({
-          id: `REQ-${i}`,
-          kind: 'REQ',
-          statement: `Deliver m${i}`,
-          source: 'objective',
-        })),
-        autoResolvedDecisions: [],
-        blockingQuestions: [],
-      }),
-    }));
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-realworlds1545-reader-${i}`, toolName: 'read', payload: { callId: `pf-realworlds1545-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-s5',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Four module repo.',
+          candidateRequirements: [1, 2, 3, 4].map((i) => ({
+            id: `REQ-${i}`,
+            kind: 'REQ',
+            statement: `Deliver m${i}`,
+            source: 'objective',
+          })),
+          autoResolvedDecisions: [],
+          blockingQuestions: [],
+        }),
+      };
+    });
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
     expect((await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
     expect(

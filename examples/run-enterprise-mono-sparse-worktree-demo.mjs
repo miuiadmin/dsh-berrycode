@@ -1033,7 +1033,7 @@ async function main() {
       hostPay.emit('session/event', { type: 'tool/executed', agentId: 'pre-pay-3', toolName: 'glob', payload: { callId: 'pp-3' } });
       return {
         id: 'wf-preflight-wt-payments',
-        agentsStarted: 3,
+        agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: 'Sparse linked worktree wt-payments (600 files materialized from 4,000-file enterprise monorepo)',
           blockingQuestions: [{ id: 'Q1', question: 'Confirm parallel slot fee router, Rung-5 >= clearing limit, and Go settlement netting?' }],
@@ -1524,10 +1524,10 @@ async function main() {
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
           requirementAudit: [
-            { reqId: 'CLAR-PAY', status: 'VERIFIED_100', evidenceRef: 'domains/payments/clearing-ts/src/clearing-limit.mjs:1', gap: '' },
-            { reqId: 'REQ-PAY-FEE', status: 'VERIFIED_100', evidenceRef: 'domains/payments/clearing-ts/src/fee-router.mjs:1', gap: '' },
-            { reqId: 'REQ-PAY-LIMIT', status: 'VERIFIED_100', evidenceRef: 'domains/payments/clearing-ts/src/clearing-limit.mjs:2', gap: '' },
-            { reqId: 'REQ-PAY-GO', status: 'VERIFIED_100', evidenceRef: 'domains/payments/settlement-go/ledger/settlement.go:10', gap: '' },
+            { reqId: 'CLAR-PAY', status: 'VERIFIED_100', evidenceRef: 'domains/payments/clearing-ts/src/clearing-limit.mjs:1', evidenceSymbol: 'meetsClearingThreshold', gap: '' },
+            { reqId: 'REQ-PAY-FEE', status: 'VERIFIED_100', evidenceRef: 'domains/payments/clearing-ts/src/fee-router.mjs:1', evidenceSymbol: 'routeClearingFee', gap: '' },
+            { reqId: 'REQ-PAY-LIMIT', status: 'VERIFIED_100', evidenceRef: 'domains/payments/clearing-ts/src/clearing-limit.mjs:2', evidenceSymbol: 'meetsClearingThreshold', gap: '' },
+            { reqId: 'REQ-PAY-GO', status: 'VERIFIED_100', evidenceRef: 'domains/payments/settlement-go/ledger/settlement.go:10', evidenceSymbol: 'NetSettlement', gap: '' },
           ],
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
@@ -1547,8 +1547,8 @@ async function main() {
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
           requirementAudit: [
-            { reqId: 'REQ-RISK-EXP', status: 'VERIFIED_100', evidenceRef: 'domains/risk/policy-ts/src/exposure-guard.mjs:1', gap: '' },
-            { reqId: 'REQ-RISK-PY', status: 'VERIFIED_100', evidenceRef: 'domains/risk/scoring-py/scoring.py:1', gap: '' },
+            { reqId: 'REQ-RISK-EXP', status: 'VERIFIED_100', evidenceRef: 'domains/risk/policy-ts/src/exposure-guard.mjs:1', evidenceSymbol: 'evaluateExposureGuard', gap: '' },
+            { reqId: 'REQ-RISK-PY', status: 'VERIFIED_100', evidenceRef: 'domains/risk/scoring-py/scoring.py:1', evidenceSymbol: 'compute_risk_tier', gap: '' },
           ],
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },

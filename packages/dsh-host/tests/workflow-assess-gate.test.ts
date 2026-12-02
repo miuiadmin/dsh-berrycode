@@ -183,7 +183,7 @@ function seedRun(state: BerrycodeRuntimeState, repoRoot: string, opts: {
 function makeCleanReport(evidenceRef = 'src/real.ts:3'): AssessmentAuditReport {
   return {
     verdict: 'READY_FOR_100PCT_CLOSEOUT',
-    requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef, gap: '' }],
+    requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef, evidenceSymbol: 'export const c = 3', gap: '' }],
     evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
     planMandatedDefects: [],
     remediationTasks: [],
@@ -235,23 +235,30 @@ describe('host-direct workflowEngine invocation & generic workflow isolation', (
     const state = createState();
     const repo = createTempRepo();
     const { runId } = seedRun(state, repo, { runState: 'SCOPING' });
-    const startSpy = vi.fn(async () => ({
-      id: 'wf-preflight-host-1',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Mapped packages/dsh-host',
-        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Ship gate', source: 'objective' }],
-        autoResolvedDecisions: [{ topic: 'Storage', decision: 'SQLite', evidence: 'sqlite-store.ts:1' }],
-        blockingQuestions: [{
-          id: 'Q1',
-          header: 'Rollout',
-          question: 'Enable strict mode?',
-          multi_select: false,
-          options: [{ label: 'Yes (Recommended)', description: 'Enforce P1-P4' }],
-        }],
-      }),
-    }));
+    let emit!: (ev: DshSessionEvent) => void;
+    const startSpy = vi.fn(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        emit({ type: 'tool/executed', agentId: `pf-reader-${i}`, toolName: 'read', payload: { callId: `pf-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-host-1',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Mapped packages/dsh-host',
+          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Ship gate', source: 'objective' }],
+          autoResolvedDecisions: [{ topic: 'Storage', decision: 'SQLite', evidence: 'sqlite-store.ts:1' }],
+          blockingQuestions: [{
+            id: 'Q1',
+            header: 'Rollout',
+            question: 'Enable strict mode?',
+            multi_select: false,
+            options: [{ label: 'Yes (Recommended)', description: 'Enforce P1-P4' }],
+          }],
+        }),
+      };
+    });
     const host = createMockHost({ presetWorkflowEngine: { start: startSpy } });
+    emit = host.emitSessionEvent;
     const parentAgent: DshAgent = { id: 'lead-1', sessionId: 'sess-root', workspaceRoot: repo };
 
     const out = await runHostPreflightWorkflow(host.ctx, { state }, { runId, workspaceRoot: repo, agent: parentAgent });
@@ -448,7 +455,7 @@ describe('4-proof AttestationEnvelope (P1-P4)', () => {
     expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:0', gap: '' }]).ok).toBe(false);
     expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: '', gap: '' }]).ok).toBe(false);
     expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: '../outside.ts:1', gap: '' }]).ok).toBe(false);
-    expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:3', gap: '' }]).ok).toBe(true);
+    expect(verifyEvidenceRefsOnDisk(repo, [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:3', evidenceSymbol: 'line3', gap: '' }]).ok).toBe(true);
 
     // End-to-end rejection on hallucinated path and out-of-range line
     const state = createState();
@@ -573,7 +580,7 @@ describe('subagents fallback when workflowEngine is absent', () => {
       emit({ type: 'tool/executed', agentId: `sub-${opts.name}`, toolName: 'read' });
       activeNow -= 1;
       if (opts.name === 'requirement-100pct-auditor') {
-        return { agentId: `sub-${opts.name}`, result: { verdict: 'READY_FOR_100PCT_CLOSEOUT', requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:2', gap: '' }] } };
+        return { agentId: `sub-${opts.name}`, result: { verdict: 'READY_FOR_100PCT_CLOSEOUT', requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:2', evidenceSymbol: 'export const b = 2', gap: '' }] } };
       }
       return { agentId: `sub-${opts.name}`, result: { evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] }, planMandatedDefects: [], remediationTasks: [] } };
     });
@@ -636,13 +643,15 @@ describe('subagents fallback when workflowEngine is absent', () => {
     if (!noEngine.ok) expect(noEngine.errorCode).toBe('SHELL_WORKFLOW_REJECTED');
 
     // Preflight fallback launches 3 concurrent read-only activations
-    const preSpy = vi.fn(async (opts: { readonly name?: string; readonly readOnly?: boolean }) => ({
+    let preEmit!: (ev: DshSessionEvent) => void;
+    const preSpy = vi.fn(async (opts: { readonly name?: string; readonly readOnly?: boolean }) => (preEmit({ type: 'tool/executed', agentId: `pre-${opts.name}`, toolName: 'read', payload: { callId: `pre-${opts.name}` } }), {
       codebaseSummary: `summary-${opts.name}`,
       candidateRequirements: [],
       autoResolvedDecisions: [],
       blockingQuestions: [],
     }));
     const preHost = createMockHost({ subagents: { startActivation: preSpy } });
+    preEmit = preHost.emitSessionEvent;
     const preOut = await runHostPreflightWorkflow(preHost.ctx, { state }, { runId, workspaceRoot: repo });
     expect(preOut.ok).toBe(true);
     expect(preSpy).toHaveBeenCalledTimes(3);
@@ -891,7 +900,7 @@ describe('cross-round remediation breaker', () => {
             id: 'wf-r207-degraded', agentsStarted: 2,
             result: Promise.resolve({
               verdict: 'READY_FOR_100PCT_CLOSEOUT',
-              requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:1', gap: '' }],
+              requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:1', evidenceSymbol: 'export const a = 1', gap: '' }],
               evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: false, blockingFindings: [] },
               architectureHealth: { status: 'DEGRADED', entropyRisks: ['layer violation'], duplicatePrimitives: ['dupFn'] },
               planMandatedDefects: [], remediationTasks: [],
@@ -921,7 +930,7 @@ describe('cross-round remediation breaker', () => {
         startActivation: async (opts) => {
           emitSub({ type: 'tool/executed', agentId: `sub-${opts.name}`, toolName: 'read' });
           if (opts.name === 'requirement-100pct-auditor') {
-            return { agentId: `sub-${opts.name}`, result: { verdict: 'READY_FOR_100PCT_CLOSEOUT', requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:1', gap: '' }], architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] } } };
+            return { agentId: `sub-${opts.name}`, result: { verdict: 'READY_FOR_100PCT_CLOSEOUT', requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/real.ts:1', evidenceSymbol: 'export const a = 1', gap: '' }], architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] } } };
           }
           return { agentId: `sub-${opts.name}`, result: { evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] }, architectureHealth: { status: 'DEGRADED', entropyRisks: ['cycle'], duplicatePrimitives: [] }, planMandatedDefects: [], remediationTasks: [] } };
         },
@@ -1376,6 +1385,9 @@ describe('cross-round remediation breaker', () => {
           hostPre.emitAgentCreated({ id: 'pre-synth', session: { id: 'psid-4' } } as DshAgent);
           hostPre.emitPairSessionEvent({ id: 'psid-4' }, { type: 'tool/call', data: { callId: 'so-pre', name: 'structured_output' } } as unknown as DshSessionEvent);
           hostPre.emitPairSessionEvent({ id: 'psid-4' }, { type: 'tool/result', data: { message: { toolCallId: 'so-pre', isError: false } } } as unknown as DshSessionEvent);
+          for (let i = 1; i <= 3; i += 1) {
+            hostPre.emitSessionEvent({ type: 'tool/executed', agentId: `pre-reader-${i}`, toolName: 'read', payload: { callId: `pre-read-${i}` } });
+          }
           return { id: 'wf-w5701-pre', agentsStarted: 4, result: Promise.resolve({ codebaseSummary: 'ok', candidateRequirements: [], autoResolvedDecisions: [], blockingQuestions: [] }) };
         },
       },

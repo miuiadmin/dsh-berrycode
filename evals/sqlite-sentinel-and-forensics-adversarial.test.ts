@@ -971,7 +971,8 @@ describe('4. RAM Sentinel Multi-Table Tamper Matrix', () => {
     expectTamperedError(() => store.verifyBeforeWrite(), 'historical events rewrite: verifyBeforeWrite');
     // V2-R08: writable open fails closed on offline event-chain tamper; readOnly forensic open inspects chain
     expectTamperedError(() => SqliteStateStore.open({ dbPath }), 'historical events rewrite: writable open');
-    const inspector = SqliteStateStore.open({ dbPath, readOnly: true });
+    expectTamperedError(() => SqliteStateStore.open({ dbPath, readOnly: true }), 'historical events rewrite: read-only open');
+    const inspector = SqliteStateStore.open({ dbPath, readOnly: true, forensic: true });
     try {
       const chainCheck = verifyEventHashChain(inspector.listEvents(runId));
       expect(chainCheck).toMatchObject({ ok: false, brokenAtIndex: 0 });

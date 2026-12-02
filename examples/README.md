@@ -2,56 +2,22 @@
 
 > **性能口径（机器自适应）**：下方各演示标注的毫秒数（如 `< 40 ms scanIndexClean`、`< 1,500 ms O(dirty)`）是**开发机实测口径**。
 > 预算统一由 [`perf-budget.mjs`](./perf-budget.mjs) 提供：本地默认严苛；CI 通过 `BERRY_E2E_PERF_BUDGET` / `BERRY_E2E_MACHINE_BUDGET`
-> 按实测机器系数放大（只放大、不缩小）。`>= 50,000` 文件的巨型演示另由
-> [`tools/`](../tools/) 下的巨型演示运行器（每晚 cron + 手动触发的 `mega-demos.yml`）按独立脚本复跑（主 CI 内仍执行对应 Vitest 回归）；单个演示可改用对应的 `demo:<名称>` 脚本（如 `demo:erp10k`）复跑。
+> 按实测机器系数放大（只放大、不缩小）。100,000 文件的规模回归在主 CI 的 `heavy` 层运行；本地可用 `pnpm run demo:space100k` 单独复跑。
 
 本目录是演示脚本的**单一清单**：按 [package.json](../package.json) 中 `scripts["demo:all"]` 的执行顺序，收录 `examples/run-*.mjs` 全部端到端实机可运行示例，覆盖从 `T0` 到 `T3`、核心四层架构、两大官方可选扩展、安全红队闯关、仓外存储韧性、多语言 Monorepo、生产级熔断门禁到超大规模企业级项目的完整闭环。**示例数量不在文档里手抄**——由 `evals/helpers/demo-catalog.ts` 从磁盘、`package.json` 与本表三面现场清点并双向对拍。
 
 ## 快速开始
 
-在仓库根目录执行构建并一键串联运行全部示例（需 `Node >= 22.19.0`，零仓库污染）：
+首次体验请在仓库根目录构建并运行核心流程（需 `Node >= 22.19.0`）：
 
 ```bash
-pnpm run build && pnpm run demo:all
-```
-
-如需单独运行某个示例或执行其对应的 Vitest 回归测试，可使用以下命令：
-
-```bash
-# 运行单个端到端示例（若尚未构建，脚本会自动补构所需 Bundle）
-node examples/run-demo.mjs
-
-# 按单演示脚本运行（与 demo:all 同一批文件）
+pnpm run build
 pnpm run demo:core
-pnpm run demo:extensions
-pnpm run demo:crash
-pnpm run demo:monorepo
-pnpm run demo:security
-pnpm run demo:amend
-pnpm run demo:storage
-pnpm run demo:subagent
-pnpm run demo:fuzz
-pnpm run demo:lifecycle
-pnpm run demo:polyglot
-pnpm run demo:ci
-pnpm run demo:erp10k
-pnpm run demo:adas
-pnpm run demo:sparsewt
-pnpm run demo:scada
-pnpm run demo:edtech
-pnpm run demo:siem
-pnpm run demo:rebase
-pnpm run demo:bundle
-pnpm run demo:nestedwt
-pnpm run demo:casefold
-pnpm run demo:attrs
-pnpm run demo:wtmove
-pnpm run demo:megadiff
-pnpm run demo:space100k
-
-# 运行单个示例对应的 Vitest 回归套件
-pnpm vitest run evals/demo-script.test.ts
 ```
+
+- 看中断后的恢复流程：`pnpm run demo:crash`。
+- 运行单个示例的回归测试：从下表选择对应的 Vitest 文件，例如 `pnpm vitest run evals/demo-script.test.ts`。
+- 需要完整演练时，用 `pnpm run demo:all` 按下表顺序执行全部示例，包括大规模场景。
 
 ## 示例索引
 

@@ -2,7 +2,7 @@
  * BerryCode 2.0 M6 assessment helpers (Layer 2):
  * - Heterogeneous paired `{ provider, model }` auditor route builder (strictly stripping reasoningEffort, P-18)
  * - P4 literal non-keyword `evidenceSymbol` window verifier (`[line - 3, line + 3]`)
- * - Compact `BASE..HEAD` diffstat collector (<= 600 B,防 Token 膨胀)
+ * - Compact `BASE..HEAD` changed-file list + shortstat collector (<= 600 B,防 Token 膨胀)
  */
 import { readFileSync } from 'node:fs';
 import { resolveModelTarget, routeModelForTask, truncateUtf8 } from '@berrycode/core';
@@ -117,7 +117,9 @@ export function verifyEvidenceSymbolInWindow(
   rawSymbol: string | undefined,
   reqId: string,
 ): string | null {
-  if (rawSymbol === undefined) return null;
+  if (rawSymbol === undefined || rawSymbol.trim() === '') {
+    return `P4: ${reqId} VERIFIED_100 requires a literal evidenceSymbol near its evidenceRef`;
+  }
   const symbol = rawSymbol.replace(/\s+/g, ' ').trim();
   if (symbol.length < 4) {
     return `P4: ${reqId} evidenceSymbol "${symbol}" must be >= 4 non-whitespace chars`;
@@ -139,31 +141,40 @@ export function verifyEvidenceSymbolInWindow(
   }
 }
 
-export function evaluateP2ReadEvidence(input: {
-  readonly minAgents: number;
-  readonly minReadAgents?: number;
-  readonly readOnlyToolCalls: number;
-  readonly perAgentReadCounts?: readonly number[];
-}): { readonly ok: boolean; readonly failure?: string } {
-  const minReaders = input.minReadAgents ?? input.minAgents;
-  const perAgent = input.perAgentReadCounts;
-  const activeReaders = perAgent && perAgent.length > 0 ? perAgent.filter((c) => c >= 1).length : null;
-  if (activeReaders !== null && activeReaders < minReaders) {
-    return { ok: false, failure: `P2: only ${activeReaders}/${minReaders} auditors executed read-only tools` };
-  }
-  if (input.readOnlyToolCalls < minReaders) {
-    return { ok: false, failure: `P2: readOnlyToolCalls=${input.readOnlyToolCalls} < ${minReaders}` };
-  }
-  return { ok: true };
-}
+export { evaluateP2ReadEvidence, requiredP2Readers, type P2RoleFlag } from '@berrycode/core';
 
+const BASE_DIFF_MAX_BYTES = 600;
+
+/**
+ * Compact `BASE..HEAD` change context for assessors: changed-file list + `--shortstat`, capped at 600 B.
+ * Deliberately compares the WORKTREE against the base (not `base..HEAD`): during VERIFYING the unit work
+ * under assessment is usually uncommitted, so a HEAD-only range would hide exactly the changes being audited.
+ * Untracked (new, non-ignored) files are listed too, since `git diff` omits them.
+ */
 export async function buildCompactBaseDiffStat(repoRoot: string, baseCommitSha: string): Promise<string> {
   if (!baseCommitSha || /^0+$/.test(baseCommitSha)) return '';
   try {
-    const res = await execHardenedGit(repoRoot, ['diff', '--stat', baseCommitSha]);
-    if (res.exitCode !== 0 || !res.stdout.trim()) return '';
-    return truncateUtf8(res.stdout.trim(), 600);
+    const [names, short, untracked] = await Promise.all([
+      execHardenedGit(repoRoot, ['diff', '--name-only', baseCommitSha, '--']),
+      execHardenedGit(repoRoot, ['diff', '--shortstat', baseCommitSha, '--']),
+      execHardenedGit(repoRoot, ['ls-files', '--others', '--exclude-standard']),
+    ]);
+    if (names.exitCode !== 0) return '';
+    const files = splitLines(names.stdout);
+    const extra = untracked.exitCode === 0 ? splitLines(untracked.stdout).filter((f) => !files.includes(f)) : [];
+    if (files.length === 0 && extra.length === 0) return '';
+    const stat = short.exitCode === 0 ? short.stdout.trim() : '';
+    const head = `${stat || `${files.length} files changed`}${extra.length > 0 ? `; ${extra.length} untracked` : ''}`;
+    const body = [...files, ...extra.map((f) => `${f} (untracked)`)].join('\n');
+    return truncateUtf8(`${head}\n${body}`, BASE_DIFF_MAX_BYTES);
   } catch {
     return '';
   }
+}
+
+function splitLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
 }

@@ -806,24 +806,29 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
           allRunIds.push(runId);
 
           // Stage 0: Preflight workflow (populates preflightReceipts)
-          host.setWorkflowHandler(async () => ({
-            id: `wf-preflight-${i}`,
-            agentsStarted: 3,
-            result: Promise.resolve({
-              codebaseSummary: `Endurance repo at run #${i}`,
-              candidateRequirements: [{ id: `REQ-T3-${i}`, kind: 'REQ', statement: `Compute step for T3 #${i}`, source: 'objective' }],
-              autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/endurance.test.mjs:1' }],
-              blockingQuestions: [
-                {
-                  id: `Q-${i}`,
-                  header: 'Revision',
-                  question: `Record REVISION = ${i}?`,
-                  multi_select: false,
-                  options: [{ label: 'Yes (Recommended)', description: 'Increment revision counter' }],
-                },
-              ],
-            }),
-          }));
+          host.setWorkflowHandler(async () => {
+            for (let i = 1; i <= 3; i += 1) {
+              host.emit('session/event', { type: 'tool/executed', agentId: `pf-memoryandl811-reader-${i}`, toolName: 'read', payload: { callId: `pf-memoryandl811-read-${i}` } });
+            }
+            return {
+              id: `wf-preflight-${i}`,
+              agentsStarted: 4,
+              result: Promise.resolve({
+                codebaseSummary: `Endurance repo at run #${i}`,
+                candidateRequirements: [{ id: `REQ-T3-${i}`, kind: 'REQ', statement: `Compute step for T3 #${i}`, source: 'objective' }],
+                autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/endurance.test.mjs:1' }],
+                blockingQuestions: [
+                  {
+                    id: `Q-${i}`,
+                    header: 'Revision',
+                    question: `Record REVISION = ${i}?`,
+                    multi_select: false,
+                    options: [{ label: 'Yes (Recommended)', description: 'Increment revision counter' }],
+                  },
+                ],
+              }),
+            };
+          });
           const preflightRes = await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
           expect(preflightRes.isError, String(preflightRes.content)).toBe(false);
           recordPopulatedMaps();
@@ -1046,9 +1051,9 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
                 result: Promise.resolve({
                   verdict: 'REFINE_NEXT_SLICE',
                   requirementAudit: [
-                    { reqId: `REQ-T3-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:2', gap: '' },
-                    { reqId: `CLAR-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:4', gap: '' },
-                    { reqId: `REQ-T3-S2-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/slice2.mjs:2', gap: '' },
+                    { reqId: `REQ-T3-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:2', evidenceSymbol: 'computeStep', gap: '' },
+                    { reqId: `CLAR-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:4', evidenceSymbol: 'REVISION', gap: '' },
+                    { reqId: `REQ-T3-S2-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/slice2.mjs:2', evidenceSymbol: 'doubleVal', gap: '' },
                   ],
                   evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
                   planMandatedDefects: [],
@@ -1131,10 +1136,10 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
               result: Promise.resolve({
                 verdict: 'READY_FOR_100PCT_CLOSEOUT',
                 requirementAudit: [
-                  { reqId: `REQ-T3-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:2', gap: '' },
-                  { reqId: `CLAR-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:4', gap: '' },
+                  { reqId: `REQ-T3-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:2', evidenceSymbol: 'computeStep', gap: '' },
+                  { reqId: `CLAR-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:4', evidenceSymbol: 'REVISION', gap: '' },
                   ...(useTwoSlices
-                    ? [{ reqId: `REQ-T3-S2-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/slice2.mjs:2', gap: '' }]
+                    ? [{ reqId: `REQ-T3-S2-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/slice2.mjs:2', evidenceSymbol: 'doubleVal', gap: '' }]
                     : []),
                 ],
                 evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
@@ -1192,16 +1197,21 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
           const runId = store.getActiveRun(repoRoot)!.runId;
           allRunIds.push(runId);
 
-          host.setWorkflowHandler(async () => ({
-            id: `wf-preflight-abort-${i}`,
-            agentsStarted: 3,
-            result: Promise.resolve({
-              codebaseSummary: 'Abort archetype preflight',
-              candidateRequirements: [{ id: `REQ-AB-${i}`, kind: 'REQ', statement: `Abort run #${i}`, source: 'objective' }],
-              autoResolvedDecisions: [],
-              blockingQuestions: [],
-            }),
-          }));
+          host.setWorkflowHandler(async () => {
+            for (let i = 1; i <= 3; i += 1) {
+              host.emit('session/event', { type: 'tool/executed', agentId: `pf-memoryandl1197-reader-${i}`, toolName: 'read', payload: { callId: `pf-memoryandl1197-read-${i}` } });
+            }
+            return {
+              id: `wf-preflight-abort-${i}`,
+              agentsStarted: 4,
+              result: Promise.resolve({
+                codebaseSummary: 'Abort archetype preflight',
+                candidateRequirements: [{ id: `REQ-AB-${i}`, kind: 'REQ', statement: `Abort run #${i}`, source: 'objective' }],
+                autoResolvedDecisions: [],
+                blockingQuestions: [],
+              }),
+            };
+          });
           expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
           expect(
             (await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError,
@@ -1401,16 +1411,21 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
     );
     expect(startReply.ok, startReply.text).toBe(true);
 
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-hmr20-preflight',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'HMR endurance fixture',
-        candidateRequirements: [{ id: 'REQ-HMR', kind: 'REQ', statement: 'Preserve active T3 state across 20 HMR cycles', source: 'objective' }],
-        autoResolvedDecisions: [],
-        blockingQuestions: [],
-      }),
-    }));
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-memoryandl1406-reader-${i}`, toolName: 'read', payload: { callId: `pf-memoryandl1406-read-${i}` } });
+      }
+      return {
+        id: 'wf-hmr20-preflight',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'HMR endurance fixture',
+          candidateRequirements: [{ id: 'REQ-HMR', kind: 'REQ', statement: 'Preserve active T3 state across 20 HMR cycles', source: 'objective' }],
+          autoResolvedDecisions: [],
+          blockingQuestions: [],
+        }),
+      };
+    });
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
     expect((await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
     expect(

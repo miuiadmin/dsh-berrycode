@@ -278,7 +278,8 @@ function createDemoHost() {
     workflowEngine: { start: (opts) => workflowHandler(opts) },
     sessionProjections: { register: () => () => {}, appendPluginRecord: () => {} },
     llm: {
-      listModels: async () => [...modelsList],
+      listProviders: async () => ['mock'],
+      listModels: async (provider) => (provider === 'mock' ? [...modelsList] : []),
     },
     subagents: {
       startActivation: async (opts) => {
@@ -493,19 +494,24 @@ try {
   assert.equal(store.dbPath.startsWith(dshHome), true);
   const runId = store.getActiveRun(repoRoot).runId;
 
-  host.setWorkflowHandler(async () => ({
-    id: 'wf-subagent-preflight',
-    agentsStarted: 3,
-    result: Promise.resolve({
-      codebaseSummary: 'ESM billing and auth workspace with Curia standards and node --test oracles.',
-      candidateRequirements: [
-        { id: 'REQ-LEDGER', kind: 'REQ', statement: 'Keep billing ledger calculations deterministic', source: 'objective' },
-        { id: 'REQ-DISCOUNT', kind: 'REQ', statement: 'Apply clamped billing discount percentage', source: 'objective' },
-      ],
-      autoResolvedDecisions: [{ topic: 'Test Runner', decision: 'node --test', evidence: 'tests/ledger.test.mjs:1' }],
-      blockingQuestions: [],
-    }),
-  }));
+  host.setWorkflowHandler(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      host.emit('session/event', { type: 'tool/executed', agentId: `pf-runsubagen498-reader-${i}`, toolName: 'read', payload: { callId: `pf-runsubagen498-read-${i}` } });
+    }
+    return {
+      id: 'wf-subagent-preflight',
+      agentsStarted: 4,
+      result: Promise.resolve({
+        codebaseSummary: 'ESM billing and auth workspace with Curia standards and node --test oracles.',
+        candidateRequirements: [
+          { id: 'REQ-LEDGER', kind: 'REQ', statement: 'Keep billing ledger calculations deterministic', source: 'objective' },
+          { id: 'REQ-DISCOUNT', kind: 'REQ', statement: 'Apply clamped billing discount percentage', source: 'objective' },
+        ],
+        autoResolvedDecisions: [{ topic: 'Test Runner', decision: 'node --test', evidence: 'tests/ledger.test.mjs:1' }],
+        blockingQuestions: [],
+      }),
+    };
+  });
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, leadExec)).ok, true);
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, leadExec)).ok, true);
 
@@ -770,7 +776,7 @@ try {
   assert.equal(routeWave0.route.selection, 'frontier');
   assert.equal(routeWave0.route.role, 'architect');
   assert.equal(routeWave0.route.preferOrthogonalFamily, false);
-  assert.deepEqual(host.activationLog.at(-1).agentOptions, { selection: 'frontier', preferOrthogonalFamily: false });
+  assert.deepEqual(host.activationLog.at(-1).agentOptions, { provider: 'mock', model: 'claude-sonnet-4-5', selection: 'frontier', preferOrthogonalFamily: false });
   routingPassed += 1;
 
   // 2) Auth high-risk path -> frontier / implementer_high (even with mechanical=true & economyMechanical=true)
@@ -791,7 +797,7 @@ try {
   assert.equal(routeAuth.route.selection, 'frontier');
   assert.equal(routeAuth.route.role, 'implementer_high');
   assert.equal(routeAuth.route.preferOrthogonalFamily, false);
-  assert.deepEqual(host.activationLog.at(-1).agentOptions, { selection: 'frontier', preferOrthogonalFamily: false });
+  assert.deepEqual(host.activationLog.at(-1).agentOptions, { provider: 'mock', model: 'claude-sonnet-4-5', selection: 'frontier', preferOrthogonalFamily: false });
   routingPassed += 1;
 
   // 3) R2 firefighting -> frontier + preferOrthogonalFamily=true
@@ -812,7 +818,7 @@ try {
   assert.equal(routeR2.route.selection, 'frontier');
   assert.equal(routeR2.route.role, 'implementer_high');
   assert.equal(routeR2.route.preferOrthogonalFamily, true);
-  assert.deepEqual(host.activationLog.at(-1).agentOptions, { selection: 'frontier', preferOrthogonalFamily: true });
+  assert.deepEqual(host.activationLog.at(-1).agentOptions, { provider: 'mock', model: 'claude-sonnet-4-5', selection: 'frontier', preferOrthogonalFamily: true });
   routingPassed += 1;
 
   // 4) Mechanical Wave 1 with economyMechanical: true -> fast / implementer_eco
@@ -833,7 +839,7 @@ try {
   assert.equal(routeEco.route.selection, 'fast');
   assert.equal(routeEco.route.role, 'implementer_eco');
   assert.equal(routeEco.route.preferOrthogonalFamily, false);
-  assert.deepEqual(host.activationLog.at(-1).agentOptions, { selection: 'fast', preferOrthogonalFamily: false });
+  assert.deepEqual(host.activationLog.at(-1).agentOptions, { provider: 'mock', model: 'claude-sonnet-4-5', selection: 'fast', preferOrthogonalFamily: false });
   routingPassed += 1;
 
   // 5) Single-family degradation -> inherit with empty agentOptions
@@ -926,7 +932,7 @@ try {
   assert.equal(discFail2.retryRung, 2);
   assert.equal(discFail2.r2Dispatch?.dispatched, true);
   assert.equal(discFail2.r2Dispatch?.selection, 'frontier');
-  assert.deepEqual(capturedPrewarmOptions, { selection: 'frontier', preferOrthogonalFamily: true });
+  assert.deepEqual(capturedPrewarmOptions, { provider: 'mock', model: 'claude-sonnet-4-5', selection: 'frontier', preferOrthogonalFamily: true });
 
   const promptSplitIdx = capturedPrewarmPrompt.indexOf('\n\n[R2 FIREFIGHTING]');
   assert.ok(promptSplitIdx > 0, `Expected prewarm header before [R2 FIREFIGHTING], got:\n${capturedPrewarmPrompt}`);

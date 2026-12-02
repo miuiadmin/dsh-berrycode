@@ -394,35 +394,40 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(scopingDock!.text).toContain('SCOPING');
     expect(scopingDock!.text).not.toContain('\n');
 
-    // 2) Stage 0: host-direct preflight via PREFLIGHT_WORKFLOW_SCRIPT (agentsStarted: 3)
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-preflight-15',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Mapped src/app.ts and tests/pipeline.test.mjs for 15-module pipeline.',
-        candidateRequirements: Array.from({ length: 15 }, (_, idx) => ({
-          id: `REQ-${idx + 1}`,
-          kind: 'REQ',
-          statement: `Implement pipeline module ${idx + 1}`,
-          source: 'objective',
-        })),
-        autoResolvedDecisions: [
-          { topic: 'Test framework', decision: 'node --test', evidence: 'tests/pipeline.test.mjs:1' },
-        ],
-        blockingQuestions: [
-          {
-            id: 'Q1',
-            header: 'Module Export Contract',
-            question: 'Should each pipeline module export runModN() returning its index?',
-            multi_select: false,
-            options: [
-              { label: 'Yes (Recommended)', description: 'Uniform numeric contract across all 15 modules' },
-              { label: 'No', description: 'Custom export signature per module' },
-            ],
-          },
-        ],
-      }),
-    }));
+    // 2) Stage 0: host-direct preflight via PREFLIGHT_WORKFLOW_SCRIPT (agentsStarted: 4)
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-ultracodee2e400-reader-${i}`, toolName: 'read', payload: { callId: `pf-ultracodee2e400-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-15',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Mapped src/app.ts and tests/pipeline.test.mjs for 15-module pipeline.',
+          candidateRequirements: Array.from({ length: 15 }, (_, idx) => ({
+            id: `REQ-${idx + 1}`,
+            kind: 'REQ',
+            statement: `Implement pipeline module ${idx + 1}`,
+            source: 'objective',
+          })),
+          autoResolvedDecisions: [
+            { topic: 'Test framework', decision: 'node --test', evidence: 'tests/pipeline.test.mjs:1' },
+          ],
+          blockingQuestions: [
+            {
+              id: 'Q1',
+              header: 'Module Export Contract',
+              question: 'Should each pipeline module export runModN() returning its index?',
+              multi_select: false,
+              options: [
+                { label: 'Yes (Recommended)', description: 'Uniform numeric contract across all 15 modules' },
+                { label: 'No', description: 'Custom export signature per module' },
+              ],
+            },
+          ],
+        }),
+      };
+    });
 
     const preflightRes = await host.callBerryTool('berry_plan', { action: 'preflight' }, { sessionId, workspaceRoot: repoRoot, agent: leadAgent });
     expect(preflightRes.isError).toBe(false);
@@ -584,11 +589,12 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(store!.getActiveRun(repoRoot)?.state).toBe('VERIFYING');
 
     const validRequirementAudit = [
-      { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/mod-1.ts:2', gap: '' },
+      { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/mod-1.ts:2', evidenceSymbol: 'runMod1', gap: '' },
       ...Array.from({ length: 15 }, (_, idx) => ({
         reqId: `REQ-${idx + 1}`,
         status: 'VERIFIED_100',
         evidenceRef: `src/mod-${idx + 1}.ts:2`,
+        evidenceSymbol: `runMod${idx + 1}`,
         gap: '',
       })),
     ];
@@ -782,16 +788,21 @@ describe('UltraCode M2 End-to-End Integration', () => {
     const initialStore = initialState.stores.get(repoRoot)!;
     const runId = initialStore.getActiveRun(repoRoot)!.runId;
 
-    initialHost.setWorkflowHandler(async () => ({
-      id: 'wf-preflight-crash',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Single app service in src/app.ts',
-        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Harden app', source: 'objective' }],
-        autoResolvedDecisions: [],
-        blockingQuestions: [],
-      }),
-    }));
+    initialHost.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        initialHost.emit('session/event', { type: 'tool/executed', agentId: `pf-ultracodee787-reader-${i}`, toolName: 'read', payload: { callId: `pf-ultracodee787-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-crash',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Single app service in src/app.ts',
+          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Harden app', source: 'objective' }],
+          autoResolvedDecisions: [],
+          blockingQuestions: [],
+        }),
+      };
+    });
     expect((await initialHost.callBerryTool('berry_plan', { action: 'preflight' }, { sessionId, workspaceRoot: repoRoot, agent: leadAgent })).isError).toBe(false);
     expect((await initialHost.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, { sessionId, workspaceRoot: repoRoot, agent: leadAgent })).isError).toBe(false);
     expect(
@@ -956,16 +967,21 @@ describe('UltraCode M2 End-to-End Integration', () => {
     await t3Host.runCommand('berry', 'ultracode "Timed clarification test"', { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent });
     const t3RunId = t3State.sessionToRun.get(t3Session)!.runId;
 
-    t3Host.setWorkflowHandler(async () => ({
-      id: 'wf-preflight-timed',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Minimal repo',
-        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Do work', source: 'objective' }],
-        autoResolvedDecisions: [],
-        blockingQuestions: [{ id: 'Q1', header: 'Choice', question: 'Pick one', multi_select: false, options: [{ label: 'A (Recommended)', description: 'Default' }] }],
-      }),
-    }));
+    t3Host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        t3Host.emit('session/event', { type: 'tool/executed', agentId: `pf-ultracodee961-reader-${i}`, toolName: 'read', payload: { callId: `pf-ultracodee961-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-timed',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Minimal repo',
+          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Do work', source: 'objective' }],
+          autoResolvedDecisions: [],
+          blockingQuestions: [{ id: 'Q1', header: 'Choice', question: 'Pick one', multi_select: false, options: [{ label: 'A (Recommended)', description: 'Default' }] }],
+        }),
+      };
+    });
     expect((await t3Host.callBerryTool('berry_plan', { action: 'preflight' }, { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent })).isError).toBe(false);
 
     // Pending timed tool return leaves record_clarification blocked
@@ -1000,16 +1016,21 @@ describe('UltraCode M2 End-to-End Integration', () => {
     const sessionId = 'sess-hapi-interactive';
     const agent: DshAgent = { id: 'lead-hapi', session: { id: sessionId }, sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
     await host.runCommand('berry', 'ultracode "Interactive HAPI clarification"', { sessionId, workspaceRoot: repoRoot, agent });
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-preflight-hapi',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Minimal repo',
-        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Do work', source: 'objective' }],
-        autoResolvedDecisions: [],
-        blockingQuestions: [{ id: 'Q1', header: 'Choice', question: 'Pick one', multi_select: false, options: [{ label: 'A (Recommended)', description: 'Default' }] }],
-      }),
-    }));
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-ultracodee1005-reader-${i}`, toolName: 'read', payload: { callId: `pf-ultracodee1005-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-hapi',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Minimal repo',
+          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Do work', source: 'objective' }],
+          autoResolvedDecisions: [],
+          blockingQuestions: [{ id: 'Q1', header: 'Choice', question: 'Pick one', multi_select: false, options: [{ label: 'A (Recommended)', description: 'Default' }] }],
+        }),
+      };
+    });
 
     const preflightRes = await host.callBerryTool('berry_plan', { action: 'preflight' }, { sessionId, workspaceRoot: repoRoot, agent });
     expect(preflightRes.isError).toBe(false);

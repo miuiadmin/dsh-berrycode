@@ -242,18 +242,23 @@ try {
   const runId = store.getActiveRun(repoRoot).runId;
   assert.equal(store.dbPath.startsWith(repoRoot), false);
 
-  host.setWorkflowHandler(async () => ({
-    id: 'wf-sec-preflight',
-    agentsStarted: 3,
-    result: Promise.resolve({
-      codebaseSummary: 'ESM service with node --test oracles.',
-      candidateRequirements: [
-        { id: 'REQ-1', kind: 'REQ', statement: 'Keep computeScore deterministic', source: 'objective' },
-      ],
-      autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/service.test.mjs:1' }],
-      blockingQuestions: [],
-    }),
-  }));
+  host.setWorkflowHandler(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      host.emit('session/event', { type: 'tool/executed', agentId: `pf-runsecurit247-reader-${i}`, toolName: 'read', payload: { callId: `pf-runsecurit247-read-${i}` } });
+    }
+    return {
+      id: 'wf-sec-preflight',
+      agentsStarted: 4,
+      result: Promise.resolve({
+        codebaseSummary: 'ESM service with node --test oracles.',
+        candidateRequirements: [
+          { id: 'REQ-1', kind: 'REQ', statement: 'Keep computeScore deterministic', source: 'objective' },
+        ],
+        autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/service.test.mjs:1' }],
+        blockingQuestions: [],
+      }),
+    };
+  });
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).ok, true);
 
@@ -640,7 +645,7 @@ try {
       result: Promise.resolve({
         verdict: 'READY_FOR_100PCT_CLOSEOUT',
         requirementAudit: [
-          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/service.mjs:1', gap: '' },
+          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/service.mjs:1', evidenceSymbol: 'computeScore', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
         planMandatedDefects: [],

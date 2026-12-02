@@ -639,26 +639,31 @@ try {
   console.log(`Dock active    : Dock=T3 | [${t3Dock.viewModel.badge}] ${t3Dock.viewModel.text}`);
 
   // Preflight workflow
-  host.setWorkflowHandler(async () => ({
-    id: 'wf-t3-preflight',
-    agentsStarted: 3,
-    result: Promise.resolve({
-      codebaseSummary: 'ESM repo with checkout tax helper and multi-currency ledger stubs.',
-      candidateRequirements: [
-        { id: 'REQ-LEDGER-1', kind: 'REQ', statement: 'Implement convertCurrency and sumLedgerInBase in src/ledger.mjs', source: 'objective' },
-      ],
-      autoResolvedDecisions: [{ topic: 'Test runner', decision: 'node --test', evidence: 'tests/ledger.test.mjs:1' }],
-      blockingQuestions: [
-        {
-          id: 'Q1',
-          header: 'Ledger rounding',
-          question: 'Round base-currency ledger conversions and sums to 2 decimal places?',
-          multi_select: false,
-          options: [{ label: '2 decimals (Recommended)', description: 'Standard minor-unit currency rounding' }],
-        },
-      ],
-    }),
-  }));
+  host.setWorkflowHandler(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      host.emit('session/event', { type: 'tool/executed', agentId: `pf-runfulllif644-reader-${i}`, toolName: 'read', payload: { callId: `pf-runfulllif644-read-${i}` } });
+    }
+    return {
+      id: 'wf-t3-preflight',
+      agentsStarted: 4,
+      result: Promise.resolve({
+        codebaseSummary: 'ESM repo with checkout tax helper and multi-currency ledger stubs.',
+        candidateRequirements: [
+          { id: 'REQ-LEDGER-1', kind: 'REQ', statement: 'Implement convertCurrency and sumLedgerInBase in src/ledger.mjs', source: 'objective' },
+        ],
+        autoResolvedDecisions: [{ topic: 'Test runner', decision: 'node --test', evidence: 'tests/ledger.test.mjs:1' }],
+        blockingQuestions: [
+          {
+            id: 'Q1',
+            header: 'Ledger rounding',
+            question: 'Round base-currency ledger conversions and sums to 2 decimal places?',
+            multi_select: false,
+            options: [{ label: '2 decimals (Recommended)', description: 'Standard minor-unit currency rounding' }],
+          },
+        ],
+      }),
+    };
+  });
   const preflight = parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx));
   assert.equal(preflight.ok, true);
   assert.equal(preflight.blockingQuestions.length, 1);
@@ -795,8 +800,8 @@ try {
       result: Promise.resolve({
         verdict: 'CONTINUE',
         requirementAudit: [
-          { reqId: 'REQ-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', gap: '' },
-          { reqId: 'CLAR-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', gap: '' },
+          { reqId: 'REQ-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', evidenceSymbol: 'convertCurrency', gap: '' },
+          { reqId: 'CLAR-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', evidenceSymbol: 'sumLedgerInBase', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
         planMandatedDefects: [],
@@ -823,8 +828,8 @@ try {
       result: Promise.resolve({
         verdict: 'READY_FOR_100PCT_CLOSEOUT',
         requirementAudit: [
-          { reqId: 'REQ-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', gap: '' },
-          { reqId: 'CLAR-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', gap: '' },
+          { reqId: 'REQ-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', evidenceSymbol: 'convertCurrency', gap: '' },
+          { reqId: 'CLAR-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', evidenceSymbol: 'sumLedgerInBase', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
         planMandatedDefects: [],

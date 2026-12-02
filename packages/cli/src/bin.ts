@@ -99,15 +99,19 @@ type StoreRes<T> =
   | { readonly status: 'tampered' | 'refused'; readonly detail: string }
   | { readonly status: 'ok'; readonly value: T };
 
-function mapStoreError<T>(err: unknown): StoreRes<T> {
+export function mapStoreError<T>(err: unknown): StoreRes<T> {
   const detail = err instanceof Error ? err.message : String(err);
   const code = err instanceof Error ? (err as { readonly code?: unknown }).code : undefined;
   const diskVer = err instanceof Error ? (err as { readonly diskVersion?: unknown }).diskVersion : undefined;
   if (code === 'SCHEMA_NEEDS_MIGRATION' && typeof diskVer === 'number' && diskVer >= 1) {
     return { status: 'refused', detail: `${String(code)}: ${detail}` };
   }
-  if (code === 'SCHEMA_NEEDS_MIGRATION' || code === 'SCHEMA_VERSION_TOO_NEW') {
-    return { status: 'refused', detail: `CONTROL_PLANE_TAMPERED: ${detail}` };
+  if (code === 'SCHEMA_VERSION_TOO_NEW') {
+    return { status: 'refused', detail: `SCHEMA_VERSION_TOO_NEW: ${detail} (upgrade berrycode to read this state DB)` };
+  }
+  if (code === 'SCHEMA_NEEDS_MIGRATION') {
+    // v0 header on a populated state DB means the header was reset out of band: keep it fail-closed as tamper.
+    return { status: 'refused', detail: `CONTROL_PLANE_TAMPERED (SCHEMA_NEEDS_MIGRATION at v0): ${detail}` };
   }
   return code === 'READ_ONLY_STORE_WRITE' ? { status: 'refused', detail } : { status: 'tampered', detail };
 }
@@ -116,6 +120,7 @@ async function withExistingStore<T>(
   cwd: string,
   dshHome: string | undefined,
   fn: (ctx: SqliteCtx) => T,
+  forensic = false,
 ): Promise<StoreRes<T>> {
   let sqlite: typeof import('node:sqlite');
   try {
@@ -140,7 +145,7 @@ async function withExistingStore<T>(
     } finally {
       probe.close();
     }
-    store = engines.SqliteStateStore.open({ dbPath, readOnly: true });
+    store = engines.SqliteStateStore.open({ dbPath, readOnly: true, forensic });
     await store.bridgeMovedWorktreeRun(repoRoot);
     return { status: 'ok', value: fn({ engines, repoRoot, store }) };
   } catch (err) {
@@ -264,6 +269,7 @@ async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
     const run = findActiveRun(store, repoRoot);
     if (!run) return ok(`BerryCode status: IDLE (no active run) | sentinel=${sentinelLabel}`);
     const chain = verifyEventHashChain(store.listEvents(run.runId));
+    // Defense in depth: open() already rejects offline chain tamper; this catches a break that appears after open.
     if (!chain.ok) return fail(`CONTROL_PLANE_TAMPERED: broken event chain at index ${chain.brokenAtIndex}`);
     const snap = store.runInShortTx((tx) => ({
       reqs: tx.listRequirements(run.runId),
@@ -406,7 +412,7 @@ async function cmdExport(cwd: string, args: readonly string[], dshHome?: string)
       if (err instanceof engines.ControlPlaneTamperedError) throw err;
       return fail(err instanceof Error ? err.message : String(err));
     }
-  });
+  }, true);
   if (res.status === 'refused' || res.status === 'tampered') {
     return fail(res.status === 'refused' ? res.detail : `CONTROL_PLANE_TAMPERED: ${res.detail}`);
   }
@@ -423,7 +429,8 @@ async function loadOwnerPidsForAuth(
   cwd: string,
   dshHome?: string,
 ): Promise<
-  { readonly status: 'ok'; readonly pids: ReadonlySet<number> } | { readonly status: 'tampered'; readonly detail: string }
+  | { readonly status: 'ok'; readonly pids: ReadonlySet<number> }
+  | { readonly status: 'tampered'; readonly detail: string }
 > {
   const pids = new Set<number>();
   const res = await withExistingStore(cwd, dshHome, ({ store }) => {
@@ -444,7 +451,7 @@ export async function runCli(argv: readonly string[], options?: CliOptions): Pro
   if (badFlag) return fail(`Unknown option: ${badFlag}\n${USAGE}`);
   const noArgCmds = ['check', 'status', 'selftest', 'migrate'];
   if (noArgCmds.includes(cmd) && rest.length > 0) return fail(`Unexpected argument: ${rest[0]}\n${USAGE}`);
-  if (cmd === 'migrate') return runCmdMigrate({ cwd, ...(dshHome ? { dshHome } : {}), resolveGitInfo });
+  if (cmd === 'migrate') return runCmdMigrate({ cwd, ...(dshHome ? { dshHome } : {}), resolveGitInfo, mapStoreError });
   if (cmd === 'auth-token') {
     return runCmdAuthToken(rest, {
       cwd,

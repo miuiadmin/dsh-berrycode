@@ -1,5 +1,15 @@
 /** @berrycode/engines 在线 SQLite 迁移器（Layer 1）：基于 Node 22+ 原生 node:sqlite。契约权威见 docs/ARCHITECTURE.md §5.1 与 .agents/plans/engines/design.md §1。 */
-import { chmodSync, copyFileSync, existsSync, readdirSync, unlinkSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  openSync,
+  readdirSync,
+  readSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { BerryErrorCode } from '@berrycode/core';
@@ -233,8 +243,10 @@ function inferPauseReasonFromEvents(evs: readonly { payload_json: string }[]): s
     try {
       const p = JSON.parse(ev.payload_json) as { to?: unknown; pauseReason?: unknown; reason?: unknown };
       if (p.to === 'PAUSED') {
+        // Only the newest PAUSED transition describes the current pause; older pauses are history.
         if (typeof p.pauseReason === 'string' && p.pauseReason.length > 0) return p.pauseReason;
         if (typeof p.reason === 'string' && p.reason.length > 0) return p.reason;
+        return 'HUMAN_PAUSE';
       }
     } catch {
       // ignore malformed historical payload
@@ -293,13 +305,48 @@ function assertForeignKeysClean(db: DatabaseSync, version: number): void {
   }
 }
 
+/** Creates `dest` with mode 0o600 from the first byte (no copy-then-chmod window) and streams `src` into it. */
+function copyIntoPrivateFile(src: string, dest: string): void {
+  const out = openSync(dest, 'wx', 0o600);
+  const inp = openSync(src, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(1 << 20);
+    for (let n = readSync(inp, buf, 0, buf.length, null); n > 0; n = readSync(inp, buf, 0, buf.length, null)) {
+      writeSync(out, buf, 0, n);
+    }
+    fsyncSync(out);
+  } finally {
+    closeSync(inp);
+    closeSync(out);
+  }
+}
+
+const walIsEmpty = (dbPath: string): boolean => !existsSync(`${dbPath}-wal`) || statSync(`${dbPath}-wal`).size === 0;
+
+/**
+ * V2-R08 envelope: WAL truncate, then hold the write lock (`BEGIN IMMEDIATE`) while copying the main file.
+ * node:sqlite refuses `wal_checkpoint` inside an open write transaction, so the checkpoint runs first and the
+ * copy only proceeds once the WAL is confirmed empty under the lock (bounded retry if a writer slipped in).
+ */
+function backupUnderWriteLock(db: DatabaseSync, dbPath: string, fromVersion: number, maxBackups: number): string {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (walIsEmpty(dbPath) || attempt === 4) return createAndPruneBackup(dbPath, fromVersion, maxBackups);
+    } finally {
+      safeRollback(db);
+    }
+  }
+  throw new Error('unreachable: backup retry loop exhausted');
+}
+
 function createAndPruneBackup(dbPath: string, fromVersion: number, maxBackups: number): string {
   const dir = dirname(dbPath);
   const base = basename(dbPath);
   const stamp = `${String(Date.now()).padStart(15, '0')}-${String(++backupCounter).padStart(4, '0')}`;
   const backupPath = join(dir, `${base}.${stamp}.v${fromVersion}.bak`);
-  copyFileSync(dbPath, backupPath);
-  chmodSync(backupPath, 0o600);
+  copyIntoPrivateFile(dbPath, backupPath);
   const prefix = `${base}.`;
   const backups = readdirSync(dir)
     .filter((f) => f.startsWith(prefix) && f.endsWith('.bak'))
@@ -381,8 +428,7 @@ export function runSqliteMigrations(db: DatabaseSync, options?: RunSqliteMigrati
   const pending = diskVersion < targetVersion ? resolvePending(diskVersion, targetVersion, options?.migrations) : [];
   let backupPath: string | null = null;
   if (diskVersion > 0 && dbPath && dbPath !== ':memory:' && existsSync(dbPath)) {
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    backupPath = createAndPruneBackup(dbPath, diskVersion, maxBackups);
+    backupPath = backupUnderWriteLock(db, dbPath, diskVersion, maxBackups);
   }
   if (needsCwd) {
     inTransaction(db, () => {

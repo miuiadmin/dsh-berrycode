@@ -95,6 +95,7 @@ export interface ResolvedModelTarget {
 /**
  * Resolve a concrete paired `{ provider, model }` target from overrides or discovered catalog (V2-R09 / F-05).
  * Returns null when no verified pair is available so callers safely inherit parent routing.
+ * Overrides not present in a non-empty discovered catalog (or any override when the catalog is empty) are ignored.
  */
 export function resolveModelTarget(
   decision: ModelRouteDecision,
@@ -111,17 +112,17 @@ export function resolveModelTarget(
     return undefined;
   };
   const ov = pickOverride();
-  if (ov?.provider && ov.model) {
-    const matched = catalog.find((c) => c.provider === ov.provider && c.model === ov.model);
-    if (catalog.length === 0 || matched) {
-      const effort = ov.reasoningEffort ?? defaultEffort;
-      return {
-        provider: ov.provider,
-        model: ov.model,
-        family: matched?.family ?? ov.provider.toLowerCase(),
-        ...(effort ? { reasoningEffort: effort } : {}),
-      };
-    }
+  // V2-R09: an override is honoured only when the discovered catalog confirms the `{ provider, model }` pair.
+  // An empty catalog means nothing could be validated, so the override is rejected (caller inherits parent routing).
+  const matched = ov?.provider && ov.model ? catalog.find((c) => c.provider === ov.provider && c.model === ov.model) : undefined;
+  if (ov && matched) {
+    const effort = ov.reasoningEffort ?? defaultEffort;
+    return {
+      provider: matched.provider,
+      model: matched.model,
+      family: matched.family,
+      ...(effort ? { reasoningEffort: effort } : {}),
+    };
   }
   if (catalog.length === 0 || decision.selection === 'inherit') return null;
   const excl = excludeFamily?.toLowerCase() ?? null;

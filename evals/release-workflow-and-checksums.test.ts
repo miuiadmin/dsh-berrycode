@@ -265,56 +265,41 @@ describe('release workflow security & checksum pack contract', () => {
     const ciRaw = readFileSync(CI_WORKFLOW_PATH, 'utf8');
     const releaseRaw = readFileSync(RELEASE_WORKFLOW_PATH, 'utf8');
 
-    // (i) publish must depend on verify, and verify must be unconditional (no if / no continue-on-error).
-    const releaseLines = releaseRaw.split(/\r?\n/);
-    const needsLine = releaseLines.find((l) => /^\s+needs:\s*\[?\s*verify/.test(l));
-    expect(needsLine, 'release job must declare `needs: [verify]` so a red verify leg blocks publishing').toBeTruthy();
-    expect(
-      // job 级 if 的缩进与 needs: 相同（4 空格）；步骤级 if 更深，属合法用法（reuse 判定）。
-      /^ {4}if:/m.test(releaseRaw.slice(0, releaseRaw.indexOf('needs: [verify]'))),
-      'the verify job must not carry a job-level if; a skipped verify leg would publish untested code',
-    ).toBe(false);
-    expect(releaseRaw, 'no job may set continue-on-error, which would let a red leg pass').not.toMatch(/^\s*continue-on-error:\s*true/m);
-    expect(releaseRaw, 'verify must not use fail-fast, so one shard failure cannot mask another').toMatch(/fail-fast:\s*false/);
-
-    // (ii) matrix completeness: parse the include: entries, so dropping a shard cannot hide behind a
-    // stray mention of its name elsewhere in the file (this assertion is what makes a dropped shard RED).
-    const matrixTiers = [...releaseRaw.matchAll(/^\s*-\s*tier:\s*([a-z-]+)\s*$/gm)].map((m) => m[1]!);
-    expect(
-      [...matrixTiers].sort(),
-      'release.yml verify matrix must be exactly the three tiers; dropping a shard would leave it untested',
-    ).toEqual(['fast', 'heavy-a', 'heavy-b']);
-    // 反向：CI 的三个 job 也必须都在（job 定义行，而非注释里的字样）。
-    const ciJobs = [...ciRaw.matchAll(/^ {2}([a-z][a-z0-9-]*):\s*$/gm)].map((m) => m[1]!);
-    for (const job of ['fast', 'heavy-a', 'heavy-b']) {
-      expect(ciJobs, `ci.yml must define a job named ${job}`).toContain(job);
-    }
-
-    // (iii) fork policy: fast gets 4, heavy shards must NOT get a fork override (Wave 108 cost +100s on CI).
-    const ciTierSteps = [...ciRaw.matchAll(/BERRY_TEST_TIER:\s*([a-z-]+)[\s\S]{0,400}?BERRY_TEST_FORKS:\s*'?(\d+)'?/g)].map(
-      (m) => ({ tier: m[1]!, forks: m[2]! }),
-    );
-    expect(ciTierSteps.length, 'ci.yml must bind BERRY_TEST_FORKS next to a tier').toBeGreaterThan(0);
-    expect(
-      ciTierSteps.filter((s) => s.tier.startsWith('heavy')),
-      'heavy shards must not override forks; the Wave 108 measurement showed 3 forks costs +100s',
-    ).toEqual([]);
-    expect(
-      ciTierSteps.find((s) => s.tier === 'fast')?.forks,
-      'the fast leg must keep the 4-fork override, which CI measured as a genuine win',
-    ).toBe('4');
-
-    // (iv) ablation placement: it must be reachable from the fast tier only.
-    const ablationGuards = [...ciRaw.matchAll(/([\s\S]{0,600}?)run:\s*pnpm run test:ablation/g)].map((m) => m[1] ?? '');
-    expect(ablationGuards.length, 'ci.yml must run the ablation suite').toBeGreaterThan(0);
-    for (const guard of ablationGuards) {
-      // 该步骤必须与 fast 层同处一个 job：要么同 job 的测试步骤注入 tier=fast，要么显式条件限定 fast。
-      const stepIndex = ciRaw.indexOf('run: pnpm run test:ablation');
-      const jobStart = ciRaw.lastIndexOf('\n  fast:', stepIndex) > ciRaw.lastIndexOf('\n  heavy-a:', stepIndex) ? 'fast' : 'other';
-      expect(
-        jobStart === 'fast' || /matrix\.tier == 'fast'/.test(guard),
-        'the ablation step must live in the fast job, or be explicitly gated to the fast tier',
-      ).toBe(true);
+    // Release either reuses a green push for the exact SHA or calls this same CI workflow.
+    // Check the actual job bodies: a condition in a comment or an unrelated job is not a gate.
+    const jobBody = (yaml: string, id: string): string => {
+      const jobs = yaml.split('\njobs:\n')[1] ?? '';
+      const block = jobs.split(/^  (?=[\w-]+:$)/m).find((entry) => entry.startsWith(`${id}:\n`));
+      expect(block, `missing job: ${id}`).toBeDefined();
+      return block!.split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n');
+    };
+    const verify = jobBody(releaseRaw, 'verify');
+    const fallback = jobBody(releaseRaw, 'fallback');
+    const publish = jobBody(releaseRaw, 'release');
+    expect(verify).toContain('--workflow ci.yml --event push --branch main --commit "$GITHUB_SHA"');
+    expect(verify).toContain('gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status');
+    expect(fallback).toMatch(/^    needs: verify$/m);
+    expect(fallback).toMatch(/^    if: needs\.verify\.outputs\.reused == 'false'$/m);
+    expect(fallback).toMatch(/^    uses: \.\/\.github\/workflows\/ci\.yml$/m);
+    expect(publish).toMatch(/^    needs: \[verify, fallback\]$/m);
+    expect(publish).toContain(`if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      ((needs.verify.outputs.reused == 'true' && needs.fallback.result == 'skipped') ||
+       (needs.verify.outputs.reused == 'false' && needs.fallback.result == 'success'))`);
+    for (const workflow of [ciRaw, releaseRaw]) expect(workflow).not.toMatch(/^\s*continue-on-error:/m);
+    expect(ciRaw).toMatch(/^  workflow_call:$/m);
+    for (const tier of ['fast', 'heavy-a', 'heavy-b']) {
+      const body = jobBody(ciRaw, tier);
+      expect(body).not.toMatch(/^ +if:/m);
+      expect(body).toMatch(new RegExp(`^          BERRY_TEST_TIER: ${tier}$`, 'm'));
+      expect(body).toMatch(/^        run: pnpm run test$/m);
+      if (tier === 'fast') {
+        expect(body).toMatch(/^          BERRY_TEST_FORKS: '4'$/m);
+        expect(body).toMatch(/^      - run: pnpm run test:ablation$/m);
+      } else {
+        expect(body).not.toContain('BERRY_TEST_FORKS:');
+        expect(body).not.toContain('pnpm run test:ablation');
+      }
     }
 
     // (v) PUBLICATION-BLINDNESS GUARD (W113): every `run:` block must be executable in the PUBLIC

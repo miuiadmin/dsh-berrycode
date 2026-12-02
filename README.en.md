@@ -29,13 +29,13 @@ Requires **DeepSeek Harness `0.2.x`** and **Node.js `>= 22.19.0`**. Install the 
 
 ```bash
 # DeepSeek Harness Desktop app (recommended; includes the single-line progress bar)
-dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.0/dsh-berrycode-2.0.0.tgz
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.1/dsh-berrycode-2.0.1.tgz
 
 # Web profile (includes the single-line progress bar above the input box)
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.0/dsh-berrycode-2.0.0.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.1/dsh-berrycode-2.0.1.tgz
 
 # Headless or TUI profile
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.0/dsh-berrycode-2.0.0.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.1/dsh-berrycode-2.0.1.tgz
 ```
 
 > For DeepSeek Harness Desktop, launch the app at least once (so `~/.dsh/profiles/desktop` is initialized) with the `dsh` CLI installed, run the `--profile desktop` command above, and **restart DeepSeek Harness Desktop** (or restart `dsh web`).
@@ -70,6 +70,26 @@ Suppose you want to add idempotent retries and full test coverage to an order se
 3. Need to change direction mid-run? Run `/berry amend <change>`. Need to step away? Run `/berry pause` and pick up later with `/berry resume`.
 4. When everything passes, `/berry export` produces a delivery report with changed files, verification receipts, and an immutable audit log.
 
+## Configuration
+
+Set these in the plugin config of your DSH profile. All are optional; the table shows defaults.
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `bootstrapPlanTool` | `'auto'` | Expose `berry_plan(start)` when no run is active: `auto` only on hosts without slash commands (ACP, headless); also `always` / `never` |
+| `minDiffCoverage` | `0.8` | Minimum coverage for new production files; `false` disables |
+| `coverageEnforcement` | `'strict'` | Coverage gate level: `strict` / `warn` / `off` |
+| `requireRedReceipt` | `'passive'` | Red-before-green: `passive` records red on the first failure; `always` / `t3-only` require a separate red submit; `never` disables |
+| `runBuildBeforeTest` | `true` | Build before running tests |
+| `autoFlakyProbe` | `true` | Probe for flakiness when an unrelated test fails for the first time |
+| `runAnalyzers` | `true` | Run native static analyzers on the changed files (TS / Go / Rust / Python) |
+| `baselineAttribution` | `false` | Opt-in: attribute pre-existing failures to the base commit |
+| `archFitnessMode` | `'warn'` | Architecture checks: `warn` / `strict` (blocking) / `off` |
+| `nativeToolRestrict` | `true` | Restrict tools for read-only review subagents at creation |
+| `enablePreStepGate` | `true` | Stop and command interception before each model step |
+| `contextPressureHandoffPct` | `0.7` | Write a handoff checkpoint when context use reaches this ratio |
+| `modelOverrides` | none | Per-tier `{ provider, model }` for cross-model review |
+
 ## Local Development & CLI
 
 To build and verify from source:
@@ -77,6 +97,7 @@ To build and verify from source:
 ```bash
 pnpm install
 pnpm run build
+pnpm test packages/core  # run only this directory's fast tests; use the path of the package you changed
 pnpm test            # default fast tier: inner loop, all correctness and security invariants
 pnpm run test:heavy  # full heavy tier (CI and releases run the heavy-a + heavy-b shards instead; use this for the whole tier locally)
 pnpm run test:heavy-a  # heavy CI shard a (complement of b; the two shards union to the full heavy tier)
@@ -92,11 +113,7 @@ The suite is split into two tiers whose union is the full suite: `fast` is the d
 
 The standalone CLI (`packages/cli`) provides `check / status / debt / rollback / selftest / export` for terminal inspection and CI pipelines.
 
-To explore end-to-end runnable showcases across polyglot monorepos, crash recovery, and red-team defense, see [`examples/README.md`](./examples/README.md) or run them all:
-
-```bash
-pnpm run demo:all
-```
+After building, start with `pnpm run demo:core` to see the core workflow end to end. To see how an interrupted run recovers, use `pnpm run demo:crash`. Browse the [example catalog](./examples/README.md) for other scenarios, or run `pnpm run demo:all` for the full set.
 
 To link a local build into an isolated DSH profile:
 

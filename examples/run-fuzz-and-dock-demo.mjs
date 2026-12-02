@@ -452,6 +452,9 @@ function createDemoHost() {
 
   return {
     ctx,
+    emit: (event, ...args) => {
+      for (const fn of [...(listeners.get(event) ?? [])]) fn(...args);
+    },
     getRegisteredProjection: () => registeredProjection,
     projectionRecords,
     setWorkflowHandler: (fn) => {
@@ -866,16 +869,21 @@ try {
     const store = state.stores.get(repoRoot);
     t3RunId = store.getActiveRun(repoRoot).runId;
 
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-dock-preflight',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'ESM widget repository.',
-        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Format badge cleanly', source: 'objective' }],
-        autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/widget.test.mjs:1' }],
-        blockingQuestions: [],
-      }),
-    }));
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-runfuzzand871-reader-${i}`, toolName: 'read', payload: { callId: `pf-runfuzzand871-read-${i}` } });
+      }
+      return {
+        id: 'wf-dock-preflight',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'ESM widget repository.',
+          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Format badge cleanly', source: 'objective' }],
+          autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/widget.test.mjs:1' }],
+          blockingQuestions: [],
+        }),
+      };
+    });
     assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
     assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).ok, true);
     assert.equal(

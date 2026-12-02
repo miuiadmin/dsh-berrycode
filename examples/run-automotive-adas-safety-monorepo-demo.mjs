@@ -1104,7 +1104,7 @@ async function main() {
     host.emit('session/event', { type: 'tool/executed', agentId: 'pf-adas-3', toolName: 'glob', payload: { callId: 'pf-3' } });
     return {
       id: 'wf-preflight-adas-38',
-      agentsStarted: 3,
+      agentsStarted: 4,
       result: Promise.resolve({
         codebaseSummary: '3,200-file ISO-26262 ADAS monorepo with 5 safety subsystems under adas/ and 2,500 cone-excluded files.',
         autoResolvedDecisions: [
@@ -1302,6 +1302,13 @@ async function main() {
     `Stop-Gate      : subagentIgnored=true | prematureGoalComplete=DENIED(ULTRACODE_ASSESSMENT_REQUIRED) | stop1=1/2 -> claim_unit RESET -> stop1=1/2 -> stop2=PAUSED(UNCLOSED_RUN_STALL) -> stop3=SILENT(cap=2) -> /berry resume=EXECUTING`,
   );
 
+  const reqEvidenceSymbol = new Map([
+    ['REQ-CPP', 'fuse_min_distance_mm'],
+    ['REQ-RS', 'compute_emergency_decel_mps2'],
+    ['REQ-GO', 'ComputeCRC16'],
+    ['REQ-PY', 'compute_ttc_seconds'],
+    ['REQ-TS', 'computeAdasSafetyAlert'],
+  ]);
   const reqEvidenceRef = new Map();
 
   // 3c. Language #1 — C++20 MISRA Headers (`adas/perception-cpp`) + Dynamic Secret Diff-Guard Catch!
@@ -1504,6 +1511,7 @@ async function main() {
           reqId,
           status: 'VERIFIED_100',
           evidenceRef: reqEvidenceRef.get(reqId),
+          evidenceSymbol: reqEvidenceSymbol.get(reqId) ?? '',
           gap: '',
         })),
         evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },

@@ -40,6 +40,17 @@ import {
   type SessionRunBinding,
 } from './service.js';
 import { fenceUntrusted } from './untrusted-fence.js';
+import { resetC5IfPositiveTransition } from './v2-tool-gates.js';
+
+export interface StartRunHookArgs {
+  readonly runId: string;
+  readonly tier: 2 | 3;
+  readonly objective: string;
+  readonly sessionId: string;
+  readonly agent?: DshAgent;
+}
+
+export type StartRunHook = (args: StartRunHookArgs) => Promise<void> | void;
 
 export interface CommandHostHooks {
   readonly onAssess?: (args: {
@@ -66,6 +77,9 @@ export interface CommandHostHooks {
     readonly mode: 'exec' | 'replan';
     readonly agent?: DshAgent;
   }) => Promise<string | void> | string | void;
+  /** V2-R03 StartRunHooks: runs for every tier on a successful start (WIP baseline + projection). */
+  readonly onStartRun?: StartRunHook;
+  /** T3 only: goal driving, called after `onStartRun`. */
   readonly onStartUltracode?: (args: {
     readonly runId: string;
     readonly objective: string;
@@ -448,6 +462,13 @@ async function handleStart(
     rc.ctx.workspaceRoot,
     parsed.tier,
   );
+  await rc.deps.hooks?.onStartRun?.({
+    runId: run.runId,
+    tier: parsed.tier,
+    objective: parsed.objective,
+    sessionId: rc.rootSessionId,
+    ...rc.agentOpt,
+  });
   if (parsed.tier === 3) {
     await rc.deps.hooks?.onStartUltracode?.({
       runId: run.runId,
@@ -602,6 +623,7 @@ async function handleResume(
     type: replan ? 'resume_replan' : 'resume_exec',
   });
   if (!tr.ok) return fail(tr.code, tr.reason);
+  resetC5IfPositiveTransition(rc.deps.state, taken.runId, tr.event, undefined, taken.workspaceTreeEpoch);
   try {
     store.updateRunFields(taken.runId, { pauseReason: null });
   } catch {

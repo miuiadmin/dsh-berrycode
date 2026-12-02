@@ -257,9 +257,10 @@ export function pauseRunInStore(
         ...meta,
       });
       tx.appendEvent(runId, 'transition', eventPayload);
+      store.updateRunFields(runId, { pauseReason: reason });
       transitioned = true;
     });
-    if (transitioned || alreadyPaused) {
+    if (alreadyPaused) {
       try {
         store.updateRunFields(runId, { pauseReason: reason });
       } catch {
@@ -308,7 +309,10 @@ export class BerrycodeRuntimeState {
   readonly pausedTurns = new Map<string, { readonly turn: number; readonly step: number }>();
   readonly compactionReanchorRuns = new Set<string>();
   readonly #runClearedListeners = new Set<(runId: string) => void>();
-  readonly #runPausedListeners = new Set<(runId: string, reason: PauseReason) => void>();
+  readonly #runPausedListeners = new Set<(runId: string, reason: PauseReason) => unknown>();
+  readonly #pendingPauseReleases = new Map<string, Promise<void>>();
+  /** Item 20: runs that already wrote a context-pressure handoff checkpoint in the current compaction epoch. */
+  readonly contextPressureLatched = new Set<string>();
   ablated: boolean;
   readonly #now: () => number;
 
@@ -413,21 +417,40 @@ export class BerrycodeRuntimeState {
     };
   }
 
-  onRunPaused(cb: (runId: string, reason: PauseReason) => void): () => void {
+  onRunPaused(cb: (runId: string, reason: PauseReason) => unknown): () => void {
     this.#runPausedListeners.add(cb);
     return () => {
       this.#runPausedListeners.delete(cb);
     };
   }
 
-  notifyRunPaused(runId: string, reason: PauseReason): void {
+  /**
+   * V2-R03: notifies pause listeners (e.g. `releaseRunGoal`) and returns a promise that settles once every
+   * async listener has finished. Listener errors are swallowed; the promise never rejects.
+   * Sync callers can ignore it; `awaitPauseSettled(runId)` lets later async steps wait for the release.
+   */
+  notifyRunPaused(runId: string, reason: PauseReason): Promise<void> {
+    const pending: Promise<unknown>[] = [];
     for (const cb of [...this.#runPausedListeners]) {
       try {
-        cb(runId, reason);
+        const r = cb(runId, reason);
+        if (r && typeof (r as Promise<unknown>).then === 'function') pending.push(r as Promise<unknown>);
       } catch {
         /* ignore listener errors */
       }
     }
+    const prev = this.#pendingPauseReleases.get(runId);
+    const all = Promise.allSettled([...(prev ? [prev] : []), ...pending]).then(() => undefined);
+    this.#pendingPauseReleases.set(runId, all);
+    void all.then(() => {
+      if (this.#pendingPauseReleases.get(runId) === all) this.#pendingPauseReleases.delete(runId);
+    });
+    return all;
+  }
+
+  /** Resolves after all pause listeners triggered so far for `runId` have settled (immediately if none). */
+  awaitPauseSettled(runId: string): Promise<void> {
+    return this.#pendingPauseReleases.get(runId) ?? Promise.resolve();
   }
 
   #walkRoot(id: string, stopAtActive: boolean): string {
@@ -513,6 +536,7 @@ export class BerrycodeRuntimeState {
       m.delete(runId);
     }
     this.compactionReanchorRuns.delete(runId);
+    this.contextPressureLatched.delete(runId);
     for (const [k, v] of [...this.bgJobSnapshots]) {
       if (v.runId === runId) {
         this.bgJobSnapshots.delete(k);

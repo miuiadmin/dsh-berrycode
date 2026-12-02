@@ -677,13 +677,16 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
         expect(hostStore!.dbPath.startsWith(repoRoot)).toBe(false);
         expect(existsSync(hostStore!.dbPath)).toBe(true);
 
-        // Stage 0: Preflight workflow (agentsStarted: 3)
+        // Stage 0: Preflight workflow (agentsStarted: 4)
         host.setWorkflowHandler(async (opts) => {
           expect(opts.script).toBe(hostMod!.PREFLIGHT_WORKFLOW_SCRIPT);
           expect(opts.meta).toEqual(hostMod!.PREFLIGHT_WORKFLOW_META);
+          for (let i = 1; i <= 3; i += 1) {
+            host.emit('session/event', { type: 'tool/executed', agentId: `pf-endtoendre686-reader-${i}`, toolName: 'read', payload: { callId: `pf-endtoendre686-read-${i}` } });
+          }
           return {
             id: 'wf-preflight-release-interop',
-            agentsStarted: 3,
+            agentsStarted: 4,
             result: Promise.resolve({
               codebaseSummary: 'Mapped src/pricing.mjs and tests/pricing.test.mjs.',
               candidateRequirements: [
@@ -924,8 +927,8 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
             result: Promise.resolve({
               verdict: 'READY_FOR_100PCT_CLOSEOUT',
               requirementAudit: [
-                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', gap: '' },
+                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', evidenceSymbol: 'computeInvoiceTotal', gap: '' },
+                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'computeInvoiceTotal', gap: '' },
               ],
               evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
               planMandatedDefects: [],

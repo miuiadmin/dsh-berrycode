@@ -43,7 +43,7 @@ describe('examples/run-storage-resilience-demo.mjs 5-stage storage-resilience sh
       'Inode swap     : CONTROL_PLANE_TAMPERED',
       'Host fail-close: berry_step=CONTROL_PLANE_TAMPERED | /berry status -> sentinel=TAMPERED',
       'CLI healthy    : status=0 | debt=0 | export --json=0 (eventChainValid=true)',
-      'CLI chain fail : status=1 (CONTROL_PLANE_TAMPERED: broken event chain at index 0)',
+      'CLI chain fail : status=1 (CONTROL_PLANE_TAMPERED: Offline event hash chain tamper detected on open for run-',
       'CLI corrupt    : status=1 | debt=1 | export --json=1 (all CONTROL_PLANE_TAMPERED)',
       'Summary        : PASS in ',
       'migrations=v1..v5(.bak<=3) | futureRefused=true | tamperCaught=true | cliExit=0/1 | zero repo pollution',

@@ -599,3 +599,51 @@ describe('retiredSymbols, env sanitization, and CancelSignal', () => {
     expect(report2.analyzersRun).toEqual([]);
   });
 });
+
+describe('go vet analyzer (M7)', () => {
+  it('detects go-vet only with go.mod + go binary + changed .go files, scoped to changed package dirs', () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, 'go.mod', 'module example.com/demo\n\ngo 1.21\n');
+    writeRepoFile(repo, 'main.go', 'package main\n\nfunc main() {}\n');
+    writeRepoFile(repo, 'pkg/store/store.go', 'package store\n');
+    const hasBinary = (name: string) => name === 'go';
+    expect(detectNativeAnalyzers(repo, ['pkg/store/store.go', 'main.go'], { hasBinary })).toEqual([
+      { name: 'go-vet', command: 'go', args: ['vet', '.', './pkg/store'] },
+    ]);
+    expect(detectNativeAnalyzers(repo, [], { hasBinary }).map((s) => s.args)).toEqual([['vet', './...']]);
+    expect(detectNativeAnalyzers(repo, ['README.md'], { hasBinary })).toEqual([]);
+    expect(detectNativeAnalyzers(repo, ['main.go'], { hasBinary: () => false })).toEqual([]);
+    const noMod = makeTempRepo();
+    writeRepoFile(noMod, 'main.go', 'package main\n');
+    expect(detectNativeAnalyzers(noMod, ['main.go'], { hasBinary })).toEqual([]);
+  });
+
+  it('runs real go vet on a vet error when go is installed (skips cleanly otherwise)', async (ctx) => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, 'go.mod', 'module example.com/demo\n\ngo 1.21\n');
+    writeRepoFile(repo, 'main.go', 'package main\n\nimport "fmt"\n\nfunc main() {\n\tfmt.Printf("%d\\n", "not-a-number")\n}\n');
+    const specs = detectNativeAnalyzers(repo, ['main.go']);
+    if (!specs.some((s) => s.name === 'go-vet')) {
+      ctx.skip();
+      return;
+    }
+    const report = await runNativeAnalyzers(repo, ['main.go'], { timeoutMs: 120_000 });
+    expect(report.analyzersRun).toContain('go-vet');
+    expect(report.ok).toBe(false);
+    expect(report.findings.some((f) => f.analyzer === 'go-vet' && f.path === 'main.go' && f.line === 6)).toBe(true);
+  }, 180_000);
+});
+
+describe('archFitnessMode option (V2-R10)', () => {
+  it('skips the arch-manifest analyzer when archFitnessMode is off', async () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, '.berrycode/arch-manifest.yaml', 'public_api:\n  src/index.ts:\n    - missingExport\n');
+    writeRepoFile(repo, 'src/index.ts', 'export const present = 1;\n');
+    const on = await runNativeAnalyzers(repo, ['src/index.ts'], { hasBinary: () => false });
+    expect(on.analyzersRun).toContain('arch-manifest');
+    expect(on.ok).toBe(false);
+    const off = await runNativeAnalyzers(repo, ['src/index.ts'], { hasBinary: () => false, archFitnessMode: 'off' });
+    expect(off.analyzersRun).not.toContain('arch-manifest');
+    expect(off.ok).toBe(true);
+  });
+});

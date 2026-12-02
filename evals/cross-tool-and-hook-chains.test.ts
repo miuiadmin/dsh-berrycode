@@ -712,7 +712,8 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     expect(String(parseJsonBody(blockedByBg).detail)).toContain(`bg:${bgToken}`);
 
     host.emit('session/event', { type: 'job/settled', jobId: bgToken, sessionId } satisfies DshSessionEvent);
-    expect(state.activeBackgroundWriters.get(runId)?.has(`bg:${bgToken}`)).toBe(false);
+    // V2-R04: job/settled reconciles asynchronously; the writer stays registered until reconciliation finishes.
+    await vi.waitFor(() => expect(state.activeBackgroundWriters.get(runId)?.has(`bg:${bgToken}`)).toBe(false));
 
     const unblockedBgSubmit = await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-2', changedPaths: ['src/queue.mjs'] }, execCtx);
     expect(unblockedBgSubmit.isError).toBe(false);
@@ -978,16 +979,21 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     const runId = store.getActiveRun(repoRoot)!.runId;
 
     // 2) Preflight + record_clarification -> emits assessment
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-preflight-s4',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Payment gateway module at src/gateway.mjs with node:test oracle.',
-        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Implement payment charge handler', source: 'objective' }],
-        autoResolvedDecisions: [{ topic: 'Test runner', decision: 'node --test', evidence: 'tests/gateway.test.mjs:1' }],
-        blockingQuestions: [],
-      }),
-    }));
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-crosstoola983-reader-${i}`, toolName: 'read', payload: { callId: `pf-crosstoola983-read-${i}` } });
+      }
+      return {
+        id: 'wf-preflight-s4',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Payment gateway module at src/gateway.mjs with node:test oracle.',
+          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Implement payment charge handler', source: 'objective' }],
+          autoResolvedDecisions: [{ topic: 'Test runner', decision: 'node --test', evidence: 'tests/gateway.test.mjs:1' }],
+          blockingQuestions: [],
+        }),
+      };
+    });
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
     expect((await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
 
@@ -1142,8 +1148,8 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
           requirementAudit: [
-            { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/gateway.mjs:1', gap: '' },
-            { reqId: 'AMD-1', status: 'VERIFIED_100', evidenceRef: 'src/gateway.mjs:2', gap: '' },
+            { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/gateway.mjs:1', evidenceSymbol: 'idempotencyKey', gap: '' },
+            { reqId: 'AMD-1', status: 'VERIFIED_100', evidenceRef: 'src/gateway.mjs:2', evidenceSymbol: 'idempotencyKey', gap: '' },
           ],
           evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
           planMandatedDefects: [],

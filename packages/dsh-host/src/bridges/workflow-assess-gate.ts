@@ -40,7 +40,7 @@ import {
 } from '../dsh-types.js';
 import { asRec, asStr, buildRunSnapshot, type BerrycodeRuntimeState } from '../service.js';
 import { fenceUntrusted } from '../untrusted-fence.js';
-import { resolveRemediationWriteGlobs } from '../v2-enforcement.js';
+import { resolveCurrentSliceId, resolveRemediationWriteGlobs } from '../v2-enforcement.js';
 import {
   belongsToAuditParent,
   buildCompactBaseDiffStat,
@@ -50,11 +50,14 @@ import {
   verifyDiskLineAndSymbol,
 } from './v2-assess-helpers.js';
 import {
+  ASSESSMENT_ROLE_SPECS,
   ASSESSMENT_WORKFLOW_META,
   ASSESSMENT_WORKFLOW_SCRIPT,
+  PREFLIGHT_ROLE_SPECS,
   PREFLIGHT_WORKFLOW_META,
   PREFLIGHT_WORKFLOW_SCRIPT,
   type AssessCheckpoint,
+  type AuditRoleSpec,
   type BlockingQuestion,
   type PreflightReport,
 } from './workflow-templates.js';
@@ -86,6 +89,7 @@ export interface VerifyAttestationInput {
   readonly repoRoot: string;
   readonly minAgents: number;
   readonly minReadAgents?: number;
+  readonly roles?: readonly AuditRoleSpec[];
   readonly agentsStarted: number;
   readonly readOnlyViolations: number;
   readonly readOnlyToolCalls: number;
@@ -359,6 +363,7 @@ export function verifyAttestationEnvelope(
   const p2 = evaluateP2ReadEvidence({
     minAgents: input.minAgents,
     ...(input.minReadAgents !== undefined ? { minReadAgents: input.minReadAgents } : {}),
+    ...(input.roles ? { roles: input.roles } : {}),
     readOnlyToolCalls: input.readOnlyToolCalls,
     ...(input.perAgentReadCounts ? { perAgentReadCounts: input.perAgentReadCounts } : {}),
   });
@@ -882,7 +887,41 @@ function getLastGapSignature(
   return null;
 }
 
-/** 宿主直调前置调研 Workflow（3 路只读 + 1 路汇总；无 workflowEngine 时降级 3 并发只读 subagents）。 */
+const PREFLIGHT_DISCOVERY_ROLES = PREFLIGHT_ROLE_SPECS.filter((r) => r.requiresReadEvidence);
+
+/** Preflight P1/P2 thresholds: the workflow runs all 4 roles (synthesizer exempt from reads); fallback runs the 3 discovery roles. */
+export function preflightAttestationThresholds(mode: WorkflowExecMode): {
+  readonly minAgents: number;
+  readonly minReadAgents: number;
+  readonly roles: readonly AuditRoleSpec[];
+} {
+  const roles = mode === 'subagent_fallback' ? PREFLIGHT_DISCOVERY_ROLES : PREFLIGHT_ROLE_SPECS;
+  return { minAgents: roles.length, minReadAgents: PREFLIGHT_DISCOVERY_ROLES.length, roles };
+}
+
+function verifyPreflightAttestation(
+  repoRoot: string,
+  exec: Awaited<ReturnType<typeof executeHostAudit>>,
+): AttestationVerificationResult {
+  const th = preflightAttestationThresholds(exec.mode);
+  return verifyAttestationEnvelope({
+    workflowId: exec.workflowId,
+    mode: exec.mode,
+    repoRoot,
+    minAgents: th.minAgents,
+    minReadAgents: th.minReadAgents,
+    roles: th.roles,
+    agentsStarted: exec.agentsStarted,
+    readOnlyViolations: exec.readOnlyViolations,
+    readOnlyToolCalls: exec.readOnlyToolCalls,
+    ...(exec.perAgentReadCounts.length > 0 ? { perAgentReadCounts: exec.perAgentReadCounts } : {}),
+    activeReqs: [],
+    oracles: [],
+    report: { verdict: 'CONTINUE', requirementAudit: [] },
+  });
+}
+
+/** 宿主直调前置调研 Workflow（3 路只读 + 1 路汇总；无 workflowEngine 时降级 3 并发只读 subagents）。P1/P2 走统一 verifyAttestationEnvelope。 */
 export async function runHostPreflightWorkflow(
   ctx: DshContext,
   deps: WorkflowGateDeps,
@@ -900,13 +939,11 @@ export async function runHostPreflightWorkflow(
     cwd: input.workspaceRoot,
     args: { runId: input.runId, workspaceRoot: input.workspaceRoot, objective },
     ...(input.agent ? { agent: input.agent } : {}),
-    fallbackRoles: (['codebase-mapper', 'requirement-decomposer', 'ambiguity-triager'] as const).map(
-      (name) => ({
-        name,
-        description: `Preflight ${name}`,
-        prompt: `READ-ONLY ${name}\n${fenceUntrusted('objective', objective)}`,
-      }),
-    ),
+    fallbackRoles: PREFLIGHT_DISCOVERY_ROLES.map(({ name }) => ({
+      name,
+      description: `Preflight ${name}`,
+      prompt: `READ-ONLY ${name}\n${fenceUntrusted('objective', objective)}`,
+    })),
     mergeFallback: (parts) => ({
       codebaseSummary: parts
         .map((p) => asStr(p.codebaseSummary || p.summary))
@@ -923,13 +960,12 @@ export async function runHostPreflightWorkflow(
       ),
     }),
   });
-  if (exec.error || exec.agentsStarted < 3 || exec.readOnlyViolations > 0) {
+  const att = exec.error ? null : verifyPreflightAttestation(input.workspaceRoot, exec);
+  if (exec.error || !att || !att.ok) {
     return {
       ok: false,
       errorCode: 'SHELL_WORKFLOW_REJECTED',
-      detail:
-        exec.error ??
-        `Preflight P1 failed: agentsStarted=${exec.agentsStarted}, readOnlyViolations=${exec.readOnlyViolations}`,
+      detail: exec.error ?? `Preflight attestation failed: ${att && !att.ok ? att.detail : 'unknown'}`,
       workflowId: exec.workflowId,
       agentsStarted: exec.agentsStarted,
     };
@@ -1096,7 +1132,7 @@ function persistRemediationUnits(
     const globs = resolveRemediationWriteGlobs({
       reqIds,
       units: rc.units,
-      ...(t.suggestedWriteGlobs ? { suggestedWriteGlobs: t.suggestedWriteGlobs } : {}),
+      sliceId: resolveCurrentSliceId(rc.units, rc.run.activeUnitId),
       repoRoot: rc.input.workspaceRoot,
     });
     if (!globs || globs.length === 0) missingWriteScope = true;
@@ -1578,6 +1614,7 @@ export async function runHostAssessmentWorkflow(
     repoRoot: input.workspaceRoot,
     minAgents: 2,
     minReadAgents: 2,
+    roles: ASSESSMENT_ROLE_SPECS,
     agentsStarted: exec.agentsStarted,
     readOnlyViolations: exec.readOnlyViolations,
     readOnlyToolCalls: exec.readOnlyToolCalls,

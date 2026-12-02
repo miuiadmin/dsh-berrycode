@@ -204,7 +204,7 @@ describe('goal-subagent bridge', () => {
 
     const startActivation = vi.fn(async () => ({ id: 'child-ff', sessionId: 'sess-child-ff' }));
     const multiFamilyCtx = createHostMockContext({
-      llm: { listModels: vi.fn(async () => ['claude-3.7-sonnet', 'gpt-5', 'deepseek-r1']) },
+      llm: { listProviders: vi.fn(async () => ['mock']), listModels: vi.fn(async (p?: string) => (p === 'mock' ? ['claude-3.7-sonnet', 'gpt-5', 'deepseek-r1'] : [])) },
       subagents: { startActivation },
     });
 
@@ -230,7 +230,7 @@ describe('goal-subagent bridge', () => {
       prompt: 'Investigate auth regression',
       maxDepth: 1,
       parent: parentAgent,
-      agentOptions: { selection: 'frontier', preferOrthogonalFamily: true },
+      agentOptions: { provider: 'mock', model: 'claude-3.7-sonnet', selection: 'frontier', preferOrthogonalFamily: true },
     });
     expect(state.childPolicies.get('child-ff')).toBe('readonly');
     expect(state.childPolicies.get('sess-child-ff')).toBe('readonly');
@@ -260,7 +260,7 @@ describe('goal-subagent bridge', () => {
     // Single-family environment -> degrades to inherit with empty agentOptions
     const singleStart = vi.fn(async () => ({ id: 'child-single' }));
     const singleFamilyCtx = createHostMockContext({
-      llm: { listModels: vi.fn(async () => ['deepseek-chat', 'deepseek-reasoner']) },
+      llm: { listProviders: vi.fn(async () => ['mock']), listModels: vi.fn(async (p?: string) => (p === 'mock' ? ['deepseek-chat', 'deepseek-reasoner'] : [])) },
       subagents: { startActivation: singleStart },
     });
     const singleRes = await dispatchFreshSubagent(
@@ -334,7 +334,7 @@ describe('goal-subagent bridge', () => {
       return { id: 'child-prewarm', sessionId: 'sess-child-pw' };
     });
     const ctx = createHostMockContext({
-      llm: { listModels: vi.fn(async () => ['claude-sonnet', 'gpt-5']) },
+      llm: { listProviders: vi.fn(async () => ['mock']), listModels: vi.fn(async (p?: string) => (p === 'mock' ? ['claude-sonnet', 'gpt-5'] : [])) },
       subagents: { startActivation },
     });
     const parentAgent: DshAgent = { id: 'main-agent', sessionId: 'sess-prewarm', workspaceRoot: repoRoot };

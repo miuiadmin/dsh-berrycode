@@ -508,9 +508,12 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
         initialHost.setWorkflowHandler(async (opts) => {
           expect(opts.script).toBe(hostMod!.PREFLIGHT_WORKFLOW_SCRIPT);
           expect(opts.meta).toEqual(hostMod!.PREFLIGHT_WORKFLOW_META);
+          for (let i = 1; i <= 3; i += 1) {
+            initialHost.emit('session/event', { type: 'tool/executed', agentId: `pf-clihostcra513-reader-${i}`, toolName: 'read', payload: { callId: `pf-clihostcra513-read-${i}` } });
+          }
           return {
             id: 'wf-preflight-crash-interop',
-            agentsStarted: 3,
+            agentsStarted: 4,
             result: Promise.resolve({
               codebaseSummary: 'ESM scoring engine in src/engine.mjs verified by tests/engine.test.mjs.',
               candidateRequirements: [
@@ -823,8 +826,8 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
             result: Promise.resolve({
               verdict: 'READY_FOR_100PCT_CLOSEOUT',
               requirementAudit: [
-                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/engine.mjs:1', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/engine.mjs:3', gap: '' },
+                { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/engine.mjs:1', evidenceSymbol: 'computeScore', gap: '' },
+                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/engine.mjs:3', evidenceSymbol: 'computeScore', gap: '' },
               ],
               evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
               planMandatedDefects: [],
@@ -1043,7 +1046,7 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
         const cliStatusAfterEventTamper = invokeCompiledCli(['status'], repoRoot, dshHome);
         expect(cliStatusAfterEventTamper.status).toBe(1);
         expect(cliStatusAfterEventTamper.stderr).toContain('CONTROL_PLANE_TAMPERED');
-        expect(cliStatusAfterEventTamper.stderr).toContain('broken event chain');
+        expect(cliStatusAfterEventTamper.stderr).toContain('Offline event hash chain tamper detected on open');
 
         // Forensic export on valid SQLite with broken hash chain flags eventChainValid=false without hiding tamper
         const cliExportAfterEventTamper = invokeCompiledCli(['export', '--json'], repoRoot, dshHome);

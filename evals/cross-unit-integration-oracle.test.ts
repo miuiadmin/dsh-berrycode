@@ -994,9 +994,12 @@ describe('Cross-Unit Deferred Integration Oracles & P4 Bare evidenceRef (Built p
 
       harness.setWorkflowHandler(async (opts) => {
         expect(opts.script).toBe(mod.PREFLIGHT_WORKFLOW_SCRIPT);
+        for (let i = 1; i <= 3; i += 1) {
+          harness.emit('session/event', { type: 'tool/executed', agentId: `pf-crossuniti999-reader-${i}`, toolName: 'read', payload: { callId: `pf-crossuniti999-read-${i}` } });
+        }
         return {
           id: 'wf-preflight-s3',
-          agentsStarted: 3,
+          agentsStarted: 4,
           result: Promise.resolve({
             codebaseSummary: 'Auth and billing ESM fixture with node --test oracles.',
             candidateRequirements: [
@@ -1052,9 +1055,9 @@ describe('Cross-Unit Deferred Integration Oracles & P4 Bare evidenceRef (Built p
       const makeReport = (authRef: string, billingRef = 'src/billing.mjs:1'): AssessmentAuditReport => ({
         verdict: 'READY_FOR_100PCT_CLOSEOUT',
         requirementAudit: [
-          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: authRef, gap: '' },
-          { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: billingRef, gap: '' },
-          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: authRef, gap: '' },
+          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: authRef, evidenceSymbol: 'authenticateUser', gap: '' },
+          { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: billingRef, evidenceSymbol: 'TIER_PRICE_CENTS', gap: '' },
+          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: authRef, evidenceSymbol: 'authenticateUser', gap: '' },
         ],
         evidenceAudit: {
           allOraclesProvenAndFresh: true,

@@ -170,10 +170,13 @@ function createDemoHost() {
     workflowEngine: { start: (opts) => workflowHandler(opts) },
     sessionProjections: { register: () => () => {}, appendPluginRecord: () => {} },
     llm: {
-      listModels: async () => [
-        { id: 'claude-sonnet-4-5', family: 'claude' },
-        { id: 'gpt-5-codex', family: 'openai' },
-      ],
+      listProviders: async () => ['anthropic', 'openai'],
+      listModels: async (provider) =>
+        provider === 'anthropic'
+          ? [{ id: 'claude-sonnet-4-5', family: 'claude' }]
+          : provider === 'openai'
+            ? [{ id: 'gpt-5-codex', family: 'openai' }]
+            : [],
     },
     subagents: {
       startActivation: async (opts) => {
@@ -389,21 +392,26 @@ try {
   const runId = store.getActiveRun(repoRoot).runId;
   assert.equal(store.dbPath.startsWith(repoRoot), false);
 
-  host.setWorkflowHandler(async () => ({
-    id: 'wf-amend-flaky-preflight',
-    agentsStarted: 3,
-    result: Promise.resolve({
-      codebaseSummary: 'Pricing & loyalty ESM project with node --test oracles.',
-      candidateRequirements: [
-        { id: 'REQ-OLD', kind: 'REQ', statement: 'Apply flat legacy coupon discount', source: 'objective' },
-        { id: 'REQ-CORE', kind: 'REQ', statement: 'Preserve unrelated widget tag helper', source: 'objective' },
-      ],
-      autoResolvedDecisions: [
-        { topic: 'Test Runner', decision: 'Use node --test with V8 coverage', evidence: 'tests/legacy.test.mjs:1' },
-      ],
-      blockingQuestions: [],
-    }),
-  }));
+  host.setWorkflowHandler(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      host.emit('session/event', { type: 'tool/executed', agentId: `pf-runamendfl394-reader-${i}`, toolName: 'read', payload: { callId: `pf-runamendfl394-read-${i}` } });
+    }
+    return {
+      id: 'wf-amend-flaky-preflight',
+      agentsStarted: 4,
+      result: Promise.resolve({
+        codebaseSummary: 'Pricing & loyalty ESM project with node --test oracles.',
+        candidateRequirements: [
+          { id: 'REQ-OLD', kind: 'REQ', statement: 'Apply flat legacy coupon discount', source: 'objective' },
+          { id: 'REQ-CORE', kind: 'REQ', statement: 'Preserve unrelated widget tag helper', source: 'objective' },
+        ],
+        autoResolvedDecisions: [
+          { topic: 'Test Runner', decision: 'Use node --test with V8 coverage', evidence: 'tests/legacy.test.mjs:1' },
+        ],
+        blockingQuestions: [],
+      }),
+    };
+  });
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).ok, true);
 
@@ -751,9 +759,9 @@ try {
       result: Promise.resolve({
         verdict: 'READY_FOR_100PCT_CLOSEOUT',
         requirementAudit: [
-          { reqId: 'REQ-CORE', status: 'VERIFIED_100', evidenceRef: 'src/unrelated-widget.mjs:1', gap: '' },
-          { reqId: 'AMD-1', status: 'VERIFIED_100', evidenceRef: 'src/loyalty.mjs:1', gap: '' },
-          { reqId: 'REQ-RETRY', status: 'VERIFIED_100', evidenceRef: 'src/retry-calc.mjs:1', gap: '' },
+          { reqId: 'REQ-CORE', status: 'VERIFIED_100', evidenceRef: 'src/unrelated-widget.mjs:1', evidenceSymbol: 'formatWidgetTag', gap: '' },
+          { reqId: 'AMD-1', status: 'VERIFIED_100', evidenceRef: 'src/loyalty.mjs:1', evidenceSymbol: 'computeLoyaltyTotal', gap: '' },
+          { reqId: 'REQ-RETRY', status: 'VERIFIED_100', evidenceRef: 'src/retry-calc.mjs:1', evidenceSymbol: 'computeTierBonus', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
         architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },

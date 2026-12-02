@@ -1302,7 +1302,11 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     // Verify legacy STEP_PARAMS coverage fields were stripped & additionalProperties is false
     const stepSchema = h.byName.get('berry_step')!.parameters as { properties: Record<string, unknown>; additionalProperties?: boolean };
     expect(stepSchema.additionalProperties).toBe(false);
-    expect(Object.keys(stepSchema.properties)).not.toEqual(expect.arrayContaining(['minCoverage', 'enforceCoverage', 'checkFlaky', 'diffText', 'hasDiff']));
+    const removedStepParams = [
+      'minCoverage', 'enforceCoverage', 'checkFlaky', 'enableFlakyProbes',
+      'touchesChangedSurface', 'candidateTreeDigest', 'diffText', 'hasDiff',
+    ];
+    for (const removed of removedStepParams) expect(Object.keys(stepSchema.properties)).not.toContain(removed);
 
     let nextCov: number | null = 0.5;
     let nextCoveredLines: number[] | null = [1, 2, 3, 4, 5];

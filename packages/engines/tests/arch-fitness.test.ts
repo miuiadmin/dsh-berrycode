@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { parseArchManifest, runArchFitnessCheck } from '../src/arch-fitness.js';
+import { parseArchManifest, parseArchManifestStrict, runArchFitnessCheck } from '../src/arch-fitness.js';
 import { runNativeAnalyzers } from '../src/native-analyzers.js';
 
 const tempDirs: string[] = [];
@@ -372,5 +372,62 @@ describe('runArchFitnessCheck & runNativeAnalyzers opt-in behavior', () => {
       ['packages/core/src/bypass.ts', 4, 'Canonical owner violation: ownedNs belongs to packages/core/src/owner.ts'],
       ['packages/core/src/bypass.ts', 5, 'Canonical owner violation: ownedTypeNs belongs to packages/core/src/owner.ts'],
     ]);
+  });
+});
+
+describe('zero-config import cycles, archFitnessMode and manifest hardening (V2-R10 / M7)', () => {
+  function cycleRepo(): string {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, 'src/a.ts', "import { b } from './b.js';\nexport const a = () => b();\n");
+    writeRepoFile(repo, 'src/b.ts', "import { c } from './c';\nexport const b = () => c();\n");
+    writeRepoFile(repo, 'src/c.ts', "import { a } from './a';\nexport const c = () => a();\n");
+    writeRepoFile(repo, 'src/leaf.ts', "import { a } from './a';\nexport const leaf = a;\n");
+    return repo;
+  }
+
+  it('reports a relative-import cycle once as warn by default, error in strict, nothing when off', () => {
+    const repo = cycleRepo();
+    const warn = runArchFitnessCheck(repo, ['src/a.ts', 'src/b.ts', 'src/leaf.ts']);
+    const cycles = warn.filter((f) => f.message.startsWith('Import cycle'));
+    expect(cycles).toHaveLength(1);
+    expect(cycles[0]).toMatchObject({ analyzer: 'arch-builtin', severity: 'warn', path: 'src/a.ts' });
+    expect(cycles[0]?.message).toBe('Import cycle: src/a.ts -> src/b.ts -> src/c.ts -> src/a.ts');
+    expect(runArchFitnessCheck(repo, ['src/leaf.ts'])).toEqual([]);
+    const strict = runArchFitnessCheck(repo, ['src/a.ts'], { mode: 'strict' });
+    expect(strict.map((f) => f.severity)).toEqual(['error']);
+    expect(runArchFitnessCheck(repo, ['src/a.ts'], { mode: 'off' })).toEqual([]);
+  });
+
+  it('rejects unknown keys and malformed manifest lines with a clear error finding', () => {
+    const bad = [
+      'layers:',
+      '  - name: core',
+      '    globs: ["src/**"]',
+      '    forbid_import: ["node:*"]',
+      'canonical_owners:',
+      '  justAKey',
+      'public_ap:',
+      '  src/index.ts: [a]',
+    ].join('\n');
+    const parsed = parseArchManifestStrict(bad);
+    expect(parsed.errors).toEqual([
+      'line 4: unknown layer key "forbid_import" (allowed: name, globs, forbid_imports)',
+      'line 6: canonical_owners line must be "Symbol: owner/path", got "justAKey"',
+      'line 7: unknown top-level key "public_ap" (allowed: layers, canonical_owners, public_api)',
+    ]);
+    expect(parsed.manifest.layers).toEqual([{ name: 'core', globs: ['src/**'], forbidImports: [] }]);
+    expect(parseArchManifestStrict(SAMPLE_YAML_MANIFEST).errors).toEqual([]);
+
+    const repo = makeTempRepo();
+    writeRepoFile(repo, '.berrycode/arch-manifest.yaml', bad);
+    writeRepoFile(repo, 'src/x.ts', 'export const x = 1;\n');
+    const findings = runArchFitnessCheck(repo, ['src/x.ts']);
+    expect(findings.filter((f) => f.message.startsWith('Malformed arch manifest'))).toHaveLength(3);
+    expect(findings.every((f) => f.severity === 'error' && f.path === '.berrycode/arch-manifest.yaml')).toBe(true);
+  });
+
+  it("parses this repository's own .berrycode/arch-manifest.yaml without errors", () => {
+    const own = readFileSync(join(__dirname, '../../../.berrycode/arch-manifest.yaml'), 'utf8');
+    expect(parseArchManifestStrict(own).errors).toEqual([]);
   });
 });

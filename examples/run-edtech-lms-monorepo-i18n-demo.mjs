@@ -31,6 +31,7 @@ import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { machineBudget, perfBudget } from './perf-budget.mjs';
 import {
+  createFastImportStream,
   createIsolatedDshHost,
   detectToolchain,
   gitProbe,
@@ -687,25 +688,6 @@ function buildEdTechMonorepoEntries() {
   return entries;
 }
 
-function createFastImportStream(entries) {
-  const chunks = [];
-  const pushStr = (s) => chunks.push(Buffer.from(s, 'utf8'));
-  const baseEpoch = 1_732_100_000;
-  pushStr('commit refs/heads/main\nmark :1\n');
-  pushStr(`author Global EdTech LMS Bot <edtech-lms@berrycode.local> ${baseEpoch} +0000\n`);
-  pushStr(`committer Global EdTech LMS Bot <edtech-lms@berrycode.local> ${baseEpoch} +0000\n`);
-  const msg = Buffer.from('feat(edtech): seed 1,700+ file 5-script i18n LMS monorepo\n', 'utf8');
-  pushStr(`data ${msg.length}\n`);
-  chunks.push(msg);
-  for (const [relPath, buf, mode] of entries) {
-    pushStr(`M ${mode} inline ${relPath}\ndata ${buf.length}\n`);
-    chunks.push(buf);
-    pushStr('\n');
-  }
-  pushStr('\ndone\n');
-  return Buffer.concat(chunks);
-}
-
 function createEdTechSandbox() {
   const t0 = performance.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-berrycode-edtech-i18n-demo46-')));
@@ -722,7 +704,12 @@ function createEdTechSandbox() {
     const entries = buildEdTechMonorepoEntries();
     execFileSync('git', ['fast-import', '--quiet'], {
       cwd: repoRoot,
-      input: createFastImportStream(entries),
+      input: createFastImportStream(entries, {
+        author: 'Global EdTech LMS Bot',
+        email: 'edtech-lms@berrycode.local',
+        epoch: 1_732_100_000,
+        message: 'feat(edtech): seed 1,700+ file 5-script i18n LMS monorepo\n',
+      }),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     gitSync(repoRoot, ['checkout', '-f', 'main']);
@@ -1318,6 +1305,12 @@ async function main() {
 
     let wfSeq = 0;
     const allReqIds = ['REQ-VITEST-I18N', 'REQ-GO-PROCTOR', 'REQ-PY-IRT', 'CLAR-I18N-1'];
+    const reqEvidenceSymbol = new Map([
+      ['REQ-VITEST-I18N', 'evaluateMultilingualCohort'],
+      ['REQ-GO-PROCTOR', 'CountValidUTF8Runes'],
+      ['REQ-PY-IRT', 'irt_2pl_probability'],
+      ['CLAR-I18N-1', 'tsconfig.base.json'],
+    ]);
     const reqEvidenceRef = new Map([
       ['REQ-VITEST-I18N', 'packages/lms-assessment/src/index.ts:24'],
       ['REQ-GO-PROCTOR', 'services/proctor-go/proctor/proctor.go:9'],
@@ -1333,7 +1326,7 @@ async function main() {
         host.emit('session/event', { type: 'tool/executed', agentId: 'pre-ed-3', toolName: 'glob', payload: { callId: 'pre-gl1' } });
         return {
           id,
-          agentsStarted: 3,
+          agentsStarted: 4,
           result: Promise.resolve({
             codebaseSummary:
               '1,700+ file Global EdTech LMS monorepo with 5-script i18n modules (中文/日本語/한국어/العربية/Кириллица + 4-byte emoji), 3-level nested tsconfig extends, and Vitest + Go + Python oracles.',
@@ -1358,6 +1351,7 @@ async function main() {
             reqId,
             status: 'VERIFIED_100',
             evidenceRef: reqEvidenceRef.get(reqId) ?? 'docs/EDTECH_LMS_I18N_STANDARD.md:1',
+            evidenceSymbol: reqEvidenceSymbol.get(reqId) ?? '',
             gap: '',
           })),
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },

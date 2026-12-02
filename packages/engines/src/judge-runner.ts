@@ -77,6 +77,7 @@ export interface RunOracleOptions {
   readonly computeTreeDigest?: ((repoRoot: string) => Promise<string>) | undefined;
   readonly knownShadowCheckDirs?: readonly string[] | undefined;
   readonly runBuildBeforeTest?: boolean | undefined;
+  /** LCOV file name inside the per-oracle report dir (paths outside it, or files older than the run, are ignored). */
   readonly lcovPath?: string | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
 }
@@ -444,6 +445,7 @@ async function executeAugmentedOracle(params: {
     const cov: CoverageSummary = collectOracleCoverageSummary({
       v8Dir,
       lcovPath: opts.lcovPath,
+      reportDir,
       repoRoot: input.repoRoot,
       oracleStartMs: start,
       collectV8: collectV8Coverage,
@@ -491,6 +493,7 @@ export async function runOracleInPlace(
     v8DiffCoverage: cov.lineRate,
     summary,
     ...(cov.fileCoverage ? { fileCoverage: cov.fileCoverage } : {}),
+    ...(cov.degradedReason ? { coverageDegradedReason: cov.degradedReason } : {}),
     ...(errorCode ? { errorCode } : {}),
     ...(failureCategory ? { failureCategory } : {}),
   });

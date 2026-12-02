@@ -173,11 +173,16 @@ function createHarnessHost(config: DshPluginConfig = {}): HarnessHost {
   let projectionFn: ((session: unknown) => unknown) | null = null;
   let seq = 0;
 
-  let workflowHandler: (opts: WorkflowStartOpts) => Promise<DshWorkflowRun> | DshWorkflowRun = () => ({
-    id: `wf-default-${++seq}`,
-    agentsStarted: 3,
-    result: Promise.resolve({ codebaseSummary: 'ok', blockingQuestions: [], autoResolvedDecisions: [] }),
-  });
+  let workflowHandler: (opts: WorkflowStartOpts) => Promise<DshWorkflowRun> | DshWorkflowRun = () => {
+    for (let i = 1; i <= 3; i += 1) {
+      emit('session/event', { type: 'tool/executed', agentId: `pf-contexteco178-reader-${i}`, toolName: 'read', payload: { callId: `pf-contexteco178-read-${i}` } });
+    }
+    return {
+      id: `wf-default-${++seq}`,
+      agentsStarted: 4,
+      result: Promise.resolve({ codebaseSummary: 'ok', blockingQuestions: [], autoResolvedDecisions: [] }),
+    };
+  };
 
   const emit = (event: string, ...args: unknown[]): void => {
     for (const fn of [...(listeners.get(event) ?? [])]) {
@@ -615,9 +620,12 @@ describe('Suite 2: KV-Cache Prefix Stability Invariant', () => {
     if (tier === 3) {
       host.setWorkflowHandler((opts) => {
         if (opts.meta.name.includes('preflight')) {
+          for (let i = 1; i <= 3; i += 1) {
+            host.emit('session/event', { type: 'tool/executed', agentId: `pf-contexteco620-reader-${i}`, toolName: 'read', payload: { callId: `pf-contexteco620-read-${i}` } });
+          }
           return {
             id: 'wf-preflight-kv',
-            agentsStarted: 3,
+            agentsStarted: 4,
             result: Promise.resolve({
               codebaseSummary: 'Clean workspace for KV test',
               candidateRequirements: [],

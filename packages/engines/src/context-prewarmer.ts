@@ -15,6 +15,7 @@ import {
   type PrewarmInput,
 } from '@berrycode/core';
 import { execHardenedGit, realInside, realpathOf as realRootOf } from './git-workspace.js';
+import { computeImportDistances } from './import-graph.js';
 import type { SqliteStateStore } from './sqlite-store.js';
 
 export const REUSE_CATALOG_MAX_BYTES = 1200;
@@ -160,11 +161,54 @@ const EXPORT_RULES: readonly (readonly [RegExp, (m: RegExpExecArray) => ExportEn
   ],
 ];
 
+const DECL_HEAD_RE = /^(?:export\s|(?:async\s+)?def\s|func\s|pub(?:\([^)]*\))?\s)/;
+const MAX_SIG_CONTINUATION_LINES = 24;
+
+const parenDepth = (s: string): number => {
+  let d = 0;
+  for (const ch of s) {
+    if (ch === '(') d += 1;
+    else if (ch === ')') d -= 1;
+  }
+  return d;
+};
+
+/** Joins a multi-line declaration head (param list spanning lines) until parens balance. */
+function joinSignatureLines(lines: readonly string[], start: number): { readonly text: string; readonly last: number } {
+  const first = lines[start]!;
+  if (!DECL_HEAD_RE.test(first) || parenDepth(first) <= 0) return { text: first, last: start };
+  const parts = [first];
+  let depth = parenDepth(first);
+  let i = start;
+  while (depth > 0 && i + 1 < lines.length && i - start < MAX_SIG_CONTINUATION_LINES) {
+    i += 1;
+    const next = lines[i]!.replace(/\s\/\/.*$/, '');
+    parts.push(next.trim());
+    depth += parenDepth(next);
+  }
+  if (depth > 0) return { text: first, last: start };
+  const text = parts
+    .join(' ')
+    .replace(/\(\s+/g, '(')
+    .replace(/,?\s*\)/g, ')');
+  return { text, last: i };
+}
+
+function matchExportRule(line: string): ExportEntry | null {
+  for (const [re, build] of EXPORT_RULES) {
+    const m = re.exec(line);
+    if (m) return build(m);
+  }
+  return null;
+}
+
 function extractExportEntries(fileContent: string): readonly ExportEntry[] {
   const seen = new Set<string>();
   const out: ExportEntry[] = [];
+  const lines = fileContent.replace(/^\uFEFF/, '').split(/\r?\n/);
   let inBlock = false;
-  for (const line of fileContent.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
     const t = line.trim();
     if (inBlock) {
       if (t.includes('*/')) inBlock = false;
@@ -175,24 +219,22 @@ function extractExportEntries(fileContent: string): readonly ExportEntry[] {
       continue;
     }
     if (!t || t.startsWith('//') || t.startsWith('#')) continue;
-    for (const [re, build] of EXPORT_RULES) {
-      const m = re.exec(line);
-      if (!m) continue;
-      const e = build(m);
-      const raw = cleanWs(e.sig).replace(/[\s{=;:,]+$/, '');
-      const cps = [...raw];
-      const sig = cps.length <= 96 ? raw : `${cps.slice(0, 95).join('')}…`;
-      if (sig && !seen.has(sig)) {
-        seen.add(sig);
-        out.push({ name: e.name, sig });
-      }
-      break;
+    const joined = joinSignatureLines(lines, i);
+    const e = matchExportRule(joined.text);
+    if (!e) continue;
+    i = joined.last;
+    const raw = cleanWs(e.sig).replace(/[\s{=;:,]+$/, '');
+    const cps = [...raw];
+    const sig = cps.length <= 96 ? raw : `${cps.slice(0, 95).join('')}…`;
+    if (sig && !seen.has(sig)) {
+      seen.add(sig);
+      out.push({ name: e.name, sig });
     }
   }
   return out;
 }
 
-/** 轻量正则提取 TS/JS/Python/Go 公开导出签名，零 AST 膨胀。 */
+/** 轻量正则提取 TS/JS/Python/Go/Rust 公开导出签名（含跨行参数列表），零 AST 膨胀。 */
 export function extractPublicExports(fileContent: string): readonly string[] {
   return extractExportEntries(fileContent).map((e) => e.sig);
 }
@@ -382,6 +424,19 @@ function fitPackToBudget(draft: MutablePackDraft, budget: number): PrewarmContex
   return { ...draft, totalBytes: packBytes(draft) };
 }
 
+function directoryAffinity(targets: readonly string[]): (scopePath: string) => number {
+  const targetDirs = new Set(targets.map((p) => path.posix.dirname(p)));
+  return (scopePath) => {
+    if (targetDirs.size === 0) return 0;
+    const dir = path.posix.dirname(normalizePosixPath(scopePath));
+    if (targetDirs.has(dir)) return 0;
+    for (const td of targetDirs) {
+      if (td !== '.' && (dir.startsWith(`${td}/`) || td.startsWith(`${dir}/`))) return 1;
+    }
+    return 2;
+  };
+}
+
 export class ContextPrewarmerEngine implements ContextPrewarmerPort {
   readonly #store: SqliteStateStore;
   readonly #workspaceRoot: string;
@@ -431,26 +486,29 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
     return recorded;
   }
 
+  /**
+   * Orders active shared primitives by import distance from the touched files (relative-import graph,
+   * undirected, bounded BFS), then directory affinity, then path/title. Budget stays REUSE_CATALOG_MAX_BYTES.
+   */
   compileSliceReuseCatalog(_runId: string, targetPaths: readonly string[] = []): string {
-    const targetDirs = new Set(targetPaths.map((p) => path.posix.dirname(normalizePosixPath(p))));
-    const affinity = (scopePath: string): number => {
-      const dir = path.posix.dirname(normalizePosixPath(scopePath));
-      if (targetDirs.has(dir)) return 0;
-      for (const td of targetDirs) {
-        if (td !== '.' && (dir.startsWith(`${td}/`) || td.startsWith(`${dir}/`))) return 1;
-      }
-      return 2;
-    };
     const rows = this.#store
       .listLedgerNotes(this.#workspaceRoot, 'shared_primitive')
-      .filter((n) => n.status === 'active')
-      .sort(
-        (a, b) =>
-          (targetDirs.size > 0 ? affinity(a.scopePath) - affinity(b.scopePath) : 0) ||
-          a.scopePath.localeCompare(b.scopePath) ||
-          a.title.localeCompare(b.title) ||
-          a.noteId.localeCompare(b.noteId),
-      );
+      .filter((n) => n.status === 'active');
+    const targets = targetPaths.map((p) => normalizePosixPath(p));
+    const importDist =
+      targets.length > 0
+        ? computeImportDistances(this.#workspaceRoot, targets, [...new Set(rows.map((r) => r.scopePath))])
+        : new Map<string, number>();
+    const affinity = directoryAffinity(targets);
+    const rank = (scopePath: string): number => importDist.get(scopePath) ?? Number.MAX_SAFE_INTEGER;
+    rows.sort(
+      (a, b) =>
+        rank(a.scopePath) - rank(b.scopePath) ||
+        affinity(a.scopePath) - affinity(b.scopePath) ||
+        a.scopePath.localeCompare(b.scopePath) ||
+        a.title.localeCompare(b.title) ||
+        a.noteId.localeCompare(b.noteId),
+    );
     return fitLines(
       rows.map((r) => `${r.scopePath}: ${cleanWs(r.title)} — ${cleanWs(r.summary)}`),
       REUSE_CATALOG_MAX_BYTES,

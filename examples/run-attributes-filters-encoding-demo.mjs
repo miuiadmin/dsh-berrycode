@@ -54,6 +54,7 @@ import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import {
+  createFastImportStream,
   createIsolatedDshHost,
   detectToolchain,
   GIT_IDENTITY,
@@ -492,23 +493,6 @@ function buildCmsFileEntries(checkDocsContent) {
   return entries;
 }
 
-function createFastImportStream(entries) {
-  const chunks = [];
-  const pushStr = (s) => chunks.push(Buffer.from(s, 'utf8'));
-  pushStr('commit refs/heads/main\nmark :1\n');
-  pushStr('author Global CMS Bot <cms@berrycode.local> 1732800000 +0000\ncommitter Global CMS Bot <cms@berrycode.local> 1732800000 +0000\n');
-  const msg = Buffer.from('feat(cms): seed 7,500+ file global CMS with gitattributes filters/encoding\n', 'utf8');
-  pushStr(`data ${msg.length}\n`);
-  chunks.push(msg);
-  for (const [relPath, buf, mode] of entries) {
-    pushStr(`M ${mode} inline ${relPath}\ndata ${buf.length}\n`);
-    chunks.push(buf);
-    pushStr('\n');
-  }
-  pushStr('\ndone\n');
-  return Buffer.concat(chunks);
-}
-
 function createCmsSandbox() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-berrycode-cms-attr-demo62-')));
   try {
@@ -547,7 +531,12 @@ function createCmsSandbox() {
     const seedT0 = performance.now();
     execFileSync('git', ['-c', 'gc.auto=0', '-c', 'core.fsync=none', 'fast-import', '--quiet'], {
       cwd: repo,
-      input: createFastImportStream(entries),
+      input: createFastImportStream(entries, {
+        author: 'Global CMS Bot',
+        email: 'cms@berrycode.local',
+        epoch: 1_732_800_000,
+        message: 'feat(cms): seed 7,500+ file global CMS with gitattributes filters/encoding\n',
+      }),
       env: { ...process.env, ...GIT_IDENTITY },
       stdio: ['pipe', 'pipe', 'pipe'],
       maxBuffer: 64 * 1024 * 1024,

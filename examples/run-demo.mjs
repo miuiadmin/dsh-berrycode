@@ -247,22 +247,27 @@ try {
   console.log(`External DB    : ${store.dbPath} (outside repo)`);
   console.log(`Dock active    : T3=active | [${dockT3.badge}] ${dockT3.text}`);
 
-  host.setWorkflowHandler(async () => ({
-    id: 'wf-demo-preflight',
-    agentsStarted: 3,
-    result: Promise.resolve({
-      codebaseSummary: 'ESM pricing/invoice repo with node --test oracles.',
-      candidateRequirements: [
-        { id: 'REQ-1', kind: 'REQ', statement: 'Implement calculateSubtotal in src/pricing.mjs', source: 'objective' },
-        { id: 'REQ-2', kind: 'REQ', statement: 'Implement formatInvoice in src/invoice.mjs', source: 'objective' },
-      ],
-      autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/pricing.test.mjs:1' }],
-      blockingQuestions: [{
-        id: 'Q1', header: 'Rounding', question: 'Round totals to 2 decimal places?', multi_select: false,
-        options: [{ label: 'Yes (Recommended)', description: 'Standard 2-decimal currency rounding' }],
-      }],
-    }),
-  }));
+  host.setWorkflowHandler(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      host.emit('session/event', { type: 'tool/executed', agentId: `pf-rundemo252-reader-${i}`, toolName: 'read', payload: { callId: `pf-rundemo252-read-${i}` } });
+    }
+    return {
+      id: 'wf-demo-preflight',
+      agentsStarted: 4,
+      result: Promise.resolve({
+        codebaseSummary: 'ESM pricing/invoice repo with node --test oracles.',
+        candidateRequirements: [
+          { id: 'REQ-1', kind: 'REQ', statement: 'Implement calculateSubtotal in src/pricing.mjs', source: 'objective' },
+          { id: 'REQ-2', kind: 'REQ', statement: 'Implement formatInvoice in src/invoice.mjs', source: 'objective' },
+        ],
+        autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/pricing.test.mjs:1' }],
+        blockingQuestions: [{
+          id: 'Q1', header: 'Rounding', question: 'Round totals to 2 decimal places?', multi_select: false,
+          options: [{ label: 'Yes (Recommended)', description: 'Standard 2-decimal currency rounding' }],
+        }],
+      }),
+    };
+  });
   const preflight = parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx));
   assert.equal(preflight.ok, true);
   console.log(`Preflight      : workflow=${preflight.workflowId}, blockingQuestions=${preflight.blockingQuestions.length}`);
@@ -376,8 +381,8 @@ try {
       result: Promise.resolve({
         verdict: 'REFINE_NEXT_SLICE',
         requirementAudit: [
-          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', gap: '' },
-          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', gap: '' },
+          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', evidenceSymbol: 'calculateSubtotal', gap: '' },
+          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'calculateSubtotal', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
         planMandatedDefects: [],
@@ -439,9 +444,9 @@ try {
       result: Promise.resolve({
         verdict: 'CONTINUE',
         requirementAudit: [
-          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', gap: '' },
-          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', gap: '' },
-          { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/invoice.mjs:3', gap: '' },
+          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', evidenceSymbol: 'calculateSubtotal', gap: '' },
+          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'calculateSubtotal', gap: '' },
+          { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/invoice.mjs:3', evidenceSymbol: 'formatInvoice', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
         planMandatedDefects: [],
@@ -466,9 +471,9 @@ try {
       result: Promise.resolve({
         verdict: 'READY_FOR_100PCT_CLOSEOUT',
         requirementAudit: [
-          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', gap: '' },
-          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', gap: '' },
-          { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/invoice.mjs:3', gap: '' },
+          { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', evidenceSymbol: 'calculateSubtotal', gap: '' },
+          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'calculateSubtotal', gap: '' },
+          { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/invoice.mjs:3', evidenceSymbol: 'formatInvoice', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
         planMandatedDefects: [],

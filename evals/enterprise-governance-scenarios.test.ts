@@ -955,9 +955,12 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
         for (let i = 1; i <= 3; i += 1) {
           host.emit('agent/created', { id: `pre-${seq}-${i}`, sessionId: `sess-pre-${seq}-${i}`, parentId: agent.id });
         }
+        for (let i = 1; i <= 3; i += 1) {
+          host.emit('session/event', { type: 'tool/executed', agentId: `pre-${seq}-${i}`, toolName: 'read', payload: { callId: `pre-${seq}-read-${i}` } });
+        }
         return {
           id: `wf-preflight-${seq}`,
-          agentsStarted: 3,
+          agentsStarted: 4,
           result: Promise.resolve({
             codebaseSummary: 'Clean invoice/settlement/audit workspace',
             candidateRequirements: [],
@@ -995,6 +998,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
               reqId: r.reqId,
               status: 'VERIFIED_100',
               evidenceRef: 'src/audit.mjs:1',
+              evidenceSymbol: 'createAuditEntry',
               gap: '',
             })),
             evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },

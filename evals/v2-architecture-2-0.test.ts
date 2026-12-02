@@ -21,6 +21,8 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  GENESIS_HASH,
+  computeEventHash,
   createC5TrackState,
   evaluateShell,
   isExtendedCredentialPath,
@@ -203,7 +205,21 @@ describe('BerryCode 2.0 (M4–M7) Adversarial Architecture Verification', () => 
     const uRow = db.prepare("SELECT sketch_req_ids_json FROM work_units WHERE unit_id='S-2'").get() as { sketch_req_ids_json: string };
     expect(rRow.pause_reason).toBe('HUMAN_PAUSE');
     expect(uRow.sketch_req_ids_json).toBe('["REQ-9"]');
+    // Offline event-chain tamper: append two chained events, then rewrite the first payload behind the store's back.
+    const p1 = JSON.stringify({ event: 'start_run', to: 'SCOPING' });
+    const h1 = computeEventHash(GENESIS_HASH, 'transition', p1);
+    const p2 = JSON.stringify({ event: 'pause_scoping', to: 'PAUSED' });
+    const insertEv = db.prepare("INSERT INTO events (run_id,unit_id,kind,event_hash,payload_json,created_at) VALUES ('r-v1',NULL,'transition',?,?,?)");
+    insertEv.run(h1, p1, now);
+    insertEv.run(computeEventHash(h1, 'transition', p2), p2, now);
     db.close();
+    SqliteStateStore.open({ dbPath }).close();
+    SqliteStateStore.open({ dbPath, readOnly: true }).close();
+    const tamperDb = new DatabaseSync(dbPath);
+    tamperDb.prepare("UPDATE events SET payload_json=? WHERE run_id='r-v1' AND event_hash=?").run(JSON.stringify({ event: 'forged' }), h1);
+    tamperDb.close();
+    expect(() => SqliteStateStore.open({ dbPath })).toThrow(ControlPlaneTamperedError);
+    expect(() => SqliteStateStore.open({ dbPath, readOnly: true })).toThrow(ControlPlaneTamperedError);
 
     // Non-TTY CLI auth-token rejected; TTY non-agent PID succeeds and consumes atomically once
     const nonTty = await runCli(['auth-token', 'r-v1', 'amend', '--note', 'update'], { cwd: repo, dshHome, isTty: false, ppidChain: [99999] });

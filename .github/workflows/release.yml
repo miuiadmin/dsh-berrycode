@@ -10,117 +10,44 @@ permissions:
   contents: read
 
 jobs:
-  # 与 CI 同一套分层：fast / heavy-a / heavy-b 三条腿并行（heavy-a ⊎ heavy-b == heavy，不丢用例、
-  # 不跳过），不再有单条串行的 heavy 腿。Tag 打在已推送到 main 的同一提交上时，CI 已经跑过同一套
-  # 三 job 验证：这里只等那次结果，不重复跑测试；只有找不到对应 CI run（如手动触发、独立提交）
-  # 时才各自跑本层。
   verify:
-    name: "Verify (tier: ${{ matrix.tier }})"
+    name: Look up main CI for this commit
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-    # 复用路径下本 job 的主体是"等 CI run 跑完"：发现 run 最多 30×10s，CI 三条腿里最长的是 fast
-    # （新的 timeout-minutes 上限 20 分钟），再加安装/构建余量，因此给 30 而不是按本层测试耗时给；
-    # 否则 CI 偏慢时会把等结果的发版腿掐死。回退路径（找不到 CI run）只跑本层，预算远大于其耗时。
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # 三条腿与 CI 的三个 job 一一对应：分片名必须与 BERRY_TEST_TIER 的合法值一致，
-          # 拼错会让 vitest 在 resolveTier() 里直接抛错（fail-closed，不会静默零用例）。
-          - tier: fast
-          - tier: heavy-a
-          - tier: heavy-b
-    env:
-      BERRY_E2E_PERF_BUDGET: '5'
-      BERRY_E2E_MACHINE_BUDGET: '10'
+    permissions:
+      actions: read
+    outputs:
+      reused: ${{ steps.ci.outputs.reused }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          # 与 CI 相同 lockfile-keyed pnpm store 缓存：三条腿命中同一份 store。
-          cache: 'pnpm'
-          cache-dependency-path: pnpm-lock.yaml
-
-      - name: Reuse CI verification for this commit
-        id: ci
+      - id: ci
         env:
           GH_TOKEN: ${{ github.token }}
-          # 分层通过 env 绑定注入，不在 run: 里直接插值 ${{ }}（CI/Release 工作流安全契约要求）。
-          TIER: ${{ matrix.tier }}
         run: |
-          for i in $(seq 1 30); do
-            id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-            [ -n "$id" ] && break
-            sleep 10
-          done
+          id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push --branch main --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
           if [ -z "$id" ]; then
-            echo "No CI run for $GITHUB_SHA; running the $TIER tier here."
-            echo "reused=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo 'reused=false' >> "$GITHUB_OUTPUT"
+          else
+            gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15
+            echo 'reused=true' >> "$GITHUB_OUTPUT"
           fi
-          echo "Waiting for CI run $id on $GITHUB_SHA"
-          gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 > /dev/null
-          echo "CI run $id passed: https://github.com/$GITHUB_REPOSITORY/actions/runs/$id"
-          echo "reused=true" >> "$GITHUB_OUTPUT"
 
-      # 复用路径只需 gh + token，不必装依赖：因此 install 放在复用判定之后，只有真要跑本层时才装。
-      - name: Install dependencies (no CI run to reuse)
-        if: steps.ci.outputs.reused != 'true'
-        run: pnpm install --frozen-lockfile --prefer-offline
-
-      - name: Check Curia docs (--strict) (no CI run to reuse)
-        if: steps.ci.outputs.reused != 'true' && matrix.tier == 'fast'
-        run: pnpm run check:docs
-
-      - name: Typecheck workspace (no CI run to reuse)
-        if: steps.ci.outputs.reused != 'true' && matrix.tier == 'fast'
-        run: pnpm run typecheck
-
-      - name: Build self-contained DSH bundle and CLI (no CI run to reuse)
-        if: steps.ci.outputs.reused != 'true'
-        run: pnpm run build
-
-      # 只有 fast 腿设置 BERRY_TEST_FORKS=4（公开 CI 实测 2 forks 1m42s -> 4 forks 1m27s）。
-      # 两条 heavy 腿刻意不设，沿用 vitest 默认 2：实测 2 forks 3m44s vs 3 forks 5m25s（慢 100s）。
-      # 分叉策略拆成两个 step 而不是用矩阵值绑 env，是为了让"heavy 不覆盖 fork"在 YAML 里可读，
-      # 而不是一个空字符串环境变量。
-      - name: Run fast test tier (4 forks) (no CI run to reuse)
-        if: steps.ci.outputs.reused != 'true' && matrix.tier == 'fast'
-        env:
-          BERRY_TEST_TIER: fast
-          BERRY_TEST_FORKS: '4'
-        run: pnpm run test
-
-      - name: Run heavy shard at default forks (no CI run to reuse)
-        if: steps.ci.outputs.reused != 'true' && matrix.tier != 'fast'
-        env:
-          # 分片名经 env 绑定注入，不在 run: 里插值。合法值只有 heavy-a / heavy-b，拼错即 fail-closed。
-          BERRY_TEST_TIER: ${{ matrix.tier }}
-        run: pnpm run test
-
-      # ablation 随 fast 腿走（与 CI 一致：它已从 heavy 关键路径折进 fast），同样不注入任何 fork/tier。
-      - name: Run 16-task n=3 ablation suite (4 ship redlines) (no CI run to reuse)
-        if: steps.ci.outputs.reused != 'true' && matrix.tier == 'fast'
-        run: pnpm run test:ablation
+  fallback:
+    needs: verify
+    if: needs.verify.outputs.reused == 'false'
+    uses: ./.github/workflows/ci.yml
 
   release:
     name: Pack and publish
-    needs: [verify]
+    needs: [verify, fallback]
+    # A skipped fallback is valid only after a successful reused run.
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      ((needs.verify.outputs.reused == 'true' && needs.fallback.result == 'skipped') ||
+       (needs.verify.outputs.reused == 'false' && needs.fallback.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
-    # 旧单 job 为 50 分钟（验证+构建+打包）；验证拆到 verify 三条并行腿后，本 job 只剩
-    # 安装/构建/selftest/打包/发布，30 分钟足够且仍有大量余量。
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -141,7 +68,7 @@ jobs:
       - name: Build release bundles
         run: pnpm run build
 
-      - name: Run 12-leg CLI selftest
+      - name: Run bundled CLI selftest
         run: node --no-warnings packages/cli/lib/bin.js selftest
 
       - name: Pack release tarballs and generate SHA256SUMS

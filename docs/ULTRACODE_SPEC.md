@@ -294,4 +294,4 @@ Version: 2.0.0
 
 ## 五、预算归属
 
-UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill、核心总生产源码由 `CORE_LOC_CEIL = 7500` 与 engines 单包 `ENGINES_LOC_CEIL = 2950` 单一常量定义并严守硬红线，实测见 [ARCHITECTURE.md](./ARCHITECTURE.md) §8.1 现场计数）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。
+UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill、核心生产源码由 [code-health-budget.ts](../evals/helpers/code-health-budget.ts) 四维代码健康门禁约束，见 [ARCHITECTURE.md](./ARCHITECTURE.md) §8.1）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。

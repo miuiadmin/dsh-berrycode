@@ -26,7 +26,7 @@ import {
   type DshToolExecution,
 } from '../dsh-types.js';
 import type { BerrycodeRuntimeState } from '../service.js';
-import { listBaseCommitFiles, recordFirewallBlock, toCanonicalBaseRelPath } from './firewall-post-exec.js';
+import { execTokenKey, listBaseCommitFiles, recordFirewallBlock, toCanonicalBaseRelPath } from './firewall-post-exec.js';
 import { readOracleLocksViaStore, validateScopingTargetPath } from '../v2-enforcement.js';
 
 export class BerryFsPermissionError extends Error {
@@ -176,7 +176,7 @@ function checkFsIntentPath(
   const rawPath = fsSvc?.processPath ? fsSvc.processPath(target) : target.displayPath;
   const safe = resolveSafePath(binding.workspaceRoot, rawPath);
   const deny = (reason: string): never => {
-    const tokKey = exec?.callId ?? (typeof exec?.token === 'string' ? exec.token : undefined);
+    const tokKey = exec ? execTokenKey(exec) : undefined;
     recordFirewallBlock(undefined, deps.state, store, binding.runId, reason, tokKey);
     throw new BerryFsPermissionError(reason);
   };

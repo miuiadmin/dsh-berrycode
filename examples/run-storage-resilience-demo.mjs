@@ -218,6 +218,9 @@ function createDemoHost() {
 
   return {
     ctx,
+    emit: (event, ...args) => {
+      for (const fn of [...(listeners.get(event) ?? [])]) fn(...args);
+    },
     setWorkflowHandler: (fn) => {
       workflowHandler = fn;
     },
@@ -339,18 +342,23 @@ try {
   assert.deepEqual(collectRepoDbFiles(repoRoot), []);
 
   // Populate requirements, work_units, oracles, dep_index, and chained events through live host tools
-  host.setWorkflowHandler(async () => ({
-    id: 'wf-storage-preflight',
-    agentsStarted: 3,
-    result: Promise.resolve({
-      codebaseSummary: 'ESM journal module with node --test oracle.',
-      candidateRequirements: [
-        { id: 'REQ-STORAGE-1', kind: 'REQ', statement: 'Keep journal sequence monotonic', source: 'objective' },
-      ],
-      autoResolvedDecisions: [{ topic: 'Storage', decision: 'External SQLite WAL', evidence: 'src/journal.mjs:1' }],
-      blockingQuestions: [],
-    }),
-  }));
+  host.setWorkflowHandler(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      host.emit('session/event', { type: 'tool/executed', agentId: `pf-runstorage344-reader-${i}`, toolName: 'read', payload: { callId: `pf-runstorage344-read-${i}` } });
+    }
+    return {
+      id: 'wf-storage-preflight',
+      agentsStarted: 4,
+      result: Promise.resolve({
+        codebaseSummary: 'ESM journal module with node --test oracle.',
+        candidateRequirements: [
+          { id: 'REQ-STORAGE-1', kind: 'REQ', statement: 'Keep journal sequence monotonic', source: 'objective' },
+        ],
+        autoResolvedDecisions: [{ topic: 'Storage', decision: 'External SQLite WAL', evidence: 'src/journal.mjs:1' }],
+        blockingQuestions: [],
+      }),
+    };
+  });
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).ok, true);
 
@@ -746,7 +754,8 @@ try {
   const cliStatusBrokenChain = runBuiltCli(['status'], repoRoot, dshHome);
   assert.equal(cliStatusBrokenChain.status, 1);
   assert.ok(cliStatusBrokenChain.stderr.includes('CONTROL_PLANE_TAMPERED'));
-  assert.ok(cliStatusBrokenChain.stderr.includes('broken event chain'));
+  assert.ok(cliStatusBrokenChain.stderr.includes('Offline event hash chain tamper detected on open'));
+  assert.ok(cliStatusBrokenChain.stderr.includes('at index 0'));
 
   // 5c) Corrupted state.db bytes -> CLI status, debt, and export --json all fail closed with exit 1 (CONTROL_PLANE_TAMPERED)
   rmSync(`${dbPath}-wal`, { force: true });

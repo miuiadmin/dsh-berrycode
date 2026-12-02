@@ -645,7 +645,7 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
             host.emit('session/event', { type: 'tool/completed', agentId: 'a4-2', toolName: 'grep', payload: { callId: 'c2' } });
             return {
               id: 'wf-a4-drift', agentsStarted: 2,
-              result: Promise.resolve({ verdict: 'CONTINUE', requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/a.ts:1', gap: '' }] }),
+              result: Promise.resolve({ verdict: 'CONTINUE', requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/a.ts:1', evidenceSymbol: 'export const a', gap: '' }] }),
             };
           }),
         },

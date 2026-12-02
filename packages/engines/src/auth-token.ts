@@ -69,10 +69,27 @@ export function extractAuthTokenFromText(text: string): string | null {
   return match ? match[0] : null;
 }
 
+const resolveTokenHome = (dshHome?: string): string => dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
+const safeRepoHash = (repoHash: string): string => repoHash.replace(/[^a-f0-9]/gi, '').slice(0, 32) || 'default';
+
 export function resolveAuthTokenDir(repoHash: string, dshHome?: string): string {
-  const safeHash = repoHash.replace(/[^a-f0-9]/gi, '').slice(0, 32) || 'default';
-  const home = dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
-  return join(home, 'berrycode', 'auth-tokens', safeHash);
+  return join(resolveTokenHome(dshHome), 'berrycode', 'auth-tokens', safeRepoHash(repoHash));
+}
+
+/**
+ * V2-R14: lstat every BerryCode-owned component (`berrycode`, `auth-tokens`, `<repoHash>`) before creating or
+ * chmodding it, so a planted symlink is refused instead of followed. `$DSH_HOME` itself may be a symlink.
+ */
+function ensurePrivateTokenDir(repoHash: string, dshHome?: string): string {
+  let cur = resolveTokenHome(dshHome);
+  for (const part of ['berrycode', 'auth-tokens', safeRepoHash(repoHash)]) {
+    cur = join(cur, part);
+    assertNotSymlink(cur);
+    mkdirSync(cur, { recursive: true, mode: 0o700 });
+    assertNotSymlink(cur);
+  }
+  chmodSync(cur, 0o700);
+  return cur;
 }
 
 function assertNotSymlink(targetPath: string): void {
@@ -122,10 +139,7 @@ export function mintOutOfBandAuthToken(input: MintAuthTokenInput): MintAuthToken
   }
   const now = input.now ?? Date.now();
   const ttlMs = Math.max(1_000, Math.min(input.ttlMs ?? AUTH_TOKEN_TTL_MS, 30 * 60_000));
-  const dir = resolveAuthTokenDir(input.repoHash, input.dshHome);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
-  assertNotSymlink(dir);
+  const dir = ensurePrivateTokenDir(input.repoHash, input.dshHome);
   pruneExpiredAuthTokens(input.repoHash, input.dshHome, now);
 
   const token = `${AUTH_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;

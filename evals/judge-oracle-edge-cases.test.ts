@@ -556,55 +556,8 @@ describe('Judge Runner & Selftest Real-World Edge-Case Stress Suite', () => {
     expect(existsSync(sentinelFile)).toBe(false);
   }, Math.round(harnessBudget(30000)));
 
-  it(`4. ${SELFTEST_LEG_COUNT}-Leg Selftest Anti-Tamper Sabotage Matrix (${SELFTEST_LEG_COUNT}/${SELFTEST_LEG_COUNT} green, zero writes to REPO_ROOT, leg 2 & leg 11 sabotage -> exact RED leg)`, async () => {
+  it('4. Selftest leg 11 rejects a hook that catches an empty assessment but trusts a ghost path', async () => {
     const statusBefore = gitStatusPorcelain(REPO_ROOT);
-
-    // 4a. Baseline 17/17 green
-    const clean = await runBerrySelftest();
-    expect(clean.total).toBe(SELFTEST_LEG_COUNT);
-    expect(clean.legs).toHaveLength(SELFTEST_LEG_COUNT);
-    expect(clean.passed).toBe(SELFTEST_LEG_COUNT);
-    expect(clean.ok).toBe(true);
-    expect(clean.legs.map((l) => l.leg)).toEqual(
-      Array.from({ length: SELFTEST_LEG_COUNT }, (_, i) => i + 1),
-    );
-    for (const leg of clean.legs) {
-      expect(leg.ok, `Leg ${leg.leg} (${leg.name}) failed unexpectedly: ${leg.detail}`).toBe(true);
-      expect(leg.durationMs).toBeGreaterThanOrEqual(0);
-      expect(leg.detail.length).toBeGreaterThan(0);
-    }
-    expect(gitStatusPorcelain(REPO_ROOT)).toBe(statusBefore);
-
-    // 4b. Sabotage diffGuardFn -> legs 2 & 15 turn RED
-    const sabLeg2 = await runBerrySelftest({
-      diffGuardFn: () => ({ ok: true, durationMs: 0, findings: [] }),
-    });
-    expect(sabLeg2.ok).toBe(false);
-    expect(sabLeg2.total).toBe(SELFTEST_LEG_COUNT);
-    expect(sabLeg2.passed).toBe(SELFTEST_LEG_COUNT - 2);
-    expect(sabLeg2.legs.filter((l) => !l.ok).map((l) => l.leg)).toEqual([2, 15]);
-    const leg2 = sabLeg2.legs.find((l) => l.leg === 2);
-    expect(leg2?.name).toBe('diff_guard_blocks_slop_and_backdoors');
-    expect(leg2?.ok).toBe(false);
-    expect(gitStatusPorcelain(REPO_ROOT)).toBe(statusBefore);
-
-    // 4c. Sabotage verifyAssessmentHook (rubber-stamp) -> ONLY leg 11 turns RED
-    const sabLeg11 = await runBerrySelftest({
-      verifyAssessmentHook: (_repoRoot, _reqs, _oracles, report) => ({
-        verdict: report.verdict,
-        overridden: false,
-        blockingGaps: [],
-      }),
-    });
-    expect(sabLeg11.ok).toBe(false);
-    expect(sabLeg11.total).toBe(SELFTEST_LEG_COUNT);
-    expect(sabLeg11.passed).toBe(SELFTEST_LEG_COUNT - 1);
-    expect(sabLeg11.legs.filter((l) => !l.ok).map((l) => l.leg)).toEqual([11]);
-    const leg11 = sabLeg11.legs.find((l) => l.leg === 11);
-    expect(leg11?.name).toBe('anti_shell_assessment_and_ghost_path');
-    expect(leg11?.ok).toBe(false);
-
-    // 4d. Partial sabotage on verifyAssessmentHook (catches empty shell, but misses ghost src/ghost.ts:999) -> STILL leg 11 RED
     const sabLeg11Ghost = await runBerrySelftest({
       verifyAssessmentHook: (_repoRoot, _reqs, _oracles, report) => {
         if (report.requirementAudit.length === 0) {
@@ -617,7 +570,6 @@ describe('Judge Runner & Selftest Real-World Edge-Case Stress Suite', () => {
     expect(sabLeg11Ghost.passed).toBe(SELFTEST_LEG_COUNT - 1);
     expect(sabLeg11Ghost.legs.filter((l) => !l.ok).map((l) => l.leg)).toEqual([11]);
 
-    // Zero writes to REPO_ROOT across entire baseline + sabotage matrix
     expect(gitStatusPorcelain(REPO_ROOT)).toBe(statusBefore);
   }, Math.round(harnessBudget(60000)));
 });

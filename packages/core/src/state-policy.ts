@@ -84,7 +84,6 @@ export function isScopingAllowedTestPath(
 export function resolveStateWritePolicy(input: {
   readonly state: RunState;
   readonly activeUnit: WorkUnitRecord | undefined;
-  readonly liveUnitWriteGlobs?: readonly string[];
   readonly pauseReason?: PauseReason | null;
   readonly draftTestPaths?: readonly string[];
 }): StateWritePolicy {
@@ -110,17 +109,7 @@ export function resolveStateWritePolicy(input: {
     };
   }
   if (input.state === 'VERIFYING') {
-    const scopedGlobs = [...new Set((input.liveUnitWriteGlobs ?? []).filter(Boolean))];
-    if (scopedGlobs.length > 0) {
-      return {
-        mode: 'verifying_deny_all',
-        denyAllWrites: false,
-        denyBackgroundWriters: true,
-        allowedWriteGlobs: scopedGlobs,
-        scopingNewTestsOnly: false,
-        noLease: false,
-      };
-    }
+    // reason: SECURITY_GUARD_REGRESSION removed the per-unit glob allowance; VERIFYING now denies every write (V2-R04)
     return {
       mode: 'verifying_deny_all',
       denyAllWrites: true,
@@ -205,7 +194,8 @@ export function isExtendedCredentialPath(normalizedPosixPath: string, normalized
 const INTERPRETER_PIPE_RE =
   /\|\s*(?:(?:env|sudo|command|nohup)\s+)*(?:\/[\w./-]+\/)?(?:python3?|node|bun|deno|perl|ruby|php)(?:\s|$)/i;
 const STATIC_EVAL_OR_SOURCE_RE = /(?:^|[;&|\n])\s*(?:eval|source|\.)\s+['"`/]/;
-const HEREDOC_SHELL_RE = /(?:^|[;&|\n])\s*(?:\/[\w./-]+\/)?(?:ba|z|da|k)?sh\s+<<<?/;
+const HEREDOC_SHELL_RE =
+  /(?:^|[;&|\n])\s*(?:\/[\w./-]+\/)?(?:(?:ba|z|da|k)?sh|python[\d.]*|node|bun|deno|perl|ruby|php)(?:\s+[^\n;|&<]*)?<<<?/;
 const AUTH_TOKEN_CLI_RE = /\b(?:berrycode|berry|bin\.js)\b[^\n;|&]*\bauth-token\b/i;
 
 export interface V2ShellCheckResult {

@@ -57,10 +57,14 @@ export function resolveCrossLangBuildArgv(repoRoot: string): readonly string[] |
   return null;
 }
 
-export function isFreshLcovFile(lcovPath: string, oracleStartMs: number): boolean {
+/** LCOV is trusted only when it sits inside the per-oracle report dir and was written after the oracle started. */
+export function isFreshLcovFile(lcovPath: string, oracleStartMs: number, reportDir: string): boolean {
   try {
     const st = statSync(lcovPath);
-    return st.isFile() && st.mtimeMs >= oracleStartMs - 1_000;
+    if (!st.isFile() || st.mtimeMs < oracleStartMs) return false;
+    const absDir = safeReal(reportDir);
+    const absFile = safeReal(lcovPath);
+    return absFile !== absDir && isInsideRoot(absFile, absDir);
   } catch {
     return false;
   }
@@ -312,7 +316,10 @@ export function collectV8FileCoverage(v8Dir: string, repoRoot: string): Record<s
 
 export function collectOracleCoverageSummary(input: {
   readonly v8Dir: string | null;
+  /** LCOV file name, resolved relative to `reportDir`; absolute paths must still lie inside `reportDir`. */
   readonly lcovPath: string | undefined;
+  /** Per-oracle mkdtemp report dir; the only place LCOV may be read from. */
+  readonly reportDir: string;
   readonly repoRoot: string;
   readonly oracleStartMs: number;
   readonly collectV8: (v8Dir: string, repoRoot: string) => { readonly coveredPaths: readonly string[]; readonly lineRate: number | null };
@@ -321,6 +328,7 @@ export function collectOracleCoverageSummary(input: {
   readonly coveredPaths: readonly string[];
   readonly lineRate: number | null;
   readonly fileCoverage?: Readonly<Record<string, FileCoverageEntry>>;
+  readonly degradedReason?: string;
 } {
   if (input.v8Dir) {
     return {
@@ -328,14 +336,16 @@ export function collectOracleCoverageSummary(input: {
       fileCoverage: collectV8FileCoverage(input.v8Dir, input.repoRoot),
     };
   }
-  if (input.lcovPath && isFreshLcovFile(input.lcovPath, input.oracleStartMs)) {
-    const txt = readFileSync(input.lcovPath, 'utf8');
-    return {
-      ...input.parseLcov(txt, input.repoRoot),
-      fileCoverage: parseLcovFileCoverage(txt, input.repoRoot),
-    };
+  if (!input.lcovPath) return { coveredPaths: [], lineRate: null, degradedReason: 'coverage_source_unavailable' };
+  const lcovFile = resolve(input.reportDir, input.lcovPath);
+  if (!isFreshLcovFile(lcovFile, input.oracleStartMs, input.reportDir)) {
+    return { coveredPaths: [], lineRate: null, degradedReason: 'lcov_stale_or_outside_report_dir' };
   }
-  return { coveredPaths: [], lineRate: null };
+  const txt = readFileSync(lcovFile, 'utf8');
+  return {
+    ...input.parseLcov(txt, input.repoRoot),
+    fileCoverage: parseLcovFileCoverage(txt, input.repoRoot),
+  };
 }
 
 /** Count net added executable production lines from a unified diff for `< 10` line exemption (V2-R13 / P-10). */
@@ -355,6 +365,41 @@ export function countNetAddedExecutableLines(diffText: string, scopedProdPaths: 
     else if (line.startsWith('-') && !NON_EXEC_LINE_RE.test(line.slice(1))) removedExec += 1;
   }
   return Math.max(0, addedExec - removedExec);
+}
+
+const TYPE_BLOCK_OPEN_RE = /^\s*(?:export\s+)?(?:declare\s+)?(?:interface\b|type\s+[A-Za-z_$][\w$]*\s*(?:<[^>]*>)?\s*=)/;
+
+function braceDelta(code: string): number {
+  return (code.match(/\{/g)?.length ?? 0) - (code.match(/\}/g)?.length ?? 0);
+}
+
+/**
+ * Net executable lines with interface/type-alias bodies treated as non-executable.
+ * Used only for the Wave 0 exemption: Wave 0 is exempt only when this is 0 (pure types/interfaces).
+ */
+export function countNetExecutableLinesTypeAware(diffText: string, scopedProdPaths: ReadonlySet<string>): number {
+  let currentPath: string | null = null;
+  let net = 0;
+  const depth = { '+': 0, '-': 0 };
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith('+++ ')) {
+      const raw = line.slice(4).trim();
+      const clean = raw === '/dev/null' ? '' : normPath(raw.replace(/^"+|"+$/g, '').replace(/^b\//, ''));
+      currentPath = clean && scopedProdPaths.has(clean) ? clean : null;
+      depth['+'] = 0;
+      depth['-'] = 0;
+      continue;
+    }
+    if (!currentPath || line.startsWith('---') || line.startsWith('@@')) continue;
+    const sign = line[0];
+    if (sign !== '+' && sign !== '-') continue;
+    const code = line.slice(1);
+    const inType = depth[sign] > 0 || TYPE_BLOCK_OPEN_RE.test(code);
+    if (inType) depth[sign] = Math.max(0, depth[sign] + braceDelta(code));
+    if (inType || NON_EXEC_LINE_RE.test(code)) continue;
+    net += sign === '+' ? 1 : -1;
+  }
+  return Math.max(0, net);
 }
 
 export interface AggregatedCoverageInput {
@@ -406,25 +451,43 @@ function fileLangFamily(filePath: string): string {
   return dot >= 0 ? filePath.slice(dot + 1).toLowerCase() : 'other';
 }
 
+const TS_SOURCE_RE = /\.(?:[cm]?ts|tsx)$/i;
+const COMPILED_JS_RE = /\.[cm]?js$/i;
+const stemOf = (p: string): string => (p.split('/').pop() ?? p).replace(/\.[^.]+$/, '');
+
+/** True when a TS source has no coverage of its own but a same-stem compiled JS file was covered (unmapped V8 output). */
+function isSourceMapMiss(file: string, unionByFile: CoverageAcc, coveredPathSet: ReadonlySet<string>): boolean {
+  if (!TS_SOURCE_RE.test(file)) return false;
+  const stem = stemOf(file);
+  const candidates = [...unionByFile.keys(), ...coveredPathSet];
+  return candidates.some((c) => COMPILED_JS_RE.test(c) && stemOf(c) === stem);
+}
+
+interface FileCoverageCheck {
+  readonly failures: string[];
+  readonly mapMisses: string[];
+}
+
 function checkFileCoverageFailures(
   prodFiles: readonly string[],
   newProdPaths: ReadonlySet<string>,
   unionByFile: CoverageAcc,
   coveredPathSet: ReadonlySet<string>,
   minDiffCoverage: number,
-): string[] {
+): FileCoverageCheck {
   const activeFamilies = new Set<string>();
   for (const f of coveredPathSet) activeFamilies.add(fileLangFamily(f));
   for (const f of unionByFile.keys()) activeFamilies.add(fileLangFamily(f));
   const failures: string[] = [];
+  const mapMisses: string[] = [];
   for (const file of prodFiles) {
     if (!activeFamilies.has(fileLangFamily(file))) continue;
     const slot = unionByFile.get(file);
     if (newProdPaths.has(file)) {
       if (!slot || slot.executable.size === 0) {
-        if (!coveredPathSet.has(file)) {
-          failures.push(`${file}: 0.0% < ${(minDiffCoverage * 100).toFixed(0)}% (new prod file unexecuted)`);
-        }
+        if (coveredPathSet.has(file)) continue;
+        if (isSourceMapMiss(file, unionByFile, coveredPathSet)) mapMisses.push(file);
+        else failures.push(`${file}: 0.0% < ${(minDiffCoverage * 100).toFixed(0)}% (new prod file unexecuted)`);
         continue;
       }
       const rate = slot.covered.size / slot.executable.size;
@@ -435,7 +498,19 @@ function checkFileCoverageFailures(
       failures.push(`${file}: 0 executed lines on modified prod file`);
     }
   }
-  return failures;
+  return { failures, mapMisses };
+}
+
+function decideCoverageOutcome(check: FileCoverageCheck, enforcement: 'strict' | 'warn'): AggregatedCoverageDecision {
+  const missReason = check.mapMisses.length > 0 ? `source_map_miss:${check.mapMisses.join(',')}` : undefined;
+  if (check.failures.length === 0) {
+    if (!missReason) return { ok: true, enforcement, exempted: false };
+    const detail = `Rung 4 coverage advisory: no source-mapped coverage for ${check.mapMisses.join(', ')} (compiled output was executed)`;
+    return { ok: true, enforcement, exempted: false, degradedReason: missReason, detail };
+  }
+  const detail = `Rung 4 diff coverage failed: ${check.failures.join('; ')}`;
+  if (enforcement === 'warn') return { ok: true, enforcement: 'warn', exempted: false, degradedReason: 'warn_only', detail };
+  return { ok: false, enforcement: 'strict', exempted: false, ...(missReason ? { degradedReason: missReason } : {}), detail };
 }
 
 /**
@@ -445,12 +520,13 @@ export function evaluateAggregatedUnitCoverage(input: AggregatedCoverageInput): 
   if (input.enforcement === 'off') {
     return { ok: true, enforcement: 'off', exempted: true, degradedReason: 'coverage_enforcement_off' };
   }
-  if (input.wave === 0) {
-    return { ok: true, enforcement: input.enforcement, exempted: true, degradedReason: 'wave0_contract_exempt' };
-  }
   const prodFiles = input.changedProdPaths.filter((p) => !TEST_FILE_RE.test(p) && !DOC_OR_TYPE_FILE_RE.test(p));
   if (prodFiles.length === 0) {
     return { ok: true, enforcement: input.enforcement, exempted: true, degradedReason: 'no_prod_code_changed' };
+  }
+  const typeOnlyDiff = input.diffText.trim().length > 0 && countNetExecutableLinesTypeAware(input.diffText, new Set(prodFiles)) === 0;
+  if (input.wave === 0 && typeOnlyDiff) {
+    return { ok: true, enforcement: input.enforcement, exempted: true, degradedReason: 'wave0_contract_exempt' };
   }
   if (input.diffText.trim().length > 0 && countNetAddedExecutableLines(input.diffText, new Set(prodFiles)) < 10) {
     return { ok: true, enforcement: input.enforcement, exempted: true, degradedReason: 'small_diff_under_10_exec_lines' };
@@ -459,19 +535,14 @@ export function evaluateAggregatedUnitCoverage(input: AggregatedCoverageInput): 
   if (!merged.anyCoverageSignal) {
     return { ok: true, enforcement: input.enforcement, exempted: true, degradedReason: 'coverage_engine_unavailable' };
   }
-  const failures = checkFileCoverageFailures(
+  const check = checkFileCoverageFailures(
     prodFiles,
     input.newProdPaths,
     merged.unionByFile,
     merged.coveredPathSet,
     input.minDiffCoverage,
   );
-  if (failures.length === 0) return { ok: true, enforcement: input.enforcement, exempted: false };
-  const detail = `Rung 4 diff coverage failed: ${failures.join('; ')}`;
-  if (input.enforcement === 'warn') {
-    return { ok: true, enforcement: 'warn', exempted: false, degradedReason: 'warn_only', detail };
-  }
-  return { ok: false, enforcement: 'strict', exempted: false, detail };
+  return decideCoverageOutcome(check, input.enforcement);
 }
 
 export interface EmptyTestBodyFinding {
@@ -504,19 +575,6 @@ function findPythonEmptyTestBodies(sourceText: string): EmptyTestBodyFinding[] {
     }
   }
   return findings;
-}
-
-function findBalancedBraceEnd(sourceText: string, openIdx: number): number {
-  let depth = 0;
-  for (let i = openIdx; i < sourceText.length; i += 1) {
-    const ch = sourceText[i]!;
-    if (ch === '{') depth += 1;
-    else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
 }
 
 function buildCodeMask(source: string): Uint8Array {
@@ -553,27 +611,118 @@ function buildCodeMask(source: string): Uint8Array {
   return mask;
 }
 
+interface ScanSrc {
+  readonly text: string;
+  readonly mask: Uint8Array;
+}
+
+function skipWs(text: string, idx: number): number {
+  let i = idx;
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  return i;
+}
+
+/** Index of the bracket closing `text[openIdx]`, counting only code (not strings/comments); -1 if unbalanced. */
+function findCodeBalancedEnd(src: ScanSrc, openIdx: number, open: string, close: string): number {
+  let depth = 0;
+  for (let i = openIdx; i < src.text.length; i += 1) {
+    if (src.mask[i] !== 1) continue;
+    const ch = src.text[i]!;
+    if (ch === open) depth += 1;
+    else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Index just past the closing quote of the literal opening at `idx`; -1 when unterminated. */
+function skipQuoted(text: string, idx: number): number {
+  const q = text[idx]!;
+  for (let i = idx + 1; i < text.length; i += 1) {
+    if (text[i] === '\\') i += 1;
+    else if (text[i] === q) return i + 1;
+  }
+  return -1;
+}
+
+/** Skips an optional `.each(table)` or `.each\`table\`` suffix; returns -1 on malformed input. */
+function skipEachSuffix(src: ScanSrc, idx: number): number {
+  const i = skipWs(src.text, idx);
+  if (!src.text.startsWith('.each', i)) return idx;
+  const j = skipWs(src.text, i + 5);
+  if (src.text[j] === '`') return skipQuoted(src.text, j);
+  if (src.text[j] !== '(') return -1;
+  const end = findCodeBalancedEnd(src, j, '(', ')');
+  return end < 0 ? -1 : end + 1;
+}
+
+/** Skips the callback parameter list (`function (..)`, `(..) =>`, `x =>`); returns index of the body start or -1. */
+function skipCallbackParams(src: ScanSrc, idx: number): number {
+  let i = skipWs(src.text, idx);
+  if (/^async\b/.test(src.text.slice(i, i + 6))) i = skipWs(src.text, i + 5);
+  const isFn = /^function\b/.test(src.text.slice(i, i + 9));
+  if (isFn) i = skipWs(src.text, i + 8);
+  if (src.text[i] === '(') {
+    const end = findCodeBalancedEnd(src, i, '(', ')');
+    if (end < 0) return -1;
+    i = end + 1;
+  } else {
+    const ident = /^[A-Za-z_$][\w$]*/.exec(src.text.slice(i));
+    if (!ident || isFn) return -1;
+    i += ident[0].length;
+  }
+  i = skipWs(src.text, i);
+  if (isFn) return src.text[i] === '{' ? i : -1;
+  if (!src.text.startsWith('=>', i)) return -1;
+  return skipWs(src.text, i + 2);
+}
+
+interface ParsedTestBlock {
+  readonly name: string;
+  readonly body: string;
+}
+
+/** Parses `it|test[.each(...)](name, callback)` starting right after the `it`/`test` identifier. */
+function parseTestCall(src: ScanSrc, afterHead: number): ParsedTestBlock | null {
+  const afterEach = skipEachSuffix(src, afterHead);
+  if (afterEach < 0) return null;
+  const callOpen = skipWs(src.text, afterEach);
+  if (src.text[callOpen] !== '(') return null;
+  const callEnd = findCodeBalancedEnd(src, callOpen, '(', ')');
+  const nameStart = skipWs(src.text, callOpen + 1);
+  if (callEnd < 0 || !/['"`]/.test(src.text[nameStart] ?? '')) return null;
+  const nameEnd = skipQuoted(src.text, nameStart);
+  if (nameEnd < 0) return null;
+  const comma = skipWs(src.text, nameEnd);
+  if (src.text[comma] !== ',') return null;
+  const bodyStart = skipCallbackParams(src, comma + 1);
+  if (bodyStart < 0 || bodyStart >= callEnd) return null;
+  const name = src.text.slice(nameStart + 1, nameEnd - 1);
+  if (src.text[bodyStart] !== '{') return { name, body: src.text.slice(bodyStart, callEnd) };
+  const blockEnd = findCodeBalancedEnd(src, bodyStart, '{', '}');
+  return blockEnd < 0 ? null : { name, body: src.text.slice(bodyStart + 1, blockEnd) };
+}
+
 /**
  * Full-file scanner for empty or assertion-less JS/TS/Python test blocks (V2-R06 / RT-10).
+ * Handles `.each` tables (call or tagged template, nested parens) and expression-bodied arrows.
  * Skips matches inside string/template literals or comments to eliminate false positives on test fixtures.
  */
 export function findEmptyTestBodiesInSource(sourceText: string, filePath: string): EmptyTestBodyFinding[] {
   if (filePath.endsWith('.py')) return findPythonEmptyTestBodies(sourceText);
   const findings: EmptyTestBodyFinding[] = [];
-  const codeMask = buildCodeMask(sourceText);
-  const testHeadRe =
-    /\b(?:it|test)(?:\.each\s*\([^)]*\))?\s*\(\s*(['"`])((?:\\.|(?!\1).)*)\1\s*,\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{|\b(?:it|test)\s*\(\s*(['"`])((?:\\.|(?!\3).)*)\3\s*,\s*(?:async\s+)?function\s*\([^)]*\)\s*\{/g;
+  const src: ScanSrc = { text: sourceText, mask: buildCodeMask(sourceText) };
   const lineStarts = buildLineStarts(sourceText);
-  for (const match of sourceText.matchAll(testHeadRe)) {
+  for (const match of sourceText.matchAll(/\b(?:it|test)\b/g)) {
     const matchStart = match.index ?? 0;
-    if (codeMask[matchStart] !== 1) continue;
-    const endIdx = findBalancedBraceEnd(sourceText, matchStart + match[0].length - 1);
-    if (endIdx < 0) continue;
-    const body = sourceText.slice(matchStart + match[0].length, endIdx);
-    if (SMOKE_ALLOW_RE.test(body)) continue;
-    const stripped = body.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/[;\s]/g, '');
-    if (stripped.length === 0 || !ASSERTION_OR_HELPER_RE.test(body)) {
-      findings.push({ line: offsetToLine(lineStarts, matchStart), name: match[2] ?? match[4] ?? 'unnamed' });
+    if (src.mask[matchStart] !== 1 || /[.\w$]/.test(sourceText[matchStart - 1] ?? '')) continue;
+    const parsed = parseTestCall(src, matchStart + match[0].length);
+    if (!parsed || SMOKE_ALLOW_RE.test(parsed.body)) continue;
+    const stripped = parsed.body.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/[;\s]/g, '');
+    if (stripped.length === 0 || !ASSERTION_OR_HELPER_RE.test(parsed.body)) {
+      findings.push({ line: offsetToLine(lineStarts, matchStart), name: parsed.name || 'unnamed' });
     }
   }
   return findings;

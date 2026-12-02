@@ -448,18 +448,23 @@ try {
   assert.equal(store.dbPath.startsWith(repoRoot), false);
   const run1Id = store.getActiveRun(repoRoot).runId;
 
-  host.setWorkflowHandler(async () => ({
-    id: `wf-s1-preflight-${++wfCounter}`,
-    agentsStarted: 3,
-    result: Promise.resolve({
-      codebaseSummary: 'ESM repo with src/bigfile.mjs batch totals helper and tests/bigfile.test.mjs.',
-      candidateRequirements: [
-        { id: 'REQ-BIGFILE', kind: 'REQ', statement: 'Implement computeBatchTotals in src/bigfile.mjs within 25 LOC ceiling', source: 'objective' },
-      ],
-      autoResolvedDecisions: [{ topic: 'Test runner', decision: 'node --test', evidence: 'tests/bigfile.test.mjs:1' }],
-      blockingQuestions: [],
-    }),
-  }));
+  host.setWorkflowHandler(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      host.emit('session/event', { type: 'tool/executed', agentId: `pf-runcipipel453-reader-${i}`, toolName: 'read', payload: { callId: `pf-runcipipel453-read-${i}` } });
+    }
+    return {
+      id: `wf-s1-preflight-${++wfCounter}`,
+      agentsStarted: 4,
+      result: Promise.resolve({
+        codebaseSummary: 'ESM repo with src/bigfile.mjs batch totals helper and tests/bigfile.test.mjs.',
+        candidateRequirements: [
+          { id: 'REQ-BIGFILE', kind: 'REQ', statement: 'Implement computeBatchTotals in src/bigfile.mjs within 25 LOC ceiling', source: 'objective' },
+        ],
+        autoResolvedDecisions: [{ topic: 'Test runner', decision: 'node --test', evidence: 'tests/bigfile.test.mjs:1' }],
+        blockingQuestions: [],
+      }),
+    };
+  });
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).ok, true);
 
@@ -536,7 +541,7 @@ try {
         agentsStarted: 2,
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
-          requirementAudit: [{ reqId: 'REQ-BIGFILE', status: 'VERIFIED_100', evidenceRef: 'src/bigfile.mjs:2', gap: '' }],
+          requirementAudit: [{ reqId: 'REQ-BIGFILE', status: 'VERIFIED_100', evidenceRef: 'src/bigfile.mjs:2', evidenceSymbol: 'computeBatchTotals', gap: '' }],
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
           planMandatedDefects: [],
@@ -735,19 +740,24 @@ try {
   assert.ok(s3Start.includes('Started T3 run'));
   const run3Id = store.getActiveRun(repoRoot).runId;
 
-  host.setWorkflowHandler(async () => ({
-    id: `wf-s3-preflight-${++wfCounter}`,
-    agentsStarted: 3,
-    result: Promise.resolve({
-      codebaseSummary: 'ESM repo with src/backoff.mjs exponential backoff and legacy jitter helper.',
-      candidateRequirements: [
-        { id: 'REQ-CB-1', kind: 'REQ', statement: 'Compute deterministic exponential backoff in src/backoff.mjs', source: 'objective' },
-        { id: 'REQ-CB-2', kind: 'REQ', statement: 'Legacy jitter window helper in src/backoff.mjs', source: 'objective' },
-      ],
-      autoResolvedDecisions: [{ topic: 'Determinism', decision: 'Zero Math.random in backoff calculation', evidence: 'src/backoff.mjs:1' }],
-      blockingQuestions: [],
-    }),
-  }));
+  host.setWorkflowHandler(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      host.emit('session/event', { type: 'tool/executed', agentId: `pf-runcipipel740-reader-${i}`, toolName: 'read', payload: { callId: `pf-runcipipel740-read-${i}` } });
+    }
+    return {
+      id: `wf-s3-preflight-${++wfCounter}`,
+      agentsStarted: 4,
+      result: Promise.resolve({
+        codebaseSummary: 'ESM repo with src/backoff.mjs exponential backoff and legacy jitter helper.',
+        candidateRequirements: [
+          { id: 'REQ-CB-1', kind: 'REQ', statement: 'Compute deterministic exponential backoff in src/backoff.mjs', source: 'objective' },
+          { id: 'REQ-CB-2', kind: 'REQ', statement: 'Legacy jitter window helper in src/backoff.mjs', source: 'objective' },
+        ],
+        autoResolvedDecisions: [{ topic: 'Determinism', decision: 'Zero Math.random in backoff calculation', evidence: 'src/backoff.mjs:1' }],
+        blockingQuestions: [],
+      }),
+    };
+  });
   assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
   assert.equal(
     parseJson(
@@ -833,9 +843,9 @@ try {
         result: Promise.resolve({
           verdict: 'REMEDIATION_REQUIRED',
           requirementAudit: [
-            { reqId: 'REQ-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:1', gap: '' },
+            { reqId: 'REQ-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:1', evidenceSymbol: 'computeBackoffMs', gap: '' },
             { reqId: 'REQ-CB-2', status: 'PARTIAL', evidenceRef: 'src/backoff.mjs:5', gap: 'Legacy jitter conflicts with deterministic cap requirement' },
-            { reqId: 'CLAR-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', gap: '' },
+            { reqId: 'CLAR-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', evidenceSymbol: 'computeBackoffMs', gap: '' },
           ],
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
@@ -898,9 +908,9 @@ try {
       result: Promise.resolve({
         verdict: 'REMEDIATION_REQUIRED',
         requirementAudit: [
-          { reqId: 'REQ-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:1', gap: '' },
+          { reqId: 'REQ-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:1', evidenceSymbol: 'computeBackoffMs', gap: '' },
           { reqId: 'AMD-CB-2', status: 'MISSING', evidenceRef: '', gap: 'AMD-CB-2 capped backoff not yet planned/implemented' },
-          { reqId: 'CLAR-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', gap: '' },
+          { reqId: 'CLAR-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', evidenceSymbol: 'computeBackoffMs', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
         architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
@@ -1014,9 +1024,9 @@ try {
       result: Promise.resolve({
         verdict: 'READY_FOR_100PCT_CLOSEOUT',
         requirementAudit: [
-          { reqId: 'REQ-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:1', gap: '' },
-          { reqId: 'AMD-CB-2', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:5', gap: '' },
-          { reqId: 'CLAR-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', gap: '' },
+          { reqId: 'REQ-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:1', evidenceSymbol: 'computeBackoffMs', gap: '' },
+          { reqId: 'AMD-CB-2', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:5', evidenceSymbol: 'computeCappedBackoffMs', gap: '' },
+          { reqId: 'CLAR-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', evidenceSymbol: 'computeBackoffMs', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
         architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },

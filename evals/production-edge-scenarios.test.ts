@@ -385,7 +385,7 @@ function assertStructuredError(
   return body;
 }
 
-function installAttestedWorkflowMock(host: MockHost, options: { readonly evidenceRef: string; readonly verdict?: string }): void {
+function installAttestedWorkflowMock(host: MockHost, options: { readonly evidenceRef: string; readonly evidenceSymbol: string; readonly verdict?: string }): void {
   let seq = 0;
   host.setWorkflowHandler(async (opts) => {
     const id = `${opts.meta.name}-${++seq}`;
@@ -405,7 +405,7 @@ function installAttestedWorkflowMock(host: MockHost, options: { readonly evidenc
     if (isPreflight) {
       return {
         id,
-        agentsStarted: 3,
+        agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: 'Clean JS fixture repo with real unit test.',
           candidateRequirements: [],
@@ -424,6 +424,7 @@ function installAttestedWorkflowMock(host: MockHost, options: { readonly evidenc
           reqId: r.reqId,
           status: 'VERIFIED_100',
           evidenceRef: options.evidenceRef,
+          evidenceSymbol: options.evidenceSymbol,
           gap: '',
         })),
         evidenceAudit: {
@@ -666,7 +667,7 @@ describe('Production edge-case scenarios', () => {
     });
 
     const host = createMockHost();
-    installAttestedWorkflowMock(host, { evidenceRef: 'src/alpha.mjs:1' });
+    installAttestedWorkflowMock(host, { evidenceRef: 'src/alpha.mjs:1', evidenceSymbol: 'alpha-ok' });
     const service = applyHost(host.ctx, { dshHome });
 
     const agentAlpha: DshAgent = { id: 'agent-alpha', sessionId: 'sess-alpha', workspaceRoot: repoAlpha, cwd: repoAlpha };
@@ -844,7 +845,7 @@ describe('Production edge-case scenarios', () => {
     initGitRepo(repoT2, files);
 
     const host = createMockHost();
-    installAttestedWorkflowMock(host, { evidenceRef: 'src/app.mjs:1', verdict: 'REFINE_NEXT_SLICE' });
+    installAttestedWorkflowMock(host, { evidenceRef: 'src/app.mjs:1', evidenceSymbol: 'compute', verdict: 'REFINE_NEXT_SLICE' });
     applyHost(host.ctx, { dshHome });
 
     const ctxUnbound: ExecContext = { sessionId: 'sess-unbound', workspaceRoot: repoT3 };

@@ -646,9 +646,12 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + par
     host!.setWorkflowHandler(async (opts) => {
       expect(opts.script).toBe(hostMod!.PREFLIGHT_WORKFLOW_SCRIPT);
       expect(opts.meta).toEqual(hostMod!.PREFLIGHT_WORKFLOW_META);
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-fullstacke651-reader-${i}`, toolName: 'read', payload: { callId: `pf-fullstacke651-read-${i}` } });
+      }
       return {
         id: 'wf-fullstack-preflight',
-        agentsStarted: 3,
+        agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: 'Threshold guard module in src/threshold.mjs verified by tests/threshold.test.mjs.',
           candidateRequirements: [
@@ -763,7 +766,7 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + par
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
           requirementAudit: [
-            { reqId: 'REQ-THRESH-1', status: 'VERIFIED_100', evidenceRef: 'src/threshold.mjs:2', gap: '' },
+            { reqId: 'REQ-THRESH-1', status: 'VERIFIED_100', evidenceRef: 'src/threshold.mjs:2', evidenceSymbol: 'meetsThreshold', gap: '' },
           ],
           evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
           planMandatedDefects: [],

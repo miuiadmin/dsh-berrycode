@@ -798,6 +798,15 @@ const isSecurityCriticalPath = (p: string, globs: readonly string[] | undefined)
   return DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(splitAcronym);
 };
 
+const isRealGuardCode = (code: string): boolean => isGuardCode(code) && !VACUOUS_GUARD_RE.test(code);
+
+/** Net non-vacuous guards a file adds beyond the ones it removes (never negative). */
+function netGuardSurplus(added: readonly StrippedLine[], removed: readonly StrippedLine[]): number {
+  const addedCount = added.filter((e) => isRealGuardCode(e.code)).length;
+  const removedCount = removed.filter((e) => isGuardCode(e.code)).length;
+  return Math.max(0, addedCount - removedCount);
+}
+
 function checkSecurityGuardRegression(
   path: string,
   oldPath: string | undefined,
@@ -805,22 +814,25 @@ function checkSecurityGuardRegression(
   removed: readonly StrippedLine[],
   globs: readonly string[] | undefined,
   findings: DiffGuardFinding[],
-  otherFilesAddedGuards = 0,
-  multiFileDiff = false,
+  otherFilesNetAddedGuards = 0,
 ): void {
   if (added.length === 0 && removed.length > 0 && /^examples\/run-[^/]+\.mjs$/.test(path)) return;
   if (!isSecurityCriticalPath(path, globs) && !(oldPath && isSecurityCriticalPath(oldPath, globs))) return;
   const removedGuards = removed.filter((e) => isGuardCode(e.code));
-  const addedGuards = added.filter((e) => isGuardCode(e.code) && !VACUOUS_GUARD_RE.test(e.code));
+  const addedGuards = added.filter((e) => isRealGuardCode(e.code));
   if (removedGuards.length === 0) return;
   const deficit = removedGuards.length - addedGuards.length;
   if (deficit <= 0) return;
+  // Consolidation (several checks folded into one real replacement guard) is a normal refactor;
+  // larger deficits, or removals with no replacement at all, still block.
+  if (deficit === 1 && addedGuards.length >= 1) return;
+  // Any other net deficit blocks. Exemption needs BOTH an explicit move justification AND proof that
+  // other non-test files in the same diff net-add at least `deficit` real guards; a comment alone never exempts.
   const movedJustified = added.some((e) =>
     e.comments.some((c) => /SECURITY_GUARD_REGRESSION/i.test(c) && COMMENT_JUST_RE.test(cleanComment(c))),
   );
-  const crossFileVerified = movedJustified && (!multiFileDiff || otherFilesAddedGuards >= deficit);
-  const severeDrop = addedGuards.length === 0 || (removedGuards.length >= 3 && addedGuards.length < Math.ceil(removedGuards.length / 2));
-  if (!crossFileVerified && severeDrop) {
+  const crossFileVerified = movedJustified && otherFilesNetAddedGuards >= deficit;
+  if (!crossFileVerified) {
     pushError(
       findings,
       'SECURITY_GUARD_REGRESSION',
@@ -855,11 +867,10 @@ export function runDiffGuard(input: DiffGuardInput): DiffGuardReport {
     added: stripDiffLines(file.added, file.path),
     removed: stripDiffLines(file.removed, file.path),
   }));
-  const totalAddedGuards = strippedFiles.reduce((acc, s) => acc + s.added.filter((e) => isGuardCode(e.code)).length, 0);
-  const multiFileDiff = strippedFiles.length > 1;
-  for (const { file, added, removed } of strippedFiles) {
+  const netSurplus = strippedFiles.map((s) => (isTestFile(s.file.path) ? 0 : netGuardSurplus(s.added, s.removed)));
+  const totalNetSurplus = netSurplus.reduce((acc, n) => acc + n, 0);
+  for (const [idx, { file, added, removed }] of strippedFiles.entries()) {
     const testFile = isTestFile(file.path);
-    const selfAddedGuards = added.filter((e) => isGuardCode(e.code)).length;
     checkEmptyCatch(file.path, added, findings);
     checkTypeSuppression(file.path, added, findings);
     checkSecurityGuardRegression(
@@ -869,8 +880,7 @@ export function runDiffGuard(input: DiffGuardInput): DiffGuardReport {
       removed,
       input.securityCriticalGlobs,
       findings,
-      totalAddedGuards - selfAddedGuards,
-      multiFileDiff,
+      totalNetSurplus - netSurplus[idx]!,
     );
     if (testFile) checkDiskEmptyTestBodies(input.repoRoot, file.path, findings);
     for (const entry of added) {

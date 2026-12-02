@@ -423,32 +423,37 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     const runId = store.getActiveRun(repoRoot)!.runId;
 
     // 2) Preflight + ask_user_question capture + record_clarification
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-marathon-preflight',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Marathon repository with src/app.mjs and tests/marathon.test.mjs.',
-        candidateRequirements: Array.from({ length: 25 }, (_, i) => ({
-          id: `REQ-${i + 1}`,
-          kind: 'REQ',
-          statement: `Implement marathon module ${i + 1}`,
-          source: 'objective',
-        })),
-        autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/marathon.test.mjs:1' }],
-        blockingQuestions: [
-          {
-            id: 'Q1',
-            header: 'Module Contract',
-            question: 'Should every slice module export computeModN() returning its index?',
-            multi_select: false,
-            options: [
-              { label: 'Yes (Recommended)', description: 'Uniform numeric export contract' },
-              { label: 'No', description: 'Custom export per module' },
-            ],
-          },
-        ],
-      }),
-    }));
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-stressande428-reader-${i}`, toolName: 'read', payload: { callId: `pf-stressande428-read-${i}` } });
+      }
+      return {
+        id: 'wf-marathon-preflight',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Marathon repository with src/app.mjs and tests/marathon.test.mjs.',
+          candidateRequirements: Array.from({ length: 25 }, (_, i) => ({
+            id: `REQ-${i + 1}`,
+            kind: 'REQ',
+            statement: `Implement marathon module ${i + 1}`,
+            source: 'objective',
+          })),
+          autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/marathon.test.mjs:1' }],
+          blockingQuestions: [
+            {
+              id: 'Q1',
+              header: 'Module Contract',
+              question: 'Should every slice module export computeModN() returning its index?',
+              multi_select: false,
+              options: [
+                { label: 'Yes (Recommended)', description: 'Uniform numeric export contract' },
+                { label: 'No', description: 'Custom export per module' },
+              ],
+            },
+          ],
+        }),
+      };
+    });
 
     const preflightRes = await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
     expect(preflightRes.isError).toBe(false);
@@ -586,6 +591,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
       readonly reqId: string;
       readonly status: 'VERIFIED_100';
       readonly evidenceRef: string;
+      readonly evidenceSymbol: string;
       readonly gap: string;
     }> => {
       const reqs = store.runInShortTx((tx) => tx.listRequirements(runId)).filter((r) => r.status === 'active');
@@ -597,7 +603,8 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
             ? 'src/mod-10.mjs'
             : 'src/mod-1.mjs';
         const evidenceRef = existsSync(join(repoRoot, modRel)) ? `${modRel}:1` : 'src/app.mjs:1';
-        return { reqId: r.reqId, status: 'VERIFIED_100' as const, evidenceRef, gap: '' };
+        const evidenceSymbol = evidenceRef === 'src/app.mjs:1' ? 'marathonReady' : 'MOD_NUM';
+        return { reqId: r.reqId, status: 'VERIFIED_100' as const, evidenceRef, evidenceSymbol, gap: '' };
       });
     };
 
@@ -1092,24 +1099,29 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     expect(storeBefore.assertIntegritySentinel().ok).toBe(true);
     const runId = storeBefore.getActiveRun(repoRoot)!.runId;
 
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-hmr-preflight',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'HMR test workspace',
-        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Implement hmrReady()', source: 'objective' }],
-        autoResolvedDecisions: [],
-        blockingQuestions: [
-          {
-            id: 'Q1',
-            header: 'HMR Behavior',
-            question: 'Return boolean true from hmrReady()?',
-            multi_select: false,
-            options: [{ label: 'Yes (Recommended)', description: 'Return true' }],
-          },
-        ],
-      }),
-    }));
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-stressande1097-reader-${i}`, toolName: 'read', payload: { callId: `pf-stressande1097-read-${i}` } });
+      }
+      return {
+        id: 'wf-hmr-preflight',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'HMR test workspace',
+          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Implement hmrReady()', source: 'objective' }],
+          autoResolvedDecisions: [],
+          blockingQuestions: [
+            {
+              id: 'Q1',
+              header: 'HMR Behavior',
+              question: 'Return boolean true from hmrReady()?',
+              multi_select: false,
+              options: [{ label: 'Yes (Recommended)', description: 'Return true' }],
+            },
+          ],
+        }),
+      };
+    });
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
     await host.dispatchAskUserTool(
       { isError: false, content: JSON.stringify({ status: 'answered', answers: [{ id: 'Q1', selected: ['Yes (Recommended)'] }] }) },
@@ -1270,9 +1282,9 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
           requirementAudit: [
-            { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/hmr.mjs:1', gap: '' },
-            { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/hmr.mjs:1', gap: '' },
-            { reqId: 'AMD-1', status: 'VERIFIED_100', evidenceRef: 'src/hmr.mjs:2', gap: '' },
+            { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/hmr.mjs:1', evidenceSymbol: 'hmrReady', gap: '' },
+            { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/hmr.mjs:1', evidenceSymbol: 'hmrReady', gap: '' },
+            { reqId: 'AMD-1', status: 'VERIFIED_100', evidenceRef: 'src/hmr.mjs:2', evidenceSymbol: 'hmrReady', gap: '' },
           ],
           evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
           planMandatedDefects: [],
@@ -1360,16 +1372,21 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
-    host.setWorkflowHandler(async () => ({
-      id: 'wf-debt-preflight',
-      agentsStarted: 3,
-      result: Promise.resolve({
-        codebaseSummary: 'Debt lifecycle workspace with src/big.mjs.',
-        candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Maintain computeBig under LOC debt ceiling', source: 'objective' }],
-        autoResolvedDecisions: [],
-        blockingQuestions: [],
-      }),
-    }));
+    host.setWorkflowHandler(async () => {
+      for (let i = 1; i <= 3; i += 1) {
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-stressande1365-reader-${i}`, toolName: 'read', payload: { callId: `pf-stressande1365-read-${i}` } });
+      }
+      return {
+        id: 'wf-debt-preflight',
+        agentsStarted: 4,
+        result: Promise.resolve({
+          codebaseSummary: 'Debt lifecycle workspace with src/big.mjs.',
+          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Maintain computeBig under LOC debt ceiling', source: 'objective' }],
+          autoResolvedDecisions: [],
+          blockingQuestions: [],
+        }),
+      };
+    });
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
     expect((await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
 
@@ -1462,7 +1479,8 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     ).toBe(false);
     expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('VERIFYING');
 
-    const runFinalAssess = async (workflowId: string): Promise<DshToolResult> => {
+    // evidenceSymbol must exist at src/big.mjs:1 in the version being assessed (STEP_ONE before refactor, computeBig after)
+    const runFinalAssess = async (workflowId: string, evidenceSymbol: string): Promise<DshToolResult> => {
       host.setWorkflowHandler(async () => {
         host.emit('session/event', { type: 'tool/executed', agentId: 'aud-1', toolName: 'read', payload: { callId: `${workflowId}-1` } } satisfies DshSessionEvent);
         host.emit('session/event', { type: 'tool/executed', agentId: 'aud-2', toolName: 'grep', payload: { callId: `${workflowId}-2` } } satisfies DshSessionEvent);
@@ -1471,7 +1489,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
           agentsStarted: 2,
           result: Promise.resolve({
             verdict: 'READY_FOR_100PCT_CLOSEOUT',
-            requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/big.mjs:1', gap: '' }],
+            requirementAudit: [{ reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/big.mjs:1', evidenceSymbol, gap: '' }],
             evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
             planMandatedDefects: [],
             remediationTasks: [],
@@ -1481,7 +1499,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
       return host.callBerryTool('berry_step', { action: 'assess', checkpoint: 'final_100pct' }, execCtx);
     };
 
-    const assess1 = await runFinalAssess('wf-debt-final-1');
+    const assess1 = await runFinalAssess('wf-debt-final-1', 'STEP_ONE');
     expect(assess1.isError).toBe(false);
     expect(parseToolBody(assess1)).toMatchObject({ ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT' });
 
@@ -1509,7 +1527,9 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     expect(String(retireBlockedBody.detail)).toContain('20 > 10');
     expect(store.listLedgerNotes(repoRoot, 'debt').find((n) => n.noteId === debtNoteId)?.status).toBe('upgrade_due');
 
-    // 6) Refactor/shrink src/big.mjs to 5 lines
+    // 6) Refactor/shrink src/big.mjs to 5 lines. The run is VERIFYING here, where every workspace write is
+    //    denied (plan §3.2 / V2-R04), so the refactor goes through the real remediation path:
+    //    assess -> REMEDIATION_REQUIRED -> EXECUTING -> claim the rem-* unit -> refactor under its lease -> submit.
     const refactoredFiveLineSource = [
       'export function computeBig(value) {',
       '  return value * 2;',
@@ -1519,6 +1539,32 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
       '',
     ].join('\n');
     expect(refactoredFiveLineSource.replace(/\n$/, '').split('\n').length).toBe(5);
+    expect(store.getActiveRun(repoRoot)?.state).toBe('VERIFYING');
+    const verifyingWrite = await host.dispatchWriteTool('src/big.mjs', refactoredFiveLineSource, execCtx);
+    expect(verifyingWrite.isError).toBe(true);
+    expect(String(verifyingWrite.content)).toContain('R2_OUT_OF_LEASE');
+
+    host.setWorkflowHandler(async () => {
+      host.emit('session/event', { type: 'tool/executed', agentId: 'aud-1', toolName: 'read', payload: { callId: 'wf-debt-rem-1' } } satisfies DshSessionEvent);
+      host.emit('session/event', { type: 'tool/executed', agentId: 'aud-2', toolName: 'grep', payload: { callId: 'wf-debt-rem-2' } } satisfies DshSessionEvent);
+      return {
+        id: 'wf-debt-remediate',
+        agentsStarted: 2,
+        result: Promise.resolve({
+          verdict: 'REMEDIATION_REQUIRED',
+          requirementAudit: [{ reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/big.mjs:1', gap: 'src/big.mjs is 20 LOC, over the 10 LOC debt ceiling' }],
+          evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
+          planMandatedDefects: [],
+          remediationTasks: [{ title: 'Shrink src/big.mjs under the 10 LOC ceiling', reason: 'upgrade_due debt', reqIds: ['REQ-1'], priority: 'P0' }],
+        }),
+      };
+    });
+    const remAssess = await host.callBerryTool('berry_step', { action: 'assess', checkpoint: 'final_100pct' }, execCtx);
+    expect(remAssess.isError, String(remAssess.content)).toBe(false);
+    expect(parseToolBody(remAssess)).toMatchObject({ ok: true, verdict: 'REMEDIATION_REQUIRED', state: 'EXECUTING' });
+    const refactorUnit = store.runInShortTx((tx) => tx.listUnits(runId)).find((u) => u.unitId.startsWith('rem-') && u.status === 'pending');
+    expect(refactorUnit).toBeDefined();
+    expect((await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: refactorUnit!.unitId }, execCtx)).isError).toBe(false);
     expect((await host.dispatchWriteTool('src/big.mjs', refactoredFiveLineSource, execCtx)).isError).toBe(false);
 
     // 7) berry_recall(retire_debt) now succeeds with status: "retired"
@@ -1537,12 +1583,17 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     });
     expect(store.listLedgerNotes(repoRoot, 'debt').find((n) => n.noteId === debtNoteId)?.status).toBe('retired');
 
+    expect(
+      (await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: refactorUnit!.unitId, changedPaths: ['src/big.mjs'] }, execCtx))
+        .isError,
+    ).toBe(false);
+
     // Re-verify if refactoring src/big.mjs rippled orc-big stale, then re-attest at the new workspaceTreeEpoch
     const staleAfterRefactor = store
       .runInShortTx((tx) => tx.listOracles(runId))
       .some((o) => o.proofStatus !== 'proven');
     if (staleAfterRefactor) {
-      const rippleAssess = await runFinalAssess('wf-debt-ripple-remediate');
+      const rippleAssess = await runFinalAssess('wf-debt-ripple-remediate', 'computeBig');
       expect(rippleAssess.isError).toBe(false);
       expect(parseToolBody(rippleAssess)).toMatchObject({ ok: true, verdict: 'REMEDIATION_REQUIRED', state: 'EXECUTING' });
       const remUnit = store.runInShortTx((tx) => tx.listUnits(runId)).find((u) => u.unitId.startsWith('rem-') && u.status === 'pending');
@@ -1554,7 +1605,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
       ).toBe(false);
     }
 
-    const assess2 = await runFinalAssess('wf-debt-final-2');
+    const assess2 = await runFinalAssess('wf-debt-final-2', 'computeBig');
     expect(assess2.isError).toBe(false);
     expect(parseToolBody(assess2)).toMatchObject({ ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT' });
 

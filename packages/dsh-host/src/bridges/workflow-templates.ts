@@ -42,6 +42,24 @@ export interface PreflightReport {
   readonly blockingQuestions: readonly BlockingQuestion[];
 }
 
+/** Role spec for host-owned audit workflows; `requiresReadEvidence: false` roles are skipped by P2 read counting. */
+export interface AuditRoleSpec {
+  readonly name: string;
+  readonly requiresReadEvidence: boolean;
+}
+
+export const PREFLIGHT_ROLE_SPECS: readonly AuditRoleSpec[] = Object.freeze([
+  { name: 'codebase-mapper', requiresReadEvidence: true },
+  { name: 'requirement-decomposer', requiresReadEvidence: true },
+  { name: 'ambiguity-triager', requiresReadEvidence: true },
+  { name: 'preflight-synthesizer', requiresReadEvidence: false },
+]);
+
+export const ASSESSMENT_ROLE_SPECS: readonly AuditRoleSpec[] = Object.freeze([
+  { name: 'requirement-100pct-auditor', requiresReadEvidence: true },
+  { name: 'evidence-architecture-examiner', requiresReadEvidence: true },
+]);
+
 export const PREFLIGHT_WORKFLOW_META = Object.freeze({
   name: 'ultracode-preflight-discovery',
   description: 'Host-owned 3-way read-only preflight discovery + single-shot clarification synthesizer.',
@@ -207,7 +225,7 @@ const reqSchema = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['reqId', 'status', 'evidenceRef', 'gap'],
+        required: ['reqId', 'status', 'evidenceRef', 'evidenceSymbol', 'gap'],
         properties: {
           reqId: { type: 'string' },
           status: { type: 'string', enum: ['VERIFIED_100', 'PARTIAL', 'MISSING', 'DRIFTED'] },
@@ -277,7 +295,8 @@ const [reqRes, evRes] = await parallel([
     'Use exact status VERIFIED_100|PARTIAL|MISSING|DRIFTED (never VERIFIED_100%). ' +
     'CRITICAL: evidenceRef MUST be a SINGLE bare repo-relative path:line matching ^[^:]+:\\\\d+$ ' +
     '(example: src/app.ts:42) with NO absolute path, NO commas, NO line ranges, NO semicolons, and NO parenthetical notes; ' +
-    'also include a non-keyword literal evidenceSymbol (>=4 chars) present within +-3 lines.\\n' +
+    'every VERIFIED_100 item MUST include evidenceSymbol: a non-keyword literal identifier (>=4 chars) copied from the file ' +
+    'within +-3 lines of evidenceRef; VERIFIED_100 without it is rejected (use empty string for other statuses).\\n' +
     fence('assessment-plan', payload),
     { label: 'requirement-100pct-auditor', phase: 'orthogonal-audit', schema: reqSchema, ...reqRoute },
   ),

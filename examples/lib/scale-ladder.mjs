@@ -2686,7 +2686,7 @@ export async function runScaleTier(options) {
       hostMain.emit('session/event', { type: 'tool/executed', agentId: 'pre-3', toolName: 'glob', payload: { callId: 'pre-gl1' } });
       return {
         id: `wf-preflight-${config.key}`,
-        agentsStarted: 3,
+        agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: `${totalFiles}-file ${svcCount}-${cfg.serviceNoun} ${cfg.dir} monorepo seeded via git fast-import + git gc with linked ${cfg.worktreeName} worktree`,
           blockingQuestions: [{ id: 'Q1', question: `Confirm ${svcCount}-layer ${cfg.dir} DAG, 0-custom-verifier polyglot execution, and canonical ${cfg.canonicalFn} in ${cfg.dir}/${lastSvc}/src/unit.mjs?` }],
@@ -2936,7 +2936,7 @@ export async function runScaleTier(options) {
         agentsStarted: 2,
         result: Promise.resolve({
           verdict: 'REFINE_NEXT_SLICE',
-          requirementAudit: provenReqIds.map((reqId) => ({ reqId, status: 'VERIFIED_100', evidenceRef: reqEvidenceRef.get(reqId) ?? '.berrycode/arch-manifest.yaml:1', gap: '' })),
+          requirementAudit: provenReqIds.map((reqId) => ({ reqId, status: 'VERIFIED_100', evidenceRef: reqEvidenceRef.get(reqId) ?? '.berrycode/arch-manifest.yaml:1', evidenceSymbol: reqId === 'CLAR-1' || !reqEvidenceRef.has(reqId) ? 'Architecture Manifest' : reqId === 'REQ-CANONICAL' ? cfg.canonicalFn : 'Score(', gap: '' })),
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
           planMandatedDefects: [],
@@ -3083,7 +3083,7 @@ export async function runScaleTier(options) {
         agentsStarted: 2,
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
-          requirementAudit: provenReqIds.map((reqId) => ({ reqId, status: 'VERIFIED_100', evidenceRef: reqEvidenceRef.get(reqId) ?? '.berrycode/arch-manifest.yaml:1', gap: '' })),
+          requirementAudit: provenReqIds.map((reqId) => ({ reqId, status: 'VERIFIED_100', evidenceRef: reqEvidenceRef.get(reqId) ?? '.berrycode/arch-manifest.yaml:1', evidenceSymbol: reqId === 'CLAR-1' || !reqEvidenceRef.has(reqId) ? 'Architecture Manifest' : reqId === 'REQ-CANONICAL' ? cfg.canonicalFn : 'Score(', gap: '' })),
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
           planMandatedDefects: [],

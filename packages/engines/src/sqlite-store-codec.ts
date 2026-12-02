@@ -49,6 +49,11 @@ export interface SqliteStateStoreOptions {
   readonly dshHome?: string;
   readonly workspaceRoot?: string;
   readonly readOnly?: boolean;
+  /**
+   * Forensic read-only open: skip the open-time event-chain assertion so a tampered DB can still be
+   * exported and reported (`eventChainValid: false`). Ignored unless `readOnly` is true.
+   */
+  readonly forensic?: boolean;
   readonly migrate?: boolean;
   readonly isPidAlive?: (pid: number) => boolean;
   readonly now?: () => number;
@@ -438,10 +443,13 @@ export const mapUnitRow = (r: DbRow): WorkUnitRecord => {
 
 export const mapOracleRow = (r: DbRow): OracleRecord => {
   const baselineFailureSig = optStr(r.baseline_failure_sig);
+  // Characterization mode is persisted as the `characterization:` prefix of red_receipt_sha (no dedicated column).
+  const characterization = optStr(r.red_receipt_sha)?.startsWith('characterization:') === true;
   return {
     oracleId: String(r.oracle_id),
     reqIds: parseArr(r.req_ids_json),
     kind: String(r.kind) as OracleKind,
+    ...(characterization ? { mode: 'characterization' as const } : {}),
     argv: parseArr(r.argv_json),
     ...(baselineFailureSig ? { baselineFailureSig } : {}),
     proofStatus: String(r.proof_status) as OracleProofStatus,
