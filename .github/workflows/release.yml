@@ -23,7 +23,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push --branch main --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push --branch main --limit 20 --json databaseId,headSha --jq "[.[] | select(.headSha == \"$GITHUB_SHA\")][0].databaseId // empty")
           if [ -z "$id" ]; then
             echo 'reused=false' >> "$GITHUB_OUTPUT"
           else

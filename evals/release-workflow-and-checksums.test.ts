@@ -276,7 +276,9 @@ describe('release workflow security & checksum pack contract', () => {
     const verify = jobBody(releaseRaw, 'verify');
     const fallback = jobBody(releaseRaw, 'fallback');
     const publish = jobBody(releaseRaw, 'release');
-    expect(verify).toContain('--workflow ci.yml --event push --branch main --commit "$GITHUB_SHA"');
+    // Reuse only the main-branch push CI run for this exact SHA (matched client-side: --commit can lag).
+    expect(verify).toContain('--workflow ci.yml --event push --branch main');
+    expect(verify).toContain('select(.headSha == \\"$GITHUB_SHA\\")');
     expect(verify).toContain('gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status');
     expect(fallback).toMatch(/^    needs: verify$/m);
     expect(fallback).toMatch(/^    if: needs\.verify\.outputs\.reused == 'false'$/m);
