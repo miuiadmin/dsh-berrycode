@@ -28,7 +28,7 @@ import {
 import { resolveAgentService } from '../capabilities.js';
 import type { BerrycodeRuntimeState } from '../service.js';
 import { execTokenKey, listBaseCommitFiles, recordFirewallBlock, toCanonicalBaseRelPath } from './firewall-post-exec.js';
-import { resolveRootRealpath } from './firewall-helpers.js';
+import { resolveRootRealpath, checkHardlinkAlias } from './firewall-helpers.js';
 import { createFsErrorFactory, type FsErrorFactory } from './fs-error-capture.js';
 import { readOracleLocksViaStore, validateScopingTargetPath } from '../v2-enforcement.js';
 
@@ -90,6 +90,8 @@ function assertScopingFsWrite(
     ...locks.lockedTestPaths,
     ...locks.lockedClosurePaths,
   ]);
+  // R3：SCOPING 基线清单不可得时无法证明目标是新测试文件——失败关闭（否则基线提交里的既有测试可被改写）。
+  if (baseFiles === null) deny('R2_OUT_OF_LEASE: SCOPING base-commit file listing unavailable; cannot prove the target is a new test file (fail closed)');
   const scopingErr = validateScopingTargetPath(resolvedPath, normRoot, denyExisting);
   if (scopingErr) deny(`R2_OUT_OF_LEASE: ${scopingErr}`);
 }
@@ -133,6 +135,11 @@ function evaluateFsRunWrite(
   // `safe.resolvedPath` is a realpath, so every root it is compared against must be a realpath too
   // (same as firewall-post-exec); otherwise a workspace under a symlink (macOS /tmp, /var) reads as R2_ESCAPE.
   const normRoot = resolveRootRealpath(binding.workspaceRoot);
+  // R3-F2：仓外文件的硬链接别名（nlink>1 且 inode 不在基线树）。
+  const alias = checkHardlinkAlias(normRoot, safe.resolvedPath);
+  if (alias) {
+    deny(`R4_HARDLINK_ALIAS(${rawPath} -> ${alias.rel}): target is a hard link (nlink=${alias.nlink}) to a file outside the base tree`);
+  }
   const fw = evaluateWrite(
     { paths: [safe.resolvedPath], tool: 'fs-intent' },
     {

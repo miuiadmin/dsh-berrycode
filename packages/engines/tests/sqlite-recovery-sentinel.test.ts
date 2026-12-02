@@ -34,7 +34,9 @@ function openPair() {
   const a = SqliteStateStore.open(opts);
   stores.push(a);
   a.createRun(runInput());
-  clock = 20_000; // lease expired
+  // V2-R3 S1: a reopened store requires every non-IDLE run to carry a matching transition event.
+  a.runInShortTx((tx) => tx.appendEvent('run-1', 'transition', JSON.stringify({ event: 'start_run', from: 'IDLE', to: 'SCOPING' })));
+  clock = 2_000_000; // lease expired (the transition append above renewed it to 10_000 + 1_800_000)
   return { dbPath, a, opts, setClock: (v: number) => (clock = v) };
 }
 

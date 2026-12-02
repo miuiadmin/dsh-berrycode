@@ -266,7 +266,7 @@ export function splitShellCommands(tokens: readonly ShellToken[]): ShellToken[][
 const FILE_REDIRECT_OPS = new Set(['>', '>>', '>|', '&>', '&>>', '<', '<>']);
 const FD_DUP_OPS = new Set(['>&', '<&']);
 const WRAPPER_CMDS = new Set(['sudo', 'env', 'command', 'nohup', 'time', 'exec', 'builtin', 'nice', 'doas']);
-const DEST_LAST_CMDS = new Set(['cp', 'mv', 'install', 'ln', 'rsync']);
+const DEST_LAST_CMDS = new Set(['cp', 'mv', 'install', 'ln', 'rsync', 'rm', 'chmod', 'chown', 'touch', 'mkdir', 'truncate']);
 const ALL_ARGS_CMDS = new Set(['tee']);
 const FIRST_ARG_CMDS = new Set(['cd', 'pushd']);
 
@@ -324,6 +324,65 @@ export function findUnresolvedPathWord(tokens: readonly ShellToken[]): string | 
 }
 
 const AUTH_CLI_BIN_RE = /^(?:.*\/)?(?:berrycode|berry|bin\.js)$/i;
+
+export interface ShellPathUse {
+  /** Quote-removed, known-variable-expanded word. */
+  readonly text: string;
+  /** Absolute lexical cwd of the simple command that used the word (cd / pushd tracked). */
+  readonly cwd: string;
+  /** True for filesystem write positions: file-redirect targets and cp/mv/install/ln/rsync/tee/dd destinations. */
+  readonly write: boolean;
+  readonly unresolved: boolean;
+}
+
+const OPTION_RE = /^-[^-]?/;
+const SKIP_WORDS = new Set(['', '/', '(', ')']);
+
+/** Lexical absolute join without touching the filesystem (core is zero-I/O). */
+export function lexicalResolve(cwd: string, word: string): string {
+  const base = word.startsWith('/') ? [] : cwd.replace(/\/+$/, '').split('/').filter(Boolean);
+  for (const seg of word.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') base.pop();
+    else base.push(seg);
+  }
+  return `/${base.join('/')}`;
+}
+
+export const MAX_SHELL_PATH_USES = 64;
+
+/**
+ * R3-F1：列出脚本里所有路径位置的词（非选项参数 + 重定向目标）及其有效 cwd，
+ * 并标出写位置。宿主对每个词做 realpath 后再跑 R1 / R2，封堵经预存符号链接写出的绕过。
+ */
+export function shellPathUses(tokens: readonly ShellToken[], baseCwd: string): ShellPathUse[] {
+  const uses: ShellPathUse[] = [];
+  let cwd = lexicalResolve('/', baseCwd.replace(/\\/g, '/'));
+  const push = (t: ShellToken, write: boolean): void => {
+    if (t.kind !== 'word' || SKIP_WORDS.has(t.text) || OPTION_RE.test(t.text)) return;
+    if (uses.length >= MAX_SHELL_PATH_USES) return;
+    uses.push({ text: t.text, cwd, write, unresolved: t.unresolved });
+  };
+  for (const cmd of splitShellCommands(tokens)) {
+    for (let k = 0; k < cmd.length - 1; k += 1) {
+      const t = cmd[k]!;
+      const target = cmd[k + 1]!;
+      if (t.kind === 'op' && target.kind === 'word' && FILE_REDIRECT_OPS.has(t.text)) push(target, true);
+    }
+    const { name, args } = commandWords(cmd);
+    const writes = new Set(pathArgsOf(name, args));
+    for (const a of args) {
+      const isWrite = name === 'dd' ? /^of=/.test(a.text) : writes.has(a) && !FIRST_ARG_CMDS.has(name);
+      if (name === 'dd' && !isWrite) continue;
+      push(a, isWrite);
+    }
+    if (FIRST_ARG_CMDS.has(name)) {
+      const dest = pathArgsOf(name, args)[0];
+      if (dest && !dest.unresolved) cwd = lexicalResolve(cwd, dest.text);
+    }
+  }
+  return uses;
+}
 
 /**
  * True when a simple command invokes the berrycode CLI (berrycode / berry / .../bin.js) with an

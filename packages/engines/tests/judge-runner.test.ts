@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { InPlaceOracleInput, VerificationPort } from '@berrycode/core';
@@ -14,7 +14,9 @@ import {
   collectV8Coverage,
   computeTestClosureHashes,
   parseLcovCoverage,
+  extractFailedTestIds,
   parseMachineReport,
+  MAX_FAILED_TEST_IDS,
   runFlakyProbes,
   runOracleInPlace,
   spawnWithGroupKill,
@@ -1217,4 +1219,125 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
     expect(mixed.skippedCount).toBe(1);
     expect(mixed.summary).toContain('skipped test(s) forbidden');
   }, Math.round(harnessBudget(30_000)));
+});
+
+describe('extractFailedTestIds (V2-R10: name the failing cases per framework)', () => {
+  it('vitest JSON: file::fullName for every failed assertion, suite-level failure named when no assertion failed', () => {
+    const report = JSON.stringify({
+      numPassedTests: 2,
+      numFailedTests: 2,
+      testResults: [
+        {
+          name: '/repo/packages/a/src/x.test.ts',
+          status: 'failed',
+          assertionResults: [
+            { status: 'passed', fullName: 'ok one', title: 'one', ancestorTitles: [] },
+            { status: 'failed', title: 'doubles', ancestorTitles: ['f', 'nested'] },
+            { status: 'failed', fullName: 'f triples', title: 'triples', ancestorTitles: ['f'] },
+          ],
+        },
+        { name: '/repo/b.test.ts', status: 'failed', assertionResults: [] },
+      ],
+    });
+    expect(extractFailedTestIds('vitest-json', report)).toEqual([
+      '/repo/b.test.ts::<suite failed>',
+      '/repo/packages/a/src/x.test.ts::f > nested > doubles',
+      '/repo/packages/a/src/x.test.ts::f triples',
+    ]);
+    expect(extractFailedTestIds('jest-json', report)).toHaveLength(3);
+  });
+
+  it('JUnit XML: classname::name for testcases carrying <failure> or <error>', () => {
+    const xml = `<?xml version="1.0"?>
+<testsuites tests="3" failures="2" errors="1">
+  <testsuite name="pkg.tests" tests="3" failures="2" errors="1" skipped="0">
+    <testcase classname="pkg.tests.TestA" name="test_ok" time="0.01"/>
+    <testcase classname="pkg.tests.TestA" name="test_bad" time="0.01"><failure message="assert">trace</failure></testcase>
+    <testcase classname="pkg.tests.TestB" name="test_err" time="0.01"><error type="E">boom</error></testcase>
+  </testsuite>
+</testsuites>`;
+    expect(extractFailedTestIds('junit-xml', xml)).toEqual([
+      'pkg.tests.TestA::test_bad',
+      'pkg.tests.TestB::test_err',
+    ]);
+  });
+
+  it('Go test -json: Package:Test for every fail event (subtests included); text fallback on --- FAIL lines', () => {
+    const goJson = [
+      '{"Action":"run","Test":"TestOk","Package":"example.com/m"}',
+      '{"Action":"pass","Test":"TestOk","Package":"example.com/m"}',
+      '{"Action":"run","Test":"TestA","Package":"example.com/m"}',
+      '{"Action":"run","Test":"TestA/sub","Package":"example.com/m"}',
+      '{"Action":"fail","Test":"TestA/sub","Package":"example.com/m"}',
+      '{"Action":"fail","Test":"TestA","Package":"example.com/m"}',
+      '{"Action":"fail","Package":"example.com/other"}',
+    ].join('\n');
+    expect(extractFailedTestIds('go-json', goJson)).toEqual(['example.com/m:TestA', 'example.com/m:TestA/sub']);
+    expect(extractFailedTestIds('go-json', '=== RUN TestA\n--- FAIL: TestA (0.00s)\n    x_test.go:9: bad\nFAIL\n')).toEqual(['TestA']);
+  });
+
+  it('cargo json and node TAP: named failed tests / not-ok lines under their top-level file', () => {
+    const cargo = ['{"type":"test","event":"ok","name":"ok_test"}', '{"type":"test","event":"failed","name":"bad_test"}'].join('\n');
+    expect(extractFailedTestIds('cargo-json', cargo)).toEqual(['bad_test']);
+    expect(extractFailedTestIds('cargo-json', 'test ok_test ... ok\ntest bad_test ... FAILED\n')).toEqual(['bad_test']);
+    const caseBlock = (n: number, name: string, ok: boolean): string[] => [
+      `# Subtest: ${name}`,
+      `${ok ? 'ok' : 'not ok'} ${n} - ${name}`,
+      '  ---',
+      '  duration_ms: 0.3',
+      "  type: 'test'",
+      `  location: '/repo/pkg/a.test.mjs:${n}:1'`,
+      '  ...',
+    ];
+    const tap = [
+      'TAP version 13',
+      ...caseBlock(1, 'good', true),
+      ...caseBlock(2, 'bad doubles', false),
+      '# Subtest: /repo/pkg/b.test.mjs',
+      '    # Subtest: nested',
+      '    not ok 1 - nested',
+      "    location: '/repo/pkg/b.test.mjs:7:5'",
+      '    ...',
+      '1..2',
+      '# fail 2',
+      '',
+    ].join('\n');
+    expect(extractFailedTestIds('node-tap', tap)).toEqual(['/repo/pkg/a.test.mjs::bad doubles', '/repo/pkg/b.test.mjs::nested']);
+    expect(extractFailedTestIds('node-tap', 'TAP version 13\nnot ok 1 - flat case\n1..1\n')).toEqual(['flat case']);
+  });
+
+  it('unittest text cannot name cases (undefined); unparseable JSON names none (empty); the list is capped', () => {
+    expect(extractFailedTestIds('unittest-text', 'Ran 3 tests in 0.1s\nFAILED (failures=1)')).toBeUndefined();
+    expect(extractFailedTestIds('vitest-json', '{not json')).toEqual([]);
+    const many = Array.from({ length: 450 }, (_, i) => `{"type":"test","event":"failed","name":"t${String(i).padStart(3, '0')}"}`).join('\n');
+    const ids = extractFailedTestIds('cargo-json', many)!;
+    expect(ids).toHaveLength(MAX_FAILED_TEST_IDS);
+    expect(ids[0]).toBe('t000');
+  });
+
+  it('runOracleInPlace threads the identifiers onto the receipt before the report dir is deleted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'berry-ids-'));
+    try {
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+      writeFileSync(
+        join(dir, 'a.test.mjs'),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('good', () => assert.ok(true));\ntest('bad doubles', () => assert.equal(2 * 2, 5));\n",
+      );
+      const receipt = await runOracleInPlace({
+        repoRoot: dir,
+        oracleId: 'O-1',
+        kind: 'unit',
+        argv: ['node', '--test', 'a.test.mjs'],
+        timeoutTier: 'fast_30s',
+        lockedClosureHashes: {},
+        candidateTreeDigest: '',
+      });
+      expect(receipt.ok).toBe(false);
+      expect(receipt.failedCount).toBe(1);
+      // node --test reports the realpath (macOS /var -> /private/var).
+      expect(receipt.failedTestIds).toEqual([`${realpathSync(dir)}/a.test.mjs::bad doubles`]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

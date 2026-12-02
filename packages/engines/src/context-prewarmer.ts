@@ -5,6 +5,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  PREWARM_PACK_MAX_BYTES,
   capsuleBytes,
   normalizePosixPath,
   sha256Hex,
@@ -19,7 +20,8 @@ import { computeImportDistances } from './import-graph.js';
 import type { SqliteStateStore } from './sqlite-store.js';
 
 export const REUSE_CATALOG_MAX_BYTES = 1200;
-export const PREWARM_PACK_MAX_BYTES = 2200;
+/** V2-R11: re-export of the single-source cap in @berrycode/core. */
+export { PREWARM_PACK_MAX_BYTES };
 
 export interface ContextPrewarmerOptions {
   readonly store: SqliteStateStore;

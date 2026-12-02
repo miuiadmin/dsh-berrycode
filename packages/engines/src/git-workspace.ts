@@ -43,6 +43,13 @@ import {
   type HeavyWalkResult,
 } from './heavy-dir-walk.js';
 import { boundedSet, isPidAlive } from './internal.js';
+import {
+  describeEscapingSymlinks,
+  isHardlinkOutsideInodes,
+  listTrackedInodes,
+  safeRealpathBounded,
+  scanEscapingSymlinks,
+} from './symlink-escape.js';
 
 export {
   execHardenedGit,
@@ -153,6 +160,17 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     return verifyGitControlPlane(repoRoot);
   }
 
+  /** R3-F1：仓内 realpath 出仓 / 进控制平面的符号链接（宿主在 shell / 后台写者派发前调用，非空即失败关闭）。 */
+  async listEscapingSymlinks(repoRoot: string): Promise<readonly string[]> {
+    const scan = await scanEscapingSymlinks(repoRoot, this.#realDshHome(), this.heavyBudget);
+    if (scan.incomplete) throw new Error(describeEscapingSymlinks(scan));
+    return [...scan.escaping, ...scan.controlPlane];
+  }
+
+  #realDshHome(): string {
+    return safeRealpathBounded(this.dshHome) ?? this.dshHome;
+  }
+
   private snapFile(realRoot: string, rel: string, useCache: boolean, hashContent = true): FileSnap {
     const fullPath = path.join(realRoot, rel);
     let st: fs.Stats;
@@ -246,6 +264,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       }
     }
     const mirrorId = randomUUID();
+    const symlinkScan = await scanEscapingSymlinks(realRoot, this.#realDshHome(), this.heavyBudget);
+    const trackedInodes = await listTrackedInodes(realRoot, this.heavyBudget);
     boundedSet(this.heavyWalks, mirrorId, walkHeavyDirs(realRoot, preInfo.heavyDirs.keys(), this.heavyBudget), MAX_STORED_MIRRORS);
     const headInfo = inspectGitHead(realRoot);
     scheduleHeadBlobSeed(realRoot, headInfo.ok ? headInfo.headOid : null);
@@ -263,6 +283,8 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         ignoredTruncated,
         heavyDirs: preInfo.heavyDirs,
         markers: headInfo.ok ? markerBaseline(headInfo.gitDir) : new Map(),
+        escapingSymlinks: new Set([...symlinkScan.escaping, ...symlinkScan.controlPlane]),
+        baseInodes: trackedInodes.inodes,
       },
       MAX_STORED_MIRRORS,
     );
@@ -450,6 +472,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     protectedArr: readonly string[],
     protectedInodes: ReadonlyMap<string, string>,
     hardlinks: { readonly path: string; readonly nlink: number }[],
+    mirror: SnapshotMirror,
     unauthorized: Set<string>,
     details: string[],
   ): void {
@@ -477,6 +500,13 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         hardlinks.push({ path: safe.resolvedPath, nlink: st.nlink });
         unauthorized.add(rel);
         details.push(`R4_HARDLINK_ALIAS(${rel} -> ${aliasTarget})`);
+        return;
+      }
+      // R3-F2：nlink>1 且 inode 不在派发前的已跟踪树中 = 指向仓外（或非基线）文件的硬链接别名，回滚。
+      if (isHardlinkOutsideInodes(st, mirror.baseInodes)) {
+        hardlinks.push({ path: safe.resolvedPath, nlink: st.nlink });
+        unauthorized.add(rel);
+        details.push(`R4_HARDLINK_ALIAS(${rel} -> inode outside base tree, nlink=${st.nlink})`);
         return;
       }
     } catch {
@@ -525,6 +555,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         protectedArr,
         protectedInodes,
         hardlinks,
+        mirror,
         unauthorized,
         details,
       );
@@ -657,6 +688,9 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     }
     const heavyFail = this.#checkHeavyWalk(realRoot, input.snapshot.mirrorId, mirror, listed, changed, protectedSet);
     if (heavyFail) return heavyFail;
+    // R3-F1：派发期间新出现的出仓 / 进控制平面符号链接并入 changed（经 resolveSafePath 判 R2_ESCAPE 后回滚）。
+    const linkFail = await this.#collectNewEscapingSymlinks(realRoot, mirror, changed);
+    if (linkFail) return linkFail;
     const { unauthorized, details } = this.#findUnauthorizedChanges(
       realRoot,
       input,
@@ -683,6 +717,30 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       violationCode: 'FIREWALL_BLOCKED',
       detail: detailParts.join('; '),
     };
+  }
+
+  /** R3-F1：派发后重新扫描逃逸符号链接；扫描不完整即失败关闭，新出现的链接加入 changed 走 R2_ESCAPE 回滚。 */
+  async #collectNewEscapingSymlinks(
+    realRoot: string,
+    mirror: SnapshotMirror,
+    changed: Set<string>,
+  ): Promise<PostDispatchReconcileResult | null> {
+    const scan = await scanEscapingSymlinks(realRoot, this.#realDshHome(), this.heavyBudget);
+    if (scan.incomplete) {
+      return {
+        ok: false,
+        changedPaths: [...changed].sort(),
+        rolledBackPaths: [],
+        controlPlaneTampered: false,
+        violationCode: 'FIREWALL_BLOCKED',
+        detail: `R2_SYMLINK_ESCAPE: ${describeEscapingSymlinks(scan)}`,
+      };
+    }
+    const before = mirror.escapingSymlinks ?? new Set<string>();
+    for (const rel of [...scan.escaping, ...scan.controlPlane]) {
+      if (!before.has(rel)) changed.add(rel);
+    }
+    return null;
   }
 
   snapshotCrashAndRecover(repoRoot: string, runId: string): Promise<GitRecoveryPlan> {

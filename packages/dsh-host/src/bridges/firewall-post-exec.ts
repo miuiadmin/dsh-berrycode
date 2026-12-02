@@ -64,10 +64,18 @@ import {
   extractResultText,
   joinRaw,
   listBaseCommitFiles,
+  checkHardlinkAlias,
+  closureCoveredPaths,
+  findLockedBaselineDrift,
+  foldPath,
+  isCaseInsensitiveFs,
+  loadClaimLockedBaseline,
+  normalizeC5Detail,
   resolveRootRealpath,
   snapArgs,
   toCanonicalBaseRelPath,
 } from './firewall-helpers.js';
+import { checkShellResolvedPaths } from './firewall-shell-paths.js';
 
 export { listBaseCommitFiles, toCanonicalBaseRelPath };
 
@@ -182,6 +190,10 @@ interface ActiveRunPolicy {
   readonly stateBlockReason?: string;
   readonly tampered?: string;
   readonly noLease?: boolean;
+  /** R3：SCOPING 下基线提交清单不可得（git ls-tree 失败 / 无 base sha）——现有文件无法判定，失败关闭。 */
+  readonly scopingBaseUnavailable?: boolean;
+  /** R3-F4：Run 关闭后的最终对账（IDLE 也执行，任何变更都按 deny-all 判定）。 */
+  readonly finalReconcile?: boolean;
 }
 
 type MakeBlockFn = (
@@ -252,6 +264,12 @@ export function execTokenKey(exec: { readonly callId?: string; readonly token?: 
 }
 
 const execIdStr = (exec: DshToolExecution): string => execTokenKey(exec) ?? `anon:${(symbolTokenSeq += 1)}`;
+
+/** R3-C2：C5 键里的「参数形状」= 参数键集合（不含值），同工具同形状同归一化报错才算同一键。 */
+const argsShapeOf = (exec: DshToolExecution): string =>
+  Object.keys(exec.arguments ?? {})
+    .sort()
+    .join(',');
 
 const decisionFromExt = (
   extId: string,
@@ -350,15 +368,20 @@ export function recordFirewallBlock(
   runId: string,
   detail: string,
   tokenKey?: string,
+  tool = '',
+  argsShape?: string,
 ): string | null {
   const cur = state.c5Tracks.get(runId) ?? createC5TrackState();
-  const key = sha256Hex(detail.slice(0, 120)).slice(0, 16);
+  const key = sha256Hex(normalizeC5Detail(detail, tool, argsShape ?? '')).slice(0, 16);
   const res = recordC5FirewallBlock(cur, key, tokenKey);
   state.c5Tracks.set(runId, res.next);
   if (!res.tripped) return null;
-  const msg = `Paused after ${res.totalCount} consecutive firewall blocks (same=${res.sameCount}, total=${res.totalCount}; last: ${detail})`;
+  const why = res.budgetExhausted
+    ? `run block budget exhausted (${res.next.totalBlocks} blocks, no FSM progress)`
+    : `${res.totalCount} consecutive firewall blocks (same=${res.sameCount}, total=${res.totalCount})`;
+  const msg = `Paused after ${why}; last: ${detail}`;
   return pauseRunWithReason(state, store, runId, 'C5_DEADLOCK', msg)
-    ? `[C5_DEADLOCK] Run ${runId} paused after ${res.totalCount} consecutive firewall blocks. Stop retrying blocked actions and wait for human /berry status, /berry amend, or /berry resume.`
+    ? `[C5_DEADLOCK] Run ${runId} paused after ${why}. Stop retrying blocked actions and wait for human /berry status, /berry amend, or /berry resume.`
     : null;
 }
 
@@ -376,6 +399,8 @@ function buildStoredRunPolicy(
   binding: Pick<SessionRunBinding, 'runId' | 'workspaceRoot'>,
   store: SqliteStateStore,
   ov: LockedPathsOverride | undefined,
+  allowIdle = false,
+  checkBaselineDrift = true,
 ): ActiveRunPolicy | null {
   const snap = store.runInShortTx((tx) => ({
     run: tx.getRun(binding.runId),
@@ -383,7 +408,7 @@ function buildStoredRunPolicy(
     units: tx.listUnits(binding.runId),
     oracles: tx.listOracles(binding.runId),
   }));
-  if (!snap.run || snap.run.state === 'IDLE') return null;
+  if (!snap.run || (snap.run.state === 'IDLE' && !allowIdle)) return null;
 
   const forbiddenGlobs = snap.requirements
     .filter((r) => r.status === 'active')
@@ -416,6 +441,16 @@ function buildStoredRunPolicy(
     ...locks.lockedTestPaths,
     ...locks.lockedClosurePaths,
   ]);
+  // R3-F3：claim_unit 持久化的锁定文件 sha256 基线；在两次派发之间（分离守护进程 / 人工）被改即控制面篡改，失败关闭。
+  const claimBaseline = loadClaimLockedBaseline(store, binding.runId);
+  // berry_step / berry_plan 自带 submit 时的闭包哈希与 W103 TOCTOU 验证（可恢复），宿主工具不在写前判定里以 CONTROL_PLANE_TAMPERED 抢占。
+  const covered = closureCoveredPaths(store.getOracleMetaMap(binding.runId));
+  const drifted = claimBaseline && checkBaselineDrift ? findLockedBaselineDrift(binding.workspaceRoot, claimBaseline, covered) : [];
+  if (drifted.length > 0) {
+    const msg = `locked file${drifted.length > 1 ? 's' : ''} changed outside a wrapped dispatch since claim_unit: ${drifted.slice(0, 5).join(', ')}`;
+    pauseRunTampered(deps.state, store, binding.runId, msg);
+    return tamperedPolicy(binding, store, msg);
+  }
   return {
     runId: binding.runId,
     workspaceRoot: binding.workspaceRoot,
@@ -429,8 +464,30 @@ function buildStoredRunPolicy(
     scopingNewTestsOnly: stPol.scopingNewTestsOnly,
     denyExistingPaths: denyExisting,
     draftTestPaths: locks.draftTestPaths,
+    ...(stPol.scopingNewTestsOnly && baseFiles === null ? { scopingBaseUnavailable: true } : {}),
     ...(stPol.reason ? { stateBlockReason: stPol.reason } : {}),
     ...(stPol.mode === 'executing_no_lease' ? { noLease: true } : {}),
+  };
+}
+
+function tamperedPolicy(
+  binding: Pick<SessionRunBinding, 'runId' | 'workspaceRoot'>,
+  store: SqliteStateStore,
+  msg: string,
+): ActiveRunPolicy {
+  return {
+    runId: binding.runId,
+    workspaceRoot: binding.workspaceRoot,
+    store,
+    forbiddenGlobs: [],
+    allowedWriteGlobs: [],
+    lockedTestPaths: [],
+    lockedClosurePaths: [],
+    denyAllWrites: true,
+    denyBackgroundWriters: true,
+    scopingNewTestsOnly: false,
+    denyExistingPaths: new Set(),
+    tampered: msg,
   };
 }
 
@@ -458,7 +515,7 @@ function loadActiveRunPolicy(
     };
   }
   try {
-    return buildStoredRunPolicy(deps, binding, store, ov);
+    return buildStoredRunPolicy(deps, binding, store, ov, false, !HOST_INTERNAL_TOOLS.has(exec.name));
   } catch (err) {
     const isTamper =
       err instanceof ControlPlaneTamperedError ||
@@ -466,20 +523,7 @@ function loadActiveRunPolicy(
     if (isTamper) {
       const msg = err instanceof Error ? err.message : String(err);
       pauseRunTampered(deps.state, store, binding.runId, msg);
-      return {
-        runId: binding.runId,
-        workspaceRoot: binding.workspaceRoot,
-        store,
-        forbiddenGlobs: [],
-        allowedWriteGlobs: [],
-        lockedTestPaths: [],
-        lockedClosurePaths: [],
-        denyAllWrites: true,
-        denyBackgroundWriters: true,
-        scopingNewTestsOnly: false,
-        denyExistingPaths: new Set(),
-        tampered: msg,
-      };
+      return tamperedPolicy(binding, store, msg);
     }
     throw err;
   }
@@ -575,6 +619,21 @@ function checkShellExecution(
       violationCode: r1,
     });
   }
+  // R3-F1：每个路径位置的词与写目标 realpath（逐段 lstat）后再判 R1 / R2——预存符号链接不再能把写入落到仓外或控制平面。
+  const resolvedHit = checkShellResolvedPaths({
+    script: argv.join(' '),
+    cwd: shellCwd,
+    realRepoRoot,
+    dshHome,
+    homeDir,
+    activeRun: activePolicy !== null,
+  });
+  if (resolvedHit) {
+    return mkBlock(`${resolvedHit.code}: ${resolvedHit.detail}`, 'FIREWALL_BLOCKED', {
+      tool: exec.name,
+      violationCode: resolvedHit.code,
+    });
+  }
   const sh = evaluateShell(
     {
       argv,
@@ -648,6 +707,13 @@ function checkLeaseAndScopingRules(
       },
     );
   }
+  if (c.activePolicy?.scopingBaseUnavailable && isMutatingUserTool && WRITE_TOOLS.has(c.exec.name)) {
+    return c.mkBlock(
+      'R2_OUT_OF_LEASE: SCOPING base-commit file listing unavailable; cannot prove the target is a new test file (fail closed)',
+      'FIREWALL_BLOCKED',
+      { tool: c.exec.name, policy: 'R2_OUT_OF_LEASE', violations: [{ code: 'R2_OUT_OF_LEASE', path: resolvedTarget, detail: 'base listing unavailable' }] },
+    );
+  }
   if (c.activePolicy?.scopingNewTestsOnly && isMutatingUserTool && WRITE_TOOLS.has(c.exec.name)) {
     const scopingErr = validateScopingTargetPath(
       resolvedTarget,
@@ -674,6 +740,38 @@ function checkLeaseAndScopingRules(
   return undefined;
 }
 
+/**
+ * R3-F5：大小写不敏感文件系统（APFS / NTFS）上，锁定 / 禁区 / 允许域比较用 NFC + 大小写折叠形态再跑一遍，
+ * 只采纳 R4_LOCKED_TEST / R2_NON_GOAL / R2_OUT_OF_LEASE（R1 已各自小写比较；R2_ESCAPE 两侧同步折叠无增量）。
+ */
+function foldedLockViolations(resolvedTarget: string, c: PathCheckContext): FirewallDecision['violations'] {
+  if (!c.activePolicy) return [];
+  const fw = evaluateWrite(
+    { paths: [foldPath(resolvedTarget)], tool: c.exec.name },
+    {
+      repoRoot: foldPath(c.realRepoRoot),
+      dshHome: foldPath(c.realDshHome),
+      homeDir: foldPath(c.realHomeDir),
+      lockedTestPaths: c.activePolicy.lockedTestPaths.map(foldPath),
+      lockedClosurePaths: c.activePolicy.lockedClosurePaths.map(foldPath),
+      forbiddenGlobs: c.activePolicy.forbiddenGlobs.map(foldPath),
+      ...(c.activePolicy.allowedWriteGlobs.length > 0 ? { allowedWriteGlobs: c.activePolicy.allowedWriteGlobs.map(foldPath) } : {}),
+    },
+  );
+  return fw.violations.filter((v) => v.code === 'R4_LOCKED_TEST' || v.code === 'R2_NON_GOAL');
+}
+
+/** R3-F2：仓外文件的硬链接别名（经 bash `ln` 进仓再用 write 改写）。 */
+function hardlinkAliasDecision(raw: string, resolvedTarget: string, c: PathCheckContext): DshToolGuardDecision {
+  const alias = checkHardlinkAlias(c.realRepoRoot, resolvedTarget);
+  if (!alias) return undefined;
+  return c.mkBlock(
+    `R4_HARDLINK_ALIAS(${raw} -> ${alias.rel}): target is a hard link (nlink=${alias.nlink}) to a file outside the base tree`,
+    'FIREWALL_BLOCKED',
+    { tool: c.exec.name, violations: [{ code: 'R4_HARDLINK', path: resolvedTarget, detail: 'hard-link alias outside base tree' }] },
+  );
+}
+
 function evaluateSingleTargetPath(
   raw: string,
   c: PathCheckContext,
@@ -692,6 +790,8 @@ function evaluateSingleTargetPath(
 
   const parentDecision = checkReadOnlyParentR1(raw, resolvedTarget, c);
   if (parentDecision) return { resolvedTarget, decision: parentDecision };
+  const aliasDecision = c.isReadOnly ? undefined : hardlinkAliasDecision(raw, resolvedTarget, c);
+  if (aliasDecision) return { resolvedTarget, decision: aliasDecision };
 
   const fw = evaluateWrite(
     { paths: [resolvedTarget], tool: c.exec.name },
@@ -708,23 +808,23 @@ function evaluateSingleTargetPath(
       ...(c.activePolicy?.denyAllWrites && !c.isReadOnly ? { denyAllWrites: true } : {}),
     },
   );
-  const relevant = !c.needsBoundaryCheck
-    ? fw.violations.filter((v) => R1_CODES.has(v.code))
-    : fw.violations;
-  if (relevant.length > 0) {
-    const details = relevant.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; ');
-    const guide = relevant.some((v) => DRIFT_CODES.has(v.code))
-      ? scopeGuidance(c.activePolicy)
-      : '';
-    return {
-      resolvedTarget,
-      decision: c.mkBlock(`${details}${guide}`, 'FIREWALL_BLOCKED', {
-        tool: c.exec.name,
-        violations: relevant,
-      }),
-    };
-  }
+  const violations = writeViolationsFor(fw, resolvedTarget, c);
+  const violationDecision = violations.length > 0 ? writeViolationDecision(violations, c) : undefined;
+  if (violationDecision) return { resolvedTarget, decision: violationDecision };
   return { resolvedTarget, decision: checkLeaseAndScopingRules(raw, resolvedTarget, safe, c) };
+}
+
+/** 与本次写相关的违规：无边界检查时只看 R1；否则全部，并在大小写不敏感文件系统上并入折叠比较命中。 */
+function writeViolationsFor(fw: FirewallDecision, resolvedTarget: string, c: PathCheckContext): FirewallDecision['violations'] {
+  const relevant = c.needsBoundaryCheck ? fw.violations : fw.violations.filter((v) => R1_CODES.has(v.code));
+  const folded = relevant.length === 0 && isCaseInsensitiveFs(c.realRepoRoot) ? foldedLockViolations(resolvedTarget, c) : [];
+  return [...relevant, ...folded];
+}
+
+function writeViolationDecision(all: FirewallDecision['violations'], c: PathCheckContext): DshToolGuardDecision {
+  const details = all.map((v) => `${v.code}(${v.path}): ${v.detail}`).join('; ');
+  const guide = all.some((v) => DRIFT_CODES.has(v.code)) ? scopeGuidance(c.activePolicy) : '';
+  return c.mkBlock(`${details}${guide}`, 'FIREWALL_BLOCKED', { tool: c.exec.name, violations: all });
 }
 
 function firstNonEmptyStr(values: readonly (string | undefined)[]): string | undefined {
@@ -920,6 +1020,24 @@ export function evaluateToolGuard(
   return undefined;
 }
 
+/** 同一 token 的 guard 同步预判结果可复用：Run / 工具 / 解析路径 / 参数对象与快照全同才命中。 */
+function isGuardCacheHit(
+  cached: GuardEvalCacheEntry | undefined,
+  runId: string,
+  exec: DshToolExecution,
+  resolvedPaths: readonly string[],
+  argsSnap: string | null,
+): boolean {
+  if (!cached || argsSnap === null) return false;
+  return (
+    cached.runId === runId &&
+    cached.tool === exec.name &&
+    cached.pathsKey === resolvedPaths.join('\0') &&
+    cached.args === exec.arguments &&
+    cached.argsSnap === argsSnap
+  );
+}
+
 export async function evaluateToolPreExecute(
   exec: DshToolExecution,
   deps: FirewallBridgeDeps,
@@ -931,19 +1049,14 @@ export async function evaluateToolPreExecute(
   const { decision, activePolicy, resolvedPaths } = evaluateCoreSync(exec, deps);
   if (decision) return { kind: 'deny', ...decision };
   if (!activePolicy || READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return undefined;
+  const linkGate = await checkEscapingSymlinksForWriter(deps, activePolicy, exec);
+  if (linkGate) return { kind: 'deny', ...linkGate };
 
   const strict = isRealDshExec(exec);
   const intent = buildWriteIntent(exec, resolvedPaths);
   const argsSnap = cached ? snapArgs(exec.arguments) : null;
-  const cacheHit =
-    cached &&
-    argsSnap !== null &&
-    cached.runId === activePolicy.runId &&
-    cached.tool === exec.name &&
-    cached.pathsKey === resolvedPaths.join('\0') &&
-    cached.args === exec.arguments &&
-    cached.argsSnap === argsSnap;
-  const prior = cacheHit ? cached.results : undefined;
+  const cacheHit = cached ? isGuardCacheHit(cached, activePolicy.runId, exec, resolvedPaths, argsSnap) : false;
+  const prior = cacheHit && cached ? cached.results : undefined;
 
   for (const guard of deps.service?.getGuards() ?? []) {
     const pending = prior?.has(guard) ? prior.get(guard)! : guard.evaluate(intent);
@@ -988,6 +1101,8 @@ function handleFailedReconcile(
     policy.runId,
     baseErr,
     execIdStr(exec),
+    exec.name,
+    argsShapeOf(exec),
   );
   return c5 ? `${c5} (${baseErr})` : baseErr;
 }
@@ -1018,7 +1133,7 @@ function recordNoProgressResult(
 
 /** State write-lock flags for post-dispatch reconcile: deny-all, or the SCOPING new-test-file allowlist. */
 function stateLockReconcileFlags(policy: ActiveRunPolicy): Partial<PostDispatchReconcileInput> {
-  if (policy.denyAllWrites) return { denyAllWrites: true };
+  if (policy.denyAllWrites || policy.finalReconcile) return { denyAllWrites: true };
   if (!policy.scopingNewTestsOnly) return {};
   const existing = policy.denyExistingPaths.size > 0 ? { denyExistingPaths: [...policy.denyExistingPaths] } : {};
   return { ...existing, scopingNewTestsOnly: true };
@@ -1107,6 +1222,8 @@ export async function wrapToolExecution(
       isRealDshExec(exec),
     );
   }
+  const linkGate = await checkEscapingSymlinksForWriter(deps, policy, exec);
+  if (linkGate) return makeToolFailure(linkGate.reason ?? 'R2_ESCAPE', 'FIREWALL_BLOCKED', isRealDshExec(exec));
   const snapshots = deps.dispatchedSnapshots ?? new Map<string | symbol, PreDispatchSnapshot>();
   const allLockedPaths = [...new Set([...policy.lockedTestPaths, ...policy.lockedClosurePaths])];
   const preSnap = await deps.gitEngine.capturePreDispatchSnapshot(
@@ -1164,6 +1281,43 @@ export async function wrapToolExecution(
   );
 }
 
+/** 宿主侧可选端口：GitWorkspaceEngine.listEscapingSymlinks；其它实现（测试替身）未提供则由对账侧兜底。 */
+interface EscapingSymlinkPort {
+  listEscapingSymlinks?(repoRoot: string): Promise<readonly string[]>;
+}
+
+const isShellOrBackgroundWriter = (exec: DshToolExecution): boolean =>
+  SHELL_TOOLS.test(exec.name) || (exec.arguments?.run_in_background === true && !isReadOnlyToolName(exec.name));
+
+/**
+ * R3-F1：仓内存在 realpath 出仓 / 进控制平面的符号链接（预存，如克隆带来的 mode 120000）时，
+ * shell 与后台写者失败关闭——词法判定看不见它们经链接落盘的写入，对账也看不到（链接与仓外路径都不在变更集）。
+ */
+async function checkEscapingSymlinksForWriter(
+  deps: FirewallBridgeDeps,
+  policy: ActiveRunPolicy,
+  exec: DshToolExecution,
+): Promise<DshToolGuardDecision | undefined> {
+  if (!isShellOrBackgroundWriter(exec)) return undefined;
+  const engine = deps.gitEngine as EscapingSymlinkPort;
+  if (typeof engine.listEscapingSymlinks !== 'function') return undefined;
+  let links: readonly string[];
+  let scanErr = '';
+  try {
+    links = await engine.listEscapingSymlinks(policy.workspaceRoot);
+  } catch (err) {
+    links = [];
+    scanErr = err instanceof Error ? err.message : String(err);
+  }
+  if (links.length === 0 && !scanErr) return undefined;
+  const detail = scanErr
+    ? `R2_SYMLINK_ESCAPE: ${scanErr}`
+    : `R2_SYMLINK_ESCAPE: workspace contains symlinks resolving outside the repo or into the control plane ` +
+      `(${links.slice(0, 5).join(', ')}${links.length > 5 ? `, +${links.length - 5} more` : ''}); ` +
+      'shell/background writers are blocked until they are removed';
+  return block(detail, 'FIREWALL_BLOCKED', { tool: exec.name, violationCode: 'R2_ESCAPE' });
+}
+
 function loadSettlePolicy(
   deps: FirewallBridgeDeps,
   entry: { readonly runId: string; readonly workspaceRoot: string },
@@ -1171,7 +1325,11 @@ function loadSettlePolicy(
   const store = deps.state.stores.get(entry.workspaceRoot);
   if (!store) return null;
   try {
-    return buildStoredRunPolicy(deps, entry, store, deps.getLockedPaths?.(entry.runId));
+    // R3-F4：Run 已 IDLE 也要做最终对账——分离守护进程在 settle 之后落盘的改动不能成为下一次 Run 的基线。
+    const policy = buildStoredRunPolicy(deps, entry, store, deps.getLockedPaths?.(entry.runId), true, false);
+    if (!policy) return null;
+    if (policy.tampered) return policy;
+    return { ...policy, denyAllWrites: true, finalReconcile: true };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     pauseRunTampered(deps.state, store, entry.runId, msg);
@@ -1185,7 +1343,7 @@ async function settleOneBackgroundJob(deps: FirewallBridgeDeps, key: string): Pr
   deps.state.bgJobSnapshots.delete(key);
   const policy = loadSettlePolicy(deps, entry);
   if (!policy) return;
-  const locked = [...new Set([...policy.lockedTestPaths, ...policy.lockedClosurePaths])];
+  const locked = [...new Set([...policy.lockedTestPaths, ...policy.lockedClosurePaths, ...entry.snapshot.protectedPaths])];
   const exec: DshToolExecution = { token: key, callId: key, name: 'job/settled', arguments: {} };
   await reconcileDispatchedTool(exec, policy, entry.snapshot, locked, false, deps);
 }
@@ -1242,7 +1400,14 @@ export function attachFirewallPostExecBridge(
     consecutiveBlocks,
     ptyScanned,
   };
+  const offReleaser = deps.state.registerRunReleaser(async (rid, keys) => {
+    // F4：Run 释放前用与 job/settled 相同的完整策略对账其快照；仍残留快照或写者 = 无法对账（→ CONTROL_PLANE_TAMPERED）。
+    await settleBackgroundJobs(wiredDeps, keys);
+    const leftovers = [...wiredDeps.state.bgJobSnapshots.values()].some((v) => v.runId === rid);
+    return !leftovers && (wiredDeps.state.activeBackgroundWriters.get(rid)?.size ?? 0) === 0;
+  });
   const disposers: DshDisposable[] = [
+    offReleaser,
     deps.state.onRunCleared((rid) => {
       consecutiveBlocks.delete(rid);
       ptyScanned.delete(rid);
@@ -1268,6 +1433,8 @@ export function attachFirewallPostExecBridge(
             binding.runId,
             pre.reason,
             execIdStr(exec),
+            exec.name,
+            argsShapeOf(exec),
           );
           return c5 ? { kind: 'deny', reason: `${c5} (${pre.reason})`, info: pre.info } : pre;
         }

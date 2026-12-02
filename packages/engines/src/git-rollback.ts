@@ -44,6 +44,10 @@ export interface SnapshotMirror {
   readonly markers: ReadonlyMap<string, string>;
   /** P1-6：被 HEAVY_IGNORED_DIRS 剪枝的目录仅存 (dev,ino,mtime,ctime) 指纹——增删/改名会 bump 目录 mtime，无需下钻。 */
   readonly heavyDirs: ReadonlyMap<string, string>;
+  /** R3-F1：派发前已存在且 realpath 出仓 / 进控制平面的符号链接（仓内相对路径）。 */
+  readonly escapingSymlinks?: ReadonlySet<string>;
+  /** R3-F2：派发前已跟踪文件的 `dev:ino` 集合；nlink>1 且不在其中 = 仓外硬链接别名。 */
+  readonly baseInodes?: ReadonlySet<string>;
 }
 
 export interface RollbackResult {

@@ -167,6 +167,12 @@ export interface OracleExecutionReceipt {
   readonly coveredPaths: readonly string[];
   readonly v8DiffCoverage: number | null;
   readonly summary: string;
+  /**
+   * Failing test identifiers (file::name), sorted, de-duplicated, capped. `undefined` = the framework's report cannot
+   * name cases (e.g. unittest text); an empty array with `failedCount > 0` means the report failed to name them.
+   * Used by V2-R10 baseline attribution so equal counts with different failing cases do not share a signature.
+   */
+  readonly failedTestIds?: readonly string[];
   readonly fileCoverage?: Readonly<Record<string, FileCoverageEntry>>;
   readonly coverageDegradedReason?: string;
   readonly baselineMatched?: boolean;

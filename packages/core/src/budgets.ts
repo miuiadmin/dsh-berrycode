@@ -1,0 +1,16 @@
+/**
+ * V2-R11 单一来源的字节预算常量（Layer 0，零依赖）。全部按 UTF-8 字节计。
+ * 任何 Layer 1/2 模块只能从这里导入，禁止再写裸数字（`evals/r3-cli-and-source.test.ts` 静态守卫）。
+ */
+
+/** 召回 / 预热 / 恢复简报共用的小包上限：1,536 B。 */
+export const RECALL_PREWARM_MAX_BYTES = 1536;
+
+/** `claim_unit` 预热文本（含 `Co-change: ` 前缀与分隔符）的最终上限。 */
+export const CLAIM_UNIT_PREWARM_MAX_BYTES = RECALL_PREWARM_MAX_BYTES;
+
+/** 崩溃恢复简报（脱敏后）的最终上限。 */
+export const RECOVERY_BRIEFING_MAX_BYTES = RECALL_PREWARM_MAX_BYTES;
+
+/** Fresh Subagent 完整预热包（四通道）的上限：2,200 B。 */
+export const PREWARM_PACK_MAX_BYTES = 2200;

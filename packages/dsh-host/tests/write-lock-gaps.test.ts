@@ -496,7 +496,12 @@ describe('Gap 9 — missing coverage', () => {
 
   it('PAUSED denial persists after the store is reopened (pause_reason from SQLite)', async () => {
     const env = setupActiveRun();
-    env.store.updateRunFields(env.runId, { state: 'PAUSED', pauseReason: 'C5_DEADLOCK' });
+    // V2-R3 S1: a reopened store requires runs.state/pause_reason to match the last transition event.
+    env.store.runInShortTx((tx) => {
+      tx.updateRunState(env.runId, 'PAUSED', null);
+      tx.appendEvent(env.runId, 'transition', JSON.stringify({ event: 'pause_or_stop', from: 'EXECUTING', to: 'PAUSED', reason: 'C5_DEADLOCK', pauseReason: 'C5_DEADLOCK' }));
+      env.store.updateRunFields(env.runId, { pauseReason: 'C5_DEADLOCK' });
+    });
     env.store.close();
     env.state.stores.delete(env.repoRoot);
     const state2 = new BerrycodeRuntimeState();

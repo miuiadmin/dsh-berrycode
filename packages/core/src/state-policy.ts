@@ -271,10 +271,12 @@ export function checkV2ShellRestrictions(rawScriptOrCmd: string, activeRun = fal
   return { ok: true };
 }
 
-/** Dual-track C5_DEADLOCK reducer (V2-R07 / P-17). */
-export const C5_FIREWALL_WINDOW = 12;
+/** Dual-track C5_DEADLOCK reducer (V2-R07 / P-17). R3-C1/C2：同键 6、窗口内总数 24、全程块预算 40（成功写入不重置）。 */
+export const C5_FIREWALL_WINDOW = 24;
 export const C5_SAME_VIOLATION_LIMIT = 6;
-export const C5_TOTAL_VIOLATION_LIMIT = 6;
+export const C5_TOTAL_VIOLATION_LIMIT = 24;
+/** 整个 Run 内的防火墙拦截总预算；正向写入重置窗口但不重置它（探索式 TDD 不会因交替放行而无限撞墙）。 */
+export const C5_RUN_BLOCK_BUDGET = 40;
 export const C5_NO_PROGRESS_WARN_LIMIT = 3;
 export const C5_NO_PROGRESS_TRIP_LIMIT = 4;
 
@@ -295,31 +297,44 @@ export interface C5TrackState {
   readonly firewallWindow: readonly C5FirewallEntry[];
   readonly lastEpoch: number;
   readonly noProgressCounts: Readonly<Record<string, number>>;
+  /** R3-C2：Run 累计拦截数（成功写入不重置；仅正向 FSM 事件 / resume 重置）。缺省视为 0（兼容旧状态）。 */
+  readonly totalBlocks?: number;
 }
 
 export function createC5TrackState(epoch = 0): C5TrackState {
-  return { firewallWindow: [], lastEpoch: epoch, noProgressCounts: {} };
+  return { firewallWindow: [], lastEpoch: epoch, noProgressCounts: {}, totalBlocks: 0 };
+}
+
+export interface C5FirewallBlockOutcome {
+  readonly next: C5TrackState;
+  readonly tripped: boolean;
+  readonly sameCount: number;
+  readonly totalCount: number;
+  readonly budgetExhausted: boolean;
 }
 
 export function recordC5FirewallBlock(
   state: C5TrackState,
   violationKey: string,
   tokenKey?: string,
-): { readonly next: C5TrackState; readonly tripped: boolean; readonly sameCount: number; readonly totalCount: number } {
+): C5FirewallBlockOutcome {
   if (tokenKey && state.firewallWindow.some((entry) => entry.tokenKey === tokenKey)) {
     const sameCount = state.firewallWindow.filter((e) => e.key === violationKey).length;
-    return { next: state, tripped: false, sameCount, totalCount: state.firewallWindow.length };
+    return { next: state, tripped: false, sameCount, totalCount: state.firewallWindow.length, budgetExhausted: false };
   }
   const entry: C5FirewallEntry = tokenKey ? { key: violationKey, tokenKey } : { key: violationKey };
   const window = [...state.firewallWindow, entry].slice(-C5_FIREWALL_WINDOW);
   const sameCount = window.filter((e) => e.key === violationKey).length;
   const totalCount = window.length;
-  const tripped = sameCount >= C5_SAME_VIOLATION_LIMIT || totalCount >= C5_TOTAL_VIOLATION_LIMIT;
+  const totalBlocks = (state.totalBlocks ?? 0) + 1;
+  const budgetExhausted = totalBlocks >= C5_RUN_BLOCK_BUDGET;
+  const tripped = sameCount >= C5_SAME_VIOLATION_LIMIT || totalCount >= C5_TOTAL_VIOLATION_LIMIT || budgetExhausted;
   return {
-    next: tripped ? { ...state, firewallWindow: [] } : { ...state, firewallWindow: window },
+    next: tripped ? { ...state, firewallWindow: [], totalBlocks } : { ...state, firewallWindow: window, totalBlocks },
     tripped,
     sameCount,
     totalCount,
+    budgetExhausted,
   };
 }
 
@@ -328,7 +343,13 @@ export function resetC5FirewallOnPositiveProgress(state: C5TrackState, nextEpoch
     firewallWindow: [],
     lastEpoch: nextEpoch ?? state.lastEpoch,
     noProgressCounts: nextEpoch !== undefined && nextEpoch !== state.lastEpoch ? {} : state.noProgressCounts,
+    totalBlocks: state.totalBlocks ?? 0,
   };
+}
+
+/** 正向 FSM 事件（plan_locked / resume 等）才重置全程块预算。 */
+export function resetC5RunBlockBudget(state: C5TrackState): C5TrackState {
+  return { ...state, firewallWindow: [], totalBlocks: 0 };
 }
 
 export function recordC5NoProgress(
@@ -346,6 +367,7 @@ export function recordC5NoProgress(
       firewallWindow: state.firewallWindow,
       lastEpoch: workspaceTreeEpoch,
       noProgressCounts: tripped ? {} : nextCounts,
+      totalBlocks: state.totalBlocks ?? 0,
     },
     warn,
     tripped,

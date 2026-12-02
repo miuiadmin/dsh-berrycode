@@ -66,7 +66,8 @@ export interface CreateRunInput {
   readonly ownerPid: number;
   readonly leaseMs: number;
   readonly tier: 2 | 3;
-  readonly state?: Exclude<RunState, 'IDLE'>;
+  /** `IDLE` = created-but-not-started; `handleStart` promotes it to SCOPING inside the start_run transition tx (V2-R3 S1). */
+  readonly state?: RunState;
   readonly originalObjective: string;
   readonly currentObjective?: string;
   readonly baseCommitSha: string;

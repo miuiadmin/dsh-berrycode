@@ -1645,9 +1645,20 @@ try {
   // With the control plane repaired, `/berry resume` must bring the run back to
   // EXECUTING at the MOVED path so Stage 4 can close it out.
   assert.equal(storeOld.getActiveRun(wtNew).state, 'PAUSED', 'Run must be PAUSED after the corruption breaker');
+  // V2-R3 S2: a CONTROL_PLANE_TAMPERED pause is never resumable in-session. After the human repaired the control plane they
+  // run the TTY-gated offline escape hatch `berrycode rollback --reanchor`, which re-verifies the state DB, clears the
+  // TAMPERED pause_reason through a hash-chained `tamper_cleared` transition and re-anchors. The host is offline meanwhile.
+  tmsState.disposeAllStores();
+  for (const rid of [...tmsState.pauseReasons.keys()]) tmsState.pauseReasons.delete(rid);
+  const { runCli } = await import(pathToFileURL(CLI_BUNDLE).href);
+  const reanchored = await runCli(['rollback', '--reanchor'], { cwd: wtNew, dshHome, isTty: true, ppidChain: [99999, 88888] });
+  assert.equal(reanchored.exitCode, 0, `rollback --reanchor failed: ${reanchored.stderr}`);
+  assert.ok(reanchored.stdout.includes('cleared CONTROL_PLANE_TAMPERED'), reanchored.stdout);
   const resumeTms = await hostTms.runCommandHandler('berry', 'resume', ctxNew);
   assert.equal(resumeTms.ok, true, `/berry resume after repair failed: ${JSON.stringify(resumeTms)}`);
   assert.ok(resumeTms.text.includes('Resumed run'), resumeTms.text);
+  // The resume reopened the shared external state.db through the host; continue the demo with that fresh handle.
+  storeOld = [...tmsState.stores.values()].find((s) => s.dbPath === storeOld.dbPath);
   assert.equal(storeOld.getActiveRun(wtNew).state, 'EXECUTING', 'Resume must restore EXECUTING after repair');
   console.log('Resume         : breaker PAUSED -> /berry resume -> EXECUTING (control plane repaired, moved path)');
 

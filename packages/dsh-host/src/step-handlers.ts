@@ -4,7 +4,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   computeDownstreamBlocked,
   computeInvariants,
@@ -33,10 +33,12 @@ import {
   execHardenedGit,
   runFlakyProbes,
   runNativeAnalyzers,
+  listDirtyPaths,
   runOracleInPlace,
   type UpsertUnitInput,
 } from '@berrycode/engines';
 import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-post-exec.js';
+import { sha256FileCached } from './bridges/firewall-helpers.js';
 import type { DshPluginConfig, DshToolResult, DshToolRunContext } from './dsh-types.js';
 import {
   applyTr,
@@ -58,7 +60,7 @@ import {
   type ToolHostHooks,
 } from './plan-handlers.js';
 import { asStr, type BerrycodeRuntimeState, type BerrycodeServiceImpl } from './service.js';
-import { classifyOracleForRedReceipt } from './v2-enforcement.js';
+import { classifyOracleForRedReceipt, readOracleLocksViaStore } from './v2-enforcement.js';
 import { isBaselineAttributedFailure, rerunDeferredWave0Oracles } from './v2-oracle-baseline.js';
 import {
   checkHostRedReceiptRequirement,
@@ -418,7 +420,9 @@ async function handleFailedOracleReceipt(
       errorCode: failCode,
       failureCategory: failCat,
       redReceiptSha: meta.redReceiptSha,
-      ...(attributed ? { baselineAttributed: true } : {}),
+      ...(attributed
+        ? { baselineAttributed: true, baselineFailureIdsPresent: (receipt?.failedTestIds?.length ?? 0) > 0 }
+        : {}),
     },
     ec.unit.unitId,
   );
@@ -640,6 +644,46 @@ async function runVerification(
   };
 }
 
+/**
+ * R3-F3：claim 时持久化每个锁定路径（测试 + 闭包，含 runner 二进制）的 sha256 基线，并记录禁区（forbidden-glob）脏路径集。
+ * 两次派发之间 / settle 之后被分离守护进程改写的锁定文件不能再成为下一次 capturePreDispatchSnapshot 的基线
+ * （宿主写前判定比对；submit 自身另有 W103 TOCTOU 摘要与 verifyTestClosureHashes 兜底）。
+ */
+async function computeClaimLockedBaseline(
+  rc: RunContext,
+  unit: WorkUnitRecord,
+): Promise<{ readonly locked: Record<string, string>; readonly closure: Record<string, string>; readonly forbiddenDirty: readonly string[] }> {
+  const baseFiles = listBaseCommitFiles(rc.binding.workspaceRoot, rc.run.baseCommitSha);
+  const locks = readOracleLocksViaStore({
+    store: rc.store,
+    runId: rc.run.runId,
+    oracles: rc.oracles,
+    repoRoot: rc.binding.workspaceRoot,
+    baseFiles,
+    ...(unit.reqIds ? { activeUnitReqIds: unit.reqIds } : {}),
+    toCanonicalRel: toCanonicalBaseRelPath,
+  });
+  const locked: Record<string, string> = {};
+  const closure: Record<string, string> = {};
+  for (const [bucket, raws] of [['locked', locks.lockedTestPaths], ['closure', locks.lockedClosurePaths]] as const) {
+    for (const raw of raws) {
+      const rel = normalizePosixPath(raw);
+      if (!rel || /[*?]/.test(rel)) continue;
+      const sha = sha256FileCached(join(rc.binding.workspaceRoot, rel));
+      if (!(rel in locked)) bucket === 'locked' ? (locked[rel] = sha ?? '') : (closure[rel] = sha ?? '');
+    }
+  }
+  const forbiddenGlobs = rc.requirements.filter((r) => r.status === 'active').flatMap((r) => r.forbiddenGlobs ?? []);
+  const dirty = await listDirtyPaths(rc.binding.workspaceRoot).catch(() => []);
+  const forbiddenDirty = dirty
+    .map((e) => normalizePosixPath(e.path))
+    .filter((rel) =>
+      forbiddenGlobs.some((g) => globMatches(normalizePosixPath(g), rel) || globMatches(normalizePosixPath(g), `${rc.binding.workspaceRoot}/${rel}`)),
+    )
+    .sort();
+  return { locked, closure, forbiddenDirty };
+}
+
 async function handleClaimUnitAction(
   args: Record<string, unknown>,
   rc: RunContext,
@@ -663,9 +707,26 @@ async function handleClaimUnitAction(
   if (unmetDeps.length > 0) {
     return errRes('GUARD_BLOCKED', `Unit ${unitId} has unmet dependsOn: ${unmetDeps.join(', ')}`);
   }
+  // R3-F3：先算基线再改状态——禁区已有脏路径时拒绝 claim（锁定文件 sha256 写入 checkpoint 事件供防火墙 / submit 比对）。
+  const baseline = await computeClaimLockedBaseline(rc, unit);
+  if (baseline.forbiddenDirty.length > 0) {
+    return errRes('GUARD_BLOCKED', `claim_unit: forbidden-glob paths are already dirty: ${baseline.forbiddenDirty.join(', ')}`);
+  }
   store.updateRunFields(run.runId, { activeUnitId: unitId });
   store.upsertUnits(run.runId, [{ ...unit, status: 'in_progress' }]);
-  logEv(store, run.runId, 'checkpoint', { action: 'claim_unit', unitId }, unitId);
+  logEv(
+    store,
+    run.runId,
+    'checkpoint',
+    {
+      action: 'claim_unit',
+      unitId,
+      lockedBaseline: baseline.locked,
+      closureBaseline: baseline.closure,
+      forbiddenDirty: baseline.forbiddenDirty,
+    },
+    unitId,
+  );
   await rerunDeferredWave0Oracles({
     store,
     runId: run.runId,
@@ -828,12 +889,25 @@ function transitionRunToBreakerPause(
   });
   if (!brk.ok) return;
   state.pauseReasons.set(run.runId, reason);
-  applyTr(store, run.runId, brk, { reason, pauseReason: reason, ...meta }, unitId);
-  try {
+  // V2-R3 S1：transition 与 pause_reason 必须同事务落盘（与 applyTr 相同的事件形状，外加 patch）。
+  store.runInShortTx((tx) => {
+    tx.updateRunState(run.runId, brk.to, brk.outcome);
+    tx.appendEvent(
+      run.runId,
+      'transition',
+      JSON.stringify({
+        event: brk.event,
+        from: brk.from,
+        to: brk.to,
+        ...(brk.outcome ? { outcome: brk.outcome } : {}),
+        reason,
+        pauseReason: reason,
+        ...meta,
+      }),
+      unitId,
+    );
     store.updateRunFields(run.runId, { pauseReason: reason });
-  } catch {
-    /* ignore */
-  }
+  });
   state.notifyRunPaused(run.runId, reason);
 }
 

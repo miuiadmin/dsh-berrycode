@@ -6,7 +6,14 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { globMatches, transitionRun } from '@berrycode/core';
+import {
+  CLAIM_UNIT_PREWARM_MAX_BYTES,
+  capsuleBytes,
+  globMatches,
+  transitionRun,
+  truncateUtf8,
+  type PrewarmContextPack,
+} from '@berrycode/core';
 import {
   ContextPrewarmerEngine,
   ControlPlaneTamperedError,
@@ -524,6 +531,37 @@ export async function recordRunWipBaseline(state: BerrycodeRuntimeState, runId: 
   state.runWipBaselines.set(runId, wip);
 }
 
+export const CLAIM_UNIT_CO_CHANGE_PREFIX = 'Co-change: ';
+
+/**
+ * V2-R02: render the `claim_unit` prewarm text and fit the FINAL joined string (co-change prefix and separators
+ * included) to `maxBytes` UTF-8 bytes. Priority when over budget: drop co-change hints tail-first, then drop the
+ * trailing sections, and only then hard-truncate the L1 catalog (never splitting a multibyte character).
+ */
+export function formatClaimUnitPrewarm(
+  pack: PrewarmContextPack,
+  maxBytes: number = CLAIM_UNIT_PREWARM_MAX_BYTES,
+): string | null {
+  if (maxBytes <= 0) return null;
+  const join = (hints: readonly string[], withExports: boolean): string =>
+    [
+      pack.reuseCatalog,
+      withExports ? pack.neighborExports : '',
+      hints.length > 0 ? `${CLAIM_UNIT_CO_CHANGE_PREFIX}${hints.join(', ')}` : '',
+    ]
+      .filter((s) => s.trim().length > 0)
+      .join('\n');
+  let hints = [...pack.coChangeHints];
+  let text = join(hints, true);
+  while (capsuleBytes(text) > maxBytes && hints.length > 0) {
+    hints.pop();
+    text = join(hints, true);
+  }
+  if (capsuleBytes(text) > maxBytes) text = join([], false);
+  text = truncateUtf8(text, maxBytes);
+  return text.trim().length > 0 ? text : null;
+}
+
 function buildCommandHooks(
   h: HostRuntimeHelpers,
   meter: SessionEventMeter,
@@ -910,14 +948,9 @@ export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeS
           runId,
           unitId,
           targetPaths: touchedPaths,
-          maxBytes: 1536,
+          maxBytes: CLAIM_UNIT_PREWARM_MAX_BYTES,
         });
-        const parts = [
-          pack.reuseCatalog,
-          pack.neighborExports,
-          pack.coChangeHints.length ? `Co-change: ${pack.coChangeHints.join(', ')}` : '',
-        ].filter((s) => s.trim().length > 0);
-        return parts.length > 0 ? parts.join('\n') : null;
+        return formatClaimUnitPrewarm(pack);
       },
       onUnitVerified: (_runId, _unitId, workspaceRoot, changedPaths) => {
         const store = state.stores.get(workspaceRoot);

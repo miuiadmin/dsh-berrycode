@@ -4,6 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
+  PREWARM_PACK_MAX_BYTES,
   capsuleBytes,
   resolveModelTarget,
   routeModelForTask,
@@ -32,7 +33,8 @@ import {
 import type { BerrycodeRuntimeState, ChildGuardPolicy } from '../service.js';
 import { fenceUntrusted } from '../untrusted-fence.js';
 
-export const SUBAGENT_PREWARM_MAX_BYTES = 2200;
+/** V2-R11: alias of the single-source pack cap in @berrycode/core (kept for existing importers). */
+export const SUBAGENT_PREWARM_MAX_BYTES = PREWARM_PACK_MAX_BYTES;
 
 export interface EnsureRunGoalDriverInput {
   readonly runId: string;

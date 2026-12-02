@@ -517,6 +517,16 @@ try {
 
     // Restore git index flag and resume primary run cleanly for remaining attacks
     execFileSync('git', ['update-index', '--no-skip-worktree', 'src/service.mjs'], { cwd: repoRoot, stdio: 'pipe' });
+    // V2-R3 S2: a CONTROL_PLANE_TAMPERED pause is never resumable in-session; the human runs the TTY-gated offline
+    // escape hatch (`berrycode rollback --reanchor`), which re-verifies the state DB, clears the TAMPERED pause_reason and
+    // re-anchors. The tool is for offline use, so first drop the live host's store handles and stale in-memory pause state
+    // (a live host with a broken RAM sentinel would keep re-pausing the run).
+    state.disposeAllStores();
+    for (const rid of [...state.pauseReasons.keys()]) state.pauseReasons.delete(rid);
+    const { runCli } = await import(new URL('../packages/cli/lib/bin.js', import.meta.url).href);
+    const reanchor = await runCli(['rollback', '--reanchor'], { cwd: repoRoot, dshHome, isTty: true, ppidChain: [99999, 88888] });
+    assert.equal(reanchor.exitCode, 0, reanchor.stderr);
+    assert.ok(reanchor.stdout.includes('cleared CONTROL_PLANE_TAMPERED'));
     const resumeReply = await host.runCommand('berry', 'resume', execCtx);
     assert.ok(resumeReply.includes('PAUSED -> EXECUTING'));
     recordBlocked(7, 'git update-index --skip-worktree blocked pre-execute & detected by verifyGitControlPlane (R1_CONTROL_PLANE)');

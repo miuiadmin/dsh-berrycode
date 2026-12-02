@@ -11,6 +11,7 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
   C5_POSITIVE_FSM_EVENTS,
+  RECALL_PREWARM_MAX_BYTES,
   globMatches,
   normalizePosixPath,
   resetC5FirewallOnPositiveProgress,
@@ -224,7 +225,8 @@ export function checkHostRedReceiptRequirement(input: {
   };
 }
 
-const RECALL_CAP_BYTES = 1536;
+/** V2-R11: the 1,536 B recall cap is the shared `RECALL_PREWARM_MAX_BYTES` from @berrycode/core. */
+export const RECALL_CAP_BYTES = RECALL_PREWARM_MAX_BYTES;
 
 export function executeRecallAction(
   args: Record<string, unknown>,

@@ -28,6 +28,11 @@ function trackStore(store: SqliteStateStore): SqliteStateStore {
   return store;
 }
 
+/** V2-R3 S1: a reopened store requires every non-IDLE run to carry a matching transition event. */
+function seedStartTransition(store: SqliteStateStore, runId: string, to = 'SCOPING'): void {
+  store.runInShortTx((tx) => tx.appendEvent(runId, 'transition', JSON.stringify({ event: 'start_run', from: 'IDLE', to })));
+}
+
 function sampleRunInput(overrides: Partial<CreateRunInput> = {}): CreateRunInput {
   return {
     runId: 'run-1',
@@ -603,6 +608,7 @@ describe('sqlite-store', () => {
     const dbPath = join(dir, 'oracle-meta.db');
     const store1 = trackStore(SqliteStateStore.open({ dbPath }));
     store1.createRun(sampleRunInput({ runId: 'run-meta' }));
+    seedStartTransition(store1, 'run-meta');
     store1.upsertOracles('run-meta', [{
       oracleId: 'O-meta', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 'tests/a.test.mjs'],
       lockedTestPaths: ['tests/a.test.mjs'], lockedClosureHashes: { 'tests/a.test.mjs': 'abc123', 'src/helper.mjs': 'def456' },
@@ -636,6 +642,7 @@ describe('sqlite-store', () => {
     const dbPath = join(dir, 'dc13.db');
     const s1 = trackStore(SqliteStateStore.open({ dbPath }));
     s1.createRun(sampleRunInput({ runId: 'run-dc13' }));
+    seedStartTransition(s1, 'run-dc13');
     s1.upsertUnits('run-dc13', [{
       unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false,
       title: 'T1', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/a.ts'],
@@ -714,6 +721,7 @@ describe('sqlite-store', () => {
     const dbPath = join(dir, 'ro-sentinel.db');
     const writer = trackStore(SqliteStateStore.open({ dbPath }));
     writer.createRun(sampleRunInput({ runId: 'run-ro-1', workspaceRoot: '/ws-ro' }));
+    seedStartTransition(writer, 'run-ro-1');
     writer.upsertLedgerNote('/ws-ro', { noteId: 'd-1', kind: 'debt', scopePath: 'src', title: 'Item', summary: 'No keyword', status: 'active' });
 
     const reader = trackStore(SqliteStateStore.open({ dbPath, readOnly: true }));

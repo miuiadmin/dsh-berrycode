@@ -11,7 +11,14 @@ import { join } from 'node:path';
 
 export const AUTH_TOKEN_PREFIX = 'berry_auth_v1_';
 export const AUTH_TOKEN_TTL_MS = 5 * 60_000;
+/** Detection / redaction only (a token anywhere in text). Consumption uses the anchored `extractAuthTokenFromText`. */
 export const AUTH_TOKEN_RE = /\bberry_auth_v1_[A-Za-z0-9_-]{32,64}\b/;
+/** V2-R3 A2: a note is one printable line (no C0/C1 control characters, so no `\n`), 1..200 chars. */
+export const AUTH_TOKEN_NOTE_RE = /^[^\u0000-\u001f\u007f-\u009f]{1,200}$/u;
+/** V2-R3 A2: ids (runId / noteId) are plain tokens; no whitespace, separators or control characters. */
+export const AUTH_TOKEN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+/** V2-R3 A2: a note must not smuggle a slash-command (`/berry abort`) into the command the gate rebuilds from it. */
+const SLASH_COMMAND_RE = /\/(?:berry|ultracode)(?:\s|$)/i;
 
 export type AuthTokenAction = 'amend' | 'pause' | 'resume' | 'replan' | 'abort' | 'cancel' | 'retire-debt';
 
@@ -64,9 +71,19 @@ export function isAuthTokenFormat(raw: string): boolean {
   return /^berry_auth_v1_[A-Za-z0-9_-]{32,64}$/.test(raw.trim());
 }
 
+/**
+ * V2-R3 S3: a token is consumed ONLY when the (trimmed) message is exactly the token. A token embedded in prose
+ * ("please berry_auth_v1_…", a quoted sentence, a pasted log line) is not an authorisation and must not be consumed;
+ * the pre-step gate reports it as rejected instead.
+ */
 export function extractAuthTokenFromText(text: string): string | null {
-  const match = AUTH_TOKEN_RE.exec(text);
-  return match ? match[0] : null;
+  const trimmed = text.trim();
+  return isAuthTokenFormat(trimmed) ? trimmed : null;
+}
+
+/** True when the text merely *contains* a token (control-bearing detection / redaction), without accepting it. */
+export function containsAuthToken(text: string): boolean {
+  return AUTH_TOKEN_RE.test(text);
 }
 
 const resolveTokenHome = (dshHome?: string): string => dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
@@ -100,9 +117,25 @@ function assertNotSymlink(targetPath: string): void {
   }
 }
 
+/** V2-R3 A4: every BerryCode-owned component (`berrycode`, `auth-tokens`, `<repoHash>`) is lstat'd, never followed. */
+function tokenPathComponents(repoHash: string, dshHome?: string): string[] {
+  const parts: string[] = [];
+  let cur = resolveTokenHome(dshHome);
+  for (const part of ['berrycode', 'auth-tokens', safeRepoHash(repoHash)]) {
+    cur = join(cur, part);
+    parts.push(cur);
+  }
+  return parts;
+}
+
+function assertNoSymlinkInTokenPath(repoHash: string, dshHome?: string): void {
+  for (const component of tokenPathComponents(repoHash, dshHome)) assertNotSymlink(component);
+}
+
 export function pruneExpiredAuthTokens(repoHash: string, dshHome?: string, now = Date.now()): number {
   const dir = resolveAuthTokenDir(repoHash, dshHome);
   if (!existsSync(dir)) return 0;
+  assertNoSymlinkInTokenPath(repoHash, dshHome);
   let removed = 0;
   for (const name of readdirSync(dir)) {
     if (!name.endsWith('.json')) continue;
@@ -127,8 +160,37 @@ export function pruneExpiredAuthTokens(repoHash: string, dshHome?: string, now =
   return removed;
 }
 
+export type AuthTokenMetaProblem = { readonly field: 'action' | 'note' | 'noteId' | 'runId'; readonly reason: string };
+
+/** V2-R3 A2: the single validator shared by mint and consume, so the gate can trust a consumed meta file. */
+const ID_REASONS = { runId: 'must be a plain identifier', noteId: 'must be a plain identifier (letters, digits, . _ -)' } as const;
+
+const idProblem = (field: 'runId' | 'noteId', value: unknown): AuthTokenMetaProblem | null =>
+  typeof value === 'string' && AUTH_TOKEN_ID_RE.test(value)
+    ? null
+    : { field, reason: `Invalid auth-token ${field}: ${ID_REASONS[field]} (${JSON.stringify(value) ?? 'missing'})` };
+
+const noteProblem = (note: unknown): AuthTokenMetaProblem | null =>
+  typeof note === 'string' && AUTH_TOKEN_NOTE_RE.test(note) && !SLASH_COMMAND_RE.test(note)
+    ? null
+    : { field: 'note', reason: 'Invalid auth-token note: must be 1..200 printable characters on one line, without a slash-command' };
+
+export function validateAuthTokenMeta(meta: {
+  readonly runId?: unknown;
+  readonly action?: unknown;
+  readonly note?: unknown;
+  readonly noteId?: unknown;
+}): AuthTokenMetaProblem | null {
+  if (typeof meta.action !== 'string' || !VALID_AUTH_TOKEN_ACTIONS.has(meta.action)) {
+    return { field: 'action', reason: `Unsupported auth-token action: ${JSON.stringify(meta.action) ?? 'missing'}` };
+  }
+  const id = idProblem('runId', meta.runId) ?? (meta.noteId === undefined ? null : idProblem('noteId', meta.noteId));
+  if (id) return id;
+  return meta.note === undefined ? null : noteProblem(meta.note);
+}
+
 export function mintOutOfBandAuthToken(input: MintAuthTokenInput): MintAuthTokenResult {
-  if (!VALID_AUTH_TOKEN_ACTIONS.has(input.action)) {
+  if (typeof input.action !== 'string' || !VALID_AUTH_TOKEN_ACTIONS.has(input.action)) {
     throw new Error(`Unsupported auth-token action: ${String(input.action)}`);
   }
   if (input.action === 'amend' && !input.note?.trim()) {
@@ -137,6 +199,13 @@ export function mintOutOfBandAuthToken(input: MintAuthTokenInput): MintAuthToken
   if (input.action === 'retire-debt' && !input.noteId?.trim()) {
     throw new Error('retire-debt auth-token requires non-empty --note-id');
   }
+  const problem = validateAuthTokenMeta({
+    runId: input.runId,
+    action: input.action,
+    ...(input.note !== undefined ? { note: input.note } : {}),
+    ...(input.noteId !== undefined ? { noteId: input.noteId } : {}),
+  });
+  if (problem) throw new Error(problem.reason);
   const now = input.now ?? Date.now();
   const ttlMs = Math.max(1_000, Math.min(input.ttlMs ?? AUTH_TOKEN_TTL_MS, 30 * 60_000));
   const dir = ensurePrivateTokenDir(input.repoHash, input.dshHome);
@@ -159,15 +228,32 @@ export function mintOutOfBandAuthToken(input: MintAuthTokenInput): MintAuthToken
   return { token, tokenHash, metaPath, expiresAt };
 }
 
+type ConsumeInput = {
+  readonly expectedRunId?: string;
+  readonly expectedAction?: AuthTokenAction;
+  readonly expectedNoteId?: string;
+};
+
+/** The caller's expected (run, action, noteId) must match what the token was minted for; null when they agree. */
+function bindingMismatch(input: ConsumeInput, meta: StoredAuthTokenMeta): string | null {
+  if (input.expectedRunId && meta.runId !== input.expectedRunId) {
+    return `Auth token bound to run ${meta.runId}, not ${input.expectedRunId}`;
+  }
+  if (input.expectedAction && meta.action !== input.expectedAction) {
+    return `Auth token bound to action ${meta.action}, not ${input.expectedAction}`;
+  }
+  if (input.expectedNoteId && meta.noteId !== input.expectedNoteId) {
+    return `Auth token bound to note ${meta.noteId ?? 'none'}, not ${input.expectedNoteId}`;
+  }
+  return null;
+}
+
 export function consumeOutOfBandAuthToken(input: {
   readonly token: string;
   readonly repoHash: string;
   readonly dshHome?: string;
-  readonly expectedRunId?: string;
-  readonly expectedAction?: AuthTokenAction;
-  readonly expectedNoteId?: string;
   readonly now?: number;
-}): ConsumeAuthTokenResult {
+} & ConsumeInput): ConsumeAuthTokenResult {
   const trimmed = input.token.trim();
   if (!isAuthTokenFormat(trimmed)) {
     return { ok: false, reason: 'Invalid berry_auth_v1 token format' };
@@ -175,14 +261,16 @@ export function consumeOutOfBandAuthToken(input: {
   const dir = resolveAuthTokenDir(input.repoHash, input.dshHome);
   const tokenHash = sha256Hex(trimmed);
   const metaPath = join(dir, `${tokenHash}.json`);
-  if (!existsSync(metaPath)) {
-    return { ok: false, reason: 'Auth token not found or already consumed' };
-  }
   try {
-    assertNotSymlink(dir);
+    // V2-R3 A4: same per-component lstat as mint, so a symlinked `berrycode/` or `auth-tokens/` parent is refused
+    // before anything below it is read or renamed (existsSync would happily follow the link).
+    assertNoSymlinkInTokenPath(input.repoHash, input.dshHome);
     assertNotSymlink(metaPath);
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+  if (!existsSync(metaPath)) {
+    return { ok: false, reason: 'Auth token not found or already consumed' };
   }
 
   const claimedPath = `${metaPath}.consumed.${process.pid}.${randomUUID().slice(0, 8)}`;
@@ -199,16 +287,13 @@ export function consumeOutOfBandAuthToken(input: {
     if (!meta || typeof meta.expiresAt !== 'number' || meta.expiresAt <= now) {
       return { ok: false, reason: 'Auth token expired' };
     }
-    if (input.expectedRunId && meta.runId !== input.expectedRunId) {
-      return { ok: false, reason: `Auth token bound to run ${meta.runId}, not ${input.expectedRunId}` };
+    // V2-R3 A2: a meta file is untrusted input until its shape matches what mint would have written.
+    const problem = validateAuthTokenMeta(meta);
+    if (problem) {
+      return { ok: false, reason: `Auth token metadata rejected (${problem.field}): ${problem.reason}` };
     }
-    if (input.expectedAction && meta.action !== input.expectedAction) {
-      return { ok: false, reason: `Auth token bound to action ${meta.action}, not ${input.expectedAction}` };
-    }
-    if (input.expectedNoteId && meta.noteId !== input.expectedNoteId) {
-      return { ok: false, reason: `Auth token bound to note ${meta.noteId ?? 'none'}, not ${input.expectedNoteId}` };
-    }
-    return { ok: true, meta };
+    const mismatch = bindingMismatch(input, meta);
+    return mismatch ? { ok: false, reason: mismatch } : { ok: true, meta };
   } catch (err) {
     return { ok: false, reason: `Malformed auth token metadata: ${err instanceof Error ? err.message : String(err)}` };
   } finally {

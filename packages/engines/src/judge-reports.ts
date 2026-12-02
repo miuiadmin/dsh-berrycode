@@ -205,6 +205,9 @@ interface VitestAssertionResult {
   status?: string;
   duration?: number;
   location?: { line?: number };
+  title?: string;
+  fullName?: string;
+  ancestorTitles?: string[];
 }
 
 interface VitestJestJson {
@@ -430,6 +433,130 @@ export function parseMachineReport(
   if (format === 'go-json') return parseGoJson(s);
   if (format === 'cargo-json') return parseCargoJson(s);
   return parseNodeTap(s);
+}
+
+/** Upper bound on failing identifiers carried on a receipt: the baseline signature must stay O(1)-ish in size. */
+export const MAX_FAILED_TEST_IDS = 200;
+
+/** Formats whose machine report names the failing cases; `unittest-text` and unknown output do not. */
+const ID_BEARING_FORMATS: ReadonlySet<ReportFormat> = new Set<ReportFormat>([
+  'vitest-json',
+  'jest-json',
+  'junit-xml',
+  'go-json',
+  'cargo-json',
+  'node-tap',
+]);
+
+/** `undefined` when the format cannot name failing cases; otherwise the (possibly empty) capped, de-duplicated list. */
+export function extractFailedTestIds(format: ReportFormat, content: string): string[] | undefined {
+  if (!ID_BEARING_FORMATS.has(format)) return undefined;
+  const s = content.trim();
+  if (!s) return [];
+  let ids: string[] = [];
+  if (format === 'vitest-json' || format === 'jest-json') ids = vjFailedIds(s);
+  else if (format === 'junit-xml') ids = junitFailedIds(s);
+  else if (format === 'go-json') ids = goFailedIds(s);
+  else if (format === 'cargo-json') ids = cargoFailedIds(s);
+  else ids = tapFailedIds(s);
+  return [...new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0))].sort().slice(0, MAX_FAILED_TEST_IDS);
+}
+
+function vjFailedIds(s: string): string[] {
+  let d: VitestJestJson;
+  try {
+    d = JSON.parse(s.includes('{') ? s.slice(s.indexOf('{')) : s) as VitestJestJson;
+  } catch {
+    return [];
+  }
+  const ids: string[] = [];
+  for (const r of d.testResults ?? []) {
+    const file = typeof r.name === 'string' ? r.name : '';
+    for (const a of r.assertionResults ?? []) {
+      if (a.status !== 'failed') continue;
+      const name = [a.fullName, [...(a.ancestorTitles ?? []), a.title].filter(Boolean).join(' > ')].find((v) => typeof v === 'string' && v.trim());
+      ids.push(name ? `${file}::${name}` : file || 'unknown');
+    }
+    if (!(r.assertionResults ?? []).some((a) => a.status === 'failed') && r.status === 'failed') ids.push(`${file}::<suite failed>`);
+  }
+  return ids;
+}
+
+function junitFailedIds(s: string): string[] {
+  const ids: string[] = [];
+  // Self-closing form first so a `<testcase ... />` cannot swallow the next case's body.
+  for (const m of s.matchAll(/<testcase\b([^>]*?)\/>|<testcase\b([^>]*)>([\s\S]*?)<\/testcase>/g)) {
+    const attrs = m[1] ?? m[2] ?? '';
+    const body = m[3] ?? '';
+    if (!/<(?:failure|error)\b/.test(body)) continue;
+    const attr = (k: string): string => (attrs.match(new RegExp(`\\b${k}="([^"]*)"`))?.[1] ?? '').trim();
+    const name = attr('name');
+    const cls = attr('classname');
+    ids.push(cls && name ? `${cls}::${name}` : name || cls || '<unknown testcase>');
+  }
+  return ids;
+}
+
+function goFailedIds(s: string): string[] {
+  const ids: string[] = [];
+  for (const line of s.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const ev = JSON.parse(line) as { Action?: string; Test?: string; Package?: string };
+      if (ev.Action === 'fail' && typeof ev.Test === 'string' && ev.Test) ids.push(`${ev.Package ?? ''}:${ev.Test}`);
+    } catch {
+      // ignore non-json lines
+    }
+  }
+  if (ids.length === 0) for (const m of s.matchAll(/^--- FAIL: (\S+).*$/gm)) ids.push(m[1]!);
+  return ids;
+}
+
+function cargoFailedIds(s: string): string[] {
+  const ids: string[] = [];
+  for (const line of s.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const ev = JSON.parse(line) as { type?: string; event?: string; name?: string };
+      if (ev.type === 'test' && ev.event === 'failed' && typeof ev.name === 'string') ids.push(ev.name);
+    } catch {
+      // ignore non-json lines
+    }
+  }
+  if (ids.length === 0) for (const m of s.matchAll(/^test (\S+) \.\.\. (?:FAILED|ignored|ok)\b/gm)) if (m[0]!.includes('FAILED')) ids.push(m[1]!);
+  return ids;
+}
+
+/**
+ * `node --test` TAP: every `not ok N - name` is a failure; the YAML block that follows carries `location: '<file>:l:c'`,
+ * giving the stable `<reported path>::name` id (multiple files add an extra file-level Subtest, which only repeats the file).
+ */
+function tapFailedIds(s: string): string[] {
+  const ids: string[] = [];
+  let pending: string | null = null;
+  const flush = (): void => {
+    if (pending !== null) ids.push(pending);
+    pending = null;
+  };
+  for (const line of s.split(/\r?\n/)) {
+    const notOk = line.match(/^\s*not ok \d+ - (.+)$/);
+    if (notOk) {
+      flush();
+      pending = notOk[1]!.trim();
+      continue;
+    }
+    if (pending === null) continue;
+    const loc = line.match(/^\s+location: '(.+?):\d+:\d+'\s*$/);
+    if (loc) {
+      // Keep the path exactly as the framework reported it (absolute for node --test), as for vitest/jest `name`.
+      pending = `${loc[1]!.trim()}::${pending}`;
+      flush();
+      continue;
+    }
+    if (/^\s*\.\.\.\s*$/.test(line)) flush();
+  }
+  flush();
+  return ids;
 }
 
 /** 统一 LCOV 解析器：提取命中源码相对路径与行覆盖率。 */

@@ -2,11 +2,17 @@
  * Layer 2 防火墙路径/Shell R1 词法检测与 JSON 载荷辅助模块（由 firewall-post-exec.ts 拆分）。
  */
 import { execFileSync } from 'node:child_process';
-import { lstatSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type Stats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { types } from 'node:util';
-import { findUnresolvedPathWord, normalizePosixPath, tokenizeShell, type FirewallViolationCode } from '@berrycode/core';
+import {
+  findUnresolvedPathWord,
+  normalizePosixPath,
+  tokenizeShell,
+  type FirewallViolationCode,
+} from '@berrycode/core';
 import { resolveSafePath } from '@berrycode/engines';
 import { isBenignNonRecursiveHomeList } from '../v2-enforcement.js';
 
@@ -410,4 +416,236 @@ export function snapArgs(a: unknown): string | null {
   } catch {
     return null;
   }
+}
+
+/* ------------------------------------------------------------------ R3 红队修复辅助 ---------------------------------------------- */
+
+const CASE_FS_CACHE = new Map<string, boolean>();
+const BASE_INODE_CACHE = new Map<string, ReadonlySet<string> | null>();
+const MAX_BASE_INODE_ENTRIES = 100_000;
+
+/** 大小写折叠 + NFC 规范化（R3-F5）：APFS / NTFS 上的 `tests/LOCKED.test.ts`、`cafe\u0301` 与锁定路径逐字比较的绕过。 */
+export const foldPath = (p: string): string => p.normalize('NFC').toLowerCase();
+
+/**
+ * 仓库所在文件系统是否大小写不敏感：只读探测一次（`.git` 内任一小写文件名改大写后是否仍存在），
+ * 结果按 realRoot 缓存；无法判定时按不敏感处理（fail-closed：多比较一次折叠形态，最坏是误拒）。
+ */
+export function isCaseInsensitiveFs(realRoot: string): boolean {
+  const cached = CASE_FS_CACHE.get(realRoot);
+  if (cached !== undefined) return cached;
+  let result = true;
+  try {
+    const gitEntry = path.join(realRoot, '.git');
+    const gitDir = lstatSync(gitEntry).isDirectory() ? gitEntry : fsRealpathGitDir(gitEntry);
+    const probe = readdirSync(gitDir).find((n) => /[a-z]/.test(n) && n !== n.toUpperCase());
+    result = probe === undefined ? true : existsSync(path.join(gitDir, probe.toUpperCase()));
+  } catch {
+    result = true;
+  }
+  if (CASE_FS_CACHE.size >= 64) CASE_FS_CACHE.delete(CASE_FS_CACHE.keys().next().value!);
+  CASE_FS_CACHE.set(realRoot, result);
+  return result;
+}
+
+function fsRealpathGitDir(gitFile: string): string {
+  const m = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(gitFile, 'utf8'));
+  const dir = m?.[1] ? path.resolve(path.dirname(gitFile), m[1]) : path.dirname(gitFile);
+  return path.isAbsolute(dir) ? dir : path.join(path.dirname(gitFile), dir);
+}
+
+/** 比较用路径：文件系统大小写不敏感时返回折叠形态，否则原样。 */
+export const comparablePath = (realRoot: string, p: string): string => (isCaseInsensitiveFs(realRoot) ? foldPath(p) : p);
+
+const gitIndexStamp = (realRoot: string): string => {
+  try {
+    const st = lstatSync(path.join(realRoot, '.git', 'index'));
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return 'na';
+  }
+};
+
+/**
+ * R3-F2：已跟踪文件的 `dev:ino` 集合（同步 git ls-files，按 index 戳缓存）。git 失败或超上限返回 null（调用方 fail-closed）。
+ */
+export function listBaseTreeInodes(repoRoot: string): ReadonlySet<string> | null {
+  const realRoot = resolveRootRealpath(repoRoot);
+  const key = `${realRoot}\0${gitIndexStamp(realRoot)}`;
+  if (BASE_INODE_CACHE.has(key)) return BASE_INODE_CACHE.get(key) ?? null;
+  let inodes: ReadonlySet<string> | null = null;
+  try {
+    const out = execFileSync('git', ['ls-files', '-z'], { cwd: realRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 });
+    const rels = out.split('\0').filter(Boolean);
+    if (rels.length <= MAX_BASE_INODE_ENTRIES) {
+      const set = new Set<string>();
+      for (const rel of rels) {
+        try {
+          const st = lstatSync(path.join(realRoot, rel));
+          if (st.isFile() && st.ino) set.add(`${st.dev}:${st.ino}`);
+        } catch {
+          /* 已删未暂存：无 inode */
+        }
+      }
+      inodes = set;
+    }
+  } catch {
+    inodes = null;
+  }
+  if (BASE_INODE_CACHE.size >= 64) BASE_INODE_CACHE.delete(BASE_INODE_CACHE.keys().next().value!);
+  BASE_INODE_CACHE.set(key, inodes);
+  return inodes;
+}
+
+/**
+ * R3-F2 写前判定：目标是 nlink>1 的普通文件且 inode 不在基线树 → 硬链接别名（仓外文件经 `ln` 进仓后用 write 改写）。
+ * 基线不可得时同样拒绝（fail-closed）。
+ */
+export function checkHardlinkAlias(
+  realRepoRoot: string,
+  resolvedTarget: string,
+): { readonly nlink: number; readonly rel: string } | null {
+  let st: Stats;
+  try {
+    st = lstatSync(resolvedTarget);
+  } catch {
+    return null;
+  }
+  if (!st.isFile() || st.nlink <= 1) return null;
+  const base = listBaseTreeInodes(realRepoRoot);
+  if (base && st.ino && base.has(`${st.dev}:${st.ino}`)) return null;
+  const rel = normalizePosixPath(path.relative(realRepoRoot, resolvedTarget).replace(/\\/g, '/'));
+  return { nlink: st.nlink, rel: rel && !rel.startsWith('..') ? rel : resolvedTarget };
+}
+
+export interface ClaimLockedBaseline {
+  readonly locked: Readonly<Record<string, string>>;
+  readonly forbiddenDirty: readonly string[];
+  readonly unitId: string | null;
+  /** 测试底座闭包（非测试文件本身）；submit 侧交给既有 verifyTestClosureHashes，仅宿主写前判定比对。 */
+  readonly closure?: Readonly<Record<string, string>>;
+}
+
+interface BaselineCacheEntry {
+  readonly upto: number;
+  readonly baseline: ClaimLockedBaseline | null;
+}
+
+/** 按存储实例隔离：测试 / 多工作区会复用同一 runId，不能跨库串基线。 */
+const CLAIM_BASELINE_CACHE = new WeakMap<object, Map<string, BaselineCacheEntry>>();
+const FILE_SHA_CACHE = new Map<string, { readonly stamp: string; readonly sha: string }>();
+
+/** (path, mtime, size, ino) 戳缓存的文件 sha256；锁定闭包可达数千文件，每次派发只对新变更的文件重新读盘。 */
+export function sha256FileCached(abs: string): string | null {
+  let st: Stats;
+  try {
+    st = lstatSync(abs);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  const stamp = `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+  const hit = FILE_SHA_CACHE.get(abs);
+  if (hit && hit.stamp === stamp) return hit.sha;
+  const sha = createHash('sha256').update(readFileSync(abs)).digest('hex');
+  if (FILE_SHA_CACHE.size >= 4096) FILE_SHA_CACHE.delete(FILE_SHA_CACHE.keys().next().value!);
+  FILE_SHA_CACHE.set(abs, { stamp, sha });
+  return sha;
+}
+
+const parseBaselineEvent = (payloadJson: string): ClaimLockedBaseline | null => {
+  try {
+    const p = JSON.parse(payloadJson) as {
+      action?: unknown;
+      lockedBaseline?: unknown;
+      closureBaseline?: unknown;
+      forbiddenDirty?: unknown;
+      unitId?: unknown;
+    };
+    if (p.action !== 'claim_unit' || typeof p.lockedBaseline !== 'object' || p.lockedBaseline === null) return null;
+    const locked: Record<string, string> = {};
+    for (const [k, v] of Object.entries(p.lockedBaseline as Record<string, unknown>)) {
+      if (typeof v === 'string') locked[k] = v;
+    }
+    const closure: Record<string, string> = {};
+    for (const [k, v] of Object.entries((p.closureBaseline ?? {}) as Record<string, unknown>)) {
+      if (typeof v === 'string') closure[k] = v;
+    }
+    const forbiddenDirty = Array.isArray(p.forbiddenDirty) ? p.forbiddenDirty.filter((x): x is string => typeof x === 'string') : [];
+    return { locked, forbiddenDirty, unitId: typeof p.unitId === 'string' ? p.unitId : null, closure };
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * R3-F3：读取最近一次 `claim_unit` checkpoint 持久化的锁定文件 sha256 基线（事件按 seq 递增扫描并缓存）。
+ * 尚未 claim（无基线）返回 undefined；事件不可解析返回 null。
+ */
+export function loadClaimLockedBaseline(
+  store: { listEvents(runId: string): readonly { readonly kind: string; readonly payloadJson: string; readonly seq: number }[] },
+  runId: string,
+): ClaimLockedBaseline | null | undefined {
+  const events = store.listEvents(runId);
+  const perRun = CLAIM_BASELINE_CACHE.get(store) ?? new Map<string, BaselineCacheEntry>();
+  const cached = perRun.get(runId);
+  let upto = 0;
+  let baseline: ClaimLockedBaseline | null | undefined = cached?.baseline;
+  if (cached) upto = cached.upto;
+  for (const ev of events) {
+    if (ev.seq <= upto) continue;
+    upto = ev.seq;
+    if (ev.kind !== 'checkpoint') continue;
+    const parsed = parseBaselineEvent(ev.payloadJson);
+    if (parsed) baseline = parsed;
+  }
+  if (perRun.size >= 256) perRun.delete(perRun.keys().next().value!);
+  perRun.set(runId, { upto, baseline: baseline ?? null });
+  CLAIM_BASELINE_CACHE.set(store, perRun);
+  return baseline;
+}
+
+/**
+ * 比对 claim 基线：返回漂移（缺失 / 内容变化）的锁定路径列表；基线本身不存在不视为漂移。
+ * `covered`（oracle lockedClosureHashes 的键）中的路径交给既有 submit 时 verifyTestClosureHashes（FIREWALL_BLOCKED，可恢复），不在此抢占。
+ */
+export function findLockedBaselineDrift(
+  repoRoot: string,
+  baseline: ClaimLockedBaseline,
+  covered: ReadonlySet<string> = new Set(),
+  includeClosure = true,
+): readonly string[] {
+  const drifted: string[] = [];
+  const entries = includeClosure ? { ...baseline.closure, ...baseline.locked } : baseline.locked;
+  for (const [rel, expected] of Object.entries(entries)) {
+    if (covered.has(rel.normalize('NFC'))) continue;
+    const sha = sha256FileCached(path.resolve(repoRoot, rel));
+    if ((sha ?? '') !== expected) drifted.push(rel);
+  }
+  return drifted;
+}
+
+/** 闭包哈希已覆盖的路径集合（NFC 规范化），供 claim 基线比对排除。 */
+export function closureCoveredPaths(
+  meta: ReadonlyMap<string, { readonly lockedClosureHashes?: Readonly<Record<string, string>> }>,
+): ReadonlySet<string> {
+  const out = new Set<string>();
+  for (const m of meta.values()) for (const k of Object.keys(m.lockedClosureHashes ?? {})) out.add(normalizePosixPath(k).normalize('NFC'));
+  return out;
+}
+
+/**
+ * R3-C1/C2：C5 同键去重前的错误文本归一化——剥数字、十六进制哈希、绝对路径、时间戳、行号，
+ * 并并入工具名 + 参数形状（键集合），避免每条报错改一个字符就绕开 same-key 计数。
+ */
+export function normalizeC5Detail(detail: string, tool: string, argsShape: string): string {
+  const norm = detail
+    .normalize('NFC')
+    .replace(/\/(?:[\w.\-@+]+\/)+[\w.\-@+]*/g, '<path>')
+    .replace(/\b[0-9a-f]{7,64}\b/gi, '<hash>')
+    .replace(/\b\d{4}-\d{2}-\d{2}T[\d:.]+Z?\b/g, '<ts>')
+    .replace(/\d+/g, '<n>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return `${tool}\0${argsShape}\0${norm}`;
 }

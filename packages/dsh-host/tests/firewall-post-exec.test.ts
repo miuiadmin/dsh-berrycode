@@ -775,7 +775,9 @@ describe('attachFirewallPostExecBridge and agent/created subagent guard inherita
       return { res: await host.execWrappers[0]!(exec, leaf) };
     };
 
-    // Alternating 3 distinct edit pre-blocks + 1 downstream-denied read (must NOT reset) + 3 distinct bash post-rollbacks -> 6th trips C5_DEADLOCK!
+    // Alternating 3 distinct edit pre-blocks + 1 downstream-denied read (must NOT reset) + distinct bash post-rollbacks.
+    // R3-C1/C2: total window is 24, but the six bash rollbacks share tool + args shape + normalised detail (absolute path stripped)
+    // so they count as ONE key and trip on same=6; the three distinct edit pre-blocks alone do not trip.
     const preTargets = ['tests/locked.test.ts', 'README.md', 'outside.md'];
     for (let i = 0; i < 3; i += 1) {
       const e = await dispatch({ token: `pre-${i}`, name: 'edit', arguments: { file_path: preTargets[i]! }, sessionId, cwd: repoRoot }, async () => ({ isError: false, content: 'no' }));
@@ -784,13 +786,13 @@ describe('attachFirewallPostExecBridge and agent/created subagent guard inherita
     }
     const sg = await dispatch({ token: 'sg-deny', name: 'read', arguments: { file_path: 'src/a.ts' }, sessionId, cwd: repoRoot }, async () => ({ isError: false, content: 'no' }), true);
     expect(sg.denied?.reason).toBe('stop-gate');
-    for (let i = 0; i < 3; i += 1) {
-      const b = await dispatch({ token: `post-${i}`, name: 'bash', arguments: { command: 'tamper' }, sessionId, cwd: repoRoot }, async () => {
+    for (let i = 0; i < 6; i += 1) {
+      const b = await dispatch({ token: `post-${i}`, name: 'bash', arguments: { command: `tamper-${i}` }, sessionId, cwd: repoRoot }, async () => {
         fs.writeFileSync(path.join(repoRoot, `bad-${i}.md`), `# bad ${i}\n`);
         return { isError: false, content: 'ok' };
       });
       expect(b.res?.isError).toBe(true);
-      if (i < 2) expect(String(b.res?.content)).not.toContain('C5_DEADLOCK');
+      if (i < 5) expect(String(b.res?.content)).not.toContain('C5_DEADLOCK');
       else expect(String(b.res?.content)).toContain('[C5_DEADLOCK]');
     }
     expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('PAUSED');

@@ -309,6 +309,9 @@ export class BerrycodeRuntimeState {
   readonly pausedTurns = new Map<string, { readonly turn: number; readonly step: number }>();
   readonly compactionReanchorRuns = new Set<string>();
   readonly #runClearedListeners = new Set<(runId: string) => void>();
+  /** F4：Run 释放前的后台写者对账路径（由防火墙桥注册）；无路径可走即视为无法对账。 */
+  readonly #runReleasers = new Set<(runId: string, keys: readonly string[]) => Promise<boolean>>();
+  readonly #runReleasePending = new Map<string, Promise<void>>();
   readonly #runPausedListeners = new Set<(runId: string, reason: PauseReason) => unknown>();
   readonly #pendingPauseReleases = new Map<string, Promise<void>>();
   /** Item 20: runs that already wrote a context-pressure handoff checkpoint in the current compaction epoch. */
@@ -417,6 +420,19 @@ export class BerrycodeRuntimeState {
     };
   }
 
+  /** F4：注册 Run 释放前的对账路径；返回 true 表示该 Run 的后台写者已全部结算/对账。 */
+  registerRunReleaser(cb: (runId: string, keys: readonly string[]) => Promise<boolean>): () => void {
+    this.#runReleasers.add(cb);
+    return () => {
+      this.#runReleasers.delete(cb);
+    };
+  }
+
+  /** F4：等待 `clearSessionRun` 触发的异步对账/释放完成（无在途释放时立即返回）。 */
+  async awaitRunReleased(runId: string): Promise<void> {
+    await (this.#runReleasePending.get(runId) ?? Promise.resolve());
+  }
+
   onRunPaused(cb: (runId: string, reason: PauseReason) => unknown): () => void {
     this.#runPausedListeners.add(cb);
     return () => {
@@ -504,8 +520,46 @@ export class BerrycodeRuntimeState {
     return desc;
   }
 
-  #releaseUnreferencedRunState(runId: string): void {
+  /**
+   * F4：Run 释放前不得直接丢弃其后台写者登记与 job 快照。仍有登记者先走同一条 settle/reconcile 路径；
+   * 没有注册路径、路径拒绝或抛错 = 无法对账 → 把 Run 标为 PAUSED(CONTROL_PLANE_TAMPERED)（IDLE 亦覆盖），然后释放。
+   * 对账是异步的，快照与写者在对账结束后才删除；`awaitRunReleased` 可等待其完成。
+   */
+  #releaseRunBackgroundJobs(runId: string, workspaceRoot: string, hadWriters: boolean): Promise<void> {
+    const keys = [...this.bgJobSnapshots].filter(([, v]) => v.runId === runId).map(([k]) => k);
+    if (keys.length === 0 && !hadWriters) return Promise.resolve();
+    const releasers = [...this.#runReleasers];
+    const settled = releasers.length === 0 ? Promise.resolve(false) : Promise.all(releasers.map((cb) => cb(runId, keys))).then((rs) => rs.every(Boolean));
+    const release = settled.then(
+      (ok) => {
+        this.#dropRunBackgroundJobs(runId, keys, workspaceRoot, ok ? null : 'background writers could not be reconciled before release');
+      },
+      (err: unknown) => {
+        this.#dropRunBackgroundJobs(runId, keys, workspaceRoot, `background writer reconcile threw: ${err instanceof Error ? err.message : String(err)}`);
+      },
+    );
+    this.#runReleasePending.set(runId, release);
+    void release.finally(() => {
+      if (this.#runReleasePending.get(runId) === release) this.#runReleasePending.delete(runId);
+    });
+    return release;
+  }
+
+  #dropRunBackgroundJobs(runId: string, keys: readonly string[], workspaceRoot: string, tamperDetail: string | null): void {
+    for (const k of keys) this.bgJobSnapshots.delete(k);
+    if (tamperDetail === null) return;
+    this.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
+    const store = this.stores.get(workspaceRoot);
+    if (!store) return;
+    const meta = { detail: tamperDetail };
+    if (!pauseRunInStore(this, store, runId, 'CONTROL_PLANE_TAMPERED', meta, true)) {
+      directSqlitePauseFallback(this, store, runId, 'CONTROL_PLANE_TAMPERED');
+    }
+  }
+
+  #releaseUnreferencedRunState(runId: string, workspaceRoot: string): void {
     const writers = this.activeBackgroundWriters.get(runId);
+    const hadWriters = (writers?.size ?? 0) > 0;
     const seeded = this.seededWriters.get(runId);
     if (writers) {
       for (const id of writers) {
@@ -537,11 +591,7 @@ export class BerrycodeRuntimeState {
     }
     this.compactionReanchorRuns.delete(runId);
     this.contextPressureLatched.delete(runId);
-    for (const [k, v] of [...this.bgJobSnapshots]) {
-      if (v.runId === runId) {
-        this.bgJobSnapshots.delete(k);
-      }
-    }
+    void this.#releaseRunBackgroundJobs(runId, workspaceRoot, hadWriters);
     for (const cb of [...this.#runClearedListeners]) {
       try {
         cb(runId);
@@ -563,7 +613,7 @@ export class BerrycodeRuntimeState {
     }
     const stillBound = [...this.sessionToRun.values()].some((b) => b.runId === existing.runId);
     if (!stillBound) {
-      this.#releaseUnreferencedRunState(existing.runId);
+      this.#releaseUnreferencedRunState(existing.runId, existing.workspaceRoot);
     }
     return true;
   }

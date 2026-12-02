@@ -193,7 +193,7 @@ describe('1. SqliteStateStore readOnly Atomic WAL Snapshot Isolation & Security 
       },
     ]);
     writer.runInShortTx((tx) => {
-      tx.appendEvent(runId, 'transition', JSON.stringify({ step: 0, phase: 'baseline' }), 'U-0');
+      tx.appendEvent(runId, 'checkpoint', JSON.stringify({ step: 0, phase: 'baseline' }), 'U-0');
     });
     const baselineNote: LedgerNote = {
       noteId: 'NOTE-0',
@@ -221,7 +221,7 @@ describe('1. SqliteStateStore readOnly Atomic WAL Snapshot Isolation & Security 
 
       const events = reader.listEvents(runId);
       expect(events, `${label}: listEvents frozen count`).toHaveLength(1);
-      expect(events[0]?.kind).toBe('transition');
+      expect(events[0]?.kind).toBe('checkpoint');
       expect(verifyEventHashChain(events)).toMatchObject({ ok: true });
 
       const notes = reader.searchLedgerNotes('wal_snapshot_canary', undefined, 64_000);

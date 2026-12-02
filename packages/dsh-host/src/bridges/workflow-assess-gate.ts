@@ -851,12 +851,9 @@ function pauseRun(
           ...extra,
         }),
       );
-    });
-    try {
+      // V2-R3 S1：pause_reason 与 PAUSED transition 同事务落盘，不留崩溃窗口。
       store.updateRunFields(run.runId, { pauseReason: reason });
-    } catch {
-      // ignore
-    }
+    });
     state.notifyRunPaused(run.runId, reason);
   }
 }

@@ -489,6 +489,8 @@ describe('@berrycode/cli runCli', () => {
         originalObjective: 'Other worktree run',
         baseCommitSha: headBefore,
       });
+      // V2-R3 S1: a reopened store requires every non-IDLE run to carry a matching transition event.
+      otherStore.runInShortTx((tx) => tx.appendEvent('run-other-wt', 'transition', JSON.stringify({ from: 'SCOPING', to: 'EXECUTING' })));
     } finally {
       otherStore.close();
     }
@@ -588,7 +590,7 @@ describe('@berrycode/cli runCli', () => {
         baseCommitSha: headBefore,
       });
       store.runInShortTx((tx) => {
-        tx.appendEvent('run-wt-done', 'transition', JSON.stringify({ from: 'EXECUTING', to: 'IDLE' }));
+        tx.appendEvent('run-wt-done', 'transition', JSON.stringify({ from: 'EXECUTING', to: 'IDLE', outcome: 'completed' }));
         tx.updateRunState('run-wt-done', 'IDLE', 'completed');
       });
     } finally {

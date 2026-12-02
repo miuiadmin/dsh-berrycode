@@ -1754,7 +1754,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
       expect(listTreeFiles(repoRoot, new Set(['.git']))).toEqual(expectedRepoFiles);
       const dshFiles = listTreeFiles(dshHome);
       const relDbPath = relative(dshHome, expectedDbPath).replace(/\\/g, '/');
-      const allowedDshFiles = new Set([relDbPath, `${relDbPath}-wal`, `${relDbPath}-shm`]);
+      const allowedDshFiles = new Set([relDbPath, `${relDbPath}-wal`, `${relDbPath}-shm`, `${relDbPath}.anchor`]); // V2-R3 rollback anchor
       const strayDshFiles = dshFiles.filter((f) => !allowedDshFiles.has(f));
       expect(strayDshFiles).toEqual([]);
       const rootEntries = readdirSync(root).sort();

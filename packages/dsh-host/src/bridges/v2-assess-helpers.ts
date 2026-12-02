@@ -78,7 +78,9 @@ export function belongsToAuditParent(
   spawned: ReadonlySet<string>,
   spawnedSids: ReadonlySet<string>,
 ): boolean {
-  if (!specAgentId || !parentId) return true;
+  // R3：fail-closed——任一侧缺少可核对的 id 时不认领（缺失 parentId 的 agent 不属于审计父，缺失 spec id 的宿主也不能把所有人当自己的孩子）。
+  if (!parentId) return false;
+  if (!specAgentId && !specSid) return false;
   return parentId === specAgentId || parentId === specSid || spawned.has(parentId) || spawnedSids.has(parentId);
 }
 

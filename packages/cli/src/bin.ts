@@ -1,9 +1,9 @@
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { verifyEventHashChain, type DiffGuardReport, type LedgerNote, type RunRecord } from '@berrycode/core';
-import { runCmdAuthToken, runCmdMigrate } from './v2-commands.js';
+import { collectPpidChain, runCmdAuthToken, runCmdMigrate } from './v2-commands.js';
 
 export interface CliOptions {
   readonly cwd?: string;
@@ -29,7 +29,9 @@ const USAGE = [
   '  check                                                Run Rung 1 diff-guard + Rung 2 native analyzers (no SQLite, no .git/hooks)',
   '  status                                               Show active BerryCode Run summary or IDLE (never creates DB)',
   '  debt [query]                                         List active debt ledger notes via searchLedgerNotes',
-  '  rollback [runId]                                     Create non-destructive crash snapshot ref without moving HEAD',
+  '  rollback [runId] [--reanchor]                       Create non-destructive crash snapshot ref without moving HEAD',
+  '                                                         --reanchor (TTY, human): re-establish the rollback anchor from the',
+  '                                                         current state.db and clear CONTROL_PLANE_TAMPERED on consistent runs',
   '  selftest                                             Run BerryCode synthetic detector selftest',
   '  export [--curia|--json] [--run <id>]                 Export flight report to $DSH_HOME/berrycode/exports/ (+ <cwd>/.agents)',
   '  migrate                                              Upgrade external SQLite state DB to current schema version',
@@ -116,6 +118,11 @@ export function mapStoreError<T>(err: unknown): StoreRes<T> {
   return code === 'READ_ONLY_STORE_WRITE' ? { status: 'refused', detail } : { status: 'tampered', detail };
 }
 
+/** The single raw `node:sqlite` construction site in the CLI (W68-CLI-01); everything else goes through SqliteStateStore. */
+function openRawDb(sqlite: typeof import('node:sqlite'), dbPath: string, readOnly: boolean): InstanceType<typeof sqlite.DatabaseSync> {
+  return new sqlite.DatabaseSync(dbPath, { readOnly });
+}
+
 async function withExistingStore<T>(
   cwd: string,
   dshHome: string | undefined,
@@ -137,7 +144,7 @@ async function withExistingStore<T>(
     if (statSync(dbPath).size === 0) {
       return { status: 'tampered', detail: 'state.db is empty (truncated)' };
     }
-    const probe = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    const probe = openRawDb(sqlite, dbPath, true);
     try {
       probe.exec('PRAGMA busy_timeout = 5000;');
       const qc = (probe.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined)?.quick_check;
@@ -323,7 +330,23 @@ async function cmdDebt(cwd: string, args: readonly string[], dshHome?: string): 
   );
 }
 
-async function cmdRollback(cwd: string, args: readonly string[]): Promise<CliResult> {
+async function cmdRollback(cwd: string, args: readonly string[], dshHome?: string, options?: CliOptions): Promise<CliResult> {
+  const reanchorIdx = args.indexOf('--reanchor');
+  if (reanchorIdx !== -1) {
+    const { runCmdReanchor } = await import('./reanchor.js');
+    const re = await runCmdReanchor({
+      collectPpidChain,
+      cwd,
+      ...(dshHome ? { dshHome } : {}),
+      ...(options?.isTty !== undefined ? { isTty: options.isTty } : {}),
+      ...(options?.ppidChain ? { ppidChain: options.ppidChain } : {}),
+      resolveGitInfo,
+      loadActiveOwnerPids: loadOwnerPidsForAuth,
+    });
+    if (re.exitCode !== 0) return re;
+    const snap = await cmdRollback(cwd, args.filter((_, i) => i !== reanchorIdx), dshHome, options);
+    return snap.exitCode === 0 ? ok(`${re.stdout}${snap.stdout}`) : snap;
+  }
   const { isGit, repoRoot } = await resolveGitInfo(cwd);
   if (!isGit) return fail(`Rollback requires a git repository: ${cwd}`);
   const { recoverCrashNonDestructively } = await import('@berrycode/engines/forensics');
@@ -447,7 +470,10 @@ export async function runCli(argv: readonly string[], options?: CliOptions): Pro
   const allowed = ['check', 'status', 'debt', 'rollback', 'selftest', 'export', 'migrate', 'auth-token'];
   if (!allowed.includes(cmd)) return fail(`Unknown command: ${cmd}\n${USAGE}`);
   if (rest.includes('--help') || rest.includes('-h')) return ok(USAGE);
-  const badFlag = cmd !== 'export' && cmd !== 'auth-token' ? rest.find((a) => a.startsWith('-')) : undefined;
+  const badFlag =
+    cmd !== 'export' && cmd !== 'auth-token'
+      ? rest.find((a) => a.startsWith('-') && !(cmd === 'rollback' && a === '--reanchor'))
+      : undefined;
   if (badFlag) return fail(`Unknown option: ${badFlag}\n${USAGE}`);
   const noArgCmds = ['check', 'status', 'selftest', 'migrate'];
   if (noArgCmds.includes(cmd) && rest.length > 0) return fail(`Unexpected argument: ${rest[0]}\n${USAGE}`);
@@ -467,7 +493,7 @@ export async function runCli(argv: readonly string[], options?: CliOptions): Pro
     check: () => cmdCheck(cwd),
     status: () => cmdStatus(cwd, dshHome),
     debt: () => cmdDebt(cwd, rest, dshHome),
-    rollback: () => cmdRollback(cwd, rest),
+    rollback: () => cmdRollback(cwd, rest, dshHome, options),
     selftest: () => cmdSelftest(),
     export: () => cmdExport(cwd, rest, dshHome),
   };

@@ -17,6 +17,7 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
   consumeOutOfBandAuthToken,
+  containsAuthToken,
   ControlPlaneTamperedError,
   execHardenedGit,
   extractAuthTokenFromText,
@@ -119,13 +120,22 @@ async function handleHumanOutOfBandToken(
   agent: DshAgent,
   deps: PreStepGateDeps,
 ): Promise<string> {
-  const repoHash = await computeRepoHash(ws);
+  // V2-R3 A3: without a session binding there is no target run to check the token against, and the command would
+  // fall through to whatever `getActiveRun` returns. Fail closed; the token is left unconsumed for the right session.
   const binding = deps.state.sessionToRun.get(deps.state.resolveRootSession(sid));
+  if (!binding) {
+    return (
+      `[BERRYCODE AUTH-TOKEN REJECTED] No BerryCode run is bound to this session, so the token cannot be matched to a run. ` +
+      'Send the token from the session that owns the run, or run `berrycode auth-token <runId> <action>` from that repo ' +
+      'and paste the token into that session.'
+    );
+  }
+  const repoHash = await computeRepoHash(ws);
   const consumed = consumeOutOfBandAuthToken({
     token,
     repoHash,
     ...(deps.config?.dshHome ? { dshHome: deps.config.dshHome } : {}),
-    ...(binding ? { expectedRunId: binding.runId } : {}),
+    expectedRunId: binding.runId,
   });
   if (!consumed.ok) return `[BERRYCODE AUTH-TOKEN REJECTED] ${consumed.reason}`;
   const { action, note, noteId } = consumed.meta;
@@ -233,6 +243,10 @@ function tamperedHaltError(runId: string): Error {
   );
 }
 
+export const AUTH_TOKEN_EMBEDDED_REJECTION =
+  '[BERRYCODE AUTH-TOKEN REJECTED] An auth token is only accepted when the whole message is exactly the token ' +
+  '(no other text). Nothing was consumed; re-send the token by itself.';
+
 /** Returns the human-facing result text when the input was a handled control command / token, else null. */
 async function tryHandleHumanControlInput(
   userText: string,
@@ -245,6 +259,9 @@ async function tryHandleHumanControlInput(
   if (authToken) {
     return handleHumanOutOfBandToken(authToken, sid, ws, agent, deps);
   }
+  // V2-R3 S3: a token embedded in prose is never an authorisation. Fail closed with a clear notice instead of
+  // silently handing the (still valid) token to the model context.
+  if (userText && containsAuthToken(userText)) return AUTH_TOKEN_EMBEDDED_REJECTION;
   if (!userText || !BERRY_CMD_RE.test(userText)) return null;
   const parsed = parseBerryCommand(userText);
   if (parsed.kind === 'start' || parsed.kind === 'resume') return null;
@@ -264,7 +281,7 @@ async function tryHandleHumanControlInput(
 function isControlBearing(m: DshUserMessage): boolean {
   if (m.source?.kind !== 'user') return false;
   const text = extractUserText([m]);
-  return extractAuthTokenFromText(text) !== null || BERRY_CMD_RE.test(text);
+  return containsAuthToken(text) || BERRY_CMD_RE.test(text);
 }
 
 /**

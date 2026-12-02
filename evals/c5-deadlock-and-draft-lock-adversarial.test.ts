@@ -6,7 +6,9 @@
  *  3. Wildcard literals (`**`, `*`, `?`, symlink-to-wildcard) in lockedTestPaths -> rejected fail-closed by lock_plan
  *  4. Unproven draft oracle NEVER unlocks vitest.config.mjs / conftest.py / package.json / node_modules/.bin/vitest closure hashes
  *  5. Unrelated active unit (non-intersecting reqIds) CANNOT edit a draft test
- *  6. Alternating pre-execute block + post-dispatch bash rollback STILL trips C5_DEADLOCK
+ *  6. Alternating pre-execute block + post-dispatch bash rollback STILL trips C5_DEADLOCK. R3-C1/C2: six DISTINCT
+ *     blocks no longer trip (window total 24); the sixth IDENTICAL edit (11th block overall) trips on same=6, and the
+ *     per-run block budget (40) is covered by packages/dsh-host/tests/r3-firewall-gaps.test.ts.
  *  7. Already-PAUSED(HUMAN_PAUSE) Run receiving 6 blocked calls keeps HUMAN_PAUSE, and IDLE Run is NEVER resurrected
  *  8. slice_closeout preserves required nongoal_guard oracle (reqIds: []) & normalizes partial-scope READY_FOR_100PCT_CLOSEOUT -> REFINE_NEXT_SLICE
  *  9. berrycode/repos shell boundary evasions 100% blocked pre-execute (R1_CONTROL_PLANE)
@@ -1125,8 +1127,9 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     );
     await harness.callTool('berry_step', { action: 'claim_unit', unitId: 'T-M' }, execCtx);
 
-    // Interleave: #1 pre-exec, #2 post-dispatch bash rollback, #3 pre-exec, #4 post-dispatch bash rollback, #5 pre-exec
-    for (let step = 1; step <= 5; step += 1) {
+    // Interleave: odd = pre-exec block, even = post-dispatch bash rollback. R3-C1: the 6 distinct blocks no longer trip;
+    // the 6th identical edit (step 11) trips on same=6 — bash rollbacks in between never reset the window.
+    for (let step = 1; step <= 10; step += 1) {
       if (step % 2 === 1) {
         const pre = await harness.dispatchTool('edit', { file_path: 'src/outside.mjs' }, execCtx, () => ({
           isError: false,
@@ -1149,15 +1152,14 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
       expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('EXECUTING');
     }
 
-    // #6 post-dispatch bash rollback MUST trip C5_DEADLOCK using the shared consecutive counter!
-    const sixth = await harness.dispatchTool('bash', { command: 'echo "rollback-6"' }, execCtx, () => {
-      writeFileSync(join(repoRoot, 'tests/mod.test.mjs'), '// tamper 6\n', 'utf8');
-      return { isError: false, content: 'mutated' };
-    });
+    // #11 pre-execute block MUST trip C5_DEADLOCK on the shared same-key counter (6 identical edits).
+    const sixth = await harness.dispatchTool('edit', { file_path: 'src/outside.mjs' }, execCtx, () => ({
+      isError: false,
+      content: 'unreachable',
+    }));
     expect(sixth.isError).toBe(true);
     expect(sixth.content).toContain('[C5_DEADLOCK]');
-    expect(sixth.content).toContain('paused after 6 consecutive firewall blocks');
-    expect(sixth.content).toContain('rolledBack: tests/mod.test.mjs');
+    expect(sixth.content).toContain('paused after 11 consecutive firewall blocks (same=6');
     expect(readFileSync(join(repoRoot, 'tests/mod.test.mjs'), 'utf8')).toBe(originalTest);
 
     expect(store.runInShortTx((tx) => tx.getRun(runId))?.state).toBe('PAUSED');

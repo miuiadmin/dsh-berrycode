@@ -46,26 +46,122 @@ function nonEmpty(v: unknown): string | null {
   return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
 }
 
+const EXTRA_PATH_ARG_KEYS = ['old_path', 'new_path', 'filename', 'file', 'source', 'from', 'to'] as const;
+const PATH_LIST_KEYS = ['paths', 'files', 'edits', 'changes', 'targets'] as const;
+const PATH_ITEM_KEYS = ['path', 'file_path', 'filePath', 'file', 'name', 'target', 'dest', 'destination', 'old_path', 'new_path'] as const;
+const HOST_INTERNAL_TOOLS = new Set(['berry_plan', 'berry_step', 'berry_recall']);
+const PATCH_TEXT_KEYS = ['patch', 'patchText', 'patch_text', 'diff', 'unifiedDiff', 'unified_diff'] as const;
+const KNOWN_ARG_KEYS = new Set<string>([
+  ...PATH_ARG_KEYS,
+  ...EXTRA_PATH_ARG_KEYS,
+  ...PATH_LIST_KEYS,
+  ...PATH_ITEM_KEYS,
+  ...PATCH_TEXT_KEYS,
+  'input',
+  'content',
+]);
+/** 这些键的值是 shell 脚本 / 文本 / 模式，不是路径：shell 由 checkShellExecution 单独判定，文本里出现 `src/x` 不构成写目标。 */
+const NON_PATH_ARG_KEYS = new Set([
+  'command', 'cmd', 'script', 'shell', 'pattern', 'question', 'prompt', 'text', 'query', 'description', 'title', 'summary',
+  'old_string', 'new_string', 'new_str', 'file_text', 'content', 'instructions', 'message', 'objective', 'statement', 'answer', 'output',
+]);
+const MAX_EXTRACTED_PATHS = 256;
+const MAX_SCANNED_STRING = 4096;
+
+const looksLikePath = (s: string): boolean =>
+  s.length <= MAX_SCANNED_STRING && !/[\r\n\0]/.test(s) && (s.startsWith('/') || s.startsWith('~') || /[/\\]/.test(s) || /\.[A-Za-z0-9]{1,12}$/.test(s));
+
+const stripPatchPrefix = (p: string): string => nonEmpty(p.trim().replace(/^["']|["']$/g, '').replace(/^[ab]\//, '')) ?? '';
+
+/** `diff --git a/x b/y`、`rename|copy from|to`、`Binary files a/x and b/y differ`、`*** (update|add|delete|move to) file:`（大小写不敏感、允许前导空格）。 */
+function patchPaths(text: string, add: (v: unknown) => void): void {
+  for (const m of text.matchAll(/^\s*\*\*\*\s+(?:update file|add file|delete file|move to):\s*(.+)$/gim)) add(stripPatchPrefix(m[1]!));
+  for (const m of text.matchAll(/^\s*(?:\+\+\+|---)\s+([^\t\r\n]+)/gm)) {
+    const p = stripPatchPrefix(m[1]!);
+    if (p && p !== '/dev/null') add(p);
+  }
+  for (const m of text.matchAll(/^\s*(?:rename|copy)\s+(?:from|to)\s+(\S.*)$/gim)) add(stripPatchPrefix(m[1]!));
+  for (const m of text.matchAll(/^\s*diff --git\s+(\S+)\s+(\S+)\s*$/gim)) {
+    add(stripPatchPrefix(m[1]!));
+    add(stripPatchPrefix(m[2]!));
+  }
+  for (const m of text.matchAll(/^\s*Binary files?:?\s+(\S+?)\s+and\s+(\S+?)(?:\s+differ)?\.?\s*$/gim)) {
+    add(m[1]);
+    add(m[2]);
+  }
+}
+
+function scanUnknownValues(v: unknown, add: (v: unknown) => void, depth: number, seen: Set<object>): void {
+  if (depth > 4 || v === null || typeof v === 'number' || typeof v === 'boolean') return;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (looksLikePath(s) && !/\s/.test(s)) {
+      add(s);
+      return;
+    }
+    if (s.length > 65_536) return;
+    for (const line of s.split(/\r?\n/)) {
+      const t = line.trim();
+      if (t && !/^[-+@\\|]/.test(t) && looksLikePath(t)) add(t);
+    }
+    return;
+  }
+  if (typeof v !== 'object' || seen.has(v)) return;
+  seen.add(v);
+  for (const x of Array.isArray(v) ? v : Object.values(v)) scanUnknownValues(x, add, depth + 1, seen);
+  seen.delete(v);
+}
+
 export function extractAllTargetPaths(exec: DshToolExecution): readonly string[] {
   const args = exec.arguments ?? {};
   const found = new Set<string>();
   const add = (v: unknown): void => {
     const s = nonEmpty(v);
-    if (s) found.add(s);
+    if (s && found.size < MAX_EXTRACTED_PATHS) found.add(s);
   };
   for (const key of PATH_ARG_KEYS) add(args[key]);
-  if (Array.isArray(args.paths)) args.paths.forEach(add);
-  const patchText = nonEmpty(args.patch) ?? (exec.name === 'apply_patch' ? nonEmpty(args.input) : null);
-  if (patchText) {
-    for (const m of patchText.matchAll(/^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+)$/gm)) {
-      add(m[1]?.trim().replace(/^["']|["']$/g, ''));
-    }
-    for (const m of patchText.matchAll(/^(?:\+\+\+|---)\s+([^\t\r\n]+)/gm)) {
-      const p = nonEmpty(m[1]?.trim().replace(/^["']|["']$/g, '').replace(/^[ab]\//, ''));
-      if (p && p !== '/dev/null') found.add(p);
+  for (const key of EXTRA_PATH_ARG_KEYS) add(args[key]);
+  for (const key of PATH_LIST_KEYS) addListItemPaths(args[key], add);
+  const patchText =
+    PATCH_TEXT_KEYS.map((k) => nonEmpty(args[k])).find((v) => v !== null) ?? (exec.name === 'apply_patch' ? nonEmpty(args.input) : null);
+  if (patchText) patchPaths(patchText, add);
+  // berry_plan / berry_step / berry_recall 的参数是治理结构（units / oracles 的 lockedTestPaths、argv 等），不是写目标。
+  if (found.size === 0 && HOST_INTERNAL_TOOLS.has(exec.name)) return [];
+  // berry_plan / berry_step / berry_recall 的参数是治理结构（units / oracles 的 lockedTestPaths、argv 等），不是写目标。
+  if (found.size === 0 && HOST_INTERNAL_TOOLS.has(exec.name)) return [];
+  if (found.size === 0) {
+    // R3-F6：未知参数形状（patchText / diff / changes{} / files[{path}] / edits[{file_path}] / 字符串 paths …）扫描值里的路径形态字符串；
+    // 仍提取不到即维持「无可提取路径 = 不透明写」在 PAUSED / 无租约下拒绝。
+    for (const [k, v] of Object.entries(args)) {
+      if (!KNOWN_ARG_KEYS.has(k) && !NON_PATH_ARG_KEYS.has(k)) scanUnknownValues(v, add, 0, new Set());
     }
   }
   return [...found];
+}
+
+function addListItemPaths(v: unknown, add: (x: unknown) => void): void {
+  if (typeof v === 'string') {
+    add(v);
+    return;
+  }
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    // `changes: { 'src/a.ts': '...' }`、`files: { path: '...' }`：对象键与嵌套值都按路径形态扫描。
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      if (looksLikePath(k)) add(k);
+      scanUnknownValues(val, add, 1, new Set());
+    }
+    return;
+  }
+  if (!Array.isArray(v)) return;
+  for (const item of v) {
+    if (typeof item === 'string') add(item);
+    else if (item && typeof item === 'object') {
+      for (const k of PATH_ITEM_KEYS) {
+        const val = (item as Record<string, unknown>)[k];
+        if (typeof val === 'string') add(val);
+      }
+    }
+  }
 }
 
 export function resolveEffectiveShellCwd(

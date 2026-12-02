@@ -43,7 +43,7 @@ const REG_TEST = [
 ].join('\n');
 const NEW_TEST = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { g } from './src/g.mjs';\ntest('g', () => { assert.equal(g(), 1); });\n";
 
-function initRepo(): { repoRoot: string; baseSha: string } {
+function initRepo(extraFiles: Record<string, string> = {}): { repoRoot: string; baseSha: string } {
   const repoRoot = mkdtempSync(join(tmpdir(), 'berry-baseline-attr-'));
   cleanupPaths.push(repoRoot);
   const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: repoRoot, encoding: 'utf8' }).trim();
@@ -54,6 +54,10 @@ function initRepo(): { repoRoot: string; baseSha: string } {
   writeFileSync(join(repoRoot, 'src', 'f.mjs'), 'export const f = (x) => x * 3;\n');
   writeFileSync(join(repoRoot, 'src', 'g.mjs'), 'export const g = () => 0;\n');
   writeFileSync(join(repoRoot, 'reg.test.mjs'), REG_TEST);
+  for (const [rel, body] of Object.entries(extraFiles)) {
+    mkdirSync(join(repoRoot, rel, '..'), { recursive: true });
+    writeFileSync(join(repoRoot, rel), body);
+  }
   git(['add', '-A']);
   git(['commit', '-m', 'init']);
   return { repoRoot, baseSha: git(['rev-parse', 'HEAD']) };
@@ -61,8 +65,12 @@ function initRepo(): { repoRoot: string; baseSha: string } {
 
 type OracleSpec = { readonly oracleId: string; readonly test: string };
 
-async function lockRun(config: DshPluginConfig, oracle: OracleSpec = { oracleId: 'O-REG', test: 'reg.test.mjs' }) {
-  const { repoRoot, baseSha } = initRepo();
+async function lockRun(
+  config: DshPluginConfig,
+  oracle: OracleSpec = { oracleId: 'O-REG', test: 'reg.test.mjs' },
+  extraFiles: Record<string, string> = {},
+) {
+  const { repoRoot, baseSha } = initRepo(extraFiles);
   if (oracle.test === 'new.test.mjs') writeFileSync(join(repoRoot, 'new.test.mjs'), NEW_TEST);
   const sessionId = 'sess-main';
   const runId = 'run-1';
@@ -98,7 +106,7 @@ async function lockRun(config: DshPluginConfig, oracle: OracleSpec = { oracleId:
     expect((await call('berry_step', { action: 'claim_unit', unitId: 'U-1' })).isError).toBe(false);
     return call('berry_step', { action: 'submit_unit', unitId: 'U-1', changedPaths: Object.keys(edits) });
   };
-  return { oracleRow, verificationEvents, submit };
+  return { repoRoot, oracleRow, verificationEvents, submit };
 }
 
 const UNRELATED_EDIT = { 'src/g.mjs': 'export const g = () => 1;\n' };
@@ -123,7 +131,7 @@ describe('V2-R10 opt-in baseline attribution', () => {
     expect(h.oracleRow().proofStatus).toBe('failed');
     expect(h.verificationEvents()).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ oracleId: 'O-REG', ok: false, baselineAttributed: true }),
+        expect.objectContaining({ oracleId: 'O-REG', ok: false, baselineAttributed: true, baselineFailureIdsPresent: expect.any(Boolean) }),
         expect.objectContaining({ phase: 'rung4_coverage', baselineAttributed: ['O-REG'] }),
       ]),
     );
@@ -168,5 +176,71 @@ describe('V2-R10 opt-in baseline attribution', () => {
     expect(isBaselineAttributedFailure({ ...base, config: {} })).toBe(false);
     expect(isBaselineAttributedFailure({ ...base, config: { baselineAttribution: false } })).toBe(false);
     expect(isBaselineAttributedFailure({ ...base, config: { baselineAttribution: true }, changedPaths: [] })).toBe(false);
+  });
+});
+
+describe('V2-R10 baseline signature includes the failing test identifiers', () => {
+  const receipt = (failedTestIds: readonly string[] | undefined, summary = 'Oracle failed (exit=1, passed=2, failed=1)') => ({
+    oracleId: 'O-REG', ok: false, exitCode: 1, durationMs: 1, passedCount: 2, failedCount: 1, skippedCount: 0,
+    coveredPaths: [], v8DiffCoverage: null, summary, errorCode: 'ORACLE_FAILED' as const, failedTestIds,
+  });
+
+  it('same counts, different failing names -> different signatures', () => {
+    const a = baselineFailureSignature('run-1', 'O-REG', receipt(['f doubles']));
+    const b = baselineFailureSignature('run-1', 'O-REG', receipt(['g returns one']));
+    expect(a).toMatch(/^baseline:[0-9a-f]{64}$/);
+    expect(a).not.toBe(b);
+  });
+
+  it('identical failure -> same signature (order and duplicates do not matter)', () => {
+    const a = baselineFailureSignature('run-1', 'O-REG', receipt(['b', 'a']));
+    const b = baselineFailureSignature('run-1', 'O-REG', receipt([' a ', 'b', 'a', '']));
+    expect(a).toBe(b);
+  });
+
+  it('a receipt without identifiers keeps the count-only signature and differs from the identified one', () => {
+    const none = baselineFailureSignature('run-1', 'O-REG', receipt(undefined));
+    expect(none).toBe(baselineFailureSignature('run-1', 'O-REG', receipt([])));
+    expect(none).not.toBe(baselineFailureSignature('run-1', 'O-REG', receipt(['a'])));
+  });
+
+  it('isBaselineAttributedFailure refuses a count-only match when the framework named no failing case', () => {
+    const baseReceipt = { ...receipt(['f doubles']) };
+    const oracle: OracleRecord = {
+      oracleId: 'O-REG', reqIds: ['REQ-1'], kind: 'unit', argv: ['node'], proofStatus: 'failed', dirtyEpoch: 0, provenEpoch: null,
+      lastExitCode: 1, baselineFailureSig: baselineFailureSignature('run-1', 'O-REG', baseReceipt),
+    };
+    const input = {
+      runId: 'run-1', oracle, unitWave: 1, lockedTestPaths: ['reg.test.mjs'], closurePaths: ['src/f.mjs'],
+      baseFiles: new Set(['reg.test.mjs', 'src/f.mjs']), changedPaths: ['src/g.mjs'],
+      failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', chainFailed: false, config: { baselineAttribution: true },
+    };
+    // Report could name cases but named none: not identical, even though the counts are unchanged.
+    expect(isBaselineAttributedFailure({ ...input, receipt: receipt([]) })).toBe(false);
+  });
+
+  it('e2e: same pass/fail counts, different failing case names -> not attributed (identifiers come from the node TAP report)', async () => {
+    // Baseline: 'f doubles' fails and cases/a.json fails (1 passed, 2 failed). The unit swaps a.json for b.json:
+    // counts unchanged, failing identifiers differ. Count-only signatures would have laundered this as baseline.
+    const h = await lockRun({ baselineAttribution: true }, undefined, { 'cases/a.json': '{"ok":false}\n' });
+    expect(h.oracleRow().baselineFailureSig).toMatch(/^baseline:/);
+    rmSync(join(h.repoRoot, 'cases', 'a.json'));
+    const sub = await h.submit({ ...UNRELATED_EDIT, 'cases/b.json': '{"ok":false}\n' });
+    expect(parseBody(sub)).toMatchObject({ ok: false, code: 'ORACLE_FAILED', failedOracleId: 'O-REG' });
+  });
+
+  it('isBaselineAttributedFailure refuses an identified baseline failure that now fails on different cases', () => {
+    const baseReceipt = receipt(['f doubles']);
+    const oracle: OracleRecord = {
+      oracleId: 'O-REG', reqIds: ['REQ-1'], kind: 'unit', argv: ['node'], proofStatus: 'failed', dirtyEpoch: 0, provenEpoch: null,
+      lastExitCode: 1, baselineFailureSig: baselineFailureSignature('run-1', 'O-REG', baseReceipt),
+    };
+    const input = {
+      runId: 'run-1', oracle, unitWave: 1, lockedTestPaths: ['reg.test.mjs'], closurePaths: ['src/f.mjs'],
+      baseFiles: new Set(['reg.test.mjs', 'src/f.mjs']), changedPaths: ['src/g.mjs'],
+      failCode: 'ORACLE_FAILED', failCat: 'DETERMINISTIC_CODE_DEFECT', chainFailed: false, config: { baselineAttribution: true },
+    };
+    expect(isBaselineAttributedFailure({ ...input, receipt: baseReceipt })).toBe(true);
+    expect(isBaselineAttributedFailure({ ...input, receipt: receipt(['g returns one']) })).toBe(false);
   });
 });

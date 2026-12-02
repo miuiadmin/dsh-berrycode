@@ -2,6 +2,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  RECALL_PREWARM_MAX_BYTES,
   normalizePosixPath,
   truncateUtf8,
   type GitRecoveryPlan,
@@ -11,7 +12,8 @@ import {
 import { execHardenedGit, listDirtyPaths, toRepoRel } from './git-workspace.js';
 import { isPidAlive as probePidAlive, OID_RE } from './internal.js';
 
-export const RECOVERY_BRIEFING_MAX_BYTES = 1536;
+/** V2-R11: alias of the single-source cap in @berrycode/core (kept for existing importers). */
+export const RECOVERY_BRIEFING_MAX_BYTES = RECALL_PREWARM_MAX_BYTES;
 export const RING_LOG_HEAD_BYTES = 16 * 1024;
 export const RING_LOG_TAIL_BYTES = 64 * 1024;
 export const LOG_DIR_MAX_BYTES = 50 * 1024 * 1024;

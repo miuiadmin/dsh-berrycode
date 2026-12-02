@@ -3,8 +3,10 @@
  *
  * Replaces the compressed physical-line ceiling (which incentivized 3,000-char single-line
  * minification) with format-independent AST scale/complexity + anti-minification readability
- * thresholds, ratcheted against `code-health-baseline.json` during M4–M6 and enforced at
- * zero-exemption strictness once legacy files are formatted in M7.
+ * thresholds. Since M7 the gate is enforced at zero-exemption strictness: the M4–M6 ratchet
+ * baseline (`code-health-baseline.json`) was deleted together with its loader, every file under
+ * the scanned `src/` trees (recursively) is held to the same constants, and
+ * `release-gate-integrity.test.ts` asserts `baselineActive === false` so it cannot come back.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
@@ -17,16 +19,17 @@ export const MAX_STATEMENTS_PER_FILE = 600;
 export const MAX_FUNCTION_COMPLEXITY = 20;
 export const MAX_FUNCTION_STATEMENTS = 120;
 
+/** `packages/<pkg>/src` trees covered by the LOC count and the code-health gate (scanned recursively). */
 export const CORE_LOC_PACKAGES = [
   'core/src',
   'engines/src',
   'dsh-host/src',
-  'dsh-host/src/bridges',
   'client/src',
   'cli/src',
 ] as const;
 
-export const CODE_HEALTH_BASELINE_PATH = resolve(import.meta.dirname, 'code-health-baseline.json');
+/** Directory names never descended into: test/fixture trees and build output are not shipped production source. */
+export const CODE_HEALTH_EXCLUDED_DIRS = ['node_modules', 'dist', 'lib', 'tests', 'test', '__tests__', 'fixtures', '__fixtures__'] as const;
 
 export interface FileHealthMetrics {
   readonly overWidthLines: number;
@@ -37,11 +40,6 @@ export interface FileHealthMetrics {
   readonly maxFnComplexity: number;
   readonly maxFnStatements: number;
 }
-
-export type CodeHealthBaseline = Readonly<Record<string, Pick<
-  FileHealthMetrics,
-  'overWidthLines' | 'multiStmtLines' | 'statements' | 'overComplexFns'
->>>;
 
 export interface CodeHealthViolation {
   readonly file: string;
@@ -63,18 +61,34 @@ export function countPhysicalLines(text: string): number {
   return text.replace(/\r?\n$/, '').split(/\r?\n/).length;
 }
 
+function isExcludedDir(name: string): boolean {
+  return (CODE_HEALTH_EXCLUDED_DIRS as readonly string[]).includes(name);
+}
+
+/** Recursive `.ts` walk (skipping `CODE_HEALTH_EXCLUDED_DIRS`): a nested directory cannot escape the gate. */
+function collectSourceFiles(absDir: string): string[] {
+  if (!existsSync(absDir)) return [];
+  const out: string[] = [];
+  for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (!isExcludedDir(entry.name)) out.push(...collectSourceFiles(join(absDir, entry.name)));
+    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+      out.push(join(absDir, entry.name));
+    }
+  }
+  return out;
+}
+
 export function countCoreLoc(): { total: number; byPackage: Record<string, number> } {
   const byPackage: Record<string, number> = {};
   let total = 0;
 
   for (const relDir of CORE_LOC_PACKAGES) {
     const packageName = relDir.slice(0, relDir.indexOf('/'));
-    const absDir = join(REPO_ROOT, 'packages', relDir);
     let packageLoc = 0;
 
-    for (const entry of readdirSync(absDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
-      packageLoc += countPhysicalLines(readFileSync(join(absDir, entry.name), 'utf8'));
+    for (const absPath of collectSourceFiles(join(REPO_ROOT, 'packages', relDir))) {
+      packageLoc += countPhysicalLines(readFileSync(absPath, 'utf8'));
     }
 
     byPackage[packageName] = (byPackage[packageName] ?? 0) + packageLoc;
@@ -220,22 +234,16 @@ export function measureSourceHealth(sourceText: string, fileName: string): FileH
   };
 }
 
-export function loadCodeHealthBaseline(baselinePath = CODE_HEALTH_BASELINE_PATH): CodeHealthBaseline | null {
-  if (!existsSync(baselinePath)) return null;
-  return JSON.parse(readFileSync(baselinePath, 'utf8')) as CodeHealthBaseline;
-}
-
+/** Every production `.ts` file under `CORE_LOC_PACKAGES` (recursive, exclusions applied), repo-relative sorted. */
 export function listCoreSourceFiles(repoRoot = REPO_ROOT): string[] {
   const files: string[] = [];
   for (const relDir of CORE_LOC_PACKAGES) {
-    const absDir = join(repoRoot, 'packages', relDir);
-    if (!existsSync(absDir)) continue;
-    for (const entry of readdirSync(absDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
-      files.push(join(absDir, entry.name));
-    }
+    files.push(...collectSourceFiles(join(repoRoot, 'packages', relDir)));
   }
-  return files.sort();
+  return files
+    .map((absPath) => relative(repoRoot, absPath).replace(/\\/g, '/'))
+    .sort()
+    .map((rel) => join(repoRoot, rel));
 }
 
 /**
@@ -310,10 +318,20 @@ export function evaluateBundleSizes(
   return { entries, violations };
 }
 
-export function evaluateCoreCodeHealth(
-  repoRoot = REPO_ROOT,
-  baseline: CodeHealthBaseline | null = loadCodeHealthBaseline(),
-): CoreCodeHealthReport {
+/** Zero-exemption ceilings: over-width and multi-statement lines must be 0; the rest are the module constants. */
+export const CODE_HEALTH_CEILINGS = {
+  overWidthLines: 0,
+  multiStmtLines: 0,
+  statements: MAX_STATEMENTS_PER_FILE,
+  overComplexFns: 0,
+} as const satisfies Record<keyof Pick<FileHealthMetrics, 'overWidthLines' | 'multiStmtLines' | 'statements' | 'overComplexFns'>, number>;
+
+/**
+ * Zero-exemption evaluation of every file under `CORE_LOC_PACKAGES` against `CODE_HEALTH_CEILINGS`.
+ * `baselineActive` is always `false`: the M4–M6 ratchet baseline was removed in M7 and
+ * `release-gate-integrity.test.ts` pins this so no per-file exemption can be reintroduced.
+ */
+export function evaluateCoreCodeHealth(repoRoot = REPO_ROOT): CoreCodeHealthReport {
   const files = listCoreSourceFiles(repoRoot);
   const byFile: Record<string, FileHealthMetrics> = {};
   const violations: CodeHealthViolation[] = [];
@@ -323,11 +341,10 @@ export function evaluateCoreCodeHealth(
     const metrics = measureSourceHealth(readFileSync(absPath, 'utf8'), rel);
     byFile[rel] = metrics;
 
-    const base = baseline?.[rel];
-    const widthCeil = base?.overWidthLines ?? 0;
-    const multiCeil = base?.multiStmtLines ?? 0;
-    const stmtCeil = Math.max(MAX_STATEMENTS_PER_FILE, base?.statements ?? MAX_STATEMENTS_PER_FILE);
-    const complexCeil = base?.overComplexFns ?? 0;
+    const widthCeil = CODE_HEALTH_CEILINGS.overWidthLines;
+    const multiCeil = CODE_HEALTH_CEILINGS.multiStmtLines;
+    const stmtCeil = CODE_HEALTH_CEILINGS.statements;
+    const complexCeil = CODE_HEALTH_CEILINGS.overComplexFns;
 
     if (metrics.overWidthLines > widthCeil) {
       violations.push({
@@ -369,7 +386,7 @@ export function evaluateCoreCodeHealth(
 
   return {
     filesScanned: files.length,
-    baselineActive: baseline !== null,
+    baselineActive: false,
     byFile,
     violations,
   };

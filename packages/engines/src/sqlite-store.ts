@@ -5,7 +5,6 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
   computeEventHash,
   GENESIS_HASH,
-  verifyEventHashChain,
   type AmendmentReconcileInput,
   type AmendmentReconcileResult,
   type IntegritySentinelResult,
@@ -18,6 +17,10 @@ import {
 } from '@berrycode/core';
 import { isPidAlive } from './internal.js';
 import { runSqliteMigrations, SCHEMA_V1_OBJECTS } from './sqlite-migrations.js';
+import { anchorPathFor, readStateAnchor, StateAnchorTracker, writeStateAnchor, type AnchorReadResult } from './sqlite-store-anchor.js';
+import { verifyRunsEventConsistency } from './sqlite-store-consistency.js';
+export { anchorPathFor, readStateAnchor } from './sqlite-store-anchor.js';
+export { verifyRunsEventConsistency } from './sqlite-store-consistency.js';
 import {
   assertSchemaCurrent,
   buildUpsertSql,
@@ -108,6 +111,11 @@ export class SqliteStateStore implements StateStorePort {
   #sentinel: SentinelTriple;
   #inTx = false;
   #lastRekey: RekeyResult | null = null;
+  /** V2-R3 S1(c): null for `:memory:`; otherwise read before any DB access so it can never be ahead of the DB snapshot. */
+  readonly #anchorPath: string | null;
+  readonly #anchorOnDisk: AnchorReadResult;
+  /** V2-R3 S1(c): per-run digest state; null for `:memory:` and forensic opens. */
+  readonly #anchorTracker: StateAnchorTracker | null;
 
   private constructor(
     db: DatabaseSync,
@@ -117,6 +125,7 @@ export class SqliteStateStore implements StateStorePort {
     readOnly = false,
     workspaceRoot?: string,
     forensic = false,
+    anchor: AnchorReadResult = { kind: 'missing' },
   ) {
     this.#db = db;
     this.dbPath = dbPath;
@@ -124,9 +133,14 @@ export class SqliteStateStore implements StateStorePort {
     this.#now = now;
     this.#readOnly = readOnly;
     this.#workspaces = new Set(workspaceRoot ? this.#expandWs(workspaceRoot) : []);
+    this.#anchorPath = dbPath === ':memory:' ? null : anchorPathFor(dbPath);
+    this.#anchorOnDisk = anchor;
     this.#assertSchemaInventory();
-    if (!(readOnly && forensic)) this.#assertEventChainsOnOpen();
+    this.#anchorTracker = this.#anchorPath === null || (readOnly && forensic) ? null : new StateAnchorTracker(this.#db);
+    if (!(readOnly && forensic)) this.#assertOpenIntegrity();
     this.#sentinel = this.#captureSentinel();
+    // First upgrade (existing DB, no anchor yet) and every writable open: materialise the anchor immediately.
+    if (!readOnly) this.#writeAnchor();
   }
 
   static open(options: SqliteStateStoreOptions): SqliteStateStore {
@@ -141,10 +155,13 @@ export class SqliteStateStore implements StateStorePort {
     const file = dbPath;
     const pidAlive = options.isPidAlive ?? isPidAlive;
     const clock = options.now ?? (() => Date.now());
+    // V2-R3 S1(c): read the anchor before touching the DB, so a concurrent host commit between the two reads can only
+    // make the DB *ahead* of the anchor (allowed), never behind (false tamper).
+    const anchor: AnchorReadResult = file !== ':memory:' && existsSync(file) ? readStateAnchor(anchorPathFor(file)) : { kind: 'missing' };
     const launch = (db: DatabaseSync, readOnly: boolean, setup: () => void): SqliteStateStore => {
       try {
         setup();
-        return new SqliteStateStore(db, file, pidAlive, clock, readOnly, options.workspaceRoot, options.forensic === true);
+        return new SqliteStateStore(db, file, pidAlive, clock, readOnly, options.workspaceRoot, options.forensic === true, anchor);
       } catch (err) {
         db.close();
         throw err;
@@ -220,27 +237,32 @@ export class SqliteStateStore implements StateStorePort {
     this.#ownerMeta.delete(runId);
   }
 
-  /** V2-R08: verification only reads, so it runs for read-only opens (CLI status/export) as well. */
-  #assertEventChainsOnOpen(): void {
-    const rows = this.#db
-      .prepare(
-        "SELECT run_id FROM runs WHERE state != 'IDLE' " +
-          'UNION SELECT run_id FROM (SELECT run_id FROM runs ORDER BY updated_at DESC LIMIT 1)',
-      )
-      .all() as { run_id: string }[];
-    for (const r of rows) {
-      const evs = this.#db
-        .prepare('SELECT kind, event_hash, payload_json FROM events WHERE run_id = ? ORDER BY seq ASC')
-        .all(r.run_id) as { kind: string; event_hash: string; payload_json: string }[];
-      const check = verifyEventHashChain(
-        evs.map((e) => ({ kind: e.kind, eventHash: e.event_hash, payloadJson: e.payload_json })),
-      );
-      if (!check.ok) {
-        throw new ControlPlaneTamperedError(
-          `Offline event hash chain tamper detected on open for ${r.run_id} at index ${check.brokenAtIndex}`,
-        );
-      }
+  /**
+   * V2-R08 / V2-R3 S1: verification only reads, so it runs for read-only opens (CLI status/export) as well.
+   * (a)+(b) every run's hash chain and run <-> last-transition consistency; (c) rollback/truncation anchor.
+   * Forensic (read-only) opens skip everything so a tampered DB can still be exported for inspection.
+   */
+  #assertOpenIntegrity(): void {
+    const detail = verifyRunsEventConsistency(this.#db);
+    if (detail !== null) throw new ControlPlaneTamperedError(detail);
+    if (this.#anchorOnDisk.kind === 'corrupt') {
+      throw new ControlPlaneTamperedError(`${this.#anchorOnDisk.detail} (${this.#anchorPath})`);
     }
+    if (this.#anchorOnDisk.kind === 'ok' && this.#anchorTracker) {
+      const anchorDetail = this.#anchorTracker.verify(this.#anchorOnDisk.anchor, this.#runIds());
+      if (anchorDetail !== null) throw new ControlPlaneTamperedError(anchorDetail);
+    }
+  }
+
+  #runIds(): string[] {
+    return (this.#db.prepare('SELECT run_id FROM runs').all() as { run_id: string }[]).map((r) => String(r.run_id));
+  }
+
+  /** V2-R3 S1(c): folded forward from the DB after every committed write tx (and on close); never for read-only/:memory:. */
+  #writeAnchor(): void {
+    if (this.#readOnly || this.#anchorPath === null || !this.#anchorTracker) return;
+    this.#anchorTracker.sync(this.#db, this.#runIds());
+    writeStateAnchor(this.#anchorPath, this.#anchorTracker.toJSON());
   }
 
   #assertSchemaInventory(): void {
@@ -261,12 +283,27 @@ export class SqliteStateStore implements StateStorePort {
       } catch {
         // ignore
       }
+    } else {
+      this.#writeAnchorOnClose();
     }
     for (const id of [...this.#owners.keys()]) this.#clearOwner(id);
     try {
       this.#db.close();
     } catch {
       // already closed
+    }
+  }
+
+  /**
+   * Only an untampered store may refresh the anchor on close: a host that already flagged CONTROL_PLANE_TAMPERED in
+   * memory must not legitimise the tampered on-disk state by anchoring it. Never throws (close runs in finally blocks).
+   */
+  #writeAnchorOnClose(): void {
+    try {
+      if (!this.#evalSentinel().ok) return;
+      this.#writeAnchor();
+    } catch {
+      // best effort: the previous anchor stays on disk and is a safe prefix of the DB
     }
   }
 
@@ -620,6 +657,8 @@ export class SqliteStateStore implements StateStorePort {
       }
       this.#db.exec('COMMIT;');
       this.#sentinel = nextSentinel;
+      // After COMMIT only: an anchor written before a failed commit would be ahead of the DB (false tamper on next open).
+      this.#writeAnchor();
       return result;
     } catch (err) {
       try {

@@ -5,6 +5,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 
 export interface V2CliDeps {
   readonly cwd: string;
@@ -31,25 +32,82 @@ export interface V2CliResult {
 const ok = (text: string): V2CliResult => ({ exitCode: 0, stdout: text.endsWith('\n') ? text : `${text}\n`, stderr: '' });
 const fail = (text: string): V2CliResult => ({ exitCode: 1, stdout: '', stderr: text.endsWith('\n') ? text : `${text}\n` });
 
-function collectPpidChain(): number[] {
-  const chain: number[] = [];
-  let cur = process.ppid;
-  for (let depth = 0; depth < 16 && Number.isSafeInteger(cur) && cur > 0; depth += 1) {
-    chain.push(cur);
-    if (cur <= 1) break;
-    try {
-      const out = execFileSync('ps', ['-o', 'ppid=', '-p', String(cur)], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      const next = Number(out);
-      if (!Number.isSafeInteger(next) || next <= 0 || next === cur) break;
-      cur = next;
-    } catch {
-      break;
-    }
+/**
+ * V2-R3 A1: `ps` is never resolved through PATH (a model child process can plant a fake `ps` first on PATH and hide the
+ * agent host from the ppid chain). Absolute binary only, scrubbed environment (no PATH lookup, no locale/PS_* vars).
+ */
+const PS_ENV = { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' } as const;
+const PS_CANDIDATES = ['/bin/ps', '/usr/bin/ps'] as const;
+const MAX_PPID_DEPTH = 16;
+
+export type PsRunner = (pid: number) => string | null;
+export type PpidChainResult = { readonly ok: true; readonly chain: number[] } | { readonly ok: false; readonly reason: string };
+
+export function resolvePsPath(): string | null {
+  for (const cand of PS_CANDIDATES) {
+    if (existsSync(cand)) return cand;
   }
-  return chain;
+  // Only when no absolute candidate exists: ask the shell builtin (`command -v` never runs a PATH binary itself).
+  try {
+    const out = execFileSync('/bin/sh', ['-c', 'command -v ps'], { encoding: 'utf8', env: PS_ENV, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return isAbsolute(out) && existsSync(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function runPsAbsolute(pid: number): string | null {
+  const psPath = resolvePsPath();
+  if (!psPath) return null;
+  const exec = (columns: string): string | null => {
+    try {
+      return execFileSync(psPath, ['-o', columns, '-p', String(pid)], {
+        encoding: 'utf8',
+        env: PS_ENV,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch {
+      return null;
+    }
+  };
+  const withSess = exec('ppid=,sess=');
+  if (withSess !== null) return withSess;
+  // busybox ps has no `sess` column: fall back to ppid only (`-` placeholder), which just requires reaching pid 1.
+  const ppidOnly = exec('ppid=');
+  return ppidOnly === null ? null : `${ppidOnly.trim()} -`;
+}
+
+/**
+ * Walks ppid -> ... -> 1 and returns the chain for the owner-pid check. Fails closed (ok=false) when the walk does not
+ * terminate at pid 1, or at a session leader (pid === sess) above which `ps` cannot continue: a truncated chain would
+ * let ancestors of the caller escape the check. `runPs` is injectable for tests only.
+ */
+export function collectPpidChain(runPs: PsRunner = runPsAbsolute, ppid = process.ppid): PpidChainResult {
+  const chain: number[] = [];
+  let cur = ppid;
+  let leaderSeen = false;
+  for (let depth = 0; depth < MAX_PPID_DEPTH; depth += 1) {
+    if (!Number.isSafeInteger(cur) || cur <= 0) {
+      return { ok: false, reason: `ppid chain broken: non-positive pid ${String(cur)} at depth ${depth}` };
+    }
+    chain.push(cur);
+    if (cur === 1) return { ok: true, chain };
+    const out = runPs(cur);
+    const match = out ? /^(\d+)\s+(\d+|-)\s*$/.exec(out.trim()) : null;
+    if (!match) {
+      return leaderSeen
+        ? { ok: true, chain }
+        : { ok: false, reason: `ppid chain does not terminate at pid 1 or at a session leader (ps failed for pid ${cur})` };
+    }
+    const next = Number(match[1]);
+    const sess = Number(match[2]);
+    if (sess === cur) leaderSeen = true;
+    if (next <= 0 || next === cur) {
+      return { ok: false, reason: `ppid chain does not terminate at pid 1 or at a session leader (pid ${cur} -> ${next})` };
+    }
+    cur = next;
+  }
+  return { ok: false, reason: `ppid chain exceeds ${MAX_PPID_DEPTH} levels without reaching pid 1` };
 }
 
 function parseAuthTokenFlags(
@@ -149,9 +207,17 @@ export async function runCmdAuthToken(args: readonly string[], deps: V2CliDeps):
   if (pidsRes.status === 'tampered' && action !== 'abort') {
     return fail(`CONTROL_PLANE_TAMPERED: ${pidsRes.detail}`);
   }
+  let ppidChain: readonly number[];
+  if (deps.ppidChain) {
+    ppidChain = deps.ppidChain;
+  } else {
+    const collected = collectPpidChain();
+    if (!collected.ok) return fail(`berrycode auth-token refused: ${collected.reason}`);
+    ppidChain = collected.chain;
+  }
   const callerCheck = authMod.assertHumanCliCaller({
     isTty: deps.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
-    ppidChain: deps.ppidChain ?? collectPpidChain(),
+    ppidChain,
     activeOwnerPids: pidsRes.status === 'ok' ? pidsRes.pids : await readRawOwnerPids(deps),
   });
   if (!callerCheck.ok) return fail(callerCheck.reason);
@@ -171,3 +237,4 @@ export async function runCmdAuthToken(args: readonly string[], deps: V2CliDeps):
     return fail(err instanceof Error ? err.message : String(err));
   }
 }
+

@@ -29,6 +29,7 @@ import {
 import {
   augmentWithMachineReport,
   collectV8Coverage,
+  extractFailedTestIds,
   parseLcovCoverage,
   parseMachineReport,
   stripBin,
@@ -42,6 +43,8 @@ export { computeTestClosureHashes, computeWorktreeDigest, verifyTestClosureHashe
 export {
   augmentWithMachineReport,
   collectV8Coverage,
+  extractFailedTestIds,
+  MAX_FAILED_TEST_IDS,
   parseLcovCoverage,
   parseMachineReport,
   validateOracleArgv,
@@ -459,7 +462,9 @@ async function executeAugmentedOracle(params: {
           ? proc.stderr
           : proc.stdout;
     const parsed = parseMachineReport(aug.reportFormat, rawReport, vitestLines);
-    return finalizeOracleReceipt(proc, parsed, cov, timeoutMs, mk);
+    const receipt = finalizeOracleReceipt(proc, parsed, cov, timeoutMs, mk);
+    const failedTestIds = extractFailedTestIds(aug.reportFormat, rawReport);
+    return failedTestIds === undefined ? receipt : { ...receipt, failedTestIds };
   } finally {
     rmSync(reportDir, { recursive: true, force: true });
     if (v8Dir) rmSync(v8Dir, { recursive: true, force: true });

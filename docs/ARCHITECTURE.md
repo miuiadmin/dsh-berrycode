@@ -460,6 +460,25 @@ END;
 
 `packages/dsh-host/` 是唯一可安装发布的 DSH 插件包：内含 `cordis.patch.yml`、`scripts/build.mjs`、`skills/`（4 个按需 Skill）、`lib/client.js`（由 `packages/client` 编入），esbuild 构建时将 `@berrycode/core` 与 `@berrycode/engines` 内联进 `lib/index.js`（runtime `dependencies` 零 `workspace:*`）；`package.json` 显式声明 `dsh.bundle: { patch: './cordis.patch.yml' }`、`dsh.client: { platform: 'web', inject: [...] }` 与 `exports['./client']: './lib/client.js'`（细节见 `dsh-host/design.md`）。
 
+### 6.3 插件配置默认值（`DshPluginConfig`，与 README 配置表同源）
+
+未显式配置时宿主按下表取值；下表由源码 `??` / `=== false` 回退逐一核对（`packages/dsh-host/src/{index,step-handlers,v2-tool-gates,bridges/pre-step-gate,bridges/tool-surface-restrict}.ts`、`packages/engines/src/native-analyzers.ts`）。改默认值须同批改 README.md / README.en.md 与本表。
+
+| 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `bootstrapPlanTool` | `'auto'` | 无运行中 run 时是否露出 `berry_plan(start)`：`auto` 仅在无斜杠命令的宿主（ACP / Headless）露出，亦可 `always` / `never` |
+| `minDiffCoverage` | `0.8` | 新建生产文件的最低行覆盖率；`false` 显式关闭 |
+| `coverageEnforcement` | `'strict'` | 覆盖率门禁级别：`strict` / `warn` / `off` |
+| `requireRedReceipt` | `'passive'` | 先红后绿要求：`passive` 首次失败即记红；`always` / `t3-only` 强制先提交红再提交绿；`never` 关闭（实施期由 `always` 修订为 `passive`，取舍见 `2.0 零信任决策笔记`「Alternatives considered」第 3 条） |
+| `runBuildBeforeTest` | `true` | 跑测试前先构建 |
+| `autoFlakyProbe` | `true` | 改动面以外首次失败时自动做不稳定测试探测 |
+| `runAnalyzers` | `true` | 对改动范围跑原生静态分析器（TS / Go / Rust / Python） |
+| `baselineAttribution` | `false` | 可选：`lock_plan` 在干净树上记录既有回归测试的失败签名；`submit_unit` 遇同签名且与改动路径不相交的失败归因基线（签名含排序后的失败用例标识） |
+| `archFitnessMode` | `'warn'` | 架构检查：`warn` / `strict`（阻断）/ `off` |
+| `nativeToolRestrict` | `true` | 只读审计子代理创建时裁剪工具 |
+| `enablePreStepGate` | `true` | 模型每步执行前的停机与指令拦截 |
+| `contextPressureHandoffPct` | `0.7` | 上下文占用达到该比例时落盘交接检查点 |
+
 ---
 
 ## 七、四档渐进开发体验（DX）与命令面
@@ -492,9 +511,9 @@ END;
 
 ### 8.1 Monorepo 目录结构（v2.0 四维 AST 代码健康门禁；实测为易变计数，见下方现场命令）
 
-> v2.0.0 起废除逼出水平压行的单一物理行数硬卡，改由 [evals/helpers/code-health-budget.ts](../evals/helpers/code-health-budget.ts) 统一执行零豁免四维 AST 代码健康门禁（单行宽度 ≤ 160、禁单物理行多语句、单文件 ≤ 600 语句、函数圈复杂度 ≤ 20 且 ≤ 120 语句），并由 [evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts) 静态禁止手抄上限。自检升级为单源 `SELFTEST_LEG_COUNT = 17` 腿（`packages/engines/src/selftest.ts`），SQLite 升至 `CODE_SCHEMA_VERSION = 2`（保持 6+1 表零新增，仅增 `runs.pause_reason` / `work_units.sketch_req_ids_json` / `oracles.baseline_failure_sig` 三列）。示例见 [examples/README.md](../examples/README.md)，测试分层与套件清单以 [evals/helpers/test-tiers.ts](../evals/helpers/test-tiers.ts) 为唯一真源、由 `pnpm run test:all` 现场执行（`fast ∪ heavy = 全量` 由 [evals/test-tier-integrity.test.ts](../evals/test-tier-integrity.test.ts) 静态守住）。演示标记与 eval 断言的一致性由 [evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts) 静态校验。
+> v2.0.0 起废除逼出水平压行的单一物理行数硬卡，改由 [evals/helpers/code-health-budget.ts](../evals/helpers/code-health-budget.ts) 统一执行零豁免四维 AST 代码健康门禁（单行宽度 ≤ 160、禁单物理行多语句、单文件 ≤ 600 语句、函数圈复杂度 ≤ 20 且 ≤ 120 语句），并由 [evals/code-health-single-source.test.ts](../evals/code-health-single-source.test.ts) 静态禁止手抄真实上限常量（`MAX_LINE_WIDTH` / `MAX_STATEMENTS_PER_FILE` / `MAX_FUNCTION_COMPLEXITY` / `MAX_FUNCTION_STATEMENTS`；扫描递归覆盖 `src/**`，`release-gate-integrity.test.ts` 钉死 `baselineActive === false`）。自检升级为单源 `SELFTEST_LEG_COUNT = 17` 腿（`packages/engines/src/selftest.ts`），SQLite 升至 `CODE_SCHEMA_VERSION = 2`（保持 6+1 表零新增，仅增 `runs.pause_reason` / `work_units.sketch_req_ids_json` / `oracles.baseline_failure_sig` 三列）。示例见 [examples/README.md](../examples/README.md)，测试分层与套件清单以 [evals/helpers/test-tiers.ts](../evals/helpers/test-tiers.ts) 为唯一真源、由 `pnpm run test:all` 现场执行（`fast ∪ heavy = 全量` 由 [evals/test-tier-integrity.test.ts](../evals/test-tier-integrity.test.ts) 静态守住）。演示标记与 eval 断言的一致性由 [evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts) 静态校验。
 >
-> **静态门禁的变异证据**：这些静态门禁都经过注入其所禁止的确切违规、确认确实转红的审计，且各自携带负例夹具以防空洞通过（[evals/assertion-shape-integrity.test.ts](../evals/assertion-shape-integrity.test.ts)、[evals/latency-budget-integrity.test.ts](../evals/latency-budget-integrity.test.ts)、[evals/loc-budget-single-source.test.ts](../evals/loc-budget-single-source.test.ts)、[evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts)、[evals/diff-guard-and-analyzers-adversarial.test.ts](../evals/diff-guard-and-analyzers-adversarial.test.ts)），证明门禁不是只会在绿态下沉默的装饰。
+> **静态门禁的变异证据**：这些静态门禁都经过注入其所禁止的确切违规、确认确实转红的审计，且各自携带负例夹具以防空洞通过（[evals/assertion-shape-integrity.test.ts](../evals/assertion-shape-integrity.test.ts)、[evals/latency-budget-integrity.test.ts](../evals/latency-budget-integrity.test.ts)、[evals/code-health-single-source.test.ts](../evals/code-health-single-source.test.ts)、[evals/demo-eval-marker-parity.test.ts](../evals/demo-eval-marker-parity.test.ts)、[evals/diff-guard-and-analyzers-adversarial.test.ts](../evals/diff-guard-and-analyzers-adversarial.test.ts)），证明门禁不是只会在绿态下沉默的装饰。
 >
 > **构建产物上限**：发版门禁按 2026-12-02 实测尺寸加约 11–13% 余量限制 `packages/dsh-host/lib/{index,client}.js` 与 CLI 产物（`bin.js` 及 `lib/*.js` 总量），产物缺失视为违规；上限为 `code-health-budget.ts` 中的单源常量。
 >

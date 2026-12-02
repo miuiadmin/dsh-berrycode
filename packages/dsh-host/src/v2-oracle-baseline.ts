@@ -144,12 +144,34 @@ export async function rerunDeferredWave0Oracles(input: {
 }
 
 /**
- * V2-R10 baseline failure signature. Same inputs as the passive red receipt (`runId:oracleId:exit:summary`) plus the
- * error code, under its own `baseline:` domain so the two hashes can never be confused.
+ * Failing test identifiers (name/file) as carried on the receipt when the runner provides them. The runner's `summary`
+ * only carries exit + pass/fail counts, so two failures with equal counts but different failing cases are
+ * indistinguishable without this list; attribution must not treat them as "the same baseline failure".
  */
-export function baselineFailureSignature(runId: string, oracleId: string, r: OracleExecutionReceipt): string {
+export interface ReceiptWithFailedTests {
+  readonly failedTestIds?: readonly string[] | undefined;
+}
+
+/** Sorted, de-duplicated failing identifiers; empty when the runner did not report any. */
+function normalizeFailedTestIds(ids: readonly string[] | undefined): string[] {
+  return [...new Set((ids ?? []).map((id) => id.trim()).filter((id) => id.length > 0))].sort();
+}
+
+/**
+ * V2-R10 baseline failure signature. Same inputs as the passive red receipt (`runId:oracleId:exit:summary`) plus the
+ * error code, under its own `baseline:` domain so the two hashes can never be confused. When the receipt carries
+ * `failedTestIds`, the sorted list is hashed in too, so equal counts with different failing cases no longer collide.
+ */
+export function baselineFailureSignature(
+  runId: string,
+  oracleId: string,
+  r: OracleExecutionReceipt & ReceiptWithFailedTests,
+): string {
   const code = r.errorCode ?? 'ORACLE_FAILED';
-  return `baseline:${sha256Hex(`${runId}:${oracleId}:${code}:${r.exitCode ?? 'null'}:${r.summary}`)}`;
+  // Mirror the runner cap so the hashed input is bounded (MAX_FAILED_TEST_IDS = 200).
+  const ids = normalizeFailedTestIds(r.failedTestIds).slice(0, 200);
+  const idsPart = ids.length > 0 ? `:${ids.length}:${ids.join('|')}` : '';
+  return `baseline:${sha256Hex(`${runId}:${oracleId}:${code}:${r.exitCode ?? 'null'}:${r.summary}${idsPart}`)}`;
 }
 
 /** Pre-run WIP never counts as pre-existing here: only files in baseCommitSha make an oracle a regression oracle. */
@@ -235,6 +257,9 @@ export function isBaselineAttributedFailure(input: {
   if (input.failCode !== 'ORACLE_FAILED' || input.failCat !== 'DETERMINISTIC_CODE_DEFECT') return false;
   if (!isExistingRegression(input.oracle.kind, input.unitWave, input.lockedTestPaths, input.baseFiles)) return false;
   if (input.changedPaths.length === 0) return false;
+  // "Identical failure" is only confident when the framework named the cases: a report that could name them but named
+  // none (malformed/unparseable) is treated as not identical rather than falling back to a count-only signature.
+  if (input.receipt.failedTestIds !== undefined && input.receipt.failedTestIds.length === 0) return false;
   const surfaceList = [...input.lockedTestPaths, ...input.closurePaths, ...input.receipt.coveredPaths];
   const surface = new Set(surfaceList.map(normalizePosixPath));
   if (input.changedPaths.some((p) => surface.has(normalizePosixPath(p)))) return false;

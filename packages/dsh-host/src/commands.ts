@@ -25,6 +25,7 @@ import {
   runBerrySelftest,
   RunLockedError,
   SqliteStateStore,
+  type RunFieldPatch,
 } from '@berrycode/engines';
 import {
   disposeDsh,
@@ -269,12 +270,17 @@ async function getStore(
   return store;
 }
 
+/**
+ * `patch` (e.g. `pauseReason`) joins the SAME transaction as the transition event, so `runs.pause_reason` can never
+ * be observed on disk without its matching transition (V2-R3 S1 open-time consistency).
+ */
 function applyFsmTransition(
   store: SqliteStateStore,
   runId: string,
   ev: RunEvent,
   cleanWorkspace = true,
   meta: Record<string, unknown> = {},
+  patch?: RunFieldPatch,
 ): TransitionResult {
   return store.runInShortTx((tx) => {
     const run = tx.getRun(runId);
@@ -289,6 +295,7 @@ function applyFsmTransition(
     const res = transitionRun(snap, ev);
     if (res.ok) {
       tx.updateRunState(runId, res.to, res.outcome);
+      if (patch) store.updateRunFields(runId, patch);
       tx.appendEvent(
         runId,
         'transition',
@@ -442,13 +449,16 @@ async function handleStart(
       ownerPid: rc.pid,
       leaseMs: DEFAULT_LEASE_MS,
       tier: parsed.tier,
-      state: 'SCOPING',
+      // V2-R3 S1：行以 IDLE 落库，start_run transition 在下一事务里把 state 推到 SCOPING；两事务之间崩溃只会留下一个
+      // 无事件的 IDLE（终态、惰性、可打开），而不是无 transition 的非 IDLE run（开启期一致性校验会判篡改）。
+      state: 'IDLE',
       originalObjective: parsed.objective,
       baseCommitSha,
       maxBudgetUsd: parsed.budgetUsd,
       maxHours: parsed.hours,
     });
     store.runInShortTx((tx) => {
+      tx.updateRunState(run.runId, 'SCOPING', null);
       tx.appendEvent(
         run.runId,
         'transition',
@@ -608,6 +618,19 @@ async function handleResume(
   } catch (err) {
     return mapStoreErr(err);
   }
+  // V2-R3 S2：CONTROL_PLANE_TAMPERED 是已证实的控制面篡改，只能由人类离线处置（`berrycode status` / `berrycode rollback`）
+  // 或在本会话 `/berry abort`。inbox 预注册钩子不经过 assertTamperEscapeOnly，所以拒绝必须落在 resume 本身。
+  // The persisted row is the authority: the sentinel has been verified OK just before, and the in-memory map may be
+  // stale after the offline `berrycode rollback --reanchor` cleared the row.
+  const tampered = run.pauseReason === 'CONTROL_PLANE_TAMPERED';
+  if (tampered) {
+    return fail(
+      'CONTROL_PLANE_TAMPERED',
+      `Run ${run.runId} is PAUSED(CONTROL_PLANE_TAMPERED): resume is refused. Run \`berrycode status\` / \`berrycode rollback\` offline, ` +
+        'or send `/berry abort` to release the session.',
+    );
+  }
+  let origin: RunState | null;
   if (crashed) {
     const s = applyFsmTransition(
       store,
@@ -615,22 +638,26 @@ async function handleResume(
       pauseEventFor(taken.state, 'HUMAN_PAUSE'),
       true,
       { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE', recovery: 'RECOVERY' },
+      { pauseReason: 'HUMAN_PAUSE' },
     );
     if (!s.ok) return fail(s.code, s.reason);
+    origin = run.state;
+  } else {
+    origin = pausedFrom(store, taken.runId);
   }
   // W103：停在 SCOPING 的 Run 只能回到 SCOPING（重锁计划）；resume_exec 不得绕过 plan_locked 守卫。
-  const origin = crashed ? run.state : pausedFrom(store, taken.runId);
   const replan = mode === 'replan' || origin === 'SCOPING';
-  const tr = applyFsmTransition(store, taken.runId, {
-    type: replan ? 'resume_replan' : 'resume_exec',
-  });
+  const tr = applyFsmTransition(
+    store,
+    taken.runId,
+    { type: replan ? 'resume_replan' : 'resume_exec' },
+    true,
+    {},
+    // Same tx as the resume transition: pause_reason is cleared exactly when the run leaves PAUSED.
+    { pauseReason: null },
+  );
   if (!tr.ok) return fail(tr.code, tr.reason);
   resetC5IfPositiveTransition(rc.deps.state, taken.runId, tr.event, undefined, taken.workspaceTreeEpoch);
-  try {
-    store.updateRunFields(taken.runId, { pauseReason: null });
-  } catch {
-    /* ignore */
-  }
   for (const [sid, b] of rc.deps.state.sessionToRun) {
     if (b.runId === taken.runId && sid !== rc.rootSessionId) {
       rc.deps.state.sessionToRun.delete(sid);
@@ -669,15 +696,10 @@ async function handleStopLifecycle(
   }
   const ev: RunEvent = kind === 'pause' ? pauseEventFor(run.state, 'HUMAN_PAUSE') : { type: kind };
   const meta = kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {};
-  const tr = applyFsmTransition(store, run.runId, ev, clean, meta);
+  const tr = applyFsmTransition(store, run.runId, ev, clean, meta, kind === 'pause' ? { pauseReason: 'HUMAN_PAUSE' } : undefined);
   if (!tr.ok) return fail(tr.code, tr.reason);
   if (kind === 'pause') {
     rc.deps.state.pauseReasons.set(run.runId, 'HUMAN_PAUSE');
-    try {
-      store.updateRunFields(run.runId, { pauseReason: 'HUMAN_PAUSE' });
-    } catch {
-      /* ignore */
-    }
     await rc.deps.hooks?.onPause?.({
       runId: run.runId,
       sessionId: rc.rootSessionId,

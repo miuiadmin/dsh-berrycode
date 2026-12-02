@@ -109,11 +109,12 @@ describe('pre-step gate control input', () => {
     h.store.close();
   });
 
-  it('consumes an out-of-band auth token, reports the result, and never forwards the token', async () => {
+  it('consumes an out-of-band auth token sent as the whole message, reports the result, and never forwards the token', async () => {
     const h = await setup();
     const minted = mintOutOfBandAuthToken({ dshHome: h.dshHome, repoHash: repoHashOf(h.repo), runId: h.binding.runId, action: 'pause' });
+    // V2-R3 S3: only an exact-token message is consumed (an embedded token is rejected, see v2-r3-state-token-hardening).
     const decision = await h.preStep(
-      { agent: h.agent, messages: [userMsg(`please ${minted.token}`)], turn: 1, step: 0 },
+      { agent: h.agent, messages: [userMsg(minted.token)], turn: 1, step: 0 },
       async () => ({ kind: 'enter', messages: [userMsg(minted.token)] }),
     );
     expect(JSON.stringify(decision)).not.toContain(minted.token);
