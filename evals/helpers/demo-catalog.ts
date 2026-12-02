@@ -102,7 +102,18 @@ export function readDemoCatalog(): DemoCatalogReport {
   for (const [name, command] of Object.entries(rootScripts)) {
     if (name === 'demo:all') continue;
     const match = SCRIPT_TARGET_RE.exec(command.trim());
-    if (match === null) continue;
+    if (match === null) {
+      // A `demo:<name>` script that is not a plain `node examples/<file>.mjs`
+      // runner cannot be bijected against a demo file. Flag it instead of
+      // silently skipping: otherwise `demo:ghost` with extra args (or a typo in
+      // the command prefix) would point at a nonexistent demo and still pass.
+      if (name.startsWith('demo:')) {
+        violations.push(
+          `scripts["${name}"] has an unexpected shape (expected "node examples/<file>.mjs"): "${command}"`,
+        );
+      }
+      continue;
+    }
     const target = match[1]!;
     demoScripts.set(name, target);
     if (!diskSet.has(target)) violations.push(`scripts["${name}"] points at a missing demo: ${target}`);

@@ -85,6 +85,14 @@ describe('test tier integrity (fast ⊎ heavy == full suite)', () => {
     expect(new Set(HEAVY_TEST_FILES).size, 'HEAVY_TEST_FILES contains a duplicate path').toBe(
       HEAVY_TEST_FILES.length,
     );
+    // Explicit non-empty floor: with an empty heavy list every membership loop
+    // below (existence, security justification, owner retention) becomes
+    // vacuous while fast trivially equals the full suite. That would let a
+    // wholesale deletion of the heavy tier pass this guard, so fail loudly.
+    expect(
+      HEAVY_TEST_FILES.length,
+      'HEAVY_TEST_FILES must not be empty: an empty heavy tier makes the partition and security redline vacuous',
+    ).toBeGreaterThan(0);
     const malformed = HEAVY_TEST_FILES.filter((file) => !SANE_TEST_PATH.test(file));
     expect(malformed, 'heavy entry is not a repo-relative test file').toEqual([]);
   });
@@ -165,6 +173,12 @@ describe('test tier integrity (fast ⊎ heavy == full suite)', () => {
   });
 
   it('fast tier retains a named owner for every non-negotiable security invariant', () => {
+    // Explicit non-empty floor: an empty owner list would make the loop below
+    // assert nothing while the suite still reports green.
+    expect(
+      FAST_SECURITY_OWNERS.length,
+      'FAST_SECURITY_OWNERS must not be empty: the named security-owner pin would be vacuous',
+    ).toBeGreaterThan(0);
     for (const [invariant, file] of FAST_SECURITY_OWNERS) {
       expect(existsSync(join(REPO_ROOT, file)), `${invariant}: missing ${file}`).toBe(true);
       expect(heavySet.has(file), `${invariant}: ${file} was relegated to the heavy tier`).toBe(false);

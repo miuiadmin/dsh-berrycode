@@ -2157,6 +2157,12 @@ export async function runScaleTier(options) {
         allowedWriteGlobs: [`${cfg.dir}/${firstSvc}/src/**`],
         lockedPaths: [lockedTest],
       });
+      // F4: reconcilePostDispatch's only externally observable side effect is releasing the
+      // pre-dispatch lock it acquired in capturePreDispatchSnapshot.  A skipped/faked reconcile
+      // returns the same {ok, changedPaths} shape, so measure the lock file on disk instead of
+      // trusting the returned object.
+      const dispatchLockPath = join(inspectGitHead(targetRepo).gitDir, 'berrycode-dispatch.lock');
+      assert.equal(existsSync(dispatchLockPath), false, `reconcilePostDispatch must release the dispatch lock: ${dispatchLockPath}`);
       const ms = performance.now() - t0;
       assert.equal(rec.ok, true, `Expected benchmark cycle ok on ${targetRepo}, got: ${rec.detail}`);
       assert.deepEqual(rec.changedPaths, [benchRel]);
@@ -2273,9 +2279,32 @@ export async function runScaleTier(options) {
     const coldMs = performance.now() - tCold;
     assert.equal(coldReport.ok, true, `Expected clean cold pass after fixing ${lastSvc}, got: ${JSON.stringify(coldReport.findings)}`);
     assert.equal(coldReport.findings.length, 0);
-    const tCached = performance.now();
-    const cachedReport = await runNativeAnalyzers(mainRepo, dirtyTsPaths);
-    const cachedMs = performance.now() - tCached;
+    // F6: a real cache hit still has to hash the packed repo (tscRepoDigest walks the
+    // worktree and shells out to `git status`), so a genuine hit leaves a real git spawn
+    // on disk.  A fabricated {cachedAnalyzers:['tsc']} literal spawns nothing and has no
+    // engine-measured durationMs/analyzersRun.  Measure the spawn log instead of trusting
+    // the returned object.
+    const tscDigestShim = createGitSpawnShim();
+    const savedTscPath = process.env.PATH;
+    let cachedReport;
+    let cachedMs;
+    let cachedGitSpawns = [];
+    try {
+      process.env.PATH = `${tscDigestShim.dir}${delimiter}${savedTscPath ?? ''}`;
+      writeFileSync(tscDigestShim.logPath, '');
+      const tCached = performance.now();
+      cachedReport = await runNativeAnalyzers(mainRepo, dirtyTsPaths);
+      cachedMs = performance.now() - tCached;
+      cachedGitSpawns = readGitSpawnLog(tscDigestShim.logPath);
+    } finally {
+      process.env.PATH = savedTscPath;
+      rmSync(tscDigestShim.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+    assert.ok(cachedGitSpawns.length > 0, `Cached tsc pass must still compute the ${totalFiles}-file repo digest (real git spawn); a fabricated cache hit spawns nothing: ${describeGitSpawns(cachedGitSpawns)}`);
+    assert.ok(Array.isArray(cachedReport.analyzersRun) && cachedReport.analyzersRun.includes('tsc'), `Expected cached tsc pass to be a real engine report (analyzersRun includes tsc), got ${JSON.stringify(cachedReport.analyzersRun)}`);
+    assert.ok(Number.isFinite(cachedReport.durationMs) && cachedReport.durationMs > 1, `Expected cached tsc pass to spend real time hashing the ${totalFiles}-file packed repo (durationMs > 1), got ${cachedReport.durationMs}`);
+    assert.ok(cachedReport.durationMs <= cachedMs + 1, `Cached tsc durationMs ${cachedReport.durationMs} must not exceed wall clock ${cachedMs.toFixed(1)}ms`);
+    assert.ok(Number.isFinite(coldReport.durationMs) && coldReport.durationMs > 0, `Expected cold tsc pass to measure real duration, got ${coldReport.durationMs}`);
     assert.equal(cachedReport.ok, true, `Expected clean cached pass, got: ${JSON.stringify(cachedReport.findings)}`);
     assert.equal(cachedReport.findings.length, 0);
     const speedup = coldMs / Math.max(cachedMs, 0.1);

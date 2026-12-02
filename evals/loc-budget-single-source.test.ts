@@ -133,9 +133,11 @@ const ceilingUseRe = (name: string): RegExp =>
 describe('LOC budget single source (Curia rule 1)', () => {
   it('no eval/example hardcodes a core-LOC ceiling comparison', () => {
     const violations: string[] = [];
+    let scannedFiles = 0;
 
     for (const rootName of SCAN_ROOTS) {
       for (const absFile of collectTextFiles(join(REPO_ROOT, rootName))) {
+        scannedFiles += 1;
         const rel = relative(REPO_ROOT, absFile);
         if (ALLOWED_SOURCES.has(rel)) continue;
 
@@ -169,6 +171,13 @@ describe('LOC budget single source (Curia rule 1)', () => {
       }
     }
 
+    // Explicit non-empty floor: an empty scan set (misconfigured SCAN_ROOTS or
+    // every root resolving to nothing) would make the loop above assert nothing
+    // and pass vacuously.
+    expect(
+      scannedFiles,
+      'LOC guard scanned no files: SCAN_ROOTS is empty or resolved to nothing, so this gate would pass vacuously',
+    ).toBeGreaterThan(0);
     expect(
       violations,
       `Hardcoded LOC ceilings found; import CORE_LOC_CEIL from evals/helpers/loc-budget.ts instead:\n${violations.join('\n')}`,

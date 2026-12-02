@@ -36,7 +36,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
@@ -1058,32 +1058,99 @@ function trackedFiles(repo) {
 
 /**
  * Assert the declaration the demo made is true of the repo it seeded.  This is
- * what keeps `services` / `languages` / `oracleFiles` honest instead of
- * becoming decorative metadata.
+ * what keeps `services` / `languages` / `oracleFiles` / `tierLadder` honest
+ * instead of becoming decorative metadata.
+ *
+ * The check is fail-closed in four independent ways, because each one is a
+ * documented way the gate could otherwise pass vacuously:
+ *
+ * 1. An EMPTY declaration proves nothing (`services: []` used to render as a
+ *    green `services=0/0`).  Every declaration slot must be non-empty, and the
+ *    seeded repo must track at least one file.
+ * 2. A service is a DIRECTORY: at least one tracked file must live *under* it.
+ *    (Matching the service path itself let a plain file such as `README.md`
+ *    masquerade as a service directory.)
+ * 3. An oracle file must be tracked AND present as a non-empty regular file in
+ *    the worktree.  (A demo could `git add` the oracle and delete it; the index
+ *    still reported it as tracked.)
+ * 4. Tiers are compared in BOTH directions: every declared tier must have run,
+ *    and every tier that ran must be declared, so the printed contract is a
+ *    complete account of the lifecycle stages the demo exercised.
  */
 export function verifyDomainContract({ repo, services = [], languages = [], oracleFiles = [], tierLadder = [], seenTiers = new Set() }) {
   const tracked = trackedFiles(repo);
   const problems = [];
 
-  for (const service of services) {
-    const needle = service.endsWith('/') ? service : `${service}/`;
-    if (!tracked.some((p) => p === service || p.startsWith(needle))) {
-      problems.push(`service "${service}" has no tracked path under ${needle}`);
+  /** An empty declaration is the classic vacuous pass; refuse it outright. */
+  const requireNonEmpty = (name, values) => {
+    if (!Array.isArray(values) || values.length === 0) {
+      problems.push(
+        `${name} declaration is empty: a domain demo must declare at least one ${name} entry (an empty declaration verifies nothing)`,
+      );
+      return false;
+    }
+    return true;
+  };
+
+  if (tracked.length === 0) {
+    problems.push(`seeded repo "${repo}" tracks no files, so no declaration can be verified`);
+  }
+
+  if (requireNonEmpty('services', services)) {
+    for (const service of services) {
+      const normalized = typeof service === 'string' ? service.replace(/\/+$/, '') : '';
+      const segments = normalized.split('/');
+      if (normalized === '' || normalized.startsWith('/') || segments.includes('..') || segments.includes('')) {
+        problems.push(`service "${String(service)}" must be a non-empty relative directory path`);
+        continue;
+      }
+      const needle = `${normalized}/`;
+      // A service is a *directory*: a tracked file must exist underneath it.
+      // Accepting `p === service` would let a regular file satisfy the check.
+      if (!tracked.some((p) => p.startsWith(needle))) {
+        problems.push(`service "${service}" has no tracked path under ${needle}`);
+      }
     }
   }
-  for (const language of languages) {
-    const pattern = LANGUAGE_PATTERNS[language];
-    if (!pattern) {
-      problems.push(`unknown language "${language}" (declare one of ${Object.keys(LANGUAGE_PATTERNS).join(', ')})`);
-    } else if (!tracked.some((p) => pattern.test(p))) {
-      problems.push(`language "${language}" has no tracked file matching ${pattern}`);
+
+  if (requireNonEmpty('languages', languages)) {
+    for (const language of languages) {
+      const pattern = LANGUAGE_PATTERNS[language];
+      if (!pattern) {
+        problems.push(`unknown language "${language}" (declare one of ${Object.keys(LANGUAGE_PATTERNS).join(', ')})`);
+      } else if (!tracked.some((p) => pattern.test(p))) {
+        problems.push(`language "${language}" has no tracked file matching ${pattern}`);
+      }
     }
   }
-  for (const oracleFile of oracleFiles) {
-    if (!tracked.includes(oracleFile)) problems.push(`oracle file "${oracleFile}" is not tracked in the seeded repo`);
+
+  if (requireNonEmpty('oracleFiles', oracleFiles)) {
+    for (const oracleFile of oracleFiles) {
+      if (!tracked.includes(oracleFile)) {
+        problems.push(`oracle file "${oracleFile}" is not tracked in the seeded repo`);
+        continue;
+      }
+      const absOracle = join(repo, oracleFile);
+      if (!existsSync(absOracle)) {
+        problems.push(`oracle file "${oracleFile}" is tracked but missing from the worktree`);
+        continue;
+      }
+      const stat = statSync(absOracle);
+      if (!stat.isFile() || stat.size === 0) {
+        problems.push(`oracle file "${oracleFile}" must be a non-empty regular file`);
+      }
+    }
   }
-  for (const tier of tierLadder) {
-    if (!seenTiers.has(tier)) problems.push(`declared tier T${tier} was never exercised (call ctx.tier(${tier}))`);
+
+  if (requireNonEmpty('tierLadder', tierLadder)) {
+    for (const tier of tierLadder) {
+      if (!seenTiers.has(tier)) problems.push(`declared tier T${tier} was never exercised (call ctx.tier(${tier}))`);
+    }
+    for (const tier of [...seenTiers].sort((a, b) => a - b)) {
+      if (!tierLadder.includes(tier)) {
+        problems.push(`exercised tier T${tier} is not declared in tierLadder (declare it so the contract covers what actually ran)`);
+      }
+    }
   }
   assert.deepEqual(problems, [], `Domain contract violated:\n  - ${problems.join('\n  - ')}`);
 
@@ -1092,6 +1159,7 @@ export function verifyDomainContract({ repo, services = [], languages = [], orac
     languages: languages.join('+'),
     oracles: `${oracleFiles.length}/${oracleFiles.length}`,
     tiers: tierLadder.map((t) => `T${t}`).join(','),
+    trackedFiles: tracked.length,
   };
 }
 
@@ -1180,7 +1248,7 @@ export async function runDomainDemo(spec) {
       seenTiers,
     });
     console.log(
-      `Domain contract: services=${contract.services} | languages=${contract.languages} | oracles=${contract.oracles} | tiers=${contract.tiers} | tierRuns=${[...seenTiers].sort((a, b) => a - b).map((t) => `T${t}`).join(',') || 'none'}`,
+      `Domain contract: services=${contract.services} | languages=${contract.languages} | oracles=${contract.oracles} | tiers=${contract.tiers} | tierRuns=${[...seenTiers].sort((a, b) => a - b).map((t) => `T${t}`).join(',') || 'none'} | trackedFiles=${contract.trackedFiles}`,
     );
     if (typeof summary === 'function') {
       const tail = summary(ctx);
