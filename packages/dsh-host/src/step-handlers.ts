@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import {
   computeDownstreamBlocked,
   computeInvariants,
+  allowedEventsFrom,
   globMatches,
   normalizePosixPath,
   reduceFailureRung,
@@ -24,6 +25,7 @@ import {
   type OracleExecutionReceipt,
   type OracleRecord,
   type PauseReason,
+  type RunEvent,
   type TimeoutTier,
   type WorkUnitRecord,
 } from '@berrycode/core';
@@ -1411,5 +1413,43 @@ export async function handleStep(
     return okRes({ action, noteId: note.noteId, kind: note.kind, scopePath, title });
   }
   if (action === 'close') return handleCloseAction(args, exec, rc, state, mem, hooks);
+  if (action === 'cancel') return handleAbortAction(args, rc, state, mem, 'cancel');
+  if (action === 'pause') return handleAbortAction(args, rc, state, mem, 'pause');
   return errRes('GUARD_BLOCKED', `Unknown berry_step action: ${action}`);
+}
+
+/**
+ * W111：把 FSM 已有的「非验收式收尾」出口暴露给模型。
+ *
+ * 修复前 `berry_step` 只有 close（要求 all_invariants_closed）——SCOPING 里的 run 无法合法收尾，
+ * 模型只能反复试 close 被打回，两次后命中 UNCLOSED_RUN_STALL 被强制 PAUSED，
+ * 留下一个占着工作区、用户还得手工清理的僵尸 run（2026-12-02 桌面端实测）。
+ */
+function handleAbortAction(
+  args: Record<string, unknown>,
+  rc: RunContext,
+  state: BerrycodeRuntimeState,
+  mem: HostMem,
+  kind: 'cancel' | 'pause',
+): DshToolResult {
+  const { run, store } = rc;
+  const reason = truncateUtf8(asStr(args.reason) || asStr(args.summary), 400);
+  const event: RunEvent =
+    kind === 'cancel' ? { type: 'cancel' } : { type: 'pause_scoping', reason: 'HUMAN_PAUSE' };
+  const tr = allowedEventsFrom(run.state).includes(event.type)
+    ? transitionRun(buildSnapshot(rc, state, mem), event)
+    : ({
+        ok: false as const,
+        code: 'INVALID_TRANSITION' as const,
+        reason: `${run.state} 不接受 ${event.type}；可用：${allowedEventsFrom(run.state).join(', ')}`,
+      });
+  if (!tr.ok) return errRes(tr.code, tr.reason);
+  applyTr(store, run.runId, tr, { ...(reason ? { reason } : {}) });
+  resetC5IfPositiveTransition(state, run.runId, tr.event);
+  if (tr.to === 'IDLE') {
+    state.clearSessionRun(rc.rootSessionId);
+    clearRunMem(mem, run.runId);
+  } else state.pauseReasons.set(run.runId, 'HUMAN_PAUSE');
+  logEv(store, run.runId, 'transition', { event: tr.event, from: run.state, to: tr.to, reason });
+  return okRes({ action: kind, runId: run.runId, state: tr.to, ...(reason ? { reason } : {}) });
 }

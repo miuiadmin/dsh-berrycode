@@ -145,7 +145,7 @@ const STEP_PARAMS = {
   properties: {
     action: {
       type: 'string',
-      enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close'],
+      enum: ['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close', 'cancel', 'pause'],
     },
     unitId: STR,
     summary: STR,
@@ -155,6 +155,7 @@ const STEP_PARAMS = {
     finalSummary: STR,
     changedPaths: STR_ARR,
     commitSha: STR,
+    reason: STR,
   },
   additionalProperties: false,
 };

@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DshContext, DshToolDefinition, DshToolExecution, DshToolResult } from '../src/dsh-types.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
 import { createBerryToolDefinitions, registerBerryTools, type ToolHostHooks } from '../src/tools.js';
+import { hasUnitTargetStub } from '../src/v2-tool-gates.js';
 
 const cleanupPaths: string[] = [];
 const cleanupStates: BerrycodeRuntimeState[] = [];
@@ -545,6 +546,25 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
     const storm = await h.call('berry_step', { action: 'submit_unit', unitId: 'U-F' });
     expect(parseBody(storm)).toMatchObject({ code: 'FLAKY_STORM_EXCEEDED', decision: 'BREAKER', state: 'PAUSED' });
     expect(h.state.pauseReasons.get(h.runId)).toBe('FLAKY_STORM_EXCEEDED');
+  });
+});
+
+describe('W111: berry_step non-acceptance收尾出口 (cancel / pause)', () => {
+  it('lets the model legally end a SCOPING run via cancel or pause instead of UNCLOSED_RUN_STALL', async () => {
+    // 修复前 berry_step 只有 close（要求 all_invariants_closed）：SCOPING 里的 run 无法合法收尾，
+    // 模型两次 close 被打回后触发 UNCLOSED_RUN_STALL，留下占住工作区的 PAUSED 僵尸 run。
+    const cancelHarness = setupHarness({ tier: 2, state: 'SCOPING' });
+    const cancelled = await cancelHarness.call('berry_step', { action: 'cancel', reason: '用户只提了个模糊需求，不继续' });
+    expect(cancelled.isError).toBe(false);
+    expect(parseBody(cancelled)).toMatchObject({ ok: true, state: 'IDLE' });
+    expect(cancelHarness.store.getActiveRun(cancelHarness.workspaceRoot)).toBeNull();
+    expect(cancelHarness.store.runInShortTx((tx) => tx.getRun(cancelHarness.runId))?.outcome).toBe('cancelled');
+
+    const pauseHarness = setupHarness({ tier: 2, state: 'SCOPING' });
+    const paused = await pauseHarness.call('berry_step', { action: 'pause', reason: '等用户补充细节' });
+    expect(paused.isError).toBe(false);
+    expect(parseBody(paused)).toMatchObject({ ok: true, state: 'PAUSED' });
+    expect(pauseHarness.store.getActiveRun(pauseHarness.workspaceRoot)?.state).toBe('PAUSED');
   });
 });
 
@@ -2269,4 +2289,81 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       expect(h.store.getActiveRun(repoRoot)?.state).toBe('EXECUTING');
     } finally { disposeVerifier(); }
   });
+
+describe('F3/F4: diff-or-artifact and Red Receipt preconditions', () => {
+  function initRepoWithTest(testRel: string, content: string): string {
+    const repoRoot = makeTempDir('berry-f34-');
+    const git = (argv: readonly string[]) => execFileSync('git', [...argv], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'F34']);
+    git(['config', 'user.email', 'f34@local']);
+    mkdirSync(join(repoRoot, 'tests'), { recursive: true });
+    writeFileSync(join(repoRoot, testRel), content);
+    git(['add', '-A']);
+    git(['commit', '-m', 'init']);
+    return repoRoot;
+  }
+
+  it('F3: a wildcard lease alone cannot satisfy activeUnitHasDiff (zero writes are blocked)', async () => {
+    const testRel = 'tests/existing.test.mjs';
+    const repoRoot = initRepoWithTest(testRel, "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.ok(true));\n");
+    const h = setupHarness({ tier: 2, workspaceRoot: repoRoot, hooks: { runAnalyzers: false } });
+    const dispose = h.service.registerVerifier({ id: 'f3-v', verify: async (i) => passReceipt(i.oracleId) });
+    try {
+      const lock = await h.call('berry_plan', {
+        action: 'lock_plan',
+        reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Wildcard lease must not self-authorize' }],
+        units: [{ unitId: 'U-1', kind: 'task', seq: 1, title: 'Feature', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] }],
+        oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', testRel], lockedTestPaths: [testRel] }],
+      });
+      expect(lock.isError).toBe(false);
+      expect((await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' })).isError).toBe(false);
+      const pristine = parseBody(await h.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }));
+      expect(pristine).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+      expect(h.store.getActiveRun(repoRoot)?.state).toBe('EXECUTING');
+
+      const oracles = h.store.runInShortTx((tx) => tx.listOracles(h.runId));
+      const unit = h.store.runInShortTx((tx) => tx.listUnits(h.runId))[0]!;
+      expect(hasUnitTargetStub(repoRoot, unit, oracles)).toBe(false);
+      expect(hasUnitTargetStub(repoRoot, { ...unit, allowedWriteGlobs: ['tests/existing.test.mjs'] }, oracles)).toBe(true);
+      expect(hasUnitTargetStub(repoRoot, { ...unit, allowedWriteGlobs: ['src/absent.mjs'] }, oracles)).toBe(false);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('F4: the default config rejects a green-first new behavioral oracle; passive is the explicit opt-out', async () => {
+    const testRel = 'tests/green-first.test.mjs';
+    const testBody = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('green first', () => assert.ok(true));\n";
+    const plan = (unitGlobs: string[]) => ({
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Green first must observe red' }],
+      units: [{ unitId: 'U-1', kind: 'task', seq: 1, title: 'Feature', reqIds: ['REQ-1'], allowedWriteGlobs: unitGlobs }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', testRel], lockedTestPaths: [testRel] }],
+    });
+
+    const strictRepo = initRepoWithTest(testRel, testBody);
+    const strict = setupHarness({ tier: 2, workspaceRoot: strictRepo, hooks: { config: {}, runAnalyzers: false } });
+    try {
+      expect((await strict.call('berry_plan', { action: 'lock_plan', ...plan([testRel]) })).isError).toBe(false);
+      expect((await strict.call('berry_step', { action: 'claim_unit', unitId: 'U-1' })).isError).toBe(false);
+      const res = parseBody(await strict.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }));
+      expect(res).toMatchObject({ ok: false, code: 'ORACLE_ALREADY_GREEN' });
+      expect(String(res.detail)).toContain('Red Receipt required');
+    } finally {
+      strict.state.disposeAllStores();
+    }
+
+    const optOutRepo = initRepoWithTest(testRel, testBody);
+    const optOut = setupHarness({ tier: 2, workspaceRoot: optOutRepo, hooks: { config: { requireRedReceipt: 'passive' }, runAnalyzers: false } });
+    try {
+      expect((await optOut.call('berry_plan', { action: 'lock_plan', ...plan([testRel]) })).isError).toBe(false);
+      expect((await optOut.call('berry_step', { action: 'claim_unit', unitId: 'U-1' })).isError).toBe(false);
+      const res = parseBody(await optOut.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }));
+      expect(res).toMatchObject({ ok: true, unitStatus: 'done' });
+    } finally {
+      optOut.state.disposeAllStores();
+    }
+  });
+});
+
 });

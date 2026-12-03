@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { resolveExternalDbPath, SELFTEST_LEG_COUNT, SqliteStateStore } from '@berrycode/engines';
 import { executeBerryCommand, parseBerryCommand, registerBerryCommands } from '../src/commands.js';
 import type { DshAgent, DshCommandsService, DshContext } from '../src/dsh-types.js';
@@ -19,12 +19,12 @@ interface TestEnv {
 
 const activeEnvs: TestEnv[] = [];
 
-function createTestEnv(): TestEnv {
-  const root = mkdtempSync(join(tmpdir(), 'berry-cmd-test-'));
-  const repo = join(root, 'repo');
-  const dshHome = join(root, 'dsh-home');
-  mkdirSync(repo, { recursive: true });
-  mkdirSync(dshHome, { recursive: true });
+let suiteRoot: string;
+
+beforeAll(() => {
+  suiteRoot = mkdtempSync(join(tmpdir(), 'berry-cmd-test-'));
+  const repo = join(suiteRoot, 'seed');
+  mkdirSync(repo);
   const git = (args: readonly string[]): void => {
     execFileSync('git', [...args], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
   };
@@ -34,6 +34,19 @@ function createTestEnv(): TestEnv {
   writeFileSync(join(repo, 'README.md'), '# test repo\n', 'utf8');
   git(['add', '-A']);
   git(['commit', '-m', 'init']);
+});
+
+afterAll(() => {
+  if (suiteRoot) rmSync(suiteRoot, { recursive: true, force: true });
+});
+
+function createTestEnv(): TestEnv {
+  const root = mkdtempSync(join(suiteRoot, 'env-'));
+  const repo = join(root, 'repo');
+  const dshHome = join(root, 'dsh-home');
+  // Copy .git too: commands can change refs and the index without touching another env.
+  cpSync(join(suiteRoot, 'seed'), repo, { recursive: true });
+  mkdirSync(dshHome);
 
   const state = new BerrycodeRuntimeState();
   const service = new BerrycodeServiceImpl(state);
@@ -245,6 +258,27 @@ describe('executeBerryCommand', () => {
     expect(deadStore.getActiveRun(envDead.repo)?.ownerSessionId).toBe('new-sess');
     expect(deadStore.getActiveRun(envDead.repo)?.state).toBe('SCOPING');
     expect(envDead.state.getLatchedTools('new-sess')).toEqual(['berry_plan', 'berry_step']);
+  });
+
+  it('W111: /berry abort and /berry pause recover a PAUSED run whose owner process is dead and lease expired (no workspace deadlock)', async () => {
+    // 修复前的死锁：租约过期 + owner 死亡时，run 作用域写入被 fencing 拒绝，连 abort 都写不进去，
+    // 工作区只能手工改库解锁（2026-12-02 桌面端实测）。
+    const env = createTestEnv();
+    const staleStore = SqliteStateStore.open({
+      gitCommonDir: join(env.repo, '.git'),
+      dshHome: env.dshHome,
+      isPidAlive: () => false,
+    });
+    env.state.stores.set(env.repo, staleStore);
+    staleStore.createRun({
+      runId: 'run-stale', workspaceRoot: env.repo, ownerSessionId: 'dead-sess', ownerPid: 999998,
+      leaseMs: 1, tier: 2, state: 'PAUSED', originalObjective: 'stale', baseCommitSha: 'b'.repeat(40),
+    });
+    const deps = { state: env.state, service: env.service, config: { dshHome: env.dshHome } };
+    const res = await executeBerryCommand('/berry abort', { sessionId: 'recover-sess', workspaceRoot: env.repo }, deps);
+    expect(res.ok).toBe(true);
+    expect(staleStore.getActiveRun(env.repo)).toBeNull();
+    expect(staleStore.runInShortTx((tx) => tx.getRun('run-stale'))?.outcome).toBe('aborted');
   });
 
   it('toggles ablate, runs rollback without moving HEAD, hooks assess/export/review, and runs selftest', async () => {

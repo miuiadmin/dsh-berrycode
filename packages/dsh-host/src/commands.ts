@@ -709,6 +709,16 @@ async function awaitWritersDrained(state: BerrycodeRuntimeState, runId: string):
   }
 }
 
+/** 进程存活探测（EPERM 表示存在但无权发信号，仍算存活）。 */
+function isOwnerProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
 async function handleStopLifecycle(
   kind: 'pause' | 'cancel' | 'abort',
   store: SqliteStateStore,
@@ -726,6 +736,18 @@ async function handleStopLifecycle(
       clean = (await listDirtyPaths(rc.ws)).every((d) => d.status === '!');
     } catch {
       clean = true;
+    }
+  }
+  // W116/W111：FSM 收尾写入受 run 作用域租约 fencing 约束（租约过期即拒绝，防止僵尸进程续租复活）。
+  // 因此恢复类命令必须先显式接管租约——否则一个 owner 进程已死、租约过期的 PAUSED run 会永久锁死
+  // 工作区，连 /berry abort 都写不进去（2026-12-02 桌面端实测死锁）。接管只对「已过期或 owner 已死」
+  // 的 run 生效；仍被存活持有者以有效租约占用的 run 由 takeoverRunLease 自己拒绝。
+  const staleLease = run.leaseExpiresAt <= Date.now() || !isOwnerProcessAlive(run.ownerPid);
+  if (staleLease && run.ownerSessionId !== rc.rootSessionId) {
+    try {
+      store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS);
+    } catch (err) {
+      return mapStoreErr(err);
     }
   }
   const ev: RunEvent = kind === 'pause' ? pauseEventFor(run.state, 'HUMAN_PAUSE') : { type: kind };
