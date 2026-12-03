@@ -267,6 +267,23 @@ describe('executeBerryCommand', () => {
     expect(envDead.state.getLatchedTools('new-sess')).toEqual(['berry_plan', 'berry_step']);
   });
 
+  it('W115: a PAUSED run owned by a LIVE session can still be aborted from another session (pause-stuck escape hatch)', async () => {
+    // 桌面端实测死结：暂停失败 → run 停在 PAUSED 且原会话进程仍活着 → 新会话 abort/起 run 全被
+    // 「Workspace locked by session X (pid=, run=)」挡住。PAUSED 没有在推进的工作，fencing 不该拦人清理。
+    const env = createTestEnv();
+    const store = SqliteStateStore.open({ gitCommonDir: join(env.repo, '.git'), dshHome: env.dshHome });
+    env.state.stores.set(env.repo, store);
+    store.createRun({
+      runId: 'run-live-paused', workspaceRoot: env.repo, ownerSessionId: 'live-sess', ownerPid: process.pid,
+      leaseMs: 1_800_000, tier: 2, state: 'PAUSED', originalObjective: 'stuck', baseCommitSha: 'd'.repeat(40),
+    });
+    const deps = { state: env.state, service: env.service, config: { dshHome: env.dshHome } };
+    const res = await executeBerryCommand('/berry abort', { sessionId: 'rescuer-sess', workspaceRoot: env.repo }, deps);
+    expect(res.ok).toBe(true);
+    expect(store.runInShortTx((tx) => tx.getRun('run-live-paused'))?.outcome).toBe('aborted');
+    expect(store.getActiveRun(env.repo)).toBeNull();
+  });
+
   it('W114: starting a run from a NEW session auto-supersedes a leftover PAUSED run instead of surfacing "Workspace locked"', async () => {
     // 桌面端实测：上一会话的 run 暂停失败/被 stall 卡在 PAUSED 后，用户开新会话重来只会撞
     // 「Workspace locked by session X (pid=, run=)」——必须能自己往下走。

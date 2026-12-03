@@ -418,10 +418,15 @@ function takeoverExpiredLease(
   run: RunRecord,
   rc: ResolvedExecContext,
 ): CommandResult | undefined {
+  if (run.ownerSessionId === rc.rootSessionId) return undefined;
   const stale = run.leaseExpiresAt <= Date.now() || !isOwnerProcessAlive(run.ownerPid);
-  if (!stale || run.ownerSessionId === rc.rootSessionId) return undefined;
+  // W115：PAUSED 是**已停止**状态，租约 fencing（防执行期僵尸续租写）在这里没有保护对象；
+  // 而用户恰恰是在暂停卡住后从新会话自救。此时即使原会话进程还活着也允许接管，
+  // 否则「暂停失败 → 新会话被 Workspace locked 挡住」就成了无解死结。
+  const paused = run.state === 'PAUSED';
+  if (!stale && !paused) return undefined;
   try {
-    store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS);
+    store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS, paused ? () => false : undefined);
     return undefined;
   } catch (err) {
     return mapStoreErr(err);
@@ -467,9 +472,10 @@ function supersedeLeftoverPausedRun(
 
 /** 租约仍被活着的 owner 持有时先接管，否则 fencing 会拒绝 abort 写入。 */
 function claimOwnershipForAbort(store: SqliteStateStore, run: RunRecord, rc: ResolvedExecContext): void {
-  if (run.leaseExpiresAt > Date.now() && isOwnerProcessAlive(run.ownerPid)) {
-    store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS);
-  }
+  const live = run.leaseExpiresAt > Date.now() && isOwnerProcessAlive(run.ownerPid);
+  if (!live) return;
+  // PAUSED 下允许接管活着的持有者（同 W115）：暂停态没有正在推进的工作可被破坏。
+  store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS, run.state === 'PAUSED' ? () => false : undefined);
 }
 
 async function handleStart(
