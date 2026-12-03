@@ -15,7 +15,7 @@ const NON_EXEC_LINE_RE =
 
 function safeReal(target: string): string {
   try {
-    return realpathSync(target);
+    return realpathSync.native(target);
   } catch {
     return resolve(target);
   }
@@ -348,10 +348,18 @@ export function collectOracleCoverageSummary(input: {
   };
 }
 
+function countAddedLineStmts(code: string): number {
+  if (/^\s*#/.test(code)) return 0;
+  const mask = buildCodeMask(code);
+  let masked = '';
+  for (let i = 0; i < code.length; i += 1) masked += mask[i] ? code[i]! : ' ';
+  return masked.split(';').filter((s) => !NON_EXEC_LINE_RE.test(s)).length;
+}
+
 /**
- * Count added executable production lines from a unified diff for the `< 10` line exemption (V2-R13 / P-10).
+ * Count added executable production statements from a unified diff for the `< 10` exemption (V2-R13 / P-10).
  * Each file's added lines count on their own: removed lines never offset additions, in the same file or
- * another one, so a rewrite of N lines counts N. A new file counts all of its executable lines.
+ * another one, so a rewrite of N lines counts N. Semicolon-separated statements on a `+` line count individually.
  */
 export function countAddedExecutableLines(diffText: string, scopedProdPaths: ReadonlySet<string>): number {
   let currentPath: string | null = null;
@@ -363,8 +371,9 @@ export function countAddedExecutableLines(diffText: string, scopedProdPaths: Rea
       currentPath = clean && scopedProdPaths.has(clean) ? clean : null;
       continue;
     }
-    if (!currentPath || !line.startsWith('+') || NON_EXEC_LINE_RE.test(line.slice(1))) continue;
-    addedByFile.set(currentPath, (addedByFile.get(currentPath) ?? 0) + 1);
+    if (!currentPath || !line.startsWith('+')) continue;
+    const stmts = countAddedLineStmts(line.slice(1));
+    if (stmts > 0) addedByFile.set(currentPath, (addedByFile.get(currentPath) ?? 0) + stmts);
   }
   let total = 0;
   for (const n of addedByFile.values()) total += n;
@@ -457,14 +466,24 @@ function fileLangFamily(filePath: string): string {
 
 const TS_SOURCE_RE = /\.(?:[cm]?ts|tsx)$/i;
 const COMPILED_JS_RE = /\.[cm]?js$/i;
-const stemOf = (p: string): string => (p.split('/').pop() ?? p).replace(/\.[^.]+$/, '');
+const EXCLUDED_COMPILED_RE = /(?:^|\/)(?:__tests__|tests|fixtures)\/|\.(?:test|spec)\.[^/]+$/i;
+const OUT_DIR_RE = /(^|\/)(?:dist|lib|build|out)\//;
+const stripExt = (p: string): string => p.replace(/\.[^.]+$/, '');
 
-/** True when a TS source has no coverage of its own but a same-stem compiled JS file was covered (unmapped V8 output). */
+function isCompiledCounterpart(candidate: string, fileStem: string): boolean {
+  if (!COMPILED_JS_RE.test(candidate) || EXCLUDED_COMPILED_RE.test(candidate)) return false;
+  const cStem = stripExt(candidate);
+  if (cStem === fileStem) return true;
+  if (cStem.replace(OUT_DIR_RE, '$1') === fileStem) return true;
+  return cStem.replace(OUT_DIR_RE, '$1src/') === fileStem;
+}
+
+/** True when a TS source has no coverage of its own but a matching-path compiled JS file was covered (unmapped V8 output). */
 function isSourceMapMiss(file: string, unionByFile: CoverageAcc, coveredPathSet: ReadonlySet<string>): boolean {
   if (!TS_SOURCE_RE.test(file)) return false;
-  const stem = stemOf(file);
+  const fileStem = stripExt(file);
   const candidates = [...unionByFile.keys(), ...coveredPathSet];
-  return candidates.some((c) => COMPILED_JS_RE.test(c) && stemOf(c) === stem);
+  return candidates.some((c) => isCompiledCounterpart(c, fileStem));
 }
 
 interface FileCoverageCheck {

@@ -354,7 +354,7 @@ describe('HMR-7: HostMem, workflow-assess-gate HOST_MEM, and goal-subagent runGo
           reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'],
         }],
         oracles: [{
-          oracleId: 'ORA-1', reqIds: ['REQ-1'], kind: 'unit',
+          oracleId: 'ORA-HMR7', reqIds: ['REQ-1'], kind: 'unit',
           argv: ['node', 'tests/hmr7.test.mjs'], lockedTestPaths: ['tests/hmr7.test.mjs'],
         }],
       },

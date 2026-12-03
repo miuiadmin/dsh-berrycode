@@ -130,6 +130,69 @@ export type MigrateErrorMapper = (
   err: unknown,
 ) => { readonly status: string; readonly detail?: string };
 
+const isPidAlive = (pid: number): boolean => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+
+function ownershipAt(
+  db: InstanceType<typeof import('node:sqlite').DatabaseSync>,
+  runId: string,
+  sess: unknown,
+  pid: number,
+  startedAt: unknown,
+): number | null {
+  try {
+    const row = db
+      .prepare("SELECT created_at,payload_json FROM events WHERE run_id=? AND kind='recovery' ORDER BY seq DESC LIMIT 1")
+      .get(runId) as { created_at?: unknown; payload_json?: string } | undefined;
+    const p = row?.payload_json ? (JSON.parse(row.payload_json) as { newOwnerSessionId?: unknown; newOwnerPid?: unknown }) : null;
+    if (p?.newOwnerSessionId === sess && p?.newOwnerPid === pid && Number.isFinite(Number(row?.created_at))) {
+      return Number(row!.created_at);
+    }
+  } catch {
+    // ignore missing/malformed recovery event and fall back to started_at
+  }
+  const started = Number(startedAt);
+  return Number.isFinite(started) ? started : null;
+}
+
+function findLiveLeaseRun(
+  sqlite: typeof import('node:sqlite'),
+  engines: typeof import('@berrycode/engines'),
+  dbPath: string,
+): string | null {
+  const ro = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+  try {
+    if (!ro.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").get()) return null;
+    const rows = ro
+      .prepare("SELECT run_id,owner_session_id,owner_pid,lease_expires_at,started_at FROM runs WHERE state != 'IDLE'")
+      .all() as Record<string, unknown>[];
+    const now = Date.now();
+    for (const r of rows) {
+      const pid = Number(r.owner_pid);
+      if (!(Number(r.lease_expires_at) > now) || !Number.isSafeInteger(pid) || pid <= 0) continue;
+      const runId = String(r.run_id ?? '');
+      const alive = engines.isOwnerProcessAlive({
+        pid,
+        pidAlive: isPidAlive,
+        identityEnabled: true,
+        processStartEpoch: engines.processStartEpoch,
+        ownershipRecordedAt: ownershipAt(ro, runId, r.owner_session_id, pid, r.started_at),
+      });
+      if (alive) return `Refusing migrate while active run ${runId} holds a live lease (owner_pid=${pid})`;
+    }
+    return null;
+  } finally {
+    ro.close();
+  }
+}
+
 export async function runCmdMigrate(
   deps: Pick<V2CliDeps, 'cwd' | 'dshHome' | 'resolveGitInfo'> & { readonly mapStoreError?: MigrateErrorMapper },
 ): Promise<V2CliResult> {
@@ -144,6 +207,8 @@ export async function runCmdMigrate(
   const { dbPath } = engines.resolveExternalDbPath(gitCommonDir, deps.dshHome);
   if (!existsSync(dbPath)) return ok(`No BerryCode state DB found for workspace: ${deps.cwd}`);
   try {
+    const liveConflict = findLiveLeaseRun(sqlite, engines, dbPath);
+    if (liveConflict) return fail(liveConflict);
     const db = new sqlite.DatabaseSync(dbPath);
     let report: ReturnType<typeof engines.runSqliteMigrations>;
     try {
@@ -169,7 +234,9 @@ export async function runCmdMigrate(
  * V2-R14 / item 16: a tampered store is refused by the sentinel, but its recorded owner pids are still read raw
  * (read-only, lazy node:sqlite) so the ppid-chain owner check is never skipped. Unreadable -> empty set.
  */
-async function readRawOwnerPids(deps: V2CliDeps): Promise<Set<number>> {
+export async function readRawOwnerPids(
+  deps: Pick<V2CliDeps, 'cwd' | 'dshHome' | 'resolveGitInfo'>,
+): Promise<Set<number>> {
   const pids = new Set<number>();
   try {
     const sqlite = await import('node:sqlite');

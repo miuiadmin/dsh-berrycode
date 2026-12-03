@@ -248,33 +248,45 @@ export function parseBerryCommand(input: string): ParsedBerryCommand {
   return { kind: 'start', tier: 2, objective: body, budgetUsd: null, hours: null };
 }
 
+type StoreLookup =
+  | { readonly ok: true; readonly store: SqliteStateStore | null }
+  | { readonly ok: false; readonly res: CommandResult };
+
 async function getStore(
   ws: string,
   state: BerrycodeRuntimeState,
   config: DshPluginConfig | undefined,
   createIfMissing: boolean,
-): Promise<SqliteStateStore | null> {
+): Promise<StoreLookup> {
   const existing = state.stores.get(ws);
-  if (existing) return existing;
+  if (existing) return { ok: true, store: existing };
   const gitRes = await execHardenedGit(ws, ['rev-parse', '--git-common-dir']);
   const gitCommonDir =
     gitRes.exitCode === 0 && gitRes.stdout.trim() ? resolve(ws, gitRes.stdout.trim()) : resolve(ws);
   const { dbPath } = resolveExternalDbPath(gitCommonDir, config?.dshHome);
-  for (const s of state.stores.values()) {
-    if (s.dbPath === dbPath) {
-      if (s.assertIntegritySentinel().ok) s.addWorkspaceScope(ws);
-      state.stores.set(ws, s);
-      return s;
+  try {
+    for (const s of state.stores.values()) {
+      if (s.dbPath === dbPath) {
+        if (s.assertIntegritySentinel().ok) s.addWorkspaceScope(ws);
+        state.stores.set(ws, s);
+        return { ok: true, store: s };
+      }
     }
+    if (!createIfMissing && !existsSync(dbPath)) return { ok: true, store: null };
+    const store = SqliteStateStore.open({
+      gitCommonDir,
+      workspaceRoot: ws,
+      ...(config?.dshHome ? { dshHome: config.dshHome } : {}),
+    });
+    state.stores.set(ws, store);
+    return { ok: true, store };
+  } catch (err) {
+    const mapped = mapStoreErr(err);
+    return {
+      ok: false,
+      res: mapped.code === 'RUN_LOCKED_BY_OTHER_SESSION' ? mapped : fail('CONTROL_PLANE_TAMPERED', mapped.text),
+    };
   }
-  if (!createIfMissing && !existsSync(dbPath)) return null;
-  const store = SqliteStateStore.open({
-    gitCommonDir,
-    workspaceRoot: ws,
-    ...(config?.dshHome ? { dshHome: config.dshHome } : {}),
-  });
-  state.stores.set(ws, store);
-  return store;
 }
 
 export function applyFsmTransition(
@@ -361,7 +373,12 @@ function mapStoreErr(err: unknown): CommandResult {
   if (err instanceof RunLockedError || code === 'RUN_LOCKED_BY_OTHER_SESSION') {
     return fail('RUN_LOCKED_BY_OTHER_SESSION', msg);
   }
-  if (err instanceof ControlPlaneTamperedError || code === 'CONTROL_PLANE_TAMPERED') {
+  if (
+    err instanceof ControlPlaneTamperedError ||
+    code === 'CONTROL_PLANE_TAMPERED' ||
+    code === 'ERR_SQLITE_ERROR' ||
+    (typeof code === 'string' && code.startsWith('SQLITE_'))
+  ) {
     return fail('CONTROL_PLANE_TAMPERED', msg);
   }
   return fail('INVALID_TRANSITION', msg);
@@ -420,11 +437,10 @@ function takeoverExpiredLease(
   run: RunRecord,
   rc: ResolvedExecContext,
 ): CommandResult | undefined {
-  if (run.ownerSessionId === rc.rootSessionId) return undefined;
-  const stale = run.leaseExpiresAt <= Date.now() || !isOwnerProcessAlive(run.ownerPid);
-  // W115
+  if (store.ownerSessionOf(run.runId) === rc.rootSessionId && run.leaseExpiresAt > Date.now()) {
+    return undefined;
+  }
   const paused = run.state === 'PAUSED';
-  if (!stale && !paused) return undefined;
   try {
     store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS, paused ? () => false : undefined);
     return undefined;
@@ -477,9 +493,14 @@ async function supersedeLeftoverPausedRun(
 }
 
 function claimOwnershipForAbort(store: SqliteStateStore, run: RunRecord, rc: ResolvedExecContext): void {
-  const live = run.leaseExpiresAt > Date.now() && isOwnerProcessAlive(run.ownerPid);
-  if (!live) return;
-  store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS, run.state === 'PAUSED' ? () => false : undefined);
+  if (store.ownerSessionOf(run.runId) === rc.rootSessionId && run.leaseExpiresAt > Date.now()) return;
+  store.takeoverRunLease(
+    run.runId,
+    rc.rootSessionId,
+    rc.pid,
+    DEFAULT_LEASE_MS,
+    run.state === 'PAUSED' ? () => false : undefined,
+  );
 }
 
 async function handleStart(
@@ -493,7 +514,9 @@ async function handleStart(
     return fail('INVALID_TRANSITION', `Session already bound to active run ${rc.binding.runId}.`);
   }
   if (rc.binding) rc.deps.state.clearSessionRun(rc.rootSessionId);
-  const store = await getStore(rc.ctx.workspaceRoot, rc.deps.state, rc.deps.config, true);
+  const storeRes = await getStore(rc.ctx.workspaceRoot, rc.deps.state, rc.deps.config, true);
+  if (!storeRes.ok) return storeRes.res;
+  const store = storeRes.store;
   if (!store) return fail('INFRA_UNHEALTHY', 'Unable to open BerryCode state store.');
   const ready = await prepareStartRun(store, rc);
   if (ready) return ready;
@@ -790,15 +813,6 @@ export async function awaitWritersDrained(state: BerrycodeRuntimeState, runId: s
   }
 }
 
-function isOwnerProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
-  }
-}
-
 export async function isWorkspaceCleanForCancel(ws: string): Promise<boolean> {
   try {
     return (await listDirtyPaths(ws)).every((d) => d.status === '!');
@@ -868,7 +882,19 @@ async function handleStopLifecycle(
   const takeoverFailure = takeoverExpiredLease(store, run, rc);
   if (takeoverFailure) return takeoverFailure;
   const meta = kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {};
-  const tr = applyFsmTransition(store, run.runId, ev, true, meta, kind === 'pause' ? { pauseReason: 'HUMAN_PAUSE' } : undefined);
+  let tr: TransitionResult;
+  try {
+    tr = applyFsmTransition(
+      store,
+      run.runId,
+      ev,
+      true,
+      meta,
+      kind === 'pause' ? { pauseReason: 'HUMAN_PAUSE' } : undefined,
+    );
+  } catch (err) {
+    return mapStoreErr(err);
+  }
   if (!tr.ok) return fail(tr.code, tr.reason);
   const hookArgs = { runId: run.runId, sessionId: rc.rootSessionId, ...rc.agentOpt };
   if (kind === 'pause') {
@@ -1010,7 +1036,9 @@ export async function executeBerryCommand(
   const statelessRes = await handleStatelessCommand(parsed, rc);
   if (statelessRes) return statelessRes;
 
-  const store = await getStore(rc.ws, deps.state, deps.config, false);
+  const storeRes = await getStore(rc.ws, deps.state, deps.config, false);
+  if (!storeRes.ok) return storeRes.res;
+  const store = storeRes.store;
   if (parsed.kind === 'status') return handleStatus(store, rc);
   if (!store) return fail('INVALID_TRANSITION', `No active run for /berry ${parsed.kind}.`);
 

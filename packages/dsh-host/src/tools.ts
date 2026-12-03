@@ -235,10 +235,17 @@ function executeBootstrapPlanStart(
     ...(e.agent ? { agent: e.agent } : {}),
   };
   const cmdDeps = { state, service, ...(hooks?.commandDeps ? hooks.commandDeps() : {}) };
-  return startBerryRun({ kind: 'start', tier, objective: obj, budgetUsd, hours }, cmdCtx, cmdDeps).then((r) =>
-    r.ok
-      ? okRes({ action: 'start', runId: /run-[0-9a-f]{8}/.exec(r.text)?.[0] ?? null, message: r.text })
-      : errRes(r.code ?? 'GUARD_BLOCKED', r.text),
+  return startBerryRun({ kind: 'start', tier, objective: obj, budgetUsd, hours }, cmdCtx, cmdDeps).then(
+    (r) =>
+      r.ok
+        ? okRes({ action: 'start', runId: /run-[0-9a-f]{8}/.exec(r.text)?.[0] ?? null, message: r.text })
+        : errRes(r.code ?? 'GUARD_BLOCKED', r.text),
+    (err: unknown) => {
+      const code = (err as { code?: unknown } | null)?.code;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (code === 'RUN_LOCKED_BY_OTHER_SESSION') return errRes('RUN_LOCKED_BY_OTHER_SESSION', msg);
+      return errRes('CONTROL_PLANE_TAMPERED', msg);
+    },
   );
 }
 

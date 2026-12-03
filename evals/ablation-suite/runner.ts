@@ -1498,7 +1498,7 @@ async function executeSingleTaskArm(
             action: 'lock_plan',
             reqs: [],
             units: [{ unitId: 'u-amd-1', kind: 'task', seq: 9, wave: 2, title: 'Audit header', reqIds: ['AMD-1'], dependsOn: ['u-8'], allowedWriteGlobs: ['src/audit-header.mjs'] }],
-            oracles: [{ oracleId: 'orc-slice', reqIds: [...baseReqs.map((r) => r.id), 'AMD-1'], kind: 'unit', argv: ['node', '--test', 'tests/slice.test.mjs'], lockedTestPaths: ['tests/slice.test.mjs'] }],
+            oracles: [{ oracleId: 'orc-amd-1', reqIds: ['AMD-1'], kind: 'unit', argv: ['node', '--test', 'tests/slice.test.mjs'], lockedTestPaths: ['tests/slice.test.mjs'] }],
           }, execCtx);
           if (lock2.isError) throw new Error(`T3-02 lock2 failed: ${String(lock2.content)}`);
 

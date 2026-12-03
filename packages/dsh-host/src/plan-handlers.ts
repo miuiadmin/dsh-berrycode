@@ -2,11 +2,13 @@
  * Layer 2 宿主工具公共辅助函数与 berry_plan 处理器（由 tools.ts 拆分）。
  * 契约依据：.agents/plans/dsh-host/design.md §2、docs/ARCHITECTURE.md §4–§5 & §7.1。
  */
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import {
   describeBehaviouralArgvGap,
+  findLockPlanMutationGap,
   globMatches,
+  inheritSketchReqIds,
   isArgvPatternValue,
   lockPlanGaps,
   normalizePosixPath,
@@ -332,6 +334,19 @@ export function evaluateDebtLedger(store: SqliteStateStore, ws: string): boolean
   return ledgerOk;
 }
 
+const ARCH_SKIP_DIRS = new Set(['node_modules', 'dist', 'lib', '.git']);
+const ARCH_SRC_RE = /\.[cm]?[jt]sx?$/i;
+
+function collectNonGitSourceFiles(root: string, dir = root, out: string[] = []): string[] {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    if (ARCH_SKIP_DIRS.has(e.name)) continue;
+    const full = join(dir, e.name);
+    if (e.isDirectory()) collectNonGitSourceFiles(root, full, out);
+    else if (e.isFile() && ARCH_SRC_RE.test(e.name)) out.push(normalizePosixPath(relative(root, full)));
+  }
+  return out;
+}
+
 /** W103：Git 判定以 rev-parse 为准（workspaceRoot 可以是仓内子目录），返回真实仓根或 null（非 Git）。 */
 export async function gitTopLevel(root: string): Promise<string | null> {
   const r = await execHardenedGit(root, ['rev-parse', '--show-toplevel']);
@@ -368,7 +383,8 @@ export async function checkHostGuards(
   const guardPaths = [...new Set([...dirtyPaths, ...(changedPaths ?? []).map(toGuard)])];
   const diffText = isGitRepo ? (cp.ok ? await buildHostGitDiff(guardRoot, dirty) : '') : fallbackDiff;
   // V2-R10: zero-config findings are `warn` by default (reported, non-blocking); only `error` findings block.
-  const archAll = runArchFitnessCheck(guardRoot, guardPaths, { mode: archMode });
+  const archPaths = !isGitRepo && guardPaths.length === 0 && archMode === 'strict' ? collectNonGitSourceFiles(guardRoot) : guardPaths;
+  const archAll = runArchFitnessCheck(guardRoot, archPaths, { mode: archMode });
   return {
     repoRoot: guardRoot,
     isGitRepo,
@@ -990,6 +1006,29 @@ function handleRecordClarificationAction(
   });
 }
 
+async function prepareLockOracles(
+  run: RunRecord,
+  repoRoot: string,
+  parsed: { oracles: UpsertOracleInput[]; metas: [string, OracleMeta][] },
+  allUnits: readonly WorkUnitRecord[],
+  config: DshPluginConfig | undefined,
+): Promise<
+  | { readonly ok: true; readonly oracles: UpsertOracleInput[]; readonly metas: [string, OracleMeta][] }
+  | { readonly ok: false; readonly res: DshToolResult }
+> {
+  const baseline = await characterizeOraclesAtLock({ runId: run.runId, repoRoot, oracles: parsed.oracles, config });
+  if (!baseline.ok) return { ok: false, res: errRes('GUARD_BLOCKED', baseline.reason) };
+  const oracles = await captureBaselineFailureSigs({
+    runId: run.runId,
+    repoRoot,
+    baseCommitSha: run.baseCommitSha,
+    oracles: markDeferredWave0Oracles(baseline.oracles, allUnits),
+    units: allUnits,
+    config,
+  });
+  return { ok: true, oracles, metas: syncMetaRedReceipts(parsed.metas, oracles, run.runId) };
+}
+
 async function handleLockPlanAction(
   args: Record<string, unknown>,
   rc: RunContext,
@@ -999,7 +1038,7 @@ async function handleLockPlanAction(
 ): Promise<DshToolResult> {
   const { run, store, binding } = rc;
   const reqs = parseReqs(args.reqs, run.objectiveRevision);
-  const units = parseUnits(args.units, run.objectiveRevision);
+  const units = inheritSketchReqIds(parseUnits(args.units, run.objectiveRevision), rc.units, mem.sketchReqIds, run.runId);
   const lockCfg = hooks?.config ?? hooks?.commandDeps?.()?.config;
   // R8: repo-wide leases block before anything is parsed / characterised / persisted (whole batch, nothing written).
   const wideErr = repoWideScopeError(units, repoWideLeasesAllowed(lockCfg));
@@ -1013,28 +1052,28 @@ async function handleLockPlanAction(
     run.workspaceTreeEpoch,
     prodGlobs,
   );
+  const dbMeta = store.getOracleMetaMap(run.runId);
+  const mutGap = findLockPlanMutationGap({
+    existingReqs: rc.requirements,
+    existingUnits: rc.units,
+    existingOracles: rc.oracles.map((o) => ({
+      ...o,
+      lockedTestPaths: dbMeta.get(o.oracleId)?.lockedTestPaths ?? mem.oracleMeta.get(`${run.runId}:${o.oracleId}`)?.lockedTestPaths ?? [],
+    })),
+    incomingReqs: reqs,
+    incomingUnits: units,
+    incomingOracles: parsed.oracles,
+  });
+  if (mutGap) return errRes('GUARD_BLOCKED', mutGap);
   const testGuardErr = validateLockPlanTestsWithDiffGuard(
     binding.workspaceRoot,
     parsed.oracles,
     listBaseCommitFiles(binding.workspaceRoot, run.baseCommitSha),
   );
   if (testGuardErr) return errRes('FIREWALL_BLOCKED', testGuardErr);
-  const baseline = await characterizeOraclesAtLock({
-    runId: run.runId,
-    repoRoot: binding.workspaceRoot,
-    oracles: parsed.oracles,
-    config: lockCfg,
-  });
-  if (!baseline.ok) return errRes('GUARD_BLOCKED', baseline.reason);
-  const oracles = await captureBaselineFailureSigs({
-    runId: run.runId,
-    repoRoot: binding.workspaceRoot,
-    baseCommitSha: run.baseCommitSha,
-    oracles: markDeferredWave0Oracles(baseline.oracles, allUnits),
-    units: allUnits,
-    config: lockCfg,
-  });
-  const metas = syncMetaRedReceipts(parsed.metas, oracles, run.runId);
+  const prep = await prepareLockOracles(run, binding.workspaceRoot, parsed, allUnits, lockCfg);
+  if (!prep.ok) return prep.res;
+  const { oracles, metas } = prep;
 
   const cand = buildSnapshot(rc, state, mem, {
     requirements: mergeBy(rc.requirements, reqs, (r) => r.reqId),
@@ -1144,53 +1183,55 @@ function findUnclosedPrecedingSlice(
   });
 }
 
-function handleRefineSketchAction(
+function validateRefineSketchSlice(
+  rc: RunContext,
+  sliceId: string,
+  args: Record<string, unknown>,
+  lockCfg: DshPluginConfig | undefined,
+):
+  | { readonly ok: true; readonly slice: WorkUnitRecord; readonly tasks: UpsertUnitInput[] }
+  | { readonly ok: false; readonly res: DshToolResult } {
+  if (rc.run.state !== 'SCOPING') {
+    return { ok: false, res: errRes('GUARD_BLOCKED', `refine_sketch requires SCOPING state (current: ${rc.run.state})`) };
+  }
+  const slice = rc.units.find((u) => u.unitId === sliceId && u.kind === 'slice' && u.isSketch);
+  if (!slice) return { ok: false, res: errRes('GUARD_BLOCKED', `Sketch slice ${sliceId || '(empty)'} not found`) };
+  const prevSlice = rc.run.tier >= 3 ? findUnclosedPrecedingSlice(rc.units, slice) : undefined;
+  if (prevSlice) {
+    return { ok: false, res: errRes('GUARD_BLOCKED', `Preceding slice ${prevSlice.unitId} must pass A1 slice_closeout before refining ${sliceId}`) };
+  }
+  const tasks = parseUnits(args.tasks, rc.run.objectiveRevision, sliceId, 'task').map((t) => ({ ...t, isSketch: false }));
+  if (tasks.length === 0) return { ok: false, res: errRes('GUARD_BLOCKED', `refine_sketch requires non-empty tasks for slice ${sliceId}`) };
+  const emptyGlob = tasks.find((t) => t.allowedWriteGlobs.length === 0);
+  if (emptyGlob) {
+    return { ok: false, res: errRes('GUARD_BLOCKED', `EMPTY_ALLOWED_WRITE_GLOBS: task ${emptyGlob.unitId} requires non-empty allowedWriteGlobs`) };
+  }
+  const wideErr = repoWideScopeError(tasks, repoWideLeasesAllowed(lockCfg));
+  if (wideErr) return { ok: false, res: wideErr };
+  const existingU = new Set(rc.units.map((u) => u.unitId));
+  const dupU = tasks.find((t) => existingU.has(t.unitId));
+  if (dupU) return { ok: false, res: errRes('GUARD_BLOCKED', `refine_sketch cannot overwrite existing unit ${dupU.unitId}`) };
+  return { ok: true, slice, tasks };
+}
+
+async function handleRefineSketchAction(
   args: Record<string, unknown>,
   rc: RunContext,
   state: BerrycodeRuntimeState,
   mem: HostMem,
   hooks?: ToolHostHooks,
-): DshToolResult {
+): Promise<DshToolResult> {
   const { run, store, binding } = rc;
-  if (run.state !== 'SCOPING') {
-    return errRes('GUARD_BLOCKED', `refine_sketch requires SCOPING state (current: ${run.state})`);
-  }
   const sliceId = asStr(args.sliceId);
-  const slice = rc.units.find((u) => u.unitId === sliceId && u.kind === 'slice' && u.isSketch);
-  if (!slice) return errRes('GUARD_BLOCKED', `Sketch slice ${sliceId || '(empty)'} not found`);
-
-  const prevSlice = run.tier >= 3 ? findUnclosedPrecedingSlice(rc.units, slice) : undefined;
-  if (prevSlice) {
-    return errRes(
-      'GUARD_BLOCKED',
-      `Preceding slice ${prevSlice.unitId} must pass A1 slice_closeout before refining ${sliceId}`,
-    );
-  }
-  const tasks = parseUnits(args.tasks, run.objectiveRevision, sliceId, 'task').map((t) => ({
-    ...t,
-    isSketch: false,
-  }));
-  if (tasks.length === 0) {
-    return errRes('GUARD_BLOCKED', `refine_sketch requires non-empty tasks for slice ${sliceId}`);
-  }
-  const emptyGlobTask = tasks.find((t) => t.allowedWriteGlobs.length === 0);
-  if (emptyGlobTask) {
-    return errRes(
-      'GUARD_BLOCKED',
-      `EMPTY_ALLOWED_WRITE_GLOBS: task ${emptyGlobTask.unitId} requires non-empty allowedWriteGlobs`,
-    );
-  }
-  // R8: same repo-wide lease rule as lock_plan (sketch left intact and refusable).
-  const wideErr = repoWideScopeError(tasks, repoWideLeasesAllowed(hooks?.config ?? hooks?.commandDeps?.()?.config));
-  if (wideErr) return wideErr;
-  const existingU = new Set(rc.units.map((u) => u.unitId));
-  const dupU = tasks.find((t) => existingU.has(t.unitId));
-  if (dupU) return errRes('GUARD_BLOCKED', `refine_sketch cannot overwrite existing unit ${dupU.unitId}`);
+  const lockCfg = hooks?.config ?? hooks?.commandDeps?.()?.config;
+  const check = validateRefineSketchSlice(rc, sliceId, args, lockCfg);
+  if (!check.ok) return check.res;
+  const { slice, tasks } = check;
 
   const prodGlobs = mergeBy(rc.units, tasks, (u) => u.unitId)
     .filter((u) => u.status !== 'retired')
     .flatMap((u) => u.allowedWriteGlobs);
-  const { oracles, metas } = parseOracles(
+  const parsed = parseOracles(
     args.oracles,
     binding.workspaceRoot,
     run.runId,
@@ -1198,13 +1239,13 @@ function handleRefineSketchAction(
     prodGlobs,
   );
   const existingO = new Set(rc.oracles.map((o) => o.oracleId));
-  const dupO = oracles.find((o) => existingO.has(o.oracleId));
+  const dupO = parsed.oracles.find((o) => existingO.has(o.oracleId));
   if (dupO) return errRes('GUARD_BLOCKED', `refine_sketch cannot overwrite existing oracle ${dupO.oracleId}`);
   const baseFiles = listBaseCommitFiles(binding.workspaceRoot, run.baseCommitSha);
-  const testGuardErr = validateLockPlanTestsWithDiffGuard(binding.workspaceRoot, oracles, baseFiles);
+  const testGuardErr = validateLockPlanTestsWithDiffGuard(binding.workspaceRoot, parsed.oracles, baseFiles);
   if (testGuardErr) return errRes('FIREWALL_BLOCKED', testGuardErr);
 
-  const sketchReqs = mem.sketchReqIds.get(`${run.runId}:${sliceId}`) ?? slice.reqIds;
+  const sketchReqs = mem.sketchReqIds.get(`${run.runId}:${sliceId}`) ?? (slice.sketchReqIds?.length ? slice.sketchReqIds : slice.reqIds);
   const refined = new Set([...asArr(args.reqIds), ...tasks.flatMap((t) => t.reqIds)]);
   const missing = sketchReqs.filter((id) => !refined.has(id));
   if (missing.length > 0) {
@@ -1215,7 +1256,7 @@ function handleRefineSketchAction(
     );
   }
   const covered = new Set(
-    [...rc.oracles, ...oracles]
+    [...rc.oracles, ...parsed.oracles]
       .filter((o) => o.proofStatus !== 'retired' && (o.kind === 'unit' || o.kind === 'integration'))
       .flatMap((o) => o.reqIds),
   );
@@ -1227,13 +1268,14 @@ function handleRefineSketchAction(
       { uncoveredReqIds: uncovered },
     );
   }
+  const refinedSlice = { ...slice, isSketch: false, reqIds: [...refined], status: slice.status === 'sketch' ? 'pending' as const : slice.status };
+  const prep = await prepareLockOracles(run, binding.workspaceRoot, parsed, mergeBy(rc.units, [refinedSlice, ...tasks], (u) => u.unitId), lockCfg);
+  if (!prep.ok) return prep.res;
+  const { oracles, metas } = prep;
 
   for (const [k, v] of metas) mem.oracleMeta.set(k, v);
   mem.sketchReqIds.set(`${run.runId}:${sliceId}`, [...sketchReqs]);
-  store.upsertUnits(run.runId, [
-    { ...slice, isSketch: false, reqIds: [...refined], status: slice.status === 'sketch' ? 'pending' : slice.status },
-    ...tasks,
-  ]);
+  store.upsertUnits(run.runId, [refinedSlice, ...tasks]);
   if (oracles.length > 0) store.upsertOracles(run.runId, oracles);
   logEv(store, run.runId, 'checkpoint', { action: 'refine_sketch', sliceId, tasksUpserted: tasks.length });
   state.turnStopInterventions.delete(run.runId);

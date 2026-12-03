@@ -211,13 +211,13 @@ export function clearStaleGitLocks(repoRoot: string, isPidAlive?: (pid: number) 
 
 function fitRecoveryBriefing(input: RecoveryBriefing): RecoveryBriefing {
   const bytesOf = (b: RecoveryBriefing): number => Buffer.byteLength(JSON.stringify(b), 'utf8');
-  if (bytesOf(input) <= RECOVERY_BRIEFING_MAX_BYTES) return input;
   let { runId, activeUnitId, crashRef } = input;
   // R5：恢复简报进模型上下文——路径 / 事件摘要 / 日志尾里的宿主标记（仓内文件名可携带）先中和。
   const safe = (v: string): string => sanitizeUntrustedText(v);
   const restoredPaths = input.restoredPaths.map(safe);
   const preservedWipPaths = input.preservedWipPaths.map(safe);
   const lastEventsSummary = input.lastEventsSummary.map(safe);
+  const tail = safe(input.redactedLogTail);
   const make = (redactedLogTail: string): RecoveryBriefing => ({
     ...input,
     runId,
@@ -228,6 +228,8 @@ function fitRecoveryBriefing(input: RecoveryBriefing): RecoveryBriefing {
     lastEventsSummary,
     redactedLogTail: safe(redactedLogTail),
   });
+  const sanitized = make(tail);
+  if (bytesOf(sanitized) <= RECOVERY_BRIEFING_MAX_BYTES) return sanitized;
   const trim = (val: string, set: (v: string) => void): void => {
     let lo = 0;
     let hi = Buffer.byteLength(val, 'utf8');
@@ -260,7 +262,6 @@ function fitRecoveryBriefing(input: RecoveryBriefing): RecoveryBriefing {
       runId = v;
     });
   }
-  const tail = sanitizeUntrustedText(input.redactedLogTail);
   const sliceTail = (n: number): string => {
     const s = tail.length - n;
     const adjust = s > 0 && tail.charCodeAt(s) >= 0xdc00 && tail.charCodeAt(s) <= 0xdfff;

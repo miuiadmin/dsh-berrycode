@@ -6,7 +6,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { globMatches, type AnalyzerFinding } from '@berrycode/core';
 import { inspectGitHead, realInside as insideRoot, sanitizeChildEnv, toPosixPath as norm } from './git-workspace.js';
 import { findImportCycle } from './import-graph.js';
@@ -411,12 +411,28 @@ export function parseArchManifestStrict(raw: string): ArchManifestParseResult {
   return { manifest, errors: state.errors };
 }
 
+const pkgOf = (p: string): string | null => /^packages\/([^/]+)(?:\/|$)/.exec(p)?.[1] ?? null;
+
+function resolveRelativeTarget(relPath: string, spec: string): string | null {
+  if (!spec.startsWith('./') && !spec.startsWith('../')) return null;
+  const dir = posix.dirname(relPath);
+  return norm(posix.normalize(posix.join(dir === '.' ? '' : dir, spec)));
+}
+
+function isCrossPackageRelative(relPath: string, spec: string): boolean {
+  if (/^\.\.\/\.\.\/packages\//.test(spec)) return true;
+  const target = resolveRelativeTarget(relPath, spec);
+  if (!target) return false;
+  const dstPkg = pkgOf(target);
+  return dstPkg !== null && dstPkg !== pkgOf(relPath);
+}
+
 function collectFiles(root: string, dir: string, out: string[]): void {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     if (SKIP_DIRS.has(e.name)) continue;
     const full = join(dir, e.name);
     if (e.isDirectory()) collectFiles(root, full, out);
-    else if (e.isFile() && SRC_RE.test(e.name)) out.push(norm(relative(root, full)));
+    else if ((e.isFile() || e.isSymbolicLink()) && SRC_RE.test(e.name)) out.push(norm(relative(root, full)));
   }
 }
 
@@ -518,13 +534,18 @@ function mergePorcelainStatusInto(realRoot: string, statusStdout: string, out: S
   }
 }
 
+const buildGrepPatterns = (forbidPats: readonly string[] | null, ownerSyms: readonly string[]): string[] => {
+  const extraRel = forbidPats && forbidPats.length > 0 ? ['../', './'] : [];
+  return [...(forbidPats ?? ['import', 'require', 'from']), ...extraRel, ...ownerSyms];
+};
+
 function gitGrepCandidates(
   realRoot: string,
   forbidPats: readonly string[] | null,
   ownerSyms: readonly string[],
 ): string[] | null {
   if (!existsSync(join(realRoot, '.git'))) return null;
-  const pats = [...(forbidPats ?? ['import', 'require', 'from']), ...ownerSyms];
+  const pats = buildGrepPatterns(forbidPats, ownerSyms);
   if (pats.length === 0) return [];
   if (pats.length > 1024) return null;
   const base = [
@@ -573,43 +594,47 @@ function gitGrepCandidates(
   return [...out].sort();
 }
 
+function checkZeroConfigFile(realRoot: string, raw: string, severity: 'warn' | 'error', findings: AnalyzerFinding[]): void {
+  const real = insideRoot(realRoot, isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw));
+  if (!real) return;
+  const rel = norm(relative(realRoot, real));
+  if (!SRC_RE.test(rel) || TEST_SELF_PATH_RE.test(rel) || rel.split('/').some((seg) => SKIP_DIRS.has(seg))) return;
+  let rawText: string;
+  try {
+    rawText = readFileSync(real, 'utf8');
+  } catch {
+    return;
+  }
+  const clean = rawText.includes('//') || rawText.includes('/*') ? stripComments(rawText) : rawText;
+  for (const m of clean.matchAll(IMPORT_RE)) {
+    const spec = m[1] ?? m[2] ?? m[3] ?? m[4];
+    if (!spec) continue;
+    const line = lineOf(clean, m.index ?? 0);
+    const msg = TEST_IMPORT_FROM_PROD_RE.test(spec)
+      ? `Production file imports test path "${spec}"`
+      : isCrossPackageRelative(rel, spec)
+        ? `Cross-package relative traversal import "${spec}"`
+        : '';
+    if (msg) findings.push({ analyzer: 'arch-builtin', severity, path: rel, line, message: msg });
+  }
+}
+
 function runZeroConfigArchChecks(
   realRoot: string,
   changedPaths: readonly string[] | undefined,
   severity: 'warn' | 'error',
 ): AnalyzerFinding[] {
-  if (!changedPaths?.length) return [];
-  const findings: AnalyzerFinding[] = [];
-  for (const raw of changedPaths) {
-    const real = insideRoot(realRoot, isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw));
-    if (!real) continue;
-    const rel = norm(relative(realRoot, real));
-    if (!SRC_RE.test(rel) || TEST_SELF_PATH_RE.test(rel) || rel.split('/').some((seg) => SKIP_DIRS.has(seg))) continue;
-    let rawText: string;
-    try {
-      rawText = readFileSync(real, 'utf8');
-    } catch {
-      continue;
-    }
-    const clean = rawText.includes('//') || rawText.includes('/*') ? stripComments(rawText) : rawText;
-    for (const m of clean.matchAll(IMPORT_RE)) {
-      const spec = m[1] ?? m[2] ?? m[3] ?? m[4];
-      if (!spec) continue;
-      const line = lineOf(clean, m.index ?? 0);
-      if (TEST_IMPORT_FROM_PROD_RE.test(spec)) {
-        findings.push({ analyzer: 'arch-builtin', severity, path: rel, line, message: `Production file imports test path "${spec}"` });
-      } else if (/^\.\.\/\.\.\/packages\//.test(spec)) {
-        findings.push({
-          analyzer: 'arch-builtin',
-          severity,
-          path: rel,
-          line,
-          message: `Cross-package relative traversal import "${spec}"`,
-        });
-      }
-    }
+  let paths = changedPaths;
+  if (!paths?.length) {
+    if (severity !== 'error' || existsSync(join(realRoot, '.git'))) return [];
+    const scanned: string[] = [];
+    collectFiles(realRoot, realRoot, scanned);
+    paths = scanned.sort();
   }
-  findings.push(...findChangedImportCycles(realRoot, changedPaths, severity));
+  if (paths.length === 0) return [];
+  const findings: AnalyzerFinding[] = [];
+  for (const raw of paths) checkZeroConfigFile(realRoot, raw, severity, findings);
+  findings.push(...findChangedImportCycles(realRoot, paths, severity));
   return findings;
 }
 
@@ -636,38 +661,47 @@ function findChangedImportCycles(
   return findings;
 }
 
+const hasSkipDir = (rel: string): boolean => rel.split('/').some((seg) => SKIP_DIRS.has(seg));
+
+function addManifestTarget(rawRoot: string, realRoot: string, raw: string, targets: Map<string, string>): void {
+  const abs = isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw);
+  const real = insideRoot(realRoot, abs);
+  if (!real) return;
+  const realRel = norm(relative(realRoot, real));
+  const base = abs.startsWith(realRoot) ? realRoot : rawRoot;
+  const cand = isAbsolute(raw) ? norm(relative(base, abs)) : norm(posix.normalize(raw));
+  const logicalRel = cand && !cand.startsWith('..') && !isAbsolute(cand) ? cand : realRel;
+  if (SRC_RE.test(logicalRel) && !hasSkipDir(logicalRel) && !hasSkipDir(realRel)) {
+    targets.set(logicalRel, realRel);
+  }
+}
+
 function collectManifestTargets(
+  rawRoot: string,
   realRoot: string,
   manifest: ArchManifest,
   ownerSyms: readonly string[],
   changedPaths: readonly string[] | undefined,
-): Set<string> {
-  const targets = new Set<string>();
-  const addSafe = (raw: string): void => {
-    const real = insideRoot(realRoot, isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw));
-    if (!real) return;
-    const rel = norm(relative(realRoot, real));
-    if (SRC_RE.test(rel) && !rel.split('/').some((seg) => SKIP_DIRS.has(seg))) targets.add(rel);
-  };
+): Map<string, string> {
+  const targets = new Map<string, string>();
   if (!changedPaths?.length) {
     const fast = gitGrepCandidates(realRoot, forbidTokens(manifest.layers), ownerSyms);
     if (fast !== null) {
-      for (const rel of fast) {
-        if (SRC_RE.test(rel) && !rel.split('/').some((seg) => SKIP_DIRS.has(seg))) addSafe(rel);
-      }
+      for (const rel of fast) addManifestTarget(rawRoot, realRoot, rel, targets);
     } else {
       const o: string[] = [];
       collectFiles(realRoot, realRoot, o);
-      for (const rel of o.sort()) targets.add(rel);
+      for (const rel of o.sort()) addManifestTarget(rawRoot, realRoot, rel, targets);
     }
   } else {
-    for (const raw of [...changedPaths, ...Object.keys(manifest.publicApi)]) addSafe(raw);
+    for (const raw of [...changedPaths, ...Object.keys(manifest.publicApi)]) addManifestTarget(rawRoot, realRoot, raw, targets);
   }
   return targets;
 }
 
 function checkManifestImports(
   relPath: string,
+  realRel: string,
   clean: string,
   matched: readonly CompiledLayer[],
   add: (path: string, message: string, line?: number) => void,
@@ -676,21 +710,29 @@ function checkManifestImports(
     const spec = m[1] ?? m[2] ?? m[3] ?? m[4];
     if (!spec) continue;
     const line = lineOf(clean, m.index ?? 0);
+    const resolved = resolveRelativeTarget(relPath, spec);
+    const resolvedReal = realRel !== relPath ? resolveRelativeTarget(realRel, spec) : null;
     for (const l of matched) {
-      if (l.forbids.some((fn) => fn(spec))) add(relPath, `Layer ${l.name} forbids import "${spec}"`, line);
+      const hit = l.forbids.some(
+        (fn) => fn(spec) || (resolved !== null && fn(resolved)) || (resolvedReal !== null && fn(resolvedReal)),
+      );
+      if (hit) add(relPath, `Layer ${l.name} forbids import "${spec}"`, line);
     }
   }
 }
 
 function checkManifestOwners(
   relPath: string,
+  realRel: string,
   clean: string,
   ownerMap: ReadonlyMap<string, string>,
   add: (path: string, message: string, line?: number) => void,
 ): void {
   const checkOwner = (sym: string, line: number): void => {
     const owner = ownerMap.get(sym);
-    if (owner && relPath !== owner) add(relPath, `Canonical owner violation: ${sym} belongs to ${owner}`, line);
+    if (owner && relPath !== owner && realRel !== owner) {
+      add(relPath, `Canonical owner violation: ${sym} belongs to ${owner}`, line);
+    }
   };
   for (const m of clean.matchAll(DECL_EXPORT_RE)) {
     checkOwner((m[1] ?? m[2])!, lineOf(clean, m.index ?? 0));
@@ -704,17 +746,18 @@ function checkManifestOwners(
 function checkTargetFileManifest(
   realRoot: string,
   relPath: string,
+  realRel: string,
   compiledLayers: readonly CompiledLayer[],
   ownerMap: ReadonlyMap<string, string>,
   ownerRe: RegExp | null,
   add: (path: string, message: string, line?: number) => void,
 ): void {
-  const matched = compiledLayers.filter((l) => l.globs.some((fn) => fn(relPath)));
+  const matched = compiledLayers.filter((l) => l.globs.some((fn) => fn(relPath) || fn(realRel)));
   const checkImp = matched.some((l) => l.forbids.length > 0);
   if (!checkImp && !ownerRe) return;
   let raw: string;
   try {
-    raw = readFileSync(join(realRoot, relPath), 'utf8');
+    raw = readFileSync(join(realRoot, realRel), 'utf8');
   } catch {
     return;
   }
@@ -722,8 +765,8 @@ function checkTargetFileManifest(
   const wantOwn = Boolean(ownerRe?.test(raw));
   if (!wantImp && !wantOwn) return;
   const clean = raw.includes('//') || raw.includes('/*') ? stripComments(raw) : raw;
-  if (wantImp) checkManifestImports(relPath, clean, matched, add);
-  if (wantOwn) checkManifestOwners(relPath, clean, ownerMap, add);
+  if (wantImp) checkManifestImports(relPath, realRel, clean, matched, add);
+  if (wantOwn) checkManifestOwners(relPath, realRel, clean, ownerMap, add);
 }
 
 export function runArchFitnessCheck(
@@ -734,7 +777,8 @@ export function runArchFitnessCheck(
   const mode = options?.mode ?? 'warn';
   if (mode === 'off') return [];
   const manifestPath = findArchManifestPath(repoRoot);
-  const realRoot = realpathSync(resolve(repoRoot));
+  const rawRoot = resolve(repoRoot);
+  const realRoot = realpathSync(rawRoot);
   if (!manifestPath) {
     return runZeroConfigArchChecks(realRoot, changedPaths, mode === 'strict' ? 'error' : 'warn');
   }
@@ -755,14 +799,14 @@ export function runArchFitnessCheck(
           `(?<![A-Za-z0-9_$])(?:${ownerSyms.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![A-Za-z0-9_$])`,
         )
       : null;
-  const targets = collectManifestTargets(realRoot, manifest, ownerSyms, changedPaths);
+  const targets = collectManifestTargets(rawRoot, realRoot, manifest, ownerSyms, changedPaths);
   const findings: AnalyzerFinding[] = [];
   const add = (p: string, message: string, line?: number): void => {
     findings.push({ analyzer: 'arch-manifest', severity: 'error', path: p, ...(line !== undefined ? { line } : {}), message });
   };
   for (const err of parsed.errors) add(manifestRel, `Malformed arch manifest: ${err}`);
-  for (const relPath of targets) {
-    checkTargetFileManifest(realRoot, relPath, compiledLayers, ownerMap, ownerRe, add);
+  for (const [relPath, realRel] of targets) {
+    checkTargetFileManifest(realRoot, relPath, realRel, compiledLayers, ownerMap, ownerRe, add);
   }
   for (const [entry, reqs] of Object.entries(manifest.publicApi)) {
     const entryReal = insideRoot(realRoot, isAbsolute(entry) ? resolve(entry) : resolve(realRoot, entry));

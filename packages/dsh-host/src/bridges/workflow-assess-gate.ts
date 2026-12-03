@@ -1344,7 +1344,7 @@ function finalizeCleanAssessmentOutcome(
   mem: HostGateMem,
   pendingSketchCount: number,
 ): AssessGateOutcome {
-  const partialSlice = rc.input.checkpoint === 'slice_closeout' && pendingSketchCount > 0;
+  const partialSlice = pendingSketchCount > 0;
   const finalVerdict: AssessVerdict =
     partialSlice && rc.att.verdict === 'READY_FOR_100PCT_CLOSEOUT'
       ? 'REFINE_NEXT_SLICE'

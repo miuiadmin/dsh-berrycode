@@ -38,6 +38,12 @@ export function acquireRetainedState(pluginKey = DEFAULT_PLUGIN_KEY): HmrRetaine
   return bucket;
 }
 
+/** 在 HMR 保活的 `state` 上按全局 Symbol 读写槽位。 */
+export function stateSlot<T>(state: BerrycodeRuntimeState, key: string, init: () => T): T {
+  const rec = state as unknown as Record<symbol, T | undefined>;
+  return (rec[Symbol.for(key)] ??= init());
+}
+
 /** 实测 DSH 0.2.2-rc.5 判定：区分插件 HMR 热替换（true）与真正卸载移除（false）。 */
 export function isHmrReplacement(
   ctx: DshContext,
@@ -108,6 +114,7 @@ function disposeRetainedBucket(bucket: HmrRetainedBucket, pluginKey: string): vo
     'dsh-berrycode.assessGateMem',
     'dsh-berrycode.goalRefs',
     'dsh-berrycode.meterDedup',
+    'dsh-berrycode.gitEngine',
   ]) {
     const sym = Symbol.for(symKey);
     const bag = sRec[sym] as Record<string, unknown> | undefined;

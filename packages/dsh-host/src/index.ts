@@ -36,7 +36,7 @@ import {
   ensureRunGoalDriver,
   releaseRunGoal,
 } from './bridges/goal-subagent.js';
-import { acquireRetainedState, attachHmrRetainer } from './bridges/hmr-retainer.js';
+import { acquireRetainedState, attachHmrRetainer, stateSlot } from './bridges/hmr-retainer.js';
 import { attachPreStepGateBridge } from './bridges/pre-step-gate.js';
 import { attachViolationContextBridge } from './bridges/violation-context.js';
 import { attachPromptContextBridge } from './bridges/prompt-context.js';
@@ -861,7 +861,11 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
   const usageBaselines = getRetainedUsageBaselines(state);
   const retainedMeter = getRetainedMeterState(state);
   const localMeterSeen = new Map<string, number>();
-  const gitEngine = new GitWorkspaceEngine(config.dshHome ? { dshHome: config.dshHome } : {});
+  const gitEngine = stateSlot(
+    state,
+    'dsh-berrycode.gitEngine',
+    () => new GitWorkspaceEngine(config.dshHome ? { dshHome: config.dshHome } : {}),
+  );
   let sharedCommandHooks: CommandHostHooks | undefined;
 
   const helpers: HostRuntimeHelpers = {

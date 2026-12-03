@@ -372,6 +372,14 @@ function updateRedReceiptOnOracleFailure(
   }
 }
 
+const touchesChangedSurface = (
+  unitPaths: readonly string[],
+  coveredPaths: readonly string[],
+  lockedTestPaths: readonly string[],
+): boolean =>
+  unitPaths.length > 0 &&
+  (coveredPaths.length === 0 || unitPaths.some((p) => coveredPaths.includes(p) || lockedTestPaths.includes(p)));
+
 async function handleFailedOracleReceipt(
   o: OracleRecord,
   meta: OracleMeta,
@@ -383,9 +391,7 @@ async function handleFailedOracleReceipt(
   const { run, store, binding } = ec.rc;
   let failCat: FailureCategory = receipt.failureCategory ?? 'DETERMINISTIC_CODE_DEFECT';
   const failCode: BerryErrorCode = receipt.errorCode ?? 'ORACLE_FAILED';
-  const touches =
-    ec.unitPaths.length > 0 &&
-    ec.unitPaths.some((p) => receipt.coveredPaths.includes(p) || meta.lockedTestPaths.includes(p));
+  const touches = touchesChangedSurface(ec.unitPaths, receipt.coveredPaths, meta.lockedTestPaths);
   const autoFlaky = ec.cfg?.autoFlakyProbe ?? true;
   const shouldProbeFlake =
     !chainFailed &&
@@ -1114,6 +1120,21 @@ async function handleSubmitUnitFailed(
   });
 }
 
+function ensureLadderLoaded(store: RunContext['store'], mem: HostMem, runId: string): void {
+  if (mem.ladder.has(runId)) return;
+  let flakeIsolations = 0;
+  for (const ev of store.listEvents(runId)) {
+    if (ev.kind !== 'verification') continue;
+    try {
+      const p = JSON.parse(ev.payloadJson) as { failureCategory?: string; baselineAttributed?: boolean };
+      if (p.failureCategory === 'SUSPECTED_FLAKE' && !p.baselineAttributed) flakeIsolations += 1;
+    } catch {
+      /* ignore */
+    }
+  }
+  mem.ladder.set(runId, { infraRetries: 0, flakeIsolations });
+}
+
 async function handleSubmitUnitAction(
   args: Record<string, unknown>,
   exec: DshToolRunContext,
@@ -1168,6 +1189,7 @@ async function handleSubmitUnitAction(
   store.upsertUnits(run.runId, [{ ...unit, status: 'verifying' }]);
   applyTr(store, run.runId, readyTr, { unitId }, unitId);
   state.turnStopInterventions.delete(run.runId);
+  ensureLadderLoaded(store, mem, run.runId);
 
   const ver = await runVerification(args, rc, unit, service, state, mem, hooks);
   const post = loadRun(store, run.runId)!;

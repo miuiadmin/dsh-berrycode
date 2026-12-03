@@ -8,7 +8,7 @@
  */
 import { existsSync, unlinkSync } from 'node:fs';
 import { computeEventHash, GENESIS_HASH } from '@berrycode/core';
-import type { V2CliDeps, V2CliResult } from './v2-commands.js';
+import { readRawOwnerPids, type V2CliDeps, type V2CliResult } from './v2-commands.js';
 
 const ok = (text: string): V2CliResult => ({ exitCode: 0, stdout: text.endsWith('\n') ? text : `${text}\n`, stderr: '' });
 const fail = (text: string): V2CliResult => ({ exitCode: 1, stdout: '', stderr: text.endsWith('\n') ? text : `${text}\n` });
@@ -41,7 +41,7 @@ export async function runCmdReanchor(deps: ReanchorDeps): Promise<V2CliResult> {
   const caller = authMod.assertHumanCliCaller({
     isTty: deps.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
     ppidChain,
-    activeOwnerPids: ownerPids.status === 'ok' ? ownerPids.pids : new Set<number>(),
+    activeOwnerPids: ownerPids.status === 'ok' ? ownerPids.pids : await readRawOwnerPids(deps),
   });
   if (!caller.ok) return fail(`berrycode rollback --reanchor refused: ${caller.reason}`);
   const engines = await import('@berrycode/engines');

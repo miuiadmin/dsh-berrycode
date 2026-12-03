@@ -275,6 +275,9 @@ async function submoduleUrlsField(realRoot: string, commonDir?: string): Promise
 const submoduleConfigRolledBack = (unauthorized: ReadonlySet<string>, rb: RollbackResult): boolean =>
   [...unauthorized].some((rel) => isSubmoduleConfig(rel)) && [...rb.failed, ...rb.preserved].every((rel) => !isSubmoduleConfig(rel));
 
+const hardlinkDetail = (rel: string, nlink: number, incomplete: boolean): string =>
+  `R4_HARDLINK_ALIAS(${rel} -> ${incomplete ? 'tracked inode scan incomplete, fail-closed' : 'inode outside base tree'}, nlink=${nlink})`;
+
 /** 只报不修的 TAMPERED 结果（mirror 不可得 / 仓处于冲突现场）。 */
 const tamperedOnly = (detail: string): PostDispatchReconcileResult => ({
   ok: false,
@@ -689,7 +692,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     mirror: SnapshotMirror,
     unauthorized: Set<string>,
     details: string[],
-    baseInodes: ReadonlySet<string> | undefined,
+    baseInodes: { readonly inodes: ReadonlySet<string> | undefined; readonly incomplete: boolean },
   ): void {
     const safe = resolveSafePath(realRoot, rel);
     if (!safe.insideRepo) {
@@ -723,10 +726,10 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         return;
       }
       // R3-F2：nlink>1 且 inode 不在派发前的已跟踪树中 = 指向仓外（或非基线）文件的硬链接别名，回滚。
-      if (isHardlinkOutsideInodes(st, baseInodes)) {
+      if (isHardlinkOutsideInodes(st, baseInodes.inodes)) {
         hardlinks.push({ path: safe.resolvedPath, nlink: st.nlink });
         unauthorized.add(rel);
-        details.push(`R4_HARDLINK_ALIAS(${rel} -> inode outside base tree, nlink=${st.nlink})`);
+        details.push(hardlinkDetail(rel, st.nlink, baseInodes.incomplete));
         return;
       }
     } catch {
@@ -760,21 +763,24 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     mirror: SnapshotMirror,
     changed: ReadonlySet<string>,
     postDirty: ReadonlyMap<string, DirtyPathEntry>,
-  ): Promise<ReadonlySet<string> | undefined> {
-    if (mirror.baseInodes !== undefined) return mirror.baseInodes;
-    const newlyStaged = new Set<string>();
+  ): Promise<{ readonly inodes: ReadonlySet<string> | undefined; readonly incomplete: boolean }> {
+    if (mirror.baseInodes !== undefined) return { inodes: mirror.baseInodes, incomplete: false };
     let needsScan = false;
     for (const rel of changed) {
-      if (postDirty.get(rel)?.status?.[0] === 'A') newlyStaged.add(rel);
       try {
         const st = fs.lstatSync(path.join(realRoot, rel));
-        if (st.isFile() && st.nlink > 1) needsScan = true;
+        if (st.isFile() && st.nlink > 1) {
+          needsScan = true;
+          break;
+        }
       } catch {
         // absent
       }
     }
-    if (!needsScan) return undefined;
-    return (await listTrackedInodes(realRoot, this.heavyBudget, newlyStaged)).inodes;
+    if (!needsScan) return { inodes: undefined, incomplete: false };
+    const exclude = new Set<string>([...changed, ...postDirty.keys()]);
+    const scan = await listTrackedInodes(realRoot, this.heavyBudget, exclude);
+    return scan.incomplete ? { inodes: new Set<string>(), incomplete: true } : { inodes: scan.inodes, incomplete: false };
   }
 
   #findUnauthorizedChanges(
@@ -786,7 +792,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     protectedArr: readonly string[],
     protectedInodes: ReadonlyMap<string, string>,
     hardlinks: { readonly path: string; readonly nlink: number }[],
-    baseInodes: ReadonlySet<string> | undefined,
+    baseInodes: { readonly inodes: ReadonlySet<string> | undefined; readonly incomplete: boolean },
   ): { readonly unauthorized: Set<string>; readonly details: string[] } {
     const unauthorized = new Set<string>();
     const details: string[] = [];
@@ -932,7 +938,10 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       hardlinks,
       baseInodes,
     );
-    if (unauthorized.size === 0) return tampered([], details);
+    if (unauthorized.size === 0) {
+      const extra = baseInodes.incomplete ? ['R4_HARDLINK_ALIAS: tracked inode scan incomplete (fail-closed)', ...details] : details;
+      return tampered([], extra);
+    }
     const rb = await rollbackUnauthorizedPaths(realRoot, unauthorized, postDirty, mirror, listed.indexEntries);
     const failed = rb.failed.length > 0 ? [`rollback failed: ${rb.failed.join(', ')}`] : [];
     const preserved = rb.preserved.length > 0 ? [`conflict-state preserved (fail-closed): ${rb.preserved.join(', ')}`] : [];
@@ -1105,7 +1114,19 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       baseInodes,
     );
     const changedPaths = [...changed].sort();
-    if (unauthorized.size === 0) return { ok: true, changedPaths, rolledBackPaths: [], controlPlaneTampered: false };
+    if (unauthorized.size === 0) {
+      if (baseInodes.incomplete) {
+        return {
+          ok: false,
+          changedPaths,
+          rolledBackPaths: [],
+          controlPlaneTampered: false,
+          violationCode: 'FIREWALL_BLOCKED',
+          detail: 'R4_HARDLINK_ALIAS: tracked inode scan incomplete (fail-closed)',
+        };
+      }
+      return { ok: true, changedPaths, rolledBackPaths: [], controlPlaneTampered: false };
+    }
     const rb = await rollbackUnauthorizedPaths(realRoot, unauthorized, postDirty, mirror, listed.indexEntries);
     const detailParts = [
       ...details,

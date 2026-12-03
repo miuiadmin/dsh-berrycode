@@ -132,6 +132,78 @@ export function currentSlice(snapshot: Pick<RunSnapshot, 'units'>): WorkUnitReco
 const findEmptyWriteGlobTasks = (units: readonly WorkUnitRecord[]): readonly WorkUnitRecord[] =>
   units.filter((u) => isLiveUnit(u) && u.kind === 'task' && !u.isSketch && u.allowedWriteGlobs.length === 0);
 
+const sameStrList = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((v, i) => v === b[i]);
+
+function findReqUnitMutationGap(
+  existingReqs: readonly RequirementRecord[],
+  existingUnits: readonly WorkUnitRecord[],
+  incomingReqs: readonly Pick<RequirementRecord, 'reqId' | 'kind' | 'forbiddenGlobs'>[],
+  incomingUnits: readonly Pick<WorkUnitRecord, 'unitId'>[],
+): string | null {
+  const activeReqs = new Map(existingReqs.filter((r) => r.status === 'active').map((r) => [r.reqId, r]));
+  for (const r of incomingReqs) {
+    const prev = activeReqs.get(r.reqId);
+    if (!prev) continue;
+    if (r.kind !== prev.kind) return `lock_plan cannot change kind of ${r.reqId} (${prev.kind} -> ${r.kind}) without /berry amend`;
+    const nextSet = new Set(r.forbiddenGlobs ?? []);
+    const missing = (prev.forbiddenGlobs ?? []).filter((g) => !nextSet.has(g));
+    if (missing.length > 0) return `lock_plan cannot shrink forbiddenGlobs of ${r.reqId} (${missing.join(', ')}) without /berry amend`;
+  }
+  const liveUnits = new Map(existingUnits.filter((u) => u.status !== 'retired').map((u) => [u.unitId, u]));
+  for (const u of incomingUnits) {
+    const prev = liveUnits.get(u.unitId);
+    if (prev && (prev.status === 'done' || (prev.kind === 'slice' && !prev.isSketch && prev.status === 'verifying'))) {
+      return `lock_plan cannot overwrite completed unit ${u.unitId} without /berry amend retiring it first`;
+    }
+  }
+  return null;
+}
+
+/** Rejects mutating active req kinds / forbiddenGlobs or overwriting done units / proven oracles without /berry amend. */
+export function findLockPlanMutationGap(input: {
+  readonly existingReqs: readonly RequirementRecord[];
+  readonly existingUnits: readonly WorkUnitRecord[];
+  readonly existingOracles: readonly (OracleRecord & { readonly lockedTestPaths?: readonly string[] })[];
+  readonly incomingReqs: readonly Pick<RequirementRecord, 'reqId' | 'kind' | 'forbiddenGlobs'>[];
+  readonly incomingUnits: readonly Pick<WorkUnitRecord, 'unitId'>[];
+  readonly incomingOracles: readonly { readonly oracleId: string; readonly argv: readonly string[]; readonly lockedTestPaths?: readonly string[] }[];
+}): string | null {
+  const reqUnitGap = findReqUnitMutationGap(input.existingReqs, input.existingUnits, input.incomingReqs, input.incomingUnits);
+  if (reqUnitGap) return reqUnitGap;
+  const liveOracles = new Map(input.existingOracles.filter((o) => o.proofStatus !== 'retired').map((o) => [o.oracleId, o]));
+  for (const o of input.incomingOracles) {
+    const prev = liveOracles.get(o.oracleId);
+    if (!prev) continue;
+    if (prev.proofStatus === 'proven') return `lock_plan cannot overwrite proven oracle ${o.oracleId} without /berry amend retiring it first`;
+    if (!sameStrList(o.argv, prev.argv) || !sameStrList(o.lockedTestPaths ?? [], prev.lockedTestPaths ?? [])) {
+      return `lock_plan cannot mutate argv or lockedTestPaths of ${o.oracleId} without /berry amend`;
+    }
+  }
+  return null;
+}
+
+/** Preserves existing sketchReqIds from SQLite/memory when re-locking after restart. */
+export function inheritSketchReqIds<T extends Pick<WorkUnitRecord, 'unitId' | 'sketchReqIds'>>(
+  incoming: readonly T[],
+  existingUnits: readonly WorkUnitRecord[],
+  memSketchReqIds?: ReadonlyMap<string, readonly string[]>,
+  runId = '',
+): T[] {
+  const byId = new Map(existingUnits.map((u) => [u.unitId, u]));
+  return incoming.map((u) => {
+    if (u.sketchReqIds?.length) return u;
+    const prev = byId.get(u.unitId);
+    if (prev?.status === 'retired') return u;
+    const inherited = prev?.sketchReqIds?.length
+      ? prev.sketchReqIds
+      : prev?.isSketch
+        ? prev.reqIds
+        : memSketchReqIds?.get(`${runId}:${u.unitId}`);
+    return inherited?.length ? { ...u, sketchReqIds: [...inherited] } : u;
+  });
+}
+
 /** `lock_plan` 的确定性守卫；空数组即通过。 */
 export function lockPlanGaps(snapshot: RunSnapshot): readonly LockPlanGap[] {
   const gaps: LockPlanGap[] = [];
@@ -238,6 +310,8 @@ export function computeInvariants(snapshot: RunSnapshot): InvariantReport {
   const activeIds = activeReqIds(snapshot.requirements);
   const auditedIds = new Set(coverages.map((c) => c.reqId));
   const hasDetachedCodeUnit = findDetachedCodeUnits(snapshot.units, auditedIds).length > 0;
+  const unrefinedSketches = snapshot.units.filter((u) => isLiveUnit(u) && u.kind === 'slice' && u.isSketch);
+  const hasUnrefinedSketch = unrefinedSketches.length > 0;
   const allRequiredOraclesFresh = liveOracles
     .filter((o) => isRequiredOracle(o, activeIds))
     .every((o) => isOracleProvenAndFresh(o, snapshot.workspaceTreeEpoch));
@@ -245,10 +319,14 @@ export function computeInvariants(snapshot: RunSnapshot): InvariantReport {
     coverages.length > 0 &&
     uncovered.length === 0 &&
     !hasDetachedCodeUnit &&
+    !hasUnrefinedSketch &&
     allRequiredOraclesFresh &&
     snapshot.pendingAmendments === 0;
   const { controlPlaneOk: i2, antiSlopOk: i3, architectureOk: i4, ledgerOk: i5 }: InvariantEvidence =
     snapshot.invariantEvidence;
+  const uncoveredReqIds = hasUnrefinedSketch
+    ? [...uncovered, `I-SKETCH: unrefined sketch slice(s) remain (${unrefinedSketches.map((u) => u.unitId).join(', ')})`]
+    : uncovered;
   return {
     i1RequirementToProof: i1,
     i2NoDrift: i2,
@@ -256,7 +334,7 @@ export function computeInvariants(snapshot: RunSnapshot): InvariantReport {
     i4Architecture: i4,
     i5Sustainability: i5,
     allClosed: i1 && i2 && i3 && i4 && i5,
-    uncoveredReqIds: uncovered,
+    uncoveredReqIds,
   };
 }
 
