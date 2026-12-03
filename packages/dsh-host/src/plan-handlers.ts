@@ -2,13 +2,16 @@
  * Layer 2 宿主工具公共辅助函数与 berry_plan 处理器（由 tools.ts 拆分）。
  * 契约依据：.agents/plans/dsh-host/design.md §2、docs/ARCHITECTURE.md §4–§5 & §7.1。
  */
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import {
+  describeBehaviouralArgvGap,
   globMatches,
+  isArgvPatternValue,
   lockPlanGaps,
   normalizePosixPath,
   sha256Hex,
+  splitArgvToken,
   transitionRun,
   truncateUtf8,
   type AssessVerdict,
@@ -597,76 +600,7 @@ function resolveOracleCwd(root: string, oracleId: string, rawCwd: string): strin
   return normalizePosixPath(rawCwd) || '.';
 }
 
-const GLOB_CHARS_RE = /[*?{]/;
-/** Path-shaped argv token carrying shell syntax: it is not a file path, so path coverage cannot be checked lexically. */
-const SHELL_SYNTAX_RE = /\$\(|`|[;|&<>]/;
-/** `--root <dir>` / `--rootdir=x` / `--dir d`: the runner resolves test paths against another tree than the locked one. */
-const REROOT_FLAG_RE = /^--(?:root|rootdir|dir)(?:=|$)/i;
-/** Flags whose value is a name/regex pattern, not a path: `*` / `?` there are legitimate. */
-const PATTERN_FLAGS: ReadonlySet<string> = new Set(['-p', '--pattern', '-t', '--testNamePattern', '-n', '--grep', '-k', '-run']);
-/** Leading wrappers whose positional tokens are the real command (`env FOO=1 node …`, `nice -n 5 sh -c …`). */
-const COMMAND_WRAPPER_RE = /^(?:env|nice|nohup|time|exec|sudo|command)$|^[A-Za-z_][A-Za-z0-9_]*=/;
-const SHELL_BASENAMES: ReadonlySet<string> = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh']);
-/** Inline-script flag clusters per interpreter family: the script text is in argv, so no path can be covered. */
-const INLINE_SCRIPT_FLAGS: Readonly<Record<string, RegExp>> = {
-  node: /^--?(?:e|p|eval|print)$/i,
-  bun: /^--?(?:e|p|eval|print)$/i,
-  deno: /^--?(?:e|eval)$/i,
-  python: /^(?:-c|--command)$/i,
-  perl: /^-[eE]$/,
-  ruby: /^-e$/,
-  php: /^-r$/,
-};
-const INTERP_FAMILY_RE = /^(node|bun|deno|python\d(?:\.\d+)?|perl|ruby|php)(?:\.exe)?$/i;
-
 const isNotAFilePath = (lp: string, raw: string): boolean => !lp || lp === '.' || /\0/.test(raw);
-const basenameOf = (p: string): string => p.slice(Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1).toLowerCase();
-
-/** Index of the real command token in argv (skipping `env`/`VAR=…`/`nice`/… wrappers), or -1 when none is left. */
-function commandIndexOf(argv: readonly string[]): number {
-  let i = 0;
-  while (i < argv.length && COMMAND_WRAPPER_RE.test(argv[i]!)) {
-    const wrapper = argv[i]!.toLowerCase();
-    i += 1;
-    // Wrappers take their own options before the command (`nice -n 5`, `sudo -u root`); `env` only VAR=… tokens.
-    if (wrapper !== 'env') while (i < argv.length && argv[i]!.startsWith('-')) i += 1;
-  }
-  return i < argv.length ? i : -1;
-}
-
-const isShellCFlag = (tok: string | undefined): boolean => tok !== undefined && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(tok);
-
-/** `sh -c …` / `bash -lc …` at the command position: the script text comes from argv. */
-function shellFormReason(base: string, argv: readonly string[], cmdIdx: number): string | null {
-  if (!SHELL_BASENAMES.has(base)) return null;
-  return argv.slice(cmdIdx + 1).some(isShellCFlag) ? `${base} -c takes its script from argv, so no test path can be covered` : null;
-}
-
-/** `node -e` / `python -c` / `perl -e` … at the command position: the script text comes from argv. */
-function inlineScriptReason(base: string, argv: readonly string[], cmdIdx: number): string | null {
-  const inlineRe = INLINE_SCRIPT_FLAGS[base.replace(INTERP_FAMILY_RE, '$1').toLowerCase()];
-  if (!inlineRe || !argv.slice(cmdIdx + 1).some((t) => inlineRe.test(t))) return null;
-  return `${base} inline-script flag takes code from argv, so no test path can be covered`;
-}
-
-/** A shell `-c` anywhere else in argv (`npx sh -c …`, `vitest run x && sh -c …`): the tail is opaque. */
-function nestedShellReason(argv: readonly string[], cmdIdx: number): string | null {
-  for (let i = cmdIdx + 1; i + 1 < argv.length; i += 1) {
-    if (SHELL_BASENAMES.has(basenameOf(argv[i]!)) && isShellCFlag(argv[i + 1])) {
-      return `shell interpreter "${argv[i]}" with -c inside argv makes the tail opaque`;
-    }
-  }
-  return null;
-}
-
-/** Human-readable reason when argv is an inline interpreter/shell form (behavioural oracles only), else null. */
-export function describeInlineInterpreterArgv(argv: readonly string[]): string | null {
-  const cmdIdx = commandIndexOf(argv);
-  if (cmdIdx < 0) return null;
-  const base = basenameOf(argv[cmdIdx]!);
-  if (base === 'xargs') return 'xargs builds its arguments dynamically, so path coverage cannot be checked';
-  return shellFormReason(base, argv, cmdIdx) ?? inlineScriptReason(base, argv, cmdIdx) ?? nestedShellReason(argv, cmdIdx);
-}
 
 /** ` (realpath "<target>")` when the canonical path differs from what was written (symlink, case, normalisation). */
 const realpathNote = (c: string | null, lp: string): string =>
@@ -720,25 +654,6 @@ function canonicalizeLockedPaths(
   return [...new Set(mapped)];
 }
 
-/** `-p` / `-k` / `-t` … values are name patterns, not paths: `*` and `?` there are legitimate. */
-const isPatternValue = (argv: readonly string[], idx: number): boolean => idx > 0 && PATTERN_FLAGS.has(argv[idx - 1] ?? '');
-
-/** V2-R6: behavioural oracles must name test files; inline interpreter / shell forms, re-rooting flags and glob or shell tokens are refused. */
-function assertBehaviouralArgvShape(oracleId: string, argv: readonly string[]): void {
-  const inline = describeInlineInterpreterArgv(argv);
-  if (inline) {
-    throw new Error(`Oracle ${oracleId} argv interpreter/shell form is refused for behavioral oracles: ${inline}`);
-  }
-  const reroot = argv.find((tok) => REROOT_FLAG_RE.test(tok));
-  if (reroot) {
-    throw new Error(`Oracle ${oracleId} argv flag "${reroot}" re-roots the test run outside lockedTestPaths and is refused`);
-  }
-  const opaque = argv.find((tok, idx) => !isPatternValue(argv, idx) && tok && !tok.startsWith('-') && (GLOB_CHARS_RE.test(tok) || SHELL_SYNTAX_RE.test(tok)));
-  if (opaque) {
-    throw new Error(`Oracle ${oracleId} argv token "${opaque}" contains glob wildcards or shell syntax and is refused`);
-  }
-}
-
 /**
  * Canonical form of one path-shaped argv token. With `cwd`, the process resolves it against cwd; a same-named root file
  * is checked as well (ambiguous ⇒ both must be locked). `shown` is the token rewritten relative to the run directory.
@@ -758,12 +673,6 @@ function resolveArgvCandidate(
 }
 
 /** Path part of an argv token and the split point of its `::name` / `:line[:col]` suffix (-1 when none). */
-function splitArgvToken(tok: string): { readonly cand: string; readonly sep: number } {
-  const dcol = tok.indexOf('::');
-  const sep = dcol >= 0 ? dcol : tok.search(/:\d+(?::\d+)?$/);
-  return { cand: sep >= 0 ? tok.slice(0, sep) : tok, sep };
-}
-
 interface ArgvTokenCtx {
   readonly root: string;
   readonly oracleId: string;
@@ -800,19 +709,31 @@ function canonicalizeOracleArgv(
   behavioral: boolean,
 ): string[] {
   const canonArgv = [...argv];
-  if (behavioral) assertBehaviouralArgvShape(oracleId, argv);
+  const cwdAbs = resolve(resolveRootRealpath(root), cwd ?? '.');
+  // V2-R7: the behavioural argv shape / coverage-direction rules are pure core code (selftest leg 13); only the
+  // filesystem facts (canonical file, existing directory) are resolved here against the oracle cwd.
+  if (behavioral) {
+    const gap = describeBehaviouralArgvGap(argv, lockedTestPaths, {
+      cwd,
+      resolveFile: (tok) => resolveArgvCandidate(root, cwdAbs, cwd, splitArgvToken(tok).cand).canonical,
+      resolveDirectory: (tok) => {
+        try {
+          // `./pkg/...` (Go package pattern) names the package directory `./pkg`; the result is repo-relative, like locked paths.
+          const dir = realpathSync(resolve(cwdAbs, splitArgvToken(tok).cand.replace(/\/\.\.\.$/, '')));
+          const rel = normalizePosixPath(relative(resolveRootRealpath(root), dir));
+          return statSync(dir).isDirectory() && rel !== '' && !rel.startsWith('../') ? rel : null;
+        } catch {
+          return null;
+        }
+      },
+    });
+    if (gap) throw new Error(`Oracle ${oracleId} ${gap}`);
+  }
   if (lockedTestPaths.length === 0) return canonArgv;
-  const ctx: ArgvTokenCtx = {
-    root,
-    oracleId,
-    lockedSet: new Set(lockedTestPaths),
-    cwd,
-    cwdAbs: resolve(resolveRootRealpath(root), cwd ?? '.'),
-    behavioral,
-  };
+  const ctx: ArgvTokenCtx = { root, oracleId, lockedSet: new Set(lockedTestPaths), cwd, cwdAbs, behavioral };
   for (let idx = 1; idx < argv.length; idx += 1) {
     const tok = argv[idx]!;
-    if (!tok || tok.startsWith('-') || (isPatternValue(argv, idx) && tok.includes('*'))) continue;
+    if (!tok || tok.startsWith('-') || (isArgvPatternValue(argv, idx) && tok.includes('*'))) continue;
     const rewritten = canonicalizeArgvToken(tok, ctx);
     if (rewritten !== null) canonArgv[idx] = rewritten;
   }
@@ -1138,7 +1059,46 @@ async function handleLockPlanAction(
     reqsUpserted: reqs.length,
     unitsUpserted: units.length,
     oraclesUpserted: oracles.length,
+    ...repoWideScopeWarning(units),
   });
+}
+
+/** 仓级 glob（剥离 `./` 前缀后为 `**`、`/*`、`*`）：命中即把租约放大到整仓（仍受锁定 / forbidden / 治理集约束）。 */
+const REPO_WIDE_GLOB_RE = /^(?:\*\*|\/\*|\*)$/;
+
+export interface RepoWideScopeWarning {
+  readonly code: 'REPO_WIDE_WRITE_SCOPE';
+  readonly unitIds: readonly string[];
+  readonly globs: readonly string[];
+  readonly detail: string;
+}
+
+/**
+ * R7：`allowedWriteGlobs` 自放大。V2-R04 只要求 task 写域非空，标准未规定「最小作用域」，所以仓级 glob 不被拒绝
+ * （语义不变）；这里只产出非阻断 `scopeWarning`，让模型与人类看见该租约实际等于整仓。
+ */
+export function repoWideScopeWarning(units: readonly { readonly unitId: string; readonly allowedWriteGlobs: readonly string[] }[]): {
+  readonly scopeWarning: RepoWideScopeWarning;
+} | Record<never, never> {
+  const unitIds: string[] = [];
+  const globs = new Set<string>();
+  for (const u of units) {
+    const wide = u.allowedWriteGlobs.filter((g) => REPO_WIDE_GLOB_RE.test(g.replace(/^(?:\.\/)+/, '')));
+    if (wide.length === 0) continue;
+    unitIds.push(u.unitId);
+    for (const g of wide) globs.add(g);
+  }
+  if (unitIds.length === 0) return {};
+  return {
+    scopeWarning: {
+      code: 'REPO_WIDE_WRITE_SCOPE',
+      unitIds,
+      globs: [...globs],
+      detail:
+        'allowedWriteGlobs is repo-wide for the listed units: the lease covers the whole repository ' +
+        '(minus locked tests/closure, forbidden globs and governance paths). Prefer explicit directories/files.',
+    },
+  };
 }
 
 function findUnclosedPrecedingSlice(
@@ -1252,6 +1212,7 @@ function handleRefineSketchAction(
     sliceId,
     tasksUpserted: tasks.length,
     oraclesUpserted: oracles.length,
+    ...repoWideScopeWarning(tasks),
   });
 }
 

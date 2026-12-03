@@ -301,9 +301,17 @@ function resolveSupersededPath(realRoot: string, abs: string, sup: string | unde
   return fs.existsSync(relToDir) ? relToDir : path.resolve(realRoot, target);
 }
 
+/**
+ * 绿色导出只认生产代码位置。点目录（`.agents/`、`.berrycode/`、`.dsh/` …）与 `docs/` 是治理 / 文本区——其中
+ * `.agents/notes/**` 是模型在租约下可写的唯一治理例外（R5），所以落在那里的 `.ts` 不是「已验证共享原语」的来源。
+ */
+const NON_PRODUCTION_LOCATION_RE = /^(?:\.[^/]+|docs)\//i;
+
 function resolveCuriaEndpoint(
   root: string,
   startAbs: string,
+  /** 允许作为链终点的现行文档候选集（docs/*.md、.agents/plans/<mod>/design.md）；Superseded-by 不得跳出该集合。 */
+  allowedEndpoints: ReadonlySet<string>,
 ): { readonly abs: string; readonly type: string; readonly version: string | null } | null {
   const realRoot = realRootOf(root);
   const seen = new Set<string>();
@@ -321,7 +329,8 @@ function resolveCuriaEndpoint(
     if (!type || fields.has('archived')) return null;
     if (status !== 'superseded') {
       const inactive = Boolean(status && (INACTIVE_STATUSES.has(status) || (status === 'done' && type.toLowerCase() !== 'spec')));
-      return inactive ? null : { abs, type, version: fields.get('version') || null };
+      // R7：链终点必须是候选文档本身——`.agents/notes/**` 等模型可写区不得经 Superseded-by 洗成「现行文档指针」。
+      return inactive || !allowedEndpoints.has(abs) ? null : { abs, type, version: fields.get('version') || null };
     }
     const next = resolveSupersededPath(realRoot, abs, fields.get('superseded-by'));
     if (!next) return null;
@@ -342,8 +351,9 @@ export function resolveCuriaActivePointers(repoRoot: string, maxPointers = 8): r
     .map((e) => path.join(root, '.agents', 'plans', e.name, 'design.md'))
     .filter((p) => fs.existsSync(p));
 
-  for (const abs of [...docCandidates, ...planCandidates]) {
-    const res = resolveCuriaEndpoint(root, abs);
+  const allowedEndpoints = new Set([...docCandidates, ...planCandidates]);
+  for (const abs of allowedEndpoints) {
+    const res = resolveCuriaEndpoint(root, abs, allowedEndpoints);
     if (!res) continue;
     const rel = normalizePosixPath(path.relative(root, res.abs));
     if (!active.has(rel)) {
@@ -497,7 +507,7 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
     }
     for (const raw of changedPaths) {
       const rel = toRepoRel(root, raw);
-      if (!rel || !CODE_EXT_RE.test(rel) || TEST_PATH_RE.test(rel)) continue;
+      if (!rel || !CODE_EXT_RE.test(rel) || TEST_PATH_RE.test(rel) || NON_PRODUCTION_LOCATION_RE.test(rel)) continue;
       const content = safeRead(path.join(root, rel));
       const activeIds = new Set<string>();
       if (content) {

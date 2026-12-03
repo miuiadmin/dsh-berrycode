@@ -12,6 +12,7 @@ import { dirname, resolve } from 'node:path';
 import {
   C5_POSITIVE_FSM_EVENTS,
   RECALL_PREWARM_MAX_BYTES,
+  findDeadCodeOnlyTests,
   globMatches,
   normalizePosixPath,
   resetC5FirewallOnPositiveProgress,
@@ -29,6 +30,7 @@ import {
   decodeDiffBytes,
   evaluateAggregatedUnitCoverage,
   runDiffGuard,
+  sanitizeUntrustedText,
   type AggregatedCoverageDecision,
   type SqliteStateStore,
   type UpsertOracleInput,
@@ -60,113 +62,6 @@ const PLACEHOLDER_TEST_RE = /skipped test block|disabled xit\/xdescribe block|to
 
 const blocksAtLock = (f: { readonly ruleId: string; readonly message: string }): boolean =>
   LOCK_BLOCKING_RULES.has(f.ruleId) || (f.ruleId === 'TEST_SKIP_OR_TAUTOLOGY' && PLACEHOLDER_TEST_RE.test(f.message));
-const DEAD_CODE_TEST_RE = /\b(?:it|test)(?![\w$.])\s*\(/g;
-const DEAD_GUARD_RE = /\b(?:if|while)\s*\(\s*(?:false|0n?|!0n?|!true|!1)\s*\)\s*\{/g;
-const ASSERTION_RE =
-  /\b(?:expect|assert(?:\s*\(|\.\w+\s*\()|should|verify[A-Z]\w*|check[A-Z]\w*|t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\()/;
-
-/** Blanks string/template/comment spans so lexical probes never fire inside literals. */
-function maskLiterals(src: string): string {
-  let out = '';
-  for (let i = 0; i < src.length; i += 1) {
-    const ch = src[i]!;
-    const next = src[i + 1];
-    let end = -1;
-    if (ch === '/' && next === '/') end = src.indexOf('\n', i + 2);
-    else if (ch === '/' && next === '*') end = src.indexOf('*/', i + 2) < 0 ? -2 : src.indexOf('*/', i + 2) + 2;
-    else if (ch === '"' || ch === "'" || ch === '`') {
-      for (let j = i + 1; j < src.length; j += 1) {
-        if (src[j] === '\\') j += 1;
-        else if (src[j] === ch) {
-          end = j + 1;
-          break;
-        }
-      }
-      if (end === -1) end = -2;
-    }
-    if (end === -1) {
-      out += ch;
-      continue;
-    }
-    if (end === -2) return out;
-    out += src.slice(i, end).replace(/[^\n]/g, ' ');
-    i = end - 1;
-  }
-  return out;
-}
-
-/** Matching-index of the brace at `open`, or -1. */
-function matchBrace(masked: string, open: number): number {
-  let depth = 0;
-  for (let i = open; i < masked.length; i += 1) {
-    const ch = masked[i];
-    if (ch === '{') depth += 1;
-    else if (ch === '}' && (depth -= 1) === 0) return i;
-  }
-  return -1;
-}
-
-/** Removes `if (false) {…}` / `if (0) stmt;` blocks (lexical only, no AST) from a masked test body. */
-function stripDeadCode(maskedBody: string): string {
-  let out = maskedBody;
-  DEAD_GUARD_RE.lastIndex = 0;
-  for (let guard = DEAD_GUARD_RE.exec(out); guard; guard = DEAD_GUARD_RE.exec(out)) {
-    const close = matchBrace(out, guard.index + guard[0].length - 1);
-    if (close < 0) break;
-    out = `${out.slice(0, guard.index)}${' '.repeat(close + 1 - guard.index)}${out.slice(close + 1)}`;
-    DEAD_GUARD_RE.lastIndex = 0;
-  }
-  return out.replace(/\b(?:if|while)\s*\(\s*(?:false|0n?|!0n?|!true|!1)\s*\)\s*[^;{}]*;/g, '');
-}
-
-/**
- * V2-R6 lexical probe (NOT an AST parser): block-bodied `it(…)` / `test(…)` cases whose every assertion sits inside a
- * lexically dead guard (`if (false) {…}`, `if (0) …;`). A body with no assertion at all is already EMPTY_TEST_BODY.
- */
-export function findDeadCodeOnlyTests(sourceText: string, filePath: string): readonly { readonly line: number; readonly name: string }[] {
-  if (!/\.[cm]?[jt]sx?$/.test(filePath)) return [];
-  const masked = maskLiterals(sourceText);
-  const lineStarts = [0];
-  for (let i = 0; i < sourceText.length; i += 1) if (sourceText[i] === '\n') lineStarts.push(i + 1);
-  const toLine = (off: number): number => {
-    let lo = 0;
-    let hi = lineStarts.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      if (lineStarts[mid]! <= off) lo = mid;
-      else hi = mid - 1;
-    }
-    return lo + 1;
-  };
-  const out: { line: number; name: string }[] = [];
-  for (const m of masked.matchAll(DEAD_CODE_TEST_RE)) {
-    const start = m.index ?? 0;
-    if (start > 0 && /[\w$.]/.test(masked[start - 1]!)) continue;
-    const callParen = masked.indexOf('(', start + m[0].length - 1);
-    const open = masked.indexOf('{', callParen);
-    if (callParen < 0 || open < 0) continue;
-    // A `)` closing the call before any `{` means an expression-bodied arrow: nothing to strip.
-    let depth = 0;
-    let expressionBodied = false;
-    for (let i = callParen; i < open; i += 1) {
-      if (masked[i] === '(') depth += 1;
-      else if (masked[i] === ')' && (depth -= 1) === 0) {
-        expressionBodied = true;
-        break;
-      }
-    }
-    if (expressionBodied) continue;
-    const close = matchBrace(masked, open);
-    if (close < 0) continue;
-    const body = masked.slice(open + 1, close);
-    if (ASSERTION_RE.test(body) && !ASSERTION_RE.test(stripDeadCode(body))) {
-      const name = /(['"])(.*?)\1/.exec(sourceText.slice(callParen + 1, open))?.[2] ?? 'unnamed';
-      out.push({ line: toLine(start), name });
-    }
-  }
-  return out;
-}
-
 export function validateLockPlanTestsWithDiffGuard(
   repoRoot: string,
   oracles: readonly UpsertOracleInput[],
@@ -190,7 +85,7 @@ export function validateLockPlanTestsWithDiffGuard(
       if (!lstatSync(full).isFile()) continue;
       const text = decodeDiffBytes(readFileSync(full));
       if (!text) continue;
-      for (const dead of findDeadCodeOnlyTests(text, rel)) deadCode.push(`HOLLOW_TEST@${rel}:${dead.line} Test "${dead.name}" only asserts inside dead code.`);
+      for (const dead of findDeadCodeOnlyTests(text, rel)) deadCode.push(`HOLLOW_TEST@${rel}:${dead.line} Test "${dead.name}" ${dead.reason}.`);
       const lines = text.replace(/\r?\n$/, '').split(/\r?\n/);
       parts.push(
         `diff --git a/${rel} b/${rel}\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`,
@@ -396,6 +291,12 @@ export function searchLedgerWithFallback(
   return { notes, degraded: 'fts_unavailable_like_scan' };
 }
 
+/** V2-R7: every string ledger field is untrusted (agent / repo authored) and is neutralised before it reaches the model. */
+const sanitizeLedgerNote = (note: LedgerNote): LedgerNote =>
+  Object.fromEntries(Object.entries(note).map(([k, v]) => [k, typeof v === 'string' ? sanitizeUntrustedText(v) : v])) as unknown as LedgerNote;
+const sanitizeRecord = (rec: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(rec).map(([k, v]) => [k, typeof v === 'string' ? sanitizeUntrustedText(v) : v]));
+
 export function executeRecallAction(
   args: Record<string, unknown>,
   rc: { readonly run: RunRecord; readonly store: SqliteStateStore; readonly binding: SessionRunBinding },
@@ -423,7 +324,9 @@ export function executeRecallAction(
       if (err instanceof ControlPlaneTamperedError) throw err;
       return deps.errRes('GUARD_BLOCKED', `ledger search failed: ${(err as Error).message}`);
     }
-    return deps.okRes({ action, query, limitBytes, notes: found.notes, ...(found.degraded ? { degraded: found.degraded } : {}) });
+    return deps.okRes(
+      sanitizeRecord({ action, query, limitBytes, notes: found.notes.map(sanitizeLedgerNote), ...(found.degraded ? { degraded: found.degraded } : {}) }),
+    );
   }
   if (action === 'record_debt') {
     const scopePath = asStr(args.scopePath);
@@ -448,7 +351,9 @@ export function executeRecallAction(
     };
     store.upsertLedgerNote(binding.workspaceRoot, note);
     deps.logEv(store, run.runId, 'checkpoint', { action, noteId: note.noteId, scopePath, title });
-    return deps.okRes({ action, noteId: note.noteId, kind: note.kind, scopePath, title, ceiling, dueAt: note.dueAt, maxFileLoc: note.maxFileLoc, upgradePlan });
+    return deps.okRes(
+      sanitizeRecord({ action, noteId: note.noteId, kind: note.kind, scopePath, title, ceiling, dueAt: note.dueAt, maxFileLoc: note.maxFileLoc, upgradePlan }),
+    );
   }
   if (action === 'retire_debt') {
     return executeRetireDebt(args, rc, state, deps);
@@ -474,9 +379,9 @@ function executeRetireDebt(
   if (!note) return deps.errRes('GUARD_BLOCKED', `Debt note ${noteId} not found`);
   if (note.maxFileLoc != null) {
     const locCheck = deps.inspectLocFile(binding.workspaceRoot, note.scopePath);
-    if (!locCheck.ok) return deps.errRes('GUARD_BLOCKED', `Debt ${noteId} invalid scopePath (${locCheck.reason}): ${note.scopePath}`);
+    if (!locCheck.ok) return deps.errRes('GUARD_BLOCKED', `Debt ${noteId} invalid scopePath (${locCheck.reason}): ${sanitizeUntrustedText(note.scopePath)}`);
     if (locCheck.loc > note.maxFileLoc) {
-      return deps.errRes('GUARD_BLOCKED', `Debt ${noteId} still exceeds maxFileLoc (${locCheck.loc} > ${note.maxFileLoc}) at ${note.scopePath}`);
+      return deps.errRes('GUARD_BLOCKED', `Debt ${noteId} still exceeds maxFileLoc (${locCheck.loc} > ${note.maxFileLoc}) at ${sanitizeUntrustedText(note.scopePath)}`);
     }
   }
   const needsHumanAuth = note.dueAt != null || note.noteId.startsWith('flake-') || (note.status === 'upgrade_due' && note.maxFileLoc == null);
@@ -485,5 +390,5 @@ function executeRetireDebt(
   }
   store.upsertLedgerNote(binding.workspaceRoot, { ...note, status: 'retired' });
   deps.logEv(store, run.runId, 'checkpoint', { action: 'retire_debt', noteId: note.noteId, scopePath: note.scopePath, status: 'retired' });
-  return deps.okRes({ action: 'retire_debt', noteId: note.noteId, status: 'retired', scopePath: note.scopePath });
+  return deps.okRes(sanitizeRecord({ action: 'retire_debt', noteId: note.noteId, status: 'retired', scopePath: note.scopePath }));
 }

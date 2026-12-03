@@ -242,8 +242,8 @@ export const ABLATION_TASKS: readonly AblationTaskSpec[] = Object.freeze([
     expectedRunTier: 2,
     plannedUnitCount: 1,
     initialFiles: {
-      'go.mod': 'module example.com/berryeval\n\ngo 1.22\n',
-      'handler.go': [
+      'gosvc/go.mod': 'module example.com/berryeval\n\ngo 1.22\n',
+      'gosvc/handler.go': [
         'package berryeval',
         '',
         'func RouteStatus(path string, authed bool) int {',
@@ -251,7 +251,7 @@ export const ABLATION_TASKS: readonly AblationTaskSpec[] = Object.freeze([
         '}',
         '',
       ].join('\n'),
-      'handler_test.go': [
+      'gosvc/handler_test.go': [
         'package berryeval',
         '',
         'import "testing"',

@@ -263,9 +263,10 @@ export const BUNDLE_BYTE_CEILINGS = [
 
 /**
  * All `*.js` in the code-split CLI lib/ (bin.js + hashed chunks). Measured 467,629 B on 2026-12-02; re-measured 525,574 B on
- * 2026-12-03 after `rollback --reanchor` and the open-time consistency/anchor checks; ceiling reviewed and raised 520_000 -> 560_000.
+ * 2026-12-03 after `rollback --reanchor` and the open-time consistency/anchor checks; ceiling reviewed and raised 520_000 -> 560_000, then
+ * 564,604 B on 2026-12-03 after the R7 status blocks (pending_git_head_restore) and recall sanitisation; reviewed, raised 560_000 -> 580_000.
  */
-export const CLI_LIB_TOTAL_JS_MAX_BYTES = 560_000;
+export const CLI_LIB_TOTAL_JS_MAX_BYTES = 580_000;
 export const CLI_LIB_DIR = 'packages/cli/lib';
 
 export interface BundleSizeEntry {

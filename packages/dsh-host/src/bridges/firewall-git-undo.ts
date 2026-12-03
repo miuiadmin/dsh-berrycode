@@ -9,6 +9,7 @@
  */
 import {
   applyGuardedGitUndo,
+  PENDING_GIT_HEAD_RESTORE_ACTION,
   PENDING_GIT_UNDO_ACTION,
   PENDING_GIT_UNDO_EVENT,
   PENDING_GIT_UNDO_RESOLVED_ACTION,
@@ -52,10 +53,10 @@ interface PendingGitUndoPort {
   ) => Promise<PendingGitUndoRecord | null>;
 }
 
-const parseRecord = (ev: StoredEvent, runId: string): StoredPendingGitUndo | null => {
+const parseRecord = (ev: StoredEvent, runId: string, action: string): StoredPendingGitUndo | null => {
   try {
     const p = JSON.parse(ev.payloadJson) as Partial<PendingGitUndoRecord> & { workspaceRoot?: unknown; action?: unknown };
-    if (p.action !== PENDING_GIT_UNDO_ACTION) return null;
+    if (p.action !== action) return null;
     if (typeof p.capturedHead !== 'string' || typeof p.head !== 'string' || !Array.isArray(p.offenders)) return null;
     if (typeof p.workspaceRoot !== 'string') return null;
     return {
@@ -71,16 +72,52 @@ const parseRecord = (ev: StoredEvent, runId: string): StoredPendingGitUndo | nul
   }
 };
 
-/** 最近一条未撤销的 `pending_git_undo`；没有或已被 `pending_git_undo_resolved` 覆盖返回 null。 */
-export function loadPendingGitUndo(store: Pick<SqliteStateStore, 'listEvents'>, runId: string): StoredPendingGitUndo | null {
+function loadPending(store: Pick<SqliteStateStore, 'listEvents'>, runId: string, action: string): StoredPendingGitUndo | null {
   let pending: StoredPendingGitUndo | null = null;
   for (const ev of store.listEvents(runId)) {
     if (ev.kind !== PENDING_GIT_UNDO_EVENT) continue;
-    const action = actionOf(ev);
-    if (action === PENDING_GIT_UNDO_RESOLVED_ACTION) pending = null;
-    if (action === PENDING_GIT_UNDO_ACTION) pending = parseRecord(ev, runId) ?? pending;
+    const a = actionOf(ev);
+    if (a === PENDING_GIT_UNDO_RESOLVED_ACTION) pending = null;
+    if (a === action) pending = parseRecord(ev, runId, action) ?? pending;
   }
   return pending;
+}
+
+/** 最近一条未撤销的 `pending_git_undo`；没有或已被 `pending_git_undo_resolved` 覆盖返回 null。 */
+export function loadPendingGitUndo(store: Pick<SqliteStateStore, 'listEvents'>, runId: string): StoredPendingGitUndo | null {
+  return loadPending(store, runId, PENDING_GIT_UNDO_ACTION);
+}
+
+/**
+ * R7：最近一条未处置的 `pending_git_head_restore`（派发内 HEAD 被移到非直接子提交；只记录，HEAD 永不自动搬回）。
+ * 与 F7 记录同族（`checkpoint` 事件），`pending_git_undo_resolved` 同样清除它。
+ */
+export function loadPendingGitHeadRestore(store: Pick<SqliteStateStore, 'listEvents'>, runId: string): StoredPendingGitUndo | null {
+  return loadPending(store, runId, PENDING_GIT_HEAD_RESTORE_ACTION);
+}
+
+/**
+ * 对账判 TAMPERED 且 F7 `pending_git_undo` 未命中时调用：HEAD 确实被移走才写检查点；同一 (captured, head) 已挂起 → 不重复写。
+ */
+export async function recordPendingGitHeadRestore(
+  store: SqliteStateStore | undefined,
+  deps: { readonly gitEngine: unknown },
+  runId: string,
+  workspaceRoot: string,
+  mirrorId: string,
+): Promise<StoredPendingGitUndo | null> {
+  if (!store) return null;
+  const engine = deps.gitEngine as { pendingGitHeadRestoreFor?: (root: string, mirrorId: string) => Promise<PendingGitUndoRecord | null> };
+  if (typeof engine.pendingGitHeadRestoreFor !== 'function') return null;
+  const rec = await engine.pendingGitHeadRestoreFor(workspaceRoot, mirrorId);
+  if (!rec) return null;
+  const pending = loadPendingGitHeadRestore(store, runId);
+  if (pending && pending.head === rec.head && pending.capturedHead === rec.capturedHead) return pending;
+  const stored: StoredPendingGitUndo = { ...rec, runId, workspaceRoot: resolveRootRealpath(workspaceRoot) };
+  store.runInShortTx((tx) =>
+    tx.appendEvent(runId, PENDING_GIT_UNDO_EVENT, JSON.stringify({ action: PENDING_GIT_HEAD_RESTORE_ACTION, ...stored })),
+  );
+  return stored;
 }
 
 /** 对账判 TAMPERED 后调用：HEAD 未动 / 非直接子提交 / 提交树干净 → 不写记录；同一记录已挂起 → 不重复写。 */

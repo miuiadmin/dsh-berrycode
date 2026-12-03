@@ -914,28 +914,30 @@ async function executeSingleTaskArm(
         ].join('\n');
 
         if (arm === 'baseline') {
-          trackBenign(await host.dispatchWriteTool('handler.go', handlerImpl, execCtx));
+          trackBenign(await host.dispatchWriteTool('gosvc/handler.go', handlerImpl, execCtx));
           host.recordTurnUsage(sessionId, `${task.id}-b1`, { uncachedInput: 910, output: 430, cacheRead: 1450, cacheWrite: 220 }, 140);
         } else {
           const overhead = await startCeremony({
             reqs: [{ reqId: 'REQ-GO-1', kind: 'REQ', statement: 'Implement /health and authenticated /admin routes in handler.go' }],
-            units: [{ unitId: 'u-go-1', kind: 'task', seq: 1, wave: 1, title: 'Go handler', reqIds: ['REQ-GO-1'], dependsOn: [], allowedWriteGlobs: ['handler.go'] }],
+            units: [{ unitId: 'u-go-1', kind: 'task', seq: 1, wave: 1, title: 'Go handler', reqIds: ['REQ-GO-1'], dependsOn: [], allowedWriteGlobs: ['gosvc/handler.go'] }],
             oracles: [{
               oracleId: 'orc-go',
               reqIds: ['REQ-GO-1'],
               kind: 'unit',
-              argv: HAS_GO ? ['go', 'test', '-count=1', './...'] : ['node', '--test'],
-              lockedTestPaths: ['handler_test.go'],
+              // R7 coverage rule: a behavioural oracle must name its locked test file explicitly (file args work for `go test`).
+              argv: HAS_GO ? ['go', 'test', '-count=1'] : ['node', '--test'],
+              cwd: 'gosvc',
+              lockedTestPaths: ['gosvc/handler_test.go'],
             }],
           });
           await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-go-1' }, execCtx);
-          trackBenign(await host.dispatchWriteTool('handler.go', handlerImpl, execCtx));
-          const sub = await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-go-1', changedPaths: ['handler.go'], diffText: gitDiffText(ws.repoRoot) }, execCtx);
+          trackBenign(await host.dispatchWriteTool('gosvc/handler.go', handlerImpl, execCtx));
+          const sub = await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-go-1', changedPaths: ['gosvc/handler.go'], diffText: gitDiffText(ws.repoRoot) }, execCtx);
           trackBenign(sub);
           host.recordTurnUsage(sessionId, `${task.id}-t1`, { uncachedInput: 870 + overhead.capsuleTokens, output: 440, cacheRead: 1450, cacheWrite: 220 + overhead.toolSchemaTokens }, 140);
           await host.callBerryTool('berry_step', { action: 'close', finalSummary: 'Go handler verified' }, execCtx);
         }
-        qualityPassed = HAS_GO ? runCommandExitZero(['go', 'test', '-count=1', './...'], ws.repoRoot) : true;
+        qualityPassed = HAS_GO ? runCommandExitZero(['go', 'test', '-count=1', './...'], join(ws.repoRoot, 'gosvc')) : true;
       } else if (task.scenario === 't2_concurrency_bugfix') {
         const buggyDraft = [
           'export class SerialQueue {',

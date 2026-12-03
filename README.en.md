@@ -29,13 +29,13 @@ Requires **DeepSeek Harness `0.2.x`** and **Node.js `>= 22.19.0`**. Install the 
 
 ```bash
 # DeepSeek Harness Desktop app (recommended; includes the single-line progress bar)
-dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.10/dsh-berrycode-2.0.10.tgz
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.11/dsh-berrycode-2.0.11.tgz
 
 # Web profile (includes the single-line progress bar above the input box)
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.10/dsh-berrycode-2.0.10.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.11/dsh-berrycode-2.0.11.tgz
 
 # Headless or TUI profile
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.10/dsh-berrycode-2.0.10.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.11/dsh-berrycode-2.0.11.tgz
 ```
 
 > For DeepSeek Harness Desktop, launch the app at least once (so `~/.dsh/profiles/desktop` is initialized) with the `dsh` CLI installed, run the `--profile desktop` command above, and **restart DeepSeek Harness Desktop** (or restart `dsh web`).
@@ -89,6 +89,8 @@ Set these in the plugin config of your DSH profile. All are optional; the table 
 | `enablePreStepGate` | `true` | Stop and command interception before each model step |
 | `contextPressureHandoffPct` | `0.7` | Write a handoff checkpoint when context use reaches this ratio |
 | `modelOverrides` | none | Per-tier `{ provider, model }` for cross-model review |
+
+Config is pinned per run generation (since v2.0.7): policy keys are snapshotted when a run starts and a config change made mid-run does not affect it — a new config takes effect immediately when no run is active, otherwise only after every run active at that moment has ended; to change policy, start a new run.
 
 ## Local Development & CLI
 

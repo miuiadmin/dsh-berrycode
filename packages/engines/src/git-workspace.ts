@@ -36,8 +36,10 @@ import {
 import {
   ABSENT,
   inspectCommittedOffenders,
+  inspectHeadDisplacement,
   rollbackUnauthorizedPaths,
   type FileSnap,
+  type RollbackResult,
   type PendingGitUndoRecord,
   type SnapshotMirror,
 } from './git-rollback.js';
@@ -79,6 +81,8 @@ export { listDirtyPaths, verifyGitControlPlane } from './git-status.js';
 export {
   applyGuardedGitUndo,
   inspectCommittedOffenders,
+  inspectHeadDisplacement,
+  PENDING_GIT_HEAD_RESTORE_ACTION,
   PENDING_GIT_UNDO_ACTION,
   PENDING_GIT_UNDO_EVENT,
   PENDING_GIT_UNDO_RESOLVED_ACTION,
@@ -212,6 +216,26 @@ export function fingerprintWorktreeAdmin(commonDir: string): WorktreeAdminFinger
   return complete ? { fingerprint: sha256(files.sort().join('\n')), incomplete: '' } : { fingerprint: null, incomplete };
 }
 
+/**
+ * R7：`<commonDir>/modules` 下的子模块管理目录名（一级）。目录不存在 = 空集；不可读 = undefined（失败关闭：
+ * 派发后新增的目录不清理，留给人工）。
+ */
+function listSubmoduleAdmin(commonDir: string): ReadonlySet<string> | undefined {
+  const root = path.join(commonDir, 'modules');
+  if (!fs.existsSync(root)) return new Set();
+  try {
+    return new Set(fs.readdirSync(root).filter((n) => !n.startsWith('.') && !n.includes('/') && !n.includes('\\')));
+  } catch {
+    return undefined;
+  }
+}
+
+/** R7：mirror 的 `submoduleAdmin` 字段（exactOptionalPropertyTypes：不可读时不带键，读取方按 undefined 失败关闭）。 */
+function submoduleAdminField(realRoot: string, headInfo: ReturnType<typeof inspectGitHead>): Pick<SnapshotMirror, 'submoduleAdmin'> {
+  const names = listSubmoduleAdmin(headInfo.ok ? headInfo.commonDir : path.join(realRoot, '.git'));
+  return names === undefined ? {} : { submoduleAdmin: names };
+}
+
 /** 只报不修的 TAMPERED 结果（mirror 不可得 / 仓处于冲突现场）。 */
 const tamperedOnly = (detail: string): PostDispatchReconcileResult => ({
   ok: false,
@@ -279,6 +303,19 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       dshHome: this.dshHome,
       homeDir: this.homeDir,
     });
+  }
+
+  /**
+   * R7：派发把 HEAD 移到了非直接子提交（F7 `pendingGitUndoFor` 返回 null 时由宿主调用）→ 只报不修的检查点，
+   * 宿主写 `pending_git_head_restore` 事件供 `berrycode status` 展示；HEAD 永不自动搬回。
+   */
+  async pendingGitHeadRestoreFor(repoRoot: string, mirrorId: string): Promise<PendingGitUndoRecord | null> {
+    const realRoot = realAbs(repoRoot);
+    const mirror = this.mirrors.get(mirrorId);
+    if (!mirror?.headOid) return null;
+    const cur = inspectGitHead(realRoot);
+    if (!cur.ok || !cur.headOid) return null;
+    return inspectHeadDisplacement(realRoot, mirror.headOid, cur.headOid);
   }
 
   /** R3-F1：仓内 realpath 出仓 / 进控制平面的符号链接（宿主在 shell / 后台写者派发前调用，非空即失败关闭）。 */
@@ -408,6 +445,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         baseInodes: trackedInodes.inodes,
         ...(headInfo.ok && headInfo.headOid ? { headOid: headInfo.headOid } : {}),
         worktreeAdmin: fingerprintWorktreeAdmin(headInfo.ok ? headInfo.commonDir : path.join(realRoot, '.git')),
+        ...submoduleAdminField(realRoot, headInfo),
       },
       MAX_STORED_MIRRORS,
     );
@@ -817,7 +855,40 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const rb = await rollbackUnauthorizedPaths(realRoot, unauthorized, postDirty, mirror, listed.indexEntries);
     const failed = rb.failed.length > 0 ? [`rollback failed: ${rb.failed.join(', ')}`] : [];
     const preserved = rb.preserved.length > 0 ? [`conflict-state preserved (fail-closed): ${rb.preserved.join(', ')}`] : [];
-    return tampered(rb.rolledBack, [...details, ...failed, ...preserved]);
+    const pruned = this.#pruneNewSubmoduleAdmin(realRoot, mirror, unauthorized, rb);
+    const prunedNote = pruned.length > 0 ? [`submodule administration removed: ${pruned.join(', ')}`] : [];
+    return tampered(rb.rolledBack, [...details, ...failed, ...preserved, ...prunedNote]);
+  }
+
+  /**
+   * R7：仅当 `.gitmodules` 类路径确在越权集且已成功回滚，才删除派发前不存在、派发内新增的 `<commonDir>/modules/<name>`
+   * （只删一级、名字不含路径分隔符的目录）；派发前已存在的模块目录绝不触碰。
+   */
+  #pruneNewSubmoduleAdmin(
+    realRoot: string,
+    mirror: SnapshotMirror,
+    unauthorized: ReadonlySet<string>,
+    rb: RollbackResult,
+  ): string[] {
+    const subCfgTouched = [...unauthorized].some((rel) => isSubmoduleConfig(rel));
+    const subCfgIntact = [...rb.failed, ...rb.preserved].every((rel) => !isSubmoduleConfig(rel));
+    if (!subCfgTouched || !subCfgIntact || mirror.submoduleAdmin === undefined) return [];
+    const now = inspectGitHead(realRoot);
+    const commonDir = now.ok ? now.commonDir : path.join(realRoot, '.git');
+    const current = listSubmoduleAdmin(commonDir);
+    if (current === undefined) return [];
+    const pruned: string[] = [];
+    for (const name of current) {
+      if (mirror.submoduleAdmin.has(name)) continue;
+      const target = path.join(commonDir, 'modules', name);
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+        pruned.push(`.git/modules/${name}`);
+      } catch {
+        // 留给人工：不中断对账结果。
+      }
+    }
+    return pruned;
   }
 
   /** 与派发前 HEAD 树有差异的已跟踪路径（工作区 + 暂存区）；git 失败返回空集（dirty 集合仍作候选）。 */

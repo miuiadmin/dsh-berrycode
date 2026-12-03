@@ -1126,6 +1126,7 @@ async function main() {
               kind: 'unit',
               cwd: 'domains/payments/settlement-go',
               argv: ['go', 'test', '-json', './...'],
+              cwd: 'domains/payments/settlement-go',
               lockedTestPaths: ['domains/payments/settlement-go/ledger/settlement_test.go'],
               timeoutTier: 'fast_30s',
             },

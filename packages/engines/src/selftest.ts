@@ -21,10 +21,12 @@ import {
   C5_SAME_VIOLATION_LIMIT,
   checkEvidenceSymbolInText,
   createC5TrackState,
+  describeBehaviouralArgvGap,
   evaluateP2ReadEvidence,
   evaluateShell,
   evaluateWrite,
   expandPathTokens,
+  findDeadCodeOnlyTests,
   isBenignNonRecursiveHomeList,
   isExtendedCredentialPath,
   isScopingAllowedTestPath,
@@ -723,7 +725,22 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
         assert(!isScopingAllowedTestPath('tests/conftest.py', existing).ok, 'SCOPING allowed conftest.py');
         assert(!isScopingAllowedTestPath('tests/old.test.ts', existing).ok, 'SCOPING allowed existing test');
         assert(isScopingAllowedTestPath('tests/new-feature.test.ts', existing).ok, 'SCOPING rejected valid new test');
-        return '5-state write lock & SCOPING strict allowlist verified';
+        // 2.0-R7: lock_plan behavioural argv rules (pure core; filesystem facts injected) — the release self-check must
+        // see a no-path / directory-only / pattern-only argv, an unlocked --config, a re-root flag and a shell form refused.
+        const files = new Map([['tests/a.test.ts', 'tests/a.test.ts'], ['tests/other.test.ts', 'tests/other.test.ts']]);
+        const dirs = new Map([['tests', 'tests'], ['src', 'src']]);
+        const facts = { resolveFile: (c: string) => files.get(c) ?? null, resolveDirectory: (c: string) => dirs.get(c) ?? null };
+        const argvGap = (argv: string[]) => describeBehaviouralArgvGap(argv, ['tests/a.test.ts'], facts) ?? '';
+        assert(argvGap(['vitest', 'run']).includes('locked test file'), 'no-path argv accepted');
+        assert(argvGap(['vitest', 'run', 'src']).includes('directory'), 'directory w/o locked file accepted');
+        assert(argvGap(['vitest', 'run', 'tests']) === '', 'dir holding locked file refused');
+        assert(argvGap(['vitest', 'run', '-t', 'adds']).includes('locked test file'), 'pattern-only argv accepted');
+        assert(argvGap(['pytest', '-c', 'pytest.ini', 'tests/a.test.ts']).includes('config'), 'unlocked config accepted');
+        assert(/re-root/.test(argvGap(['pytest', '--rootdir', '.', 'tests/a.test.ts'])), '--rootdir accepted');
+        assert(/interpreter|shell/.test(argvGap(['sh', '-c', 'vitest run tests/a.test.ts'])), 'sh -c argv accepted');
+        assert(argvGap(['vitest', 'run', 'tests/other.test.ts']).includes('not covered'), 'unlocked file accepted');
+        assert(argvGap(['vitest', 'run', 'tests/a.test.ts', '-t', 'adds']) === '', 'locked file token refused');
+        return '5-state write lock, SCOPING allowlist & lock_plan argv rules verified';
       }),
     );
 
@@ -781,7 +798,29 @@ export async function runBerrySelftest(options: SelftestOptions = {}): Promise<S
           inspectTestMonotonicity(prev, `${prev}test('b', () => { expect(3).toBe(3); });\n`, 'tests/a.test.ts').ok,
           'strengthening repair rejected',
         );
-        return 'EMPTY_TEST_BODY, FOCUSED_TEST & monotonic repair verified';
+        // 2.0-R7: the lexical hollow-test probe (lock_plan / refine_sketch) — dead-code-only assertions never reach the lock.
+        const hollow = findDeadCodeOnlyTests(
+          [
+            "import { expect, it } from 'vitest';",
+            "it('cmp', () => {",
+            '  if (1 === 2) {',
+            '    expect(1).toBe(2);',
+            '  }',
+            '});',
+            "it.each([])('never', (n) => {",
+            '  expect(n).toBe(1);',
+            '});',
+            "if (process.env.CI) it('ci', () => {",
+            '  expect(1).toBe(1);',
+            '});',
+            '',
+          ].join('\n'),
+          'tests/hollow-r7.test.ts',
+        );
+        assert(hollow.length === 3, `hollow-test probe flagged ${hollow.length}/3 hollow cases`);
+        assert(hollow.every((f) => f.line > 0 && f.name.length > 0 && f.reason.length > 0), 'hollow-test finding lacks line/name/reason');
+        assert(findDeadCodeOnlyTests(prev, 'tests/live.test.ts').length === 0, 'hollow-test probe flagged a live test');
+        return 'EMPTY_TEST_BODY, FOCUSED_TEST, monotonic repair & hollow probe verified';
       }),
     );
 

@@ -595,6 +595,7 @@ try {
           const receipt = await runOracleInPlace({
             ...input,
             repoRoot: goDir,
+            cwd: undefined,
             lockedClosureHashes: goClosure,
             candidateTreeDigest: '',
           });
@@ -663,6 +664,7 @@ try {
             ...input,
             oracleId: `${input.oracleId}-zero-probe`,
             repoRoot: rsDir,
+            cwd: undefined,
             lockedClosureHashes: rsClosure,
             candidateTreeDigest: '',
           },
@@ -688,6 +690,7 @@ try {
             {
               ...input,
               repoRoot: rsDir,
+            cwd: undefined,
               lockedClosureHashes: rsClosure,
               candidateTreeDigest: '',
             },
@@ -703,6 +706,7 @@ try {
           {
             ...input,
             repoRoot: rsDir,
+            cwd: undefined,
             lockedClosureHashes: rsClosure,
             candidateTreeDigest: '',
           },
@@ -821,6 +825,7 @@ try {
             reqIds: ['REQ-GO-1'],
             kind: 'unit',
             argv: ['go', 'test', './...'],
+            cwd: 'services/gateway-go',
             lockedTestPaths: ['services/gateway-go/gateway_test.go'],
             timeoutTier: 'fast_30s',
           },
@@ -829,6 +834,7 @@ try {
             reqIds: ['REQ-RS-1'],
             kind: 'integration',
             argv: ['cargo', 'test', '--quiet'],
+            cwd: 'services/ledger-rs',
             lockedTestPaths: ['services/ledger-rs/tests/integration.rs'],
             timeoutTier: 'fast_30s',
           },

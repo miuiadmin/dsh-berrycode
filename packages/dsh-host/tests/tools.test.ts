@@ -449,7 +449,7 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
         { unitId: 'U-A', kind: 'task', seq: 1, wave: 1, title: 'Root', reqIds: ['REQ-A'], dependsOn: [], allowedWriteGlobs: ['src/a.ts'] },
         { unitId: 'U-B', kind: 'task', seq: 2, wave: 1, title: 'Child', reqIds: ['REQ-A'], dependsOn: ['U-A'], allowedWriteGlobs: ['src/b.ts'] },
       ],
-      oracles: [{ oracleId: 'O-A', reqIds: ['REQ-A'], kind: 'unit', argv: ['vitest', 'run'], lockedTestPaths: ['a.test.mjs'] }],
+      oracles: [{ oracleId: 'O-A', reqIds: ['REQ-A'], kind: 'unit', argv: ['vitest', 'run', 'a.test.mjs'], lockedTestPaths: ['a.test.mjs'] }],
     });
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-A' });
     writeFileSync(join(repoRoot, 'src', 'a.ts'), 'export const a = 2;\n');
@@ -526,7 +526,7 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-F', kind: 'REQ', statement: 'Resilience' }],
       units: [{ unitId: 'U-F', kind: 'task', seq: 1, title: 'Impl', reqIds: ['REQ-F'], allowedWriteGlobs: ['src/f.ts'] }],
-      oracles: [{ oracleId: 'O-F', reqIds: ['REQ-F'], kind: 'unit', argv: ['vitest', 'run'], lockedTestPaths: ['f.test.mjs'] }],
+      oracles: [{ oracleId: 'O-F', reqIds: ['REQ-F'], kind: 'unit', argv: ['vitest', 'run', 'f.test.mjs'], lockedTestPaths: ['f.test.mjs'] }],
     });
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-F' });
 
@@ -679,7 +679,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Core' }],
       units: [{ unitId: 'U-1', kind: 'task', title: 'Core', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/core.ts'] }],
-      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['t.test.mjs'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
     });
     await noHook.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
     await noHook.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
@@ -708,7 +708,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Core' }],
       units: [{ unitId: 'U-1', kind: 'task', title: 'Core', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/core.ts'] }],
-      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['t.test.mjs'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
     });
     await withHook.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });
     await withHook.call('berry_step', { action: 'submit_unit', unitId: 'U-1' });
@@ -745,7 +745,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
         { unitId: 'U-1', kind: 'task', seq: 1, title: 'Explicit paths', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] },
         { unitId: 'U-2', kind: 'task', seq: 2, title: 'Covered fallback', reqIds: ['REQ-1'], allowedWriteGlobs: ['src/**'] },
       ],
-      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test'], lockedTestPaths: ['t.test.mjs'] }],
+      oracles: [{ oracleId: 'O-1', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', 't.test.mjs'], lockedTestPaths: ['t.test.mjs'] }],
     });
 
     await h.call('berry_step', { action: 'claim_unit', unitId: 'U-1' });

@@ -60,7 +60,7 @@ import {
 import { ownsToolExecution, resolveBinding, resolveChildPolicyForExec } from './firewall-session-scope.js';
 import { checkDraftRepairWrites } from './draft-repair-gate.js';
 import { armDispatchGuard, buildWriteIntent, isCacheToken, isGuardCacheHit, rememberPreDecision, type GuardEvalCacheEntry } from './firewall-exec-identity.js';
-import { recordPendingGitUndo } from './firewall-git-undo.js';
+import { recordPendingGitHeadRestore, recordPendingGitUndo } from './firewall-git-undo.js';
 import { isPendingReadonlyChild } from './workflow-readonly-surface.js';
 import {
   detectShellR1,
@@ -1049,7 +1049,10 @@ async function reconcileDispatchedTool(
     pauseRunTampered(deps.state, policy.store, policy.runId, detail);
     // F7：派发内 commit 带走锁定 / 禁区改动 → 记 pending_git_undo（人工 reanchor 后由 handleResume 守卫式撤销）。
     const undo = await recordPendingGitUndo(policy.store, deps, policy.runId, policy.workspaceRoot, snap.mirrorId, allLockedPaths, policy.forbiddenGlobs);
-    postErr = `[CONTROL_PLANE_TAMPERED] ${detail}${undo ? ` | pending git undo: ${undo.reason}` : ''}`;
+    // R7：HEAD 被移到非直接子提交（reset --hard <other> / rebase）且 F7 未命中 → 只记 `pending_git_head_restore`，HEAD 不自动搬回。
+    const headRestore = undo ? null : await recordPendingGitHeadRestore(policy.store, deps, policy.runId, policy.workspaceRoot, snap.mirrorId);
+    postErr = `[CONTROL_PLANE_TAMPERED] ${detail}${undo ? ` | pending git undo: ${undo.reason}` : ''}` +
+      (headRestore ? ` | pending git head restore: ${headRestore.reason}` : '');
     postCode = 'CONTROL_PLANE_TAMPERED';
   } else if (!reconcile.ok) {
     postErr = handleFailedReconcile(exec, policy, reconcile, deps);

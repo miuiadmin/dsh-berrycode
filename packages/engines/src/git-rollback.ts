@@ -54,6 +54,8 @@ export interface SnapshotMirror {
   readonly headOid?: string;
   /** R4-G3：`<commonDir>/worktrees` 管理目录指纹（fingerprint null = 遍历超预算，失败关闭）；派发内变化 = 控制面篡改。 */
   readonly worktreeAdmin?: WorktreeAdminFingerprint;
+  /** R7：派发前 `<commonDir>/modules` 下的子模块管理目录名；undefined = 不可读（失败关闭：派发后新增目录不清理，留给人工）。 */
+  readonly submoduleAdmin?: ReadonlySet<string>;
 }
 
 export interface RollbackResult {
@@ -486,6 +488,8 @@ const GIT_OID_RE = /^[0-9a-f]{40,64}$/;
 export const PENDING_GIT_UNDO_EVENT = 'checkpoint';
 export const PENDING_GIT_UNDO_ACTION = 'pending_git_undo';
 export const PENDING_GIT_UNDO_RESOLVED_ACTION = 'pending_git_undo_resolved';
+/** R7：派发内 HEAD 被移到非直接子提交（`reset --hard <other>` / rebase / detach）——只记录，HEAD 永不自动搬回。 */
+export const PENDING_GIT_HEAD_RESTORE_ACTION = 'pending_git_head_restore';
 
 async function gitLines(realRoot: string, args: readonly string[]): Promise<readonly string[] | null> {
   const r = await execHardenedGit(realRoot, args);
@@ -541,6 +545,21 @@ export async function inspectCommittedOffenders(
     head,
     offenders,
     reason: `commit ${head.slice(0, 12)} made inside a dispatch carries locked/forbidden changes: ${offenders.join(', ')}`,
+  };
+}
+
+/**
+ * R7：派发把 HEAD 移到了 capturedHead 之外的**非直接子提交**（或不可判定为直接子提交）→ 只报不修的检查点。
+ * HEAD 未动 → null；直接子提交由 F7 `inspectCommittedOffenders` 处理（可撤销记录优先，不重复记）。
+ */
+export function inspectHeadDisplacement(realRoot: string, capturedHead: string | undefined, head: string | undefined): PendingGitUndoRecord | null {
+  if (!capturedHead || !head || !GIT_OID_RE.test(capturedHead) || !GIT_OID_RE.test(head) || capturedHead === head) return null;
+  return {
+    capturedHead,
+    head,
+    offenders: [],
+    reason: `HEAD moved inside a dispatch from ${capturedHead.slice(0, 12)} to ${head.slice(0, 12)} ` +
+      '(reset --hard to a non-child commit, rebase or detach); files were restored from the captured tree, HEAD is left for a human to decide',
   };
 }
 

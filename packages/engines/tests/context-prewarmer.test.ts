@@ -296,7 +296,7 @@ describe('resolveCuriaActivePointers', () => {
   it('resolves active pointers on the actual dsh-berrycode repository without returning superseded ultracode design', () => {
     const actualRoot = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
     const pointers = resolveCuriaActivePointers(actualRoot);
-    expect(pointers).toContain('docs/ARCHITECTURE.md (standard v2.2.0)');
+    expect(pointers).toContain('docs/ARCHITECTURE.md (standard v2.3.0)');
     expect(pointers).toContain('docs/ULTRACODE_SPEC.md (standard v2.1.0)');
     expect(pointers.some((p) => p.includes('plans/ultracode/design.md'))).toBe(false);
   });

@@ -239,8 +239,13 @@ export async function runCmdAuthToken(args: readonly string[], deps: V2CliDeps):
 }
 
 
-/** One unresolved F7 in-dispatch commit recorded by the host as `checkpoint{action:'pending_git_undo'}`. */
+/**
+ * One unresolved git checkpoint recorded by the host as `checkpoint{action:…}`: F7 `pending_git_undo` (in-dispatch direct-child
+ * commit carrying locked/forbidden paths; `/berry resume` applies a guarded soft reset) or R7 `pending_git_head_restore`
+ * (HEAD moved to a non-child commit; display only — HEAD is never moved automatically).
+ */
 export interface PendingGitUndoView {
+  readonly action: 'pending_git_undo' | 'pending_git_head_restore';
   readonly runId: string;
   readonly workspaceRoot: string;
   readonly capturedHead: string;
@@ -267,9 +272,10 @@ export function readPendingGitUndo(runId: string, store: EventSource): PendingGi
       continue;
     }
     if (p.action === 'pending_git_undo_resolved') pending = null;
-    if (p.action !== 'pending_git_undo') continue;
+    if (p.action !== 'pending_git_undo' && p.action !== 'pending_git_head_restore') continue;
     if (typeof p.capturedHead !== 'string' || typeof p.head !== 'string' || !Array.isArray(p.offenders)) continue;
     pending = {
+      action: p.action,
       runId,
       workspaceRoot: typeof p.workspaceRoot === 'string' ? p.workspaceRoot : '',
       capturedHead: p.capturedHead,
@@ -284,10 +290,30 @@ export function readPendingGitUndo(runId: string, store: EventSource): PendingGi
 const shortOid = (oid: string): string => oid.slice(0, 12);
 
 /**
+ * R7 `pending_git_head_restore` block: HEAD was moved to a non-child commit inside a dispatch; files were restored from the
+ * captured tree, HEAD is not moved automatically — a human decides (`git reset --hard/--soft <captured>` or keep the new HEAD).
+ * Pure read; no next step touches the worktree on the operator's behalf.
+ */
+function renderPendingGitHeadRestore(rec: PendingGitUndoView, opts: { readonly currentHead: string | null; readonly withheld: boolean }): string {
+  const lines = [
+    `pending_git_head_restore: run=${rec.runId} (HEAD moved to a non-child commit inside a dispatch; not moved automatically — human decision)`,
+    `  captured=${shortOid(rec.capturedHead)} head=${shortOid(rec.head)} current=${opts.currentHead ? shortOid(opts.currentHead) : 'unknown'}` +
+      (rec.reason ? ` reason=${rec.reason}` : ''),
+    '  next: inspect `git log --oneline -5`; either keep the new HEAD or restore the captured one yourself (e.g. `git reset --hard <captured>`); ' +
+      'then clear CONTROL_PLANE_TAMPERED with `berrycode rollback --reanchor` if still paused',
+  ];
+  if (opts.withheld) lines.push('  note: run is CONTROL_PLANE_TAMPERED; `/berry resume` stays withheld until `berrycode rollback --reanchor`');
+  return lines.join('\n');
+}
+
+/**
  * The `pending_git_undo` block for `berrycode status`. Next step is `/berry resume` (the host applies the guarded undo)
  * once the operator cleared CONTROL_PLANE_TAMPERED with `berrycode rollback --reanchor`; until then that is the step.
  */
 export function renderPendingGitUndo(rec: PendingGitUndoView, opts: { readonly currentHead: string | null; readonly withheld: boolean }): string {
+  if (rec.action === 'pending_git_head_restore') {
+    return renderPendingGitHeadRestore(rec, opts);
+  }
   const lines = [
     `pending_git_undo: run=${rec.runId} (in-dispatch commit ${shortOid(rec.head)} still carries locked/forbidden paths)`,
     `  captured=${shortOid(rec.capturedHead)} head=${shortOid(rec.head)} current=${opts.currentHead ? shortOid(opts.currentHead) : 'unknown'}` +
