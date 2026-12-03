@@ -56,6 +56,7 @@ import {
   resolveEffectiveShellCwd,
   validateScopingTargetPath,
 } from '../v2-enforcement.js';
+import { ownsToolExecution, resolveBinding, resolveChildPolicyForExec } from './firewall-session-scope.js';
 import { checkDraftRepairWrites } from './draft-repair-gate.js';
 import { armDispatchGuard, buildWriteIntent, isCacheToken, isGuardCacheHit, rememberPreDecision, type GuardEvalCacheEntry } from './firewall-exec-identity.js';
 import { recordPendingGitUndo } from './firewall-git-undo.js';
@@ -340,24 +341,6 @@ function extractShellArgv(exec: DshToolExecution): readonly string[] {
   if (Array.isArray(args.argv)) return args.argv.map(String).filter(Boolean);
   const cmd = nonEmpty(args.command) ?? nonEmpty(args.cmd) ?? nonEmpty(args.script);
   return cmd ? [exec.name === 'pwsh' ? 'pwsh' : 'bash', '-c', cmd] : [];
-}
-
-function resolveBinding(
-  state: BerrycodeRuntimeState,
-  exec: DshToolExecution,
-): SessionRunBinding | undefined {
-  const ids = [
-    exec.sessionId,
-    dshAgentSessionId(exec.agent),
-    exec.agent?.id,
-    dshAgentParentId(exec.agent),
-  ];
-  for (const id of ids) {
-    if (!id) continue;
-    const b = state.sessionToRun.get(state.resolveRootSession(id));
-    if (b) return b;
-  }
-  return undefined;
 }
 
 // berry-allow: SECURITY_GUARD_REGRESSION moved to service.pauseRunInStore (shared by stop-gate) — same guards, one home.
@@ -796,23 +779,6 @@ function resolveExecutionRoots(
   return { homeDir, dshHome, wdCwd, realRepoRoot, baseDir };
 }
 
-function resolveChildPolicyForExec(
-  exec: DshToolExecution,
-  state: BerrycodeRuntimeState,
-): string | undefined {
-  if (exec.agent?.id) {
-    const p = state.childPolicies.get(exec.agent.id);
-    if (p) return p;
-  }
-  const execSid = exec.sessionId ?? dshAgentSessionId(exec.agent);
-  return execSid ? state.childPolicies.get(execSid) : undefined;
-}
-
-/** A loaded plugin is not an opted-in session. Explicit BerryCode reviewer children remain read-only. */
-function ownsToolExecution(exec: DshToolExecution, state: BerrycodeRuntimeState): boolean {
-  return !!resolveBinding(state, exec) || resolveChildPolicyForExec(exec, state) === 'readonly';
-}
-
 function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   const strict = isRealDshExec(exec);
   const mkBlock: MakeBlockFn = (r, c, e) => block(r, c, e, strict);
@@ -1143,6 +1109,14 @@ export async function wrapToolExecution(
   }
   noteLiveWriter(deps.state, exec);
   if (!ownsToolExecution(exec, deps.state)) return next();
+  return dispatchManagedTool(exec, next, deps);
+}
+
+async function dispatchManagedTool(
+  exec: DshToolExecution,
+  next: () => Promise<DshToolResult>,
+  deps: FirewallBridgeDeps,
+): Promise<DshToolResult> {
   // V2-R6：写前身份判定（与监听器顺序无关）+ 执行身份锁死，见 firewall-exec-identity.ts。
   const guard = armDispatchGuard(
     exec,
