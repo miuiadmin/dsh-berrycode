@@ -222,6 +222,13 @@ describe('executeBerryCommand', () => {
     expect(p2.ok).toBe(true);
     expect(store.getActiveRun(env.repo)?.state).toBe('PAUSED');
 
+    // W113：PAUSED 上再点暂停是幂等的——桌面端按钮在投影刷新前重复点击会走到这里，
+    // 修复前抛「PAUSED 不接受 pause_or_stop」这种看不懂的 FSM 报错。
+    const again = await executeBerryCommand('/berry pause', ctx, deps);
+    expect(again.ok).toBe(true);
+    expect(again.text).toContain('already PAUSED');
+    expect(store.getActiveRun(env.repo)?.state).toBe('PAUSED');
+
     // abort (PAUSED -> IDLE aborted) and clears latch
     const ab = await executeBerryCommand('/berry abort', ctx, deps);
     expect(ab.ok).toBe(true);
@@ -258,6 +265,24 @@ describe('executeBerryCommand', () => {
     expect(deadStore.getActiveRun(envDead.repo)?.ownerSessionId).toBe('new-sess');
     expect(deadStore.getActiveRun(envDead.repo)?.state).toBe('SCOPING');
     expect(envDead.state.getLatchedTools('new-sess')).toEqual(['berry_plan', 'berry_step']);
+  });
+
+  it('W114: starting a run from a NEW session auto-supersedes a leftover PAUSED run instead of surfacing "Workspace locked"', async () => {
+    // 桌面端实测：上一会话的 run 暂停失败/被 stall 卡在 PAUSED 后，用户开新会话重来只会撞
+    // 「Workspace locked by session X (pid=, run=)」——必须能自己往下走。
+    const env = createTestEnv();
+    const store = SqliteStateStore.open({ gitCommonDir: join(env.repo, '.git'), dshHome: env.dshHome });
+    env.state.stores.set(env.repo, store);
+    store.createRun({
+      runId: 'run-leftover', workspaceRoot: env.repo, ownerSessionId: 'old-sess', ownerPid: 999996,
+      leaseMs: 60_000, tier: 2, state: 'PAUSED', originalObjective: 'previous attempt', baseCommitSha: 'c'.repeat(40),
+    });
+    const deps = { state: env.state, service: env.service, config: { dshHome: env.dshHome } };
+    const res = await executeBerryCommand('/berry 重新开始', { sessionId: 'brand-new-sess', workspaceRoot: env.repo }, deps);
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain('Started T2 run');
+    expect(store.runInShortTx((tx) => tx.getRun('run-leftover'))?.outcome).toBe('aborted');
+    expect(store.getActiveRun(env.repo)?.ownerSessionId).toBe('brand-new-sess');
   });
 
   it('W111: /berry abort and /berry pause recover a PAUSED run whose owner process is dead and lease expired (no workspace deadlock)', async () => {

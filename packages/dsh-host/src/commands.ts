@@ -412,6 +412,66 @@ async function handleRollback(
   };
 }
 
+/** 恢复类命令写前接管已过期/owner 已死的租约；仍被活着的持有者占用时不动（fencing 会拒绝）。 */
+function takeoverExpiredLease(
+  store: SqliteStateStore,
+  run: RunRecord,
+  rc: ResolvedExecContext,
+): CommandResult | undefined {
+  const stale = run.leaseExpiresAt <= Date.now() || !isOwnerProcessAlive(run.ownerPid);
+  if (!stale || run.ownerSessionId === rc.rootSessionId) return undefined;
+  try {
+    store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS);
+    return undefined;
+  } catch (err) {
+    return mapStoreErr(err);
+  }
+}
+
+/** 起 run 前的准入：控制面哨兵自检 → W114 接管残留 PAUSED。任一不过即返回失败结果。 */
+function prepareStartRun(store: SqliteStateStore, rc: ResolvedExecContext): CommandResult | undefined {
+  const sentinel = store.assertIntegritySentinel();
+  if (!sentinel.ok) return fail('CONTROL_PLANE_TAMPERED', sentinel.detail);
+  const superseded = supersedeLeftoverPausedRun(store, rc);
+  return superseded.ok ? undefined : superseded.res;
+}
+
+/**
+ * W114：新会话起 run 时，若工作区上只挂着一个 PAUSED 残留，自动收口它再开新的。
+ * 修复前：上一个会话的 run 暂停失败/被 stall 后，用户开新会话重来只会撞
+ * 「Workspace locked by session X (pid=, run=)」——一个他既看不懂也解不开的锁。
+ * 只自动处理 PAUSED（暂停 = 没有在推进的工作）：SCOPING/EXECUTING/VERIFYING 仍严格拒绝实时并发。
+ */
+function supersedeLeftoverPausedRun(
+  store: SqliteStateStore,
+  rc: ResolvedExecContext,
+): { readonly ok: true } | { readonly ok: false; readonly res: CommandResult } {
+  const existing = store.getActiveRun(rc.ctx.workspaceRoot);
+  if (!existing || existing.state !== 'PAUSED') return { ok: true };
+  try {
+    claimOwnershipForAbort(store, existing, rc);
+    const aborted = applyFsmTransition(store, existing.runId, { type: 'abort' }, true, {
+      reason: 'SUPERSEDED_BY_NEW_RUN',
+      supersededBy: rc.rootSessionId,
+    });
+    if (!aborted.ok) return { ok: false, res: mapStoreErr(new Error(aborted.reason)) };
+  } catch (err) {
+    // 接管失败就回落到原有的加锁报错，绝不静默吞掉并发保护。
+    return { ok: false, res: mapStoreErr(err) };
+  }
+  for (const [sid, b] of [...rc.deps.state.sessionToRun]) {
+    if (b.runId === existing.runId) rc.deps.state.clearSessionRun(sid);
+  }
+  return { ok: true };
+}
+
+/** 租约仍被活着的 owner 持有时先接管，否则 fencing 会拒绝 abort 写入。 */
+function claimOwnershipForAbort(store: SqliteStateStore, run: RunRecord, rc: ResolvedExecContext): void {
+  if (run.leaseExpiresAt > Date.now() && isOwnerProcessAlive(run.ownerPid)) {
+    store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS);
+  }
+}
+
 async function handleStart(
   parsed: Extract<ParsedBerryCommand, { readonly kind: 'start' }>,
   rc: ResolvedExecContext,
@@ -425,8 +485,8 @@ async function handleStart(
   if (rc.binding) rc.deps.state.clearSessionRun(rc.rootSessionId);
   const store = await getStore(rc.ctx.workspaceRoot, rc.deps.state, rc.deps.config, true);
   if (!store) return fail('INFRA_UNHEALTHY', 'Unable to open BerryCode state store.');
-  const sentinel = store.assertIntegritySentinel();
-  if (!sentinel.ok) return fail('CONTROL_PLANE_TAMPERED', sentinel.detail);
+  const ready = prepareStartRun(store, rc);
+  if (ready) return ready;
 
   const head = await execHardenedGit(rc.ctx.workspaceRoot, ['rev-parse', '--verify', 'HEAD']);
   const baseCommitSha =
@@ -725,6 +785,16 @@ async function handleStopLifecycle(
   run: RunRecord,
   rc: ResolvedExecContext,
 ): Promise<CommandResult> {
+  // W113：暂停是幂等的——已经 PAUSED 时再点「暂停」应直接成功，而不是抛
+  // 「PAUSED 不接受 pause_or_stop」。桌面端仪表盘按钮在投影刷新前重复点击/旧状态渲染都会走到这里，
+  // 用户看到的却是看不懂的 FSM 报错。
+  if (kind === 'pause' && run.state === 'PAUSED') {
+    rc.deps.state.pauseReasons.set(run.runId, 'HUMAN_PAUSE');
+    return {
+      ok: true,
+      text: `Run ${run.runId} is already PAUSED (${run.pauseReason ?? 'HUMAN_PAUSE'}); nothing to do. Use /berry resume to continue or /berry abort to end it.`,
+    };
+  }
   // cancel is a close: it is gated like berry_step close. abort is the human escape hatch and never is.
   if (kind === 'cancel') {
     const gate = inFlightWriterGate(rc.deps.state, run.runId);
@@ -742,14 +812,8 @@ async function handleStopLifecycle(
   // 因此恢复类命令必须先显式接管租约——否则一个 owner 进程已死、租约过期的 PAUSED run 会永久锁死
   // 工作区，连 /berry abort 都写不进去（2026-12-02 桌面端实测死锁）。接管只对「已过期或 owner 已死」
   // 的 run 生效；仍被存活持有者以有效租约占用的 run 由 takeoverRunLease 自己拒绝。
-  const staleLease = run.leaseExpiresAt <= Date.now() || !isOwnerProcessAlive(run.ownerPid);
-  if (staleLease && run.ownerSessionId !== rc.rootSessionId) {
-    try {
-      store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS);
-    } catch (err) {
-      return mapStoreErr(err);
-    }
-  }
+  const takeoverFailure = takeoverExpiredLease(store, run, rc);
+  if (takeoverFailure) return takeoverFailure;
   const ev: RunEvent = kind === 'pause' ? pauseEventFor(run.state, 'HUMAN_PAUSE') : { type: kind };
   const meta = kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {};
   const tr = applyFsmTransition(store, run.runId, ev, clean, meta, kind === 'pause' ? { pauseReason: 'HUMAN_PAUSE' } : undefined);
