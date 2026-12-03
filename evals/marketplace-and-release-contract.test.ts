@@ -485,7 +485,9 @@ describe('marketplace & release contract', () => {
       retained.state.sessionToRun.clear();
       rmSync(tempRoot, { recursive: true, force: true });
     }
-  });
+    // 11 个 /berry 子命令 + 3 个临时 git 仓库，在负载机器上 15s 默认值不够：
+    // 超时会在同文件留下未清理的 retained state，把后续用例连累成 "Session already bound"。
+  }, 45_000);
 
   it('4. enforces Version, License, Module Type, Files Allowlist, and Zero Runtime workspace:* Across All 4 Publishable Packages', () => {
     const publishablePackageDirs = [

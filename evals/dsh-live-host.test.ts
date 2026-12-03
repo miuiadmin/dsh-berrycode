@@ -322,7 +322,8 @@ describe('DSH 0.2.2-rc.5 built bundle & dsh-tools contract (portable)', () => {
       expect(Object.keys(planProps)).toEqual(expect.arrayContaining(['action', 'sliceId', 'reqs', 'units', 'oracles', 'tasks', 'addedReqs', 'impactedUnitIds']));
 
       const stepProps = (byName.get('berry_step')?.parameters as { readonly properties: Record<string, Record<string, unknown>> }).properties;
-      expect(stepProps.action?.enum).toEqual(['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close']);
+      // W111：cancel/pause 是 SCOPING 等非验收相的合法收尾出口（否则模型只能反复试 close → UNCLOSED_RUN_STALL）。
+      expect(stepProps.action?.enum).toEqual(['claim_unit', 'submit_unit', 'assess', 'record_ruling', 'close', 'cancel', 'pause']);
       expect(Object.keys(stepProps)).toEqual(expect.arrayContaining(['action', 'unitId', 'checkpoint', 'changedPaths', 'finalSummary']));
 
       const recallProps = (byName.get('berry_recall')?.parameters as { readonly properties: Record<string, Record<string, unknown>> }).properties;

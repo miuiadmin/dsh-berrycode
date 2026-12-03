@@ -2332,7 +2332,10 @@ describe('F3/F4: diff-or-artifact and Red Receipt preconditions', () => {
     }
   });
 
-  it('F4: the default config rejects a green-first new behavioral oracle; passive is the explicit opt-out', async () => {
+  it('F4: `always` rejects a green-first new behavioral oracle; the shipped default (`passive`) records red on first failure instead', async () => {
+    // 默认值已由实施期裁决从 always 改为 passive（docs/ARCHITECTURE.md 配置表 +
+    // 2.0 零信任决策笔记 Alternatives 第 3 条）：默认不再前瞻拦截绿先行，
+    // 强制先红后绿改为显式 `requireRedReceipt: 'always'`。本用例锁住这两个口径。
     const testRel = 'tests/green-first.test.mjs';
     const testBody = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('green first', () => assert.ok(true));\n";
     const plan = (unitGlobs: string[]) => ({
@@ -2342,7 +2345,7 @@ describe('F3/F4: diff-or-artifact and Red Receipt preconditions', () => {
     });
 
     const strictRepo = initRepoWithTest(testRel, testBody);
-    const strict = setupHarness({ tier: 2, workspaceRoot: strictRepo, hooks: { config: {}, runAnalyzers: false } });
+    const strict = setupHarness({ tier: 2, workspaceRoot: strictRepo, hooks: { config: { requireRedReceipt: 'always' }, runAnalyzers: false } });
     try {
       expect((await strict.call('berry_plan', { action: 'lock_plan', ...plan([testRel]) })).isError).toBe(false);
       expect((await strict.call('berry_step', { action: 'claim_unit', unitId: 'U-1' })).isError).toBe(false);
@@ -2353,15 +2356,15 @@ describe('F3/F4: diff-or-artifact and Red Receipt preconditions', () => {
       strict.state.disposeAllStores();
     }
 
-    const optOutRepo = initRepoWithTest(testRel, testBody);
-    const optOut = setupHarness({ tier: 2, workspaceRoot: optOutRepo, hooks: { config: { requireRedReceipt: 'passive' }, runAnalyzers: false } });
+    const defaultRepo = initRepoWithTest(testRel, testBody);
+    const shippedDefault = setupHarness({ tier: 2, workspaceRoot: defaultRepo, hooks: { config: {}, runAnalyzers: false } });
     try {
-      expect((await optOut.call('berry_plan', { action: 'lock_plan', ...plan([testRel]) })).isError).toBe(false);
-      expect((await optOut.call('berry_step', { action: 'claim_unit', unitId: 'U-1' })).isError).toBe(false);
-      const res = parseBody(await optOut.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }));
+      expect((await shippedDefault.call('berry_plan', { action: 'lock_plan', ...plan([testRel]) })).isError).toBe(false);
+      expect((await shippedDefault.call('berry_step', { action: 'claim_unit', unitId: 'U-1' })).isError).toBe(false);
+      const res = parseBody(await shippedDefault.call('berry_step', { action: 'submit_unit', unitId: 'U-1' }));
       expect(res).toMatchObject({ ok: true, unitStatus: 'done' });
     } finally {
-      optOut.state.disposeAllStores();
+      shippedDefault.state.disposeAllStores();
     }
   });
 });
