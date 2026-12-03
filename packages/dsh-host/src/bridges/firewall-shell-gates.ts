@@ -4,7 +4,9 @@
  */
 import type { BerryErrorCode, FirewallViolationCode } from '@berrycode/core';
 import { detectShellR1 } from './firewall-helpers.js';
-import { checkShellResolvedPaths } from './firewall-shell-paths.js';
+import { checkShellResolvedPaths, type ShellWritePolicy } from './firewall-shell-paths.js';
+
+export type { ShellWritePolicy };
 import { detectDetachedJob, evaluateShell, extractShellScript } from '@berrycode/core';
 import type { DshToolExecution, DshToolGuardDecision } from '../dsh-types.js';
 
@@ -49,6 +51,8 @@ export interface ShellGateInput {
   readonly dshHome: string;
   readonly shellCwd: string;
   readonly realRepoRoot: string;
+  /** R13-P0：活跃 Run 的写策略（shell 写目标按与 write 工具相同的治理 / 禁区 / 租约规则判定）。 */
+  readonly policy?: ShellWritePolicy | undefined;
 }
 
 const r1Block = (tool: string, code: FirewallViolationCode, detail: string, mkBlock: ShellGateBlockFn): DshToolGuardDecision =>
@@ -70,6 +74,7 @@ export function checkShellExecution(input: ShellGateInput, mkBlock: ShellGateBlo
     dshHome: input.dshHome,
     homeDir: input.homeDir,
     activeRun: input.activeRun,
+    ...(input.policy ? { policy: input.policy } : {}),
   });
   if (resolvedHit) return r1Block(exec.name, resolvedHit.code, `${resolvedHit.code}: ${resolvedHit.detail}`, mkBlock);
   const sh = evaluateShell(

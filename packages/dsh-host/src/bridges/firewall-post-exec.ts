@@ -81,6 +81,8 @@ import {
   toCanonicalBaseRelPath,
 } from './firewall-helpers.js';
 import { checkDetachedForegroundJob, checkShellExecution } from './firewall-shell-gates.js';
+import { shellPolicyField } from './firewall-shell-policy.js';
+
 import { opaqueWriteDecision } from './firewall-mcp-writes.js';
 
 export { listBaseCommitFiles, toCanonicalBaseRelPath };
@@ -194,7 +196,7 @@ export interface FirewallPostExecHandle {
   readonly dispose: () => void;
 }
 
-interface ActiveRunPolicy {
+export interface ActiveRunPolicy {
   readonly runId: string;
   readonly workspaceRoot: string;
   readonly store: SqliteStateStore | undefined;
@@ -845,6 +847,7 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
         dshHome,
         shellCwd,
         realRepoRoot,
+        ...shellPolicyField(activePolicy),
       },
       mkBlock,
     );

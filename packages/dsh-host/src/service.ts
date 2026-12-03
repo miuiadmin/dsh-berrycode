@@ -511,7 +511,11 @@ export class BerrycodeRuntimeState {
     ];
     if (keys.length === 0) return;
     const releasers = [...this.#runReleasers];
-    const settled = releasers.length === 0 ? Promise.resolve(false) : Promise.all(releasers.map((cb) => cb(runId, keys))).then((rs) => rs.every(Boolean));
+    // R13-P0-3：没有注册 releaser 时按“对账失败”处理（F4 契约：失败关闭并保留写者登记），
+    // 但绝不再把已关闭的 Run 静默回写成 PAUSED——见 #dropRunBackgroundJobs 的 closedRun 守卫。
+    const settled = releasers.length === 0
+      ? Promise.resolve(false)
+      : Promise.all(releasers.map((cb) => cb(runId, keys))).then((rs) => rs.every(Boolean));
     const release = settled.then(
       (ok) => {
         this.#dropRunBackgroundJobs(runId, keys, workspaceRoot, ok ? null : 'background writers could not be reconciled before release');
@@ -527,13 +531,25 @@ export class BerrycodeRuntimeState {
     return release;
   }
 
+  /** Run 行是否已是终态（IDLE）；用于阻止释放路径把已关闭的 Run 回写为 PAUSED。 */
+  #isRunClosed(store: SqliteStateStore, runId: string): boolean {
+    try {
+      return store.runInShortTx((tx) => tx.getRun(runId)?.state === 'IDLE') === true;
+    } catch {
+      return false;
+    }
+  }
+
   #dropRunBackgroundJobs(runId: string, keys: readonly string[], workspaceRoot: string, tamperDetail: string | null): void {
+    // R13-P0-3：已关闭（IDLE）的 Run 不得被异步回退改回 PAUSED——那会污染哨兵并使后续命令误判。
+    const store0 = this.stores.get(workspaceRoot);
+    const closedRun = store0 ? this.#isRunClosed(store0, runId) : false;
     for (const k of keys) this.bgJobSnapshots.delete(k);
     for (const writers of this.activeBackgroundWriters.values()) {
       for (const k of keys) writers.delete(k);
     }
     this.activeBackgroundWriters.delete(runId);
-    if (tamperDetail === null) return;
+    if (tamperDetail === null || closedRun) return;
     this.pauseReasons.set(runId, 'CONTROL_PLANE_TAMPERED');
     const store = this.stores.get(workspaceRoot);
     if (!store) return;

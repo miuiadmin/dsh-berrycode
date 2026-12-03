@@ -246,7 +246,7 @@ describe('Item 3 — shell R1 treats [ ? * { as globs and fails closed on unreso
     },
   );
 
-  it.each(['ls src/*', 'cat tests/*.test.ts', 'echo "$(date)" > out.log', 'X=src; cp src/app.ts $X/b.ts', 'rm -f src/{a,b}.ts'])(
+  it.each(['ls src/*', 'cat tests/*.test.ts', 'echo "$(date)" > src/out.log', 'X=src; cp src/app.ts $X/b.ts', 'rm -f src/{a,b}.ts'])(
     'still allows benign %s', async (command) => {
       expect(await shellDec(command)).toBeUndefined();
     },

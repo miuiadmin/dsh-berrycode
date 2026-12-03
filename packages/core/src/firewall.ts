@@ -169,10 +169,13 @@ const relativeToRepo = (path: string, repoRoot: string): string => {
   return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
 };
 
-const normGovernanceRel = (rel: string): string => stripDotSlash(rel.replace(/\\/g, '/')).toLowerCase();
+// R13-P0-2：先折叠 `.`/`..` 再匹配——`AGENTS.md/.gitconfig`、`sub/./AGENTS.md` 这类拼写差异不能绕过分段判定。
+const normGovernanceRel = (rel: string): string =>
+  stripDotSlash(normalizePosixPath(rel.replace(/\\/g, '/'))).toLowerCase();
 
 /** 例外路径按原样（大小写敏感）比较：保护集大小写不敏感地折叠，例外只放行精确的 `.agents/notes/` 前缀。 */
-const normExceptionRel = (rel: string): string => rel.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+const normExceptionRel = (rel: string): string =>
+  normalizePosixPath(rel.replace(/\\/g, '/')).replace(/^(?:\.\/)+/, '');
 
 /**
  * R5：治理 / 提示词文件（AGENTS.md、CLAUDE.md、.cursorrules、SKILL.md、.agents/**、.berrycode/**、.dsh/** …）会被注入后续提示，
@@ -180,9 +183,18 @@ const normExceptionRel = (rel: string): string => rel.replace(/\\/g, '/').replac
  */
 export function isGovernanceProtectedPath(repoRelPath: string): boolean {
   const rel = normGovernanceRel(repoRelPath);
-  if (!rel || rel.startsWith('/') || rel.split('/').includes('..')) return false;
+  const segments = rel.split('/');
+  // R13-P0-2：`..` 段本身不豁免——`a/../../AGENTS.md` 仍指向受保护文件；仅当折叠后为空（仓根本身）才放行。
+  if (!rel || rel.startsWith('/')) return false;
   if (GOVERNANCE_WRITE_EXCEPTION_GLOBS.some((g) => globMatches(g, normExceptionRel(repoRelPath)))) return false;
-  return DEFAULT_PROTECTED_GOVERNANCE_GLOBS.some((g) => globMatches(g.toLowerCase(), rel));
+  if (DEFAULT_PROTECTED_GOVERNANCE_GLOBS.some((g) => globMatches(g.toLowerCase(), rel))) return true;
+  // R13-P0-2：任一路径段等于受保护文件名时，其祖先目录同样是提示词注入面（`AGENTS.md/.gitconfig`、`sub/AGENTS.md/x`）。
+  // 仅对无通配符的单段治理名生效；`.agents/**` 等带目录前缀的条目仍只按完整路径匹配。
+  const bareProtected = DEFAULT_PROTECTED_GOVERNANCE_GLOBS.filter((g) => !g.includes('/'));
+  for (const segment of segments) {
+    if (bareProtected.some((g) => globMatches(g.toLowerCase(), segment))) return true;
+  }
+  return false;
 }
 
 /** 治理 glob 条目对 `.agents/notes/**` 例外路径不生效（锁定闭包比较复用；例外路径仍受租约与其他规则约束）。 */
