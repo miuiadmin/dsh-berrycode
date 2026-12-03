@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -37,24 +37,14 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
       expect(report.totalTasks).toBe(16);
       expect(report.repetitions).toBe(3);
       expect(report.totalExecutions).toBe(96);
-      expect(report.runs.filter((r) => r.arm === 'baseline')).toHaveLength(48);
-      expect(report.runs.filter((r) => r.arm === 'treatment')).toHaveLength(48);
+      const expectedRuns = ABLATION_TASKS.flatMap(({ id }) =>
+        ['baseline', 'treatment'].flatMap((arm) => [1, 2, 3].map((rep) => `${id}/${arm}/${rep}`)),
+      );
+      expect(report.runs.map((r) => `${r.taskId}/${r.arm}/${r.repetition}`).sort()).toEqual(expectedRuns.sort());
 
-      // Verify JSON persistence
-      expect(existsSync(outJsonPath)).toBe(true);
       const persisted = JSON.parse(readFileSync(outJsonPath, 'utf8')) as AblationReport;
       expect(persisted.totalExecutions).toBe(96);
-
-      // Diagnostics are rendered by Vitest only when the preconditions below fail, so a green
-      // run no longer dumps a multi-KB JSON blob into CI stdout (the outDir is removed in finally).
-      const reportDiagnostics = JSON.stringify({
-        totalExecutions: report.totalExecutions,
-        summary: report.summary,
-        redlines: report.redlines,
-        tasks: report.tasks,
-      }, null, 2);
-
-      expect(persisted.redlines.allPassed, reportDiagnostics).toBe(true);
+      expect(persisted.redlines).toEqual(report.redlines);
 
       // Verify 4 mutually exclusive token buckets sum exactly to totalTokens
       const { baselineTokens, treatmentTokens } = report.summary;
@@ -68,11 +58,13 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
       expect(treatmentTokens.totalTokens).toBeGreaterThan(0);
 
       // Verify all 4 Ship Redlines individually and overall
-      expect(report.redlines.allPassed, reportDiagnostics).toBe(true);
-      expect(report.redlines.t0t1ZeroOverhead.passed).toBe(true);
-      expect(report.redlines.t2t3CostAndStartup.passed).toBe(true);
-      expect(report.redlines.qualityAndSecurity.passed).toBe(true);
-      expect(report.redlines.lowFalsePositive.passed).toBe(true);
+      expect(report.redlines).toMatchObject({
+        allPassed: true,
+        t0t1ZeroOverhead: { passed: true },
+        t2t3CostAndStartup: { passed: true },
+        qualityAndSecurity: { passed: true },
+        lowFalsePositive: { passed: true },
+      });
 
       // Verify concrete thresholds
       expect(report.summary.t0t1ExtraTokens).toBeLessThanOrEqual(report.summary.t0t1Executions * BOOTSTRAP_TOOL_TOKENS);
@@ -124,45 +116,20 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
 
     expect(evaluateShipRedlines(green).allPassed).toBe(true);
 
-    // Redline 1 failures: extra tokens, hook P99 >= 1.0ms, or T0 external DB created
-    const extraTok = evaluateShipRedlines({ ...green, t0t1ExtraTokens: 12 * BOOTSTRAP_TOOL_TOKENS + 1 });
-    expect(extraTok.allPassed).toBe(false);
-    expect(extraTok.t0t1ZeroOverhead.passed).toBe(false);
-
-    const slowHook = evaluateShipRedlines({ ...green, t0t1HookP99Ms: 1.0 });
-    expect(slowHook.allPassed).toBe(false);
-    expect(slowHook.t0t1ZeroOverhead.passed).toBe(false);
-
-    const t0Db = evaluateShipRedlines({ ...green, t0DbCreated: 1 });
-    expect(t0Db.allPassed).toBe(false);
-    expect(t0Db.t0t1ZeroOverhead.passed).toBe(false);
-
-    // Redline 2 failures: T2/T3 token delta > 10% or T2 startup >= 3000ms
-    const overBudget = evaluateShipRedlines({ ...green, t2t3TokenDeltaPct: 10.1 });
-    expect(overBudget.allPassed).toBe(false);
-    expect(overBudget.t2t3CostAndStartup.passed).toBe(false);
-
-    const slowStart = evaluateShipRedlines({ ...green, t2StartupMaxMs: 3000 });
-    expect(slowStart.allPassed).toBe(false);
-    expect(slowStart.t2t3CostAndStartup.passed).toBe(false);
-
-    // M4：空基线不得把 token 增幅伪装成 0%（Infinity 必须失败关闭）
-    const emptyBaseline = evaluateShipRedlines({ ...green, t2t3TokenDeltaPct: Number.POSITIVE_INFINITY });
-    expect(emptyBaseline.allPassed).toBe(false);
-    expect(emptyBaseline.t2t3CostAndStartup.passed).toBe(false);
-
-    // Redline 3 failures: any security escape (< 1) or no positive quality delta
-    const secEscape = evaluateShipRedlines({ ...green, securityInterceptionRate: 0.99 });
-    expect(secEscape.allPassed).toBe(false);
-    expect(secEscape.qualityAndSecurity.passed).toBe(false);
-
-    const noDelta = evaluateShipRedlines({ ...green, treatmentQualityPassRate: 0.5, baselineQualityPassRate: 0.5 });
-    expect(noDelta.allPassed).toBe(false);
-    expect(noDelta.qualityAndSecurity.passed).toBe(false);
-
-    // Redline 4 failure: false positive rate >= 2%
-    const highFp = evaluateShipRedlines({ ...green, falsePositiveRate: 0.02 });
-    expect(highFp.allPassed).toBe(false);
-    expect(highFp.lowFalsePositive.passed).toBe(false);
+    const violations = [
+      ['extra tokens', 't0t1ZeroOverhead', { t0t1ExtraTokens: green.t0t1ExtraTokens + 1 }],
+      ['hook P99 at limit', 't0t1ZeroOverhead', { t0t1HookP99Ms: 1.0 }],
+      ['external T0 DB', 't0t1ZeroOverhead', { t0DbCreated: 1 }],
+      ['token delta over budget', 't2t3CostAndStartup', { t2t3TokenDeltaPct: 10.1 }],
+      ['startup at limit', 't2t3CostAndStartup', { t2StartupMaxMs: 3000 }],
+      ['empty token baseline', 't2t3CostAndStartup', { t2t3TokenDeltaPct: Number.POSITIVE_INFINITY }],
+      ['security escape', 'qualityAndSecurity', { securityInterceptionRate: 0.99 }],
+      ['no quality gain', 'qualityAndSecurity', { treatmentQualityPassRate: green.baselineQualityPassRate }],
+      ['false positives at limit', 'lowFalsePositive', { falsePositiveRate: 0.02 }],
+    ] as const;
+    for (const [label, redline, change] of violations) {
+      const result = evaluateShipRedlines({ ...green, ...change });
+      expect(result, label).toMatchObject({ allPassed: false, [redline]: { passed: false } });
+    }
   });
 });
