@@ -179,6 +179,12 @@ describe('R6-1 lockedTestPaths canonicalisation', () => {
         action: 'lock_plan', reqs, units,
         oracles: [oracle({ argv: ['node', '--test', v], lockedTestPaths: [v] })],
       });
+      if (!fs.existsSync(path.join(h.workspaceRoot, v))) {
+        // Case-sensitive filesystem (Linux CI): a case variant is a different, non-existent file — refused, never silently aliased.
+        expect(res.isError, `${v} on a case-sensitive fs`).toBe(true);
+        expect(String(res.content)).toMatch(/must resolve to an existing in-repo file/);
+        continue;
+      }
       expect(res.isError, `${v}: ${String(res.content)}`).toBe(false);
       const stored = metaOf(h);
       // The stored path is the realpath: joining it back yields exactly the on-disk file (case / normalisation form included).

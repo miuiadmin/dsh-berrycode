@@ -932,3 +932,58 @@ describe('GitWorkspaceEngine O(dirty) snapshot & post-dispatch reconciliation', 
     expect(res.nestedSubmodule).toBe(false);
   });
 });
+
+/** 旧 git（≤2.39：Debian bookworm / Ubuntu 22.04）的 `check-attr` 垫片：拒绝 `--source=<tree>`，其余透传真实 git。 */
+function installLegacyCheckAttrShim(): void {
+  const shimDir = makeTempDir('berry-legacy-git-');
+  const realGit = path.join(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), 'git');
+  const shim = path.join(shimDir, 'git');
+  const script = [
+    '#!/bin/sh',
+    // 真实 git 2.39 对 --source 的回复：`error: unknown option \`--source=HEAD'` + usage，退出码 129。
+    'for a in "$@"; do case "$a" in --source=*) echo "error: unknown option \\`$a\'" >&2; exit 129;; esac; done',
+    'exec "' + realGit + '" "$@"',
+    '',
+  ].join('\n');
+  fs.writeFileSync(shim, script, { mode: 0o755 });
+  process.env.PATH = `${shimDir}${path.delimiter}${process.env.PATH}`;
+}
+
+describe('W96-L1: rollback attrs gate on git without check-attr --source', () => {
+  // 不把目标放进 protectedPaths：复原必须走 HEAD 树（check-attr 门），而不是派发前字节镜像。
+  const reconcile = (
+    engine: GitWorkspaceEngine,
+    snap: Awaited<ReturnType<GitWorkspaceEngine['capturePreDispatchSnapshot']>>,
+    allowed: string[],
+  ) =>
+    engine.reconcilePostDispatch({
+      repoRoot: snap.repoRoot, snapshot: snap, forbiddenGlobs: ['src/forbidden/**'], allowedWriteGlobs: allowed, lockedPaths: [],
+    });
+
+  it('restores a clean tracked forbidden file from HEAD when git rejects --source (exit 129) instead of failing closed', async () => {
+    installLegacyCheckAttrShim();
+    const repo = initRepo({ 'src/app.ts': 'a\n', 'src/forbidden/secret.ts': 'export const s = 2;\n' });
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.writeFileSync(path.join(repo, 'src/forbidden/secret.ts'), 'evil\n', 'utf8');
+    const res = await reconcile(engine, snap, ['src/app.ts']);
+    expect(res.ok).toBe(false);
+    expect(res.detail).toContain('R2_NON_GOAL(src/forbidden/secret.ts)');
+    expect(res.detail).not.toContain('rollback failed');
+    expect(fs.readFileSync(path.join(repo, 'src/forbidden/secret.ts'), 'utf8')).toBe('export const s = 2;\n');
+    expect(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('.berry-attr-'))).toEqual([]);
+  });
+
+  it('still fails closed when an in-lease worktree .gitattributes diverges from the HEAD tree (no checkout through a foreign filter)', async () => {
+    installLegacyCheckAttrShim();
+    const repo = initRepo({ 'src/app.ts': 'a\n', 'src/forbidden/secret.ts': 'export const s = 2;\n' });
+    const engine = new GitWorkspaceEngine();
+    const snap = await engine.capturePreDispatchSnapshot(repo, []);
+    fs.writeFileSync(path.join(repo, 'src/forbidden/secret.ts'), 'evil\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.gitattributes'), 'src/forbidden/*.ts filter=evil\n', 'utf8');
+    const res = await reconcile(engine, snap, ['src/app.ts', '.gitattributes']);
+    expect(res.ok).toBe(false);
+    expect(res.detail).toContain('rollback failed: src/forbidden/secret.ts');
+    expect(fs.readFileSync(path.join(repo, 'src/forbidden/secret.ts'), 'utf8')).toBe('evil\n');
+  });
+});

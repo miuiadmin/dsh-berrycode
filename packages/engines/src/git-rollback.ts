@@ -4,6 +4,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { evaluateWrite, normalizePosixPath } from '@berrycode/core';
 import {
@@ -176,18 +177,48 @@ function parseCheckAttrOutput(s: string, attrPaths: readonly string[]): Map<stri
   return m;
 }
 
+/** `git check-attr --source=<tree>` 自 git 2.40 起提供；更老的 git（Debian bookworm 2.39 / Ubuntu 22.04 2.34）以 129 `unknown option` 拒绝。 */
+const CHECK_ATTR_SOURCE_UNSUPPORTED_RE = /unknown option|unrecognized option|usage: git check-attr/i;
+
+/**
+ * W96-L1：HEAD 树属性视图的可移植等价物——用临时索引 `read-tree HEAD` 后 `check-attr --cached`。
+ * 不碰真实工作区与索引（GIT_INDEX_FILE 指向仓外临时文件，用后即删），语义与 `--source=HEAD` 一致：
+ * 属性只取自该树内的 .gitattributes。
+ */
+async function headAttrsViewViaTempIndex(
+  realRoot: string,
+  attrPaths: readonly string[],
+  input: string,
+): Promise<Map<string, Map<string, string>> | null> {
+  const tmpIndex = path.join(os.tmpdir(), `.berry-attr-${process.pid}-${randomUUID().slice(0, 8)}`);
+  const opts = { indexFile: tmpIndex, maxBuffer: 64 * 1024 * 1024 };
+  try {
+    const rt = await execHardenedGit(realRoot, ['read-tree', 'HEAD'], opts);
+    if (rt.exitCode !== 0) return null;
+    const r = await execHardenedGit(realRoot, ['check-attr', '-z', '--cached', '--stdin', ...ATTR_NAMES], { ...opts, input });
+    return r.exitCode === 0 ? parseCheckAttrOutput(r.stdout, attrPaths) : null;
+  } finally {
+    fs.rmSync(tmpIndex, { force: true });
+    fs.rmSync(`${tmpIndex}.lock`, { force: true });
+  }
+}
+
+/** HEAD 视图固定按字面 `HEAD` 查询：门比较的是工作区与当前 HEAD 的 .gitattributes 是否一致（契约由 evals 钉死）。 */
 function createAttrsTrustedChecker(realRoot: string, attrPaths: readonly string[]): (rel: string) => Promise<boolean> {
   let views: { readonly wt: Map<string, Map<string, string>>; readonly head: Map<string, Map<string, string>> } | null | undefined;
   return async (rel: string): Promise<boolean> => {
     if (views === undefined) {
       const input = attrPaths.length > 0 ? `${attrPaths.join('\0')}\0` : null;
-      const query = async (src?: string): Promise<Map<string, Map<string, string>> | null> => {
-        if (input === null) return new Map();
-        const args = ['check-attr', '-z', '--stdin', ...(src ? [`--source=${src}`] : []), ...ATTR_NAMES];
-        const r = await execHardenedGit(realRoot, args, { input, maxBuffer: 64 * 1024 * 1024 });
-        return r.exitCode === 0 ? parseCheckAttrOutput(r.stdout, attrPaths) : null;
-      };
-      const [wt, head] = await Promise.all([query(), query('HEAD')]);
+      const query = async (args: readonly string[]): Promise<ExecGitResult> =>
+        input === null ? Promise.resolve({ stdout: '', stderr: '', exitCode: 0 }) : execHardenedGit(realRoot, args, { input, maxBuffer: 64 * 1024 * 1024 });
+      const parse = (r: ExecGitResult): Map<string, Map<string, string>> | null => (r.exitCode === 0 ? parseCheckAttrOutput(r.stdout, attrPaths) : null);
+      const wtArgs = ['check-attr', '-z', '--stdin', ...ATTR_NAMES];
+      const [wtR, headR] = await Promise.all([query(wtArgs), query([...wtArgs, '--source=HEAD'])]);
+      const wt = parse(wtR);
+      const sourceUnsupported = headR.exitCode !== 0 && CHECK_ATTR_SOURCE_UNSUPPORTED_RE.test(headR.stderr);
+      // 老 git 不认 --source（129 + usage 文案）：退到临时索引等价视图；其它非零退出（含空 stderr）保持失败关闭。
+      const head =
+        parse(headR) ?? (sourceUnsupported && input !== null ? await headAttrsViewViaTempIndex(realRoot, attrPaths, input) : null);
       views = wt !== null && head !== null ? { wt, head } : null;
     }
     const a = views?.wt.get(rel);
