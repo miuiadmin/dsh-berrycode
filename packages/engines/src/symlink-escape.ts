@@ -76,7 +76,10 @@ async function collectSymlinkCandidates(
 ): Promise<CandidateLink[]> {
   const out: CandidateLink[] = [];
   const deadline = Date.now() + budget.maxMs;
-  const tracked = await execHardenedGit(realRoot, ['ls-files', '-s', '-z'], { timeoutMs: 5000 });
+  const [tracked, untracked] = await Promise.all([
+    execHardenedGit(realRoot, ['ls-files', '-s', '-z'], { timeoutMs: 5000 }),
+    execHardenedGit(realRoot, ['ls-files', '-o', '--exclude-standard', '-z'], { timeoutMs: 5000 }),
+  ]);
   if (tracked.exitCode !== 0) incomplete(`git ls-files -s failed (exit ${tracked.exitCode})`);
   for (const rec of tracked.stdout.split('\0')) {
     if (!rec.startsWith(SYMLINK_MODE_PREFIX)) continue;
@@ -87,7 +90,6 @@ async function collectSymlinkCandidates(
       break;
     }
   }
-  const untracked = await execHardenedGit(realRoot, ['ls-files', '-o', '--exclude-standard', '-z'], { timeoutMs: 5000 });
   if (untracked.exitCode !== 0) incomplete(`git ls-files -o failed (exit ${untracked.exitCode})`);
   let seen = 0;
   for (const rel of untracked.stdout.split('\0')) {
@@ -152,7 +154,11 @@ export interface TrackedInodeScan {
 }
 
 /** R3-F2：已跟踪（索引内）文件的 `dev:ino` 集合；git 失败或超预算即 incomplete（调用方失败关闭）。 */
-export async function listTrackedInodes(repoRoot: string, budget: HeavyWalkBudget): Promise<TrackedInodeScan> {
+export async function listTrackedInodes(
+  repoRoot: string,
+  budget: HeavyWalkBudget,
+  exclude?: ReadonlySet<string>,
+): Promise<TrackedInodeScan> {
   const realRoot = safeRealpathBounded(repoRoot);
   if (realRoot === null) return { inodes: new Set(), incomplete: true };
   const res = await execHardenedGit(realRoot, ['ls-files', '-z'], { timeoutMs: 5000 });
@@ -164,6 +170,7 @@ export async function listTrackedInodes(repoRoot: string, budget: HeavyWalkBudge
     if (!rel) continue;
     count += 1;
     if (count > budget.maxEntries || Date.now() > deadline) return { inodes, incomplete: true };
+    if (exclude?.has(toPosix(rel))) continue;
     try {
       const st = fs.lstatSync(path.join(realRoot, rel));
       if (st.isFile() && st.ino) inodes.add(`${st.dev}:${st.ino}`);

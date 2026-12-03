@@ -59,6 +59,7 @@ import {
   listTrackedInodes,
   safeRealpathBounded,
   scanEscapingSymlinks,
+  type EscapingSymlinkScan,
 } from './symlink-escape.js';
 
 export {
@@ -256,8 +257,16 @@ async function readSubmoduleUrls(repoRoot: string): Promise<ReadonlyMap<string, 
   return urls;
 }
 
-/** R8：mirror 的 `submoduleUrls` 字段（不可读时不带键）。 */
-async function submoduleUrlsField(realRoot: string): Promise<Pick<SnapshotMirror, 'submoduleUrls'>> {
+/** R8：mirror 的 `submoduleUrls` 字段（不可读时不带键；本地 config 无 submodule/include 段时跳过子进程）。 */
+async function submoduleUrlsField(realRoot: string, commonDir?: string): Promise<Pick<SnapshotMirror, 'submoduleUrls'>> {
+  if (commonDir) {
+    try {
+      const cfg = fs.readFileSync(path.join(commonDir, 'config'), 'utf8');
+      if (!/\[(?:submodule|include)/i.test(cfg)) return { submoduleUrls: new Map() };
+    } catch {
+      // Fall back to `git config` when the local config file cannot be read directly.
+    }
+  }
   const urls = await readSubmoduleUrls(realRoot);
   return urls === undefined ? {} : { submoduleUrls: urls };
 }
@@ -452,12 +461,34 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       }
     }
     const mirrorId = randomUUID();
-    const symlinkScan = await scanEscapingSymlinks(realRoot, this.#realDshHome(), this.heavyBudget);
-    const trackedInodes = await listTrackedInodes(realRoot, this.heavyBudget);
-    boundedSet(this.heavyWalks, mirrorId, walkHeavyDirs(realRoot, preInfo.heavyDirs.keys(), this.heavyBudget), MAX_STORED_MIRRORS);
+    await this.#populateMirror(realRoot, mirrorId, dirty, protectedStates, preInfo, ignoredTruncated);
+    return {
+      repoRoot: realRoot,
+      capturedAt: Date.now(),
+      controlPlaneDigest: cp.digest,
+      dirtyPaths: [...dirty.keys()],
+      protectedPaths: [...protectedStates.keys()],
+      mirrorId,
+    };
+  }
+
+  async #populateMirror(
+    realRoot: string,
+    mirrorId: string,
+    dirty: Map<string, { readonly entry: DirtyPathEntry; readonly snap: FileSnap }>,
+    protectedStates: Map<string, FileSnap>,
+    preInfo: DirtyListDetails,
+    ignoredTruncated: boolean,
+  ): Promise<void> {
     const headInfo = inspectGitHead(realRoot);
+    const commonDir = headInfo.ok ? headInfo.commonDir : undefined;
     scheduleHeadBlobSeed(realRoot, headInfo.ok ? headInfo.headOid : null);
-    const lockPath = await this.#acquireDispatchLock(realRoot, mirrorId);
+    boundedSet(this.heavyWalks, mirrorId, walkHeavyDirs(realRoot, preInfo.heavyDirs.keys(), this.heavyBudget), MAX_STORED_MIRRORS);
+    const [symlinkScan, lockPath, subUrls] = await Promise.all([
+      scanEscapingSymlinks(realRoot, this.#realDshHome(), this.heavyBudget),
+      this.#acquireDispatchLock(realRoot, mirrorId),
+      submoduleUrlsField(realRoot, commonDir),
+    ]);
     this.dispatchLocks.set(mirrorId, lockPath);
     this.#touchDispatchLock(lockPath);
     boundedSet(
@@ -472,22 +503,13 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         heavyDirs: preInfo.heavyDirs,
         markers: headInfo.ok ? markerBaseline(headInfo.gitDir) : new Map(),
         escapingSymlinks: new Set([...symlinkScan.escaping, ...symlinkScan.controlPlane]),
-        baseInodes: trackedInodes.inodes,
         ...(headInfo.ok && headInfo.headOid ? { headOid: headInfo.headOid } : {}),
-        worktreeAdmin: fingerprintWorktreeAdmin(headInfo.ok ? headInfo.commonDir : path.join(realRoot, '.git')),
+        worktreeAdmin: fingerprintWorktreeAdmin(commonDir ?? path.join(realRoot, '.git')),
         ...submoduleAdminField(realRoot, headInfo),
-        ...(await submoduleUrlsField(realRoot)),
+        ...subUrls,
       },
       MAX_STORED_MIRRORS,
     );
-    return {
-      repoRoot: realRoot,
-      capturedAt: Date.now(),
-      controlPlaneDigest: cp.digest,
-      dirtyPaths: [...dirty.keys()],
-      protectedPaths: [...protectedStates.keys()],
-      mirrorId,
-    };
   }
 
   /** W100：跨进程分发锁。同进程可重入；跨进程争用改为有界排队——死锁立即回收，同机心跳超时（dispatchLockStaleMs）判定挂死回收，
@@ -667,6 +689,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     mirror: SnapshotMirror,
     unauthorized: Set<string>,
     details: string[],
+    baseInodes: ReadonlySet<string> | undefined,
   ): void {
     const safe = resolveSafePath(realRoot, rel);
     if (!safe.insideRepo) {
@@ -700,7 +723,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         return;
       }
       // R3-F2：nlink>1 且 inode 不在派发前的已跟踪树中 = 指向仓外（或非基线）文件的硬链接别名，回滚。
-      if (isHardlinkOutsideInodes(st, mirror.baseInodes)) {
+      if (isHardlinkOutsideInodes(st, baseInodes)) {
         hardlinks.push({ path: safe.resolvedPath, nlink: st.nlink });
         unauthorized.add(rel);
         details.push(`R4_HARDLINK_ALIAS(${rel} -> inode outside base tree, nlink=${st.nlink})`);
@@ -731,6 +754,29 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     }
   }
 
+  /** R3-F2：仅当 changed 中真有 nlink>1 的普通文件时才扫描已跟踪 inode 集，避免每次派发做 O(tracked) lstat。 */
+  async #resolveBaseInodesForChanged(
+    realRoot: string,
+    mirror: SnapshotMirror,
+    changed: ReadonlySet<string>,
+    postDirty: ReadonlyMap<string, DirtyPathEntry>,
+  ): Promise<ReadonlySet<string> | undefined> {
+    if (mirror.baseInodes !== undefined) return mirror.baseInodes;
+    const newlyStaged = new Set<string>();
+    let needsScan = false;
+    for (const rel of changed) {
+      if (postDirty.get(rel)?.status?.[0] === 'A') newlyStaged.add(rel);
+      try {
+        const st = fs.lstatSync(path.join(realRoot, rel));
+        if (st.isFile() && st.nlink > 1) needsScan = true;
+      } catch {
+        // absent
+      }
+    }
+    if (!needsScan) return undefined;
+    return (await listTrackedInodes(realRoot, this.heavyBudget, newlyStaged)).inodes;
+  }
+
   #findUnauthorizedChanges(
     realRoot: string,
     input: PostDispatchReconcileInput,
@@ -740,6 +786,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     protectedArr: readonly string[],
     protectedInodes: ReadonlyMap<string, string>,
     hardlinks: { readonly path: string; readonly nlink: number }[],
+    baseInodes: ReadonlySet<string> | undefined,
   ): { readonly unauthorized: Set<string>; readonly details: string[] } {
     const unauthorized = new Set<string>();
     const details: string[] = [];
@@ -755,6 +802,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         mirror,
         unauthorized,
         details,
+        baseInodes,
       );
     }
     for (const [orig, dest] of listed.renames) {
@@ -872,6 +920,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const mustRestore = [...candidates].filter(
       (rel) => protectedSet.has(rel) || isSubmoduleConfig(rel) || !this.#alwaysAllowed(realRoot, restrictedInput, rel),
     );
+    const baseInodes = await this.#resolveBaseInodesForChanged(realRoot, mirror, new Set(mustRestore), postDirty);
     const { unauthorized, details } = this.#findUnauthorizedChanges(
       realRoot,
       restrictedInput,
@@ -881,6 +930,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       [...protectedSet],
       protectedInodes,
       hardlinks,
+      baseInodes,
     );
     if (unauthorized.size === 0) return tampered([], details);
     const rb = await rollbackUnauthorizedPaths(realRoot, unauthorized, postDirty, mirror, listed.indexEntries);
@@ -961,6 +1011,28 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     ).ok;
   }
 
+  async #fetchPostDispatchStatus(
+    realRoot: string,
+    linkScanPromise: Promise<EscapingSymlinkScan>,
+  ): Promise<DirtyListDetails | PostDispatchReconcileResult> {
+    try {
+      return await listDirtyInternal(realRoot);
+    } catch (err) {
+      await linkScanPromise.catch(() => undefined);
+      if ((err as { name?: string }).name !== 'GitStatusUnavailableError' || (err as { code?: string }).code !== 'FIREWALL_BLOCKED') {
+        throw err;
+      }
+      return {
+        ok: false,
+        changedPaths: [],
+        rolledBackPaths: [],
+        controlPlaneTampered: false,
+        violationCode: 'FIREWALL_BLOCKED',
+        detail: `git status unavailable: ${(err as GitStatusUnavailableError).detail}`,
+      };
+    }
+  }
+
   async #reconcileLocked(input: PostDispatchReconcileInput): Promise<PostDispatchReconcileResult> {
     const realRoot = realAbs(input.repoRoot);
     const digest = await this.#digestTamper(realRoot, input);
@@ -981,22 +1053,10 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     }
     const tampered = await this.#mirrorTamper(realRoot, input, mirror);
     if (tampered) return this.#tamperedReconcile(realRoot, input, mirror, tampered);
-    let listed: DirtyListDetails;
-    try {
-      listed = await listDirtyInternal(realRoot);
-    } catch (err) {
-      if ((err as { name?: string }).name !== 'GitStatusUnavailableError' || (err as { code?: string }).code !== 'FIREWALL_BLOCKED') {
-        throw err;
-      }
-      return {
-        ok: false,
-        changedPaths: [],
-        rolledBackPaths: [],
-        controlPlaneTampered: false,
-        violationCode: 'FIREWALL_BLOCKED',
-        detail: `git status unavailable: ${(err as GitStatusUnavailableError).detail}`,
-      };
-    }
+    const linkScanPromise = scanEscapingSymlinks(realRoot, this.#realDshHome(), this.heavyBudget);
+    const statusOrFail = await this.#fetchPostDispatchStatus(realRoot, linkScanPromise);
+    if ('ok' in statusOrFail) return statusOrFail;
+    const listed = statusOrFail;
     if (mirror.ignoredTruncated || listed.ignoredTruncated) {
       return {
         ok: false,
@@ -1030,8 +1090,9 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const heavyFail = this.#checkHeavyWalk(realRoot, input.snapshot.mirrorId, mirror, listed, changed, protectedSet);
     if (heavyFail) return heavyFail;
     // R3-F1：派发期间新出现的出仓 / 进控制平面符号链接并入 changed（经 resolveSafePath 判 R2_ESCAPE 后回滚）。
-    const linkFail = await this.#collectNewEscapingSymlinks(realRoot, mirror, changed);
+    const linkFail = await this.#collectNewEscapingSymlinks(mirror, changed, linkScanPromise);
     if (linkFail) return linkFail;
+    const baseInodes = await this.#resolveBaseInodesForChanged(realRoot, mirror, changed, postDirty);
     const { unauthorized, details } = this.#findUnauthorizedChanges(
       realRoot,
       input,
@@ -1041,6 +1102,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       [...protectedSet],
       protectedInodes,
       hardlinks,
+      baseInodes,
     );
     const changedPaths = [...changed].sort();
     if (unauthorized.size === 0) return { ok: true, changedPaths, rolledBackPaths: [], controlPlaneTampered: false };
@@ -1062,11 +1124,11 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
 
   /** R3-F1：派发后重新扫描逃逸符号链接；扫描不完整即失败关闭，新出现的链接加入 changed 走 R2_ESCAPE 回滚。 */
   async #collectNewEscapingSymlinks(
-    realRoot: string,
     mirror: SnapshotMirror,
     changed: Set<string>,
+    scanPromise: Promise<EscapingSymlinkScan>,
   ): Promise<PostDispatchReconcileResult | null> {
-    const scan = await scanEscapingSymlinks(realRoot, this.#realDshHome(), this.heavyBudget);
+    const scan = await scanPromise;
     if (scan.incomplete) {
       return {
         ok: false,
