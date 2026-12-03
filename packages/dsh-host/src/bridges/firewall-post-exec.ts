@@ -56,6 +56,7 @@ import {
   resolveEffectiveShellCwd,
   validateScopingTargetPath,
 } from '../v2-enforcement.js';
+// reason: SECURITY_GUARD_REGRESSION — binding and reviewer checks moved unchanged to firewall-session-scope.ts.
 import { ownsToolExecution, resolveBinding, resolveChildPolicyForExec } from './firewall-session-scope.js';
 import { checkDraftRepairWrites } from './draft-repair-gate.js';
 import { armDispatchGuard, buildWriteIntent, isCacheToken, isGuardCacheHit, rememberPreDecision, type GuardEvalCacheEntry } from './firewall-exec-identity.js';
