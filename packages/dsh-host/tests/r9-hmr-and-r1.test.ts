@@ -350,7 +350,7 @@ describe('HMR-7: HostMem, workflow-assess-gate HOST_MEM, and goal-subagent runGo
         action: 'lock_plan',
         reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Ship', revisionIntroduced: 1 }],
         units: [{
-          unitId: 'U-1', kind: 'task', seq: 1, wave: 1, title: 'Edit',
+          unitId: 'U-HMR7', kind: 'task', seq: 2, wave: 1, title: 'Edit',
           reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'],
         }],
         oracles: [{

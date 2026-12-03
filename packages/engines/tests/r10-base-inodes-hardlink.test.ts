@@ -86,8 +86,8 @@ describe('R10 P0: lazy baseInodes exclusions and incomplete fail-closed', () => 
     expect(res.violationCode).toBe('FIREWALL_BLOCKED');
     expect(res.detail).toContain('R4_HARDLINK_ALIAS');
     expect(res.rolledBackPaths).toContain('src/intent.ts');
-    expect(fs.lstatSync(intent).nlink).toBe(1);
-    expect(fs.readFileSync(intent, 'utf8')).toBe('');
+    expect(fs.existsSync(intent)).toBe(false);
+    expect(gitSync(repo, ['status', '--porcelain'])).toBe('');
   });
 
   it('blocks outside hardlink after git mv + hardlink replacement (RM)', async () => {

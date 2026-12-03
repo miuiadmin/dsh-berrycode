@@ -345,6 +345,13 @@ async function rollbackFromGitHead(ctx: RollbackContext, rel: string, fullPath: 
     if (!(await rollbackHeadBlobEntry(ctx, rel, fullPath, bm[1]!, bm[2]!))) ok = false;
     return ok;
   }
+  if (preIdx === undefined && !ctx.mirror.dirty.has(rel) && ls === '') {
+    if (clearNonDirAncestors(ctx.realRoot, rel, false)) return false;
+    const rmArgs = ['--literal-pathspecs', 'rm', '--cached', '-f', '-q', '--ignore-unmatch', '--', rel];
+    if ((await ctx.execRetry(rmArgs)).exitCode !== 0) ok = false;
+    fs.rmSync(fullPath, { recursive: true, force: true });
+    return ok;
+  }
   if (!(await rollbackFallbackCheckout(ctx, rel, fullPath))) ok = false;
   return ok;
 }

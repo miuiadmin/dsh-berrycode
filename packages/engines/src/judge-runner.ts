@@ -3,10 +3,11 @@
  * 契约见 docs/ARCHITECTURE.md §3.3 & §4.3 与 .agents/plans/engines/design.md §3。
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   classifyFailure,
   type BerryErrorCode,
@@ -28,26 +29,25 @@ import {
 } from './judge-closure.js';
 import {
   augmentWithMachineReport,
-  collectV8Coverage,
   extractExecutedTestCount,
   extractFailedTestIds,
-  parseLcovCoverage,
+  ID_BEARING_FORMATS,
   parseMachineReport,
   stripBin,
   validateOracleArgv,
+  VITEST_BOOL_FLAG_RE,
   type CoverageSummary,
   type ExecutedTestReceipt,
   type MachineReportCounts,
+  type ReportFormat,
   type TestFramework,
 } from './judge-reports.js';
 
 export { computeTestClosureHashes, computeWorktreeDigest, verifyTestClosureHashes, type ClosureVerifyResult } from './judge-closure.js';
 export {
   augmentWithMachineReport,
-  collectV8Coverage,
   extractFailedTestIds,
   MAX_FAILED_TEST_IDS,
-  parseLcovCoverage,
   parseMachineReport,
   reconcileReceiptWithLockedTests,
   validateOracleArgv,
@@ -116,8 +116,6 @@ export const TIMEOUT_TIER_MS: Readonly<Record<TimeoutTier, number>> = {
 
 const SECRET_ENV_RE =
   /(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)$|^(?:(?:AWS|OPENAI|ANTHROPIC|DEEPSEEK|LD|DYLD)_|CARGO_TARGET_.+_(?:RUNNER|LINKER|RUST(?:DOC)?FLAGS)$|CARGO_BUILD_RUST(?:C(?:_WRAPPER|_WORKSPACE_WRAPPER)?|DOC(?:FLAGS)?|FLAGS)$|CARGO_ENCODED_RUST(?:DOC)?FLAGS$|RUST(?:FLAGS|C(?:_WRAPPER|_WORKSPACE_WRAPPER)?|DOC(?:FLAGS)?)$|GO(?:FLAGS|ENV)$|PYTEST_(?:ADDOPTS|PLUGINS)$|PYTHON(?:STARTUP|INSPECT|PATH|USERBASE)$|NODE_(?:OPTIONS|PATH)$|BASH_ENV$|ENV$|PERL5OPT$|RUBYOPT$)/i;
-const VITEST_BOOL_FLAG_RE =
-  /^(?:-u|--(?:no-[A-Za-z0-9.-]+|run|includeTaskLocation|globals|dom|isolate|fileParallelism|expandSnapshotDiff|disableConsoleIntercept|printConsoleTrace|hideSkippedTests|logHeapUsage|update|allowOnly|clearScreen|color))$/;
 const MAX_CAPTURE_BYTES = 512 * 1024;
 
 const isCancelSignal = (v: RunOracleOptions | CancelSignal | undefined): v is CancelSignal =>
@@ -340,12 +338,25 @@ async function runBuildBeforeTestPhase(
   return { ok: true, buildVerified: false, nextDigest: beforeDigest };
 }
 
+const isIdlessSummaryReceipt = (
+  reportFormat: ReportFormat,
+  c: MachineReportCounts,
+  executedTestCount: number | null,
+  proc: SpawnGroupResult,
+): boolean =>
+  ID_BEARING_FORMATS.has(reportFormat) &&
+  c.passed + c.failed > 0 &&
+  executedTestCount === 0 &&
+  (proc.exitCode === 0 || c.passed > 0);
+
 function finalizeOracleReceipt(
   proc: SpawnGroupResult,
   parsed: MachineReportCounts | null,
   cov: CoverageSummary,
   timeoutMs: number,
   mk: ReceiptMaker,
+  reportFormat: ReportFormat,
+  executedTestCount: number | null,
 ): OracleExecutionReceipt {
   const c: MachineReportCounts = parsed ?? { passed: 0, failed: 0, skipped: 0 };
   if (proc.timedOut || proc.aborted) {
@@ -364,6 +375,17 @@ function finalizeOracleReceipt(
   }
   if (c.skipped > 0) {
     return mk(false, `${c.skipped} skipped test(s) forbidden`, proc.exitCode, c, cov, 'ORACLE_FAILED', 'DETERMINISTIC_CODE_DEFECT');
+  }
+  if (isIdlessSummaryReceipt(reportFormat, c, executedTestCount, proc)) {
+    return mk(
+      false,
+      `Oracle reported ${c.passed + c.failed} test(s) without executed case IDs (${reportFormat})`,
+      proc.exitCode,
+      c,
+      cov,
+      'ORACLE_NOT_EXECUTED',
+      'DETERMINISTIC_CODE_DEFECT',
+    );
   }
   if (proc.exitCode !== 0 || c.failed > 0) {
     return mk(
@@ -464,8 +486,10 @@ async function executeAugmentedOracle(params: {
     });
     const vitestLines = framework === 'vitest' ? extractVitestLineFilters(aug.argv, runCwd) : undefined;
     const rawReport =
-      aug.reportFile && isFile(aug.reportFile)
-        ? readFileSync(aug.reportFile, 'utf8')
+      aug.reportFile !== null
+        ? isFile(aug.reportFile)
+          ? readFileSync(aug.reportFile, 'utf8')
+          : ''
         : aug.reportFormat === 'unittest-text'
           ? proc.stderr
           : proc.stdout;
@@ -473,7 +497,7 @@ async function executeAugmentedOracle(params: {
     const failedTestIds = extractFailedTestIds(aug.reportFormat, rawReport);
     // R8: executed-case identifiers from the report (where it names cases) feed the submit-time receipt reconciliation.
     const executedTestCount = extractExecutedTestCount(aug.reportFormat, rawReport);
-    const receipt = finalizeOracleReceipt(proc, parsed, cov, timeoutMs, mk);
+    const receipt = finalizeOracleReceipt(proc, parsed, cov, timeoutMs, mk, aug.reportFormat, executedTestCount);
     const extras = { ...(failedTestIds === undefined ? {} : { failedTestIds }), ...(executedTestCount === null ? {} : { executedTestCount }) };
     return Object.keys(extras).length === 0 ? receipt : { ...receipt, ...extras };
   } finally {
@@ -580,4 +604,128 @@ export async function runFlakyProbes(input: FlakyProbeInput): Promise<FlakyProbe
     passedOnProbe: null,
     receipts,
   };
+}
+
+interface V8Range {
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly count: number;
+}
+
+export function parseLcovCoverage(lcovText: string, repoRoot: string): CoverageSummary {
+  const absRoot = safeReal(repoRoot);
+  const covered = new Set<string>();
+  let cur: string | null = null;
+  let rF = 0;
+  let rH = 0;
+  let sawDa = false;
+  let tF = 0;
+  let tH = 0;
+  const flush = (): void => {
+    if (cur && !cur.startsWith('node_modules/') && !cur.startsWith('..')) {
+      tF += rF;
+      tH += rH;
+      if (rH > 0) covered.add(cur);
+    }
+    cur = null;
+    rF = 0;
+    rH = 0;
+    sawDa = false;
+  };
+  for (const raw of lcovText.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('SF:')) {
+      flush();
+      const sf = line.slice(3).trim();
+      const abs = safeReal(isAbsolute(sf) ? sf : resolve(absRoot, sf));
+      cur = isInsideRoot(abs, absRoot) ? normPath(relative(absRoot, abs)) : null;
+    } else if (line.startsWith('DA:') && cur) {
+      sawDa = true;
+      rF += 1;
+      if (Number(line.slice(3).split(',')[1] ?? 0) > 0) rH += 1;
+    } else if (line.startsWith('LF:') && !sawDa && cur) {
+      rF = Number(line.slice(3));
+    } else if (line.startsWith('LH:') && !sawDa && cur) {
+      rH = Number(line.slice(3));
+    } else if (line === 'end_of_record') {
+      flush();
+    }
+  }
+  flush();
+  return { coveredPaths: [...covered].sort(), lineRate: tF > 0 ? tH / tF : null };
+}
+
+function isValidV8Range(r: unknown): r is V8Range {
+  if (!r || typeof r !== 'object') return false;
+  const obj = r as { startOffset?: unknown; endOffset?: unknown; count?: unknown };
+  return (
+    typeof obj.startOffset === 'number' &&
+    typeof obj.endOffset === 'number' &&
+    typeof obj.count === 'number' &&
+    obj.endOffset > obj.startOffset
+  );
+}
+
+function scoreV8Script(sc: unknown, absRoot: string): { readonly rel: string; readonly total: number; readonly hit: number } | null {
+  if (!sc || typeof sc !== 'object') return null;
+  const { url, functions } = sc as { url?: unknown; functions?: unknown };
+  if (typeof url !== 'string' || !url.startsWith('file://') || !Array.isArray(functions)) return null;
+  let fp: string;
+  try {
+    fp = safeReal(fileURLToPath(url));
+  } catch {
+    return null;
+  }
+  const rel = isInsideRoot(fp, absRoot) ? normPath(relative(absRoot, fp)) : '';
+  if (!rel || rel.startsWith('node_modules/') || rel.startsWith('.git/')) return null;
+  const ranges = functions
+    .flatMap((fn) => (fn && typeof fn === 'object' && Array.isArray((fn as { ranges?: unknown }).ranges) ? (fn as { ranges: unknown[] }).ranges : []))
+    .filter(isValidV8Range);
+  if (ranges.length === 0) return null;
+  const pts = [...new Set(ranges.flatMap((r) => [r.startOffset, r.endOffset]))].sort((a, b) => a - b);
+  let total = 0;
+  let hit = 0;
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const a = pts[i]!;
+    const b = pts[i + 1]!;
+    let bestLen = Infinity;
+    let bestCnt = 0;
+    for (const r of ranges) {
+      if (r.startOffset <= a && r.endOffset >= b && r.endOffset - r.startOffset < bestLen) {
+        bestLen = r.endOffset - r.startOffset;
+        bestCnt = r.count;
+      }
+    }
+    if (bestLen < Infinity) {
+      total += b - a;
+      if (bestCnt > 0) hit += b - a;
+    }
+  }
+  return { rel, total, hit };
+}
+
+/** 解析 NODE_V8_COVERAGE 目录 JSON，提取真实覆盖源码路径与区间覆盖率。 */
+export function collectV8Coverage(v8Dir: string, repoRoot: string): CoverageSummary {
+  if (!existsSync(v8Dir)) return { coveredPaths: [], lineRate: null };
+  const absRoot = safeReal(repoRoot);
+  const covered = new Set<string>();
+  let totalBytes = 0;
+  let coveredBytes = 0;
+  for (const name of readdirSync(v8Dir).filter((n) => n.endsWith('.json'))) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(join(v8Dir, name), 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as { result?: unknown }).result)) continue;
+    for (const sc of (parsed as { result: unknown[] }).result) {
+      const stats = scoreV8Script(sc, absRoot);
+      if (!stats) continue;
+      totalBytes += stats.total;
+      coveredBytes += stats.hit;
+      if (stats.hit > 0) covered.add(stats.rel);
+    }
+  }
+  return { coveredPaths: [...covered].sort(), lineRate: totalBytes > 0 ? coveredBytes / totalBytes : null };
 }

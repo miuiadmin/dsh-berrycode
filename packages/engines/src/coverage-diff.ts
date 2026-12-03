@@ -11,7 +11,7 @@ const TEST_FILE_RE =
   /(?:^|\/)(?:__tests__|tests)\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|rs|py)$/i;
 const DOC_OR_TYPE_FILE_RE = /\.(?:md|mdx|json|ya?ml|toml|txt|ini|csv|d\.ts)$/i;
 const NON_EXEC_LINE_RE =
-  /^\s*(?:$|\/\/|\/\*|\*|\*\/|#|import\b|export\s+type\b|export\s+(?:interface|type)\b|interface\b|type\s+[A-Za-z_$][\w$]*\s*(?:<[^>]*>)?\s*=|[{}()[\];,]+\s*$)/;
+  /^\s*(?:$|\/\/|\/\*|\*|\*\/|#|import(?!\s*[.(])\b|(?:(?:export|declare)\s+)*(?:interface|type)\b|[{}()[\];,]+\s*$)/;
 
 function safeReal(target: string): string {
   try {
@@ -21,9 +21,7 @@ function safeReal(target: string): string {
   }
 }
 
-function normPath(raw: string): string {
-  return raw.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
-}
+const normPath = (raw: string): string => raw.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
 
 function isInsideRoot(absPath: string, absRoot: string): boolean {
   const rel = relative(absRoot, absPath);
@@ -44,9 +42,8 @@ export function resolveCrossLangBuildArgv(repoRoot: string): readonly string[] |
     try {
       const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, string> };
       if (parsed.scripts?.build) {
-        if (existsSync(join(repoRoot, 'pnpm-lock.yaml'))) return ['pnpm', 'run', 'build'];
-        if (existsSync(join(repoRoot, 'yarn.lock'))) return ['yarn', 'run', 'build'];
-        return ['npm', 'run', 'build'];
+        const pm = existsSync(join(repoRoot, 'pnpm-lock.yaml')) ? 'pnpm' : existsSync(join(repoRoot, 'yarn.lock')) ? 'yarn' : 'npm';
+        return [pm, 'run', 'build'];
       }
     } catch {
       // fall through to non-JS markers
@@ -70,10 +67,18 @@ export function isFreshLcovFile(lcovPath: string, oracleStartMs: number, reportD
   }
 }
 
+const finalizeCoverageAcc = (acc: CoverageAcc): Record<string, FileCoverageEntry> =>
+  Object.fromEntries(
+    [...acc].map(([path, sets]) => [
+      path,
+      { coveredLines: [...sets.covered].sort((a, b) => a - b), executableLines: [...sets.executable].sort((a, b) => a - b) },
+    ]),
+  );
+
 /** Extract per-file covered/executable line numbers from LCOV `DA:` records. */
 export function parseLcovFileCoverage(lcovText: string, repoRoot: string): Record<string, FileCoverageEntry> {
   const absRoot = safeReal(repoRoot);
-  const out: Record<string, { covered: Set<number>; executable: Set<number> }> = {};
+  const acc: CoverageAcc = new Map();
   let current: string | null = null;
 
   for (const raw of lcovText.split(/\r?\n/)) {
@@ -83,30 +88,22 @@ export function parseLcovFileCoverage(lcovText: string, repoRoot: string): Recor
       const abs = safeReal(isAbsolute(sf) ? sf : resolve(absRoot, sf));
       const rel = isInsideRoot(abs, absRoot) ? normPath(relative(absRoot, abs)) : null;
       current = rel && !rel.startsWith('node_modules/') && !rel.startsWith('.git/') ? rel : null;
-      if (current && !out[current]) {
-        out[current] = { covered: new Set<number>(), executable: new Set<number>() };
-      }
+      if (current) touchSlot(acc, current);
     } else if (line.startsWith('DA:') && current) {
       const [lineNumRaw, hitsRaw] = line.slice(3).split(',');
       const lineNum = Number(lineNumRaw);
       const hits = Number(hitsRaw ?? 0);
       if (Number.isSafeInteger(lineNum) && lineNum > 0) {
-        out[current]!.executable.add(lineNum);
-        if (hits > 0) out[current]!.covered.add(lineNum);
+        const slot = touchSlot(acc, current);
+        slot.executable.add(lineNum);
+        if (hits > 0) slot.covered.add(lineNum);
       }
     } else if (line === 'end_of_record') {
       current = null;
     }
   }
 
-  const result: Record<string, FileCoverageEntry> = {};
-  for (const [path, sets] of Object.entries(out)) {
-    result[path] = {
-      coveredLines: [...sets.covered].sort((a, b) => a - b),
-      executableLines: [...sets.executable].sort((a, b) => a - b),
-    };
-  }
-  return result;
+  return finalizeCoverageAcc(acc);
 }
 
 function buildLineStarts(source: string): number[] {
@@ -156,18 +153,11 @@ interface ParsedSourceMap {
 
 function loadRawSourceMap(jsFilePath: string, jsText: string): string | null {
   const inline = /\/\/# sourceMappingURL=data:application\/json(?:;charset=[^;]+)?;base64,([A-Za-z0-9+/=]+)/.exec(jsText);
-  if (inline) {
-    try {
-      return Buffer.from(inline[1]!, 'base64').toString('utf8');
-    } catch {
-      return null;
-    }
-  }
-  const urlMatch = /\/\/# sourceMappingURL=([^\s]+)/.exec(jsText);
+  const urlMatch = !inline ? /\/\/# sourceMappingURL=([^\s]+)/.exec(jsText) : null;
   const mapPath = urlMatch ? resolve(dirname(jsFilePath), urlMatch[1]!) : `${jsFilePath}.map`;
-  if (!existsSync(mapPath)) return null;
   try {
-    return readFileSync(mapPath, 'utf8');
+    if (inline) return Buffer.from(inline[1]!, 'base64').toString('utf8');
+    return existsSync(mapPath) ? readFileSync(mapPath, 'utf8') : null;
   } catch {
     return null;
   }
@@ -255,21 +245,19 @@ function recordMappedLine(
   sm: ParsedSourceMap | null,
 ): void {
   const mapped = sm?.lineMap.get(line);
+  let target = rel;
+  let ln = line;
   if (sm && mapped && sm.sources[mapped.srcIdx]) {
     const origAbs = safeReal(sm.sources[mapped.srcIdx]!);
-    if (isInsideRoot(origAbs, absRoot)) {
-      const origRel = normPath(relative(absRoot, origAbs));
-      if (origRel && !origRel.startsWith('node_modules/')) {
-        const slot = touchSlot(acc, origRel);
-        slot.executable.add(mapped.line);
-        if (hit) slot.covered.add(mapped.line);
-        return;
-      }
+    const origRel = isInsideRoot(origAbs, absRoot) ? normPath(relative(absRoot, origAbs)) : '';
+    if (origRel && !origRel.startsWith('node_modules/')) {
+      target = origRel;
+      ln = mapped.line;
     }
   }
-  const slot = touchSlot(acc, rel);
-  slot.executable.add(line);
-  if (hit) slot.covered.add(line);
+  const slot = touchSlot(acc, target);
+  slot.executable.add(ln);
+  if (hit) slot.covered.add(ln);
 }
 
 /** Collect per-file line-level coverage from NODE_V8_COVERAGE JSON with optional `.js.map` SourceMap resolution. */
@@ -304,14 +292,7 @@ export function collectV8FileCoverage(v8Dir: string, repoRoot: string): Record<s
     }
   }
 
-  const out: Record<string, FileCoverageEntry> = {};
-  for (const [rel, sets] of acc) {
-    out[rel] = {
-      coveredLines: [...sets.covered].sort((a, b) => a - b),
-      executableLines: [...sets.executable].sort((a, b) => a - b),
-    };
-  }
-  return out;
+  return finalizeCoverageAcc(acc);
 }
 
 export function collectOracleCoverageSummary(input: {
@@ -348,12 +329,55 @@ export function collectOracleCoverageSummary(input: {
   };
 }
 
+function findBalancedStr(s: string, openIdx: number): number {
+  let d = 0;
+  for (let i = openIdx; i < s.length; i += 1) {
+    if (s[i] === '{') d += 1;
+    else if (s[i] === '}' && --d === 0) return i;
+  }
+  return -1;
+}
+
+const TYPE_LIT_PREFIX_RE =
+  /(?:(?::|(?<![.\w$])(?:as|satisfies)|[<|&]|<[^;>{}]*,|\binterface\s+[A-Za-z_$][\w$]*(?:\s*<[^>{}]*>)?(?:\s+extends\s+[^{;]+)?|(?:^|[;{}])\s*(?:(?:export|declare)\s+)*type\s+[A-Za-z_$][\w$]*(?:\s*<[^>{}]*>)?\s*=)\s*)$/;
+const CASE_LABEL_PREFIX_RE = /(?:\bdefault|\bcase\b[^:;]*):\s*$/;
+const NON_TYPE_BODY_RE = /(?<![=!<>])=(?![=>])|\b(?:return|throw|const|let|var|if|for|while|switch|try|await)\b|\)\s*\{|=>\s*\{/;
+
+function blankInlineTypeLiterals(s: string): string {
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === '{' && TYPE_LIT_PREFIX_RE.test(out) && !CASE_LABEL_PREFIX_RE.test(out)) {
+      const end = findBalancedStr(s, i);
+      const close = end < 0 ? s.length : end + 1;
+      if (!NON_TYPE_BODY_RE.test(s.slice(i + 1, end < 0 ? s.length : end))) {
+        out += ' T ';
+        i = close - 1;
+        continue;
+      }
+    }
+    out += s[i]!;
+  }
+  return out;
+}
+
 function countAddedLineStmts(code: string): number {
   if (/^\s*#/.test(code)) return 0;
   const mask = buildCodeMask(code);
-  let masked = '';
-  for (let i = 0; i < code.length; i += 1) masked += mask[i] ? code[i]! : ' ';
-  return masked.split(';').filter((s) => !NON_EXEC_LINE_RE.test(s)).length;
+  const masked = [...code].map((c, i) => (mask[i] ? c : ' ')).join('');
+  const noFor = masked.replace(/\bfor\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)/g, (m) => m.replace(/;/g, ' '));
+  return blankInlineTypeLiterals(noFor).split(';').filter((s) => !NON_EXEC_LINE_RE.test(s)).length;
+}
+
+const TYPE_BLOCK_OPEN_RE = /^\s*(?:export\s+)?(?:declare\s+)?(?:interface\b|type\s+[A-Za-z_$][\w$]*\s*(?:<[^>]*>)?\s*=)/;
+
+function braceDelta(code: string): number {
+  return (code.match(/\{/g)?.length ?? 0) - (code.match(/\}/g)?.length ?? 0);
+}
+
+function parseDiffTargetPath(line: string, scopedProdPaths: ReadonlySet<string>): string | null {
+  const raw = line.slice(4).trim();
+  const clean = raw === '/dev/null' ? '' : normPath(raw.replace(/^"+|"+$/g, '').replace(/^b\//, ''));
+  return clean && scopedProdPaths.has(clean) ? clean : null;
 }
 
 /**
@@ -363,27 +387,22 @@ function countAddedLineStmts(code: string): number {
  */
 export function countAddedExecutableLines(diffText: string, scopedProdPaths: ReadonlySet<string>): number {
   let currentPath: string | null = null;
-  const addedByFile = new Map<string, number>();
+  let typeDepth = 0;
+  let total = 0;
   for (const line of diffText.split(/\r?\n/)) {
     if (line.startsWith('+++ ')) {
-      const raw = line.slice(4).trim();
-      const clean = raw === '/dev/null' ? '' : normPath(raw.replace(/^"+|"+$/g, '').replace(/^b\//, ''));
-      currentPath = clean && scopedProdPaths.has(clean) ? clean : null;
+      currentPath = parseDiffTargetPath(line, scopedProdPaths);
+      typeDepth = 0;
       continue;
     }
     if (!currentPath || !line.startsWith('+')) continue;
-    const stmts = countAddedLineStmts(line.slice(1));
-    if (stmts > 0) addedByFile.set(currentPath, (addedByFile.get(currentPath) ?? 0) + stmts);
+    const code = line.slice(1);
+    const inType = typeDepth > 0 || TYPE_BLOCK_OPEN_RE.test(code);
+    if (inType) typeDepth = Math.max(0, typeDepth + braceDelta(code));
+    if (inType) continue;
+    total += countAddedLineStmts(code);
   }
-  let total = 0;
-  for (const n of addedByFile.values()) total += n;
   return total;
-}
-
-const TYPE_BLOCK_OPEN_RE = /^\s*(?:export\s+)?(?:declare\s+)?(?:interface\b|type\s+[A-Za-z_$][\w$]*\s*(?:<[^>]*>)?\s*=)/;
-
-function braceDelta(code: string): number {
-  return (code.match(/\{/g)?.length ?? 0) - (code.match(/\}/g)?.length ?? 0);
 }
 
 /**
@@ -396,9 +415,7 @@ export function countNetExecutableLinesTypeAware(diffText: string, scopedProdPat
   const depth = { '+': 0, '-': 0 };
   for (const line of diffText.split(/\r?\n/)) {
     if (line.startsWith('+++ ')) {
-      const raw = line.slice(4).trim();
-      const clean = raw === '/dev/null' ? '' : normPath(raw.replace(/^"+|"+$/g, '').replace(/^b\//, ''));
-      currentPath = clean && scopedProdPaths.has(clean) ? clean : null;
+      currentPath = parseDiffTargetPath(line, scopedProdPaths);
       depth['+'] = 0;
       depth['-'] = 0;
       continue;
@@ -470,20 +487,29 @@ const EXCLUDED_COMPILED_RE = /(?:^|\/)(?:__tests__|tests|fixtures)\/|\.(?:test|s
 const OUT_DIR_RE = /(^|\/)(?:dist|lib|build|out)\//;
 const stripExt = (p: string): string => p.replace(/\.[^.]+$/, '');
 
-function isCompiledCounterpart(candidate: string, fileStem: string): boolean {
+function isCompiledCounterpart(
+  candidate: string,
+  fileStem: string,
+  changedProdSet: ReadonlySet<string>,
+): boolean {
   if (!COMPILED_JS_RE.test(candidate) || EXCLUDED_COMPILED_RE.test(candidate)) return false;
   const cStem = stripExt(candidate);
-  if (cStem === fileStem) return true;
+  if (cStem === fileStem) return !changedProdSet.has(candidate) || OUT_DIR_RE.test(candidate);
   if (cStem.replace(OUT_DIR_RE, '$1') === fileStem) return true;
   return cStem.replace(OUT_DIR_RE, '$1src/') === fileStem;
 }
 
 /** True when a TS source has no coverage of its own but a matching-path compiled JS file was covered (unmapped V8 output). */
-function isSourceMapMiss(file: string, unionByFile: CoverageAcc, coveredPathSet: ReadonlySet<string>): boolean {
+function isSourceMapMiss(
+  file: string,
+  unionByFile: CoverageAcc,
+  coveredPathSet: ReadonlySet<string>,
+  changedProdSet: ReadonlySet<string>,
+): boolean {
   if (!TS_SOURCE_RE.test(file)) return false;
   const fileStem = stripExt(file);
-  const candidates = [...unionByFile.keys(), ...coveredPathSet];
-  return candidates.some((c) => isCompiledCounterpart(c, fileStem));
+  const covered = [...coveredPathSet, ...[...unionByFile].filter(([, s]) => s.covered.size > 0).map(([f]) => f)];
+  return covered.some((c) => isCompiledCounterpart(c, fileStem, changedProdSet));
 }
 
 interface FileCoverageCheck {
@@ -498,9 +524,8 @@ function checkFileCoverageFailures(
   coveredPathSet: ReadonlySet<string>,
   minDiffCoverage: number,
 ): FileCoverageCheck {
-  const activeFamilies = new Set<string>();
-  for (const f of coveredPathSet) activeFamilies.add(fileLangFamily(f));
-  for (const f of unionByFile.keys()) activeFamilies.add(fileLangFamily(f));
+  const activeFamilies = new Set([...coveredPathSet, ...unionByFile.keys()].map(fileLangFamily));
+  const changedProdSet = new Set(prodFiles);
   const failures: string[] = [];
   const mapMisses: string[] = [];
   for (const file of prodFiles) {
@@ -509,7 +534,7 @@ function checkFileCoverageFailures(
     if (newProdPaths.has(file)) {
       if (!slot || slot.executable.size === 0) {
         if (coveredPathSet.has(file)) continue;
-        if (isSourceMapMiss(file, unionByFile, coveredPathSet)) mapMisses.push(file);
+        if (isSourceMapMiss(file, unionByFile, coveredPathSet, changedProdSet)) mapMisses.push(file);
         else failures.push(`${file}: 0.0% < ${(minDiffCoverage * 100).toFixed(0)}% (new prod file unexecuted)`);
         continue;
       }
@@ -518,7 +543,11 @@ function checkFileCoverageFailures(
         failures.push(`${file}: ${(rate * 100).toFixed(1)}% < ${(minDiffCoverage * 100).toFixed(0)}%`);
       }
     } else if (!coveredPathSet.has(file) && (!slot || slot.covered.size === 0)) {
-      failures.push(`${file}: 0 executed lines on modified prod file`);
+      if ((!slot || slot.executable.size === 0) && isSourceMapMiss(file, unionByFile, coveredPathSet, changedProdSet)) {
+        mapMisses.push(file);
+      } else {
+        failures.push(`${file}: 0 executed lines on modified prod file`);
+      }
     }
   }
   return { failures, mapMisses };
@@ -613,19 +642,8 @@ function buildCodeMask(source: string): Uint8Array {
       while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
       i = Math.min(source.length, i + 2);
     } else if (ch === '"' || ch === "'" || ch === '`') {
-      const q = ch;
-      i += 1;
-      while (i < source.length) {
-        if (source[i] === '\\') {
-          i += 2;
-          continue;
-        }
-        if (source[i] === q) {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
+      const end = skipQuoted(source, i);
+      i = end < 0 ? source.length : end;
     } else {
       mask[i] = 1;
       i += 1;
@@ -681,6 +699,38 @@ function skipEachSuffix(src: ScanSrc, idx: number): number {
   return end < 0 ? -1 : end + 1;
 }
 
+const TYPE_DELIM: Readonly<Record<string, readonly [number, number]>> = {
+  '(': [0, 1],
+  ')': [0, -1],
+  '[': [1, 1],
+  ']': [1, -1],
+  '<': [2, 1],
+};
+
+function skipReturnType(src: ScanSrc, idx: number, isFn: boolean): number {
+  let i = skipWs(src.text, idx);
+  if (src.text[i] !== ':') return i;
+  const depths = [0, 0, 0];
+  for (i += 1; i < src.text.length; i += 1) {
+    if (src.mask[i] !== 1) continue;
+    const ch = src.text[i]!;
+    const flat = depths[0] === 0 && depths[1] === 0 && depths[2] === 0;
+    if (flat && !isFn && src.text.startsWith('=>', i)) return i;
+    if (flat && ch === '{') {
+      const end = findCodeBalancedEnd(src, i, '{', '}');
+      if (end < 0) return -1;
+      if (isFn && !/[{|&\[]/.test(src.text[skipWs(src.text, end + 1)] ?? '')) return i;
+      i = end;
+      continue;
+    }
+    if (flat && /[),;]/.test(ch)) return -1;
+    const d = TYPE_DELIM[ch];
+    if (d) depths[d[0]!] = Math.max(0, depths[d[0]!]! + d[1]!);
+    else if (ch === '>' && src.text[i - 1] !== '=') depths[2] = Math.max(0, depths[2]! - 1);
+  }
+  return -1;
+}
+
 /** Skips the callback parameter list (`function (..)`, `(..) =>`, `x =>`); returns index of the body start or -1. */
 function skipCallbackParams(src: ScanSrc, idx: number): number {
   let i = skipWs(src.text, idx);
@@ -696,7 +746,8 @@ function skipCallbackParams(src: ScanSrc, idx: number): number {
     if (!ident || isFn) return -1;
     i += ident[0].length;
   }
-  i = skipWs(src.text, i);
+  i = skipReturnType(src, i, isFn);
+  if (i < 0) return -1;
   if (isFn) return src.text[i] === '{' ? i : -1;
   if (!src.text.startsWith('=>', i)) return -1;
   return skipWs(src.text, i + 2);
@@ -705,7 +756,11 @@ function skipCallbackParams(src: ScanSrc, idx: number): number {
 interface ParsedTestBlock {
   readonly name: string;
   readonly body: string;
+  readonly maskedBody: string;
 }
+
+const maskBody = (src: ScanSrc, start: number, end: number): string =>
+  [...src.text.slice(start, end)].map((c, k) => (src.mask[start + k] === 1 ? c : ' ')).join('');
 
 /** Parses `it|test[.each(...)](name, callback)` starting right after the `it`/`test` identifier. */
 function parseTestCall(src: ScanSrc, afterHead: number): ParsedTestBlock | null {
@@ -723,9 +778,13 @@ function parseTestCall(src: ScanSrc, afterHead: number): ParsedTestBlock | null 
   const bodyStart = skipCallbackParams(src, comma + 1);
   if (bodyStart < 0 || bodyStart >= callEnd) return null;
   const name = src.text.slice(nameStart + 1, nameEnd - 1);
-  if (src.text[bodyStart] !== '{') return { name, body: src.text.slice(bodyStart, callEnd) };
+  if (src.text[bodyStart] !== '{') {
+    return { name, body: src.text.slice(bodyStart, callEnd), maskedBody: maskBody(src, bodyStart, callEnd) };
+  }
   const blockEnd = findCodeBalancedEnd(src, bodyStart, '{', '}');
-  return blockEnd < 0 ? null : { name, body: src.text.slice(bodyStart + 1, blockEnd) };
+  return blockEnd < 0
+    ? null
+    : { name, body: src.text.slice(bodyStart + 1, blockEnd), maskedBody: maskBody(src, bodyStart + 1, blockEnd) };
 }
 
 /**
@@ -743,8 +802,8 @@ export function findEmptyTestBodiesInSource(sourceText: string, filePath: string
     if (src.mask[matchStart] !== 1 || /[.\w$]/.test(sourceText[matchStart - 1] ?? '')) continue;
     const parsed = parseTestCall(src, matchStart + match[0].length);
     if (!parsed || SMOKE_ALLOW_RE.test(parsed.body)) continue;
-    const stripped = parsed.body.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/[;\s]/g, '');
-    if (stripped.length === 0 || !ASSERTION_OR_HELPER_RE.test(parsed.body)) {
+    const stripped = parsed.maskedBody.replace(/[;\s]/g, '');
+    if (stripped.length === 0 || !ASSERTION_OR_HELPER_RE.test(parsed.maskedBody)) {
       findings.push({ line: offsetToLine(lineStarts, matchStart), name: parsed.name || 'unnamed' });
     }
   }

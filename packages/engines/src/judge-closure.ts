@@ -13,13 +13,23 @@ export interface ClosureVerifyResult {
   readonly detail?: string;
 }
 
+export const MAX_CLOSURE_FILES = 5_000;
+
 const ROOT_CONFIG_RE =
   /^(?:package\.json|tsconfig(?:\.[^.]+)?\.json|(?:vitest|jest)\.config\.[cm]?[jt]s|pytest\.ini|pyproject\.toml|go\.(?:mod|work)|Cargo\.toml|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|\.env(?:\..+)?)$/;
-const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'] as const;
-const JS_IMPORT_RE = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+const JS_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.d.ts', '.d.mts', '.d.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'] as const;
+const JS_STATIC_IMPORT_RE = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+const JS_CALL_IMPORT_RE = /(?:require|import)\s*\(\s*(?:['"]([^'"]+)['"]|`([^`]+)`)\s*(?:,|\))/g;
 const PY_REL_IMPORT_RE = /^\s*from\s+(\.+)([A-Za-z0-9_.]*)\s+import\s+([^\n#]+)/gm;
 const SETUP_FIELD_RE = /(?:setupFiles|setupFilesAfterEnv|globalSetup)\s*:\s*(\[[\s\S]*?\]|['"][^'"]+['"]|[^,\n}\]]+)/g;
 const SHADOW_FILE_RE = /(?:conftest\.py|\.[cm]?[jt]sx?$|\.py$|_test\.go$)/i;
+
+function stripJsonc(raw: string): string {
+  return raw
+    .replace(/^\uFEFF/, '')
+    .replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m) => (m[0] === '"' ? m : ' '))
+    .replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, (m) => (m[0] === '"' ? m : ''));
+}
 
 export const sha256File = (abs: string): string => createHash('sha256').update(readFileSync(abs)).digest('hex');
 
@@ -95,19 +105,40 @@ export function walkFiles(
   }
 }
 
-function resolveLocalModule(fromDir: string, spec: string): string | null {
-  if (!spec.startsWith('./') && !spec.startsWith('../') && spec !== '.' && spec !== '..') return null;
-  const base = resolve(fromDir, spec);
+function resolveModuleCandidate(base: string): string | null {
   const cands = [base];
   if (/\.[cm]?js$/.test(base)) {
     const s = base.replace(/\.[cm]?js$/, '');
-    cands.push(`${s}.ts`, `${s}.tsx`, `${s}.mts`, `${s}.cts`);
+    cands.push(`${s}.ts`, `${s}.tsx`, `${s}.mts`, `${s}.cts`, `${s}.d.ts`, `${s}.d.mts`, `${s}.d.cts`);
   }
   for (const ext of JS_EXTS) cands.push(`${base}${ext}`, join(base, `index${ext}`));
   return cands.find(isFile) ?? null;
 }
 
-function extractStaticDeps(absFile: string): string[] {
+function resolveLocalModule(fromDir: string, spec: string): string | null {
+  if (!spec.startsWith('./') && !spec.startsWith('../') && spec !== '.' && spec !== '..') return null;
+  return resolveModuleCandidate(resolve(fromDir, spec));
+}
+
+interface TsconfigResolution {
+  readonly baseUrlDir: string | null;
+  readonly pathsBaseDir: string;
+  readonly paths: Readonly<Record<string, readonly string[]>>;
+}
+
+function extractJsSpecifiers(text: string): string[] {
+  const specs: string[] = [];
+  for (const m of text.matchAll(JS_STATIC_IMPORT_RE)) {
+    if (m[1]) specs.push(m[1]);
+  }
+  for (const m of text.matchAll(JS_CALL_IMPORT_RE)) {
+    if (m[1]) specs.push(m[1]);
+    else if (m[2] && !m[2].includes('${')) specs.push(m[2]);
+  }
+  return specs;
+}
+
+function extractStaticDeps(absFile: string, resolveAlias?: (fromDir: string, spec: string) => string | null): string[] {
   const deps: string[] = [];
   const dir = dirname(absFile);
   const ext = extname(absFile).toLowerCase();
@@ -128,8 +159,8 @@ function extractStaticDeps(absFile: string): string[] {
       }
     }
   } else if (/\.[cm]?[jt]sx?$/.test(ext)) {
-    for (const m of text.matchAll(JS_IMPORT_RE)) {
-      const hit = resolveLocalModule(dir, m[1] ?? m[2] ?? '');
+    for (const spec of extractJsSpecifiers(text)) {
+      const hit = resolveLocalModule(dir, spec) ?? resolveAlias?.(dir, spec) ?? null;
       if (hit) deps.push(hit);
     }
   }
@@ -199,11 +230,7 @@ function followTsconfigExtends(
   if (seenTs.has(real) || !isInsideRoot(real, absRoot) || !isFile(real)) return;
   seenTs.add(real);
   try {
-    const cleanJson = readFileSync(real, 'utf8')
-      .replace(/^\uFEFF/, '')
-      .replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m) => (m[0] === '"' ? m : ''))
-      .replace(/,\s*([}\]])/g, '$1');
-    const j = JSON.parse(cleanJson) as { extends?: unknown };
+    const j = JSON.parse(stripJsonc(readFileSync(real, 'utf8'))) as { extends?: unknown };
     const exts =
       typeof j.extends === 'string'
         ? [j.extends]
@@ -275,6 +302,141 @@ function recordRunnerPackages(absRoot: string, record: (absPath: string, travers
   }
 }
 
+function resolveTsExtendsHit(
+  ext: string,
+  fromReal: string,
+  absRoot: string,
+  record: (absPath: string, traverse: boolean) => void,
+): string | undefined {
+  if (ext.startsWith('.')) return pickTsconfigCandidate(resolve(dirname(fromReal), ext), true, absRoot, record);
+  if (isAbsolute(ext)) return undefined;
+  for (let d = dirname(fromReal); d === absRoot || isInsideRoot(d, absRoot); d = dirname(d)) {
+    const hit = resolvePackageTsconfig(d, ext, absRoot, record);
+    if (hit) return isInsideRoot(safeReal(hit), absRoot) ? hit : undefined;
+    if (d === absRoot || dirname(d) === d) break;
+  }
+  return undefined;
+}
+
+function buildTsconfigResolution(
+  cfgDir: string,
+  rawCo: unknown,
+  inherited: TsconfigResolution | null,
+): TsconfigResolution {
+  const co = rawCo && typeof rawCo === 'object' ? (rawCo as { baseUrl?: unknown; paths?: unknown }) : {};
+  const ownBase = typeof co.baseUrl === 'string' ? resolve(cfgDir, co.baseUrl) : null;
+  const baseUrlDir = ownBase ?? inherited?.baseUrlDir ?? null;
+  const ownPaths = parsePathsRecord(co.paths);
+  const pathsBaseDir = ownPaths ? (ownBase ?? cfgDir) : (inherited?.pathsBaseDir ?? baseUrlDir ?? cfgDir);
+  return { baseUrlDir, pathsBaseDir, paths: ownPaths ?? inherited?.paths ?? {} };
+}
+
+function loadTsconfigResolution(
+  absCfg: string,
+  rawRoot: string,
+  absRoot: string,
+  cfgCache: Map<string, TsconfigResolution | null>,
+  seenTs: Set<string>,
+  record: (absPath: string, traverse: boolean) => void,
+  depth = 0,
+): TsconfigResolution | null {
+  const logical = toLogical(absCfg, rawRoot, absRoot);
+  const real = safeReal(logical);
+  if (isSym(logical) && !isInsideRoot(real, absRoot)) {
+    record(logical, false);
+    return null;
+  }
+  if (depth > 10 || !isInsideRoot(real, absRoot) || !isFile(real)) return null;
+  if (cfgCache.has(real)) return cfgCache.get(real)!;
+  cfgCache.set(real, null);
+  record(logical, false);
+  followTsconfigExtends(logical, rawRoot, absRoot, seenTs, record);
+  try {
+    const j = JSON.parse(stripJsonc(readFileSync(real, 'utf8'))) as { extends?: unknown; compilerOptions?: unknown };
+    const exts = typeof j.extends === 'string' ? [j.extends] : Array.isArray(j.extends) ? j.extends.filter((x): x is string => typeof x === 'string') : [];
+    let inherited: TsconfigResolution | null = null;
+    for (const ext of exts) {
+      const hit = resolveTsExtendsHit(ext, real, absRoot, record);
+      if (hit) inherited = loadTsconfigResolution(hit, rawRoot, absRoot, cfgCache, seenTs, record, depth + 1) ?? inherited;
+    }
+    const out = buildTsconfigResolution(dirname(real), j.compilerOptions, inherited);
+    cfgCache.set(real, out);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function parsePathsRecord(raw: unknown): Readonly<Record<string, readonly string[]>> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const out: Record<string, readonly string[]> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (Array.isArray(v)) out[k] = v.filter((x): x is string => typeof x === 'string');
+  }
+  return out;
+}
+
+function findNearestTsconfig(fromDir: string, absRoot: string, dirCache: Map<string, string | null>): string | null {
+  const trail: string[] = [];
+  for (let cur = fromDir; cur === absRoot || isInsideRoot(cur, absRoot); cur = dirname(cur)) {
+    if (dirCache.has(cur)) {
+      const hit = dirCache.get(cur) ?? null;
+      for (const d of trail) dirCache.set(d, hit);
+      return hit;
+    }
+    trail.push(cur);
+    const cand = join(cur, 'tsconfig.json');
+    if (isFile(cand) || isSym(cand)) {
+      for (const d of trail) dirCache.set(d, cand);
+      return cand;
+    }
+    if (cur === absRoot || dirname(cur) === cur) break;
+  }
+  for (const d of trail) dirCache.set(d, null);
+  return null;
+}
+
+function matchTsconfigPattern(spec: string, paths: Readonly<Record<string, readonly string[]>>): { targets: readonly string[]; matched: string } {
+  let bestLen = -1;
+  let targets: readonly string[] = [];
+  let matched = '';
+  for (const [pat, list] of Object.entries(paths)) {
+    const star = pat.indexOf('*');
+    if (star < 0 && spec === pat && pat.length > bestLen) {
+      bestLen = pat.length;
+      targets = list;
+      matched = '';
+    } else if (star >= 0) {
+      const pre = pat.slice(0, star);
+      const suf = pat.slice(star + 1);
+      if (pre.length >= bestLen && spec.length >= pre.length + suf.length && spec.startsWith(pre) && spec.endsWith(suf)) {
+        bestLen = pre.length;
+        targets = list;
+        matched = spec.slice(pre.length, spec.length - suf.length);
+      }
+    }
+  }
+  return { targets, matched };
+}
+
+function resolveTsconfigSpecifier(spec: string, res: TsconfigResolution, rawRoot: string, absRoot: string): string | null {
+  if (!spec || spec.startsWith('.') || isAbsolute(spec)) return null;
+  const inside = (hit: string): boolean => {
+    const logical = toLogical(hit, rawRoot, absRoot);
+    return isInsideRoot(safeReal(logical), absRoot) || isInsideRoot(logical, absRoot);
+  };
+  const { targets, matched } = matchTsconfigPattern(spec, res.paths);
+  for (const t of targets) {
+    const hit = resolveModuleCandidate(resolve(res.pathsBaseDir, t.replace('*', matched)));
+    if (hit && inside(hit)) return hit;
+  }
+  if (res.baseUrlDir) {
+    const hit = resolveModuleCandidate(resolve(res.baseUrlDir, spec));
+    if (hit && inside(hit)) return hit;
+  }
+  return null;
+}
+
 /** 静态计算传递式测试底座闭包 SHA-256 哈希表（仓内相对路径 -> hex）。 */
 export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: readonly string[]): Record<string, string> {
   const rawRoot = resolve(repoRoot);
@@ -283,8 +445,12 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
   const queue: string[] = [];
   const visited = new Set<string>();
   const seenTs = new Set<string>();
+  const tsDirCache = new Map<string, string | null>();
+  const tsCfgCache = new Map<string, TsconfigResolution | null>();
+  let entryCount = 0;
 
   const record = (absPath: string, traverse: boolean): void => {
+    if (entryCount >= MAX_CLOSURE_FILES) return;
     const logicalAbs = toLogical(absPath, rawRoot, absRoot);
     const logicalInside = isInsideRoot(logicalAbs, absRoot);
     const real = safeReal(logicalAbs);
@@ -293,7 +459,9 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
         try {
           const st = lstatSync(logicalAbs);
           if (st.isSymbolicLink() || (!isInsideRoot(real, absRoot) && st.isFile())) {
-            hashes[normPath(relative(absRoot, logicalAbs))] = 'SYMLINK_ESCAPE';
+            const lRel = normPath(relative(absRoot, logicalAbs));
+            if (!(lRel in hashes)) entryCount += 1;
+            hashes[lRel] = 'SYMLINK_ESCAPE';
           }
         } catch {
           // ENOENT
@@ -303,15 +471,30 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
     }
     const sha = sha256File(real);
     const rel = normPath(relative(absRoot, real));
-    if (!(rel in hashes)) hashes[rel] = sha;
+    if (!(rel in hashes)) {
+      if (entryCount >= MAX_CLOSURE_FILES) return;
+      hashes[rel] = sha;
+      entryCount += 1;
+    }
     if (logicalInside) {
       const lRel = normPath(relative(absRoot, logicalAbs));
-      if (!(lRel in hashes)) hashes[lRel] = sha;
+      if (!(lRel in hashes) && entryCount < MAX_CLOSURE_FILES) {
+        hashes[lRel] = sha;
+        entryCount += 1;
+      }
     }
     if (traverse && !visited.has(real)) {
       visited.add(real);
       queue.push(real);
     }
+  };
+
+  const resolveAlias = (fromDir: string, spec: string): string | null => {
+    if (spec.startsWith('./') || spec.startsWith('../') || spec === '.' || spec === '..' || isAbsolute(spec)) return null;
+    const cfgPath = findNearestTsconfig(fromDir, absRoot, tsDirCache);
+    if (!cfgPath) return null;
+    const res = loadTsconfigResolution(cfgPath, rawRoot, absRoot, tsCfgCache, seenTs, record);
+    return res ? resolveTsconfigSpecifier(spec, res, rawRoot, absRoot) : null;
   };
 
   const scanDir = (dir: string): void => {
@@ -341,8 +524,8 @@ export function computeTestClosureHashes(repoRoot: string, lockedTestPaths: read
       if (cur === absRoot || dirname(cur) === cur) break;
     }
   }
-  while (queue.length > 0) {
-    for (const dep of extractStaticDeps(queue.shift() as string)) record(dep, true);
+  while (queue.length > 0 && entryCount < MAX_CLOSURE_FILES) {
+    for (const dep of extractStaticDeps(queue.shift() as string, resolveAlias)) record(dep, true);
   }
   return Object.fromEntries(Object.entries(hashes).sort(([a], [b]) => a.localeCompare(b)));
 }

@@ -135,11 +135,38 @@ const findEmptyWriteGlobTasks = (units: readonly WorkUnitRecord[]): readonly Wor
 const sameStrList = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && a.every((v, i) => v === b[i]);
 
+type IncomingMutationUnit = Pick<WorkUnitRecord, 'unitId'> &
+  Partial<Pick<WorkUnitRecord, 'isSketch' | 'reqIds' | 'sketchReqIds'>>;
+
+function findUnitMutationGap(
+  existingReqs: readonly RequirementRecord[],
+  existingUnits: readonly WorkUnitRecord[],
+  incomingUnits: readonly IncomingMutationUnit[],
+): string | null {
+  const inactiveReqIds = new Set(existingReqs.filter((r) => r.status !== 'active').map((r) => r.reqId));
+  const liveUnits = new Map(existingUnits.filter((u) => u.status !== 'retired').map((u) => [u.unitId, u]));
+  for (const u of incomingUnits) {
+    const prev = liveUnits.get(u.unitId);
+    if (!prev) continue;
+    if (prev.status === 'in_progress' || prev.status === 'verifying' || prev.status === 'done') {
+      return `lock_plan cannot overwrite ${prev.status} unit ${u.unitId} without /berry amend retiring it first`;
+    }
+    if (!u.isSketch) continue;
+    const prevReqs = [...new Set([...(prev.sketchReqIds ?? []), ...(prev.isSketch ? prev.reqIds : [])])];
+    const incomingSet = new Set(u.reqIds ?? []);
+    const dropped = prevReqs.filter((id) => !inactiveReqIds.has(id) && !incomingSet.has(id));
+    if (dropped.length > 0) {
+      return `lock_plan cannot drop sketch requirements of ${u.unitId} (${dropped.join(', ')}) without /berry amend`;
+    }
+  }
+  return null;
+}
+
 function findReqUnitMutationGap(
   existingReqs: readonly RequirementRecord[],
   existingUnits: readonly WorkUnitRecord[],
   incomingReqs: readonly Pick<RequirementRecord, 'reqId' | 'kind' | 'forbiddenGlobs'>[],
-  incomingUnits: readonly Pick<WorkUnitRecord, 'unitId'>[],
+  incomingUnits: readonly IncomingMutationUnit[],
 ): string | null {
   const activeReqs = new Map(existingReqs.filter((r) => r.status === 'active').map((r) => [r.reqId, r]));
   for (const r of incomingReqs) {
@@ -150,23 +177,16 @@ function findReqUnitMutationGap(
     const missing = (prev.forbiddenGlobs ?? []).filter((g) => !nextSet.has(g));
     if (missing.length > 0) return `lock_plan cannot shrink forbiddenGlobs of ${r.reqId} (${missing.join(', ')}) without /berry amend`;
   }
-  const liveUnits = new Map(existingUnits.filter((u) => u.status !== 'retired').map((u) => [u.unitId, u]));
-  for (const u of incomingUnits) {
-    const prev = liveUnits.get(u.unitId);
-    if (prev && (prev.status === 'done' || (prev.kind === 'slice' && !prev.isSketch && prev.status === 'verifying'))) {
-      return `lock_plan cannot overwrite completed unit ${u.unitId} without /berry amend retiring it first`;
-    }
-  }
-  return null;
+  return findUnitMutationGap(existingReqs, existingUnits, incomingUnits);
 }
 
-/** Rejects mutating active req kinds / forbiddenGlobs or overwriting done units / proven oracles without /berry amend. */
+/** Rejects mutating active req kinds/forbiddenGlobs, shrinking sketch reqs, or overwriting active/done units/proven oracles. */
 export function findLockPlanMutationGap(input: {
   readonly existingReqs: readonly RequirementRecord[];
   readonly existingUnits: readonly WorkUnitRecord[];
   readonly existingOracles: readonly (OracleRecord & { readonly lockedTestPaths?: readonly string[] })[];
   readonly incomingReqs: readonly Pick<RequirementRecord, 'reqId' | 'kind' | 'forbiddenGlobs'>[];
-  readonly incomingUnits: readonly Pick<WorkUnitRecord, 'unitId'>[];
+  readonly incomingUnits: readonly IncomingMutationUnit[];
   readonly incomingOracles: readonly { readonly oracleId: string; readonly argv: readonly string[]; readonly lockedTestPaths?: readonly string[] }[];
 }): string | null {
   const reqUnitGap = findReqUnitMutationGap(input.existingReqs, input.existingUnits, input.incomingReqs, input.incomingUnits);

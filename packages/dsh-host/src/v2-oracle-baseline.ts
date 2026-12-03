@@ -10,6 +10,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
+  isDocOrConfigGlob,
   normalizePosixPath,
   sha256Hex,
   type OracleExecutionReceipt,
@@ -144,13 +145,70 @@ export async function rerunDeferredWave0Oracles(input: {
 }
 
 /**
- * Failing test identifiers (name/file) as carried on the receipt when the runner provides them. The runner's `summary`
- * only carries exit + pass/fail counts, so two failures with equal counts but different failing cases are
- * indistinguishable without this list; attribution must not treat them as "the same baseline failure".
+ * Failing test identifiers (name/file) and optional failure excerpt fields carried on the receipt. The runner's
+ * `summary` alone only carries exit + pass/fail counts, so without `failedTestIds` and normalized error excerpt,
+ * equal counts with a different failing case or mutated error type would falsely match the baseline.
  */
 export interface ReceiptWithFailedTests {
   readonly failedTestIds?: readonly string[] | undefined;
+  readonly detail?: string | undefined;
+  readonly failureDetail?: string | undefined;
+  readonly failureDigest?: string | undefined;
 }
+
+const ISO_TS_RE = /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/g;
+const CLOCK_TIME_RE = /\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g;
+const DURATION_RE = /\b\d+(?:\.\d+)?\s*(?:ms|ns|us|µs|s)\b/gi;
+const FILE_URL_RE = /\bfile:\/\/[^\s)]+/gi;
+const PY_FILE_QUOTE_RE = /\bFile\s+"[^"]+"/g;
+const WIN_ABS_PATH_RE = /\b[A-Za-z]:\\[^\s:()'"`,;]+(?::\d+(?::\d+)?)?/g;
+const POSIX_ABS_PATH_RE = /(?:^|(?<=[\s(\["'=]))(?:\/[^\s:()'"`,;]+)+(?::\d+(?::\d+)?)?/g;
+const REL_SLASH_PATH_RE = /(?:^|(?<=[\s(\["'=]))(?:[\w.-]+\/)+[\w.-]+\.[A-Za-z][A-Za-z0-9]*(?::\d+(?::\d+)?)?/g;
+const FILE_LINE_RE = /\b[\w.-]+\.[A-Za-z][A-Za-z0-9]*:\d+(?::\d+)?\b/g;
+const LINE_NUM_RE = /\bline\s+\d+\b/gi;
+const HEX_ADDR_RE = /\b0x[0-9a-f]{4,}\b/gi;
+
+const STRICT_TEST_PATH_RE =
+  /(?:^|\/)(?:[^/]+\.(?:test|spec)\.[^/]+|test_[^/]+\.py|[^/]+_test\.(?:py|go|rs))$/i;
+const TEST_DIR_OR_INFRA_RE = new RegExp(
+  [
+    '(?:^|\\/)(?:node_modules|__tests__|tests?|spec|fixtures?|helpers?)(?:\\/|$)',
+    '|(?:^|\\/)(?:conftest\\.py|pytest\\.ini|setup\\.(?:py|cfg)|go\\.(?:mod|sum|work)|Cargo\\.(?:toml|lock)',
+    '|pyproject\\.toml|package(?:-lock)?\\.json|pnpm-lock\\.yaml|yarn\\.lock',
+    '|tsconfig(?:\\.[^/]+)?\\.json|(?:vitest|jest)\\.(?:config|setup)\\.[^/]+|setupTests\\.[^/]+)$',
+  ].join(''),
+  'i',
+);
+const PURE_DOC_PATH_RE = /(?:^|\/)(?:AGENTS\.md|CLAUDE\.md|README(?:\.[^/]+)?|LICENSE(?:\.[^/]+)?|[^/]+\.(?:md|mdx|txt|rst))$/i;
+
+function normalizeFailureExcerpt(raw: string): string {
+  return raw
+    .replace(ISO_TS_RE, '<ts>')
+    .replace(CLOCK_TIME_RE, '<time>')
+    .replace(DURATION_RE, '<dur>')
+    .replace(FILE_URL_RE, '<path>')
+    .replace(PY_FILE_QUOTE_RE, 'File <path>')
+    .replace(WIN_ABS_PATH_RE, '<path>')
+    .replace(POSIX_ABS_PATH_RE, '<path>')
+    .replace(REL_SLASH_PATH_RE, '<path>')
+    .replace(FILE_LINE_RE, '<path>')
+    .replace(LINE_NUM_RE, 'line <n>')
+    .replace(HEX_ADDR_RE, '<hex>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 512);
+}
+
+const isClosureProductionPath = (p: string, lockedSet: ReadonlySet<string>): boolean => {
+  const n = normalizePosixPath(p);
+  if (!n || lockedSet.has(n)) return false;
+  return !(STRICT_TEST_PATH_RE.test(n) || TEST_DIR_OR_INFRA_RE.test(n) || isDocOrConfigGlob(n));
+};
+
+const isNonProductionChangePath = (p: string): boolean => {
+  const n = normalizePosixPath(p);
+  return PURE_DOC_PATH_RE.test(n) || STRICT_TEST_PATH_RE.test(n);
+};
 
 /** Sorted, de-duplicated failing identifiers; empty when the runner did not report any. */
 function normalizeFailedTestIds(ids: readonly string[] | undefined): string[] {
@@ -158,9 +216,9 @@ function normalizeFailedTestIds(ids: readonly string[] | undefined): string[] {
 }
 
 /**
- * V2-R10 baseline failure signature. Same inputs as the passive red receipt (`runId:oracleId:exit:summary`) plus the
- * error code, under its own `baseline:` domain so the two hashes can never be confused. When the receipt carries
- * `failedTestIds`, the sorted list is hashed in too, so equal counts with different failing cases no longer collide.
+ * V2-R10 / V2-R11 baseline failure signature. Combines `runId:oracleId:errorCode:exitCode`, normalized summary and
+ * normalized failure excerpt (`failureDigest` / `failureDetail` / `detail`, stripped of volatile paths/lines/timestamps/
+ * durations), plus sorted `failedTestIds` when present, under the `baseline:` domain.
  */
 export function baselineFailureSignature(
   runId: string,
@@ -171,7 +229,11 @@ export function baselineFailureSignature(
   // Mirror the runner cap so the hashed input is bounded (MAX_FAILED_TEST_IDS = 200).
   const ids = normalizeFailedTestIds(r.failedTestIds).slice(0, 200);
   const idsPart = ids.length > 0 ? `:${ids.length}:${ids.join('|')}` : '';
-  return `baseline:${sha256Hex(`${runId}:${oracleId}:${code}:${r.exitCode ?? 'null'}:${r.summary}${idsPart}`)}`;
+  const normSummary = normalizeFailureExcerpt(r.summary);
+  const rawExcerpt = r.failureDigest ?? r.failureDetail ?? r.detail ?? '';
+  const normExcerpt = rawExcerpt ? normalizeFailureExcerpt(rawExcerpt) : '';
+  const excerptPart = normExcerpt ? `:${normExcerpt}` : '';
+  return `baseline:${sha256Hex(`${runId}:${oracleId}:${code}:${r.exitCode ?? 'null'}:${normSummary}${excerptPart}${idsPart}`)}`;
 }
 
 /** Pre-run WIP never counts as pre-existing here: only files in baseCommitSha make an oracle a regression oracle. */
@@ -227,7 +289,8 @@ export async function captureBaselineFailureSigs(input: {
     }
     const r = await runSilently(input.repoRoot, o, o.lockedClosureHashes ?? {}, input.config);
     const deterministic = (r.failureCategory ?? 'DETERMINISTIC_CODE_DEFECT') === 'DETERMINISTIC_CODE_DEFECT';
-    const red = !r.ok && (r.errorCode ?? 'ORACLE_FAILED') === 'ORACLE_FAILED' && deterministic;
+    const hasFailedIds = normalizeFailedTestIds(r.failedTestIds).length > 0;
+    const red = !r.ok && (r.errorCode ?? 'ORACLE_FAILED') === 'ORACLE_FAILED' && deterministic && hasFailedIds;
     out.push({ ...o, baselineFailureSig: red ? baselineFailureSignature(input.runId, o.oracleId, r) : null });
   }
   return out;
@@ -257,9 +320,14 @@ export function isBaselineAttributedFailure(input: {
   if (input.failCode !== 'ORACLE_FAILED' || input.failCat !== 'DETERMINISTIC_CODE_DEFECT') return false;
   if (!isExistingRegression(input.oracle.kind, input.unitWave, input.lockedTestPaths, input.baseFiles)) return false;
   if (input.changedPaths.length === 0) return false;
-  // "Identical failure" is only confident when the framework named the cases: a report that could name them but named
-  // none (malformed/unparseable) is treated as not identical rather than falling back to a count-only signature.
-  if (input.receipt.failedTestIds !== undefined && input.receipt.failedTestIds.length === 0) return false;
+  // Count-only attribution without case identifiers (e.g. unittest-text where failedTestIds === undefined, or empty
+  // reports) is unsound: a newly introduced regression with the same failure count would match the baseline signature.
+  if (normalizeFailedTestIds(input.receipt.failedTestIds).length === 0) return false;
+  const lockedSet = new Set(input.lockedTestPaths.map(normalizePosixPath));
+  const hasClosureProd = input.closurePaths.some((p) => isClosureProductionPath(p, lockedSet));
+  if (input.receipt.coveredPaths.length === 0 && !hasClosureProd) {
+    if (!input.changedPaths.every(isNonProductionChangePath)) return false;
+  }
   const surfaceList = [...input.lockedTestPaths, ...input.closurePaths, ...input.receipt.coveredPaths];
   const surface = new Set(surfaceList.map(normalizePosixPath));
   if (input.changedPaths.some((p) => surface.has(normalizePosixPath(p)))) return false;

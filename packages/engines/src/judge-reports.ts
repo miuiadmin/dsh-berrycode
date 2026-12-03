@@ -1,12 +1,9 @@
 /**
  * Oracle argv 白名单校验、机器报告参数注入/解析与统一覆盖率采集（Layer 1，零 DSH 依赖）。
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { basename, join } from 'node:path';
 import type { BerryErrorCode, FileCoverageEntry, OracleExecutionReceipt } from '@berrycode/core';
 import { realpathOf as safeReal, toPosixPath as normPath } from './git-workspace.js';
-import { isInsideRoot } from './judge-closure.js';
 
 export type TestFramework = 'vitest' | 'jest' | 'pytest' | 'unittest' | 'go' | 'cargo' | 'node-test';
 export type ReportFormat = 'vitest-json' | 'jest-json' | 'junit-xml' | 'unittest-text' | 'go-json' | 'cargo-json' | 'node-tap';
@@ -35,18 +32,12 @@ export interface CoverageSummary {
   readonly degradedReason?: string;
 }
 
-interface V8Range {
-  readonly startOffset: number;
-  readonly endOffset: number;
-  readonly count: number;
-}
-
 const SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh', 'cmd', 'powershell', 'pwsh', 'eval', 'source', '.']);
 const WRAPPER_BINS = new Set(['pnpm', 'npx', 'yarn', 'npm', 'bun', 'uv', 'poetry']);
 const PKG_WRAPPERS = new Set(['pnpm', 'yarn', 'npm', 'bun']);
 const BANNED_FLAGS_RE = /^--pass-?with-?no-?tests(?:=|$)/i;
 const NODE_BAD_RE =
-  /^-(?:[eprC](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader|experimental-(?:default-)?config-file|test-reporter|test-global-setup|env-file|conditions|run)(?:=|-|$))/;
+  /^-(?:[eprC](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader|experimental-(?:default-)?config-file|test-reporter|test-global-setup|test-isolation|env-file|conditions|run)(?:=|-|$))/;
 const VJ_BAD_RE =
   /^(?:-[a-z]*[cr]|--(?:config(?:-?loader)?|reporters?|setup-?files(?:-?after-?env)?|global-?(?:setup|teardown)|root(?:-?dir)?|dir|test-?(?:runner|environment|sequencer)|environment|resolver|runner|projects|preset|transform|workspace|pool|(?:pool-?options\.(?:[^=]*\.)?)?exec-?argv(?:\.[^=]*)?|browser\.provider|merge-?reports|diff|coverage\.custom-?provider-?module|module-?name-?mapper)(?:=|$))/i;
 const PYTEST_BAD_RE = /^(?:-[vqxsla]*[cpo]|--(?:override-ini|noconftest|rootdir|basetemp|confcutdir)(?:=|$))/;
@@ -419,6 +410,14 @@ function parseNodeTap(s: string): MachineReportCounts | null {
   };
 }
 
+const REPORT_PARSERS: Readonly<Record<Exclude<ReportFormat, 'vitest-json' | 'jest-json'>, (s: string) => MachineReportCounts | null>> = {
+  'junit-xml': parseJunitXml,
+  'unittest-text': parseUnittestText,
+  'go-json': parseGoJson,
+  'cargo-json': parseCargoJson,
+  'node-tap': parseNodeTap,
+};
+
 /** 解析各测试框架机器报告，提取精确的 passed / failed / skipped 计数。 */
 export function parseMachineReport(
   format: ReportFormat,
@@ -428,18 +427,14 @@ export function parseMachineReport(
   const s = content.trim();
   if (!s) return null;
   if (format === 'vitest-json' || format === 'jest-json') return parseVitestJestJson(format, s, lineFiltered);
-  if (format === 'junit-xml') return parseJunitXml(s);
-  if (format === 'unittest-text') return parseUnittestText(s);
-  if (format === 'go-json') return parseGoJson(s);
-  if (format === 'cargo-json') return parseCargoJson(s);
-  return parseNodeTap(s);
+  return REPORT_PARSERS[format](s);
 }
 
 /** Upper bound on failing identifiers carried on a receipt: the baseline signature must stay O(1)-ish in size. */
 export const MAX_FAILED_TEST_IDS = 200;
 
-/** Formats whose machine report names the failing cases; `unittest-text` and unknown output do not. */
-const ID_BEARING_FORMATS: ReadonlySet<ReportFormat> = new Set<ReportFormat>([
+/** Formats whose machine report names executed cases (`unittest-text` does not, though it may print FAIL lines). */
+export const ID_BEARING_FORMATS: ReadonlySet<ReportFormat> = new Set<ReportFormat>([
   'vitest-json',
   'jest-json',
   'junit-xml',
@@ -448,17 +443,27 @@ const ID_BEARING_FORMATS: ReadonlySet<ReportFormat> = new Set<ReportFormat>([
   'node-tap',
 ]);
 
+const FAILED_ID_EXTRACTORS: Readonly<Record<Exclude<ReportFormat, 'unittest-text'>, (s: string) => string[]>> = {
+  'vitest-json': vjFailedIds,
+  'jest-json': vjFailedIds,
+  'junit-xml': junitFailedIds,
+  'go-json': goFailedIds,
+  'cargo-json': cargoFailedIds,
+  'node-tap': tapFailedIds,
+};
+
+function unittestFailedIds(s: string): string[] | undefined {
+  const ids = [...s.matchAll(/^(?:FAIL|ERROR):\s+(\S+)\s+\(([^)]+)\)/gm)].map((m) => `${m[2]!.trim()}::${m[1]!.trim()}`);
+  return ids.length > 0 ? [...new Set(ids)].sort().slice(0, MAX_FAILED_TEST_IDS) : undefined;
+}
+
 /** `undefined` when the format cannot name failing cases; otherwise the (possibly empty) capped, de-duplicated list. */
 export function extractFailedTestIds(format: ReportFormat, content: string): string[] | undefined {
-  if (!ID_BEARING_FORMATS.has(format)) return undefined;
   const s = content.trim();
+  if (format === 'unittest-text') return s ? unittestFailedIds(s) : undefined;
+  if (!ID_BEARING_FORMATS.has(format)) return undefined;
   if (!s) return [];
-  let ids: string[] = [];
-  if (format === 'vitest-json' || format === 'jest-json') ids = vjFailedIds(s);
-  else if (format === 'junit-xml') ids = junitFailedIds(s);
-  else if (format === 'go-json') ids = goFailedIds(s);
-  else if (format === 'cargo-json') ids = cargoFailedIds(s);
-  else ids = tapFailedIds(s);
+  const ids = FAILED_ID_EXTRACTORS[format as Exclude<ReportFormat, 'unittest-text'>](s);
   return [...new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0))].sort().slice(0, MAX_FAILED_TEST_IDS);
 }
 
@@ -589,9 +594,62 @@ export function countLexicalTestCases(text: string): number {
   return Math.max(0, cases - skipped);
 }
 
-/** Name-filter flags: `-t` / `--testNamePattern` / `-k` / `--grep` / `-n` (split or `=` inline) restrict which cases run. */
+/** Name-filter flags: `-t` / `--testNamePattern` / `-k` / `--grep` / `-n` (split or `=`), Vitest `:line[:col]`, or Cargo positional filters. */
 const NAME_FILTER_RE = /^(?:-t|-k|-n|-run|--testNamePattern|--test-name-pattern|--grep)(?:=|$)/;
-export const argvHasNameFilter = (argv: readonly string[]): boolean => argv.some((a) => NAME_FILTER_RE.test(a));
+const LINE_FILTER_RE = /:\d+(?::\d+)?$/;
+export const VITEST_BOOL_FLAG_RE =
+  /^(?:-u|--(?:no-[A-Za-z0-9.-]+|run|includeTaskLocation|globals|dom|isolate|fileParallelism|expandSnapshotDiff|disableConsoleIntercept|printConsoleTrace|hideSkippedTests|logHeapUsage|update|allowOnly|clearScreen|color))$/;
+const CARGO_VAL_FLAG_RE =
+  /^(?:-[pFjZ]|--(?:package|bin|example|test|bench|exclude|features|target|target-dir|jobs|profile|color|message-format|manifest-path|config))$/;
+const CARGO_DD_OK_RE = /^(?:--nocapture|--quiet|-q|--exact|--ignored|--show-output|(?:--color|--format|-Z)(?:=.*)?)$/;
+const CARGO_DD_VAL_RE = /^(?:--color|--format|-Z)$/;
+
+function cargoNameFilterTokens(args: readonly string[]): string[] {
+  const hits: string[] = [];
+  const dd = args.indexOf('--');
+  const pre = dd >= 0 ? args.slice(0, dd) : args;
+  for (let i = 0; i < pre.length; i += 1) {
+    const a = pre[i]!;
+    if (a.startsWith('-')) {
+      if (NAME_FILTER_RE.test(a)) hits.push(a);
+      if (!a.includes('=') && CARGO_VAL_FLAG_RE.test(a) && pre[i + 1]) i += 1;
+    } else if (!a.startsWith('.') && !a.includes('/') && !a.includes('\\')) {
+      hits.push(a);
+    }
+  }
+  if (dd < 0) return hits;
+  const post = args.slice(dd + 1);
+  for (let i = 0; i < post.length; i += 1) {
+    const a = post[i]!;
+    if (CARGO_DD_VAL_RE.test(a) && post[i + 1]) i += 1;
+    else if (!CARGO_DD_OK_RE.test(a)) hits.push(a);
+  }
+  return hits;
+}
+
+function findNameFilterTokens(argv: readonly string[]): string[] {
+  const unwrapped = unwrapRunnerHead(argv);
+  if (unwrapped.ok && unwrapped.head === 'cargo' && unwrapped.rest[0] === 'test') {
+    return cargoNameFilterTokens(unwrapped.rest.slice(1));
+  }
+  const isVitest = unwrapped.ok && unwrapped.head === 'vitest';
+  const hits: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (NAME_FILTER_RE.test(a)) {
+      hits.push(a);
+      continue;
+    }
+    if (a.startsWith('-')) {
+      if (isVitest && !a.includes('=') && !VITEST_BOOL_FLAG_RE.test(a) && argv[i + 1] && !argv[i + 1]!.startsWith('-')) i += 1;
+      continue;
+    }
+    if (LINE_FILTER_RE.test(a)) hits.push(a);
+  }
+  return hits;
+}
+
+export const argvHasNameFilter = (argv: readonly string[]): boolean => findNameFilterTokens(argv).length > 0;
 
 /**
  * Executed (passed + failed, never skipped / todo / pending) case count from an id-bearing machine report, or null when the
@@ -609,6 +667,28 @@ function countJsonLineCases(s: string, hit: (ev: { Action?: string; Test?: strin
     }
   }
   return n;
+}
+
+function cargoExecutedCount(s: string): number | null {
+  let hasTestJson = false;
+  let n = 0;
+  for (const line of s.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const ev = JSON.parse(line) as { type?: string; event?: string };
+      if (ev.type !== 'test') continue;
+      hasTestJson = true;
+      if (ev.event === 'ok' || ev.event === 'failed') n += 1;
+    } catch {
+      // ignore non-json lines
+    }
+  }
+  if (hasTestJson) return n;
+  const lineCount = [...s.matchAll(/^test \S+ \.\.\. (?:ok|FAILED)\b/gm)].length;
+  if (lineCount > 0) return lineCount;
+  // Stable `cargo test --quiet` prints `running N test(s)` + dots + `test result: ok. N passed; ...` without per-test lines: fall back to counts.
+  const quietRust = /^running [1-9]\d* tests?\b/m.test(s) && /^test result: (?:ok|FAILED)\.\s+\d+ passed;\s+\d+ failed;/m.test(s);
+  return quietRust ? null : 0;
 }
 
 function vjExecutedCount(s: string): number {
@@ -640,19 +720,23 @@ function tapExecutedCount(s: string): number {
   return n;
 }
 
+const EXECUTED_COUNTERS: Readonly<Record<Exclude<ReportFormat, 'unittest-text'>, (s: string) => number | null>> = {
+  'vitest-json': vjExecutedCount,
+  'jest-json': vjExecutedCount,
+  'junit-xml': junitExecutedCount,
+  'go-json': (s) => countJsonLineCases(s, (ev) => Boolean(ev.Test) && (ev.Action === 'pass' || ev.Action === 'fail')),
+  'cargo-json': cargoExecutedCount,
+  'node-tap': tapExecutedCount,
+};
+
 /**
  * Executed (passed + failed, never skipped / todo / pending) case count from an id-bearing machine report, or null when the
  * format cannot name cases (`unittest-text`) or the report is empty — counts are then the fallback.
  */
 export function extractExecutedTestCount(format: ReportFormat, content: string): number | null {
   const s = content.trim();
-  if (!s) return null;
-  if (format === 'vitest-json' || format === 'jest-json') return vjExecutedCount(s);
-  if (format === 'junit-xml') return junitExecutedCount(s);
-  if (format === 'go-json') return countJsonLineCases(s, (ev) => Boolean(ev.Test) && (ev.Action === 'pass' || ev.Action === 'fail'));
-  if (format === 'cargo-json') return countJsonLineCases(s, (ev) => ev.type === 'test' && (ev.event === 'ok' || ev.event === 'failed'));
-  if (format === 'node-tap') return tapExecutedCount(s);
-  return null;
+  if (!s || format === 'unittest-text') return null;
+  return EXECUTED_COUNTERS[format]?.(s) ?? null;
 }
 
 /** Receipt plus the R8 executed-case count the runner attaches from the machine report (absent when the report cannot name cases). */
@@ -668,7 +752,7 @@ export type ReceiptReconcileInput = {
 export type ReceiptReconcileVerdict = { readonly ok: true } | { readonly ok: false; readonly code: BerryErrorCode; readonly reason: string };
 
 /**
- * R8 verdict: `ORACLE_NOT_EXECUTED` when passed + failed is 0 (also under `coverageEnforcement: 'off'`);
+ * R8 verdict: `ORACLE_NOT_EXECUTED` when passed + failed is 0 or executedTestCount is 0 (also under `coverageEnforcement: 'off'`);
  * `ORACLE_PARTIALLY_EXECUTED` when argv carries a name filter and fewer cases executed (report identifiers when the report
  * names them, else passed + failed) than the locked files lexically declare, unless `coverageEnforcement` is `'off'`.
  */
@@ -676,140 +760,23 @@ export function reconcileReceiptWithLockedTests(input: ReceiptReconcileInput): R
   const { receipt: r, argv, lexicalCount, coverageEnforcement } = input;
   const counted = r.passedCount + r.failedCount;
   const executed = typeof r.executedTestCount === 'number' ? r.executedTestCount : counted;
-  if (counted === 0) {
+  if (counted === 0 || executed === 0) {
     return {
       ok: false,
       code: 'ORACLE_NOT_EXECUTED',
-      reason: `Oracle ${r.oracleId} receipt proves no test ran (passed=0, failed=0): the locked tests were not executed`,
+      reason: `Oracle ${r.oracleId} receipt proves no test ran (passed=${r.passedCount}, failed=${r.failedCount}, executed=${executed}): the locked tests were not executed`,
     };
   }
-  if (!argvHasNameFilter(argv) || lexicalCount === 0 || coverageEnforcement === 'off') return { ok: true };
+  const filters = findNameFilterTokens(argv);
+  if (filters.length === 0 || lexicalCount === 0 || coverageEnforcement === 'off') return { ok: true };
   if (executed < lexicalCount) {
     return {
       ok: false,
       code: 'ORACLE_PARTIALLY_EXECUTED',
       reason:
         `Oracle ${r.oracleId} executed ${executed} of ${lexicalCount} lexically declared locked test case(s) under a name filter ` +
-        `(${argv.filter((a) => NAME_FILTER_RE.test(a)).join(' ')}): the locked tests did not all run`,
+        `(${filters.join(' ')}): the locked tests did not all run`,
     };
   }
   return { ok: true };
-}
-
-export function parseLcovCoverage(lcovText: string, repoRoot: string): CoverageSummary {
-  const absRoot = safeReal(repoRoot);
-  const covered = new Set<string>();
-  let cur: string | null = null;
-  let rF = 0;
-  let rH = 0;
-  let sawDa = false;
-  let tF = 0;
-  let tH = 0;
-  const flush = (): void => {
-    if (cur && !cur.startsWith('node_modules/') && !cur.startsWith('..')) {
-      tF += rF;
-      tH += rH;
-      if (rH > 0) covered.add(cur);
-    }
-    cur = null;
-    rF = 0;
-    rH = 0;
-    sawDa = false;
-  };
-  for (const raw of lcovText.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (line.startsWith('SF:')) {
-      flush();
-      const sf = line.slice(3).trim();
-      const abs = safeReal(isAbsolute(sf) ? sf : resolve(absRoot, sf));
-      cur = isInsideRoot(abs, absRoot) ? normPath(relative(absRoot, abs)) : null;
-    } else if (line.startsWith('DA:') && cur) {
-      sawDa = true;
-      rF += 1;
-      if (Number(line.slice(3).split(',')[1] ?? 0) > 0) rH += 1;
-    } else if (line.startsWith('LF:') && !sawDa && cur) {
-      rF = Number(line.slice(3));
-    } else if (line.startsWith('LH:') && !sawDa && cur) {
-      rH = Number(line.slice(3));
-    } else if (line === 'end_of_record') {
-      flush();
-    }
-  }
-  flush();
-  return { coveredPaths: [...covered].sort(), lineRate: tF > 0 ? tH / tF : null };
-}
-
-function isValidV8Range(r: unknown): r is V8Range {
-  if (!r || typeof r !== 'object') return false;
-  const obj = r as { startOffset?: unknown; endOffset?: unknown; count?: unknown };
-  return (
-    typeof obj.startOffset === 'number' &&
-    typeof obj.endOffset === 'number' &&
-    typeof obj.count === 'number' &&
-    obj.endOffset > obj.startOffset
-  );
-}
-
-function scoreV8Script(sc: unknown, absRoot: string): { readonly rel: string; readonly total: number; readonly hit: number } | null {
-  if (!sc || typeof sc !== 'object') return null;
-  const { url, functions } = sc as { url?: unknown; functions?: unknown };
-  if (typeof url !== 'string' || !url.startsWith('file://') || !Array.isArray(functions)) return null;
-  let fp: string;
-  try {
-    fp = safeReal(fileURLToPath(url));
-  } catch {
-    return null;
-  }
-  const rel = isInsideRoot(fp, absRoot) ? normPath(relative(absRoot, fp)) : '';
-  if (!rel || rel.startsWith('node_modules/') || rel.startsWith('.git/')) return null;
-  const ranges = functions
-    .flatMap((fn) => (fn && typeof fn === 'object' && Array.isArray((fn as { ranges?: unknown }).ranges) ? (fn as { ranges: unknown[] }).ranges : []))
-    .filter(isValidV8Range);
-  if (ranges.length === 0) return null;
-  const pts = [...new Set(ranges.flatMap((r) => [r.startOffset, r.endOffset]))].sort((a, b) => a - b);
-  let total = 0;
-  let hit = 0;
-  for (let i = 0; i < pts.length - 1; i += 1) {
-    const a = pts[i]!;
-    const b = pts[i + 1]!;
-    let bestLen = Infinity;
-    let bestCnt = 0;
-    for (const r of ranges) {
-      if (r.startOffset <= a && r.endOffset >= b && r.endOffset - r.startOffset < bestLen) {
-        bestLen = r.endOffset - r.startOffset;
-        bestCnt = r.count;
-      }
-    }
-    if (bestLen < Infinity) {
-      total += b - a;
-      if (bestCnt > 0) hit += b - a;
-    }
-  }
-  return { rel, total, hit };
-}
-
-/** 解析 NODE_V8_COVERAGE 目录 JSON，提取真实覆盖源码路径与区间覆盖率。 */
-export function collectV8Coverage(v8Dir: string, repoRoot: string): CoverageSummary {
-  if (!existsSync(v8Dir)) return { coveredPaths: [], lineRate: null };
-  const absRoot = safeReal(repoRoot);
-  const covered = new Set<string>();
-  let totalBytes = 0;
-  let coveredBytes = 0;
-  for (const name of readdirSync(v8Dir).filter((n) => n.endsWith('.json'))) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(readFileSync(join(v8Dir, name), 'utf8'));
-    } catch {
-      continue;
-    }
-    if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as { result?: unknown }).result)) continue;
-    for (const sc of (parsed as { result: unknown[] }).result) {
-      const stats = scoreV8Script(sc, absRoot);
-      if (!stats) continue;
-      totalBytes += stats.total;
-      coveredBytes += stats.hit;
-      if (stats.hit > 0) covered.add(stats.rel);
-    }
-  }
-  return { coveredPaths: [...covered].sort(), lineRate: totalBytes > 0 ? coveredBytes / totalBytes : null };
 }

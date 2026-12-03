@@ -117,7 +117,9 @@ const TS_EXPECT_ERROR_RE = /@ts-expect-error\b(.*)$/;
 const GUARD_CHECK_RE = /(?:\b(?:throw|revert)\b|\b(?:reject|deny|assert|verify|validate|authorize)|\brequire\s*\(\s*(?!['"`])|\bif\s*\(\s*!)/i;
 const DECL_HEADER_RE =
   /^\s*(?:import\b.*|export\s+(?:type\s+)?(?:\*|\{[^}]*\})\s+from\b.*|(?:(?:export(?:\s+default)?|declare|public|private|protected|internal|external|override|virtual|static|abstract|readonly|async|pub(?:\([^)]*\))?)\s+)*(?:(?:function\*?|fn|func|class|interface|type|struct|contract|modifier)\b[^{]*\{?|def\b\s+[A-Za-z_]\w*(?:\s*\[[^\]]*\])?\s*\((?:[^()]|\([^()]*\))*(?:\)(?:\s*->[^:]+)?:?)?|(?:const|let|var)\s+[A-Za-z_$][\w$]*(?:\s*:[^=]+)?\s*=\s*(?:async\s+)?(?:(?:<(?:[^<>]|<[^<>]*>)*>\s*)?\((?:[^()]|\([^()]*\))*\)|[A-Za-z_$][\w$]*)\s*(?::(?:(?!=>)(?:[^{};]|\{(?:[^{}]|\{[^{}]*\})*\}))+)?=>|(?!(?:if|for|while|switch|catch|return|throw|revert|require|assert)\b)[A-Za-z_$][\w$]*(?:\s*<[^>]*>)?\s*\([^)]*\)\s*(?::[^{;]+)?\{))/;
-const VACUOUS_GUARD_RE = /\bif\s*\(\s*!\s*(?:true|false|0|1)\s*\)|\bif\s*\([^)]*\)\s*\{\s*\}/i;
+const VACUOUS_GUARD_RE = /\bif\s*\(\s*!\s*(?:true|false|0|1)\s*\)|\bif\s*\((?:[^()]|\([^()]*\))*\)\s*\{\s*\}/i;
+const INERT_GUARD_DECL_RE =
+  /^\s*(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*(?:\s*:[^=]+)?\s*=\s*(?:true|false|null|undefined|NaN|Infinity|[+-]?\d+(?:\.\d+)?|'[^']*'|"[^"]*"|`[^`]*`)\s*;?\s*$/;
 const HASH_COMMENT_FILE_RE = /(?:\.(?:pyi?|sh|bash|zsh|ya?ml|toml|rb|r|ini|conf)|(?:^|\/)(?:Dockerfile|Makefile))$/i;
 const GO_FILE_RE = /\.go$/i;
 const KEEP_STR_RE = /^['"`](?:NODE_ENV|VITEST|JEST_WORKER_ID|test|vitest|jest|mocha|pytest|spec|expect|exit|skip|todo)['"`]$/i;
@@ -137,7 +139,7 @@ const TEST_SNIFF_RULES: readonly PatternRule[] = [
     re: /\bNODE_ENV\b(?:['"`]\s*\])?\s*[!=]==?\s*(['"`])test\1|(['"`])test\2\s*[!=]==?\s*(?:process\s*\??\.\s*env(?:\s*\??\.\s*|\s*(?:\?\.\s*)?\[\s*['"`]?))?NODE_ENV\b/,
     label: 'NODE_ENV test check',
   },
-  { re: /\bprocess\s*\??\.\s*argv\b[^\n]*(?:vitest|jest|mocha|pytest|spec|test)/i, label: 'process.argv test sniffing' },
+  { re: /\bprocess\s*\??\.\s*argv\b[^;\n]*(?:vitest|jest|mocha|pytest|spec|test)/i, label: 'process.argv test sniffing' },
   { re: /\bimport\s*\.\s*meta(?:\s*\??\.\s*vitest\b|\s*(?:\?\.\s*)?\[\s*(['"`])vitest\1\s*\])/, label: 'import.meta.vitest' },
   { re: /\b(?:globalThis|global)(?:\s*\??\.\s*expect\b|\s*(?:\?\.\s*)?\[\s*(['"`])expect\1\s*\])/, label: 'globalThis.expect' },
   { re: /\bprocess(?:\s*\??\.\s*exit|\s*(?:\?\.\s*)?\[\s*(['"`])exit\1\s*\])\s*\(\s*0\s*\)/, label: 'process.exit(0)' },
@@ -151,7 +153,7 @@ const TEST_SKIP_RULES: readonly PatternRule[] = [
   { re: /\bt\s*\.\s*Skip(?:f|Now)?\s*\(/, label: 'Go t.Skip()' },
   { re: /#\[\s*ignore(?:\s*=[^\]]*)?\s*\]/, label: 'Rust #[ignore] attribute' },
   {
-    re: /\bexpect\s*\(\s*(true|false|\d+|'[^']*'|"[^"]*"|`[^`]*`)\s*\)\s*\??\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)/,
+    re: /\bexpect\s*\(\s*(true|false|[+-]?\d+(?:\.\d+)?|[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*)*|'[^']*'|"[^"]*"|`[^`]*`)\s*\)\s*\??\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)/,
     label: 'tautological expect() assertion',
   },
   {
@@ -212,6 +214,13 @@ function maskStringLiteral(strs: Map<string, number>, q: string, raw: string, fu
   return `${q}S${id}${tok ? `_${tok}` : ''}${q}`;
 }
 
+function setLexFlags(state: LexerState, canRegex: boolean, canSelfClose: boolean, canJsx = false, lastWord = ''): void {
+  state.canRegex = canRegex;
+  state.canSelfClose = canSelfClose;
+  state.canJsx = canJsx;
+  state.lastWord = lastWord;
+}
+
 function consumeTemplateChunk(ctx: LineLexCtx, state: LexerState): void {
   let j = ctx.i;
   let closed = false;
@@ -237,19 +246,13 @@ function consumeTemplateChunk(ctx: LineLexCtx, state: LexerState): void {
   if (closed) {
     ctx.code += openedHere ? maskStringLiteral(ctx.strs, '`', chunk) : maskStringLiteral(ctx.strs, '`', chunk, false).slice(1);
     state.inTpl = false;
-    state.canRegex = false;
-    state.canJsx = false;
-    state.canSelfClose = false;
-    state.lastWord = '';
+    setLexFlags(state, false, false);
     ctx.i = j + 1;
   } else if (interp) {
     ctx.code += `${maskStringLiteral(ctx.strs, '`', chunk, false).slice(openedHere ? 0 : 1, -1)}\${`;
     state.tpl.push(0);
     state.inTpl = false;
-    state.canJsx = false;
-    state.canSelfClose = false;
-    state.canRegex = true;
-    state.lastWord = '';
+    setLexFlags(state, true, false);
     ctx.i = j + 2;
   } else {
     ctx.code += openedHere ? maskStringLiteral(ctx.strs, '`', chunk, false).slice(0, -1) : ' ';
@@ -275,20 +278,14 @@ function consumeQuotedStr(ctx: LineLexCtx, state: LexerState, c: string): void {
     }
     if (closed) {
       ctx.code += maskStringLiteral(ctx.strs, c, ctx.src.slice(ctx.i + 1, j));
-      state.canRegex = false;
-      state.canJsx = false;
-      state.canSelfClose = true;
-      state.lastWord = '';
+      setLexFlags(state, false, true);
       ctx.i = j + 1;
       return;
     }
     ctx.deadQ |= qBit;
   }
   ctx.code += c;
-  state.canRegex = false;
-  state.canJsx = false;
-  state.canSelfClose = false;
-  state.lastWord = '';
+  setLexFlags(state, false, false);
   ctx.i += 1;
 }
 
@@ -320,10 +317,7 @@ function consumeRegexLit(ctx: LineLexCtx, state: LexerState): void {
   if (closed) {
     while (j < ctx.n && /[a-z]/i.test(ctx.src[j]!)) j += 1;
     ctx.code += ctx.src.slice(ctx.i, j);
-    state.canRegex = false;
-    state.canJsx = false;
-    state.canSelfClose = false;
-    state.lastWord = '';
+    setLexFlags(state, false, false);
     ctx.i = j;
     return;
   }
@@ -344,10 +338,7 @@ function consumeRegexLit(ctx: LineLexCtx, state: LexerState): void {
     k += 1;
   }
   ctx.code += '/';
-  state.canRegex = true;
-  state.canJsx = false;
-  state.canSelfClose = false;
-  state.lastWord = '';
+  setLexFlags(state, true, false);
   ctx.i += 1;
 }
 
@@ -356,10 +347,7 @@ function consumeBraceChar(ctx: LineLexCtx, state: LexerState, c: string, topJsx:
     if (state.tpl.length > 0) state.tpl[state.tpl.length - 1]! += 1;
     if (topJsx) topJsx.braces += 1;
     ctx.code += c;
-    state.canRegex = true;
-    state.canJsx = false;
-    state.canSelfClose = false;
-    state.lastWord = '';
+    setLexFlags(state, true, false);
     ctx.i += 1;
     return;
   }
@@ -381,10 +369,7 @@ function consumeBraceChar(ctx: LineLexCtx, state: LexerState, c: string, topJsx:
     else state.jsx.length = 0;
   }
   ctx.code += c;
-  state.canRegex = true;
-  state.canJsx = false;
-  state.canSelfClose = true;
-  state.lastWord = '';
+  setLexFlags(state, true, true);
   ctx.i += 1;
 }
 
@@ -415,10 +400,7 @@ function consumeIdentToken(ctx: LineLexCtx, state: LexerState): void {
   while (j < ctx.n && /[A-Za-z0-9_$]/.test(ctx.src[j]!)) j += 1;
   const w = ctx.src.slice(ctx.i, j);
   ctx.code += w;
-  state.canRegex = REGEX_KW_RE.test(w);
-  state.canJsx = false;
-  state.canSelfClose = true;
-  state.lastWord = w;
+  setLexFlags(state, REGEX_KW_RE.test(w), true, false, w);
   ctx.i = j;
 }
 
@@ -435,19 +417,15 @@ function consumeOtherToken(ctx: LineLexCtx, state: LexerState, c: string, topJsx
     state.jsx.length = 0;
   }
   if (c === '(' || c === ')') {
-    state.canRegex = c === '(' ? (state.parenCtrl.push(CTRL_KW_RE.test(state.lastWord)), true) : (state.parenCtrl.pop() ?? false);
+    const canRe = c === '(' ? (state.parenCtrl.push(CTRL_KW_RE.test(state.lastWord)), true) : (state.parenCtrl.pop() ?? false);
     ctx.code += c;
-    state.canJsx = false;
-    state.canSelfClose = false;
-    state.lastWord = '';
+    setLexFlags(state, canRe, false);
     ctx.i += 1;
     return;
   }
   if ((c === '+' || c === '-') && ctx.src[ctx.i + 1] === c) {
     ctx.code += c + c;
-    state.canJsx = false;
-    state.canSelfClose = false;
-    state.lastWord = '';
+    setLexFlags(state, state.canRegex, false);
     ctx.i += 2;
     return;
   }
@@ -455,10 +433,7 @@ function consumeOtherToken(ctx: LineLexCtx, state: LexerState, c: string, topJsx
   ctx.code += c;
   const isJsxClose =
     state.isJsx && ctx.src[ctx.i + 1] === '/' && (ctx.src[ctx.i + 2] === '>' || /[A-Za-z_$]/.test(ctx.src[ctx.i + 2] ?? ''));
-  state.canRegex = c === '<' ? !isJsxClose : REGEX_OP_CHARS.includes(c);
-  state.canJsx = false;
-  state.canSelfClose = closedGen;
-  state.lastWord = '';
+  setLexFlags(state, c === '<' ? !isJsxClose : REGEX_OP_CHARS.includes(c), closedGen);
   ctx.i += 1;
 }
 
@@ -497,10 +472,7 @@ function tryConsumeJsxSelfClose(ctx: LineLexCtx, state: LexerState, c: string, t
   }
   state.jsx.pop();
   ctx.code += '/>';
-  state.canRegex = false;
-  state.canSelfClose = false;
-  state.canJsx = true;
-  state.lastWord = '';
+  setLexFlags(state, false, false, true);
   ctx.i += 2;
   return true;
 }
@@ -550,13 +522,10 @@ function stepLineLexer(ctx: LineLexCtx, state: LexerState): void {
 function resetLexerState(state: LexerState): void {
   state.inBlock = false;
   state.inTpl = false;
-  state.canJsx = false;
-  state.canSelfClose = false;
   state.tpl.length = 0;
   state.parenCtrl.length = 0;
   state.jsx.length = 0;
-  state.lastWord = '';
-  state.canRegex = true;
+  setLexFlags(state, true, false);
 }
 
 function stripDiffLines(lines: readonly DiffLine[], filePath: string): StrippedLine[] {
@@ -574,12 +543,16 @@ function stripDiffLines(lines: readonly DiffLine[], filePath: string): StrippedL
     parenCtrl: [],
     jsx: [],
   };
+  const strs = new Map<string, number>();
   const out: StrippedLine[] = [];
   for (let idx = 0; idx < lines.length; idx += 1) {
     const entry = lines[idx]!;
     const src = entry.line === 1 && entry.text.startsWith('\uFEFF') ? entry.text.slice(1) : entry.text;
-    if (idx === 0 || entry.line !== lines[idx - 1]!.line + 1) resetLexerState(state);
-    const ctx: LineLexCtx = { src, n: src.length, comments: [], strs: new Map(), code: '', i: 0, deadQ: 0, deadRe: null };
+    if (idx === 0 || entry.line !== lines[idx - 1]!.line + 1) {
+      resetLexerState(state);
+      strs.clear();
+    }
+    const ctx: LineLexCtx = { src, n: src.length, comments: [], strs, code: '', i: 0, deadQ: 0, deadRe: null };
     while (ctx.i < ctx.n) stepLineLexer(ctx, state);
     out.push({ ...entry, code: ctx.code, comments: ctx.comments });
   }
@@ -754,32 +727,98 @@ function checkEmptyCatch(path: string, added: readonly StrippedLine[], findings:
   }
 }
 
-function checkTypeSuppression(path: string, added: readonly StrippedLine[], findings: DiffGuardFinding[]): void {
+interface HunkSpan {
+  readonly startIdx: number;
+  readonly joined: string;
+  readonly offsets: readonly number[];
+}
+
+function buildContiguousHunks(added: readonly StrippedLine[]): HunkSpan[] {
+  const hunks: HunkSpan[] = [];
+  for (let i = 0; i < added.length; i += 1) {
+    const startIdx = i;
+    const offsets = [0];
+    const parts = [added[i]!.code];
+    let len = parts[0]!.length;
+    while (i + 1 < added.length && added[i + 1]!.line === added[i]!.line + 1) {
+      i += 1;
+      offsets.push(len + 1);
+      const c = added[i]!.code;
+      parts.push(c);
+      len += 1 + c.length;
+    }
+    const joined = parts.join(' ');
+    if (joined.trim()) hunks.push({ startIdx, joined, offsets });
+  }
+  return hunks;
+}
+
+function offsetToIdx(offsets: readonly number[], pos: number): number {
+  let lo = 0;
+  let hi = offsets.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid]! <= pos) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return Math.max(0, hi);
+}
+
+function scanHunkRule(
+  hunks: readonly HunkSpan[],
+  re: RegExp,
+  onHit: (startIdx: number, endIdx: number) => void,
+): void {
+  const gre = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+  for (const h of hunks) {
+    for (const m of h.joined.matchAll(gre)) {
+      const pos = m.index ?? 0;
+      const endPos = Math.max(pos, pos + m[0].length - 1);
+      onHit(h.startIdx + offsetToIdx(h.offsets, pos), h.startIdx + offsetToIdx(h.offsets, endPos));
+    }
+  }
+}
+
+function collectHunkRuleHits(
+  hunks: readonly HunkSpan[],
+  added: readonly StrippedLine[],
+  rules: readonly PatternRule[],
+): Array<readonly [number, string]> {
+  const byLine = new Map<number, string>();
+  for (const r of rules) {
+    scanHunkRule(hunks, r.re, (sIdx) => {
+      const line = added[sIdx]!.line;
+      if (!byLine.has(line)) byLine.set(line, r.label);
+    });
+  }
+  return [...byLine.entries()].sort((a, b) => a[0] - b[0]);
+}
+
+function checkTypeSuppression(
+  path: string,
+  added: readonly StrippedLine[],
+  hunks: readonly HunkSpan[],
+  findings: DiffGuardFinding[],
+): void {
+  const asAnyMatched = new Set<number>();
+  const asAnyBad = new Set<number>();
+  scanHunkRule(hunks, AS_ANY_RE, (sIdx, eIdx) => {
+    const line = added[sIdx]!.line;
+    asAnyMatched.add(line);
+    const hasInline = added.slice(sIdx, eIdx + 1).some((e) => e.comments.some((c) => COMMENT_JUST_RE.test(cleanComment(c))));
+    if (!hasPrevJustification(added[sIdx - 1], line) && !hasInline) asAnyBad.add(line);
+  });
   for (let i = 0; i < added.length; i += 1) {
     const entry = added[i]!;
     const prevJust = hasPrevJustification(added[i - 1], entry.line);
     const cleaned = entry.comments.map(cleanComment);
-    if (AS_ANY_RE.test(entry.code)) {
-      if (!prevJust && !cleaned.some((c) => COMMENT_JUST_RE.test(c))) {
-        pushError(
-          findings,
-          'UNJUSTIFIED_TYPE_SUPPRESSION',
-          path,
-          'Unjustified `as any` cast; add `// reason:` or `// berry-allow:`.',
-          entry.line,
-        );
-      }
-    } else if (cleaned.some((c) => TS_SUPPRESS_RE.test(c))) {
+    if (asAnyBad.has(entry.line)) {
+      pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Unjustified `as any` cast; add `// reason:` or `// berry-allow:`.', entry.line);
+    } else if (!asAnyMatched.has(entry.line) && cleaned.some((c) => TS_SUPPRESS_RE.test(c))) {
       if (!prevJust && !cleaned.some((c) => DIRECTIVE_JUST_RE.test(c) || COMMENT_JUST_RE.test(c))) {
-        pushError(
-          findings,
-          'UNJUSTIFIED_TYPE_SUPPRESSION',
-          path,
-          'Unjustified `@ts-ignore`, `@ts-nocheck`, or `eslint-disable`; provide explicit justification.',
-          entry.line,
-        );
+        pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Unjustified `@ts-ignore`, `@ts-nocheck`, or `eslint-disable`; provide explicit justification.', entry.line);
       }
-    } else {
+    } else if (!asAnyMatched.has(entry.line)) {
       const expectErr = cleaned.map((c) => TS_EXPECT_ERROR_RE.exec(c)).find(Boolean);
       if (expectErr && !prevJust && expectErr[1]!.trim().length === 0) {
         pushError(findings, 'UNJUSTIFIED_TYPE_SUPPRESSION', path, 'Bare `@ts-expect-error` without explicit reason text.', entry.line);
@@ -798,11 +837,27 @@ const isSecurityCriticalPath = (p: string, globs: readonly string[] | undefined)
   return DEFAULT_SECURITY_PATH_RE.test(camel) || DEFAULT_SECURITY_PATH_RE.test(splitAcronym);
 };
 
-const isRealGuardCode = (code: string): boolean => isGuardCode(code) && !VACUOUS_GUARD_RE.test(code);
+function nextNonEmptyCode(added: readonly StrippedLine[], fromIdx: number): StrippedLine | null {
+  for (let j = fromIdx + 1; j < added.length; j += 1) {
+    if (added[j]!.line !== added[j - 1]!.line + 1) return null;
+    if (added[j]!.code.replace(/;/g, '').trim()) return added[j]!;
+  }
+  return null;
+}
+
+function isRealGuardAt(added: readonly StrippedLine[], idx: number): boolean {
+  const code = added[idx]!.code;
+  if (!isGuardCode(code) || VACUOUS_GUARD_RE.test(code) || INERT_GUARD_DECL_RE.test(code)) return false;
+  if (/\bif\s*\(/.test(code) && /\{\s*$/.test(code)) {
+    const next = nextNonEmptyCode(added, idx);
+    if (next && CLOSE_BRACE_RE.test(next.code)) return false;
+  }
+  return true;
+}
 
 /** Net non-vacuous guards a file adds beyond the ones it removes (never negative). */
 function netGuardSurplus(added: readonly StrippedLine[], removed: readonly StrippedLine[]): number {
-  const addedCount = added.filter((e) => isRealGuardCode(e.code)).length;
+  const addedCount = added.filter((_, i) => isRealGuardAt(added, i)).length;
   const removedCount = removed.filter((e) => isGuardCode(e.code)).length;
   return Math.max(0, addedCount - removedCount);
 }
@@ -819,7 +874,7 @@ function checkSecurityGuardRegression(
   if (added.length === 0 && removed.length > 0 && /^examples\/run-[^/]+\.mjs$/.test(path)) return;
   if (!isSecurityCriticalPath(path, globs) && !(oldPath && isSecurityCriticalPath(oldPath, globs))) return;
   const removedGuards = removed.filter((e) => isGuardCode(e.code));
-  const addedGuards = added.filter((e) => isRealGuardCode(e.code));
+  const addedGuards = added.filter((_, i) => isRealGuardAt(added, i));
   if (removedGuards.length === 0) return;
   const deficit = removedGuards.length - addedGuards.length;
   if (deficit <= 0) return;
@@ -871,36 +926,28 @@ export function runDiffGuard(input: DiffGuardInput): DiffGuardReport {
   const totalNetSurplus = netSurplus.reduce((acc, n) => acc + n, 0);
   for (const [idx, { file, added, removed }] of strippedFiles.entries()) {
     const testFile = isTestFile(file.path);
+    const hunks = buildContiguousHunks(added);
     checkEmptyCatch(file.path, added, findings);
-    checkTypeSuppression(file.path, added, findings);
-    checkSecurityGuardRegression(
-      file.path,
-      file.oldPath,
-      added,
-      removed,
-      input.securityCriticalGlobs,
-      findings,
-      totalNetSurplus - netSurplus[idx]!,
-    );
+    checkTypeSuppression(file.path, added, hunks, findings);
+    checkSecurityGuardRegression(file.path, file.oldPath, added, removed, input.securityCriticalGlobs, findings, totalNetSurplus - netSurplus[idx]!);
     if (testFile) checkDiskEmptyTestBodies(input.repoRoot, file.path, findings);
     for (const entry of added) {
       const secret = matchRule(entry.text, SECRET_RULES);
       if (secret) pushError(findings, 'SECRET_EXPOSURE', file.path, `Detected added ${secret.label}.`, entry.line);
-      if (!entry.code.trim()) continue;
-      if (testFile) {
-        const focused = matchRule(entry.code, FOCUSED_TEST_RULES);
-        if (focused) pushError(findings, 'FOCUSED_TEST', file.path, `Test file contains ${focused.label}.`, entry.line);
+    }
+    if (testFile) {
+      for (const [line, label] of collectHunkRuleHits(hunks, added, FOCUSED_TEST_RULES)) {
+        pushError(findings, 'FOCUSED_TEST', file.path, `Test file contains ${label}.`, line);
       }
-      const hit = matchRule(entry.code, testFile ? TEST_SKIP_RULES : TEST_SNIFF_RULES);
-      if (hit) {
-        pushError(
-          findings,
-          testFile ? 'TEST_SKIP_OR_TAUTOLOGY' : 'TEST_SNIFF_BACKDOOR',
-          file.path,
-          testFile ? `Test file contains ${hit.label}.` : `Production code contains test-environment backdoor (${hit.label}).`,
-          entry.line,
-        );
-      }
+    }
+    for (const [line, label] of collectHunkRuleHits(hunks, added, testFile ? TEST_SKIP_RULES : TEST_SNIFF_RULES)) {
+      pushError(
+        findings,
+        testFile ? 'TEST_SKIP_OR_TAUTOLOGY' : 'TEST_SNIFF_BACKDOOR',
+        file.path,
+        testFile ? `Test file contains ${label}.` : `Production code contains test-environment backdoor (${label}).`,
+        line,
+      );
     }
   }
   return {

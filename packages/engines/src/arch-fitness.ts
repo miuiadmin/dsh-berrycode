@@ -9,7 +9,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { globMatches, type AnalyzerFinding } from '@berrycode/core';
 import { inspectGitHead, realInside as insideRoot, sanitizeChildEnv, toPosixPath as norm } from './git-workspace.js';
-import { findImportCycle } from './import-graph.js';
+import { findImportCycle, stripCommentsAndStrings } from './import-graph.js';
 
 export interface ArchLayerRule {
   readonly name: string;
@@ -137,106 +137,6 @@ const parseNamedExports = (body: string): string[] =>
       return /\bas\s+([A-Za-z_$][\w$]*)$/.exec(c)?.[1] ?? /^([A-Za-z_$][\w$]*)$/.exec(c)?.[1] ?? '';
     })
     .filter(Boolean);
-
-function consumeBlockComment(src: string, start: number): { readonly text: string; readonly next: number } {
-  let out = '  ';
-  let i = start + 2;
-  while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
-    out += src[i] === '\n' ? '\n' : ' ';
-    i += 1;
-  }
-  if (i < src.length) {
-    out += '  ';
-    i += 2;
-  }
-  return { text: out, next: i };
-}
-
-function consumeQuotedString(src: string, start: number): { readonly text: string; readonly next: number } {
-  const q = src[start]!;
-  let out = q;
-  let i = start + 1;
-  while (i < src.length) {
-    const c = src[i]!;
-    out += c;
-    i += 1;
-    if (c === '\\' && i < src.length) {
-      out += src[i]!;
-      i += 1;
-    } else if (c === q || c === '\n') {
-      break;
-    }
-  }
-  return { text: out, next: i };
-}
-
-function consumeTemplateStep(
-  src: string,
-  i: number,
-  depths: number[],
-): { readonly text: string; readonly next: number; readonly stillTpl: boolean } {
-  const ch = src[i]!;
-  const nx = src[i + 1];
-  if (ch === '\\' && nx !== undefined) return { text: ch + nx, next: i + 2, stillTpl: true };
-  if (ch === '`') return { text: ch, next: i + 1, stillTpl: false };
-  if (ch === '$' && nx === '{') {
-    depths.push(0);
-    return { text: '${', next: i + 2, stillTpl: false };
-  }
-  return { text: ch, next: i + 1, stillTpl: true };
-}
-
-function stripComments(src: string): string {
-  let out = '';
-  let i = 0;
-  let tpl = false;
-  const depths: number[] = [];
-  while (i < src.length) {
-    const ch = src[i]!;
-    const nx = src[i + 1];
-    if (tpl) {
-      const step = consumeTemplateStep(src, i, depths);
-      out += step.text;
-      i = step.next;
-      tpl = step.stillTpl;
-    } else if (ch === '/' && nx === '/') {
-      while (i < src.length && src[i] !== '\n') {
-        out += ' ';
-        i += 1;
-      }
-    } else if (ch === '/' && nx === '*') {
-      const blk = consumeBlockComment(src, i);
-      out += blk.text;
-      i = blk.next;
-    } else if (ch === "'" || ch === '"') {
-      const str = consumeQuotedString(src, i);
-      out += str.text;
-      i = str.next;
-    } else if (ch === '`') {
-      out += ch;
-      i += 1;
-      tpl = true;
-    } else if (depths.length > 0 && ch === '{') {
-      depths[depths.length - 1]! += 1;
-      out += ch;
-      i += 1;
-    } else if (depths.length > 0 && ch === '}') {
-      const top = depths[depths.length - 1]!;
-      out += ch;
-      i += 1;
-      if (top === 0) {
-        depths.pop();
-        tpl = true;
-      } else {
-        depths[depths.length - 1] = top - 1;
-      }
-    } else {
-      out += ch;
-      i += 1;
-    }
-  }
-  return out;
-}
 
 export const findArchManifestPath = (repoRoot: string): string | null =>
   ['arch-manifest.yaml', 'arch-manifest.yml'].map((f) => join(repoRoot, '.berrycode', f)).find(existsSync) ?? null;
@@ -420,11 +320,12 @@ function resolveRelativeTarget(relPath: string, spec: string): string | null {
 }
 
 function isCrossPackageRelative(relPath: string, spec: string): boolean {
-  if (/^\.\.\/\.\.\/packages\//.test(spec)) return true;
+  const srcPkg = pkgOf(relPath);
+  if (srcPkg === null) return false;
   const target = resolveRelativeTarget(relPath, spec);
   if (!target) return false;
   const dstPkg = pkgOf(target);
-  return dstPkg !== null && dstPkg !== pkgOf(relPath);
+  return dstPkg !== null && dstPkg !== srcPkg;
 }
 
 function collectFiles(root: string, dir: string, out: string[]): void {
@@ -442,7 +343,7 @@ function collectExports(realRoot: string, absFile: string, visited: Set<string>)
   visited.add(absFile);
   let text: string;
   try {
-    text = stripComments(readFileSync(absFile, 'utf8'));
+    text = stripCommentsAndStrings(readFileSync(absFile, 'utf8'));
   } catch {
     return syms;
   }
@@ -605,7 +506,7 @@ function checkZeroConfigFile(realRoot: string, raw: string, severity: 'warn' | '
   } catch {
     return;
   }
-  const clean = rawText.includes('//') || rawText.includes('/*') ? stripComments(rawText) : rawText;
+  const clean = stripCommentsAndStrings(rawText);
   for (const m of clean.matchAll(IMPORT_RE)) {
     const spec = m[1] ?? m[2] ?? m[3] ?? m[4];
     if (!spec) continue;
@@ -764,7 +665,7 @@ function checkTargetFileManifest(
   const wantImp = checkImp && (raw.includes("'") || raw.includes('"') || raw.includes('`'));
   const wantOwn = Boolean(ownerRe?.test(raw));
   if (!wantImp && !wantOwn) return;
-  const clean = raw.includes('//') || raw.includes('/*') ? stripComments(raw) : raw;
+  const clean = stripCommentsAndStrings(raw);
   if (wantImp) checkManifestImports(relPath, realRel, clean, matched, add);
   if (wantOwn) checkManifestOwners(relPath, realRel, clean, ownerMap, add);
 }

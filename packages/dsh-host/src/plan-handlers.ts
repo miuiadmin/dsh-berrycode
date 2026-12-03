@@ -1089,7 +1089,9 @@ async function handleLockPlanAction(
   if (oracles.length > 0) store.upsertOracles(run.runId, oracles);
   for (const u of units) {
     mem.failSigs.delete(`${run.runId}:${u.unitId}`);
-    if (u.isSketch) mem.sketchReqIds.set(`${run.runId}:${u.unitId}`, [...u.reqIds]);
+    if (u.isSketch) {
+      mem.sketchReqIds.set(`${run.runId}:${u.unitId}`, [...(u.sketchReqIds?.length ? u.sketchReqIds : u.reqIds)]);
+    }
   }
   applyTr(store, run.runId, tr, { sliceId: asStr(args.sliceId) || null });
   resetC5IfPositiveTransition(state, run.runId, tr.event, undefined, run.workspaceTreeEpoch);

@@ -159,9 +159,12 @@ describe('V2-R10 opt-in baseline attribution', () => {
   });
 
   it('isBaselineAttributedFailure refuses when the option is off even if a signature was captured', () => {
+    // Include failedTestIds: count-only attribution without case identifiers is unsound (unittest-text / malformed
+    // reports could otherwise mask a different failing test that happens to yield the same failure count).
     const receipt = {
       oracleId: 'O-REG', ok: false, exitCode: 1, durationMs: 1, passedCount: 0, failedCount: 1, skippedCount: 0,
       coveredPaths: [], v8DiffCoverage: null, summary: 'Oracle failed (exit=1, passed=0, failed=1)', errorCode: 'ORACLE_FAILED' as const,
+      failedTestIds: ['f doubles'],
     };
     const oracle: OracleRecord = {
       oracleId: 'O-REG', reqIds: ['REQ-1'], kind: 'unit', argv: ['node'], proofStatus: 'failed', dirtyEpoch: 0, provenEpoch: null,
