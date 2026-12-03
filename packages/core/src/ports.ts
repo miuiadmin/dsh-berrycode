@@ -173,6 +173,11 @@ export interface OracleExecutionReceipt {
    * Used by V2-R10 baseline attribution so equal counts with different failing cases do not share a signature.
    */
   readonly failedTestIds?: readonly string[];
+  /**
+   * Normalized SHA-256 digest of the failure excerpt extracted from the machine report or stderr/stdout fallback on
+   * failed receipts; absent on passing receipts. Distinguishes mutated failure types/messages on the same test case.
+   */
+  readonly failureDigest?: string;
   readonly fileCoverage?: Readonly<Record<string, FileCoverageEntry>>;
   readonly coverageDegradedReason?: string;
   readonly baselineMatched?: boolean;

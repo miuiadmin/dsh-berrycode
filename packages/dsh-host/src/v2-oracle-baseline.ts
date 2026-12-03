@@ -230,10 +230,10 @@ export function baselineFailureSignature(
   const ids = normalizeFailedTestIds(r.failedTestIds).slice(0, 200);
   const idsPart = ids.length > 0 ? `:${ids.length}:${ids.join('|')}` : '';
   const normSummary = normalizeFailureExcerpt(r.summary);
-  const rawExcerpt = r.failureDigest ?? r.failureDetail ?? r.detail ?? '';
-  const normExcerpt = rawExcerpt ? normalizeFailureExcerpt(rawExcerpt) : '';
-  const excerptPart = normExcerpt ? `:${normExcerpt}` : '';
-  return `baseline:${sha256Hex(`${runId}:${oracleId}:${code}:${r.exitCode ?? 'null'}:${normSummary}${excerptPart}${idsPart}`)}`;
+  const digestPart = r.failureDigest ? `:${normalizeFailureExcerpt(r.failureDigest)}` : '';
+  const rawDetail = r.failureDetail || r.detail || '';
+  const detailPart = !digestPart && rawDetail ? `:${normalizeFailureExcerpt(rawDetail)}` : '';
+  return `baseline:${sha256Hex(`${runId}:${oracleId}:${code}:${r.exitCode ?? 'null'}:${normSummary}${digestPart}${detailPart}${idsPart}`)}`;
 }
 
 /** Pre-run WIP never counts as pre-existing here: only files in baseCommitSha make an oracle a regression oracle. */

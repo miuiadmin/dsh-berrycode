@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FileCoverageEntry, OracleExecutionReceipt } from '@berrycode/core';
+import { buildCodeMask, skipJsQuoted } from './import-graph.js';
 
 const TEST_FILE_RE =
   /(?:^|\/)(?:__tests__|tests)\/|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|rs|py)$/i;
@@ -629,29 +630,6 @@ function findPythonEmptyTestBodies(sourceText: string): EmptyTestBodyFinding[] {
   return findings;
 }
 
-function buildCodeMask(source: string): Uint8Array {
-  const mask = new Uint8Array(source.length);
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i]!;
-    const next = source[i + 1] ?? '';
-    if (ch === '/' && next === '/') {
-      while (i < source.length && source[i] !== '\n') i += 1;
-    } else if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
-      i = Math.min(source.length, i + 2);
-    } else if (ch === '"' || ch === "'" || ch === '`') {
-      const end = skipQuoted(source, i);
-      i = end < 0 ? source.length : end;
-    } else {
-      mask[i] = 1;
-      i += 1;
-    }
-  }
-  return mask;
-}
-
 interface ScanSrc {
   readonly text: string;
   readonly mask: Uint8Array;
@@ -678,22 +656,12 @@ function findCodeBalancedEnd(src: ScanSrc, openIdx: number, open: string, close:
   return -1;
 }
 
-/** Index just past the closing quote of the literal opening at `idx`; -1 when unterminated. */
-function skipQuoted(text: string, idx: number): number {
-  const q = text[idx]!;
-  for (let i = idx + 1; i < text.length; i += 1) {
-    if (text[i] === '\\') i += 1;
-    else if (text[i] === q) return i + 1;
-  }
-  return -1;
-}
-
 /** Skips an optional `.each(table)` or `.each\`table\`` suffix; returns -1 on malformed input. */
 function skipEachSuffix(src: ScanSrc, idx: number): number {
   const i = skipWs(src.text, idx);
   if (!src.text.startsWith('.each', i)) return idx;
   const j = skipWs(src.text, i + 5);
-  if (src.text[j] === '`') return skipQuoted(src.text, j);
+  if (src.text[j] === '`') return skipJsQuoted(src.text, j);
   if (src.text[j] !== '(') return -1;
   const end = findCodeBalancedEnd(src, j, '(', ')');
   return end < 0 ? -1 : end + 1;
@@ -771,7 +739,7 @@ function parseTestCall(src: ScanSrc, afterHead: number): ParsedTestBlock | null 
   const callEnd = findCodeBalancedEnd(src, callOpen, '(', ')');
   const nameStart = skipWs(src.text, callOpen + 1);
   if (callEnd < 0 || !/['"`]/.test(src.text[nameStart] ?? '')) return null;
-  const nameEnd = skipQuoted(src.text, nameStart);
+  const nameEnd = skipJsQuoted(src.text, nameStart);
   if (nameEnd < 0) return null;
   const comma = skipWs(src.text, nameEnd);
   if (src.text[comma] !== ',') return null;

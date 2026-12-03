@@ -199,6 +199,7 @@ interface VitestAssertionResult {
   title?: string;
   fullName?: string;
   ancestorTitles?: string[];
+  failureMessages?: string[];
 }
 
 interface VitestJestJson {
@@ -211,6 +212,7 @@ interface VitestJestJson {
   testResults?: {
     name?: string;
     status?: string;
+    message?: string;
     assertionResults?: VitestAssertionResult[];
   }[];
 }
@@ -562,6 +564,26 @@ function tapFailedIds(s: string): string[] {
   }
   flush();
   return ids;
+}
+
+/** Extracts sorted failure messages from a Vitest or Jest JSON report for failure-digest calculation. */
+export function extractVjFailureMessages(content: string): string[] {
+  const s = content.trim();
+  if (!s) return [];
+  let d: VitestJestJson;
+  try {
+    d = JSON.parse(s.includes('{') ? s.slice(s.indexOf('{')) : s) as VitestJestJson;
+  } catch {
+    return [];
+  }
+  const msgs: string[] = [];
+  for (const r of d.testResults ?? []) {
+    for (const a of r.assertionResults ?? []) {
+      if (a.status === 'failed' && Array.isArray(a.failureMessages)) msgs.push(...a.failureMessages);
+    }
+    if (r.status === 'failed' && typeof r.message === 'string' && r.message.trim()) msgs.push(r.message);
+  }
+  return [...new Set(msgs.map((m) => m.trim()).filter(Boolean))].sort().slice(0, 20);
 }
 
 /** 统一 LCOV 解析器：提取命中源码相对路径与行覆盖率。 */

@@ -123,7 +123,7 @@ const INERT_GUARD_DECL_RE =
 const HASH_COMMENT_FILE_RE = /(?:\.(?:pyi?|sh|bash|zsh|ya?ml|toml|rb|r|ini|conf)|(?:^|\/)(?:Dockerfile|Makefile))$/i;
 const GO_FILE_RE = /\.go$/i;
 const KEEP_STR_RE = /^['"`](?:NODE_ENV|VITEST|JEST_WORKER_ID|test|vitest|jest|mocha|pytest|spec|expect|exit|skip|todo)['"`]$/i;
-const ARGV_TOK_RE = /vitest|jest|mocha|pytest|spec|test/i;
+const ARGV_TOK_RE = /\b(?:vitest|jest|mocha|pytest|spec|test)\b/i;
 const REGEX_KW_RE = /^(?:return|case|throw|in|of|typeof|void|delete|await|yield|new|else|do)$/;
 const CTRL_KW_RE = /^(?:if|while|for|with)$/;
 const REGEX_OP_CHARS = '=([{,:;!?&|^~+-*%}/>';
@@ -139,7 +139,10 @@ const TEST_SNIFF_RULES: readonly PatternRule[] = [
     re: /\bNODE_ENV\b(?:['"`]\s*\])?\s*[!=]==?\s*(['"`])test\1|(['"`])test\2\s*[!=]==?\s*(?:process\s*\??\.\s*env(?:\s*\??\.\s*|\s*(?:\?\.\s*)?\[\s*['"`]?))?NODE_ENV\b/,
     label: 'NODE_ENV test check',
   },
-  { re: /\bprocess\s*\??\.\s*argv\b[^;\n]*(?:vitest|jest|mocha|pytest|spec|test)/i, label: 'process.argv test sniffing' },
+  {
+    re: /\bprocess\s*\??\.\s*argv\b[^;{}\n]{0,120}(?:(?:[.(,?:]|=>|&&|\|\|)[ \t]*\n[^;{}\n]{0,120}|\n\s*\??\.[^;{}\n]{0,120}){0,3}\b(?:vitest|jest|mocha|pytest|spec|test)\b/i,
+    label: 'process.argv test sniffing',
+  },
   { re: /\bimport\s*\.\s*meta(?:\s*\??\.\s*vitest\b|\s*(?:\?\.\s*)?\[\s*(['"`])vitest\1\s*\])/, label: 'import.meta.vitest' },
   { re: /\b(?:globalThis|global)(?:\s*\??\.\s*expect\b|\s*(?:\?\.\s*)?\[\s*(['"`])expect\1\s*\])/, label: 'globalThis.expect' },
   { re: /\bprocess(?:\s*\??\.\s*exit|\s*(?:\?\.\s*)?\[\s*(['"`])exit\1\s*\])\s*\(\s*0\s*\)/, label: 'process.exit(0)' },
@@ -211,7 +214,7 @@ function maskStringLiteral(strs: Map<string, number>, q: string, raw: string, fu
   const id = strs.get(m) ?? strs.size;
   const tok = ARGV_TOK_RE.exec(raw)?.[0];
   strs.set(m, id);
-  return `${q}S${id}${tok ? `_${tok}` : ''}${q}`;
+  return `${q}S${id}${tok ? ` ${tok}` : ''}${q}`;
 }
 
 function setLexFlags(state: LexerState, canRegex: boolean, canSelfClose: boolean, canJsx = false, lastWord = ''): void {
@@ -747,7 +750,7 @@ function buildContiguousHunks(added: readonly StrippedLine[]): HunkSpan[] {
       parts.push(c);
       len += 1 + c.length;
     }
-    const joined = parts.join(' ');
+    const joined = parts.join('\n');
     if (joined.trim()) hunks.push({ startIdx, joined, offsets });
   }
   return hunks;

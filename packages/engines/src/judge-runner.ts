@@ -10,6 +10,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   classifyFailure,
+  sha256Hex,
   type BerryErrorCode,
   type CancelSignal,
   type FailureCategory,
@@ -31,6 +32,7 @@ import {
   augmentWithMachineReport,
   extractExecutedTestCount,
   extractFailedTestIds,
+  extractVjFailureMessages,
   ID_BEARING_FORMATS,
   parseMachineReport,
   stripBin,
@@ -235,7 +237,177 @@ type ReceiptMaker = (
   cov?: CoverageSummary,
   errorCode?: BerryErrorCode,
   failureCategory?: FailureCategory,
+  failureDigest?: string,
 ) => OracleExecutionReceipt;
+
+const ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
+const TAP_DUR_RE = /\bduration_ms\s*:\s*\d+(?:\.\d+)?/gi;
+const ISO_TS_RE = /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/g;
+const CLOCK_TIME_RE = /\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g;
+const DURATION_RE = /\b\d+(?:\.\d+)?\s*(?:ms|ns|us|µs|s)\b/gi;
+const FILE_URL_RE = /\bfile:\/\/[^\s)]+/gi;
+const PY_FILE_QUOTE_RE = /\bFile\s+"[^"]+"/g;
+const WIN_ABS_PATH_RE = /\b[A-Za-z]:\\[^\s:()'"\x60,;]+(?::\d+(?::\d+)?)?/g;
+const POSIX_ABS_PATH_RE = /(?:^|(?<=[\s(\["'=]))(?:\/[^/\s:()'"\x60,;]+)+(?::\d+(?::\d+)?)?/g;
+const REL_SLASH_PATH_RE = /(?:^|(?<=[\s(\["'=]))(?:[\w.-]+\/)+[\w.-]+\.[A-Za-z][A-Za-z0-9]*(?::\d+(?::\d+)?)?/g;
+const FILE_LINE_RE = /\b[\w.-]+\.[A-Za-z][A-Za-z0-9]*:\d+(?::\d+)?\b/g;
+const LINE_COL_NUM_RE = /(?<=[^\d\s]):\d+(?::\d+)?\b|:\d+:\d+\b/g;
+const LINE_WORD_RE = /\bline\s+\d+\b/gi;
+const COL_WORD_RE = /\bcol(?:umn)?\s+\d+\b/gi;
+const HEX_ADDR_RE = /\b0x[0-9a-f]{4,}\b/gi;
+const STREAM_ERR_RE = /\b(?:error|exception|fail(?:ed)?|panic|assertion|syntaxerror|typeerror|referenceerror|rangeerror|cannot|err_)\b/i;
+
+/** Strips volatile paths, line/column numbers, timestamps, durations, and ANSI codes from a failure excerpt. */
+export function normalizeFailureExcerpt(raw: string): string {
+  return raw
+    .replace(ANSI_RE, '')
+    .replace(TAP_DUR_RE, 'duration_ms:<dur>')
+    .replace(ISO_TS_RE, '<ts>')
+    .replace(CLOCK_TIME_RE, '<time>')
+    .replace(DURATION_RE, '<dur>')
+    .replace(FILE_URL_RE, '<path>')
+    .replace(PY_FILE_QUOTE_RE, 'File <path>')
+    .replace(WIN_ABS_PATH_RE, '<path>')
+    .replace(POSIX_ABS_PATH_RE, '<path>')
+    .replace(REL_SLASH_PATH_RE, '<path>')
+    .replace(FILE_LINE_RE, '<path>')
+    .replace(LINE_COL_NUM_RE, ':<n>')
+    .replace(LINE_WORD_RE, 'line <n>')
+    .replace(COL_WORD_RE, 'col <n>')
+    .replace(HEX_ADDR_RE, '<hex>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 2048);
+}
+
+function junitFailureExcerpt(s: string): string {
+  const msgs: string[] = [];
+  const re = /<(failure|error)\b([^>]*)>([\s\S]*?)<\/\1>|<(failure|error)\b([^>]*?)\/>/g;
+  for (const m of s.matchAll(re)) {
+    const attrs = m[2] ?? m[5] ?? '';
+    const typ = attrs.match(/\btype="([^"]*)"/)?.[1]?.trim() ?? '';
+    const msg = attrs.match(/\bmessage="([^"]*)"/)?.[1]?.trim() ?? '';
+    const combined = [typ, msg, (m[3] ?? '').trim()].filter(Boolean).join(' ');
+    if (combined) msgs.push(combined);
+  }
+  return [...new Set(msgs)].sort().slice(0, 20).join('\n');
+}
+
+function goFailureExcerpt(s: string): string {
+  const outByKey = new Map<string, string[]>();
+  const failedKeys = new Set<string>();
+  for (const line of s.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const ev = JSON.parse(line) as { Action?: string; Package?: string; Test?: string; Output?: string };
+      const key = `${ev.Package ?? ''}:${ev.Test ?? ''}`;
+      if (ev.Action === 'output' && typeof ev.Output === 'string' && !/^===\s+(?:RUN|PAUSE|CONT)\b/.test(ev.Output)) {
+        const arr = outByKey.get(key) ?? [];
+        arr.push(ev.Output.trimEnd());
+        outByKey.set(key, arr);
+      } else if (ev.Action === 'fail' || ev.Action === 'build-fail') {
+        failedKeys.add(key);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  const msgs = [...failedKeys].sort().map((k) => (outByKey.get(k) ?? []).join('\n').trim()).filter(Boolean);
+  if (msgs.length > 0) return msgs.slice(0, 20).join('\n');
+  return [...s.matchAll(/^--- FAIL:[\s\S]*?(?=\r?\n(?:---|===|FAIL|PASS)|$(?![\s\S]))/gm)]
+    .map((m) => m[0].trim())
+    .sort()
+    .slice(0, 20)
+    .join('\n');
+}
+
+function cargoFailureExcerpt(s: string): string {
+  const msgs: string[] = [];
+  for (const line of s.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const ev = JSON.parse(line) as {
+        reason?: string;
+        message?: { level?: string; message?: string; rendered?: string };
+        type?: string;
+        event?: string;
+        name?: string;
+        stdout?: string;
+      };
+      if (ev.reason === 'compiler-message' && ev.message?.level === 'error') {
+        msgs.push(ev.message.rendered ?? ev.message.message ?? '');
+      } else if (ev.type === 'test' && ev.event === 'failed' && ev.stdout) {
+        msgs.push(`${ev.name ?? ''} ${ev.stdout}`);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  if (msgs.length === 0) {
+    for (const m of s.matchAll(/^---- \S+ stdout ----\r?\n([\s\S]*?)(?=\r?\n---- |\r?\nfailures:|$(?![\s\S]))/gm)) msgs.push(m[1]!.trim());
+    for (const m of s.matchAll(/^(?:error(?:\[E\d+\])?:.*|thread '[^']+' panicked at.*)$/gm)) msgs.push(m[0]);
+  }
+  return [...new Set(msgs.map((m) => m.trim()).filter(Boolean))].sort().slice(0, 20).join('\n');
+}
+
+function tapFailureExcerpt(s: string): string {
+  const blocks: string[] = [];
+  let inYaml = false;
+  let cur: string[] = [];
+  for (const line of s.split(/\r?\n/)) {
+    if (/^\s*---\s*$/.test(line)) {
+      inYaml = true;
+      cur = [];
+    } else if (inYaml && /^\s*\.\.\.\s*$/.test(line)) {
+      inYaml = false;
+      if (cur.length > 0) blocks.push(cur.join('\n'));
+    } else if (inYaml && !/^\s*(?:duration_ms|location|type):/.test(line)) {
+      const t = line.trim();
+      if (t) cur.push(t);
+    }
+  }
+  return [...new Set(blocks)].sort().slice(0, 20).join('\n');
+}
+
+function unittestFailureExcerpt(s: string): string {
+  return s
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l && !/^={10,}$|^-{10,}$|^Ran \d+ tests? in \d+(?:\.\d+)?s/.test(l))
+    .slice(0, 80)
+    .join('\n');
+}
+
+const REPORT_EXCERPT_EXTRACTORS: Readonly<Record<ReportFormat, (s: string) => string>> = {
+  'vitest-json': (s) => extractVjFailureMessages(s).join('\n'),
+  'jest-json': (s) => extractVjFailureMessages(s).join('\n'),
+  'junit-xml': junitFailureExcerpt,
+  'go-json': goFailureExcerpt,
+  'cargo-json': cargoFailureExcerpt,
+  'node-tap': tapFailureExcerpt,
+  'unittest-text': unittestFailureExcerpt,
+};
+
+function fallbackStreamExcerpt(stderr: string, stdout: string): string {
+  const text = stderr.trim() || stdout.trim();
+  if (!text) return '';
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const hits = lines.filter((l) => STREAM_ERR_RE.test(l));
+  return (hits.length > 0 ? hits : lines.slice(-15)).slice(0, 30).join('\n');
+}
+
+/** Extracts a bounded, normalized SHA-256 digest of failure details from a machine report or stderr/stdout fallback. */
+export function extractFailureDigest(
+  format: ReportFormat,
+  content: string,
+  stderr = '',
+  stdout = '',
+): string | undefined {
+  const rawReportExcerpt = content.trim() ? REPORT_EXCERPT_EXTRACTORS[format](content) : '';
+  const raw = rawReportExcerpt.trim() || fallbackStreamExcerpt(stderr, stdout);
+  const norm = raw ? normalizeFailureExcerpt(raw) : '';
+  return norm ? sha256Hex(norm) : undefined;
+}
 
 function checkUnittestStartDirs(argv: readonly string[], runCwd: string, absRoot: string): string | null {
   for (let i = Math.max(0, argv.indexOf('unittest') + 1); i < argv.length; i += 1) {
@@ -315,6 +487,7 @@ async function runBuildBeforeTestPhase(
       undefined,
       'ORACLE_FAILED',
       classifyFailure({ exitCode: b.exitCode, stderrTail: b.stderr.slice(-4096), infraTimeout: b.timedOut }),
+      extractFailureDigest('node-tap', '', b.stderr, b.stdout),
     );
     return { ok: false, receipt };
   }
@@ -433,6 +606,23 @@ function preflightOracleInputs(
   return { ok: true, framework: val.framework, absRoot, runCwd };
 }
 
+function attachReceiptExtras(
+  receipt: OracleExecutionReceipt,
+  format: ReportFormat,
+  rawReport: string,
+  proc: SpawnGroupResult,
+  failedTestIds: string[] | undefined,
+  executedTestCount: number | null,
+): ExecutedTestReceipt {
+  const failureDigest = receipt.ok ? undefined : extractFailureDigest(format, rawReport, proc.stderr, proc.stdout);
+  const extras = {
+    ...(failedTestIds === undefined ? {} : { failedTestIds }),
+    ...(executedTestCount === null ? {} : { executedTestCount }),
+    ...(failureDigest === undefined ? {} : { failureDigest }),
+  };
+  return Object.keys(extras).length === 0 ? receipt : { ...receipt, ...extras };
+}
+
 async function executeAugmentedOracle(params: {
   readonly input: InPlaceOracleInput;
   readonly opts: RunOracleOptions;
@@ -498,8 +688,7 @@ async function executeAugmentedOracle(params: {
     // R8: executed-case identifiers from the report (where it names cases) feed the submit-time receipt reconciliation.
     const executedTestCount = extractExecutedTestCount(aug.reportFormat, rawReport);
     const receipt = finalizeOracleReceipt(proc, parsed, cov, timeoutMs, mk, aug.reportFormat, executedTestCount);
-    const extras = { ...(failedTestIds === undefined ? {} : { failedTestIds }), ...(executedTestCount === null ? {} : { executedTestCount }) };
-    return Object.keys(extras).length === 0 ? receipt : { ...receipt, ...extras };
+    return attachReceiptExtras(receipt, aug.reportFormat, rawReport, proc, failedTestIds, executedTestCount);
   } finally {
     rmSync(reportDir, { recursive: true, force: true });
     if (v8Dir) rmSync(v8Dir, { recursive: true, force: true });
@@ -521,6 +710,7 @@ export async function runOracleInPlace(
     cov = { coveredPaths: [], lineRate: null },
     errorCode,
     failureCategory,
+    failureDigest,
   ) => ({
     oracleId: input.oracleId,
     ok,
@@ -536,6 +726,7 @@ export async function runOracleInPlace(
     ...(cov.degradedReason ? { coverageDegradedReason: cov.degradedReason } : {}),
     ...(errorCode ? { errorCode } : {}),
     ...(failureCategory ? { failureCategory } : {}),
+    ...(failureDigest ? { failureDigest } : {}),
   });
 
   const preflight = preflightOracleInputs(input, opts, mk);

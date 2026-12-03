@@ -70,114 +70,292 @@ function rsCandidates(fromRel: string, name: string): string[] {
 }
 
 const IMPORT_SPEC_PREFIX_RE = /(?:(?:^|[^\w$.])(?:from|import)|(?<![.\w$])(?:import|require)\s*\()\s*$/;
-
-function consumeBlockComment(src: string, start: number): { readonly text: string; readonly next: number } {
-  let out = '  ';
-  let i = start + 2;
-  while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
-    out += src[i] === '\n' ? '\n' : ' ';
-    i += 1;
-  }
-  if (i < src.length) {
-    out += '  ';
-    i += 2;
-  }
-  return { text: out, next: i };
-}
-
-function consumeQuotedLit(src: string, start: number, keep: boolean): { readonly text: string; readonly next: number } {
-  const q = src[start]!;
-  let out = q;
-  let i = start + 1;
-  while (i < src.length) {
-    const c = src[i]!;
-    i += 1;
-    if (c === '\\' && i < src.length) {
-      const nx = src[i]!;
-      out += keep ? c + nx : nx === '\n' ? ' \n' : '  ';
-      i += 1;
-    } else if (c === q || c === '\n') {
-      out += c;
-      break;
-    } else {
-      out += keep ? c : ' ';
-    }
-  }
-  return { text: out, next: i };
-}
+const REGEX_KW_RE = /^(?:return|case|throw|in|of|typeof|void|delete|await|yield|new|else|do|default)$/;
+const CTRL_KW_RE = /^(?:if|while|for|with)$/;
+const REGEX_OP_CHARS = '=([{,:;!?&|^~+-*%}>/';
 
 interface TplFrame {
   depth: number;
   readonly keep: boolean;
 }
 
-function consumeTplChunk(
-  src: string,
-  i: number,
-  stack: TplFrame[],
-): { readonly text: string; readonly next: number; readonly inTpl: boolean } {
-  const ch = src[i]!;
-  const nx = src[i + 1];
-  const keep = stack[stack.length - 1]!.keep;
-  if (ch === '\\' && nx !== undefined) {
-    return { text: keep ? ch + nx : nx === '\n' ? ' \n' : '  ', next: i + 2, inTpl: true };
-  }
-  if (ch === '`') {
-    stack.pop();
-    return { text: ch, next: i + 1, inTpl: false };
-  }
-  if (ch === '$' && nx === '{') return { text: '${', next: i + 2, inTpl: false };
-  return { text: keep || ch === '\n' ? ch : ' ', next: i + 1, inTpl: true };
+interface JsLexState {
+  i: number;
+  inTpl: boolean;
+  canRegex: boolean;
+  lastWord: string;
+  afterDot: boolean;
+  readonly tpl: TplFrame[];
+  readonly parenCtrl: boolean[];
 }
 
-/** Blank comments and non-import string/template literals while preserving newlines and module specifiers. */
-export function stripCommentsAndStrings(src: string): string {
-  let out = '';
-  let i = 0;
-  let inTpl = false;
-  const stack: TplFrame[] = [];
+function scanRegexLitEnd(src: string, start: number): number {
+  let i = start + 1;
+  let inCls = false;
   while (i < src.length) {
     const ch = src[i]!;
-    const nx = src[i + 1];
-    if (inTpl) {
-      const step = consumeTplChunk(src, i, stack);
-      out += step.text;
-      i = step.next;
-      inTpl = step.inTpl;
-    } else if (ch === '/' && nx === '/') {
-      while (i < src.length && src[i] !== '\n') {
-        out += ' ';
-        i += 1;
-      }
-    } else if (ch === '/' && nx === '*') {
-      const blk = consumeBlockComment(src, i);
-      out += blk.text;
-      i = blk.next;
-    } else if (ch === "'" || ch === '"') {
-      const str = consumeQuotedLit(src, i, IMPORT_SPEC_PREFIX_RE.test(out));
-      out += str.text;
-      i = str.next;
-    } else if (ch === '`') {
-      stack.push({ depth: 0, keep: IMPORT_SPEC_PREFIX_RE.test(out) });
-      out += ch;
+    if (ch === '\n' || ch === '\r') return -1;
+    if (ch === '\\') {
+      if (i + 1 >= src.length || src[i + 1] === '\n' || src[i + 1] === '\r') return -1;
+      i += 2;
+      continue;
+    }
+    if (inCls) {
+      if (ch === ']') inCls = false;
       i += 1;
-      inTpl = true;
-    } else if (stack.length > 0 && ch === '{') {
-      stack[stack.length - 1]!.depth += 1;
-      out += ch;
+    } else if (ch === '[') {
+      inCls = true;
       i += 1;
-    } else if (stack.length > 0 && ch === '}') {
-      const top = stack[stack.length - 1]!;
-      out += ch;
+    } else if (ch === '/') {
       i += 1;
-      if (top.depth === 0) inTpl = true;
-      else top.depth -= 1;
+      while (i < src.length && /[a-z]/i.test(src[i]!)) i += 1;
+      return i;
     } else {
-      out += ch;
       i += 1;
     }
   }
-  return out;
+  return -1;
+}
+
+/** Scan `'...'` or `"..."` starting at `start`. Returns `end >= 0` when closed, or `-(end + 1)` when terminated by `\n`/EOF. */
+function scanQuotedEnd(src: string, start: number): number {
+  const q = src[start]!;
+  let i = start + 1;
+  while (i < src.length) {
+    const c = src[i]!;
+    i += 1;
+    if (c === '\\' && i < src.length) i += 1;
+    else if (c === q) return i;
+    else if (c === '\n') return -(i + 1);
+  }
+  return -(i + 1);
+}
+
+function stepTpl(src: string, st: JsLexState, out: { buf: string } | null): void {
+  const top = st.tpl[st.tpl.length - 1]!;
+  const ch = src[st.i]!;
+  const nx = src[st.i + 1];
+  if (ch === '\\' && nx !== undefined) {
+    if (out) out.buf += top.keep ? ch + nx : nx === '\n' ? ' \n' : '  ';
+    st.i += 2;
+  } else if (ch === '`') {
+    st.tpl.pop();
+    st.inTpl = false;
+    st.canRegex = false;
+    st.lastWord = '';
+    st.afterDot = false;
+    if (out) out.buf += '`';
+    st.i += 1;
+  } else if (ch === '$' && nx === '{') {
+    st.inTpl = false;
+    st.canRegex = true;
+    st.lastWord = '';
+    st.afterDot = false;
+    if (out) out.buf += '${';
+    st.i += 2;
+  } else {
+    if (out) out.buf += top.keep || ch === '\n' ? ch : ' ';
+    st.i += 1;
+  }
+}
+
+function consumeSlashToken(src: string, st: JsLexState, out: { buf: string } | null): boolean {
+  const nx = src[st.i + 1];
+  if (nx === '/') {
+    const nl = src.indexOf('\n', st.i + 2);
+    const end = nl < 0 ? src.length : nl;
+    if (out) out.buf += ' '.repeat(end - st.i);
+    st.i = end;
+    return true;
+  }
+  if (nx === '*') {
+    const close = src.indexOf('*/', st.i + 2);
+    const end = close < 0 ? src.length : close + 2;
+    if (out) out.buf += src.slice(st.i, end).replace(/[^\n]/g, ' ');
+    st.i = end;
+    return true;
+  }
+  if (st.canRegex) {
+    const end = scanRegexLitEnd(src, st.i);
+    if (end > st.i) {
+      if (out) out.buf += `/${' '.repeat(end - st.i - 2)}/`;
+      st.i = end;
+      st.canRegex = false;
+      st.lastWord = '';
+      st.afterDot = false;
+      return true;
+    }
+  }
+  return false;
+}
+
+function consumeQuoteOrTpl(src: string, st: JsLexState, out: { buf: string } | null, checkImport: boolean): boolean {
+  const ch = src[st.i]!;
+  if (ch === "'" || ch === '"') {
+    const keep = checkImport && IMPORT_SPEC_PREFIX_RE.test(out!.buf.slice(-256));
+    const rawEnd = scanQuotedEnd(src, st.i);
+    const end = rawEnd < 0 ? -rawEnd - 1 : rawEnd;
+    if (out) {
+      if (keep) out.buf += src.slice(st.i, end);
+      else if (rawEnd >= 0) out.buf += `${ch}${' '.repeat(end - st.i - 2)}${ch}`;
+      else out.buf += ch + src.slice(st.i + 1, end).replace(/[^\n]/g, ' ');
+    }
+    st.i = end;
+    st.canRegex = false;
+    st.lastWord = '';
+    st.afterDot = false;
+    return true;
+  }
+  if (ch === '`') {
+    const keep = checkImport && IMPORT_SPEC_PREFIX_RE.test(out!.buf.slice(-256));
+    st.tpl.push({ depth: 0, keep });
+    st.inTpl = true;
+    st.canRegex = false;
+    st.lastWord = '';
+    st.afterDot = false;
+    if (out) out.buf += ch;
+    st.i += 1;
+    return true;
+  }
+  return false;
+}
+
+const isIdentStart = (ch: string): boolean => /[A-Za-z_$]/.test(ch);
+const isWsChar = (ch: string): boolean => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+
+function emitCode(
+  out: { buf: string } | null,
+  mask: Uint8Array | null,
+  src: string,
+  from: number,
+  to: number,
+  markMask = true,
+): void {
+  if (out) out.buf += src.slice(from, to);
+  if (mask && markMask) mask.fill(1, from, to);
+}
+
+function stepBraceAtom(src: string, st: JsLexState, out: { buf: string } | null, mask: Uint8Array | null): void {
+  const ch = src[st.i]!;
+  let mark = true;
+  if (ch === '{') {
+    if (st.tpl.length > 0) st.tpl[st.tpl.length - 1]!.depth += 1;
+    st.canRegex = true;
+  } else {
+    const top = st.tpl[st.tpl.length - 1];
+    if (top && top.depth === 0) {
+      st.inTpl = true;
+      st.canRegex = false;
+      mark = false;
+    } else {
+      if (top) top.depth -= 1;
+      st.canRegex = true;
+    }
+  }
+  emitCode(out, mask, src, st.i, st.i + 1, mark);
+  st.lastWord = '';
+  st.afterDot = false;
+  st.i += 1;
+}
+
+function stepPunctAtom(src: string, st: JsLexState, out: { buf: string } | null, mask: Uint8Array | null): void {
+  const ch = src[st.i]!;
+  const nx = src[st.i + 1];
+  if (ch === '{' || ch === '}') {
+    stepBraceAtom(src, st, out, mask);
+    return;
+  }
+  if (ch === '(' || ch === ')') {
+    st.canRegex = ch === '(' ? (st.parenCtrl.push(CTRL_KW_RE.test(st.lastWord)), true) : (st.parenCtrl.pop() ?? false);
+    emitCode(out, mask, src, st.i, st.i + 1);
+    st.lastWord = '';
+    st.afterDot = false;
+    st.i += 1;
+    return;
+  }
+  if ((ch === '+' || ch === '-') && nx === ch) {
+    emitCode(out, mask, src, st.i, st.i + 2);
+    st.lastWord = '';
+    st.afterDot = false;
+    st.i += 2;
+    return;
+  }
+  emitCode(out, mask, src, st.i, st.i + 1);
+  const jsxClose = ch === '<' && nx === '/' && (src[st.i + 2] === '>' || isIdentStart(src[st.i + 2] ?? ''));
+  st.canRegex = ch === '.' ? false : ch === '<' ? !jsxClose : REGEX_OP_CHARS.includes(ch);
+  st.lastWord = '';
+  st.afterDot = ch === '.';
+  st.i += 1;
+}
+
+function stepCodeAtom(src: string, st: JsLexState, out: { buf: string } | null, mask: Uint8Array | null): void {
+  const ch = src[st.i]!;
+  if (isWsChar(ch)) {
+    emitCode(out, mask, src, st.i, st.i + 1);
+    st.i += 1;
+    return;
+  }
+  if (isIdentStart(ch)) {
+    let j = st.i + 1;
+    while (j < src.length && /[A-Za-z0-9_$]/.test(src[j]!)) j += 1;
+    const w = src.slice(st.i, j);
+    emitCode(out, mask, src, st.i, j);
+    st.canRegex = !st.afterDot && REGEX_KW_RE.test(w);
+    st.lastWord = st.afterDot ? '' : w;
+    st.afterDot = false;
+    st.i = j;
+    return;
+  }
+  if (ch >= '0' && ch <= '9') {
+    emitCode(out, mask, src, st.i, st.i + 1);
+    st.canRegex = false;
+    st.lastWord = '';
+    st.afterDot = false;
+    st.i += 1;
+    return;
+  }
+  stepPunctAtom(src, st, out, mask);
+}
+
+/** Blank comments and non-import string/template/regex literals while preserving newlines and module specifiers. */
+export function stripCommentsAndStrings(src: string): string {
+  const out = { buf: '' };
+  const st: JsLexState = { i: 0, inTpl: false, canRegex: true, lastWord: '', afterDot: false, tpl: [], parenCtrl: [] };
+  while (st.i < src.length) {
+    if (st.inTpl) stepTpl(src, st, out);
+    else if (src[st.i] === '/' && consumeSlashToken(src, st, out)) continue;
+    else if (!consumeQuoteOrTpl(src, st, out, true)) stepCodeAtom(src, st, out, null);
+  }
+  return out.buf;
+}
+
+/** Build a 0/1 code mask for JS/TS source (1 = executable/punctuation code, 0 = comments/strings/templates/regexes). */
+export function buildCodeMask(src: string): Uint8Array {
+  const mask = new Uint8Array(src.length);
+  const st: JsLexState = { i: 0, inTpl: false, canRegex: true, lastWord: '', afterDot: false, tpl: [], parenCtrl: [] };
+  while (st.i < src.length) {
+    if (st.inTpl) stepTpl(src, st, null);
+    else if (src[st.i] === '/' && consumeSlashToken(src, st, null)) continue;
+    else if (!consumeQuoteOrTpl(src, st, null, false)) stepCodeAtom(src, st, null, mask);
+  }
+  return mask;
+}
+
+/** Index just past the closing quote/backtick of a JS/TS string or template literal at `start`; -1 when unterminated. */
+export function skipJsQuoted(src: string, start: number): number {
+  const ch = src[start];
+  if (ch === '`') {
+    const st: JsLexState = { i: start + 1, inTpl: true, canRegex: false, lastWord: '', afterDot: false, tpl: [{ depth: 0, keep: false }], parenCtrl: [] };
+    while (st.i < src.length && st.tpl.length > 0) {
+      if (st.inTpl) stepTpl(src, st, null);
+      else if (src[st.i] === '/' && consumeSlashToken(src, st, null)) continue;
+      else if (!consumeQuoteOrTpl(src, st, null, false)) stepCodeAtom(src, st, null, null);
+    }
+    return st.tpl.length === 0 ? st.i : -1;
+  }
+  if (ch !== "'" && ch !== '"') return -1;
+  const end = scanQuotedEnd(src, start);
+  return end < 0 ? -1 : end;
 }
 
 /** Repo-relative files directly imported by `rel` (relative imports only, resolved on disk). */
