@@ -113,6 +113,24 @@ describe('BerryDock view model and single-line formatting (T2/T3)', () => {
     ]);
   });
 
+  it('offers Abort instead of Resume when PAUSED with exact CONTROL_PLANE_TAMPERED reason', () => {
+    const tampered = buildDockViewModel(
+      makeProjection({
+        tier: 3,
+        state: 'PAUSED',
+        activeUnitId: 'U5',
+        pauseReason: 'CONTROL_PLANE_TAMPERED',
+        assessDue: true,
+      }),
+    );
+    expect(tampered?.tone).toBe('paused');
+    expect(tampered?.text).toBe('T3 · PAUSED · r1/e3 · req 4/7 · unit U5 · paused: CONTROL_PLANE_TAMPERED · assess due');
+    expect(tampered?.actions).toEqual([
+      { id: 'abort', label: 'Abort', command: '/berry abort' },
+      { id: 'status', label: 'Status', command: '/berry status' },
+    ]);
+  });
+
   it('defaults pause reason to manual when omitted on PAUSED state', () => {
     const text = formatDockStatusText(makeProjection({ tier: 2, state: 'PAUSED', pauseReason: null }));
     expect(text).toContain(' · paused: manual');
@@ -234,5 +252,61 @@ describe('Cordis browser client plugin apply()', () => {
 
     descriptor?.onAction('resume');
     expect(sent).toEqual([{ sessionId: 'sess-t3', command: '/berry resume' }]);
+  });
+
+  it('slots.register wrapper resolves projection and dispatches commands from ctx when host omits useProjection/inputActions', () => {
+    interface MockEl {
+      readonly type: string;
+      readonly props: Record<string, unknown> | null;
+      readonly children: unknown[];
+    }
+    const prevReact = (globalThis as { React?: unknown }).React;
+    (globalThis as { React?: unknown }).React = {
+      createElement: (type: string, props: Record<string, unknown> | null, ...children: unknown[]): MockEl => ({
+        type,
+        props,
+        children,
+      }),
+    };
+
+    try {
+      let registeredComp: ((props?: Record<string, unknown>) => unknown) | undefined;
+      const sent: Array<{ sessionId: string | undefined; command: string }> = [];
+      const ctx: ClientPluginContext = {
+        slots: {
+          inject: (_slot, fn) => fn(),
+          register: (_opts, comp) => {
+            registeredComp = comp as (props?: Record<string, unknown>) => unknown;
+          },
+        },
+        connection: {
+          getSessionProjection: (sessionId, key) =>
+            sessionId === 'sess-slots' && key === PROJECTION_KEY
+              ? makeProjection({ runId: 'run-slots', tier: 3, state: 'PAUSED', pauseReason: 'CONTROL_PLANE_TAMPERED' })
+              : null,
+          sendCommand: (sessionId, command) => sent.push({ sessionId, command }),
+        },
+      };
+
+      apply(ctx);
+      expect(typeof registeredComp).toBe('function');
+
+      const tree = registeredComp?.({ sessionId: 'sess-slots' }) as MockEl | null;
+      expect(tree).not.toBeNull();
+      const buttons = (tree?.children ?? []).filter(
+        (c): c is MockEl => typeof c === 'object' && c !== null && (c as MockEl).type === 'button',
+      );
+      expect(buttons.map((b) => b.children[0])).toEqual(['Abort', 'Status']);
+      for (const btn of buttons) {
+        (btn.props?.onClick as (() => void) | undefined)?.();
+      }
+      expect(sent).toEqual([
+        { sessionId: 'sess-slots', command: '/berry abort' },
+        { sessionId: 'sess-slots', command: '/berry status' },
+      ]);
+    } finally {
+      if (prevReact === undefined) delete (globalThis as { React?: unknown }).React;
+      else (globalThis as { React?: unknown }).React = prevReact;
+    }
   });
 });

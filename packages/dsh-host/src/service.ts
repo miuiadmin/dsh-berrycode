@@ -31,13 +31,12 @@ import { canonWs, ControlPlaneTamperedError, type SqliteStateStore } from '@berr
 
 export type ChildGuardPolicy = 'readonly' | 'r1_r4';
 
-/** 宿主入参宽松投影：非字符串归空串、非对象归空对象（工具面与 workflow 门禁共用）。 */
 export const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 
 export const asRec = (v: unknown): Record<string, unknown> =>
   typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {};
 
-/** V2-R4 item 4: which run a writer settle is allowed to touch (`runId: null` = session without a binding: workspace set only). */
+// V2-R4 item 4: runId: null = unbound session (workspace set only).
 export interface WriterScope {
   readonly runId: string | null;
 }
@@ -101,7 +100,6 @@ const PAUSE_REASONS: ReadonlySet<string> = new Set<PauseReason>([
 const isPauseReason = (v: unknown): v is PauseReason =>
   typeof v === 'string' && PAUSE_REASONS.has(v);
 
-/** 按 Run 档位计算单向锁存工具清单：T0/T1=[]、T2=2 工具、T3=3 工具。 */
 export function latchedToolsForTier(tier: RunTier): readonly string[] {
   if (tier === 2) return T2_TOOLS;
   if (tier === 3) return T3_TOOLS;
@@ -123,7 +121,6 @@ export interface RunSnapshotOptions {
   readonly invariantEvidence?: Partial<InvariantEvidence>;
 }
 
-/** 由 Run 与记录集构造 FSM 纯输入快照；调用方仅覆盖自身语义相关字段。 */
 export function buildRunSnapshot(
   run: RunRecord,
   requirements: readonly RequirementRecord[],
@@ -167,8 +164,7 @@ export function buildRunSnapshot(
     requirements,
     units,
     oracles,
-    // W103：I2–I5 必须由调用方显式提交物理证据；缺省一律 false（fail-closed），attestationOk 仍按档位推导。
-    invariantEvidence: {
+  invariantEvidence: {
       controlPlaneOk: false,
       antiSlopOk: false,
       architectureOk: false,
@@ -188,11 +184,10 @@ function directSqlitePauseFallback(
   if (reason === 'CONTROL_PLANE_TAMPERED') {
     state.pauseReasons.set(runId, reason);
   }
-  // CONTROL_PLANE_TAMPERED 是已证实的篡改（哨兵失配/事务异常）：库里被伪造成 IDLE 也必须落 PAUSED 才是 fail-closed；
-  // 其他迟到的暂停请求仍不得覆写已关闭（IDLE）run 的终态（W97 F9/F12）。
+  // CONTROL_PLANE_TAMPERED overrides even IDLE; other late pauses never overwrite IDLE (W97).
   const closedGuard = reason === 'CONTROL_PLANE_TAMPERED' ? '' : " AND state!='IDLE'";
   const owner = store.ownerSessionOf(runId);
-  // F-03：兜底写也必须带所有权断言——租约过期后被别的会话合法接管的 Run 不得被陈旧宿主强制 PAUSED。
+  // F-03: ownership guard prevents stale host from overwriting a newly taken-over run.
   if (!owner || !store.dbPath || store.dbPath === ':memory:') return false;
 
   let db: DatabaseSync | undefined;
@@ -213,7 +208,7 @@ function directSqlitePauseFallback(
   return true;
 }
 
-/** 幂等将活跃 Run 置为 PAUSED 并落 transition 事件；`bestEffort` 为停机兜底模式（任意错误直写状态库）。 */
+// Idempotent transition to PAUSED; bestEffort falls back to direct SQLite update.
 export function pauseRunInStore(
   state: BerrycodeRuntimeState,
   store: SqliteStateStore | undefined,
@@ -286,7 +281,6 @@ export function pauseRunInStore(
   return transitioned;
 }
 
-/** HMR `'replacement'` 可保活的宿主内存状态容器；仅 `'removal'` 释放底层 SQLite 句柄。 */
 export class BerrycodeRuntimeState {
   readonly sessionToRun = new Map<string, SessionRunBinding>();
   readonly childToRootSession = new Map<string, string>();
@@ -314,7 +308,6 @@ export class BerrycodeRuntimeState {
   readonly pausedTurns = new Map<string, { readonly turn: number; readonly step: number }>();
   readonly compactionReanchorRuns = new Set<string>();
   readonly #runClearedListeners = new Set<(runId: string) => void>();
-  /** F4：Run 释放前的后台写者对账路径（由防火墙桥注册）；无路径可走即视为无法对账。 */
   readonly #runReleasers = new Set<(runId: string, keys: readonly string[]) => Promise<boolean>>();
   readonly #runReleasePending = new Map<string, Promise<void>>();
   readonly #runPausedListeners = new Set<(runId: string, reason: PauseReason) => unknown>();
@@ -329,7 +322,6 @@ export class BerrycodeRuntimeState {
     this.#now = options.now ?? (() => Date.now());
   }
 
-  /** 仅允许由 `/berry amend` 命令签发一次性人类修订令牌。 */
   issueHumanAmendToken(runId: string, note: string): HumanAmendToken {
     const entry: HumanAmendToken = Object.freeze({
       token: randomUUID(),
@@ -340,7 +332,6 @@ export class BerrycodeRuntimeState {
     return entry;
   }
 
-  /** 单次消费人类修订令牌：存在则删除并返回 true，否则返回 false。 */
   consumeHumanAmendToken(runId: string): boolean {
     return this.pendingHumanAmendTokens.delete(runId);
   }
@@ -359,10 +350,6 @@ export class BerrycodeRuntimeState {
     return this.pendingHumanDebtTokens.get(runId)?.delete(noteId) ?? false;
   }
 
-  /**
-   * 为会话单向锁存 Run 与工具面：显式清除前不可中途改写已锁存工具集；
-   * 启动即播入工作区已有 PTY/后台写者（Run 前启动的壳也计入）。
-   */
   latchSessionRun(
     sessionId: string,
     runId: string,
@@ -393,7 +380,6 @@ export class BerrycodeRuntimeState {
     return binding;
   }
 
-  /** 记录宿主已观测到的工作区 PTY/后台作业 id；工作区未知时归入 '' 并按 fail-closed 播入所有 Run。 */
   noteWorkspaceWriter(workspaceRoot: string | undefined, id: string): void {
     const k = canonWs(workspaceRoot ?? '');
     const s = this.liveWorkspaceWriters.get(k) ?? new Set<string>();
@@ -401,13 +387,9 @@ export class BerrycodeRuntimeState {
     this.liveWorkspaceWriters.set(k, s);
   }
 
-  /**
-   * job/settled 以同一身份键从 Run 与工作区活跃写者集移除；结算后不再阻塞后续 Run。
-   * V2-R4 item 4：带 `scope` 时只动「发出事件的 Run」的写者集与工作区集；不带 scope（Run 释放对账）才作用于全部 Run。
-   */
   settleWriters(keys: readonly string[], scope?: WriterScope): void {
     const own = scope?.runId ? this.activeBackgroundWriters.get(scope.runId) : undefined;
-    const runs = scope?.runId ? (own ? [own] : []) : [...this.activeBackgroundWriters.values()];
+    const runs = scope ? (own ? [own] : []) : [...this.activeBackgroundWriters.values()];
     for (const writers of runs) {
       for (const k of keys) {
         writers.delete(k);
@@ -430,7 +412,6 @@ export class BerrycodeRuntimeState {
     };
   }
 
-  /** F4：注册 Run 释放前的对账路径；返回 true 表示该 Run 的后台写者已全部结算/对账。 */
   registerRunReleaser(cb: (runId: string, keys: readonly string[]) => Promise<boolean>): () => void {
     this.#runReleasers.add(cb);
     return () => {
@@ -438,7 +419,6 @@ export class BerrycodeRuntimeState {
     };
   }
 
-  /** F4：等待 `clearSessionRun` 触发的异步对账/释放完成（无在途释放时立即返回）。 */
   async awaitRunReleased(runId: string): Promise<void> {
     await (this.#runReleasePending.get(runId) ?? Promise.resolve());
   }
@@ -450,11 +430,6 @@ export class BerrycodeRuntimeState {
     };
   }
 
-  /**
-   * V2-R03: notifies pause listeners (e.g. `releaseRunGoal`) and returns a promise that settles once every
-   * async listener has finished. Listener errors are swallowed; the promise never rejects.
-   * Sync callers can ignore it; `awaitPauseSettled(runId)` lets later async steps wait for the release.
-   */
   notifyRunPaused(runId: string, reason: PauseReason): Promise<void> {
     const pending: Promise<unknown>[] = [];
     for (const cb of [...this.#runPausedListeners]) {
@@ -474,7 +449,6 @@ export class BerrycodeRuntimeState {
     return all;
   }
 
-  /** Resolves after all pause listeners triggered so far for `runId` have settled (immediately if none). */
   awaitPauseSettled(runId: string): Promise<void> {
     return this.#pendingPauseReleases.get(runId) ?? Promise.resolve();
   }
@@ -530,12 +504,6 @@ export class BerrycodeRuntimeState {
     return desc;
   }
 
-  /**
-   * F4 / V2-R4 §3.2：Run 释放前不得直接丢弃其后台写者登记与 job 快照。写者登记保留到对账结束：注册的对账路径收到
-   * 「快照键 ∪ 仍登记的写者键」，路径负责结算；仍残留快照或写者 = 无法对账 → 把 Run 标为
-   * PAUSED(CONTROL_PLANE_TAMPERED)（IDLE 亦覆盖），然后释放。没有注册路径、路径返回 false 或抛错同样视为无法对账。
-   * 对账是异步的，快照与写者在对账结束后才删除；`awaitRunReleased` 可等待其完成。
-   */
   async #releaseRunBackgroundJobs(runId: string, workspaceRoot: string, writerIds: readonly string[]): Promise<void> {
     const keys = [
       ...[...this.bgJobSnapshots].filter(([, v]) => v.runId === runId).map(([k]) => k),
@@ -605,7 +573,7 @@ export class BerrycodeRuntimeState {
     }
     this.compactionReanchorRuns.delete(runId);
     this.contextPressureLatched.delete(runId);
-    // The writer registration (`activeBackgroundWriters`) outlives the maps above until the reconcile has settled it.
+  // Writer registrations stay until reconcile finishes.
     if (writerIds.length === 0) this.activeBackgroundWriters.delete(runId);
     void this.#releaseRunBackgroundJobs(runId, workspaceRoot, writerIds);
     for (const cb of [...this.#runClearedListeners]) {
@@ -617,7 +585,6 @@ export class BerrycodeRuntimeState {
     }
   }
 
-  /** Run 完结/取消/中止后清除会话锁存并回收该 Run 的无引用瞬态表项。 */
   clearSessionRun(sessionId: string): boolean {
     const existing = this.sessionToRun.get(sessionId);
     if (!existing) return false;
@@ -638,12 +605,10 @@ export class BerrycodeRuntimeState {
     return this.sessionToRun.get(sessionId)?.latchedTools ?? EMPTY_TOOLS;
   }
 
-  /** 沿子代理会话链向上溯源至根会话（cycle-safe）。 */
   resolveRootSession(sessionId: string): string {
     return this.#walkRoot(sessionId, false);
   }
 
-  /** 关闭并清空所有已打开的仓外 SQLite 句柄。 */
   disposeAllStores(): void {
     for (const s of new Set(this.stores.values())) {
       try {
@@ -668,7 +633,6 @@ function registerById<T extends { readonly id: string }>(
   };
 }
 
-/** Cordis `provide = ['berrycode']` 服务实现。 */
 export class BerrycodeServiceImpl implements BerrycodeService {
   readonly #state: BerrycodeRuntimeState;
   readonly #guards = new Map<string, BerrycodeGuardExt>();
@@ -734,12 +698,11 @@ export class BerrycodeServiceImpl implements BerrycodeService {
       const ev = events[i];
       if (!ev) continue;
       try {
+        if (ev.kind !== 'transition') continue;
         const payload = JSON.parse(ev.payloadJson) as Record<string, unknown>;
+        if (typeof payload.to === 'string' && payload.to !== 'PAUSED') break;
         if (isPauseReason(payload.pauseReason)) return payload.pauseReason;
-        if (ev.kind === 'transition') {
-          if (typeof payload.to === 'string' && payload.to !== 'PAUSED') break;
-          if (isPauseReason(payload.reason)) return payload.reason;
-        }
+        if (isPauseReason(payload.reason)) return payload.reason;
       } catch {
         /* ignore non-JSON payload */
       }

@@ -42,9 +42,29 @@ export interface FsIntentGuardDeps {
 
 function resolveActor(actor: unknown): { readonly agent?: DshAgent; readonly exec?: DshToolExecution } {
   if (!actor || typeof actor !== 'object') return {};
-  const rec = actor as { agent?: DshAgent; token?: string | symbol; name?: string };
-  if (rec.agent) return { agent: rec.agent, exec: actor as DshToolExecution };
-  return {};
+  const rec = actor as {
+    agent?: DshAgent;
+    id?: unknown;
+    sessionId?: unknown;
+    session?: unknown;
+    token?: unknown;
+    name?: unknown;
+  };
+  if (rec.agent && typeof rec.agent === 'object') {
+    return { agent: rec.agent, exec: actor as DshToolExecution };
+  }
+  const hasAgent =
+    (typeof rec.id === 'string' && rec.id.length > 0) ||
+    (rec.session !== null && typeof rec.session === 'object');
+  const hasExec =
+    (typeof rec.sessionId === 'string' && rec.sessionId.length > 0) ||
+    typeof rec.token === 'string' ||
+    typeof rec.token === 'symbol' ||
+    typeof rec.name === 'string';
+  return {
+    ...(hasAgent ? { agent: actor as DshAgent } : {}),
+    ...(hasExec ? { exec: actor as DshToolExecution } : {}),
+  };
 }
 
 function resolveBindingForActor(state: BerrycodeRuntimeState, agent?: DshAgent, exec?: DshToolExecution) {
@@ -168,11 +188,9 @@ function checkFsIntentPath(
 ): void {
   if (deps.state.ablated || deps.state.sessionToRun.size === 0) return;
   const { agent, exec } = resolveActor(actor);
-  const childId = agent?.id;
-  const childSid = dshAgentSessionId(agent);
-  const childPolicy =
-    (childId ? deps.state.childPolicies.get(childId) : undefined) ??
-    (childSid ? deps.state.childPolicies.get(childSid) : undefined);
+  const childPolicy = [agent?.id, dshAgentSessionId(agent), exec?.sessionId]
+    .map((id) => (id ? deps.state.childPolicies.get(id) : undefined))
+    .find((p) => p !== undefined);
   if (childPolicy === 'readonly') {
     throw errors.denied(`Read-only subagent cannot mutate filesystem path "${target.displayPath}"`);
   }

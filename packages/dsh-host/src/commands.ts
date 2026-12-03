@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
+  allowedEventsFrom,
   computeRequirementProof,
   transitionRun,
   type BerryErrorCode,
@@ -43,7 +44,12 @@ import {
   type SessionRunBinding,
 } from './service.js';
 import { fenceUntrusted } from './untrusted-fence.js';
-import { applyPendingGitUndo, type PendingGitUndoOutcome } from './bridges/firewall-git-undo.js';
+import {
+  applyPendingGitUndo,
+  loadPendingGitHeadRestore,
+  loadPendingGitUndo,
+  type PendingGitUndoOutcome,
+} from './bridges/firewall-git-undo.js';
 import { resetC5IfPositiveTransition } from './v2-tool-gates.js';
 
 export interface StartRunHookArgs {
@@ -271,11 +277,7 @@ async function getStore(
   return store;
 }
 
-/**
- * `patch` (e.g. `pauseReason`) joins the SAME transaction as the transition event, so `runs.pause_reason` can never
- * be observed on disk without its matching transition (V2-R3 S1 open-time consistency).
- */
-function applyFsmTransition(
+export function applyFsmTransition(
   store: SqliteStateStore,
   runId: string,
   ev: RunEvent,
@@ -313,7 +315,7 @@ function applyFsmTransition(
   });
 }
 
-/** W103：PAUSED 的来源状态——最后一条 to=PAUSED 的 transition 事件的 from（跨 resume 不回看旧暂停）。 */
+// W103: state before last PAUSED transition (stops at resume).
 function pausedFrom(store: SqliteStateStore, runId: string): RunState | null {
   const events = store.listEvents(runId);
   for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -412,7 +414,7 @@ async function handleRollback(
   };
 }
 
-/** 恢复类命令写前接管已过期/owner 已死的租约；仍被活着的持有者占用时不动（fencing 会拒绝）。 */
+/** 恢复类命令写前接管已过期/owner 已死的租约。 */
 function takeoverExpiredLease(
   store: SqliteStateStore,
   run: RunRecord,
@@ -420,9 +422,7 @@ function takeoverExpiredLease(
 ): CommandResult | undefined {
   if (run.ownerSessionId === rc.rootSessionId) return undefined;
   const stale = run.leaseExpiresAt <= Date.now() || !isOwnerProcessAlive(run.ownerPid);
-  // W115：PAUSED 是**已停止**状态，租约 fencing（防执行期僵尸续租写）在这里没有保护对象；
-  // 而用户恰恰是在暂停卡住后从新会话自救。此时即使原会话进程还活着也允许接管，
-  // 否则「暂停失败 → 新会话被 Workspace locked 挡住」就成了无解死结。
+  // W115
   const paused = run.state === 'PAUSED';
   if (!stale && !paused) return undefined;
   try {
@@ -433,26 +433,31 @@ function takeoverExpiredLease(
   }
 }
 
-/** 起 run 前的准入：控制面哨兵自检 → W114 接管残留 PAUSED。任一不过即返回失败结果。 */
-function prepareStartRun(store: SqliteStateStore, rc: ResolvedExecContext): CommandResult | undefined {
+async function prepareStartRun(store: SqliteStateStore, rc: ResolvedExecContext): Promise<CommandResult | undefined> {
   const sentinel = store.assertIntegritySentinel();
   if (!sentinel.ok) return fail('CONTROL_PLANE_TAMPERED', sentinel.detail);
-  const superseded = supersedeLeftoverPausedRun(store, rc);
+  const superseded = await supersedeLeftoverPausedRun(store, rc);
   return superseded.ok ? undefined : superseded.res;
 }
 
-/**
- * W114：新会话起 run 时，若工作区上只挂着一个 PAUSED 残留，自动收口它再开新的。
- * 修复前：上一个会话的 run 暂停失败/被 stall 后，用户开新会话重来只会撞
- * 「Workspace locked by session X (pid=, run=)」——一个他既看不懂也解不开的锁。
- * 只自动处理 PAUSED（暂停 = 没有在推进的工作）：SCOPING/EXECUTING/VERIFYING 仍严格拒绝实时并发。
- */
-function supersedeLeftoverPausedRun(
+async function supersedeLeftoverPausedRun(
   store: SqliteStateStore,
   rc: ResolvedExecContext,
-): { readonly ok: true } | { readonly ok: false; readonly res: CommandResult } {
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly res: CommandResult }> {
   const existing = store.getActiveRun(rc.ctx.workspaceRoot);
   if (!existing || existing.state !== 'PAUSED') return { ok: true };
+  if (
+    existing.pauseReason === 'CONTROL_PLANE_TAMPERED' ||
+    loadPendingGitUndo(store, existing.runId) !== null ||
+    loadPendingGitHeadRestore(store, existing.runId) !== null
+  ) {
+    return {
+      ok: false,
+      res: fail('CONTROL_PLANE_TAMPERED', `Run ${existing.runId} has tampering or pending git recovery; use /berry resume or /berry abort.`),
+    };
+  }
+  const gate = inFlightWriterGate(rc.deps.state, existing.runId);
+  if (gate) return { ok: false, res: gate };
   try {
     claimOwnershipForAbort(store, existing, rc);
     const aborted = applyFsmTransition(store, existing.runId, { type: 'abort' }, true, {
@@ -461,20 +466,19 @@ function supersedeLeftoverPausedRun(
     });
     if (!aborted.ok) return { ok: false, res: mapStoreErr(new Error(aborted.reason)) };
   } catch (err) {
-    // 接管失败就回落到原有的加锁报错，绝不静默吞掉并发保护。
     return { ok: false, res: mapStoreErr(err) };
   }
-  for (const [sid, b] of [...rc.deps.state.sessionToRun]) {
-    if (b.runId === existing.runId) rc.deps.state.clearSessionRun(sid);
-  }
+  await drainAndReleaseRun(
+    rc.deps.state,
+    existing.runId,
+    () => rc.deps.hooks?.onAbort?.({ runId: existing.runId, sessionId: rc.rootSessionId, ...rc.agentOpt }),
+  );
   return { ok: true };
 }
 
-/** 租约仍被活着的 owner 持有时先接管，否则 fencing 会拒绝 abort 写入。 */
 function claimOwnershipForAbort(store: SqliteStateStore, run: RunRecord, rc: ResolvedExecContext): void {
   const live = run.leaseExpiresAt > Date.now() && isOwnerProcessAlive(run.ownerPid);
   if (!live) return;
-  // PAUSED 下允许接管活着的持有者（同 W115）：暂停态没有正在推进的工作可被破坏。
   store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS, run.state === 'PAUSED' ? () => false : undefined);
 }
 
@@ -491,7 +495,7 @@ async function handleStart(
   if (rc.binding) rc.deps.state.clearSessionRun(rc.rootSessionId);
   const store = await getStore(rc.ctx.workspaceRoot, rc.deps.state, rc.deps.config, true);
   if (!store) return fail('INFRA_UNHEALTHY', 'Unable to open BerryCode state store.');
-  const ready = prepareStartRun(store, rc);
+  const ready = await prepareStartRun(store, rc);
   if (ready) return ready;
 
   const head = await execHardenedGit(rc.ctx.workspaceRoot, ['rev-parse', '--verify', 'HEAD']);
@@ -506,8 +510,6 @@ async function handleStart(
       ownerPid: rc.pid,
       leaseMs: DEFAULT_LEASE_MS,
       tier: parsed.tier,
-      // V2-R3 S1：行以 IDLE 落库，start_run transition 在下一事务里把 state 推到 SCOPING；两事务之间崩溃只会留下一个
-      // 无事件的 IDLE（终态、惰性、可打开），而不是无 transition 的非 IDLE run（开启期一致性校验会判篡改）。
       state: 'IDLE',
       originalObjective: parsed.objective,
       baseCommitSha,
@@ -531,6 +533,7 @@ async function handleStart(
     rc.ctx.workspaceRoot,
     parsed.tier,
   );
+  recordRootAgentSession(rc);
   await rc.deps.hooks?.onStartRun?.({
     runId: run.runId,
     tier: parsed.tier,
@@ -658,24 +661,36 @@ async function handleExport(
   };
 }
 
+function recordRootAgentSession(rc: ResolvedExecContext): void {
+  const aid = rc.agentOpt.agent?.id;
+  if (aid && aid !== rc.rootSessionId) {
+    rc.deps.state.childToRootSession.set(aid, rc.rootSessionId);
+  }
+}
+
+function evictOtherRunSessions(state: BerrycodeRuntimeState, runId: string, keepSid: string): void {
+  const evicted = new Set<string>();
+  for (const [sid, b] of [...state.sessionToRun]) {
+    if (b.runId === runId && sid !== keepSid) {
+      state.sessionToRun.delete(sid);
+      evicted.add(sid);
+    }
+  }
+  if (evicted.size === 0) return;
+  for (const [k, v] of [...state.childToRootSession]) {
+    if (!evicted.has(v)) continue;
+    if (k === keepSid) state.childToRootSession.delete(k);
+    else state.childToRootSession.set(k, keepSid);
+  }
+}
+
 async function handleResume(
   mode: 'exec' | 'replan',
   store: SqliteStateStore,
   run: RunRecord,
   rc: ResolvedExecContext,
 ): Promise<CommandResult> {
-  // R5：存活判定复用 store 的 owner 身份规则（pid 被复用 / 租约超出上限都算可接管），不再各自用 pid-only 探测。
-  const crashed = run.state !== 'PAUSED' && (run.ownerSessionId !== rc.rootSessionId || store.isLeaseTakeable(run));
-  let taken: RunRecord;
-  try {
-    taken = store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS);
-  } catch (err) {
-    return mapStoreErr(err);
-  }
-  // V2-R3 S2：CONTROL_PLANE_TAMPERED 是已证实的控制面篡改，只能由人类离线处置（`berrycode status` / `berrycode rollback`）
-  // 或在本会话 `/berry abort`。inbox 预注册钩子不经过 assertTamperEscapeOnly，所以拒绝必须落在 resume 本身。
-  // The persisted row is the authority: the sentinel has been verified OK just before, and the in-memory map may be
-  // stale after the offline `berrycode rollback --reanchor` cleared the row.
+  // V2-R3 S2: refuse tampered resume before lease takeover.
   const tampered = run.pauseReason === 'CONTROL_PLANE_TAMPERED';
   if (tampered) {
     return fail(
@@ -683,6 +698,13 @@ async function handleResume(
       `Run ${run.runId} is PAUSED(CONTROL_PLANE_TAMPERED): resume is refused. Run \`berrycode status\` / \`berrycode rollback\` offline, ` +
         'or send `/berry abort` to release the session.',
     );
+  }
+  const crashed = run.state !== 'PAUSED' && (run.ownerSessionId !== rc.rootSessionId || store.isLeaseTakeable(run));
+  let taken: RunRecord;
+  try {
+    taken = store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS);
+  } catch (err) {
+    return mapStoreErr(err);
   }
   let origin: RunState | null;
   if (crashed) {
@@ -699,7 +721,7 @@ async function handleResume(
   } else {
     origin = pausedFrom(store, taken.runId);
   }
-  // W103：停在 SCOPING 的 Run 只能回到 SCOPING（重锁计划）；resume_exec 不得绕过 plan_locked 守卫。
+  // W103: SCOPING pause can only resume_replan.
   const replan = mode === 'replan' || origin === 'SCOPING';
   const tr = applyFsmTransition(
     store,
@@ -707,22 +729,17 @@ async function handleResume(
     { type: replan ? 'resume_replan' : 'resume_exec' },
     true,
     {},
-    // Same tx as the resume transition: pause_reason is cleared exactly when the run leaves PAUSED.
     { pauseReason: null },
   );
   if (!tr.ok) return fail(tr.code, tr.reason);
   resetC5IfPositiveTransition(rc.deps.state, taken.runId, tr.event, undefined, taken.workspaceTreeEpoch);
-  for (const [sid, b] of rc.deps.state.sessionToRun) {
-    if (b.runId === taken.runId && sid !== rc.rootSessionId) {
-      rc.deps.state.sessionToRun.delete(sid);
-    }
-  }
+  evictOtherRunSessions(rc.deps.state, taken.runId, rc.rootSessionId);
   store.addWorkspaceScope(taken.workspaceRoot);
   rc.deps.state.stores.set(taken.workspaceRoot, store);
   rc.deps.state.latchSessionRun(rc.rootSessionId, taken.runId, taken.workspaceRoot, taken.tier);
+  recordRootAgentSession(rc);
   rc.deps.state.pauseReasons.delete(taken.runId);
   rc.deps.state.turnStopInterventions.delete(taken.runId);
-  // R4-F7: a commit made inside a flagged dispatch is undone softly (captured HEAD, direct child only) before the run continues.
   const undo = await applyPendingGitUndo(taken.runId, store);
   if (undo && !undo.ok) return fail('CONTROL_PLANE_TAMPERED', undo.text);
   const extra = await rc.deps.hooks?.onResume?.({
@@ -750,8 +767,7 @@ function resumeText(
   return `${base}${undoNote}${extraNote}`;
 }
 
-/** §3.2: a close-shaped command may not proceed past in-flight background writers or a pending firewall rollback. */
-function inFlightWriterGate(state: BerrycodeRuntimeState, runId: string): CommandResult | null {
+export function inFlightWriterGate(state: BerrycodeRuntimeState, runId: string): CommandResult | null {
   const writers = state.activeBackgroundWriters.get(runId);
   if (writers && writers.size > 0) {
     return fail(
@@ -764,18 +780,16 @@ function inFlightWriterGate(state: BerrycodeRuntimeState, runId: string): Comman
   return null;
 }
 
-/** Bounded wait for cancelled jobs to report `job/settled` so the final reconcile sees them gone (abort must not hang). */
 const WRITER_DRAIN_MS = 1_500;
 const WRITER_DRAIN_TICK_MS = 25;
 
-async function awaitWritersDrained(state: BerrycodeRuntimeState, runId: string): Promise<void> {
+export async function awaitWritersDrained(state: BerrycodeRuntimeState, runId: string): Promise<void> {
   const deadline = Date.now() + WRITER_DRAIN_MS;
   while ((state.activeBackgroundWriters.get(runId)?.size ?? 0) > 0 && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, WRITER_DRAIN_TICK_MS));
   }
 }
 
-/** 进程存活探测（EPERM 表示存在但无权发信号，仍算存活）。 */
 function isOwnerProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -785,66 +799,87 @@ function isOwnerProcessAlive(pid: number): boolean {
   }
 }
 
+export async function isWorkspaceCleanForCancel(ws: string): Promise<boolean> {
+  try {
+    return (await listDirtyPaths(ws)).every((d) => d.status === '!');
+  } catch {
+    return true;
+  }
+}
+
+export async function drainAndReleaseRun(
+  state: BerrycodeRuntimeState,
+  runId: string,
+  hook?: () => Promise<void> | void,
+  extraSid?: string,
+): Promise<void> {
+  await hook?.();
+  await awaitWritersDrained(state, runId);
+  if (extraSid) state.clearSessionRun(extraSid);
+  for (const [sid, b] of [...state.sessionToRun]) {
+    if (b.runId === runId) state.clearSessionRun(sid);
+  }
+  await state.awaitRunReleased(runId);
+}
+
+function handleIdempotentPaused(run: RunRecord, state: BerrycodeRuntimeState): CommandResult {
+  const reason = run.pauseReason ?? state.pauseReasons.get(run.runId) ?? 'HUMAN_PAUSE';
+  state.pauseReasons.set(run.runId, reason);
+  if (reason === 'CONTROL_PLANE_TAMPERED') {
+    return fail(
+      'CONTROL_PLANE_TAMPERED',
+      `Run ${run.runId} is PAUSED(CONTROL_PLANE_TAMPERED): run \`berrycode status\` / \`berrycode rollback\` offline, or \`/berry abort\`.`,
+    );
+  }
+  return {
+    ok: true,
+    text: `Run ${run.runId} is already PAUSED (${reason}); nothing to do. Use /berry resume to continue or /berry abort to end it.`,
+  };
+}
+
+async function precheckCancel(run: RunRecord, rc: ResolvedExecContext): Promise<CommandResult | null> {
+  const gate = inFlightWriterGate(rc.deps.state, run.runId);
+  if (gate) return gate;
+  if (!(await isWorkspaceCleanForCancel(rc.ws))) {
+    return fail('GUARD_BLOCKED', '存在未回滚脏变更，先回滚再 cancel');
+  }
+  return null;
+}
+
+export function checkStopEvent(run: RunRecord, ev: RunEvent): CommandResult | null {
+  if (allowedEventsFrom(run.state).includes(ev.type)) return null;
+  return fail('INVALID_TRANSITION', `${run.state} 不接受 ${ev.type}；可用：${allowedEventsFrom(run.state).join(', ')}`);
+}
+
 async function handleStopLifecycle(
   kind: 'pause' | 'cancel' | 'abort',
   store: SqliteStateStore,
   run: RunRecord,
   rc: ResolvedExecContext,
 ): Promise<CommandResult> {
-  // W113：暂停是幂等的——已经 PAUSED 时再点「暂停」应直接成功，而不是抛
-  // 「PAUSED 不接受 pause_or_stop」。桌面端仪表盘按钮在投影刷新前重复点击/旧状态渲染都会走到这里，
-  // 用户看到的却是看不懂的 FSM 报错。
-  if (kind === 'pause' && run.state === 'PAUSED') {
-    rc.deps.state.pauseReasons.set(run.runId, 'HUMAN_PAUSE');
-    return {
-      ok: true,
-      text: `Run ${run.runId} is already PAUSED (${run.pauseReason ?? 'HUMAN_PAUSE'}); nothing to do. Use /berry resume to continue or /berry abort to end it.`,
-    };
-  }
-  // cancel is a close: it is gated like berry_step close. abort is the human escape hatch and never is.
+  if (kind === 'pause' && run.state === 'PAUSED') return handleIdempotentPaused(run, rc.deps.state);
+  const ev: RunEvent = kind === 'pause' ? pauseEventFor(run.state, 'HUMAN_PAUSE') : { type: kind };
+  const blockedEv = checkStopEvent(run, ev);
+  if (blockedEv) return blockedEv;
   if (kind === 'cancel') {
-    const gate = inFlightWriterGate(rc.deps.state, run.runId);
-    if (gate) return gate;
+    const blocked = await precheckCancel(run, rc);
+    if (blocked) return blocked;
   }
-  let clean = true;
-  if (kind === 'cancel') {
-    try {
-      clean = (await listDirtyPaths(rc.ws)).every((d) => d.status === '!');
-    } catch {
-      clean = true;
-    }
-  }
-  // W116/W111：FSM 收尾写入受 run 作用域租约 fencing 约束（租约过期即拒绝，防止僵尸进程续租复活）。
-  // 因此恢复类命令必须先显式接管租约——否则一个 owner 进程已死、租约过期的 PAUSED run 会永久锁死
-  // 工作区，连 /berry abort 都写不进去（2026-12-02 桌面端实测死锁）。接管只对「已过期或 owner 已死」
-  // 的 run 生效；仍被存活持有者以有效租约占用的 run 由 takeoverRunLease 自己拒绝。
   const takeoverFailure = takeoverExpiredLease(store, run, rc);
   if (takeoverFailure) return takeoverFailure;
-  const ev: RunEvent = kind === 'pause' ? pauseEventFor(run.state, 'HUMAN_PAUSE') : { type: kind };
   const meta = kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {};
-  const tr = applyFsmTransition(store, run.runId, ev, clean, meta, kind === 'pause' ? { pauseReason: 'HUMAN_PAUSE' } : undefined);
+  const tr = applyFsmTransition(store, run.runId, ev, true, meta, kind === 'pause' ? { pauseReason: 'HUMAN_PAUSE' } : undefined);
   if (!tr.ok) return fail(tr.code, tr.reason);
   const hookArgs = { runId: run.runId, sessionId: rc.rootSessionId, ...rc.agentOpt };
   if (kind === 'pause') {
     rc.deps.state.pauseReasons.set(run.runId, 'HUMAN_PAUSE');
     await rc.deps.hooks?.onPause?.(hookArgs);
   } else {
-    // §3.2 / V2-R4: the hook cancels the run's background writers, so it must run while they are still registered;
-    // the release below then reconciles their snapshots and is awaited before the command reports success.
-    if (kind === 'cancel') await rc.deps.hooks?.onCancel?.(hookArgs);
-    else await rc.deps.hooks?.onAbort?.(hookArgs);
-    await awaitWritersDrained(rc.deps.state, run.runId);
-    rc.deps.state.clearSessionRun(rc.rootSessionId);
-    for (const [sid, b] of [...rc.deps.state.sessionToRun]) {
-      if (b.runId === run.runId) rc.deps.state.clearSessionRun(sid);
-    }
-    await rc.deps.state.awaitRunReleased(run.runId);
+    const h = kind === 'cancel' ? rc.deps.hooks?.onCancel : rc.deps.hooks?.onAbort;
+    await drainAndReleaseRun(rc.deps.state, run.runId, () => h?.(hookArgs), rc.rootSessionId);
   }
   const outcomeSuffix = tr.outcome ? ` (${tr.outcome})` : '';
-  return {
-    ok: true,
-    text: `Transitioned run ${run.runId}: ${tr.from} -> ${tr.to}${outcomeSuffix}.`,
-  };
+  return { ok: true, text: `Transitioned run ${run.runId}: ${tr.from} -> ${tr.to}${outcomeSuffix}.` };
 }
 
 async function handleActiveRunCommand(
@@ -938,6 +973,28 @@ async function handleStatelessCommand(
   return null;
 }
 
+function resolveExecContext(ctx: CommandExecContext, deps: CommandDeps): ResolvedExecContext {
+  const rootSessionId = deps.state.resolveRootSession(ctx.sessionId);
+  const binding = deps.state.sessionToRun.get(rootSessionId);
+  return {
+    ctx,
+    deps,
+    rootSessionId,
+    pid: ctx.pid ?? process.pid,
+    binding,
+    ws: binding?.workspaceRoot ?? ctx.workspaceRoot,
+    agentOpt: ctx.agent ? { agent: ctx.agent } : {},
+  };
+}
+
+export async function startBerryRun(
+  parsed: Extract<ParsedBerryCommand, { readonly kind: 'start' }>,
+  ctx: CommandExecContext,
+  deps: CommandDeps,
+): Promise<CommandResult> {
+  return handleStart(parsed, resolveExecContext(ctx, deps));
+}
+
 export async function executeBerryCommand(
   rawInput: string,
   ctx: CommandExecContext,
@@ -947,17 +1004,8 @@ export async function executeBerryCommand(
   if (parsed.kind === 'help') return { ok: true, text: USAGE_HELP };
   if (parsed.kind === 'invalid') return fail('GUARD_BLOCKED', parsed.detail);
 
-  const rootSessionId = deps.state.resolveRootSession(ctx.sessionId);
-  const binding = deps.state.sessionToRun.get(rootSessionId);
-  const rc: ResolvedExecContext = {
-    ctx,
-    deps,
-    rootSessionId,
-    pid: ctx.pid ?? process.pid,
-    binding,
-    ws: binding?.workspaceRoot ?? ctx.workspaceRoot,
-    agentOpt: ctx.agent ? { agent: ctx.agent } : {},
-  };
+  const rc = resolveExecContext(ctx, deps);
+  const { binding, rootSessionId } = rc;
 
   const statelessRes = await handleStatelessCommand(parsed, rc);
   if (statelessRes) return statelessRes;

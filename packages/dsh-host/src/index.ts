@@ -28,6 +28,7 @@ import {
   type SqliteStateStore,
 } from '@berrycode/engines';
 import { attachFirewallPostExecBridge, settleBackgroundJobs } from './bridges/firewall-post-exec.js';
+import { recordRootAgentBinding } from './bridges/firewall-helpers.js';
 import { attachFsIntentGuardBridge } from './bridges/fs-intent-guard.js';
 import {
   clearRunGoalRef,
@@ -90,6 +91,99 @@ export const provide = ['berrycode'] as const;
 interface UsageBaseline {
   readonly tokens: number;
   readonly usd: number;
+}
+
+interface RetainedMeterEntry {
+  tokens: number;
+  usd: number | null;
+  finalized: boolean;
+}
+
+interface RetainedMeterTotals {
+  tokens: number;
+  usd: number;
+  hasPrice: boolean;
+}
+
+interface RetainedMeterState {
+  readonly recordedByKey: Map<string, RetainedMeterEntry>;
+  readonly runKeys: Map<string, Set<string>>;
+  readonly runTotals: Map<string, RetainedMeterTotals>;
+}
+
+const USAGE_BASELINES_SYMBOL = Symbol.for('dsh-berrycode.usageBaselines');
+const METER_DEDUP_SYMBOL = Symbol.for('dsh-berrycode.meterDedup');
+
+function getRetainedUsageBaselines(state: BerrycodeRuntimeState): Map<string, UsageBaseline> {
+  const rec = state as unknown as Record<symbol, Map<string, UsageBaseline> | undefined>;
+  return (rec[USAGE_BASELINES_SYMBOL] ??= new Map<string, UsageBaseline>());
+}
+
+function getRetainedMeterState(state: BerrycodeRuntimeState): RetainedMeterState {
+  const rec = state as unknown as Record<symbol, RetainedMeterState | undefined>;
+  return (rec[METER_DEDUP_SYMBOL] ??= {
+    recordedByKey: new Map(),
+    runKeys: new Map(),
+    runTotals: new Map(),
+  });
+}
+
+function extractMeterDedupKey(ev: DshSessionEvent): string | null {
+  const p = ev.payload ?? (ev as { readonly data?: Record<string, unknown> }).data;
+  const sid = typeof ev.sessionId === 'string' && ev.sessionId ? ev.sessionId : typeof p?.sessionId === 'string' ? p.sessionId : '';
+  if (!sid) return null;
+  const msg = p?.message && typeof p.message === 'object' ? (p.message as Record<string, unknown>) : undefined;
+  const ex = ev as { readonly messageId?: unknown; readonly id?: unknown; readonly attemptId?: unknown };
+  const cands = [p?.messageId, msg?.id, ex.messageId, p?.turnId, p?.id, ex.id, p?.attemptId, ex.attemptId];
+  const did = cands.find((c): c is string => typeof c === 'string' && c.length > 0);
+  return did ? `${sid}:${did}` : null;
+}
+
+function extractEventCostUsd(ev: DshSessionEvent): number | null {
+  const p = ev.payload ?? (ev as { readonly data?: Record<string, unknown> }).data;
+  return typeof p?.costUsd === 'number' && Number.isFinite(p.costUsd) && p.costUsd >= 0 ? p.costUsd : null;
+}
+
+function applyRetainedMeterDelta(
+  retained: RetainedMeterState,
+  localSeen: Map<string, number>,
+  runId: string,
+  deltaTokens: number,
+  totals: RunUsageSnapshot,
+  ev: DshSessionEvent,
+): RunUsageSnapshot | null {
+  const key = extractMeterDedupKey(ev);
+  const evCost = extractEventCostUsd(ev);
+  let addTokens = deltaTokens;
+  let addUsd = evCost ?? 0;
+  let priced = evCost !== null;
+  if (key) {
+    const nextEventTotal = (localSeen.get(key) ?? 0) + deltaTokens;
+    localSeen.set(key, nextEventTotal);
+    const prev = retained.recordedByKey.get(key);
+    if (prev?.finalized) return null;
+    addTokens = nextEventTotal - (prev?.tokens ?? 0);
+    const nextUsd = evCost ?? prev?.usd ?? null;
+    addUsd = nextUsd !== null ? nextUsd - (prev?.usd ?? 0) : 0;
+    priced = nextUsd !== null;
+    retained.recordedByKey.set(key, { tokens: nextEventTotal, usd: nextUsd, finalized: ev.type === 'assistant/message' });
+    const rk = retained.runKeys.get(runId) ?? new Set<string>();
+    rk.add(key);
+    retained.runKeys.set(runId, rk);
+  }
+  const rt = retained.runTotals.get(runId) ?? { tokens: 0, usd: 0, hasPrice: false };
+  rt.tokens += addTokens;
+  if (priced) {
+    rt.usd += addUsd;
+    rt.hasPrice = true;
+  }
+  retained.runTotals.set(runId, rt);
+  return {
+    ...totals,
+    totalTokens: rt.tokens,
+    costUsd: rt.hasPrice ? rt.usd : totals.costUsd,
+    pricingUnavailable: rt.hasPrice ? false : totals.pricingUnavailable,
+  };
 }
 
 interface HostRuntimeHelpers {
@@ -159,9 +253,13 @@ function handleUserMessageBoot(
     text,
     { sessionId: sess.id, workspaceRoot, ...(agent ? { agent } : {}) },
     { state: h.state, service: h.service, config: h.config, ...(hooks ? { hooks } : {}) },
-  ).finally(() => {
-    h.pendingBoots.delete(sess.id!);
-  });
+  )
+    .then(() => {
+      recordRootAgentBinding(h.state, agent, sess.id);
+    })
+    .finally(() => {
+      h.pendingBoots.delete(sess.id!);
+    });
   h.pendingBoots.set(sess.id, boot);
 }
 
@@ -586,29 +684,36 @@ function buildCommandHooks(
     meter.resetRun(runId);
     h.usageBaselines.delete(runId);
     await releaseGoalForRun(runId, h.resolveAgent(agent, sessionId), reason);
-    clearRunGoalRef(runId);
+    clearRunGoalRef(runId, h.state);
     h.emitProj(sessionId);
   };
 
   return {
     onStartRun: async ({ runId, sessionId }) => {
       await recordRunWipBaseline(h.state, runId, sessionId);
+      const ag = h.resolveAgent(undefined, sessionId);
+      if (ag) recordRootAgentBinding(h.state, ag, sessionId);
       h.emitProj(sessionId);
     },
     onStartUltracode: async ({ runId, objective, sessionId, agent }) => {
-      await ensureRunGoalDriver(h.ctx, h.resolveAgent(agent, sessionId), {
+      const resolved = h.resolveAgent(agent, sessionId);
+      recordRootAgentBinding(h.state, resolved, sessionId);
+      await ensureRunGoalDriver(h.ctx, resolved, {
         runId,
         objective,
         sessionId,
-      });
+      }, h.state);
       h.emitProj(sessionId);
     },
     onPause: async ({ runId, sessionId, agent }) => {
-      await releaseGoalForRun(runId, h.resolveAgent(agent, sessionId), 'HUMAN_PAUSE');
+      const resolved = h.resolveAgent(agent, sessionId);
+      recordRootAgentBinding(h.state, resolved, sessionId);
+      await releaseGoalForRun(runId, resolved, 'HUMAN_PAUSE');
       h.emitProj(sessionId);
     },
     onAssess: async ({ runId, workspaceRoot, sessionId, agent }) => {
       const resolved = h.resolveAgent(agent, sessionId);
+      recordRootAgentBinding(h.state, resolved, sessionId);
       const catalog = h.state.reuseCatalogs.get(runId);
       const res = await runHostAssessmentWorkflow(h.ctx, gateDeps, {
         runId,
@@ -623,7 +728,10 @@ function buildCommandHooks(
         : `评估未通过 (${res.errorCode ?? 'FAILED'}): ${res.detail ?? ''}`;
     },
     onReview: ({ runId, workspaceRoot }) => handleReviewCommand(runId, workspaceRoot),
-    onResume: (args) => handleResumeCommand(h, meter, gateDeps, args),
+    onResume: (args) => {
+      recordRootAgentBinding(h.state, args.agent, args.sessionId);
+      return handleResumeCommand(h, meter, gateDeps, args);
+    },
     onCancel: ({ runId, sessionId, agent }) => finishRun(runId, sessionId, agent, 'cancelled'),
     onAbort: ({ runId, sessionId, agent }) => finishRun(runId, sessionId, agent, 'aborted'),
     onExport: async ({ runId, workspaceRoot, format }) => {
@@ -676,16 +784,58 @@ export async function cancelRunBackgroundWriters(
   }
 }
 
+const ABLATED_STATE_SYMBOL = Symbol.for('dsh-berrycode.ablatedState');
+
+interface AblatedTrack {
+  lastGen: object | undefined;
+  manual: boolean | undefined;
+  fallback: boolean;
+}
+
+function bindPinnedAblated(state: BerrycodeRuntimeState): void {
+  const rec = state as unknown as Record<symbol, AblatedTrack | undefined>;
+  if (rec[ABLATED_STATE_SYMBOL]) {
+    void state.ablated;
+    return;
+  }
+  const track: AblatedTrack = { lastGen: undefined, manual: undefined, fallback: state.ablated };
+  rec[ABLATED_STATE_SYMBOL] = track;
+  Object.defineProperty(state, 'ablated', {
+    enumerable: true,
+    configurable: true,
+    get(): boolean {
+      const pin = getRunPinnedConfig<DshPluginConfig>(state);
+      if (pin) {
+        const gen = pin.current();
+        if (gen !== track.lastGen) {
+          track.lastGen = gen;
+          track.manual = undefined;
+          if (gen.ablated !== undefined) track.fallback = gen.ablated;
+        }
+      }
+      return track.manual !== undefined ? track.manual : track.fallback;
+    },
+    set(value: boolean) {
+      const pin = getRunPinnedConfig<DshPluginConfig>(state);
+      if (pin) track.lastGen = pin.current();
+      track.manual = value;
+      track.fallback = value;
+    },
+  });
+  void state.ablated;
+}
+
 export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): BerrycodeServiceImpl {
   const bucket = acquireRetainedState(name);
   const state = bucket.state;
+  (ctx as unknown as Record<symbol, unknown>)[Symbol.for('dsh-berrycode.runtimeState')] = state;
   // V2-R6：配置按 Run 世代钉死。宿主按引用传入配置并在变更时重新 apply（HMR）；活 Run 期间到达的新配置先停放，
   // 直到当时的 Run 全部结束才生效——策略变更需要新的 Run。视图对既有读取方保持同一引用语义。
   const activeRunIds = () => [...state.sessionToRun.values()].map((b) => b.runId);
   const configPin = getRunPinnedConfig<DshPluginConfig>(state) ?? createRunPinnedConfig(state, rawConfig, activeRunIds);
   configPin.adopt(rawConfig);
   const config: DshPluginConfig = configPin.view;
-  if (config.ablated !== undefined) state.ablated = config.ablated;
+  bindPinnedAblated(state);
   const service = new BerrycodeServiceImpl(state);
   if (typeof ctx.provide === 'function') {
     ctx.provide('berrycode', service);
@@ -699,10 +849,18 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
     return cmdAgent ?? a?.get?.(sessionId) ?? a?.bySession?.(sessionId);
   };
   const emitProj = (sid: string): void => {
-    void emitProjectionUpdate(ctx, sid, service.getActiveRunSummary(sid), undefined, state, config);
+    let summary: ReturnType<BerrycodeServiceImpl['getActiveRunSummary']>;
+    try {
+      summary = service.getActiveRunSummary(sid);
+    } catch {
+      return;
+    }
+    void emitProjectionUpdate(ctx, sid, summary, undefined, state, config);
   };
   const pendingBoots = new Map<string, Promise<unknown>>();
-  const usageBaselines = new Map<string, UsageBaseline>();
+  const usageBaselines = getRetainedUsageBaselines(state);
+  const retainedMeter = getRetainedMeterState(state);
+  const localMeterSeen = new Map<string, number>();
   const gitEngine = new GitWorkspaceEngine(config.dshHome ? { dshHome: config.dshHome } : {});
   let sharedCommandHooks: CommandHostHooks | undefined;
 
@@ -728,7 +886,7 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
   ): Promise<void> => {
     const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
     const resolved = agent ?? (entry ? resolveAgent(undefined, entry[0]) : undefined);
-    await releaseRunGoal(ctx, resolved, runId, reason);
+    await releaseRunGoal(ctx, resolved, runId, reason, state);
     await cancelActiveBgWriters(runId);
   };
 
@@ -739,7 +897,7 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
     }),
   );
 
-  const meter = attachSessionEventMeter(ctx, {
+  const rawMeter = attachSessionEventMeter(ctx, {
     resolveRunId: (sid) => state.sessionToRun.get(state.resolveRootSession(sid))?.runId ?? null,
     resolveCostUsd: (_b, ev) =>
       typeof ev.payload?.costUsd === 'number' &&
@@ -758,17 +916,52 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
       state.compactionReanchorRuns.add(runId);
       state.contextPressureLatched.delete(runId);
     },
-    onUsageUpdated: (runId, _deltaTokens, totals) => handleUsageUpdatedEvent(helpers, runId, totals),
+    onUsageUpdated: (runId, deltaTokens, totals, ev) => {
+      const merged = applyRetainedMeterDelta(retainedMeter, localMeterSeen, runId, deltaTokens, totals, ev);
+      if (merged) handleUsageUpdatedEvent(helpers, runId, merged);
+    },
   });
+  const meter: SessionEventMeter = {
+    getUsage: (runId) => {
+      const base = rawMeter.getUsage(runId);
+      const rt = retainedMeter.runTotals.get(runId);
+      if (!rt) return base;
+      return {
+        ...base,
+        totalTokens: rt.tokens,
+        costUsd: rt.hasPrice ? rt.usd : base.costUsd,
+        pricingUnavailable: rt.hasPrice ? false : base.pricingUnavailable,
+      };
+    },
+    getReadOnlyToolCount: (agentId) => rawMeter.getReadOnlyToolCount(agentId),
+    resetRun: (runId) => {
+      retainedMeter.runTotals.delete(runId);
+      const keys = retainedMeter.runKeys.get(runId);
+      if (keys) {
+        for (const k of keys) {
+          retainedMeter.recordedByKey.delete(k);
+          localMeterSeen.delete(k);
+        }
+        retainedMeter.runKeys.delete(runId);
+      }
+      rawMeter.resetRun(runId);
+    },
+    dispose: () => rawMeter.dispose(),
+  };
 
   disposers.push(
     () => meter.dispose(),
     state.onRunCleared((rid) => {
       usageBaselines.delete(rid);
       meter.resetRun(rid);
-      queueMicrotask(() => clearRunGoalRef(rid));
+      queueMicrotask(() => clearRunGoalRef(rid, state));
     }),
-    state.onRunPaused((rid, reason) => releaseGoalForRun(rid, undefined, reason)),
+    state.onRunPaused((rid, reason) => {
+      for (const [sid, b] of state.sessionToRun) {
+        if (b.runId === rid) emitProj(sid);
+      }
+      return releaseGoalForRun(rid, undefined, reason);
+    }),
   );
 
   disposers.push(attachPromptContextBridge(ctx, service, state, config));
@@ -776,6 +969,11 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
   disposers.push(() => violationCtx.dispose());
   const firewall = attachFirewallPostExecBridge(ctx, {
     onReconciled: violationCtx.onReconciled,
+    onHostToolSuccess: (exec) => {
+      if (exec.name !== 'berry_plan' && exec.name !== 'berry_step') return;
+      const sid = exec.sessionId ?? dshAgentSessionId(exec.agent) ?? exec.agent?.id;
+      if (sid) emitProj(sid);
+    },
     state,
     service,
     gitEngine,
@@ -986,10 +1184,13 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
         }
       },
       onRunClosed: async (runId, agent) => {
+        const entry = [...state.sessionToRun.entries()].find(([, b]) => b.runId === runId);
+        const sid = entry?.[0] ?? dshAgentSessionId(agent);
         meter.resetRun(runId);
         usageBaselines.delete(runId);
         await releaseGoalForRun(runId, agent, 'completed');
-        clearRunGoalRef(runId);
+        clearRunGoalRef(runId, state);
+        if (sid) emitProj(sid);
       },
       ...(config.runAnalyzers !== undefined ? { runAnalyzers: config.runAnalyzers } : {}),
     }),

@@ -26,7 +26,7 @@ Every LLM assessment must pass all 4 host proofs (failure returns `SHELL_WORKFLO
 1. **P1 (Read-Only Subagent Count)**: `>= 2` real read-only auditors ran with zero write violations.
 2. **P2 (Real Evidence Reads)**: Auditors invoked actual read/search tools (`read`/`grep`/`glob`) against repository files.
 3. **P3 (SQLite Truth Override)**: `verifyAssessmentTruth` checks 100% coverage of active `REQ`/`EDGE`/`CLAR`, all bound Oracles `proven` with `proven_epoch >= dirty_epoch`, and zero `planMandatedDefects` / `remediationTasks`—otherwise the host overrides `verdict` to `REMEDIATION_REQUIRED`.
-4. **P4 (Disk `file:line` Verification)**: Every `VERIFIED_100` `evidenceRef` points to an existing file and valid line number on disk.
+4. **P4 (Disk `file:line` & `evidenceSymbol` Verification)**: Every `VERIFIED_100` `evidenceRef` points to an existing file and valid line number on disk, with a mandatory non-keyword literal `evidenceSymbol` (`>= 4` chars) present within `±3` lines of `evidenceRef`.
 
 ## 3. Remediation & Closeout Gate
 

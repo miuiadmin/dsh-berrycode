@@ -210,7 +210,8 @@ interface HostGateMem {
   readonly lastGapSigs: Map<string, string>;
 }
 
-const HOST_MEM = new WeakMap<BerrycodeRuntimeState, HostGateMem>();
+const ASSESS_GATE_MEM_SYMBOL = Symbol.for('dsh-berrycode.assessGateMem');
+type StateWithGateMem = BerrycodeRuntimeState & { [ASSESS_GATE_MEM_SYMBOL]?: HostGateMem };
 const FAST_CHECKPOINTS = new Set<AssessCheckpoint>(['periodic', 'amendment', 'recovery']);
 const CLEAN_VERDICTS = new Set<AssessVerdict>([
   'CONTINUE',
@@ -228,10 +229,11 @@ const VALID_STATUSES = new Set<string>(['VERIFIED_100', 'PARTIAL', 'MISSING', 'D
 const EVIDENCE_REF_RE = /^(.+):(\d+)$/;
 
 function getHostMem(s: BerrycodeRuntimeState): HostGateMem {
-  let m = HOST_MEM.get(s);
+  const rec = s as StateWithGateMem;
+  let m = rec[ASSESS_GATE_MEM_SYMBOL];
   if (!m) {
     m = { attestedIds: new Map(), lastGapSigs: new Map() };
-    HOST_MEM.set(s, m);
+    rec[ASSESS_GATE_MEM_SYMBOL] = m;
     s.onRunCleared((id) => {
       m!.attestedIds.delete(id);
       m!.lastGapSigs.delete(id);
@@ -297,10 +299,10 @@ export const isHostAttestedWorkflowId = (
 ): boolean =>
   Boolean(workflowId) &&
   !workflowId.startsWith('deterministic-') &&
-  (HOST_MEM.get(state)?.attestedIds.get(runId)?.has(workflowId) ?? false);
+  ((state as StateWithGateMem)[ASSESS_GATE_MEM_SYMBOL]?.attestedIds.get(runId)?.has(workflowId) ?? false);
 
 export const clearRunGapSignature = (state: BerrycodeRuntimeState, runId: string): void => {
-  HOST_MEM.get(state)?.lastGapSigs.delete(runId);
+  (state as StateWithGateMem)[ASSESS_GATE_MEM_SYMBOL]?.lastGapSigs.delete(runId);
 };
 
 /** P4：校验每条 VERIFIED_100 的 evidenceRef（path:line）在仓内真实存在且 1 <= line <= fileLineCount。 */
@@ -881,7 +883,7 @@ function getLastGapSignature(
   store: SqliteStateStore,
   runId: string,
 ): string | null {
-  const cached = HOST_MEM.get(state)?.lastGapSigs.get(runId);
+  const cached = (state as StateWithGateMem)[ASSESS_GATE_MEM_SYMBOL]?.lastGapSigs.get(runId);
   if (cached) return cached;
   for (const ev of [...store.listEvents(runId)].reverse()) {
     if (ev.kind === 'amendment') return null;

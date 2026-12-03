@@ -12,7 +12,16 @@
 import type { BerrycodeRuntimeState } from '../service.js';
 import { dshAgentParentId, type DshAgent } from '../dsh-types.js';
 
-const PENDING = new WeakMap<BerrycodeRuntimeState, Map<string, number>>();
+export const PENDING_READONLY_SPAWNS_SYMBOL = Symbol.for('dsh-berrycode.pendingReadonlySpawns');
+
+type StateWithPending = BerrycodeRuntimeState & {
+  [PENDING_READONLY_SPAWNS_SYMBOL]?: Map<string, number>;
+};
+
+const getPendingMap = (state: BerrycodeRuntimeState, create: boolean): Map<string, number> | undefined => {
+  const rec = state as StateWithPending;
+  return rec[PENDING_READONLY_SPAWNS_SYMBOL] ?? (create ? (rec[PENDING_READONLY_SPAWNS_SYMBOL] = new Map<string, number>()) : undefined);
+};
 
 const parentKeys = (parent: DshAgent | undefined): string[] =>
   [parent?.id, parent?.sessionId, parent?.session?.id].filter((v): v is string => typeof v === 'string' && v.length > 0);
@@ -21,13 +30,12 @@ const parentKeys = (parent: DshAgent | undefined): string[] =>
 export function markPendingReadonlySpawn(state: BerrycodeRuntimeState, parent: DshAgent | undefined): void {
   const keys = parentKeys(parent);
   if (keys.length === 0) return;
-  const map = PENDING.get(state) ?? new Map<string, number>();
+  const map = getPendingMap(state, true)!;
   for (const k of keys) map.set(k, (map.get(k) ?? 0) + 1);
-  PENDING.set(state, map);
 }
 
 export function clearPendingReadonlySpawn(state: BerrycodeRuntimeState, parent: DshAgent | undefined): void {
-  const map = PENDING.get(state);
+  const map = getPendingMap(state, false);
   if (!map) return;
   for (const k of parentKeys(parent)) {
     const n = (map.get(k) ?? 0) - 1;
@@ -38,7 +46,7 @@ export function clearPendingReadonlySpawn(state: BerrycodeRuntimeState, parent: 
 
 /** Whether `child`'s parent (by agent id or parent session) currently has a pending read-only spawn. */
 export function isPendingReadonlyChild(state: BerrycodeRuntimeState, child: DshAgent): boolean {
-  const map = PENDING.get(state);
+  const map = getPendingMap(state, false);
   if (!map) return false;
   const parentId = dshAgentParentId(child);
   return parentId !== undefined && parentId.length > 0 && (map.get(parentId) ?? 0) > 0;

@@ -354,7 +354,7 @@ describe('Cordis host plugin entrypoint (apply)', () => {
     };
     host.emit('session/event', msgRoot);
     host.emit('session/event', msgChild);
-    host.emit('session/event', { type: 'job/settled', jobId: 'job-99', status: 'completed' } satisfies DshSessionEvent);
+    host.emit('session/event', { type: 'job/settled', sessionId: 'root-sess', jobId: 'job-99', status: 'completed' } satisfies DshSessionEvent);
 
     const updatedRun = store.getActiveRun('/tmp/ws-meter');
     expect(updatedRun?.spentTokens).toBe(220);
@@ -449,7 +449,7 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     });
 
     // DC-11: single job/settled clears j1, bg:j1, pty:j1, and bg:tok-7
-    host.emit('session/event', { type: 'job/settled', jobId: 'j1', payload: { token: 'tok-7' } } satisfies DshSessionEvent);
+    host.emit('session/event', { type: 'job/settled', sessionId: 's-dc11', jobId: 'j1', payload: { token: 'tok-7' } } satisfies DshSessionEvent);
     expect(bucket.state.activeBackgroundWriters.get('run-dc11')?.size).toBe(0);
 
     // DC-12: costUsd >= maxBudgetUsd pauses run with BUDGET_EXCEEDED

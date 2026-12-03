@@ -387,6 +387,8 @@ describe('hmr-retainer bridge', () => {
     expect(isHmrReplacement(ctxMissingCb, { uid: null }, callback)).toBe(true);
     expect(isHmrReplacement(ctxHasCb, { uid: null }, callback)).toBe(false);
     expect(isHmrReplacement(ctxNoRegistry, { uid: null }, callback)).toBe(false);
+    expect(isHmrReplacement(ctxHasCb, { uid: undefined }, callback)).toBe(false);
+    expect(isHmrReplacement(ctxNoRegistry, { uid: undefined }, callback)).toBe(false);
   });
 
   it('preserves amend tokens, childPolicies, open SqliteStateStore, and AbortController on HMR replacement', () => {

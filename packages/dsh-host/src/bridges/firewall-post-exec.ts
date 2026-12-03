@@ -75,6 +75,7 @@ import {
   isCaseInsensitiveFs,
   loadClaimLockedBaseline,
   normalizeC5Detail,
+  recordRootAgentBinding,
   resolveRootRealpath,
   snapArgs,
   toCanonicalBaseRelPath,
@@ -148,6 +149,15 @@ const scopeGuidance = (policy: ActiveRunPolicy | null, includeForbidden = true):
   return parts.length > 0 ? ` (Stay within active scope: ${parts.join('; ')})` : '';
 };
 
+const DISPATCHED_SNAPSHOTS_SYMBOL = Symbol.for('dsh-berrycode.dispatchedSnapshots');
+
+type StateWithSnapshots = BerrycodeRuntimeState & {
+  [DISPATCHED_SNAPSHOTS_SYMBOL]?: Map<string | symbol, PreDispatchSnapshot>;
+};
+
+const getRetainedDispatchedSnapshots = (state: BerrycodeRuntimeState): Map<string | symbol, PreDispatchSnapshot> =>
+  ((state as StateWithSnapshots)[DISPATCHED_SNAPSHOTS_SYMBOL] ??= new Map<string | symbol, PreDispatchSnapshot>());
+
 export interface LockedPathsOverride {
   readonly lockedTestPaths?: readonly string[];
   readonly lockedClosurePaths?: readonly string[];
@@ -176,6 +186,7 @@ export interface FirewallBridgeDeps {
   readonly consecutiveBlocks?: Map<string, number>;
   readonly getLockedPaths?: (runId: string) => LockedPathsOverride;
   readonly onReconciled?: (notice: FirewallReconcileNotice) => void;
+  readonly onHostToolSuccess?: (exec: DshToolExecution) => void;
 }
 
 export interface FirewallPostExecHandle {
@@ -790,6 +801,7 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   ) => ({ decision, activePolicy, resolvedPaths });
 
   if (deps.state.ablated || !ownsToolExecution(exec, deps.state)) return out(undefined);
+  recordRootAgentBinding(deps.state, exec.agent, exec.sessionId);
   if (
     resolveChildPolicyForExec(exec, deps.state) === 'readonly' &&
     !READ_ONLY_TOOL_ALLOWLIST.has(exec.name)
@@ -1104,13 +1116,14 @@ export async function wrapToolExecution(
   next: () => Promise<DshToolResult>,
   deps: FirewallBridgeDeps,
 ): Promise<DshToolResult> {
-  if (
-    deps.state.ablated ||
-    READ_ONLY_TOOL_ALLOWLIST.has(exec.name) ||
-    HOST_INTERNAL_TOOLS.has(exec.name)
-  ) {
-    return next();
+  if (deps.state.ablated) return next();
+  recordRootAgentBinding(deps.state, exec.agent, exec.sessionId);
+  if (HOST_INTERNAL_TOOLS.has(exec.name)) {
+    const res = await next();
+    if (!res?.isError) deps.onHostToolSuccess?.(exec);
+    return res;
   }
+  if (READ_ONLY_TOOL_ALLOWLIST.has(exec.name)) return next();
   noteLiveWriter(deps.state, exec);
   if (!ownsToolExecution(exec, deps.state)) return next();
   return dispatchManagedTool(exec, next, deps);
@@ -1142,7 +1155,7 @@ async function dispatchManagedTool(
   // tools/execute 是无条件层：未经 pre-execute 直达的 shell 同样不得派发活过本次派发的前台写者。
   const gateFailure = dispatchGateFailure(exec, policy);
   if (gateFailure) return gateFailure;
-  const snapshots = deps.dispatchedSnapshots ?? new Map<string | symbol, PreDispatchSnapshot>();
+  const snapshots = deps.dispatchedSnapshots ?? getRetainedDispatchedSnapshots(deps.state);
   const allLockedPaths = [...new Set([...policy.lockedTestPaths, ...policy.lockedClosurePaths])];
   const preSnap = await deps.gitEngine.capturePreDispatchSnapshot(
     policy.workspaceRoot,
@@ -1312,7 +1325,7 @@ export function attachFirewallPostExecBridge(
   deps: FirewallBridgeDeps,
 ): FirewallPostExecHandle {
   const dispatchedSnapshots =
-    deps.dispatchedSnapshots ?? new Map<string | symbol, PreDispatchSnapshot>();
+    deps.dispatchedSnapshots ?? getRetainedDispatchedSnapshots(deps.state);
   const consecutiveBlocks = new Map<string, number>();
   const ptyScanned = new Set<string>();
   const wiredDeps: FirewallBridgeDeps = {
@@ -1410,7 +1423,6 @@ export function attachFirewallPostExecBridge(
       for (const d of disposers.splice(0)) {
         if (typeof d === 'function') d();
       }
-      dispatchedSnapshots.clear();
       consecutiveBlocks.clear();
     },
   };

@@ -14,7 +14,26 @@ import {
   type FirewallViolationCode,
 } from '@berrycode/core';
 import { resolveSafePath } from '@berrycode/engines';
+import {
+  dshAgentParentId,
+  dshAgentSessionId,
+  type DshAgent,
+} from '../dsh-types.js';
+import type { BerrycodeRuntimeState } from '../service.js';
 import { isBenignNonRecursiveHomeList } from '../v2-enforcement.js';
+
+/** F-10: record root `agent.id -> rootSessionId` whenever a bound root agent is seen (so subagents stay bound even when `ctx.agents` is absent). */
+export function recordRootAgentBinding(
+  state: BerrycodeRuntimeState,
+  agent: DshAgent | undefined,
+  fallbackSessionId?: string,
+): void {
+  if (!agent?.id || dshAgentParentId(agent) || agent.session?.header?.origin === 'subagent') return;
+  const sid = dshAgentSessionId(agent) ?? fallbackSessionId;
+  if (!sid || sid === agent.id) return;
+  const root = state.resolveRootSession(sid);
+  if (state.sessionToRun.has(root)) state.childToRootSession.set(agent.id, root);
+}
 
 const R1_CRED_GLOBS = [
   '**/.ssh',
@@ -199,6 +218,9 @@ function shellWords(script: string): string[] {
 const GLOB_CHARS_RE = /[*?[{]/;
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
+const globAltSource = (s: string): string =>
+  s.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]');
+
 /** Shell glob -> RegExp source: `*`, `?`, `[...]` / `[!...]` classes and `{a,b}` alternation. */
 function shellGlobSource(glob: string): string {
   let out = '';
@@ -209,7 +231,7 @@ function shellGlobSource(glob: string): string {
     if (c === '*') out += '[^/]*';
     else if (c === '?') out += '[^/]';
     else if (c === '[' && close !== -1) out += `[${inner.replace(/^!/, '^').replace(/\\/g, '\\\\')}]`;
-    else if (c === '{' && inner.includes(',')) out += `(?:${inner.split(',').map(escapeRe).join('|')})`;
+    else if (c === '{' && inner.includes(',')) out += `(?:${inner.split(',').map(globAltSource).join('|')})`;
     else out += escapeRe(c);
     if (close !== -1 && (c === '[' || inner.includes(','))) i = close;
   }
@@ -227,16 +249,35 @@ function compileShellGlob(glob: string): RegExp | null {
 /** 裸文件名也视为凭据路径的名单（`cat USER-TOKEN.txt` 这类真实读取风险，不应因为没写路径分隔符就放行）。 */
 const BARE_CREDENTIAL_NAME_RE = /^(?:USER-TOKEN\.txt|\.env(?:\.[^/]*)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?)$/i;
 
+const BARE_GLOB_TARGETS = [
+  'USER-TOKEN.txt', '.env', '.env.local', '.env.production',
+  '.npmrc', '.netrc', '.pypirc', '.git-credentials',
+  'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa',
+  '.ssh', '.aws', '.oppo-agent', '.kube', '.docker', '.gnupg', '.dsh',
+];
+
+function looksLikeBareGlobCred(word: string): boolean {
+  if (!GLOB_CHARS_RE.test(word)) return false;
+  const re = compileShellGlob(word);
+  if (!re) return false;
+  const genericLead = /^[*?]/.test(word) && !/USER-TOKEN|id_/i.test(word);
+  return BARE_GLOB_TARGETS.some((t) => {
+    if (t.startsWith('.') && !/^[.{]/.test(word)) return false;
+    if (!t.startsWith('.') && genericLead) return false;
+    return re.test(t);
+  });
+}
+
 /** 词是否应按路径解析（W112：普通词如 `v1.2.3`/`document` 不再误判成路径）。 */
 function looksLikePathWord(word: string, cdNext: boolean): boolean {
-  if (cdNext || BARE_CREDENTIAL_NAME_RE.test(word)) return true;
+  if (cdNext || BARE_CREDENTIAL_NAME_RE.test(word) || looksLikeBareGlobCred(word)) return true;
   return word.startsWith('/') || word.startsWith('~') || word.startsWith('.') || word.includes('/');
 }
 
-/** Path segment names that make a path R1 (alone or with a neighbour); USER-TOKEN.txt is covered by the full-path test. */
+/** Path segment names that make a path R1 (alone or with a neighbour). */
 const PROTECTED_SEGMENT_NAMES = [
   '.ssh', '.aws', '.oppo-agent', '.kube', '.docker', '.gnupg', '.config', '.npmrc', '.pypirc', '.netrc',
-  '.git-credentials', '.env', '.dsh', 'berrycode', 'repos', 'auth-tokens', 'gh',
+  '.git-credentials', '.env', '.dsh', 'berrycode', 'repos', 'auth-tokens', 'gh', 'USER-TOKEN.txt',
 ];
 
 /**
@@ -249,8 +290,10 @@ function concretizeWildSegments(candidate: string): string[] {
   segs.forEach((seg, idx) => {
     const re = GLOB_CHARS_RE.test(seg) ? compileShellGlob(seg) : null;
     if (!re) return;
+    const genericWild = /^[*?]/.test(seg) && !/USER-TOKEN/i.test(seg);
     for (const name of PROTECTED_SEGMENT_NAMES) {
       if (name.startsWith('.') && !/^[.{]/.test(seg)) continue;
+      if (name === 'USER-TOKEN.txt' && genericWild) continue;
       if (re.test(name)) out.push([...segs.slice(0, idx), name, ...segs.slice(idx + 1)].join('/'));
     }
   });
@@ -303,6 +346,12 @@ function hasUnresolvedPathWord(script: string, homeDir: string, dshHome: string,
   return findUnresolvedPathWord(tokenizeShell(script, knownEnv)) !== null;
 }
 
+function resolveShellCandidate(word: string, cdNext: boolean, cwd: string): string {
+  if (!word || !looksLikePathWord(word, cdNext)) return '';
+  const abs = word.startsWith('/') ? path.resolve(word) : path.resolve(cwd, word);
+  return normalizePosixPath(abs.replace(/\\/g, '/'));
+}
+
 /** F1/F2 + RT-03：先按 shell 词法展开（去引号、变量、~、cd/pushd 有效 cwd、通配符），再按路径判定 R1；放行非递归 ls $HOME。 */
 export function detectShellR1(
   argv: readonly string[],
@@ -345,7 +394,7 @@ export function detectShellR1(
     homeDir,
     [...roots.map((r) => `${r}/berrycode`)],
     normHome,
-    true,
+    allowHomeListing,
   );
   if (cwdHit) return cwdHit;
   // Fail closed: a path-position word (redirect target, cp/mv/tee/install/dd of= destination, cd target)
@@ -354,30 +403,14 @@ export function detectShellR1(
 
   for (const raw of words) {
     const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(raw);
-    if (assigned) {
+    if (assigned && assigned[1] !== 'if' && assigned[1] !== 'of') {
       env.set(assigned[1]!, expand(assigned[2]!));
       continue;
     }
-    const word = expand(raw);
-    const isPathLike = looksLikePathWord(word, cdNext);
-    const candidate =
-      isPathLike && word !== ''
-        ? normalizePosixPath(
-            (word.startsWith('/') ? path.resolve(word) : path.resolve(cwd, word)).replace(
-              /\\/g,
-              '/',
-            ),
-          )
-        : '';
+    const word = expand(assigned ? assigned[2]! : raw);
+    const candidate = resolveShellCandidate(word, cdNext, cwd);
     if (candidate) {
-      const hit = checkShellCandidateR1(
-        candidate,
-        dshHome,
-        homeDir,
-        roots,
-        normHome,
-        allowHomeListing,
-      );
+      const hit = checkShellCandidateR1(candidate, dshHome, homeDir, roots, normHome, allowHomeListing);
       if (hit) return hit;
     }
     if (cdNext) {

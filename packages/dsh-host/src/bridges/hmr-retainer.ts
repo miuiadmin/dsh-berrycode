@@ -47,7 +47,7 @@ export function isHmrReplacement(
   if (!fiber || fiber.reason === 'removal') return false;
   return (
     fiber.reason === 'replacement' ||
-    Boolean(fiber.uid !== null || (ctx.registry && !ctx.registry.has(callback)))
+    Boolean(fiber.uid != null || (ctx.registry && !ctx.registry.has(callback)))
   );
 }
 
@@ -70,7 +70,7 @@ function disposeRetainedBucket(bucket: HmrRetainedBucket, pluginKey: string): vo
   bucket.state.disposeAllStores();
   const s = bucket.state;
   for (const b of s.sessionToRun.values()) {
-    clearRunGoalRef(b.runId);
+    clearRunGoalRef(b.runId, s);
   }
   const mapsToClear = [
     s.sessionToRun,
@@ -90,6 +90,33 @@ function disposeRetainedBucket(bucket: HmrRetainedBucket, pluginKey: string): vo
   ];
   for (const map of mapsToClear) {
     map.clear();
+  }
+  const sRec = s as unknown as Record<symbol, unknown>;
+  for (const symKey of [
+    'dsh-berrycode.dispatchedSnapshots',
+    'dsh-berrycode.pendingReadonlySpawns',
+    'dsh-berrycode.runPinnedConfig',
+    'dsh-berrycode.ablatedState',
+    'dsh-berrycode.usageBaselines',
+  ]) {
+    const sym = Symbol.for(symKey);
+    if (sRec[sym] instanceof Map) (sRec[sym] as Map<unknown, unknown>).clear();
+    delete sRec[sym];
+  }
+  for (const symKey of [
+    'dsh-berrycode.hostMem',
+    'dsh-berrycode.assessGateMem',
+    'dsh-berrycode.goalRefs',
+    'dsh-berrycode.meterDedup',
+  ]) {
+    const sym = Symbol.for(symKey);
+    const bag = sRec[sym] as Record<string, unknown> | undefined;
+    if (bag && typeof bag === 'object') {
+      for (const v of Object.values(bag)) {
+        if (v instanceof Map || v instanceof Set) v.clear();
+      }
+    }
+    delete sRec[sym];
   }
   const retainer = getRetainerMap();
   if (retainer.get(pluginKey) === bucket) {

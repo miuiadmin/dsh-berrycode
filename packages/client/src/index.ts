@@ -3,7 +3,7 @@ export type BerryDockTier = 0 | 1 | 2 | 3;
 export type BerryDockState = 'IDLE' | 'SCOPING' | 'EXECUTING' | 'VERIFYING' | 'PAUSED';
 export type BerryDockOutcome = 'completed' | 'cancelled' | 'aborted' | null;
 export type BerryDockTone = 'running' | 'verifying' | 'paused' | 'scoping';
-export type BerryDockActionId = 'pause' | 'resume' | 'status' | 'assess';
+export type BerryDockActionId = 'pause' | 'resume' | 'abort' | 'status' | 'assess';
 
 export interface BerryDockProjection {
   readonly runId: string;
@@ -163,9 +163,13 @@ export function formatDockStatusText(projection: BerryDockProjection): string {
 
 export function buildDockViewModel(projection: BerryDockProjection | null | undefined): BerryDockViewModel | null {
   if (!projection || !shouldRenderBerryDock(projection) || projection.state === 'IDLE') return null;
+  const pausedAction: BerryDockAction =
+    projection.pauseReason === 'CONTROL_PLANE_TAMPERED'
+      ? { id: 'abort', label: 'Abort', command: '/berry abort' }
+      : { id: 'resume', label: 'Resume', command: '/berry resume' };
   const actions: BerryDockAction[] = [
     projection.state === 'PAUSED'
-      ? { id: 'resume', label: 'Resume', command: '/berry resume' }
+      ? pausedAction
       : { id: 'pause', label: 'Pause', command: '/berry pause' },
   ];
   if (projection.assessDue === true && projection.state !== 'PAUSED') {
@@ -300,7 +304,18 @@ export function BerryDock(props?: BerryDockSlotProps): unknown {
 export function apply(ctx: ClientPluginContext): void {
   const slots = ctx.get?.<SlotRegistryHost>('slots') ?? ctx.slots;
   if (slots?.register) {
-    const mount = () => slots.register!({ name: DOCK_SLOT_NAME, id: 'dsh-berrycode-dock', order: 20 }, BerryDock);
+    const mount = () => {
+      const hasCtxServices = Boolean(getSvc(ctx, 'conversation') || getSvc(ctx, 'connection'));
+      const component = hasCtxServices
+        ? (props?: BerryDockSlotProps) =>
+            BerryDock({
+              ...props,
+              useProjection: props?.useProjection ?? (() => resolveProjection(ctx, props)),
+              dispatchCommand: props?.dispatchCommand ?? ((cmd) => dispatchCommand(ctx, props, cmd)),
+            })
+        : BerryDock;
+      return slots.register!({ name: DOCK_SLOT_NAME, id: 'dsh-berrycode-dock', order: 20 }, component);
+    };
     if (typeof slots.inject === 'function') slots.inject(DOCK_SLOT_NAME, mount);
     else mount();
     return;

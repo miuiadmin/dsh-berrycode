@@ -37,6 +37,7 @@ import {
   type DshUserMessage,
 } from '../dsh-types.js';
 import { resolveAgentService } from '../capabilities.js';
+import { recordRootAgentBinding } from './firewall-helpers.js';
 import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../service.js';
 
 /**
@@ -357,9 +358,13 @@ export function attachPreStepGateBridge(ctx: DshContext, deps: PreStepGateDeps):
           ...(deps.config ? { config: deps.config } : {}),
           ...(deps.getCommandHooks?.() ? { hooks: deps.getCommandHooks()! } : {}),
         },
-      ).finally(() => {
-        deps.pendingBoots?.delete(sid);
-      });
+      )
+        .then(() => {
+          recordRootAgentBinding(deps.state, agent, sid);
+        })
+        .finally(() => {
+          deps.pendingBoots?.delete(sid);
+        });
       deps.pendingBoots?.set(sid, boot);
     }),
   );
@@ -375,6 +380,7 @@ export function attachPreStepGateBridge(ctx: DshContext, deps: PreStepGateDeps):
         const rootSid = deps.state.resolveRootSession(sid);
         const pending = deps.pendingBoots?.get(sid);
         if (pending) await pending.catch(() => undefined);
+        recordRootAgentBinding(deps.state, agent, sid);
 
         const firstStep = lastTurnBySession.get(rootSid) !== payload.turn;
         lastTurnBySession.set(rootSid, payload.turn);

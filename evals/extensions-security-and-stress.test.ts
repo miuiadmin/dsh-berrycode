@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import {
-  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  rmSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -563,6 +563,40 @@ describe('dsh-berrycode-mutator security & stress', () => {
       expect(res.summary).toContain('BASELINE_FAILED');
     }
   });
+
+  it('MUT-R9-01: fails closed with ENV_INFRA / INFRA_UNHEALTHY when time budget expires before testing any mutant', async () => {
+    const repoRoot = makeTempDir('berry-sec-mut-budget-');
+    writeFileSync(join(repoRoot, 'guard.mjs'), 'export const check = (n) => n >= 10;\n', 'utf8');
+    writeFileSync(
+      join(repoRoot, 'slow-baseline.mjs'),
+      [
+        "import { check } from './guard.mjs';",
+        'await new Promise((r) => setTimeout(r, 150));',
+        'process.exit(check(10) ? 0 : 1);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const verifier = mutatorPlugin.createMutatorVerifier({
+      targetPaths: ['guard.mjs'],
+      timeoutMs: 100,
+    });
+    const res = await verifier.verify({
+      repoRoot,
+      oracleId: 'O-MUT-BUDGET',
+      kind: 'unit',
+      argv: [process.execPath, 'slow-baseline.mjs'],
+      timeoutTier: 'fast_30s',
+      lockedClosureHashes: {},
+      candidateTreeDigest: 'd-budget',
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.failureCategory).toBe('ENV_INFRA');
+    expect(res.errorCode).toBe('INFRA_UNHEALTHY');
+    expect(res.passedCount).toBe(0);
+    expect(res.skippedCount).toBe(1);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -854,6 +888,116 @@ describe('dsh-berrycode-parallel security & stress', () => {
     const badRes = await slotPort.integrateSlot(slot.slotPath, async () => true);
     expect(badRes).toEqual({ ok: false });
     expect(existsSync(join(repoRoot, '.env.local'))).toBe(false);
+
+    slotPort.cleanupAll();
+  });
+
+  it('PAR-R9-01: apply(ctx) fails explicitly with missing required config.repoRoot when config is omitted or lacks repoRoot', () => {
+    const fakeCtx: parallelPlugin.ParallelContext = {
+      berrycode: {
+        registerVerifier: () => () => {},
+        registerWorkspaceSlot: () => () => {},
+        getActiveRunSummary: () => null,
+        getLedgerSummary: () => ({ openDebts: 0, rulings: 0 }),
+      },
+    };
+    expect(() => (parallelPlugin.apply as (ctx: parallelPlugin.ParallelContext) => () => void)(fakeCtx)).toThrow(
+      'dsh-berrycode-parallel: missing required config.repoRoot',
+    );
+    expect(() =>
+      parallelPlugin.apply(fakeCtx, {} as unknown as parallelPlugin.ParallelSlotConfig),
+    ).toThrow('dsh-berrycode-parallel: missing required config.repoRoot');
+  });
+
+  it('PAR-R9-02: canonicalizes slotKey via realpathSync so symlinked baseDir integrates cleanly via either symlink or realpath', async () => {
+    const outer = makeTempDir('berry-sec-par-symbase-');
+    const repoRoot = join(outer, 'repo');
+    const realBase = join(outer, 'real-slots');
+    const symBase = join(outer, 'sym-slots');
+    mkdirSync(repoRoot, { recursive: true });
+    mkdirSync(realBase, { recursive: true });
+    symlinkSync(realBase, symBase);
+    initGitRepo(repoRoot);
+
+    const slotPort = parallelPlugin.createParallelWorkspaceSlot({ repoRoot, baseDir: symBase });
+    cleanups.push(() => slotPort.cleanupAll());
+
+    const slot = await slotPort.acquireSlot('run-sym', 'U-sym');
+    writeFileSync(join(slot.slotPath, 'src/sym.txt'), 'via-symlink-base\n', 'utf8');
+    const canonicalPath = realpathSync(slot.slotPath);
+    const res = await slotPort.integrateSlot(canonicalPath, async () => true);
+    expect(res.ok).toBe(true);
+    expect(res.commitSha).toMatch(/^[0-9a-f]{40}$/);
+    expect(readFileSync(join(repoRoot, 'src/sym.txt'), 'utf8')).toBe('via-symlink-base\n');
+
+    await slot.release();
+    slotPort.cleanupAll();
+  });
+
+  it('PAR-R9-03: rolls back all repoRoot mutations and index staging if copy/write or git add/commit fails during integrateSlot', async () => {
+    const outer = makeTempDir('berry-sec-par-rollback-');
+    const repoRoot = join(outer, 'repo');
+    const baseDir = join(outer, 'slots');
+    mkdirSync(repoRoot, { recursive: true });
+    mkdirSync(baseDir, { recursive: true });
+    initGitRepo(repoRoot);
+    writeFileSync(join(repoRoot, 'src/remove-me.txt'), 'keep-me-on-rollback\n', 'utf8');
+    writeFileSync(join(repoRoot, 'src/z-ro.txt'), 'ro-original\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repoRoot, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'seed extra files'], { cwd: repoRoot, stdio: 'pipe' });
+
+    const slotPort = parallelPlugin.createParallelWorkspaceSlot({ repoRoot, baseDir });
+    cleanups.push(() => slotPort.cleanupAll());
+
+    const slot = await slotPort.acquireSlot('run-rb', 'U-rb');
+    writeFileSync(join(slot.slotPath, 'src/base.txt'), 'mutated-base\n', 'utf8');
+    mkdirSync(join(slot.slotPath, 'src/added-dir'), { recursive: true });
+    writeFileSync(join(slot.slotPath, 'src/added-dir/added.txt'), 'new-file\n', 'utf8');
+    rmSync(join(slot.slotPath, 'src/remove-me.txt'));
+    writeFileSync(join(slot.slotPath, 'src/z-ro.txt'), 'mutated-ro\n', 'utf8');
+
+    // Case 1: write failure mid-batch (src/z-ro.txt read-only) must roll back src/base.txt, src/added-dir/added.txt, and src/remove-me.txt
+    chmodSync(join(repoRoot, 'src/z-ro.txt'), 0o444);
+    try {
+      const writeFailRes = await slotPort.integrateSlot(slot.slotPath, async () => true);
+      expect(writeFailRes).toEqual({ ok: false });
+      expect(readFileSync(join(repoRoot, 'src/base.txt'), 'utf8')).toBe('base-v1\n');
+      expect(readFileSync(join(repoRoot, 'src/remove-me.txt'), 'utf8')).toBe('keep-me-on-rollback\n');
+      expect(readFileSync(join(repoRoot, 'src/z-ro.txt'), 'utf8')).toBe('ro-original\n');
+      expect(existsSync(join(repoRoot, 'src/added-dir/added.txt'))).toBe(false);
+    } finally {
+      chmodSync(join(repoRoot, 'src/z-ro.txt'), 0o644);
+    }
+
+    // Case 2: git add failure (.git/index.lock held) must roll back all working-tree mutations
+    const indexLock = join(repoRoot, '.git/index.lock');
+    writeFileSync(indexLock, 'held\n', 'utf8');
+    try {
+      const addFailRes = await slotPort.integrateSlot(slot.slotPath, async () => true);
+      expect(addFailRes).toEqual({ ok: false });
+      expect(readFileSync(join(repoRoot, 'src/base.txt'), 'utf8')).toBe('base-v1\n');
+      expect(readFileSync(join(repoRoot, 'src/remove-me.txt'), 'utf8')).toBe('keep-me-on-rollback\n');
+      expect(readFileSync(join(repoRoot, 'src/z-ro.txt'), 'utf8')).toBe('ro-original\n');
+      expect(existsSync(join(repoRoot, 'src/added-dir/added.txt'))).toBe(false);
+    } finally {
+      rmSync(indexLock, { force: true });
+    }
+
+    // Case 3: git commit failure after git add (COMMIT_EDITMSG replaced by dir) must roll back both files and index
+    const commitEditMsg = join(repoRoot, '.git/COMMIT_EDITMSG');
+    rmSync(commitEditMsg, { force: true });
+    mkdirSync(commitEditMsg, { recursive: true });
+    try {
+      const commitFailRes = await slotPort.integrateSlot(slot.slotPath, async () => true);
+      expect(commitFailRes).toEqual({ ok: false });
+      expect(readFileSync(join(repoRoot, 'src/base.txt'), 'utf8')).toBe('base-v1\n');
+      expect(readFileSync(join(repoRoot, 'src/remove-me.txt'), 'utf8')).toBe('keep-me-on-rollback\n');
+      expect(readFileSync(join(repoRoot, 'src/z-ro.txt'), 'utf8')).toBe('ro-original\n');
+      expect(existsSync(join(repoRoot, 'src/added-dir/added.txt'))).toBe(false);
+      expect(execFileSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8' }).trim()).toBe('');
+    } finally {
+      rmSync(commitEditMsg, { recursive: true, force: true });
+    }
 
     slotPort.cleanupAll();
   });

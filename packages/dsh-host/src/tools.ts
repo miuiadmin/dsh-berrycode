@@ -3,7 +3,7 @@
  * 契约依据：.agents/plans/dsh-host/design.md §2、docs/ARCHITECTURE.md §4–§5 & §7.1。
  */
 import { ControlPlaneTamperedError } from '@berrycode/engines';
-import { executeBerryCommand } from './commands.js';
+import { startBerryRun } from './commands.js';
 import {
   dshAgentSessionId,
   unwrapDshAgent,
@@ -199,6 +199,11 @@ const BERRY_TOOL_OUTPUT = {
   ],
 };
 
+function parsePositiveLimit(v: unknown): number | null | 'bad' {
+  if (v === undefined) return null;
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 'bad';
+}
+
 function executeBootstrapPlanStart(
   a: Record<string, unknown>,
   e: DshToolRunContext,
@@ -210,33 +215,54 @@ function executeBootstrapPlanStart(
   if (!obj) {
     return Promise.resolve(errRes('GUARD_BLOCKED', 'berry_plan(action=start) requires objective'));
   }
+  const budgetUsd = parsePositiveLimit(a.budgetUsd);
+  const hours = parsePositiveLimit(a.hours);
+  if (budgetUsd === 'bad' || hours === 'bad') {
+    return Promise.resolve(
+      errRes('GUARD_BLOCKED', 'berry_plan(action=start) budgetUsd and hours must be positive numbers'),
+    );
+  }
   const raw = e.sessionId ?? dshAgentSessionId(e.agent) ?? e.agent?.id ?? '';
   if (raw && state.sessionToRun.get(state.resolveRootSession(raw))) {
     return Promise.resolve(
       errRes('INVALID_TRANSITION', 'Session already bound to an active BerryCode run'),
     );
   }
-  const t3 = a.tier === 3 || a.tier === '3';
-  const flags = [
-    typeof a.budgetUsd === 'number' ? ` --budget ${a.budgetUsd}` : '',
-    typeof a.hours === 'number' ? ` --hours ${a.hours}` : '',
-  ].join('');
+  const tier = a.tier === 3 || a.tier === '3' ? 3 : 2;
   const cmdCtx = {
     sessionId: raw || 'default',
     workspaceRoot: e.agent?.workspaceRoot ?? e.agent?.cwd ?? e.cwd ?? process.cwd(),
     ...(e.agent ? { agent: e.agent } : {}),
   };
   const cmdDeps = { state, service, ...(hooks?.commandDeps ? hooks.commandDeps() : {}) };
-  return executeBerryCommand(`${t3 ? '/ultracode' : '/berry'}${flags} ${obj}`.trim(), cmdCtx, cmdDeps).then(
-    (r) =>
-      r.ok
-        ? okRes({
-            action: 'start',
-            runId: /run-[0-9a-f]{8}/.exec(r.text)?.[0] ?? null,
-            message: r.text,
-          })
-        : errRes(r.code ?? 'GUARD_BLOCKED', r.text),
+  return startBerryRun({ kind: 'start', tier, objective: obj, budgetUsd, hours }, cmdCtx, cmdDeps).then((r) =>
+    r.ok
+      ? okRes({ action: 'start', runId: /run-[0-9a-f]{8}/.exec(r.text)?.[0] ?? null, message: r.text })
+      : errRes(r.code ?? 'GUARD_BLOCKED', r.text),
   );
+}
+
+const HOST_MEM_SYMBOL = Symbol.for('dsh-berrycode.hostMem');
+
+type StateWithHostMem = BerrycodeRuntimeState & {
+  [HOST_MEM_SYMBOL]?: HostMem;
+};
+
+function getRetainedHostMem(state: BerrycodeRuntimeState): HostMem {
+  const rec = state as StateWithHostMem;
+  let mem = rec[HOST_MEM_SYMBOL];
+  if (!mem) {
+    mem = {
+      oracleMeta: new Map(),
+      sketchReqIds: new Map(),
+      attestations: new Map(),
+      ladder: new Map(),
+      failSigs: new Map(),
+    };
+    rec[HOST_MEM_SYMBOL] = mem;
+    state.onRunCleared((runId) => clearRunMem(mem!, runId));
+  }
+  return mem;
 }
 
 function buildBerryTools(
@@ -244,14 +270,7 @@ function buildBerryTools(
   state: BerrycodeRuntimeState,
   hooks?: ToolHostHooks,
 ): { readonly defs: readonly DshToolDefinition[]; readonly dispose: () => void } {
-  const mem: HostMem = {
-    oracleMeta: new Map(),
-    sketchReqIds: new Map(),
-    attestations: new Map(),
-    ladder: new Map(),
-    failSigs: new Map(),
-  };
-  const offClear = state.onRunCleared((runId) => clearRunMem(mem, runId));
+  const mem = getRetainedHostMem(state);
 
   const wrap =
     (
@@ -328,8 +347,8 @@ function buildBerryTools(
     {
       name: 'berry_step',
       description:
-        'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close). ' +
-        'Claim one unit, edit allowedWriteGlobs, verify via submit_unit, include final summary text when calling close.',
+        'BerryCode execution & verification tool (claim_unit, submit_unit, assess, record_ruling, close, cancel, pause). ' +
+        'Claim one unit, edit allowedWriteGlobs, verify via submit_unit, include final summary text when calling close, or use cancel|pause from SCOPING.',
       parameters: STEP_PARAMS,
       output: BERRY_TOOL_OUTPUT,
       when: visibleFor('berry_step'),
@@ -347,12 +366,7 @@ function buildBerryTools(
 
   return {
     defs,
-    dispose: () => {
-      offClear();
-      for (const m of [mem.oracleMeta, mem.sketchReqIds, mem.attestations, mem.ladder, mem.failSigs]) {
-        m.clear();
-      }
-    },
+    dispose: () => {},
   };
 }
 

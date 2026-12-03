@@ -33,5 +33,7 @@ Use this skill whenever an active BerryCode run is in `SCOPING` (initial T2/T3 p
 ## 3. Hard Guardrails
 
 - **Never self-call `amend`**: `berry_plan(action='amend')` requires a human-issued one-time memory token from `/berry amend`. Model self-calls are rejected with `GUARD_BLOCKED`.
+- **No repo-wide write globs (`REPO_WIDE_WRITE_SCOPE`)**: Broad globs (`**`, `/*`, `*`) in `allowedWriteGlobs` are rejected by default at `lock_plan` / `refine_sketch`; keep write leases tight.
+- **Explicit pause/cancel**: Use `berry_step(cancel|pause)` (`action='cancel'` or `action='pause'`) if the run must be paused or cancelled cleanly.
 - **Zero silent scope drops**: Never waive, omit, or weaken active `REQ`/`EDGE`/`CLAR` items to make locking easier.
 - **No direct workflow substitution**: Always use `berry_plan(action='preflight')` rather than authoring ad-hoc discovery workflows.

@@ -82,8 +82,25 @@ interface GoalRef {
 const pickStr = (v: unknown): string | null =>
   typeof v === 'string' && v.length > 0 ? v : null;
 
-const runGoals = new Map<string, GoalRef>();
-const releasedRunGoals = new Set<string>();
+interface GoalRefStore {
+  readonly runGoals: Map<string, GoalRef>;
+  readonly releasedRunGoals: Set<string>;
+}
+
+const GOAL_REFS_SYMBOL = Symbol.for('dsh-berrycode.goalRefs');
+const RUNTIME_STATE_SYMBOL = Symbol.for('dsh-berrycode.runtimeState');
+const GOAL_REFS_FALLBACK_SYMBOL = Symbol.for('dsh-berrycode.goalRefsFallback');
+
+function getGoalRefStore(state?: BerrycodeRuntimeState, ctx?: DshContext): GoalRefStore {
+  const target =
+    state ??
+    ((ctx as unknown as Record<symbol, unknown> | undefined)?.[RUNTIME_STATE_SYMBOL] as
+      | BerrycodeRuntimeState
+      | undefined);
+  const holder = (target ?? globalThis) as unknown as Record<symbol, GoalRefStore | undefined>;
+  const sym = target ? GOAL_REFS_SYMBOL : GOAL_REFS_FALLBACK_SYMBOL;
+  return (holder[sym] ??= { runGoals: new Map(), releasedRunGoals: new Set() });
+}
 
 function extractGoalRef(v: unknown): GoalRef | null {
   const r = typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : null;
@@ -190,21 +207,22 @@ function registerChildActivation(
   }
 }
 
-function markGoalReleased(runId: string): void {
-  runGoals.delete(runId);
-  releasedRunGoals.add(runId);
+function markGoalReleased(store: GoalRefStore, runId: string): void {
+  store.runGoals.delete(runId);
+  store.releasedRunGoals.add(runId);
 }
 
 async function releaseRealGoal(
   goals: DshGoalsService,
   agent: DshAgent | undefined,
   runId: string,
+  store: GoalRefStore,
 ): Promise<boolean> {
   if (!agent) return false;
   const live = goals.get ? await goals.get(agent) : null;
   const liveRec =
     typeof live === 'object' && live !== null ? (live as Record<string, unknown>) : null;
-  const ref = extractGoalRef(live) ?? runGoals.get(runId);
+  const ref = extractGoalRef(live) ?? store.runGoals.get(runId);
   const phase = liveRec?.phase ?? liveRec?.status;
   if (ref && typeof goals.pause === 'function' && (phase === undefined || phase === 'active')) {
     await goals.pause(agent, { id: ref.goalId, revision: ref.revision ?? 1 });
@@ -213,7 +231,7 @@ async function releaseRealGoal(
   } else {
     return false;
   }
-  markGoalReleased(runId);
+  markGoalReleased(store, runId);
   return true;
 }
 
@@ -221,8 +239,9 @@ async function releaseLegacyGoal(
   goals: DshGoalsService,
   agent: DshAgent | undefined,
   runId: string,
+  store: GoalRefStore,
 ): Promise<boolean> {
-  const cached = runGoals.get(runId);
+  const cached = store.runGoals.get(runId);
   const fetched = goals.get ? extractGoalRef(await goals.get(dshAgentSessionId(agent))) : null;
   const ref = fetched ?? cached ?? (goals.get ? null : { goalId: runId });
   if (!ref || !goals.update) return false;
@@ -231,7 +250,7 @@ async function releaseLegacyGoal(
     ...(ref.revision !== undefined ? { revision: ref.revision } : {}),
     action: 'pause',
   });
-  markGoalReleased(runId);
+  markGoalReleased(store, runId);
   return true;
 }
 
@@ -240,9 +259,11 @@ export async function ensureRunGoalDriver(
   ctx: DshContext,
   agent: DshAgent | undefined,
   input: EnsureRunGoalDriverInput,
+  state?: BerrycodeRuntimeState,
 ): Promise<EnsureRunGoalDriverResult> {
   const goals = probeGoalsService(ctx, agent);
   const sid = input.sessionId ?? dshAgentSessionId(agent);
+  const goalStore = getGoalRefStore(state, ctx);
   if (goals?.create) {
     try {
       const req = {
@@ -261,8 +282,8 @@ export async function ensureRunGoalDriver(
         : await goals.create({ ...req, ...(sid ? { sessionId: sid } : {}) });
       const ref = extractGoalRef(goal);
       if (ref) {
-        runGoals.set(input.runId, ref);
-        releasedRunGoals.delete(input.runId);
+        goalStore.runGoals.set(input.runId, ref);
+        goalStore.releasedRunGoals.delete(input.runId);
       }
       return { driver: 'goals', goal };
     } catch {
@@ -297,24 +318,39 @@ export async function releaseRunGoal(
   agent: DshAgent | undefined,
   runId: string,
   _reason?: string,
+  state?: BerrycodeRuntimeState,
 ): Promise<boolean> {
-  if (releasedRunGoals.has(runId)) return false;
+  const goalStore = getGoalRefStore(state, ctx);
+  if (goalStore.releasedRunGoals.has(runId)) return false;
   const goals = probeGoalsService(ctx, agent);
   if (!goals) return false;
   const isReal = typeof goals.pause === 'function' || typeof goals.disarm === 'function';
   if (!isReal && !goals.update) return false;
   try {
     return isReal
-      ? await releaseRealGoal(goals, agent, runId)
-      : await releaseLegacyGoal(goals, agent, runId);
+      ? await releaseRealGoal(goals, agent, runId, goalStore)
+      : await releaseLegacyGoal(goals, agent, runId, goalStore);
   } catch {
     return false;
   }
 }
 
-export function clearRunGoalRef(runId: string): void {
-  runGoals.delete(runId);
-  releasedRunGoals.delete(runId);
+function deleteRunFromStore(store: GoalRefStore | undefined, runId: string): void {
+  store?.runGoals.delete(runId);
+  store?.releasedRunGoals.delete(runId);
+}
+
+export function clearRunGoalRef(runId: string, state?: BerrycodeRuntimeState): void {
+  if (state) {
+    deleteRunFromStore((state as unknown as Record<symbol, GoalRefStore | undefined>)[GOAL_REFS_SYMBOL], runId);
+    return;
+  }
+  const g = globalThis as unknown as Record<symbol, unknown>;
+  deleteRunFromStore(g[GOAL_REFS_FALLBACK_SYMBOL] as GoalRefStore | undefined, runId);
+  const retainer = g[Symbol.for('dsh-berrycode.hmrRetainer')] as Map<string, { state?: BerrycodeRuntimeState }> | undefined;
+  for (const bucket of retainer?.values() ?? []) {
+    deleteRunFromStore((bucket.state as unknown as Record<symbol, GoalRefStore | undefined> | undefined)?.[GOAL_REFS_SYMBOL], runId);
+  }
 }
 
 function buildRealAgentOptions(

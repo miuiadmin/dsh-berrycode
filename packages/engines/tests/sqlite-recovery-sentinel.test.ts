@@ -150,4 +150,49 @@ describe('V2-R08 recovery sentinel', () => {
     }
     expect(a.assertIntegritySentinel().ok).toBe(false);
   });
+
+  it('F-06: PAUSED takeover records pausedTakeover: true and lets a live owner prune cleanly without false tamper', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'berry-recovery-paused-'));
+    temps.push(dir);
+    const dbPath = join(dir, 'state.db');
+    const opts = { dbPath, now: () => 10_000, isPidAlive: () => true };
+    const a = SqliteStateStore.open(opts);
+    stores.push(a);
+    a.createRun(runInput({ state: 'PAUSED', leaseMs: 1_800_000 }));
+    a.runInShortTx((tx) => {
+      tx.appendEvent('run-1', 'transition', JSON.stringify({ event: 'pause_scoping', from: 'SCOPING', to: 'PAUSED', reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' }));
+      a.updateRunFields('run-1', { pauseReason: 'HUMAN_PAUSE' });
+    });
+
+    const b = SqliteStateStore.open(opts);
+    stores.push(b);
+    const taken = b.takeoverRunLease('run-1', 'sess-2', 2002, 30_000, () => false);
+    expect(lastRecovery(dbPath)).toMatchObject({
+      newOwnerSessionId: 'sess-2',
+      newOwnerPid: 2002,
+      newLeaseExpiresAt: taken.leaseExpiresAt,
+      pausedTakeover: true,
+    });
+    expect(a.assertIntegritySentinel()).toEqual({ ok: true });
+
+    // Forged recovery without pausedTakeover while original lease is live & PID alive must still fail
+    takeoverThenForge(dbPath, (p) => {
+      const rest = { ...p } as Record<string, unknown>;
+      delete rest.pausedTakeover;
+      return rest as unknown as RecoveryPayload;
+    });
+    // Wait: a already pruned run-1 above; verify on a fresh pair that omitting pausedTakeover fails
+    const dir2 = mkdtempSync(join(tmpdir(), 'berry-recovery-live-'));
+    temps.push(dir2);
+    const db2 = join(dir2, 'state.db');
+    const opts2 = { dbPath: db2, now: () => 10_000, isPidAlive: () => true };
+    const a2 = SqliteStateStore.open(opts2);
+    stores.push(a2);
+    a2.createRun(runInput({ leaseMs: 1_800_000 }));
+    a2.runInShortTx((tx) => tx.appendEvent('run-1', 'transition', JSON.stringify({ event: 'start_run', from: 'IDLE', to: 'SCOPING' })));
+    const b2 = SqliteStateStore.open(opts2);
+    stores.push(b2);
+    b2.takeoverRunLease('run-1', 'sess-2', 2002, 30_000, () => false);
+    expect(a2.assertIntegritySentinel().ok).toBe(false);
+  });
 });

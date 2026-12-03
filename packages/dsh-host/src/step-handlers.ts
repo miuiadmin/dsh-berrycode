@@ -8,7 +8,6 @@ import { join, resolve } from 'node:path';
 import {
   computeDownstreamBlocked,
   computeInvariants,
-  allowedEventsFrom,
   globMatches,
   normalizePosixPath,
   reduceFailureRung,
@@ -65,6 +64,7 @@ import {
   type RunData,
   type ToolHostHooks,
 } from './plan-handlers.js';
+import { applyFsmTransition, checkStopEvent, drainAndReleaseRun, inFlightWriterGate, isWorkspaceCleanForCancel } from './commands.js';
 import { asStr, type BerrycodeRuntimeState, type BerrycodeServiceImpl } from './service.js';
 import { classifyOracleForRedReceipt, readOracleLocksViaStore } from './v2-enforcement.js';
 import { isBaselineAttributedFailure, rerunDeferredWave0Oracles } from './v2-oracle-baseline.js';
@@ -177,7 +177,6 @@ async function runPreOracleAnalyzers(
         )
       : changedPaths;
   const unitPaths = [...new Set([...(scopeDirty.length > 0 ? scopeDirty : changedPaths), ...(explicitPaths ?? [])])];
-  // R5：对账集合只取 Git 实测脏路径；模型自报 changedPaths 仅用于追加分析目标，不得进入覆盖率 / 绿色导出 / 验证记录。
   const reconciledPaths = isGitRepo
     ? [...new Set((await listDirtyPaths(binding.workspaceRoot).catch(() => []))
         .filter((d) => d.status !== '!' && d.status !== 'R_ORIG')
@@ -506,7 +505,6 @@ async function runOracleWithVerifiers(
   return { receipt, chainFailed };
 }
 
-/** R8: lexical case count of the locked files (read here, host side) + the pure engines verdict; static oracles are not reconciled. */
 function reconcileHostOracleReceipt(
   o: OracleRecord,
   meta: OracleMeta,
@@ -520,7 +518,7 @@ function reconcileHostOracleReceipt(
     try {
       lexicalCount += countLexicalTestCases(readFileSync(resolve(repoRoot, p), 'utf8'));
     } catch {
-      // unreadable locked file: the closure check reports it; nothing countable here
+      /* ignore */
     }
   }
   return reconcileReceiptWithLockedTests({ receipt, argv: o.argv, lexicalCount, coverageEnforcement: cfg?.coverageEnforcement });
@@ -698,7 +696,7 @@ async function runVerification(
     failCat: 'DETERMINISTIC_CODE_DEFECT',
     failDetail: covRes.ok ? '' : (covRes.detail ?? 'Rung 4 diff coverage threshold not met'),
     receipts,
-    // R5：覆盖率、onUnitVerified（green exports）与失败 touchedPaths 只认对账 diff，不认模型自报 changedPaths。
+    // R5: reconciled diff only.
     changedPaths: ec.reconciledPaths,
     isGitRepo: pre.isGitRepo,
     ...degraded,
@@ -706,11 +704,6 @@ async function runVerification(
   };
 }
 
-/**
- * R3-F3：claim 时持久化每个锁定路径（测试 + 闭包，含 runner 二进制）的 sha256 基线，并记录禁区（forbidden-glob）脏路径集。
- * 两次派发之间 / settle 之后被分离守护进程改写的锁定文件不能再成为下一次 capturePreDispatchSnapshot 的基线
- * （宿主写前判定比对；submit 自身另有 W103 TOCTOU 摘要与 verifyTestClosureHashes 兜底）。
- */
 async function computeClaimLockedBaseline(
   rc: RunContext,
   unit: WorkUnitRecord,
@@ -769,7 +762,7 @@ async function handleClaimUnitAction(
   if (unmetDeps.length > 0) {
     return errRes('GUARD_BLOCKED', `Unit ${unitId} has unmet dependsOn: ${unmetDeps.join(', ')}`);
   }
-  // R3-F3：先算基线再改状态——禁区已有脏路径时拒绝 claim（锁定文件 sha256 写入 checkpoint 事件供防火墙 / submit 比对）。
+  // R3-F3: compute baseline before updating state.
   const baseline = await computeClaimLockedBaseline(rc, unit);
   if (baseline.forbiddenDirty.length > 0) {
     return errRes('GUARD_BLOCKED', `claim_unit: forbidden-glob paths are already dirty: ${baseline.forbiddenDirty.join(', ')}`);
@@ -951,7 +944,6 @@ function transitionRunToBreakerPause(
   });
   if (!brk.ok) return;
   state.pauseReasons.set(run.runId, reason);
-  // V2-R3 S1：transition 与 pause_reason 必须同事务落盘（与 applyTr 相同的事件形状，外加 patch）。
   store.runInShortTx((tx) => {
     tx.updateRunState(run.runId, brk.to, brk.outcome);
     tx.appendEvent(
@@ -1146,7 +1138,6 @@ async function handleSubmitUnitAction(
     return errRes('GUARD_BLOCKED', `Unit ${unitId} is ${unit.status} and cannot be submitted`);
   }
   if (run.activeUnitId === null) {
-    // R5：没有已 claim 的单元时任何单元都不得 submit——否则 pending 单元可绕过 claim_unit 的依赖 / 卫生 / 禁区脏路径基线。
     return errRes('GUARD_BLOCKED', `Unit ${unitId} is not claimed (active_unit_id is null); call berry_step(claim_unit) before submit_unit`);
   }
   if (run.activeUnitId !== unitId) {
@@ -1155,7 +1146,6 @@ async function handleSubmitUnitAction(
       `Unit ${unitId} does not match claimed active_unit_id ${run.activeUnitId}`,
     );
   }
-  // R5：commitSha 由模型自报，只接受仓内真实存在的提交对象，不得把伪造 SHA 写进单元记录。
   const claimedSha = asStr(args.commitSha);
   if (claimedSha && claimedSha !== unit.commitSha) {
     const real = await isCommitInRepo(binding.workspaceRoot, claimedSha);
@@ -1437,7 +1427,7 @@ export async function handleStep(
     if (!scopePath || !title || !summary) {
       return errRes('GUARD_BLOCKED', 'record_ruling requires scopePath, title, and summary');
     }
-    // R8：record_ruling 是模型可写入口——笔记来源固定为 `model`（recall 标注「model-authored, not verified」）。
+    // R8: model-authored ruling.
     const note: LedgerNoteInput = {
       noteId: `ruling-${randomUUID().slice(0, 8)}`,
       kind: 'ruling_precedent',
@@ -1452,43 +1442,51 @@ export async function handleStep(
     return okRes({ action, noteId: note.noteId, kind: note.kind, scopePath, title });
   }
   if (action === 'close') return handleCloseAction(args, exec, rc, state, mem, hooks);
-  if (action === 'cancel') return handleAbortAction(args, rc, state, mem, 'cancel');
-  if (action === 'pause') return handleAbortAction(args, rc, state, mem, 'pause');
+  if (action === 'cancel') return handleAbortAction(args, exec, rc, state, mem, 'cancel', hooks);
+  if (action === 'pause') return handleAbortAction(args, exec, rc, state, mem, 'pause', hooks);
   return errRes('GUARD_BLOCKED', `Unknown berry_step action: ${action}`);
 }
 
-/**
- * W111：把 FSM 已有的「非验收式收尾」出口暴露给模型。
- *
- * 修复前 `berry_step` 只有 close（要求 all_invariants_closed）——SCOPING 里的 run 无法合法收尾，
- * 模型只能反复试 close 被打回，两次后命中 UNCLOSED_RUN_STALL 被强制 PAUSED，
- * 留下一个占着工作区、用户还得手工清理的僵尸 run（2026-12-02 桌面端实测）。
- */
-function handleAbortAction(
+async function handleAbortAction(
   args: Record<string, unknown>,
+  exec: DshToolRunContext,
   rc: RunContext,
   state: BerrycodeRuntimeState,
   mem: HostMem,
   kind: 'cancel' | 'pause',
-): DshToolResult {
-  const { run, store } = rc;
-  const reason = truncateUtf8(asStr(args.reason) || asStr(args.summary), 400);
+  hooks?: ToolHostHooks,
+): Promise<DshToolResult> {
+  const { run, store, binding } = rc;
+  const note = truncateUtf8(asStr(args.reason) || asStr(args.summary), 400);
+  if (kind === 'cancel') {
+    const gate = inFlightWriterGate(state, run.runId);
+    if (gate) return errRes(gate.code ?? 'BACKGROUND_JOB_ACTIVE', gate.text);
+  }
+  const cleanWorkspace = kind === 'cancel' ? await isWorkspaceCleanForCancel(binding.workspaceRoot) : true;
   const event: RunEvent =
     kind === 'cancel' ? { type: 'cancel' } : { type: 'pause_scoping', reason: 'HUMAN_PAUSE' };
-  const tr = allowedEventsFrom(run.state).includes(event.type)
-    ? transitionRun(buildSnapshot(rc, state, mem), event)
-    : ({
-        ok: false as const,
-        code: 'INVALID_TRANSITION' as const,
-        reason: `${run.state} 不接受 ${event.type}；可用：${allowedEventsFrom(run.state).join(', ')}`,
-      });
+  const blockedEv = checkStopEvent(run, event);
+  if (blockedEv) return errRes(blockedEv.code ?? 'INVALID_TRANSITION', blockedEv.text);
+  const pauseMeta = kind === 'pause' ? { reason: 'HUMAN_PAUSE', pauseReason: 'HUMAN_PAUSE' } : {};
+  const tr = applyFsmTransition(
+    store,
+    run.runId,
+    event,
+    cleanWorkspace,
+    { ...pauseMeta, ...(note ? { note } : {}) },
+    kind === 'pause' ? { pauseReason: 'HUMAN_PAUSE' } : undefined,
+  );
   if (!tr.ok) return errRes(tr.code, tr.reason);
-  applyTr(store, run.runId, tr, { ...(reason ? { reason } : {}) });
   resetC5IfPositiveTransition(state, run.runId, tr.event);
-  if (tr.to === 'IDLE') {
-    state.clearSessionRun(rc.rootSessionId);
+  const cmdHooks = hooks?.commandDeps?.()?.hooks;
+  const hookArgs = { runId: run.runId, sessionId: rc.rootSessionId, ...(exec.agent ? { agent: exec.agent } : {}) };
+  if (kind === 'cancel') {
+    await drainAndReleaseRun(state, run.runId, () => cmdHooks?.onCancel?.(hookArgs), rc.rootSessionId);
     clearRunMem(mem, run.runId);
-  } else state.pauseReasons.set(run.runId, 'HUMAN_PAUSE');
-  logEv(store, run.runId, 'transition', { event: tr.event, from: run.state, to: tr.to, reason });
-  return okRes({ action: kind, runId: run.runId, state: tr.to, ...(reason ? { reason } : {}) });
+    return okRes({ action: kind, runId: run.runId, state: tr.to, ...(note ? { note } : {}) });
+  }
+  state.pauseReasons.set(run.runId, 'HUMAN_PAUSE');
+  await cmdHooks?.onPause?.(hookArgs);
+  await state.notifyRunPaused(run.runId, 'HUMAN_PAUSE');
+  return okRes({ action: kind, runId: run.runId, state: tr.to, pauseReason: 'HUMAN_PAUSE', ...(note ? { note } : {}) });
 }

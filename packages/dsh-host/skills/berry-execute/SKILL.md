@@ -14,9 +14,8 @@ Use this skill during `EXECUTING` to implement and verify one atomic `work_unit`
    - Check the unit's `allowedWriteGlobs`, bound `REQ`/`EDGE`/`CLAR` statements, and bound Oracles.
    - Reuse existing shared primitives from the L1 Living Reuse Catalog or prewarm pack; in T3, use `berry_recall(action='search')` before inventing new helpers.
 3. **Write failing behavioral test first (Passive Red Receipt)**:
-   - Author or extend the unit's `unit`/`integration` behavioral test and run it so it fails for missing/incorrect behavior (non-syntax failure).
-   - The engine records `red_receipt_sha` automatically on first non-syntax failure; there is no separate manual red-receipt action.
-   - Pure static/config/refactor/Wave 0 type-only units are exempt from Red Receipt.
+   - Author or extend the unit's `unit`/`integration` behavioral test; `red_receipt_sha` is recorded passively during `submit_unit` oracle runs on first non-syntax failure (manual `bash` runs do not record it; there is no separate manual red-receipt action).
+   - Default `requireRedReceipt: 'passive'` permits green-first submissions; strict Red-before-Green enforcement requires `requireRedReceipt: 'always'` or `'t3-only'` (pure static/config/refactor/Wave 0 type-only units are exempt).
 4. **Implement clean production code**:
    - Stay strictly inside `allowedWriteGlobs` and implement the minimal, cohesive change satisfying the bound requirements.
 5. **Submit for 5-Rung verification**:

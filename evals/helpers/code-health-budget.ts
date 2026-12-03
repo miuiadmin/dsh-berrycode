@@ -252,9 +252,10 @@ export function listCoreSourceFiles(repoRoot = REPO_ROOT): string[] {
  * re-measure, update the size/date comment, and keep the headroom modest.
  */
 export const BUNDLE_BYTE_CEILINGS = [
-  // dsh-host plugin entry (server side). Measured 825,854 B on 2026-12-02; re-measured 926,851 B on 2026-12-03 after the R3/R4
-  // firewall, git-undo and releaser additions (see notes 2026-12-03-v2-r4-*), ceiling reviewed and raised 920_000 -> 1_000_000.
-  { label: 'dsh-host index.js', relPath: 'packages/dsh-host/lib/index.js', maxBytes: 1_000_000 },
+  // dsh-host plugin entry (server side). Measured 825,854 B on 2026-12-02; 926,851 B on 2026-12-03 (R3/R4 -> 1_000_000);
+  // re-measured 1,010,665 B on 2026-12-03 after R9 P0/P1 fixes (lifecycle/HMR/R1, notes 2026-12-03-v2-r9-*), ceiling reviewed
+  // and raised 1_000_000 -> 1_080_000 (~6.9% headroom; below the 12% convention).
+  { label: 'dsh-host index.js', relPath: 'packages/dsh-host/lib/index.js', maxBytes: 1_080_000 },
   // dsh-host web client bundle. Measured 8,178 B on 2026-12-02.
   { label: 'dsh-host client.js', relPath: 'packages/dsh-host/lib/client.js', maxBytes: 9_200 },
   // CLI entry chunk. Measured 23,492 B on 2026-12-02.

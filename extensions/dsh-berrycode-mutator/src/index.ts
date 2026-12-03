@@ -873,6 +873,15 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
           summary: `Rung 5 fast_30s mutator: aborted (${killed} killed, ${skipped} skipped)`,
         };
       }
+      if (mutants.length > 0 && skipped === mutants.length) {
+        return {
+          oracleId: input.oracleId, ok: false, exitCode: 1, durationMs: Date.now() - started,
+          passedCount: killed, failedCount: survivors.length, skippedCount: skipped,
+          failureCategory: 'ENV_INFRA', errorCode: 'INFRA_UNHEALTHY',
+          coveredPaths, v8DiffCoverage: null,
+          summary: `Rung 5 fast_30s mutator: budget exhausted before testing any mutant (0/${mutants.length}, ${skipped} skipped)`,
+        };
+      }
       const ok = survivors.length === 0;
       return {
         oracleId: input.oracleId, ok, exitCode: ok ? 0 : 1, durationMs: Date.now() - started,

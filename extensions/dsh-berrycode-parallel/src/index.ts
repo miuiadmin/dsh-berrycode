@@ -4,7 +4,10 @@
  */
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import {
+  closeSync, constants, cpSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { BerrycodeService, WorkspaceSlotPort } from '../../../packages/core/src/ports.js';
@@ -118,6 +121,123 @@ function isSafeDestinationTarget(dst: string): boolean {
   }
 }
 
+interface TargetBackup {
+  readonly dst: string;
+  readonly existed: boolean;
+  readonly content?: Buffer;
+  readonly mode?: number;
+}
+
+function readSafeFileNoFollow(filePath: string): { readonly content: Buffer; readonly mode: number } {
+  const st = lstatSync(filePath);
+  if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
+    throw new Error(`${name}: unsafe source file: ${filePath}`);
+  }
+  const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.nlink !== 1 || fst.dev !== st.dev || fst.ino !== st.ino) {
+      throw new Error(`${name}: source file changed during read: ${filePath}`);
+    }
+    return { content: readFileSync(fd), mode: fst.mode & 0o777 };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function ensureDirsTracked(dir: string, createdDirs: string[]): void {
+  const missing: string[] = [];
+  let cur = dir;
+  while (!existsSync(cur)) {
+    missing.push(cur);
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  for (let i = missing.length - 1; i >= 0; i -= 1) {
+    mkdirSync(missing[i]!);
+    createdDirs.push(missing[i]!);
+  }
+}
+
+function writeFully(fd: number, buf: Buffer): void {
+  let offset = 0;
+  while (offset < buf.length) {
+    offset += writeSync(fd, buf, offset, buf.length - offset);
+  }
+}
+
+function writeSafeFileNoFollow(dst: string, content: Buffer, mode: number, createdDirs: string[]): void {
+  ensureDirsTracked(dirname(dst), createdDirs);
+  const noFollow = constants.O_NOFOLLOW ?? 0;
+  let existingSt: ReturnType<typeof lstatSync> | null = null;
+  try {
+    existingSt = lstatSync(dst);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  if (existingSt !== null) {
+    if (existingSt.isSymbolicLink() || !existingSt.isFile() || existingSt.nlink !== 1) {
+      throw new Error(`${name}: unsafe destination target: ${dst}`);
+    }
+    const fd = openSync(dst, constants.O_WRONLY | noFollow);
+    try {
+      const fst = fstatSync(fd);
+      if (!fst.isFile() || fst.nlink !== 1 || fst.dev !== existingSt.dev || fst.ino !== existingSt.ino) {
+        throw new Error(`${name}: destination target changed before write: ${dst}`);
+      }
+      ftruncateSync(fd, 0);
+      writeFully(fd, content);
+    } finally {
+      closeSync(fd);
+    }
+    return;
+  }
+  const fd = openSync(dst, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow, mode || 0o644);
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.nlink !== 1) {
+      throw new Error(`${name}: unsafe newly created target: ${dst}`);
+    }
+    writeFully(fd, content);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function backupTarget(dst: string): TargetBackup {
+  let st: ReturnType<typeof lstatSync> | null = null;
+  try {
+    st = lstatSync(dst);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { dst, existed: false };
+    throw err;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
+    throw new Error(`${name}: unsafe existing destination: ${dst}`);
+  }
+  const { content, mode } = readSafeFileNoFollow(dst);
+  return { dst, existed: true, content, mode };
+}
+
+function rollbackTargets(backups: readonly TargetBackup[], createdDirs: readonly string[]): void {
+  for (let i = backups.length - 1; i >= 0; i -= 1) {
+    const b = backups[i]!;
+    try {
+      if (b.existed && b.content !== undefined) {
+        writeSafeFileNoFollow(b.dst, b.content, b.mode ?? 0o644, []);
+      } else {
+        rmSync(b.dst, { force: true });
+      }
+    } catch {
+      /* best-effort rollback */
+    }
+  }
+  for (let i = createdDirs.length - 1; i >= 0; i -= 1) {
+    try { rmdirSync(createdDirs[i]!); } catch { /* best-effort rollback */ }
+  }
+}
+
 function syncPlainDir(srcDir: string, dstDir: string): string | null {
   const srcReal = realpathSync(srcDir);
   const dstReal = realpathSync(dstDir);
@@ -148,12 +268,27 @@ function syncPlainDir(srcDir: string, dstDir: string): string | null {
     return true;
   };
   if (!walk(srcReal)) return null;
+  const staged: { readonly rel: string; readonly dst: string; readonly content: Buffer; readonly mode: number }[] = [];
+  const backups: TargetBackup[] = [];
+  try {
+    for (const f of files) {
+      const { content, mode } = readSafeFileNoFollow(f.src);
+      backups.push(backupTarget(f.dst));
+      staged.push({ rel: f.rel, dst: f.dst, content, mode });
+    }
+  } catch {
+    return null;
+  }
+  const createdDirs: string[] = [];
   const hash = createHash('sha256');
-  for (const f of files) {
-    if (!isSafeDestinationTarget(f.dst)) return null;
-    mkdirSync(dirname(f.dst), { recursive: true });
-    copyFileSync(f.src, f.dst);
-    hash.update(f.rel).update('\0').update(readFileSync(f.src));
+  try {
+    for (const s of staged) {
+      writeSafeFileNoFollow(s.dst, s.content, s.mode, createdDirs);
+      hash.update(s.rel).update('\0').update(s.content);
+    }
+  } catch {
+    rollbackTargets(backups, createdDirs);
+    return null;
   }
   return hash.digest('hex');
 }
@@ -242,7 +377,7 @@ export function createParallelWorkspaceSlot(config: ParallelSlotConfig): Workspa
         if (disposed) {
           throw new Error(`${name}: slot manager was cleaned up during acquireSlot`);
         }
-        const key = resolve(slotPath);
+        const key = realpathSync(slotPath);
         slots.set(key, { runId, unitId, slotRoot, slotPath, isWorktree });
         return { slotPath, release: () => releaseSlot(key) };
       } catch (err) {
@@ -263,7 +398,12 @@ export function createParallelWorkspaceSlot(config: ParallelSlotConfig): Workspa
 
     async integrateSlot(slotPath: string, verify: (cwd: string) => Promise<boolean>) {
       if (disposed || typeof slotPath !== 'string' || !slotPath || slotPath.includes('\0')) return { ok: false };
-      const key = resolve(slotPath);
+      let key: string;
+      try {
+        key = realpathSync(slotPath);
+      } catch {
+        return { ok: false };
+      }
       const rec = slots.get(key);
       if (!rec) return { ok: false };
 
@@ -281,42 +421,7 @@ export function createParallelWorkspaceSlot(config: ParallelSlotConfig): Workspa
           const digest = syncPlainDir(rec.slotPath, repoRoot);
           return digest ? { ok: true, commitSha: digest } : { ok: false };
         }
-        const status = await runGit(rec.slotPath, ['status', '--porcelain', '-uall', '-z']);
-        if (status.exitCode !== 0) return { ok: false };
-        const changed = parsePorcelainZ(status.stdout);
-        const slotReal = realpathSync(rec.slotPath);
-        const repoReal = realpathSync(repoRoot);
-        const ops: { readonly src: string; readonly dst: string; readonly exists: boolean }[] = [];
-        for (const rel of changed) {
-          const src = resolveNoSymlinkPath(slotReal, rel);
-          const dst = resolveNoSymlinkPath(repoReal, rel);
-          if (!src || !dst) return { ok: false };
-          let st: ReturnType<typeof lstatSync> | null = null;
-          try { st = lstatSync(src); } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return { ok: false };
-          }
-          if (st && (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1)) return { ok: false };
-          if (st && !isWithin(slotReal, realpathSync(src))) return { ok: false };
-          if (!isSafeDestinationTarget(dst)) return { ok: false };
-          ops.push({ src, dst, exists: st !== null });
-        }
-        for (const op of ops) {
-          if (!isSafeDestinationTarget(op.dst)) return { ok: false };
-          if (op.exists) { mkdirSync(dirname(op.dst), { recursive: true }); copyFileSync(op.src, op.dst); }
-          else rmSync(op.dst, { force: true });
-        }
-        if (changed.length > 0) {
-          const added = await runGit(repoRoot, ['add', '-A', '--', ...changed]);
-          if (added.exitCode !== 0) return { ok: false };
-          const safeUnit = rec.unitId.replace(/[\0\r\n]+/g, ' ');
-          const commit = await runGit(repoRoot, [
-            '-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local',
-            'commit', '-m', `berrycode(slot): integrate ${safeUnit}`, '--only', '--', ...changed,
-          ]);
-          if (commit.exitCode !== 0) return { ok: false };
-        }
-        const head = await runGit(repoRoot, ['rev-parse', 'HEAD']);
-        return head.exitCode === 0 ? { ok: true, commitSha: head.stdout.trim() } : { ok: false };
+        return integrateGitWorktree(rec, repoRoot);
       });
     },
 
@@ -336,10 +441,106 @@ export function createParallelWorkspaceSlot(config: ParallelSlotConfig): Workspa
   };
 }
 
-export function apply(ctx: ParallelContext, config: ParallelSlotConfig): () => void {
+interface StagedWorktreeOp {
+  readonly dst: string;
+  readonly exists: boolean;
+  readonly content?: Buffer;
+  readonly mode?: number;
+}
+
+function stageWorktreeOps(
+  slotReal: string,
+  repoReal: string,
+  changed: readonly string[],
+): { readonly ops: readonly StagedWorktreeOp[]; readonly backups: readonly TargetBackup[] } | null {
+  const ops: StagedWorktreeOp[] = [];
+  const backups: TargetBackup[] = [];
+  const seenDst = new Set<string>();
+  for (const rel of changed) {
+    const src = resolveNoSymlinkPath(slotReal, rel);
+    const dst = resolveNoSymlinkPath(repoReal, rel);
+    if (!src || !dst) return null;
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(src);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+    }
+    if (st && (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1)) return null;
+    if (st && !isWithin(slotReal, realpathSync(src))) return null;
+    if (!isSafeDestinationTarget(dst)) return null;
+    try {
+      if (!seenDst.has(dst)) {
+        seenDst.add(dst);
+        backups.push(backupTarget(dst));
+      }
+      if (st !== null) {
+        const { content, mode } = readSafeFileNoFollow(src);
+        ops.push({ dst, exists: true, content, mode });
+      } else {
+        ops.push({ dst, exists: false });
+      }
+    } catch {
+      return null;
+    }
+  }
+  return { ops, backups };
+}
+
+async function integrateGitWorktree(
+  rec: SlotRecord,
+  repoRoot: string,
+): Promise<{ readonly ok: boolean; readonly commitSha?: string }> {
+  const status = await runGit(rec.slotPath, ['status', '--porcelain', '-uall', '-z']);
+  if (status.exitCode !== 0) return { ok: false };
+  const changed = parsePorcelainZ(status.stdout);
+  const staged = stageWorktreeOps(realpathSync(rec.slotPath), realpathSync(repoRoot), changed);
+  if (!staged) return { ok: false };
+
+  const createdDirs: string[] = [];
+  let gitAddDone = false;
+  const rollbackAll = async (): Promise<{ readonly ok: false }> => {
+    rollbackTargets(staged.backups, createdDirs);
+    if (gitAddDone && changed.length > 0) {
+      try { await runGit(repoRoot, ['reset', '-q', 'HEAD', '--', ...changed]); } catch { /* best-effort */ }
+    }
+    return { ok: false };
+  };
+
+  try {
+    for (const op of staged.ops) {
+      if (!isSafeDestinationTarget(op.dst)) return await rollbackAll();
+      if (op.exists && op.content !== undefined) {
+        writeSafeFileNoFollow(op.dst, op.content, op.mode ?? 0o644, createdDirs);
+      } else {
+        rmSync(op.dst, { force: true });
+      }
+    }
+    if (changed.length > 0) {
+      const added = await runGit(repoRoot, ['add', '-A', '--', ...changed]);
+      if (added.exitCode !== 0) return await rollbackAll();
+      gitAddDone = true;
+      const safeUnit = rec.unitId.replace(/[\0\r\n]+/g, ' ');
+      const commit = await runGit(repoRoot, [
+        '-c', 'user.name=berrycode', '-c', 'user.email=berrycode@local',
+        'commit', '-m', `berrycode(slot): integrate ${safeUnit}`, '--only', '--', ...changed,
+      ]);
+      if (commit.exitCode !== 0) return await rollbackAll();
+    }
+    const head = await runGit(repoRoot, ['rev-parse', 'HEAD']);
+    return head.exitCode === 0 ? { ok: true, commitSha: head.stdout.trim() } : await rollbackAll();
+  } catch {
+    return await rollbackAll();
+  }
+}
+
+export function apply(ctx: ParallelContext, config: Partial<ParallelSlotConfig> = {}): () => void {
   const berrycode = ctx.berrycode ?? ctx.get?.<BerrycodeService>('berrycode');
   if (!berrycode) throw new Error(`${name}: missing required Cordis service "berrycode"`);
-  const slotPort = createParallelWorkspaceSlot(config);
+  if (typeof config?.repoRoot !== 'string' || !config.repoRoot.trim()) {
+    throw new Error(`${name}: missing required config.repoRoot`);
+  }
+  const slotPort = createParallelWorkspaceSlot({ ...config, repoRoot: config.repoRoot });
   const unregister = berrycode.registerWorkspaceSlot(slotPort);
   let disposed = false;
   let effectDisposer: (() => void) | void;

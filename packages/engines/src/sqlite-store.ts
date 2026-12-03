@@ -485,45 +485,48 @@ export class SqliteStateStore implements StateStorePort {
    */
   #hasValidRecoveryEvent(
     runId: string,
-    row: { readonly sessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number },
-  ): boolean {
+    row: { readonly sessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number; readonly updatedAt: number },
+  ): boolean | null {
     const lastRec = this.#db
       .prepare("SELECT payload_json FROM events WHERE run_id=? AND kind='recovery' ORDER BY seq DESC LIMIT 1")
       .get(runId) as { payload_json?: string } | undefined;
-    if (!lastRec?.payload_json) return false;
+    if (!lastRec?.payload_json) return null;
     try {
       const parsed = JSON.parse(lastRec.payload_json) as {
         newOwnerSessionId?: unknown;
         newOwnerPid?: unknown;
         newLeaseExpiresAt?: unknown;
+        pausedTakeover?: unknown;
       };
-      return (
-        parsed.newOwnerSessionId === row.sessionId &&
+      return parsed.newOwnerSessionId === row.sessionId &&
         parsed.newOwnerPid === row.ownerPid &&
-        parsed.newLeaseExpiresAt === row.leaseExpiresAt
-      );
+        typeof parsed.newLeaseExpiresAt === 'number' &&
+        (row.leaseExpiresAt === parsed.newLeaseExpiresAt ||
+          (row.leaseExpiresAt > parsed.newLeaseExpiresAt && row.leaseExpiresAt === row.updatedAt + 1_800_000))
+        ? parsed.pausedTakeover === true
+        : null;
     } catch {
-      return false;
+      return null;
     }
   }
 
-  /** V2-R08：仅当原租约已过期或原进程已死亡且有合法 recovery 接管事件时才 prune，防直接改写 owner_session_id 绕过哨兵。 */
+  /** V2-R08：仅当原租约已过期/原进程已死亡或 PAUSED 接管且有合法 recovery 事件时才 prune，防直接改写 owner_session_id 绕过哨兵。 */
   #pruneRecoveredOwners(): boolean {
     let pruned = false;
     for (const [runId, sessionId] of [...this.#owners]) {
       const row = this.#db
-        .prepare('SELECT owner_session_id,owner_pid,lease_expires_at FROM runs WHERE run_id=?')
-        .get(runId) as { owner_session_id?: unknown; owner_pid?: unknown; lease_expires_at?: unknown } | undefined;
+        .prepare('SELECT owner_session_id,owner_pid,lease_expires_at,updated_at FROM runs WHERE run_id=?')
+        .get(runId) as { owner_session_id?: unknown; owner_pid?: unknown; lease_expires_at?: unknown; updated_at?: unknown } | undefined;
       if (!row || String(row.owner_session_id) === sessionId) continue;
       const prev = this.#ownerMeta.get(runId);
-      const leaseExpired = prev ? prev.leaseExpiresAt <= this.#now() : false;
-      const pidDead = prev ? !this.#isPidAlive(prev.ownerPid) : false;
-      const current = {
+      const stale = prev ? prev.leaseExpiresAt <= this.#now() || !this.#isPidAlive(prev.ownerPid) : false;
+      const rec = this.#hasValidRecoveryEvent(runId, {
         sessionId: String(row.owner_session_id),
         ownerPid: Number(row.owner_pid),
         leaseExpiresAt: Number(row.lease_expires_at),
-      };
-      if ((leaseExpired || pidDead) && this.#hasValidRecoveryEvent(runId, current)) {
+        updatedAt: Number(row.updated_at),
+      });
+      if (rec !== null && (stale || rec)) {
         this.#clearOwner(runId);
         pruned = true;
       }
@@ -891,6 +894,7 @@ export class SqliteStateStore implements StateStorePort {
           newOwnerSessionId: sessionId,
           newOwnerPid: pid,
           newLeaseExpiresAt: nextLease,
+          ...(requireActive && current.state === 'PAUSED' ? { pausedTakeover: true } : {}),
         });
         const prevEv = this.#db
           .prepare('SELECT event_hash FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 1')

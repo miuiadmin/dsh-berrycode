@@ -37,7 +37,11 @@ export function snapshotConfig<T extends object>(config: T): Readonly<T> {
   return Object.freeze(copy);
 }
 
-const registry = new WeakMap<object, RunPinnedConfig<object>>();
+export const RUN_PINNED_CONFIG_SYMBOL = Symbol.for('dsh-berrycode.runPinnedConfig');
+
+type OwnerWithPinnedConfig = object & {
+  [RUN_PINNED_CONFIG_SYMBOL]?: RunPinnedConfig<object>;
+};
 
 export function createRunPinnedConfig<T extends object>(
   owner: object,
@@ -95,13 +99,13 @@ export function createRunPinnedConfig<T extends object>(
     },
     pending: () => parked !== null,
   };
-  registry.set(owner, pin as RunPinnedConfig<object>);
+  (owner as OwnerWithPinnedConfig)[RUN_PINNED_CONFIG_SYMBOL] = pin as RunPinnedConfig<object>;
   return pin;
 }
 
 /** The pin registered for `owner` (the plugin's retained runtime state), if `apply` has run. */
 export function getRunPinnedConfig<T extends object>(owner: object): RunPinnedConfig<T> | undefined {
-  return registry.get(owner) as RunPinnedConfig<T> | undefined;
+  return (owner as OwnerWithPinnedConfig)[RUN_PINNED_CONFIG_SYMBOL] as RunPinnedConfig<T> | undefined;
 }
 
 /**

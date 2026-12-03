@@ -28,7 +28,7 @@ Never treat all failures identically. Follow the deterministic 3-bucket classifi
 
 - `ZERO_TESTS_EXECUTED`: Machine report recorded 0 executed tests or skipped cases; fix test discovery/filter—never add `--passWithNoTests`.
 - `WORKSPACE_MUTATED_DURING_VERIFY`: Background process mutated files during verification; kill orphan writers before re-submitting.
-- `CONTROL_PLANE_TAMPERED` / `SCHEMA_VERSION_TOO_NEW`: Fail-closed `PAUSED`; stop all writes immediately and escalate to the human operator.
+- `CONTROL_PLANE_TAMPERED` / `SCHEMA_VERSION_TOO_NEW`: Fail-closed `PAUSED`; stop all writes immediately and escalate to the human operator. `CONTROL_PLANE_TAMPERED` refuses `/berry resume` until offline `berrycode rollback --reanchor` (human TTY) or `/berry abort`.
 - `UNCLOSED_RUN_STALL`: Turn stopping occurred twice without a valid `berry_step(close)`; resolve remaining unmet invariants before retrying closeout.
 
 ## 3. `PAUSED` & Crash Recovery Procedure
