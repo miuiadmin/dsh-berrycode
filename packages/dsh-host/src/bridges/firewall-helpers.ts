@@ -224,6 +224,15 @@ function compileShellGlob(glob: string): RegExp | null {
   }
 }
 
+/** 裸文件名也视为凭据路径的名单（`cat USER-TOKEN.txt` 这类真实读取风险，不应因为没写路径分隔符就放行）。 */
+const BARE_CREDENTIAL_NAME_RE = /^(?:USER-TOKEN\.txt|\.env(?:\.[^/]*)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?)$/i;
+
+/** 词是否应按路径解析（W112：普通词如 `v1.2.3`/`document` 不再误判成路径）。 */
+function looksLikePathWord(word: string, cdNext: boolean): boolean {
+  if (cdNext || BARE_CREDENTIAL_NAME_RE.test(word)) return true;
+  return word.startsWith('/') || word.startsWith('~') || word.startsWith('.') || word.includes('/');
+}
+
 /** Path segment names that make a path R1 (alone or with a neighbour); USER-TOKEN.txt is covered by the full-path test. */
 const PROTECTED_SEGMENT_NAMES = [
   '.ssh', '.aws', '.oppo-agent', '.kube', '.docker', '.gnupg', '.config', '.npmrc', '.pypirc', '.netrc',
@@ -327,13 +336,16 @@ export function detectShellR1(
   let cwd = baseCwd;
   let cdNext = false;
   const cwdCandidate = normalizePosixPath(path.resolve(baseCwd).replace(/\\/g, '/'));
+  // W112：cwd 只对**控制面**（$DSH_HOME/berrycode）与凭据目录判违规。
+  // 此前整个 $DSH_HOME 都算禁区，导致「工作区恰好放在 ~/.dsh 下」时每条命令都被拒——
+  // 而读取 ~/.dsh/profiles/*/cordis.patch.yml 这类部署配置是正当需求。
   const cwdHit = checkShellCandidateR1(
     cwdCandidate,
     dshHome,
     homeDir,
-    roots,
+    [...roots.map((r) => `${r}/berrycode`)],
     normHome,
-    allowHomeListing,
+    true,
   );
   if (cwdHit) return cwdHit;
   // Fail closed: a path-position word (redirect target, cp/mv/tee/install/dd of= destination, cd target)
@@ -347,7 +359,7 @@ export function detectShellR1(
       continue;
     }
     const word = expand(raw);
-    const isPathLike = word.startsWith('/') || word.includes('/') || word.includes('.') || cdNext;
+    const isPathLike = looksLikePathWord(word, cdNext);
     const candidate =
       isPathLike && word !== ''
         ? normalizePosixPath(
