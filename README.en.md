@@ -111,7 +111,7 @@ The suite is split into two tiers whose union is the full suite: `fast` is the d
 
 > ⚠️ Note: bare `pnpm test` is **no longer the full suite** — it runs the `fast` tier only. Use `pnpm run test:all` for everything; scripts and CI must not rely on bare `pnpm test` for full coverage.
 
-The standalone CLI (`packages/cli`) provides `check / status / debt / rollback / selftest / export` for terminal inspection and CI pipelines.
+The standalone CLI (`packages/cli`) provides `check / status / debt / rollback / selftest / export / migrate / auth-token` for terminal inspection and CI pipelines.
 
 After building, start with `pnpm run demo:core` to see the core workflow end to end. To see how an interrupted run recovers, use `pnpm run demo:crash`. Browse the [example catalog](./examples/README.md) for other scenarios, or run `pnpm run demo:all` for the full set.
 

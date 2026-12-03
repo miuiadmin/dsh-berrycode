@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import {
   CLAIM_UNIT_PREWARM_MAX_BYTES,
   capsuleBytes,
+  createRunPinnedConfig,
+  getRunPinnedConfig,
   globMatches,
   transitionRun,
   truncateUtf8,
@@ -674,9 +676,15 @@ export async function cancelRunBackgroundWriters(
   }
 }
 
-export function apply(ctx: DshContext, config: DshPluginConfig = {}): BerrycodeServiceImpl {
+export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): BerrycodeServiceImpl {
   const bucket = acquireRetainedState(name);
   const state = bucket.state;
+  // V2-R6：配置按 Run 世代钉死。宿主按引用传入配置并在变更时重新 apply（HMR）；活 Run 期间到达的新配置先停放，
+  // 直到当时的 Run 全部结束才生效——策略变更需要新的 Run。视图对既有读取方保持同一引用语义。
+  const activeRunIds = () => [...state.sessionToRun.values()].map((b) => b.runId);
+  const configPin = getRunPinnedConfig<DshPluginConfig>(state) ?? createRunPinnedConfig(state, rawConfig, activeRunIds);
+  configPin.adopt(rawConfig);
+  const config: DshPluginConfig = configPin.view;
   if (config.ablated !== undefined) state.ablated = config.ablated;
   const service = new BerrycodeServiceImpl(state);
   if (typeof ctx.provide === 'function') {

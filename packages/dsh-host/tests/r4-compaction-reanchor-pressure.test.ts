@@ -198,6 +198,8 @@ describe('§3.1 context-pressure handoff checkpoint', () => {
     await vi.waitFor(() => expect(low.pressureCalls).toHaveLength(1));
     expect(low.checkpoints()).toEqual([]);
 
+    // V2-R6: plugin config is pinned per run generation; a different config only reaches a run started after the earlier ones ended.
+    acquireRetainedState(name).state.sessionToRun.clear();
     const custom = await setup('berry-r4-pressure-cfg-', 0.5, { contextPressureHandoffPct: 0.5 });
     custom.emit(usage('m1', custom.sid));
     await vi.waitFor(() => expect(custom.checkpoints()).toHaveLength(1));

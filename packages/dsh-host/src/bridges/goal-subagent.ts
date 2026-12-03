@@ -32,6 +32,7 @@ import {
 } from '../dsh-types.js';
 import type { BerrycodeRuntimeState, ChildGuardPolicy } from '../service.js';
 import { fenceUntrusted } from '../untrusted-fence.js';
+import { withPendingReadonlySpawn } from './workflow-readonly-surface.js';
 
 /** V2-R11: alias of the single-source pack cap in @berrycode/core (kept for existing importers). */
 export const SUBAGENT_PREWARM_MAX_BYTES = PREWARM_PACK_MAX_BYTES;
@@ -430,9 +431,12 @@ export async function dispatchFreshSubagent(
   const fullPrompt = prewarmBlock ? `${prewarmBlock}\n\n${input.prompt}` : input.prompt;
 
   const activationOpts = buildActivationOptions(input, fullPrompt, route, resolvedTarget);
-  const activation = await probeSubagentsService(ctx, input.parentAgent)?.startActivation?.(
-    activationOpts,
-  );
+  const subagents = probeSubagentsService(ctx, input.parentAgent);
+  const start = () => subagents?.startActivation?.(activationOpts);
+  // V2-R6：子代理在 startActivation 内部创建（agent/created 先于本 await 返回），只读意图须在调用前登记。
+  const activation: unknown = input.readOnly
+    ? await withPendingReadonlySpawn(deps.state, input.parentAgent, start)
+    : await start();
   registerChildActivation(deps.state, activation, rootSession, input.readOnly ? 'readonly' : 'r1_r4');
   return { route, prewarmBytes, activation };
 }

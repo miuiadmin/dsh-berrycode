@@ -31,10 +31,12 @@ import {
 import {
   dshAgentParentId,
   dshAgentSessionId,
+  disposeDsh,
   unwrapDshAgent,
   type DshAgent,
   type DshAgentEventArg,
   type DshContext,
+  type DshDisposable,
   type DshPluginConfig,
   type DshSessionEvent,
 } from '../dsh-types.js';
@@ -62,6 +64,8 @@ import {
   type BlockingQuestion,
   type PreflightReport,
 } from './workflow-templates.js';
+import { clearPendingReadonlySpawn, markPendingReadonlySpawn, withPendingReadonlySpawn } from './workflow-readonly-surface.js';
+import { restrictReadonlyChildOnce } from './tool-surface-restrict.js';
 
 export type WorkflowExecMode = 'workflow' | 'subagent_fallback' | 'deterministic_fast_path';
 
@@ -566,7 +570,8 @@ async function runAuditSubagentFallback(
 
   const settled = await Promise.allSettled(
     spec.fallbackRoles.map(async (r) => {
-      const act = await sub.startActivation!(
+      // V2-R6：子代理在 startActivation 内部创建，只读意图须在调用前登记（agent/created 时即得 restrict）。
+      const act = await withPendingReadonlySpawn(deps.state, spec.agent, () => sub.startActivation!(
         isReal
           ? {
               provider: 'spawn',
@@ -587,7 +592,7 @@ async function runAuditSubagentFallback(
               maxDepth: 0,
               readOnly: true,
             },
-      );
+      ));
       if (act == null) return null;
       const rec = asRec(act);
       const id = firstStr([rec.childId, rec.agentId, rec.id]);
@@ -628,6 +633,7 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: A
     readOnlyViolations: 0,
   };
   const specSid = dshAgentSessionId(spec.agent);
+  const restrictDisposers: DshDisposable[] = [];
   let explicitStarted: number | undefined;
   let raw: Record<string, unknown> = {};
   let error: string | null = null;
@@ -643,6 +649,9 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: A
     tel.perAgentReads.set(child.id, 0);
     tel.baseCounts.set(child.id, deps.meter?.getReadOnlyToolCount(child.id) ?? 0);
     deps.state.childPolicies.set(child.id, 'readonly');
+    // V2-R6：本监听器晚于 restrict 桥注册，此处兜底补做物理裁剪（按子代理去重，不会重复 restrict）。
+    const restrictDispose = restrictReadonlyChildOnce(deps.state, child);
+    if (restrictDispose) restrictDisposers.push(restrictDispose);
     if (childSid) {
       tel.spawnedSids.add(childSid);
       deps.state.childPolicies.set(childSid, 'readonly');
@@ -664,25 +673,32 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: A
 
   try {
     if (wfEngine) {
-      const run = await wfEngine.start({
+      const startWorkflow = () => wfEngine.start({
         script: spec.script,
         meta: spec.meta,
         args: spec.args,
         ...(spec.agent ? { parent: spec.agent } : {}),
       });
-      workflowId = run.id;
+      // V2-R6：引擎子代理在脚本运行期间（start 返回之后）才创建，标记须覆盖整个 run。
+      markPendingReadonlySpawn(deps.state, spec.agent);
       try {
-        const wfRes = await run.result;
-        const wfRec = asRec(wfRes);
-        explicitStarted =
-          typeof wfRec.agentsStarted === 'number' ? wfRec.agentsStarted : run.agentsStarted;
-        if (typeof wfRec.stopReason === 'string' && wfRec.stopReason !== 'completed') {
-          error = asStr(wfRec.error) || wfRec.stopReason;
-        } else {
-          raw = parseStructured(wfRes);
+        const run = await startWorkflow();
+        workflowId = run.id;
+        try {
+          const wfRes = await run.result;
+          const wfRec = asRec(wfRes);
+          explicitStarted =
+            typeof wfRec.agentsStarted === 'number' ? wfRec.agentsStarted : run.agentsStarted;
+          if (typeof wfRec.stopReason === 'string' && wfRec.stopReason !== 'completed') {
+            error = asStr(wfRec.error) || wfRec.stopReason;
+          } else {
+            raw = parseStructured(wfRes);
+          }
+        } finally {
+          await run.dispose?.();
         }
       } finally {
-        await run.dispose?.();
+        clearPendingReadonlySpawn(deps.state, spec.agent);
       }
     } else {
       mode = 'subagent_fallback';
@@ -697,6 +713,7 @@ async function executeHostAudit(ctx: DshContext, deps: WorkflowGateDeps, spec: A
   } finally {
     if (typeof offAgent === 'function') offAgent();
     if (typeof offEv === 'function') offEv();
+    for (const d of restrictDisposers.splice(0)) disposeDsh(d);
   }
 
   const agentsStarted =

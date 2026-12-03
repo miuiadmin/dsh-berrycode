@@ -608,7 +608,8 @@ function createGhMock(init: { prs: unknown[]; refs: Record<string, string>; main
       return `https://github.com/${repo}/issues/${n}#comment-${st.comments[`${repo}#${n}`]!.length}`;
     }
     const listComments = /^api repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments/.exec(a);
-    if (listComments) return JSON.stringify(st.comments[`${listComments[1]}#${listComments[2]}`] ?? []);
+    // `--jq .[].body` prints one JSON string per comment (the real gh output shape the script parses).
+    if (listComments) return (st.comments[`${listComments[1]}#${listComments[2]}`] ?? []).map((b) => JSON.stringify(b)).join('\n');
     if (a.includes('addDiscussionComment')) {
       st.discussion.push(argv.find((x) => x.startsWith('body='))!.slice(5));
       return 'https://github.com/deepseek-ai/deepseek-harness/discussions/14530#discussioncomment-1';

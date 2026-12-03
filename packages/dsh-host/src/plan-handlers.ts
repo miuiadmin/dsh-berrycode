@@ -41,6 +41,7 @@ import {
   type UpsertRequirementInput,
   type UpsertUnitInput,
 } from '@berrycode/engines';
+import { resolveRootRealpath } from './bridges/firewall-helpers.js';
 import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-post-exec.js';
 import { clearRunGapSignature, isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import type { CommandHostHooks } from './commands.js';
@@ -596,30 +597,199 @@ function resolveOracleCwd(root: string, oracleId: string, rawCwd: string): strin
   return normalizePosixPath(rawCwd) || '.';
 }
 
+const GLOB_CHARS_RE = /[*?{]/;
+/** Path-shaped argv token carrying shell syntax: it is not a file path, so path coverage cannot be checked lexically. */
+const SHELL_SYNTAX_RE = /\$\(|`|[;|&<>]/;
+/** `--root <dir>` / `--rootdir=x` / `--dir d`: the runner resolves test paths against another tree than the locked one. */
+const REROOT_FLAG_RE = /^--(?:root|rootdir|dir)(?:=|$)/i;
+/** Flags whose value is a name/regex pattern, not a path: `*` / `?` there are legitimate. */
+const PATTERN_FLAGS: ReadonlySet<string> = new Set(['-p', '--pattern', '-t', '--testNamePattern', '-n', '--grep', '-k', '-run']);
+/** Leading wrappers whose positional tokens are the real command (`env FOO=1 node …`, `nice -n 5 sh -c …`). */
+const COMMAND_WRAPPER_RE = /^(?:env|nice|nohup|time|exec|sudo|command)$|^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_BASENAMES: ReadonlySet<string> = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh']);
+/** Inline-script flag clusters per interpreter family: the script text is in argv, so no path can be covered. */
+const INLINE_SCRIPT_FLAGS: Readonly<Record<string, RegExp>> = {
+  node: /^--?(?:e|p|eval|print)$/i,
+  bun: /^--?(?:e|p|eval|print)$/i,
+  deno: /^--?(?:e|eval)$/i,
+  python: /^(?:-c|--command)$/i,
+  perl: /^-[eE]$/,
+  ruby: /^-e$/,
+  php: /^-r$/,
+};
+const INTERP_FAMILY_RE = /^(node|bun|deno|python\d(?:\.\d+)?|perl|ruby|php)(?:\.exe)?$/i;
+
+const isNotAFilePath = (lp: string, raw: string): boolean => !lp || lp === '.' || /\0/.test(raw);
+const basenameOf = (p: string): string => p.slice(Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1).toLowerCase();
+
+/** Index of the real command token in argv (skipping `env`/`VAR=…`/`nice`/… wrappers), or -1 when none is left. */
+function commandIndexOf(argv: readonly string[]): number {
+  let i = 0;
+  while (i < argv.length && COMMAND_WRAPPER_RE.test(argv[i]!)) {
+    const wrapper = argv[i]!.toLowerCase();
+    i += 1;
+    // Wrappers take their own options before the command (`nice -n 5`, `sudo -u root`); `env` only VAR=… tokens.
+    if (wrapper !== 'env') while (i < argv.length && argv[i]!.startsWith('-')) i += 1;
+  }
+  return i < argv.length ? i : -1;
+}
+
+const isShellCFlag = (tok: string | undefined): boolean => tok !== undefined && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(tok);
+
+/** `sh -c …` / `bash -lc …` at the command position: the script text comes from argv. */
+function shellFormReason(base: string, argv: readonly string[], cmdIdx: number): string | null {
+  if (!SHELL_BASENAMES.has(base)) return null;
+  return argv.slice(cmdIdx + 1).some(isShellCFlag) ? `${base} -c takes its script from argv, so no test path can be covered` : null;
+}
+
+/** `node -e` / `python -c` / `perl -e` … at the command position: the script text comes from argv. */
+function inlineScriptReason(base: string, argv: readonly string[], cmdIdx: number): string | null {
+  const inlineRe = INLINE_SCRIPT_FLAGS[base.replace(INTERP_FAMILY_RE, '$1').toLowerCase()];
+  if (!inlineRe || !argv.slice(cmdIdx + 1).some((t) => inlineRe.test(t))) return null;
+  return `${base} inline-script flag takes code from argv, so no test path can be covered`;
+}
+
+/** A shell `-c` anywhere else in argv (`npx sh -c …`, `vitest run x && sh -c …`): the tail is opaque. */
+function nestedShellReason(argv: readonly string[], cmdIdx: number): string | null {
+  for (let i = cmdIdx + 1; i + 1 < argv.length; i += 1) {
+    if (SHELL_BASENAMES.has(basenameOf(argv[i]!)) && isShellCFlag(argv[i + 1])) {
+      return `shell interpreter "${argv[i]}" with -c inside argv makes the tail opaque`;
+    }
+  }
+  return null;
+}
+
+/** Human-readable reason when argv is an inline interpreter/shell form (behavioural oracles only), else null. */
+export function describeInlineInterpreterArgv(argv: readonly string[]): string | null {
+  const cmdIdx = commandIndexOf(argv);
+  if (cmdIdx < 0) return null;
+  const base = basenameOf(argv[cmdIdx]!);
+  if (base === 'xargs') return 'xargs builds its arguments dynamically, so path coverage cannot be checked';
+  return shellFormReason(base, argv, cmdIdx) ?? inlineScriptReason(base, argv, cmdIdx) ?? nestedShellReason(argv, cmdIdx);
+}
+
+/** ` (realpath "<target>")` when the canonical path differs from what was written (symlink, case, normalisation). */
+const realpathNote = (c: string | null, lp: string): string =>
+  c && c !== normalizePosixPath(lp.replace(/^(?:\.\/)+/, '')) ? ` (realpath "${c}")` : '';
+
+/**
+ * V2-R6: every lockedTestPaths entry must canonicalise to a test file or test-infra closure file (SCOPING rule),
+ * resolved through realpath of the nearest existing ancestor so that a test-suffixed symlink (`tests/x.test.ts ->
+ * ../src/prod.ts`) cannot hide a production file inside the locked closure. Non-behavioural oracles may lock a
+ * directory or a not-yet-existing test path (lexical, in-repo); behavioural oracles need an existing file to hash.
+ */
 function canonicalizeLockedPaths(
   root: string,
   oracleId: string,
   rawLocked: readonly string[],
   behavioral: boolean,
 ): string[] {
-  const mapped = rawLocked.map((lp) => {
-    if (/[*?]/.test(lp)) {
-      throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must not contain glob wildcards`);
+  const realRoot = resolveRootRealpath(root);
+  const mapped = rawLocked.map((raw) => {
+    const lp = raw.replace(/\/+$/, '');
+    if (/[*?]/.test(raw)) {
+      throw new Error(`Oracle ${oracleId} lockedTestPath "${raw}" must not contain glob wildcards`);
+    }
+    if (isNotAFilePath(lp, raw)) {
+      throw new Error(`Oracle ${oracleId} lockedTestPath "${raw}" is not a file path`);
+    }
+    const sc = resolveSafePath(root, lp);
+    if (!sc.insideRepo || sc.nestedSubmodule) {
+      throw new Error(`Oracle ${oracleId} lockedTestPath "${raw}" escapes repository (realpath of nearest existing ancestor)`);
     }
     const c = toCanonicalBaseRelPath(root, lp);
     if (c && /[*?]/.test(c)) {
-      throw new Error(`Oracle ${oracleId} lockedTestPath "${lp}" must not contain glob wildcards`);
+      throw new Error(`Oracle ${oracleId} lockedTestPath "${raw}" must not contain glob wildcards`);
     }
-    if (c) return c;
-    if (behavioral) {
+    const canonical = c ?? normalizePosixPath(relative(realRoot, sc.resolvedPath));
+    // An alias (symlink, case or normalisation variant) may only land on a test-shaped target: a test-suffixed symlink must never
+    // smuggle a production file into the locked closure. A production path written out explicitly stays an allowed closure file.
+    const alias = canonical !== normalizePosixPath(lp.replace(/^(?:\.\/)+/, ''));
+    if (alias && !TEST_INFRA_RE.test(canonical)) {
       throw new Error(
-        `Oracle ${oracleId} lockedTestPath "${lp}" must resolve to an existing in-repo file`,
+        `Oracle ${oracleId} lockedTestPath "${raw}"${realpathNote(c, lp)} is a symlink or alias to a non-test file and is refused`,
       );
     }
-    return normalizePosixPath(lp);
+    if (!c && behavioral) {
+      throw new Error(
+        `Oracle ${oracleId} lockedTestPath "${raw}" must resolve to an existing in-repo file`,
+      );
+    }
+    return canonical;
   });
   return [...new Set(mapped)];
 }
+
+/** `-p` / `-k` / `-t` … values are name patterns, not paths: `*` and `?` there are legitimate. */
+const isPatternValue = (argv: readonly string[], idx: number): boolean => idx > 0 && PATTERN_FLAGS.has(argv[idx - 1] ?? '');
+
+/** V2-R6: behavioural oracles must name test files; inline interpreter / shell forms, re-rooting flags and glob or shell tokens are refused. */
+function assertBehaviouralArgvShape(oracleId: string, argv: readonly string[]): void {
+  const inline = describeInlineInterpreterArgv(argv);
+  if (inline) {
+    throw new Error(`Oracle ${oracleId} argv interpreter/shell form is refused for behavioral oracles: ${inline}`);
+  }
+  const reroot = argv.find((tok) => REROOT_FLAG_RE.test(tok));
+  if (reroot) {
+    throw new Error(`Oracle ${oracleId} argv flag "${reroot}" re-roots the test run outside lockedTestPaths and is refused`);
+  }
+  const opaque = argv.find((tok, idx) => !isPatternValue(argv, idx) && tok && !tok.startsWith('-') && (GLOB_CHARS_RE.test(tok) || SHELL_SYNTAX_RE.test(tok)));
+  if (opaque) {
+    throw new Error(`Oracle ${oracleId} argv token "${opaque}" contains glob wildcards or shell syntax and is refused`);
+  }
+}
+
+/**
+ * Canonical form of one path-shaped argv token. With `cwd`, the process resolves it against cwd; a same-named root file
+ * is checked as well (ambiguous ⇒ both must be locked). `shown` is the token rewritten relative to the run directory.
+ */
+function resolveArgvCandidate(
+  root: string,
+  cwdAbs: string,
+  cwd: string | undefined,
+  cand: string,
+): { readonly canonical: string | null; readonly shown: string | null } {
+  const realRoot = resolveRootRealpath(root);
+  const rootC = toCanonicalBaseRelPath(root, cand);
+  const canonical = cwd ? (toCanonicalBaseRelPath(root, `${cwd}/${cand}`) ?? rootC) : rootC;
+  if (!canonical) return { canonical: null, shown: null };
+  const shown = cwd ? normalizePosixPath(relative(cwdAbs, resolve(realRoot, canonical))) : canonical;
+  return { canonical, shown };
+}
+
+/** Path part of an argv token and the split point of its `::name` / `:line[:col]` suffix (-1 when none). */
+function splitArgvToken(tok: string): { readonly cand: string; readonly sep: number } {
+  const dcol = tok.indexOf('::');
+  const sep = dcol >= 0 ? dcol : tok.search(/:\d+(?::\d+)?$/);
+  return { cand: sep >= 0 ? tok.slice(0, sep) : tok, sep };
+}
+
+interface ArgvTokenCtx {
+  readonly root: string;
+  readonly oracleId: string;
+  readonly lockedSet: ReadonlySet<string>;
+  readonly cwd: string | undefined;
+  readonly cwdAbs: string;
+  readonly behavioral: boolean;
+}
+
+/** Rewritten argv token (path canonicalised, `::name` / `:line` suffix kept), or null when the token stays as given. */
+function canonicalizeArgvToken(tok: string, ctx: ArgvTokenCtx): string | null {
+  const { cand, sep } = splitArgvToken(tok);
+  const { canonical: c, shown } = resolveArgvCandidate(ctx.root, ctx.cwdAbs, ctx.cwd, cand);
+  if (c === null) {
+    // Behavioural: a test-suffixed token that does not exist in-repo can never be covered.
+    if (ctx.behavioral && TEST_FILE_ARG_RE.test(cand)) throw uncoveredArgvPath(ctx.oracleId, cand);
+    return null;
+  }
+  // Behavioural: every existing file the oracle names must be a locked test path.
+  if (ctx.behavioral && !ctx.lockedSet.has(c)) throw uncoveredArgvPath(ctx.oracleId, cand);
+  return ctx.lockedSet.has(c) ? rewriteTok(tok, sep, shown ?? c) : null;
+}
+
+const rewriteTok = (tok: string, sep: number, shown: string): string => (sep >= 0 ? `${shown}${tok.slice(sep)}` : shown);
+const uncoveredArgvPath = (oracleId: string, cand: string): Error =>
+  new Error(`Oracle ${oracleId} argv test path "${cand}" is not covered by lockedTestPaths`);
 
 function canonicalizeOracleArgv(
   root: string,
@@ -630,26 +800,21 @@ function canonicalizeOracleArgv(
   behavioral: boolean,
 ): string[] {
   const canonArgv = [...argv];
+  if (behavioral) assertBehaviouralArgvShape(oracleId, argv);
   if (lockedTestPaths.length === 0) return canonArgv;
-  const lockedSet = new Set(lockedTestPaths);
-
+  const ctx: ArgvTokenCtx = {
+    root,
+    oracleId,
+    lockedSet: new Set(lockedTestPaths),
+    cwd,
+    cwdAbs: resolve(resolveRootRealpath(root), cwd ?? '.'),
+    behavioral,
+  };
   for (let idx = 1; idx < argv.length; idx += 1) {
     const tok = argv[idx]!;
-    const isPatternFlag =
-      (argv[idx - 1] === '-p' || argv[idx - 1] === '--pattern') && tok.includes('*');
-    if (!tok || tok.startsWith('-') || isPatternFlag) continue;
-
-    const dcol = tok.indexOf('::');
-    const sep = dcol >= 0 ? dcol : tok.search(/:\d+(?::\d+)?$/);
-    const cand = sep >= 0 ? tok.slice(0, sep) : tok;
-    const rootC = toCanonicalBaseRelPath(root, cand);
-    const c = rootC ?? (cwd ? toCanonicalBaseRelPath(root, `${cwd}/${cand}`) : null);
-    if (behavioral && (c || TEST_FILE_ARG_RE.test(cand)) && (!c || !lockedSet.has(c))) {
-      throw new Error(`Oracle ${oracleId} argv test path "${cand}" is not covered by lockedTestPaths`);
-    }
-    if (rootC && lockedSet.has(rootC)) {
-      canonArgv[idx] = sep >= 0 ? `${rootC}${tok.slice(sep)}` : rootC;
-    }
+    if (!tok || tok.startsWith('-') || (isPatternValue(argv, idx) && tok.includes('*'))) continue;
+    const rewritten = canonicalizeArgvToken(tok, ctx);
+    if (rewritten !== null) canonArgv[idx] = rewritten;
   }
   return canonArgv;
 }

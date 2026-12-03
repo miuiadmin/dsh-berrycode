@@ -21,7 +21,6 @@ import {
   type PostDispatchReconcileResult,
   type PreDispatchSnapshot,
   type WorkspaceGitPort,
-  type WriteIntent,
 } from '@berrycode/core';
 import {
   ControlPlaneTamperedError,
@@ -58,7 +57,9 @@ import {
   validateScopingTargetPath,
 } from '../v2-enforcement.js';
 import { checkDraftRepairWrites } from './draft-repair-gate.js';
+import { armDispatchGuard, buildWriteIntent, isCacheToken, isGuardCacheHit, rememberPreDecision, type GuardEvalCacheEntry } from './firewall-exec-identity.js';
 import { recordPendingGitUndo } from './firewall-git-undo.js';
+import { isPendingReadonlyChild } from './workflow-readonly-surface.js';
 import {
   detectShellR1,
   expandEnvPath,
@@ -893,33 +894,7 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   return out(checkDraftRepairWrites(exec, activePolicy, resolvedPaths, mkBlock), activePolicy, resolvedPaths);
 }
 
-interface GuardEvalCacheEntry {
-  readonly runId: string;
-  readonly tool: string;
-  readonly pathsKey: string;
-  readonly args: unknown;
-  readonly argsSnap: string;
-  readonly results: Map<object, FirewallDecision | Promise<FirewallDecision>>;
-}
-
 const GUARD_EVAL_CACHE = new Map<string | symbol, GuardEvalCacheEntry>();
-
-const isCacheToken = (t: unknown): t is string | symbol =>
-  typeof t === 'symbol' || (typeof t === 'string' && t.length > 0);
-
-const buildWriteIntent = (exec: DshToolExecution, paths: readonly string[]): WriteIntent => {
-  const args = exec.arguments;
-  const contentKeys = ['content', 'new_string', 'new_str', 'file_text', 'patch', 'input'] as const;
-  const content = args
-    ? contentKeys.map((k) => args[k]).find((v): v is string => typeof v === 'string')
-    : undefined;
-  return {
-    paths,
-    tool: exec.name,
-    ...(content !== undefined ? { content } : {}),
-    ...(args ? { arguments: args } : {}),
-  };
-};
 
 export function evaluateToolGuard(
   exec: DshToolExecution,
@@ -959,24 +934,6 @@ export function evaluateToolGuard(
     });
   }
   return undefined;
-}
-
-/** 同一 token 的 guard 同步预判结果可复用：Run / 工具 / 解析路径 / 参数对象与快照全同才命中。 */
-function isGuardCacheHit(
-  cached: GuardEvalCacheEntry | undefined,
-  runId: string,
-  exec: DshToolExecution,
-  resolvedPaths: readonly string[],
-  argsSnap: string | null,
-): boolean {
-  if (!cached || argsSnap === null) return false;
-  return (
-    cached.runId === runId &&
-    cached.tool === exec.name &&
-    cached.pathsKey === resolvedPaths.join('\0') &&
-    cached.args === exec.arguments &&
-    cached.argsSnap === argsSnap
-  );
 }
 
 export async function evaluateToolPreExecute(
@@ -1070,6 +1027,13 @@ function recordNoProgressResult(
   return pauseRunWithReason(deps.state, policy.store, policy.runId, 'C5_DEADLOCK', msg)
     ? `[C5_DEADLOCK] Run ${policy.runId} paused: ${msg}. Stop retrying and wait for human /berry status, /berry amend, or /berry resume.`
     : null;
+}
+
+function trackBackgroundSnapshot(deps: FirewallBridgeDeps, policy: ActiveRunPolicy, exec: DshToolExecution, preSnap: PreDispatchSnapshot): void {
+  if (exec.arguments?.run_in_background !== true) return;
+  const bgId = `bg:${execIdStr(exec)}`;
+  trackBgWriter(deps.state, policy.runId, bgId);
+  deps.state.bgJobSnapshots.set(bgId, { runId: policy.runId, workspaceRoot: policy.workspaceRoot, snapshot: preSnap });
 }
 
 /** State write-lock flags for post-dispatch reconcile: deny-all, or the SCOPING new-test-file allowlist. */
@@ -1173,8 +1137,15 @@ export async function wrapToolExecution(
     return next();
   }
   noteLiveWriter(deps.state, exec);
+  // V2-R6：写前身份判定（与监听器顺序无关）+ 执行身份锁死，见 firewall-exec-identity.ts。
+  const guard = armDispatchGuard(
+    exec,
+    (e) => evaluateCoreSync(e, deps).decision,
+    (reason, code) => makeToolFailure(reason, code, isRealDshExec(exec)),
+  );
+  if (guard.failure) return guard.failure;
   const policy = loadActiveRunPolicy(deps, exec);
-  if (!policy) return next();
+  if (!policy) return guard.dispatch(next);
   if (policy.tampered) {
     return makeToolFailure(
       `[CONTROL_PLANE_TAMPERED] ${policy.tampered}`,
@@ -1194,15 +1165,7 @@ export async function wrapToolExecution(
     allLockedPaths,
   );
   snapshots.set(exec.token, preSnap);
-  if (exec.arguments?.run_in_background === true) {
-    const bgId = `bg:${execIdStr(exec)}`;
-    trackBgWriter(deps.state, policy.runId, bgId);
-    deps.state.bgJobSnapshots.set(bgId, {
-      runId: policy.runId,
-      workspaceRoot: policy.workspaceRoot,
-      snapshot: preSnap,
-    });
-  }
+  trackBackgroundSnapshot(deps, policy, exec, preSnap);
 
   let result: DshToolResult | undefined;
   let thrown: unknown;
@@ -1210,7 +1173,7 @@ export async function wrapToolExecution(
   let postErr: string | null = null;
   let postCode: BerryErrorCode = 'FIREWALL_BLOCKED';
   try {
-    result = await next();
+    result = await guard.dispatch(next);
   } catch (err) {
     thrown = err;
     didThrow = true;
@@ -1413,6 +1376,7 @@ export function attachFirewallPostExecBridge(
           );
           return c5 ? { kind: 'deny', reason: `${c5} (${pre.reason})`, info: pre.info } : pre;
         }
+        rememberPreDecision(exec, pre);
         return pre ?? (await next?.());
       },
       { prepend: true },
@@ -1439,7 +1403,7 @@ export function attachFirewallPostExecBridge(
         (childSid ? wiredDeps.state.childPolicies.get(childSid) : undefined);
       const inherited =
         existing ??
-        (parentId && wiredDeps.state.childPolicies.get(parentId) === 'readonly'
+        ((parentId && wiredDeps.state.childPolicies.get(parentId) === 'readonly') || isPendingReadonlyChild(wiredDeps.state, child)
           ? 'readonly'
           : 'r1_r4');
       wiredDeps.state.childPolicies.set(child.id, inherited);

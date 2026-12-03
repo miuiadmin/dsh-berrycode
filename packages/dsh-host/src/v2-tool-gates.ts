@@ -25,6 +25,7 @@ import {
   type WorkUnitRecord,
 } from '@berrycode/core';
 import {
+  ControlPlaneTamperedError,
   decodeDiffBytes,
   evaluateAggregatedUnitCoverage,
   runDiffGuard,
@@ -52,6 +53,120 @@ export function resetC5IfPositiveTransition(
   if (cur) state.c5Tracks.set(runId, resetC5FirewallOnPositiveProgress(cur, nextEpoch));
 }
 
+/** Lock-time blocking rules: hollow bodies, `.only`, skipped/disabled/placeholder/tautological tests, secrets, dead-code-only assertions. */
+const LOCK_BLOCKING_RULES: ReadonlySet<string> = new Set(['EMPTY_TEST_BODY', 'FOCUSED_TEST', 'SECRET_EXPOSURE']);
+/** Only the placeholder/disabled half of TEST_SKIP_OR_TAUTOLOGY blocks at lock time; tautological `expect(x).toBe(x)` stays a submit-time finding. */
+const PLACEHOLDER_TEST_RE = /skipped test block|disabled xit\/xdescribe block|todo test placeholder|skip\/xfail decorator|Go t\.Skip\(\)|Rust #\[ignore\]/i;
+
+const blocksAtLock = (f: { readonly ruleId: string; readonly message: string }): boolean =>
+  LOCK_BLOCKING_RULES.has(f.ruleId) || (f.ruleId === 'TEST_SKIP_OR_TAUTOLOGY' && PLACEHOLDER_TEST_RE.test(f.message));
+const DEAD_CODE_TEST_RE = /\b(?:it|test)(?![\w$.])\s*\(/g;
+const DEAD_GUARD_RE = /\b(?:if|while)\s*\(\s*(?:false|0n?|!0n?|!true|!1)\s*\)\s*\{/g;
+const ASSERTION_RE =
+  /\b(?:expect|assert(?:\s*\(|\.\w+\s*\()|should|verify[A-Z]\w*|check[A-Z]\w*|t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\()/;
+
+/** Blanks string/template/comment spans so lexical probes never fire inside literals. */
+function maskLiterals(src: string): string {
+  let out = '';
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]!;
+    const next = src[i + 1];
+    let end = -1;
+    if (ch === '/' && next === '/') end = src.indexOf('\n', i + 2);
+    else if (ch === '/' && next === '*') end = src.indexOf('*/', i + 2) < 0 ? -2 : src.indexOf('*/', i + 2) + 2;
+    else if (ch === '"' || ch === "'" || ch === '`') {
+      for (let j = i + 1; j < src.length; j += 1) {
+        if (src[j] === '\\') j += 1;
+        else if (src[j] === ch) {
+          end = j + 1;
+          break;
+        }
+      }
+      if (end === -1) end = -2;
+    }
+    if (end === -1) {
+      out += ch;
+      continue;
+    }
+    if (end === -2) return out;
+    out += src.slice(i, end).replace(/[^\n]/g, ' ');
+    i = end - 1;
+  }
+  return out;
+}
+
+/** Matching-index of the brace at `open`, or -1. */
+function matchBrace(masked: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < masked.length; i += 1) {
+    const ch = masked[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}' && (depth -= 1) === 0) return i;
+  }
+  return -1;
+}
+
+/** Removes `if (false) {…}` / `if (0) stmt;` blocks (lexical only, no AST) from a masked test body. */
+function stripDeadCode(maskedBody: string): string {
+  let out = maskedBody;
+  DEAD_GUARD_RE.lastIndex = 0;
+  for (let guard = DEAD_GUARD_RE.exec(out); guard; guard = DEAD_GUARD_RE.exec(out)) {
+    const close = matchBrace(out, guard.index + guard[0].length - 1);
+    if (close < 0) break;
+    out = `${out.slice(0, guard.index)}${' '.repeat(close + 1 - guard.index)}${out.slice(close + 1)}`;
+    DEAD_GUARD_RE.lastIndex = 0;
+  }
+  return out.replace(/\b(?:if|while)\s*\(\s*(?:false|0n?|!0n?|!true|!1)\s*\)\s*[^;{}]*;/g, '');
+}
+
+/**
+ * V2-R6 lexical probe (NOT an AST parser): block-bodied `it(…)` / `test(…)` cases whose every assertion sits inside a
+ * lexically dead guard (`if (false) {…}`, `if (0) …;`). A body with no assertion at all is already EMPTY_TEST_BODY.
+ */
+export function findDeadCodeOnlyTests(sourceText: string, filePath: string): readonly { readonly line: number; readonly name: string }[] {
+  if (!/\.[cm]?[jt]sx?$/.test(filePath)) return [];
+  const masked = maskLiterals(sourceText);
+  const lineStarts = [0];
+  for (let i = 0; i < sourceText.length; i += 1) if (sourceText[i] === '\n') lineStarts.push(i + 1);
+  const toLine = (off: number): number => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid]! <= off) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const out: { line: number; name: string }[] = [];
+  for (const m of masked.matchAll(DEAD_CODE_TEST_RE)) {
+    const start = m.index ?? 0;
+    if (start > 0 && /[\w$.]/.test(masked[start - 1]!)) continue;
+    const callParen = masked.indexOf('(', start + m[0].length - 1);
+    const open = masked.indexOf('{', callParen);
+    if (callParen < 0 || open < 0) continue;
+    // A `)` closing the call before any `{` means an expression-bodied arrow: nothing to strip.
+    let depth = 0;
+    let expressionBodied = false;
+    for (let i = callParen; i < open; i += 1) {
+      if (masked[i] === '(') depth += 1;
+      else if (masked[i] === ')' && (depth -= 1) === 0) {
+        expressionBodied = true;
+        break;
+      }
+    }
+    if (expressionBodied) continue;
+    const close = matchBrace(masked, open);
+    if (close < 0) continue;
+    const body = masked.slice(open + 1, close);
+    if (ASSERTION_RE.test(body) && !ASSERTION_RE.test(stripDeadCode(body))) {
+      const name = /(['"])(.*?)\1/.exec(sourceText.slice(callParen + 1, open))?.[2] ?? 'unnamed';
+      out.push({ line: toLine(start), name });
+    }
+  }
+  return out;
+}
+
 export function validateLockPlanTestsWithDiffGuard(
   repoRoot: string,
   oracles: readonly UpsertOracleInput[],
@@ -67,6 +182,7 @@ export function validateLockPlanTestsWithDiffGuard(
   }
   if (newTests.size === 0) return null;
   const parts: string[] = [];
+  const deadCode: string[] = [];
   for (const rel of newTests) {
     const full = resolve(repoRoot, rel);
     if (!existsSync(full)) continue;
@@ -74,6 +190,7 @@ export function validateLockPlanTestsWithDiffGuard(
       if (!lstatSync(full).isFile()) continue;
       const text = decodeDiffBytes(readFileSync(full));
       if (!text) continue;
+      for (const dead of findDeadCodeOnlyTests(text, rel)) deadCode.push(`HOLLOW_TEST@${rel}:${dead.line} Test "${dead.name}" only asserts inside dead code.`);
       const lines = text.replace(/\r?\n$/, '').split(/\r?\n/);
       parts.push(
         `diff --git a/${rel} b/${rel}\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`,
@@ -83,10 +200,13 @@ export function validateLockPlanTestsWithDiffGuard(
     }
   }
   if (parts.length === 0) return null;
-  const dg = runDiffGuard({ repoRoot, changedPaths: [...newTests], diffText: parts.join('\n') });
-  const blocking = dg.findings.filter((f) => f.ruleId === 'EMPTY_TEST_BODY' || f.ruleId === 'FOCUSED_TEST' || f.ruleId === 'SECRET_EXPOSURE');
+  const dg = parts.length > 0 ? runDiffGuard({ repoRoot, changedPaths: [...newTests], diffText: parts.join('\n') }) : null;
+  const blocking = [
+    ...(dg?.findings ?? []).filter(blocksAtLock).map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`),
+    ...deadCode,
+  ];
   if (blocking.length === 0) return null;
-  return `lock_plan rejected hollow/invalid test files: ${blocking.map((f) => `${f.ruleId}@${f.path}:${f.line ?? 0} ${f.message}`).join('; ')}`;
+  return `lock_plan rejected hollow/invalid test files: ${blocking.join('; ')}`;
 }
 
 export function validateClaimUnitHygiene(
@@ -227,6 +347,54 @@ export function checkHostRedReceiptRequirement(input: {
 
 /** V2-R11: the 1,536 B recall cap is the shared `RECALL_PREWARM_MAX_BYTES` from @berrycode/core. */
 export const RECALL_CAP_BYTES = RECALL_PREWARM_MAX_BYTES;
+const RECALL_FALLBACK_TOKENS = 16;
+const RECALL_FALLBACK_MIN_TOKEN = 2;
+
+/** Plain word tokens for the degraded scan: split on every non letter/mark/number code point, so no FTS/SQL operator survives. */
+export function recallWordTokens(query: string): readonly string[] {
+  return [
+    ...new Set(
+      query
+        .slice(0, 4096)
+        .split(/[^\p{L}\p{M}\p{N}]+/u)
+        .map((t) => t.toLowerCase())
+        .filter((t) => t.length >= RECALL_FALLBACK_MIN_TOKEN),
+    ),
+  ].slice(0, RECALL_FALLBACK_TOKENS);
+}
+
+/**
+ * V2-R6: `searchLedgerNotes` (FTS5 MATCH, parameter-bound, sanitised) with a defence-in-depth fallback: any non-tamper
+ * store error (FTS5 syntax / schema drift) degrades to a bounded plain substring scan over `listLedgerNotes` and the
+ * result is flagged `degraded`. Control-plane tampering is never swallowed — it keeps failing closed.
+ */
+export function searchLedgerWithFallback(
+  store: SqliteStateStore,
+  query: string,
+  scopePath: string | undefined,
+  limitBytes: number,
+  workspaceRoot: string,
+): { readonly notes: readonly LedgerNote[]; readonly degraded: 'fts_unavailable_like_scan' | null } {
+  try {
+    return { notes: store.searchLedgerNotes(query, scopePath, limitBytes, workspaceRoot), degraded: null };
+  } catch (err) {
+    if (err instanceof ControlPlaneTamperedError) throw err;
+  }
+  const tokens = recallWordTokens(query);
+  const scope = (scopePath ?? '').replace(/\/+$/, '');
+  const notes: LedgerNote[] = [];
+  let used = 0;
+  for (const note of store.listLedgerNotes(workspaceRoot)) {
+    if (scope && note.scopePath !== scope && !note.scopePath.startsWith(`${scope}/`)) continue;
+    const hay = `${note.title}\n${note.summary}\n${note.scopePath}`.toLowerCase();
+    if (!tokens.some((t) => hay.includes(t))) continue;
+    const size = Buffer.byteLength(JSON.stringify(note), 'utf8');
+    if (used + size > limitBytes) break;
+    notes.push(note);
+    used += size;
+  }
+  return { notes, degraded: 'fts_unavailable_like_scan' };
+}
 
 export function executeRecallAction(
   args: Record<string, unknown>,
@@ -247,7 +415,15 @@ export function executeRecallAction(
     const scopePath = asStr(args.scopePath) || undefined;
     const rawMax = typeof args.maxBytes === 'number' && args.maxBytes > 0 ? Math.floor(args.maxBytes) : RECALL_CAP_BYTES;
     const limitBytes = Math.min(rawMax, RECALL_CAP_BYTES);
-    return deps.okRes({ action, query, limitBytes, notes: store.searchLedgerNotes(query, scopePath, limitBytes, binding.workspaceRoot) });
+    let found: { readonly notes: readonly LedgerNote[]; readonly degraded: 'fts_unavailable_like_scan' | null };
+    try {
+      found = searchLedgerWithFallback(store, query, scopePath, limitBytes, binding.workspaceRoot);
+    } catch (err) {
+      // CONTROL_PLANE_TAMPERED keeps failing closed (rethrown); any other store failure is a bounded tool error, never a thrown 500.
+      if (err instanceof ControlPlaneTamperedError) throw err;
+      return deps.errRes('GUARD_BLOCKED', `ledger search failed: ${(err as Error).message}`);
+    }
+    return deps.okRes({ action, query, limitBytes, notes: found.notes, ...(found.degraded ? { degraded: found.degraded } : {}) });
   }
   if (action === 'record_debt') {
     const scopePath = asStr(args.scopePath);
