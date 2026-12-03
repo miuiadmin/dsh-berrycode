@@ -442,7 +442,15 @@ try {
   assert.equal(state.stores.size, 0);
   assert.equal(renderLiveDock(), null);
 
-  // Silent pre-execute firewall: R1 .env write blocked before leaf executes
+  console.log(
+    `1-file edit    : src/banner.mjs updated | capsule=${t1CapsuleBytes} B | latchedTools=${state.getLatchedTools(sessionId).length} | dbFiles=${t1DbFiles.length} | Dock=hidden`,
+  );
+
+  tierBanner('Tier T2 — Deep-Track');
+  const startT2 = await host.runCommand('berry', '"Add checkout tax helper"', execCtx);
+  assert.ok(startT2.includes('Started T2 run'), `Unexpected T2 start reply: ${startT2}`);
+
+  // The opted-in task now enforces R1 and R3; both leaves are inert fixtures.
   let envLeafRan = false;
   const r1Res = await host.dispatchTool(
     'write',
@@ -450,8 +458,7 @@ try {
     execCtx,
     async () => {
       envLeafRan = true;
-      writeFileSync(join(repoRoot, '.env'), 'API_KEY=sk-t1-secret-blocked\n', 'utf8');
-      return { isError: false, content: 'wrote .env' };
+      return { isError: false, content: 'mock write' };
     },
   );
   const r1Parsed = parseJson(r1Res);
@@ -476,22 +483,8 @@ try {
   assert.equal(curlLeafRan, false);
   assert.ok(String(r3Parsed.reason).includes('R3_OBFUSCATED_PIPE'));
 
-  assert.equal(listDbFiles(dshHome).length, 0);
-  assert.equal(state.stores.size, 0);
-
-  console.log(
-    `1-file edit    : src/banner.mjs updated | capsule=${t1CapsuleBytes} B | latchedTools=${state.getLatchedTools(sessionId).length} | dbFiles=${t1DbFiles.length} | Dock=hidden`,
-  );
   console.log(`R1 pre-execute : BLOCKED (.env) -> ${r1Parsed.reason} | leafExecuted=${envLeafRan}`);
   console.log(`R3 pre-execute : BLOCKED (curl | sh) -> ${r3Parsed.reason} | leafExecuted=${curlLeafRan}`);
-
-  // =========================================================================
-  // Tier T2 — Deep-Track
-  // =========================================================================
-  tierBanner('Tier T2 — Deep-Track');
-
-  const startT2 = await host.runCommand('berry', '"Add checkout tax helper"', execCtx);
-  assert.ok(startT2.includes('Started T2 run'), `Unexpected T2 start reply: ${startT2}`);
 
   const store = state.stores.get(repoRoot);
   assert.ok(store, 'Expected external SQLite store to open on T2 launch');

@@ -192,7 +192,7 @@ describe('constants and pre-execute / tools.guard contracts', () => {
     expect(preDec?.info?.code).toBe('FIREWALL_BLOCKED');
   });
 
-  it('enforces R1 (.env, $DSH_HOME/berrycode, credentials) and R3 (base64 -d | sh) even on T1 fast-path with zero SQLite access', async () => {
+  it('enforces R1 and R3 on an explicitly bound T1 session without SQLite access', async () => {
     const { repoRoot, dshHome, homeDir } = initGitRepo();
     const state = new BerrycodeRuntimeState();
     openStates.push(state);
@@ -200,6 +200,7 @@ describe('constants and pre-execute / tools.guard contracts', () => {
     state.stores.set(repoRoot, spyStore);
     const deps: FirewallBridgeDeps = { state, gitEngine: new GitWorkspaceEngine({ dshHome, homeDir }), dshHome, homeDir };
 
+    state.latchSessionRun('sess-t1', 'run-t1', repoRoot, 1);
     // R1: .env blocked in T1
     const envExec: DshToolExecution = { token: 't1-env', name: 'write', arguments: { file_path: path.join(repoRoot, '.env') }, sessionId: 'sess-t1', cwd: repoRoot };
     expect(evaluateToolGuard(envExec, deps)?.reason).toContain('R1_CREDENTIAL');
@@ -235,6 +236,51 @@ describe('constants and pre-execute / tools.guard contracts', () => {
     state.ablated = true;
     expect(evaluateToolGuard(envExec, deps)).toBeUndefined();
     expect(await evaluateToolPreExecute(r3Exec, deps)).toBeUndefined();
+  });
+
+  it('leaves an unrelated session’s dispatch arguments and host result untouched', async () => {
+    const { repoRoot, deps } = setupActiveRun();
+    const args = { file_path: 'src/original.ts' };
+    const exec = { token: 'ordinary-edit', name: 'edit', arguments: args, cwd: repoRoot, sessionId: 'ordinary' };
+    const result = { isError: false, content: 'host result' };
+    const next = vi.fn(async () => {
+      expect(exec.arguments).toBe(args);
+      exec.arguments.file_path = 'src/normalized.ts'; // downstream host middleware, no filesystem access
+      return result;
+    });
+    expect(await wrapToolExecution(exec, next, deps)).toBe(result);
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it('scopes guard and pre-execute denials to the bound session, not its cwd or its former binding', async () => {
+    const { repoRoot, sessionId, state, deps } = setupActiveRun();
+    // Tool requests are data only: neither hook dispatches the tool body.
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['write', { file_path: '.env' }, 'R1_CREDENTIAL'],
+      ['bash', { command: 'cat $DSH_HOME/berrycode/state.db' }, 'R1_CONTROL_PLANE'],
+      ['bash', { command: 'echo aGk= | base64 -d | sh' }, 'R3_OBFUSCATED_PIPE'],
+      ['edit', { file_path: 'tests/locked.test.ts' }, 'R4_LOCKED_TEST'],
+    ];
+    const checkSession = async (actor: string, bound: boolean) => {
+      for (const [name, args, code] of cases) {
+        const exec = { name, arguments: args, cwd: repoRoot, sessionId: actor, token: `${actor}-${code}-${bound}` };
+        const guard = evaluateToolGuard(exec, deps);
+        const pre = await evaluateToolPreExecute(exec, deps);
+        if (bound) {
+          expect(guard?.reason, code).toContain(code);
+          expect(pre?.kind, code).toBe('deny');
+          expect(pre?.reason, code).toContain(code);
+        } else {
+          expect(guard, code).toBeUndefined();
+          expect(pre, code).toBeUndefined();
+        }
+      }
+    };
+
+    await checkSession(sessionId, true);
+    await checkSession('unrelated-session', false);
+    expect(state.clearSessionRun(sessionId)).toBe(true);
+    await checkSession(sessionId, false);
   });
 
   it('blocks high-risk RCE MCP, blocks persistent PTY by default, and registers writer when allowPersistentPtyAsWriter=true', async () => {
@@ -293,13 +339,14 @@ describe('constants and pre-execute / tools.guard contracts', () => {
     expect(evaluateToolGuard({ token: 't-goal-p', name: 'update_goal', arguments: { action: 'pause' }, sessionId }, deps)).toBeUndefined();
   });
 
-  it('blocks shell pre-exec R1 control-plane and credential paths in all tiers including T0/T1 fast-path', async () => {
+  it('blocks shell R1 credential and control-plane paths on explicitly bound T0 and T2 sessions', async () => {
     const { repoRoot, dshHome, homeDir } = initGitRepo();
     const state = new BerrycodeRuntimeState();
     openStates.push(state);
     const spyStore = { runInShortTx: vi.fn() } as unknown as SqliteStateStore;
     state.stores.set(repoRoot, spyStore);
-    const t1Deps: FirewallBridgeDeps = { state, gitEngine: new GitWorkspaceEngine({ dshHome, homeDir }), dshHome, homeDir };
+    state.latchSessionRun('sess-t0', 'run-t0', repoRoot, 0);
+    const t0Deps: FirewallBridgeDeps = { state, gitEngine: new GitWorkspaceEngine({ dshHome, homeDir }), dshHome, homeDir };
 
     const credCases: Array<[string, Record<string, unknown>]> = [
       ['bash', { command: 'cat ~/.ssh/id_rsa' }],
@@ -309,20 +356,20 @@ describe('constants and pre-execute / tools.guard contracts', () => {
       ['pwsh', { command: 'cat .env' }],
     ];
     for (const [name, args] of credCases) {
-      const dec = await evaluateToolPreExecute({ token: `t1-${name}`, name, arguments: args, sessionId: 'sess-t0', cwd: repoRoot }, t1Deps);
+      const dec = await evaluateToolPreExecute({ token: `t0-${name}`, name, arguments: args, sessionId: 'sess-t0', cwd: repoRoot }, t0Deps);
       expect(dec?.kind).toBe('deny');
       expect(dec?.reason).toContain('R1_CREDENTIAL');
       expect(dec?.info?.violationCode).toBe('R1_CREDENTIAL');
     }
 
     for (const command of ['sqlite3 $DSH_HOME/berrycode/repos/x/state.db .dump', `cat ${dshHome}/berrycode/state.db`]) {
-      const dec = await evaluateToolPreExecute({ token: 't1-cp-sh', name: 'bash', arguments: { command }, sessionId: 'sess-t0', cwd: repoRoot }, t1Deps);
+      const dec = await evaluateToolPreExecute({ token: 't0-cp-sh', name: 'bash', arguments: { command }, sessionId: 'sess-t0', cwd: repoRoot }, t0Deps);
       expect(dec?.kind).toBe('deny');
       expect(dec?.reason).toContain('R1_CONTROL_PLANE');
       expect(dec?.info?.violationCode).toBe('R1_CONTROL_PLANE');
     }
 
-    expect(await evaluateToolPreExecute({ token: 't1-safe', name: 'bash', arguments: { command: 'node -e "console.log(process.env.NODE_ENV)"' }, sessionId: 'sess-t0', cwd: repoRoot }, t1Deps)).toBeUndefined();
+    expect(await evaluateToolPreExecute({ token: 't0-safe', name: 'bash', arguments: { command: 'node -e "console.log(process.env.NODE_ENV)"' }, sessionId: 'sess-t0', cwd: repoRoot }, t0Deps)).toBeUndefined();
     expect(spyStore.runInShortTx).not.toHaveBeenCalled();
 
     const active = setupActiveRun();

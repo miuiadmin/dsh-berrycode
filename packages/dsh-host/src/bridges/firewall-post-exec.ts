@@ -808,6 +808,11 @@ function resolveChildPolicyForExec(
   return execSid ? state.childPolicies.get(execSid) : undefined;
 }
 
+/** A loaded plugin is not an opted-in session. Explicit BerryCode reviewer children remain read-only. */
+function ownsToolExecution(exec: DshToolExecution, state: BerrycodeRuntimeState): boolean {
+  return !!resolveBinding(state, exec) || resolveChildPolicyForExec(exec, state) === 'readonly';
+}
+
 function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
   const strict = isRealDshExec(exec);
   const mkBlock: MakeBlockFn = (r, c, e) => block(r, c, e, strict);
@@ -817,7 +822,7 @@ function evaluateCoreSync(exec: DshToolExecution, deps: FirewallBridgeDeps) {
     resolvedPaths: readonly string[] = [],
   ) => ({ decision, activePolicy, resolvedPaths });
 
-  if (deps.state.ablated) return out(undefined);
+  if (deps.state.ablated || !ownsToolExecution(exec, deps.state)) return out(undefined);
   if (
     resolveChildPolicyForExec(exec, deps.state) === 'readonly' &&
     !READ_ONLY_TOOL_ALLOWLIST.has(exec.name)
@@ -1137,6 +1142,7 @@ export async function wrapToolExecution(
     return next();
   }
   noteLiveWriter(deps.state, exec);
+  if (!ownsToolExecution(exec, deps.state)) return next();
   // V2-R6：写前身份判定（与监听器顺序无关）+ 执行身份锁死，见 firewall-exec-identity.ts。
   const guard = armDispatchGuard(
     exec,
@@ -1361,6 +1367,7 @@ export function attachFirewallPostExecBridge(
     ctx.on(
       'tools/pre-execute',
       async (exec, next) => {
+        if (!ownsToolExecution(exec, wiredDeps.state)) return next?.();
         const pre = await evaluateToolPreExecute(exec, wiredDeps);
         const binding = resolveBinding(wiredDeps.state, exec);
         if (pre && binding && binding.tier >= 2 && pre.info?.code === 'FIREWALL_BLOCKED') {

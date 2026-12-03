@@ -739,6 +739,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
 
     // 2) apply_patch + bash via Layer 2 firewall guard & pre-execute bridge
     const state = new BerrycodeRuntimeState();
+    state.latchSessionRun('sess-cred-matrix', 'run-cred-matrix', repoRoot, 2);
     const gitEngine = new GitWorkspaceEngine({ dshHome, homeDir });
     const bridgeDeps = { state, gitEngine, dshHome, homeDir };
 

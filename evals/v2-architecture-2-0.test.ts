@@ -137,23 +137,25 @@ describe('BerryCode 2.0 (M4–M7) Adversarial Architecture Verification', () => 
     mkdirSync(join(homeDir, '.ssh'), { recursive: true });
     mkdirSync(join(dshHome, 'berrycode', 'repos'), { recursive: true });
     const state = new BerrycodeRuntimeState();
+    const sessionId = 'sess-workdir';
+    state.latchSessionRun(sessionId, 'run-workdir', repo, 1);
     const service = new BerrycodeServiceImpl(state);
     const deps = { state, service, homeDir, dshHome };
 
     const sshWorkdir = evaluateToolGuard(
-      { token: 't1', name: 'bash', arguments: { command: 'cat id_rsa', workdir: '~/.ssh' }, cwd: repo },
+      { token: 't1', name: 'bash', arguments: { command: 'cat id_rsa', workdir: '~/.ssh' }, sessionId, cwd: repo },
       deps,
     );
     expect(sshWorkdir?.reason).toContain('R1_CREDENTIAL');
 
     const cpWorkdir = evaluateToolGuard(
-      { token: 't2', name: 'bash', arguments: { command: 'ls', workdir: '$DSH_HOME/berrycode/repos' }, cwd: repo },
+      { token: 't2', name: 'bash', arguments: { command: 'ls', workdir: '$DSH_HOME/berrycode/repos' }, sessionId, cwd: repo },
       deps,
     );
     expect(cpWorkdir?.reason).toContain('R1_CONTROL_PLANE');
 
     const benignLsHome = evaluateToolGuard(
-      { token: 't3', name: 'bash', arguments: { command: 'ls $HOME' }, cwd: repo },
+      { token: 't3', name: 'bash', arguments: { command: 'ls $HOME' }, sessionId, cwd: repo },
       deps,
     );
     expect(benignLsHome).toBeUndefined();

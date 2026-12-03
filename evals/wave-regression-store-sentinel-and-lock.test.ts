@@ -1171,8 +1171,9 @@ describe("path guards, diff-guard language coverage, and optlock-safe rollback",
       });
       const headSha = initGitRepo(repo);
 
-      // 1. Tier-1 (no active run): read & write on ~/\/../.ssh/id_rsa and ~/\/../.dsh/berrycode/state.db MUST block R1!
+      // 1. An opted-in session without a stored policy still checks normalized R1 paths.
       const t1State = new BerrycodeRuntimeState();
+      t1State.latchSessionRun('s-t1', 'run-w78-light', repo, 1);
       const t1Deps = { state: t1State, gitEngine: new GitWorkspaceEngine({ dshHome, homeDir }), dshHome, homeDir };
       for (const tool of ['read', 'write'] as const) {
         const sshExec: DshToolExecution = { token: `t1-${tool}-ssh`, name: tool, arguments: { file_path: '~/\\/../.ssh/id_rsa' }, sessionId: 's-t1', cwd: repo };

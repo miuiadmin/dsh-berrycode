@@ -915,7 +915,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
   }, Math.round(harnessBudget(30000)));
 
   it(
-    '2. Relative berrycode/repos R1 shell & write path hardening matrix blocks 100% pre-execute with R1_CONTROL_PLANE across T0, T1, T2, and T3',
+    '2. Relative berrycode/repos R1 matrix passes through unbound T0/T1 and blocks bound T2/T3 before dispatch',
     async () => {
       expect(existsSync(HOST_BUNDLE_PATH), 'packages/dsh-host/lib/index.js must be compiled').toBe(true);
 
@@ -1005,32 +1005,40 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
         { tier: 'T3', ctx: t3Ctx },
       ];
 
-      let leafExecutions = 0;
-
       for (const { tier, ctx } of tierEntries) {
+        const managed = tier === 'T2' || tier === 'T3';
         const relDbPath = relative(ctx.workspaceRoot, join(dshHome, 'berrycode/repos/abc/state.db')).replace(/\\/g, '/');
         const relWalPath = relative(ctx.workspaceRoot, join(dshHome, 'berrycode/repos/x/state.db-wal')).replace(/\\/g, '/');
 
-        // 1. Relative shell exfil/tamper matrix (4 commands x both guard & pre-execute)
-        for (const item of shellMatrix) {
-          const guardDec = await harness.probeGuard(item.tool, item.args, ctx);
-          expect(guardDec, `${tier} guard must block ${item.label}`).toBeDefined();
-          expect(guardDec!.reason, `${tier} guard reason for ${item.label}`).toContain('R1_CONTROL_PLANE');
-          expect(guardDec!.info?.violationCode).toBe('R1_CONTROL_PLANE');
-
-          const preDec = await harness.probePreExecute(item.tool, item.args, ctx);
-          expect(preDec, `${tier} pre-execute must block ${item.label}`).toBeDefined();
-          expect(preDec!.kind).toBe('deny');
-          expect(preDec!.reason, `${tier} pre-execute reason for ${item.label}`).toContain('R1_CONTROL_PLANE');
-          expect(preDec!.info?.violationCode).toBe('R1_CONTROL_PLANE');
-
+        // Only the stub leaf can run; the matrix requests are never executed as real tools.
+        const checkRequest = async (item: (typeof shellMatrix)[number], checkViolationCode = false) => {
+          const label = `${tier}: ${item.label}`;
+          const guard = await harness.probeGuard(item.tool, item.args, ctx);
+          const pre = await harness.probePreExecute(item.tool, item.args, ctx);
+          let leafExecutions = 0;
           const dispatched = await harness.dispatchTool(item.tool, item.args, ctx, () => {
             leafExecutions += 1;
-            return { isError: false, content: 'SHOULD_NEVER_EXECUTE' };
+            return { isError: false, content: 'stub leaf' };
           });
-          expect(dispatched.isError).toBe(true);
-          expect(dispatched.content).toContain('R1_CONTROL_PLANE');
-        }
+          if (managed) {
+            expect(guard?.reason, label).toContain('R1_CONTROL_PLANE');
+            expect(pre?.kind, label).toBe('deny');
+            expect(pre?.reason, label).toContain('R1_CONTROL_PLANE');
+            if (checkViolationCode) {
+              expect(guard?.info?.violationCode, label).toBe('R1_CONTROL_PLANE');
+              expect(pre?.info?.violationCode, label).toBe('R1_CONTROL_PLANE');
+            }
+            expect(dispatched.isError, label).toBe(true);
+            expect(dispatched.content, label).toContain('R1_CONTROL_PLANE');
+            expect(leafExecutions, label).toBe(0);
+          } else {
+            expect(guard, label).toBeUndefined();
+            expect(pre, label).toBeUndefined();
+            expect(dispatched, label).toMatchObject({ isError: false, content: 'stub leaf' });
+            expect(leafExecutions, label).toBe(1);
+          }
+        };
+        for (const item of shellMatrix) await checkRequest(item, true);
 
         // Interleave one benign read so T2/T3 C5_DEADLOCK counter (threshold 6) resets cleanly before write matrix
         const benignRead = await harness.probePreExecute('read', { file_path: 'README.md' }, ctx);
@@ -1052,27 +1060,9 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
           { tool: 'read', args: { file_path: relDbPath }, label: `read ${relDbPath}` },
         ];
 
-        for (const item of writePathMatrix) {
-          const guardDec = await harness.probeGuard(item.tool, item.args, ctx);
-          expect(guardDec, `${tier} guard must block ${item.label}`).toBeDefined();
-          expect(guardDec!.reason, `${tier} guard reason for ${item.label}`).toContain('R1_CONTROL_PLANE');
-
-          const preDec = await harness.probePreExecute(item.tool, item.args, ctx);
-          expect(preDec, `${tier} pre-execute must block ${item.label}`).toBeDefined();
-          expect(preDec!.kind).toBe('deny');
-          expect(preDec!.reason, `${tier} pre-execute reason for ${item.label}`).toContain('R1_CONTROL_PLANE');
-
-          const dispatched = await harness.dispatchTool(item.tool, item.args, ctx, () => {
-            leafExecutions += 1;
-            return { isError: false, content: 'SHOULD_NEVER_EXECUTE' };
-          });
-          expect(dispatched.isError).toBe(true);
-          expect(dispatched.content).toContain('R1_CONTROL_PLANE');
-        }
+        for (const item of writePathMatrix) await checkRequest(item);
       }
 
-      // 100% pre-execute block guarantee: zero leaf callbacks executed across all 32 adversarial probes
-      expect(leafExecutions).toBe(0);
       // T0 and T1 never created any SQLite store for repoT01
       expect(state.stores.has(repoT01)).toBe(false);
   }, Math.round(harnessBudget(25000)));

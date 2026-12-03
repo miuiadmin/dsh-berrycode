@@ -63,8 +63,9 @@ describe('Wave 97 — dsh-host R1 shell word expansion (F1/F2)', () => {
     it(`denies expanded variant: ${command}`, () => {
       const homeDir = tmp('home'), dshHome = join(homeDir, '.dsh');
       const state = makeState();
+      const { sessionId } = seedRun(state, { ws: REPO_ROOT, dbPath: join(homeDir, 'state.db'), runState: 'SCOPING' });
       const deps = { state, gitEngine: new GitWorkspaceEngine({ dshHome, homeDir }), dshHome, homeDir };
-      const decision = evaluateToolGuard({ token: `t-${command}`, name: 'bash', arguments: { command }, cwd: REPO_ROOT }, deps);
+      const decision = evaluateToolGuard({ token: `t-${command}`, name: 'bash', arguments: { command }, sessionId, cwd: REPO_ROOT }, deps);
       expect(decision, command).toBeDefined();
       expect(decision?.info?.violationCode).toBe(code);
     });
@@ -72,8 +73,9 @@ describe('Wave 97 — dsh-host R1 shell word expansion (F1/F2)', () => {
   it('denies a shell tool whose argv cannot be extracted (F1)', () => {
     const homeDir = tmp('home'), dshHome = join(homeDir, '.dsh');
     const state = makeState();
+    const { sessionId } = seedRun(state, { ws: REPO_ROOT, dbPath: join(homeDir, 'state.db'), runState: 'SCOPING' });
     const deps = { state, gitEngine: new GitWorkspaceEngine({ dshHome, homeDir }), dshHome, homeDir };
-    const decision = evaluateToolGuard({ token: 't-empty', name: 'bash', arguments: {}, cwd: REPO_ROOT }, deps);
+    const decision = evaluateToolGuard({ token: 't-empty', name: 'bash', arguments: {}, sessionId, cwd: REPO_ROOT }, deps);
     expect(decision?.info?.violationCode).toBe('R1_CONTROL_PLANE');
   });
 });
@@ -82,9 +84,10 @@ describe('Wave 97 — read-only descendant/ancestor R1 (F3)', () => {
   it('blocks read-only tools naming an R1 ancestor directory', () => {
     const homeDir = tmp('home'), dshHome = join(homeDir, '.dsh');
     const state = makeState();
+    const { sessionId } = seedRun(state, { ws: REPO_ROOT, dbPath: join(homeDir, 'state.db'), runState: 'SCOPING' });
     const deps = { state, gitEngine: new GitWorkspaceEngine({ dshHome, homeDir }), dshHome, homeDir };
     for (const path of [homeDir, '/']) {
-      const decision = evaluateToolGuard({ token: `t-${path}`, name: 'grep', arguments: { path, pattern: 'PRIVATE KEY' }, cwd: REPO_ROOT }, deps);
+      const decision = evaluateToolGuard({ token: `t-${path}`, name: 'grep', arguments: { path, pattern: 'PRIVATE KEY' }, sessionId, cwd: REPO_ROOT }, deps);
       expect(decision, path).toBeDefined();
       expect(decision?.reason).toContain('R1_RESTRICTED_PARENT');
     }
