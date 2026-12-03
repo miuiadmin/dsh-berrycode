@@ -3,6 +3,7 @@
  */
 export * from './sqlite-migrations.js';
 export * from './sqlite-store.js';
+export type { LedgerNoteInput, LedgerNoteSource, SourcedLedgerNote } from './sqlite-store-note.js';
 export * from './git-workspace.js';
 export * from './diff-guard.js';
 export * from './native-analyzers.js';

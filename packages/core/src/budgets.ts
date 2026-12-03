@@ -14,3 +14,12 @@ export const RECOVERY_BRIEFING_MAX_BYTES = RECALL_PREWARM_MAX_BYTES;
 
 /** Fresh Subagent 完整预热包（四通道）的上限：2,200 B。 */
 export const PREWARM_PACK_MAX_BYTES = 2200;
+
+/**
+ * R8 消融：前置调研（preflight）每一路自由文本发现结果喂给汇总器（preflight-synthesizer）时的上限：768 B。
+ * 三路合计 2,304 B，已超过Fresh Subagent 四通道预热包的 2,200 B；超出的尾部在宿主脚本内截断，不进模型上下文。
+ */
+export const PREFLIGHT_DISCOVERY_INPUT_MAX_BYTES = 768;
+
+/** R8 消融：preflight 汇总器返回的发现列表（candidateRequirements / autoResolvedDecisions）各自最多保留的条数。 */
+export const PREFLIGHT_DISCOVERY_LIST_MAX_ITEMS = 24;

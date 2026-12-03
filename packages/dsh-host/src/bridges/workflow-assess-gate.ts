@@ -6,6 +6,7 @@ import { readFileSync, statSync } from 'node:fs';
 import {
   auditTargets,
   computeGapSignature,
+  PREFLIGHT_DISCOVERY_LIST_MAX_ITEMS,
   transitionRun,
   verifyAssessmentTruth,
   type AssessmentAuditReport,
@@ -991,12 +992,13 @@ export async function runHostPreflightWorkflow(
   const blockingQuestionIds = blockingQuestions.map((q) => asStr(q?.id)).filter(Boolean);
   const report: PreflightReport = {
     codebaseSummary: asStr(exec.raw.codebaseSummary),
+    // R8: the synthesizer's discovery lists are capped host-side (PREFLIGHT_DISCOVERY_LIST_MAX_ITEMS each).
     candidateRequirements: (Array.isArray(exec.raw.candidateRequirements)
       ? exec.raw.candidateRequirements
-      : []) as PreflightReport['candidateRequirements'],
+      : []).slice(0, PREFLIGHT_DISCOVERY_LIST_MAX_ITEMS) as PreflightReport['candidateRequirements'],
     autoResolvedDecisions: (Array.isArray(exec.raw.autoResolvedDecisions)
       ? exec.raw.autoResolvedDecisions
-      : []) as PreflightReport['autoResolvedDecisions'],
+      : []).slice(0, PREFLIGHT_DISCOVERY_LIST_MAX_ITEMS) as PreflightReport['autoResolvedDecisions'],
     blockingQuestions,
   };
   deps.state.preflightReceipts.set(input.runId, {

@@ -56,6 +56,8 @@ export interface SnapshotMirror {
   readonly worktreeAdmin?: WorktreeAdminFingerprint;
   /** R7：派发前 `<commonDir>/modules` 下的子模块管理目录名；undefined = 不可读（失败关闭：派发后新增目录不清理，留给人工）。 */
   readonly submoduleAdmin?: ReadonlySet<string>;
+  /** R8：派发前本地配置 `submodule.<name>.url`（name → url）；undefined = 不可读（失败关闭：派发内改写不恢复、新增不清理，留给人工）。 */
+  readonly submoduleUrls?: ReadonlyMap<string, string>;
 }
 
 export interface RollbackResult {

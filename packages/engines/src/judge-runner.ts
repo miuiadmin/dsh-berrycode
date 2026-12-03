@@ -29,12 +29,14 @@ import {
 import {
   augmentWithMachineReport,
   collectV8Coverage,
+  extractExecutedTestCount,
   extractFailedTestIds,
   parseLcovCoverage,
   parseMachineReport,
   stripBin,
   validateOracleArgv,
   type CoverageSummary,
+  type ExecutedTestReceipt,
   type MachineReportCounts,
   type TestFramework,
 } from './judge-reports.js';
@@ -47,10 +49,16 @@ export {
   MAX_FAILED_TEST_IDS,
   parseLcovCoverage,
   parseMachineReport,
+  reconcileReceiptWithLockedTests,
   validateOracleArgv,
+  argvHasNameFilter,
+  countLexicalTestCases,
   type ArgvValidationResult,
   type AugmentedArgv,
   type CoverageSummary,
+  type ExecutedTestReceipt,
+  type ReceiptReconcileInput,
+  type ReceiptReconcileVerdict,
   type MachineReportCounts,
   type ReportFormat,
   type TestFramework,
@@ -414,7 +422,7 @@ async function executeAugmentedOracle(params: {
   readonly beforeDigest: string;
   readonly buildVerified: boolean;
   readonly mk: ReceiptMaker;
-}): Promise<OracleExecutionReceipt> {
+}): Promise<ExecutedTestReceipt> {
   const { input, opts, framework, runCwd, timeoutMs, start, digestFn, beforeDigest, buildVerified, mk } = params;
   const port = await allocateEphemeralPort();
   const reportDir = mkdtempSync(join(tmpdir(), 'berry-oracle-'));
@@ -462,9 +470,12 @@ async function executeAugmentedOracle(params: {
           ? proc.stderr
           : proc.stdout;
     const parsed = parseMachineReport(aug.reportFormat, rawReport, vitestLines);
-    const receipt = finalizeOracleReceipt(proc, parsed, cov, timeoutMs, mk);
     const failedTestIds = extractFailedTestIds(aug.reportFormat, rawReport);
-    return failedTestIds === undefined ? receipt : { ...receipt, failedTestIds };
+    // R8: executed-case identifiers from the report (where it names cases) feed the submit-time receipt reconciliation.
+    const executedTestCount = extractExecutedTestCount(aug.reportFormat, rawReport);
+    const receipt = finalizeOracleReceipt(proc, parsed, cov, timeoutMs, mk);
+    const extras = { ...(failedTestIds === undefined ? {} : { failedTestIds }), ...(executedTestCount === null ? {} : { executedTestCount }) };
+    return Object.keys(extras).length === 0 ? receipt : { ...receipt, ...extras };
   } finally {
     rmSync(reportDir, { recursive: true, force: true });
     if (v8Dir) rmSync(v8Dir, { recursive: true, force: true });

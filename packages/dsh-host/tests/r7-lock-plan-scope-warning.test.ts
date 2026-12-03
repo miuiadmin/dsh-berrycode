@@ -4,15 +4,19 @@
  * Spec check: `.agents/plans/2026-12-02-architecture-v2-plan.md` V2-R04 requires only a NON-EMPTY write scope for
  * every non-retired `task` (`EMPTY_ALLOWED_WRITE_GLOBS`); `docs/ULTRACODE_SPEC.md` does not constrain lease scope
  * and `docs/ARCHITECTURE.md` R2 describes the lease as the write boundary, never as "minimal". So repo-wide globs are
- * NOT rejected (semantics unchanged) — they are surfaced as a non-blocking `scopeWarning` so the model and the human
+ * were NOT rejected (semantics unchanged) — they were surfaced as a non-blocking `scopeWarning` so the model and the human
  * can see that the lease is effectively repo-wide (minus locked / forbidden / governance paths).
+ *
+ * R8 (lead's product decision): repo-wide globs are now BLOCKING (`REPO_WIDE_WRITE_SCOPE`) unless config
+ * `allowRepoWideLeases: true` — see `r8-repo-wide-lease.test.ts`. This file pins the opt-in path (warning still emitted when
+ * the flag is on) and keeps the broad-but-scoped `src/**` case on the default config.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { SqliteStateStore } from '@berrycode/engines';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { DshToolResult } from '../src/dsh-types.js';
+import type { DshPluginConfig, DshToolResult } from '../src/dsh-types.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
 import { createBerryToolDefinitions } from '../src/tools.js';
 
@@ -27,7 +31,9 @@ afterEach(() => {
 const GOOD_TEST = "import { expect, it } from 'vitest';\nit('adds', () => {\n  expect(1 + 1).toBe(2);\n});\n";
 const PROD = 'export const prod = (n: number): number => n * 2;\n';
 
-function makeHarness() {
+const WIDE_ALLOWED: DshPluginConfig = { allowRepoWideLeases: true };
+
+function makeHarness(config: DshPluginConfig = WIDE_ALLOWED) {
   const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'berry-r7-scope-'));
   tempDirs.push(workspaceRoot);
   const state = new BerrycodeRuntimeState({ now: () => 1_700_000_000_000 });
@@ -42,7 +48,7 @@ function makeHarness() {
     runId, workspaceRoot, ownerSessionId: sessionId, ownerPid: process.pid, leaseMs: 60_000,
     tier: 2, state: 'SCOPING', originalObjective: 'r7', baseCommitSha: '0'.repeat(40),
   });
-  const defs = createBerryToolDefinitions(service, state);
+  const defs = createBerryToolDefinitions(service, state, { config });
   const call = async (args: Record<string, unknown>): Promise<DshToolResult> =>
     defs.find((d) => d.name === 'berry_plan')!.execute(args, { token: `p-${Math.random()}`, name: 'berry_plan', arguments: args, sessionId });
   for (const [rel, text] of [['src/prod.ts', PROD], ['tests/a.test.ts', GOOD_TEST]] as const) {
@@ -62,7 +68,7 @@ const REPO_WIDE = ['**', '/*', '*', './**'];
 
 describe('R7 lease self-widening — repo-wide allowedWriteGlobs', () => {
   for (const g of REPO_WIDE) {
-    it(`lock_plan with allowedWriteGlobs [${JSON.stringify(g)}] still locks (spec: non-empty only) but reports a non-blocking scopeWarning`, async () => {
+    it(`[allowRepoWideLeases] lock_plan with allowedWriteGlobs [${JSON.stringify(g)}] locks but reports the scopeWarning`, async () => {
       const h = makeHarness();
       const res = await h.call({ action: 'lock_plan', reqs, units: [task([g])], oracles: [oracle] });
       expect(res.isError, JSON.stringify(body(res))).toBe(false);
@@ -87,16 +93,16 @@ describe('R7 lease self-widening — repo-wide allowedWriteGlobs', () => {
     expect(h.store.runInShortTx((tx) => tx.listUnits(h.runId))).toEqual([]);
   });
 
-  it('a specific scope (src/**, a single file) produces no scopeWarning and the key is absent', async () => {
+  it('a specific scope (src/**, a single file) produces no scopeWarning on the default config and the key is absent', async () => {
     for (const globs of [['src/**'], ['src/prod.ts', 'tests/a.test.ts'], ['packages/engines/src/*.ts']]) {
-      const h = makeHarness();
+      const h = makeHarness({});
       const res = await h.call({ action: 'lock_plan', reqs, units: [{ ...task(globs), unitId: `U-${globs.length}` }], oracles: [oracle] });
       expect(res.isError, globs.join(',')).toBe(false);
       expect('scopeWarning' in body(res)).toBe(false);
     }
   });
 
-  it('refine_sketch widened to ** reports the same scopeWarning without blocking', async () => {
+  it('[allowRepoWideLeases] refine_sketch widened to ** reports the same scopeWarning without blocking', async () => {
     const h = makeHarness();
     const reqs2 = [...reqs, { reqId: 'REQ-2', kind: 'REQ', statement: 'S2' }];
     const units = [

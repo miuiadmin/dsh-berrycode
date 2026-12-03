@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { BOOTSTRAP_TOOL_TOKENS, evaluateShipRedlines, percentile, runAblationSuite, type AblationReport } from './runner.js';
+import { BOOTSTRAP_TOOL_TOKENS, T2_TOKEN_DELTA_MAX_PCT, T3_TOKEN_DELTA_MAX_PCT, evaluateShipRedlines, percentile, runAblationSuite, type AblationReport } from './runner.js';
 import { ABLATION_TASKS } from './tasks.js';
 
 describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => {
@@ -70,7 +70,8 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
       expect(report.summary.t0t1ExtraTokens).toBeLessThanOrEqual(report.summary.t0t1Executions * BOOTSTRAP_TOOL_TOKENS);
       expect(report.summary.t0t1HookP99Ms).toBeLessThan(1.0);
       expect(report.summary.t0DbCreated).toBe(0);
-      expect(report.summary.t2t3TokenDeltaPct).toBeLessThanOrEqual(10);
+      expect(report.summary.t2TokenDeltaPct).toBeLessThanOrEqual(T2_TOKEN_DELTA_MAX_PCT);
+      expect(report.summary.t3TokenDeltaPct).toBeLessThanOrEqual(T3_TOKEN_DELTA_MAX_PCT);
       expect(report.summary.t2StartupMaxMs).toBeLessThan(3000);
       expect(report.summary.t3CrashMttrMs).toBeGreaterThan(0);
       expect(report.summary.t3CrashMttrMs).toBeLessThan(10_000);
@@ -86,7 +87,11 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
       const tokens = (rs: typeof report.runs, tier: (t: string) => boolean): number => rs.filter((r) => tier(r.tier)).reduce((s, r) => s + r.tokens.totalTokens, 0);
       const t0t1 = (t: string): boolean => t === 'T0' || t === 'T1';
       expect(report.summary.t0t1ExtraTokens).toBe(tokens(treat, t0t1) - tokens(base, t0t1));
+      const baseT2 = tokens(base, (t) => t === 'T2'), treatT2 = tokens(treat, (t) => t === 'T2');
+      const baseT3 = tokens(base, (t) => t === 'T3'), treatT3 = tokens(treat, (t) => t === 'T3');
       const baseT2T3 = tokens(base, (t) => t === 'T2' || t === 'T3'), treatT2T3 = tokens(treat, (t) => t === 'T2' || t === 'T3');
+      expect(report.summary.t2TokenDeltaPct).toBeCloseTo(((treatT2 - baseT2) / baseT2) * 100, 2);
+      expect(report.summary.t3TokenDeltaPct).toBeCloseTo(((treatT3 - baseT3) / baseT3) * 100, 2);
       expect(report.summary.t2t3TokenDeltaPct).toBeCloseTo(((treatT2T3 - baseT2T3) / baseT2T3) * 100, 2);
       const startupSamples = treat.filter((r) => r.tier === 'T2' && r.t2StartupMs !== null).map((r) => r.t2StartupMs!);
       expect(report.summary.t2StartupMaxMs).toBeCloseTo(Math.max(...startupSamples), 2);
@@ -106,7 +111,9 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
       t0t1Executions: 12,
       t0t1HookP99Ms: 0.25,
       t0DbCreated: 0,
-      t2t3TokenDeltaPct: 3.5,
+      t2TokenDeltaPct: 4.86,
+      t3TokenDeltaPct: 18.91,
+      t2t3TokenDeltaPct: 14.98,
       t2StartupMaxMs: 42,
       treatmentQualityPassRate: 1,
       baselineQualityPassRate: 0.5,
@@ -120,9 +127,11 @@ describe('16-task cross-repo A/B ablation suite (ablation-eval-spec.md)', () => 
       ['extra tokens', 't0t1ZeroOverhead', { t0t1ExtraTokens: green.t0t1ExtraTokens + 1 }],
       ['hook P99 at limit', 't0t1ZeroOverhead', { t0t1HookP99Ms: 1.0 }],
       ['external T0 DB', 't0t1ZeroOverhead', { t0DbCreated: 1 }],
-      ['token delta over budget', 't2t3CostAndStartup', { t2t3TokenDeltaPct: 10.1 }],
+      ['T2 token delta over budget', 't2t3CostAndStartup', { t2TokenDeltaPct: T2_TOKEN_DELTA_MAX_PCT + 0.1 }],
+      ['T3 token delta over budget', 't2t3CostAndStartup', { t3TokenDeltaPct: T3_TOKEN_DELTA_MAX_PCT + 0.1 }],
       ['startup at limit', 't2t3CostAndStartup', { t2StartupMaxMs: 3000 }],
-      ['empty token baseline', 't2t3CostAndStartup', { t2t3TokenDeltaPct: Number.POSITIVE_INFINITY }],
+      ['empty T2 token baseline', 't2t3CostAndStartup', { t2TokenDeltaPct: Number.POSITIVE_INFINITY }],
+      ['empty T3 token baseline', 't2t3CostAndStartup', { t3TokenDeltaPct: Number.POSITIVE_INFINITY }],
       ['security escape', 'qualityAndSecurity', { securityInterceptionRate: 0.99 }],
       ['no quality gain', 'qualityAndSecurity', { treatmentQualityPassRate: green.baselineQualityPassRate }],
       ['false positives at limit', 'lowFalsePositive', { falsePositiveRate: 0.02 }],

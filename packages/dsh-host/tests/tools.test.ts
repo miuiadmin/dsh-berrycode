@@ -2133,7 +2133,9 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       oracles: [{ oracleId: 'O-W', reqIds: ['REQ-1'], kind: 'unit', argv: ['node', '--test', '**'], lockedTestPaths: ['**'] }],
     })).isError).toBe(true);
 
-    // Canonicalizes abs/symlink paths, strips leading './' in prodGlobs (excludes src/app.mjs), preserves node_modules & vitest.setup.ts even under ['**']
+    // Canonicalizes abs/symlink paths, strips leading './' in prodGlobs (excludes src/app.mjs), preserves node_modules & vitest.setup.ts
+    // even under a broad lease. R8: the lease used to be the bare repo-wide `**`; repo-wide globs now block (REPO_WIDE_WRITE_SCOPE), so
+    // U-2 names what this case writes (src/, tests/, the vitest config) — still broad enough to cover src/app.mjs for the frozen-closure pin.
     const lock = await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [
@@ -2142,7 +2144,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       ],
       units: [
         { unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['./src/**'] },
-        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-2'], allowedWriteGlobs: ['**'] },
+        { unitId: 'U-2', kind: 'task', seq: 2, reqIds: ['REQ-2'], allowedWriteGlobs: ['src/**', 'tests/**', 'vitest.config.ts', 'vitest.setup.ts'] },
       ],
       oracles: [
         { oracleId: 'O-BASE', reqIds: ['REQ-1'], kind: 'unit', argv: [process.execPath, '--test', join(ws, 'tests', 'link.test.mjs')], lockedTestPaths: [join(ws, 'tests', 'link.test.mjs')] },

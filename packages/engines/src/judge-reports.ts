@@ -4,7 +4,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { FileCoverageEntry } from '@berrycode/core';
+import type { BerryErrorCode, FileCoverageEntry, OracleExecutionReceipt } from '@berrycode/core';
 import { realpathOf as safeReal, toPosixPath as normPath } from './git-workspace.js';
 import { isInsideRoot } from './judge-closure.js';
 
@@ -49,7 +49,7 @@ const NODE_BAD_RE =
   /^-(?:[eprC](?:=|$)|[ep]{2}$|-(?:eval|print|require|import|loader|experimental-loader|experimental-(?:default-)?config-file|test-reporter|test-global-setup|env-file|conditions|run)(?:=|-|$))/;
 const VJ_BAD_RE =
   /^(?:-[a-z]*[cr]|--(?:config(?:-?loader)?|reporters?|setup-?files(?:-?after-?env)?|global-?(?:setup|teardown)|root(?:-?dir)?|dir|test-?(?:runner|environment|sequencer)|environment|resolver|runner|projects|preset|transform|workspace|pool|(?:pool-?options\.(?:[^=]*\.)?)?exec-?argv(?:\.[^=]*)?|browser\.provider|merge-?reports|diff|coverage\.custom-?provider-?module|module-?name-?mapper)(?:=|$))/i;
-const PYTEST_BAD_RE = /^(?:-[vqxsla]*[cpo]|--(?:override-ini|noconftest|rootdir|confcutdir)(?:=|$))/;
+const PYTEST_BAD_RE = /^(?:-[vqxsla]*[cpo]|--(?:override-ini|noconftest|rootdir|basetemp|confcutdir)(?:=|$))/;
 const UNITTEST_BAD_RE = /^(?:-[^-]*t|-[^-]+s|-s.+|--t|--s(?!tart-directory(?:=.+)?$))/;
 const GO_BAD_RE = /^--?(?:C|exec|toolexec|overlay|modfile|ldflags|gccgoflags)(?:=|$)/;
 const CARGO_BAD_RE = /^(?:-[qvr]*[Zm]|--(?:config|manifest-path)(?:=|$))/;
@@ -560,6 +560,142 @@ function tapFailedIds(s: string): string[] {
 }
 
 /** 统一 LCOV 解析器：提取命中源码相对路径与行覆盖率。 */
+/* ------------------------------------------------------------------------------------------------
+ * V2-R8: receipt reconciliation. A behavioural oracle receipt must prove the locked tests actually ran: the lexical test-case
+ * count of a locked file (NOT an AST), the executed case count from an id-bearing machine report, and the verdict.
+ * ---------------------------------------------------------------------------------------------- */
+
+const TEST_CASE_RE = /\b(?:it|test)\s*\(|\bdef\s+test_\w+|\bfunc\s+Test\w+\s*\(|#\[(?:tokio::)?test\b/g;
+// JS `.skip` / `.todo` / `.only` / `xit(` forms never match TEST_CASE_RE (no `it(`/`test(` there), so only the markers that sit ON a counted
+// registration are subtracted: `t.Skip(` in a Go `func Test`, `#[ignore]` on a Rust `#[test]`, `pytest.mark.skip` on a `def test_`.
+const SKIP_MARKER_RE = /@pytest\.mark\.skip\b|pytest\.skip\s*\(|unittest\.skip\b|\bt\.Skip\s*\(|#\[ignore\b/g;
+
+/** Length-preserving mask of string / template / comment spans so lexical probes never fire inside literals. */
+function maskLiteralsForCount(src: string): string {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/(^|[^:])\/\/[^\n]*/g, (m, p1: string) => p1 + m.slice(p1.length).replace(/[^\n]/g, ' '))
+    .replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g, (m) => m.replace(/[^\n]/g, ' '));
+}
+
+/**
+ * Lexical test-case count of one test file: `it(` / `test(` / `def test_` / `func Test` / `#[test]` / `#[tokio::test]`
+ * registrations minus `.skip` / `.todo` / `.only` / `xit` / `pytest.mark.skip` / `t.Skip(` / `#[ignore]` markers.
+ */
+export function countLexicalTestCases(text: string): number {
+  const masked = maskLiteralsForCount(text);
+  const cases = (masked.match(TEST_CASE_RE) ?? []).length;
+  const skipped = (masked.match(SKIP_MARKER_RE) ?? []).length;
+  return Math.max(0, cases - skipped);
+}
+
+/** Name-filter flags: `-t` / `--testNamePattern` / `-k` / `--grep` / `-n` (split or `=` inline) restrict which cases run. */
+const NAME_FILTER_RE = /^(?:-t|-k|-n|-run|--testNamePattern|--test-name-pattern|--grep)(?:=|$)/;
+export const argvHasNameFilter = (argv: readonly string[]): boolean => argv.some((a) => NAME_FILTER_RE.test(a));
+
+/**
+ * Executed (passed + failed, never skipped / todo / pending) case count from an id-bearing machine report, or null when the
+ * format cannot name cases (`unittest-text`) or the report is empty — counts are then the fallback.
+ */
+/** `[passed-or-failed test cases]` counter over one JSON-lines report (go-json / cargo-json). */
+function countJsonLineCases(s: string, hit: (ev: { Action?: string; Test?: string; type?: string; event?: string }) => boolean): number {
+  let n = 0;
+  for (const line of s.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    try {
+      if (hit(JSON.parse(line) as { Action?: string; Test?: string; type?: string; event?: string })) n += 1;
+    } catch {
+      // ignore non-json lines
+    }
+  }
+  return n;
+}
+
+function vjExecutedCount(s: string): number {
+  let d: VitestJestJson;
+  try {
+    d = JSON.parse(s.includes('{') ? s.slice(s.indexOf('{')) : s) as VitestJestJson;
+  } catch {
+    return 0;
+  }
+  let n = 0;
+  for (const r of d.testResults ?? []) for (const a of r.assertionResults ?? []) if (a.status === 'passed' || a.status === 'failed') n += 1;
+  return n;
+}
+
+function junitExecutedCount(s: string): number {
+  let n = 0;
+  for (const m of s.matchAll(/<testcase\b([^>]*?)\/>|<testcase\b([^>]*)>([\s\S]*?)<\/testcase>/g)) if (!/<skipped\b/.test(m[0])) n += 1;
+  return n;
+}
+
+/** `node --test` TAP: every `ok` / `not ok` case line, minus SKIP / TODO directives and the file-level ghost pass. */
+function tapExecutedCount(s: string): number {
+  let n = 0;
+  for (const line of s.split(/\r?\n/)) {
+    const m = /^\s*(?:not )?ok \d+ - (.+)$/.exec(line);
+    if (!m || /#\s*(?:SKIP|TODO)\b/.test(m[1]!)) continue;
+    if (!GHOST_FILE_RE.test(m[1]!.trim())) n += 1;
+  }
+  return n;
+}
+
+/**
+ * Executed (passed + failed, never skipped / todo / pending) case count from an id-bearing machine report, or null when the
+ * format cannot name cases (`unittest-text`) or the report is empty — counts are then the fallback.
+ */
+export function extractExecutedTestCount(format: ReportFormat, content: string): number | null {
+  const s = content.trim();
+  if (!s) return null;
+  if (format === 'vitest-json' || format === 'jest-json') return vjExecutedCount(s);
+  if (format === 'junit-xml') return junitExecutedCount(s);
+  if (format === 'go-json') return countJsonLineCases(s, (ev) => Boolean(ev.Test) && (ev.Action === 'pass' || ev.Action === 'fail'));
+  if (format === 'cargo-json') return countJsonLineCases(s, (ev) => ev.type === 'test' && (ev.event === 'ok' || ev.event === 'failed'));
+  if (format === 'node-tap') return tapExecutedCount(s);
+  return null;
+}
+
+/** Receipt plus the R8 executed-case count the runner attaches from the machine report (absent when the report cannot name cases). */
+export type ExecutedTestReceipt = OracleExecutionReceipt & { readonly executedTestCount?: number };
+
+export type ReceiptReconcileInput = {
+  readonly receipt: ExecutedTestReceipt;
+  readonly argv: readonly string[];
+  /** Sum of `countLexicalTestCases` over the locked test files; 0 = nothing countable (fallback, no partial verdict). */
+  readonly lexicalCount: number;
+  readonly coverageEnforcement?: 'strict' | 'warn' | 'off' | undefined;
+};
+export type ReceiptReconcileVerdict = { readonly ok: true } | { readonly ok: false; readonly code: BerryErrorCode; readonly reason: string };
+
+/**
+ * R8 verdict: `ORACLE_NOT_EXECUTED` when passed + failed is 0 (also under `coverageEnforcement: 'off'`);
+ * `ORACLE_PARTIALLY_EXECUTED` when argv carries a name filter and fewer cases executed (report identifiers when the report
+ * names them, else passed + failed) than the locked files lexically declare, unless `coverageEnforcement` is `'off'`.
+ */
+export function reconcileReceiptWithLockedTests(input: ReceiptReconcileInput): ReceiptReconcileVerdict {
+  const { receipt: r, argv, lexicalCount, coverageEnforcement } = input;
+  const counted = r.passedCount + r.failedCount;
+  const executed = typeof r.executedTestCount === 'number' ? r.executedTestCount : counted;
+  if (counted === 0) {
+    return {
+      ok: false,
+      code: 'ORACLE_NOT_EXECUTED',
+      reason: `Oracle ${r.oracleId} receipt proves no test ran (passed=0, failed=0): the locked tests were not executed`,
+    };
+  }
+  if (!argvHasNameFilter(argv) || lexicalCount === 0 || coverageEnforcement === 'off') return { ok: true };
+  if (executed < lexicalCount) {
+    return {
+      ok: false,
+      code: 'ORACLE_PARTIALLY_EXECUTED',
+      reason:
+        `Oracle ${r.oracleId} executed ${executed} of ${lexicalCount} lexically declared locked test case(s) under a name filter ` +
+        `(${argv.filter((a) => NAME_FILTER_RE.test(a)).join(' ')}): the locked tests did not all run`,
+    };
+  }
+  return { ok: true };
+}
+
 export function parseLcovCoverage(lcovText: string, repoRoot: string): CoverageSummary {
   const absRoot = safeReal(repoRoot);
   const covered = new Set<string>();

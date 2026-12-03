@@ -42,6 +42,8 @@ export interface DshPluginConfig {
   readonly minDiffCoverage?: number | false;
   /** 2.0 Rung 4 覆盖率执行级别（默认 strict）。 */
   readonly coverageEnforcement?: 'strict' | 'warn' | 'off';
+  /** 2.0 R8 允许仓级写租约（`**` / `/*` / `*` 等，默认 false：lock_plan / refine_sketch 以 REPO_WIDE_WRITE_SCOPE 拒绝）。 */
+  readonly allowRepoWideLeases?: boolean;
   /** 2.0 Passive Red Receipt 门禁策略（默认 passive：首败即记红并锁 R4；always/t3-only 强制双提交验红）。 */
   readonly requireRedReceipt?: 'passive' | 'always' | 't3-only' | 'never';
   /** 2.0 默认在 runOracleInPlace 启用 Build-Before-Test。 */

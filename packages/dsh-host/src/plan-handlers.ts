@@ -63,6 +63,7 @@ import {
   type SessionRunBinding,
 } from './service.js';
 import {
+  repoWideLeasesAllowed,
   resetC5IfPositiveTransition,
   validateLockPlanTestsWithDiffGuard,
 } from './v2-tool-gates.js';
@@ -999,6 +1000,10 @@ async function handleLockPlanAction(
   const { run, store, binding } = rc;
   const reqs = parseReqs(args.reqs, run.objectiveRevision);
   const units = parseUnits(args.units, run.objectiveRevision);
+  const lockCfg = hooks?.config ?? hooks?.commandDeps?.()?.config;
+  // R8: repo-wide leases block before anything is parsed / characterised / persisted (whole batch, nothing written).
+  const wideErr = repoWideScopeError(units, repoWideLeasesAllowed(lockCfg));
+  if (wideErr) return wideErr;
   const allUnits = mergeBy(rc.units, units, (u) => u.unitId);
   const prodGlobs = allUnits.filter((u) => u.status !== 'retired').flatMap((u) => u.allowedWriteGlobs);
   const parsed = parseOracles(
@@ -1014,7 +1019,6 @@ async function handleLockPlanAction(
     listBaseCommitFiles(binding.workspaceRoot, run.baseCommitSha),
   );
   if (testGuardErr) return errRes('FIREWALL_BLOCKED', testGuardErr);
-  const lockCfg = hooks?.config ?? hooks?.commandDeps?.()?.config;
   const baseline = await characterizeOraclesAtLock({
     runId: run.runId,
     repoRoot: binding.workspaceRoot,
@@ -1063,8 +1067,8 @@ async function handleLockPlanAction(
   });
 }
 
-/** 仓级 glob（剥离 `./` 前缀后为 `**`、`/*`、`*`）：命中即把租约放大到整仓（仍受锁定 / forbidden / 治理集约束）。 */
-const REPO_WIDE_GLOB_RE = /^(?:\*\*|\/\*|\*)$/;
+/** 仓级 glob（剥离 `./` 前缀后恰为 double-star、slash-star、bare star 或 double-star-slash-star）：租约等于整仓。 */
+const REPO_WIDE_GLOB_RE = /^(?:\*\*|\/\*|\*|\*\*\/\*)$/;
 
 export interface RepoWideScopeWarning {
   readonly code: 'REPO_WIDE_WRITE_SCOPE';
@@ -1073,27 +1077,52 @@ export interface RepoWideScopeWarning {
   readonly detail: string;
 }
 
+type ScopedUnit = { readonly unitId: string; readonly allowedWriteGlobs: readonly string[] };
+
+/** `[unitId, repo-wide globs]` per unit that carries at least one bare repo-wide glob. */
+function repoWideUnits(units: readonly ScopedUnit[]): [string, string[]][] {
+  return units
+    .map(
+      (u): [string, string[]] => [
+        u.unitId,
+        u.allowedWriteGlobs.filter((g) => REPO_WIDE_GLOB_RE.test(g.replace(/^(?:\.\/)+/, ''))),
+      ],
+    )
+    .filter(([, wide]) => wide.length > 0);
+}
+
 /**
- * R7：`allowedWriteGlobs` 自放大。V2-R04 只要求 task 写域非空，标准未规定「最小作用域」，所以仓级 glob 不被拒绝
- * （语义不变）；这里只产出非阻断 `scopeWarning`，让模型与人类看见该租约实际等于整仓。
+ * R8（lead 产品裁决）：仓级写租约阻断。`lock_plan` / `refine_sketch` 对 `allowedWriteGlobs` 含裸仓级 glob 的 unit 一律以
+ * `REPO_WIDE_WRITE_SCOPE` 拒绝（整批不落库），除非配置 `allowRepoWideLeases: true`（默认 false，见 core `config.ts`）。
+ * 返回 null 表示放行。
  */
-export function repoWideScopeWarning(units: readonly { readonly unitId: string; readonly allowedWriteGlobs: readonly string[] }[]): {
+export function repoWideScopeError(units: readonly ScopedUnit[], allow: boolean): DshToolResult | null {
+  const wide = repoWideUnits(units);
+  if (allow || wide.length === 0) return null;
+  const unitIds = wide.map(([id]) => id);
+  const globs = [...new Set(wide.flatMap(([, g]) => g))];
+  return errRes('REPO_WIDE_WRITE_SCOPE', REPO_WIDE_DETAIL, { unitIds, globs });
+}
+
+const REPO_WIDE_DETAIL =
+  'allowedWriteGlobs is repo-wide for the listed units: the lease would cover the whole repository ' +
+  '(minus locked tests/closure, forbidden globs and governance paths). Narrow it to the directories/files the unit ' +
+  'actually writes, or set plugin config allowRepoWideLeases: true to allow repo-wide leases.';
+
+/**
+ * R7：`allowedWriteGlobs` 自放大。V2-R04 只要求 task 写域非空，R7 因此只产出非阻断 `scopeWarning`；R8 起仓级 glob 默认在
+ * `repoWideScopeError` 阻断，本警告只在 `allowRepoWideLeases: true` 时出现（语义：让模型与人类看见该租约实际等于整仓）。
+ */
+export function repoWideScopeWarning(units: readonly ScopedUnit[]): {
   readonly scopeWarning: RepoWideScopeWarning;
 } | Record<never, never> {
-  const unitIds: string[] = [];
-  const globs = new Set<string>();
-  for (const u of units) {
-    const wide = u.allowedWriteGlobs.filter((g) => REPO_WIDE_GLOB_RE.test(g.replace(/^(?:\.\/)+/, '')));
-    if (wide.length === 0) continue;
-    unitIds.push(u.unitId);
-    for (const g of wide) globs.add(g);
-  }
-  if (unitIds.length === 0) return {};
+  const wide = repoWideUnits(units);
+  if (wide.length === 0) return {};
   return {
     scopeWarning: {
       code: 'REPO_WIDE_WRITE_SCOPE',
-      unitIds,
-      globs: [...globs],
+      unitIds: wide.map(([id]) => id),
+      globs: [...new Set(wide.flatMap(([, g]) => g))],
       detail:
         'allowedWriteGlobs is repo-wide for the listed units: the lease covers the whole repository ' +
         '(minus locked tests/closure, forbidden globs and governance paths). Prefer explicit directories/files.',
@@ -1151,6 +1180,9 @@ function handleRefineSketchAction(
       `EMPTY_ALLOWED_WRITE_GLOBS: task ${emptyGlobTask.unitId} requires non-empty allowedWriteGlobs`,
     );
   }
+  // R8: same repo-wide lease rule as lock_plan (sketch left intact and refusable).
+  const wideErr = repoWideScopeError(tasks, repoWideLeasesAllowed(hooks?.config ?? hooks?.commandDeps?.()?.config));
+  if (wideErr) return wideErr;
   const existingU = new Set(rc.units.map((u) => u.unitId));
   const dupU = tasks.find((t) => existingU.has(t.unitId));
   if (dupU) return errRes('GUARD_BLOCKED', `refine_sketch cannot overwrite existing unit ${dupU.unitId}`);

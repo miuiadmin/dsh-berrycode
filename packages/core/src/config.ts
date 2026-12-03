@@ -103,3 +103,10 @@ export function createRunPinnedConfig<T extends object>(
 export function getRunPinnedConfig<T extends object>(owner: object): RunPinnedConfig<T> | undefined {
   return registry.get(owner) as RunPinnedConfig<T> | undefined;
 }
+
+/**
+ * R8 defaults table (run-pinned `DshPluginConfig` keys whose policy read lives outside the host):
+ * - `allowRepoWideLeases` (default `false`): `lock_plan` / `refine_sketch` reject a unit whose `allowedWriteGlobs` carries a bare
+ *   repo-wide glob with `REPO_WIDE_WRITE_SCOPE`; `true` restores the R7 non-blocking `scopeWarning`.
+ */
+export const DEFAULT_ALLOW_REPO_WIDE_LEASES = false;

@@ -61,6 +61,7 @@ import {
   type UpsertRequirementInput,
   type UpsertUnitInput,
 } from './sqlite-store-codec.js';
+import { sourcedNoteFromRow, stampLedgerNoteSource, type LedgerNoteInput, type SourcedLedgerNote } from './sqlite-store-note.js';
 
 export { processStartEpoch } from './internal.js';
 export { createGuardedClock, isOwnerProcessAlive, leaseValid, MAX_LEASE_MS, OWNER_START_SKEW_MS, type GuardedClock } from './sqlite-store-lease.js';
@@ -1063,7 +1064,7 @@ export class SqliteStateStore implements StateStorePort {
     });
   }
 
-  searchLedgerNotes(query: string, scopePath?: string, limitBytes = 2048, workspaceRoot?: string): readonly LedgerNote[] {
+  searchLedgerNotes(query: string, scopePath?: string, limitBytes = 2048, workspaceRoot?: string): readonly SourcedLedgerNote[] {
     if (!this.#inTx) this.verifyBeforeWrite();
     const safeQuery = limitBytes > 0 ? sanitizeFtsQuery(query) : null;
     if (!safeQuery) return [];
@@ -1073,10 +1074,10 @@ export class SqliteStateStore implements StateStorePort {
       'SELECT n.* FROM ledger_notes_fts f INNER JOIN ledger_notes n ON n.rowid=f.rowid ' +
       `WHERE ledger_notes_fts MATCH ?${wsFilter} ORDER BY bm25(ledger_notes_fts),n.updated_at DESC,n.note_id ASC`;
     const rows = (ks ? this.#db.prepare(sql).all(safeQuery, ...ks) : this.#db.prepare(sql).all(safeQuery)) as DbRow[];
-    const out: LedgerNote[] = [];
+    const out: SourcedLedgerNote[] = [];
     let used = 0;
     for (const row of rows) {
-      const note = mapNoteRow(row);
+      const note = sourcedNoteFromRow(row);
       if (scopePath && !matchesScopePrefix(note.scopePath, scopePath)) continue;
       const size = Buffer.byteLength(JSON.stringify(note), 'utf8');
       if (used + size > limitBytes) break;
@@ -1236,7 +1237,7 @@ export class SqliteStateStore implements StateStorePort {
     return out;
   }
 
-  listLedgerNotes(workspaceRoot?: string, kind?: LedgerNoteKind): readonly LedgerNote[] {
+  listLedgerNotes(workspaceRoot?: string, kind?: LedgerNoteKind): readonly SourcedLedgerNote[] {
     if (!this.#inTx) this.verifyBeforeWrite();
     const ks = workspaceRoot !== undefined ? this.#expandWs(workspaceRoot) : null;
     const conds = [
@@ -1245,7 +1246,7 @@ export class SqliteStateStore implements StateStorePort {
     ];
     const whereClause = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
     const sql = `SELECT * FROM ledger_notes${whereClause} ORDER BY updated_at DESC,note_id ASC`;
-    return (this.#db.prepare(sql).all(...(ks ?? []), ...(kind ? [kind] : [])) as DbRow[]).map(mapNoteRow);
+    return (this.#db.prepare(sql).all(...(ks ?? []), ...(kind ? [kind] : [])) as DbRow[]).map(sourcedNoteFromRow);
   }
 
   replaceOracleDepIndex(runId: string, oracleId: string, entries: readonly DepIndexEntry[]): void {
@@ -1261,7 +1262,7 @@ export class SqliteStateStore implements StateStorePort {
     });
   }
 
-  upsertLedgerNote(workspaceRoot: string, note: LedgerNote): void {
+  upsertLedgerNote(workspaceRoot: string, note: LedgerNoteInput): void {
     this.runInShortTx(() => {
       const ws = canonWs(workspaceRoot);
       const s = this.#db.prepare(
@@ -1277,7 +1278,7 @@ export class SqliteStateStore implements StateStorePort {
         note.ceiling ?? null,
         note.dueAt ?? null,
         note.maxFileLoc ?? null,
-        note.upgradePlan ?? null,
+        stampLedgerNoteSource(note).upgradePlan,
         note.status,
         this.#now(),
       );

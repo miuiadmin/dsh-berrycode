@@ -32,11 +32,15 @@ import {
 import {
   computeTestClosureHashes,
   computeWorktreeDigest,
+  countLexicalTestCases,
   execHardenedGit,
+  reconcileReceiptWithLockedTests,
   runFlakyProbes,
   runNativeAnalyzers,
   listDirtyPaths,
   runOracleInPlace,
+  type ReceiptReconcileVerdict,
+  type LedgerNoteInput,
   type UpsertUnitInput,
 } from '@berrycode/engines';
 import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-post-exec.js';
@@ -502,6 +506,26 @@ async function runOracleWithVerifiers(
   return { receipt, chainFailed };
 }
 
+/** R8: lexical case count of the locked files (read here, host side) + the pure engines verdict; static oracles are not reconciled. */
+function reconcileHostOracleReceipt(
+  o: OracleRecord,
+  meta: OracleMeta,
+  receipt: OracleExecutionReceipt,
+  cfg: DshPluginConfig | undefined,
+  repoRoot: string,
+): ReceiptReconcileVerdict {
+  if (o.kind !== 'unit' && o.kind !== 'integration') return { ok: true };
+  let lexicalCount = 0;
+  for (const p of meta.lockedTestPaths) {
+    try {
+      lexicalCount += countLexicalTestCases(readFileSync(resolve(repoRoot, p), 'utf8'));
+    } catch {
+      // unreadable locked file: the closure check reports it; nothing countable here
+    }
+  }
+  return reconcileReceiptWithLockedTests({ receipt, argv: o.argv, lexicalCount, coverageEnforcement: cfg?.coverageEnforcement });
+}
+
 async function verifySingleOracle(
   o: OracleRecord,
   ec: OracleExecutionContext,
@@ -536,6 +560,19 @@ async function verifySingleOracle(
 
   if (!receipt.ok) {
     return handleFailedOracleReceipt(o, meta, input, receipt, chainFailed, ec);
+  }
+  // R8: a behavioural receipt must prove the locked tests actually ran (not-executed / partially executed under a name filter).
+  const reconciled = reconcileHostOracleReceipt(o, meta, receipt, ec.cfg, binding.workspaceRoot);
+  if (!reconciled.ok) {
+    return {
+      failCode: reconciled.code,
+      failCat: 'DETERMINISTIC_CODE_DEFECT',
+      failDetail: reconciled.reason,
+      failedOracleId: o.oracleId,
+      receipts: ec.receipts,
+      changedPaths: ec.reconciledPaths,
+      isGitRepo: ec.isGitRepo,
+    };
   }
   if (ec.baseVerifiers.length === 0 || ec.cfg?.requireRedReceipt !== undefined) {
     const redGate = checkHostRedReceiptRequirement({
@@ -1400,9 +1437,11 @@ export async function handleStep(
     if (!scopePath || !title || !summary) {
       return errRes('GUARD_BLOCKED', 'record_ruling requires scopePath, title, and summary');
     }
-    const note: LedgerNote = {
+    // R8：record_ruling 是模型可写入口——笔记来源固定为 `model`（recall 标注「model-authored, not verified」）。
+    const note: LedgerNoteInput = {
       noteId: `ruling-${randomUUID().slice(0, 8)}`,
       kind: 'ruling_precedent',
+      source: 'model',
       scopePath,
       title,
       summary,

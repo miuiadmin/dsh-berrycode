@@ -11,6 +11,7 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
   C5_POSITIVE_FSM_EVENTS,
+  DEFAULT_ALLOW_REPO_WIDE_LEASES,
   RECALL_PREWARM_MAX_BYTES,
   findDeadCodeOnlyTests,
   globMatches,
@@ -32,12 +33,18 @@ import {
   runDiffGuard,
   sanitizeUntrustedText,
   type AggregatedCoverageDecision,
+  type LedgerNoteInput,
+  type SourcedLedgerNote,
   type SqliteStateStore,
   type UpsertOracleInput,
 } from '@berrycode/engines';
 import type { DshPluginConfig, DshToolResult } from './dsh-types.js';
 import { asStr, type BerrycodeRuntimeState, type SessionRunBinding } from './service.js';
 import { classifyOracleForRedReceipt } from './v2-enforcement.js';
+
+/** R8: repo-wide leases block at lock_plan / refine_sketch unless `allowRepoWideLeases: true` (default false, core config). */
+export const repoWideLeasesAllowed = (config: DshPluginConfig | undefined): boolean =>
+  config?.allowRepoWideLeases ?? DEFAULT_ALLOW_REPO_WIDE_LEASES;
 
 const BUILD_MANIFEST_RE = /(?:^|\/)(?:package\.json|pyproject\.toml|Cargo\.toml|go\.mod|tsconfig\.json)$/i;
 
@@ -269,7 +276,7 @@ export function searchLedgerWithFallback(
   scopePath: string | undefined,
   limitBytes: number,
   workspaceRoot: string,
-): { readonly notes: readonly LedgerNote[]; readonly degraded: 'fts_unavailable_like_scan' | null } {
+): { readonly notes: readonly SourcedLedgerNote[]; readonly degraded: 'fts_unavailable_like_scan' | null } {
   try {
     return { notes: store.searchLedgerNotes(query, scopePath, limitBytes, workspaceRoot), degraded: null };
   } catch (err) {
@@ -277,7 +284,7 @@ export function searchLedgerWithFallback(
   }
   const tokens = recallWordTokens(query);
   const scope = (scopePath ?? '').replace(/\/+$/, '');
-  const notes: LedgerNote[] = [];
+  const notes: SourcedLedgerNote[] = [];
   let used = 0;
   for (const note of store.listLedgerNotes(workspaceRoot)) {
     if (scope && note.scopePath !== scope && !note.scopePath.startsWith(`${scope}/`)) continue;
@@ -292,8 +299,8 @@ export function searchLedgerWithFallback(
 }
 
 /** V2-R7: every string ledger field is untrusted (agent / repo authored) and is neutralised before it reaches the model. */
-const sanitizeLedgerNote = (note: LedgerNote): LedgerNote =>
-  Object.fromEntries(Object.entries(note).map(([k, v]) => [k, typeof v === 'string' ? sanitizeUntrustedText(v) : v])) as unknown as LedgerNote;
+const sanitizeLedgerNote = (note: SourcedLedgerNote): SourcedLedgerNote =>
+  Object.fromEntries(Object.entries(note).map(([k, v]) => [k, typeof v === 'string' ? sanitizeUntrustedText(v) : v])) as unknown as SourcedLedgerNote;
 const sanitizeRecord = (rec: Record<string, unknown>): Record<string, unknown> =>
   Object.fromEntries(Object.entries(rec).map(([k, v]) => [k, typeof v === 'string' ? sanitizeUntrustedText(v) : v]));
 
@@ -316,7 +323,7 @@ export function executeRecallAction(
     const scopePath = asStr(args.scopePath) || undefined;
     const rawMax = typeof args.maxBytes === 'number' && args.maxBytes > 0 ? Math.floor(args.maxBytes) : RECALL_CAP_BYTES;
     const limitBytes = Math.min(rawMax, RECALL_CAP_BYTES);
-    let found: { readonly notes: readonly LedgerNote[]; readonly degraded: 'fts_unavailable_like_scan' | null };
+    let found: { readonly notes: readonly SourcedLedgerNote[]; readonly degraded: 'fts_unavailable_like_scan' | null };
     try {
       found = searchLedgerWithFallback(store, query, scopePath, limitBytes, binding.workspaceRoot);
     } catch (err) {
@@ -324,8 +331,16 @@ export function executeRecallAction(
       if (err instanceof ControlPlaneTamperedError) throw err;
       return deps.errRes('GUARD_BLOCKED', `ledger search failed: ${(err as Error).message}`);
     }
+    const notes = found.notes.map(sanitizeLedgerNote);
+    // R8：每条笔记带 `source`；只要有一条是模型撰写（record_ruling / record_debt），结果顶部加一行横幅。不改排序。
+    const modelCount = notes.filter((n) => n.source === 'model').length;
+    const warning = modelCount > 0 ? `${modelCount} ledger note(s) below are model-authored, not verified` : null;
     return deps.okRes(
-      sanitizeRecord({ action, query, limitBytes, notes: found.notes.map(sanitizeLedgerNote), ...(found.degraded ? { degraded: found.degraded } : {}) }),
+      sanitizeRecord({
+        action, query, limitBytes, notes,
+        ...(warning ? { warning } : {}),
+        ...(found.degraded ? { degraded: found.degraded } : {}),
+      }),
     );
   }
   if (action === 'record_debt') {
@@ -337,9 +352,11 @@ export function executeRecallAction(
     if (!scopePath || !title || !summary || !ceiling || !upgradePlan) {
       return deps.errRes('GUARD_BLOCKED', 'record_debt requires scopePath, title, summary, ceiling, and upgradePlan');
     }
-    const note: LedgerNote = {
+    // R8：record_debt 是模型可写入口——笔记来源固定为 `model`（recall 标注「model-authored, not verified」）。
+    const note: LedgerNoteInput = {
       noteId: `debt-${randomUUID().slice(0, 8)}`,
       kind: 'debt',
+      source: 'model',
       scopePath,
       title,
       summary,

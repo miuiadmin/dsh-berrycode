@@ -879,8 +879,10 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
               wave: 1,
               title: 'Implement formatTag with broad lease',
               reqIds: ['REQ-DRAFT'],
-              // Deliberately broad lease to prove R4_LOCKED_TEST closure pin blocks all 4 infra files
-              allowedWriteGlobs: ['**'],
+              // Deliberately broad lease to prove R4_LOCKED_TEST closure pin blocks all 4 infra files (they sit outside the lease).
+              // R8: the bare repo-wide `**` now blocks at lock_plan (REPO_WIDE_WRITE_SCOPE); src/ + tests/ is what the unit writes
+              // and still keeps src/feature.mjs a prod file (excluded from the closure).
+              allowedWriteGlobs: ['src/**', 'tests/**'],
             },
           ],
           oracles: [

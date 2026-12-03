@@ -375,7 +375,7 @@ describe("workspace store, sentinel, and ledger canonicalisation", () => {
         reqs: [{ reqId: 'REQ-GW', kind: 'REQ', statement: 'Run go.work tests' }],
         units: [{
           unitId: 'u-gw', kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'gw',
-          reqIds: ['REQ-GW'], dependsOn: [], allowedWriteGlobs: ['**'],
+          reqIds: ['REQ-GW'], dependsOn: [], allowedWriteGlobs: ['ran/**'], // R8: repo-wide `**` blocks; ran/ is what this unit writes
         }],
         oracles: [
           {

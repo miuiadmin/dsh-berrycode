@@ -236,6 +236,36 @@ function submoduleAdminField(realRoot: string, headInfo: ReturnType<typeof inspe
   return names === undefined ? {} : { submoduleAdmin: names };
 }
 
+const SUBMODULE_NAME_RE = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * R8：本地配置中的 `submodule.<name>.url`（name → url，经 `git config --local` 读取，名字含 `.` / 引号的 exotic 子节不处理）。
+ * 无匹配 = 空集；git 失败 = undefined（失败关闭：派发后不恢复、不清理，留给人工）。
+ */
+async function readSubmoduleUrls(repoRoot: string): Promise<ReadonlyMap<string, string> | undefined> {
+  const r = await execHardenedGit(repoRoot, ['config', '--local', '--null', '--get-regexp', '^submodule\\..*\\.url$']);
+  if (r.exitCode !== 0 && r.exitCode !== 1) return undefined;
+  const urls = new Map<string, string>();
+  for (const entry of r.stdout.split('\0')) {
+    const nl = entry.indexOf('\n');
+    if (nl <= 0) continue;
+    const key = entry.slice(0, nl);
+    const m = /^submodule\.([A-Za-z0-9_-]+)\.url$/.exec(key);
+    if (m) urls.set(m[1]!, entry.slice(nl + 1));
+  }
+  return urls;
+}
+
+/** R8：mirror 的 `submoduleUrls` 字段（不可读时不带键）。 */
+async function submoduleUrlsField(realRoot: string): Promise<Pick<SnapshotMirror, 'submoduleUrls'>> {
+  const urls = await readSubmoduleUrls(realRoot);
+  return urls === undefined ? {} : { submoduleUrls: urls };
+}
+
+/** R7/R8 共用闸门：`.gitmodules` 类路径确在越权集，且没有一条回滚失败 / 被冲突现场保留。 */
+const submoduleConfigRolledBack = (unauthorized: ReadonlySet<string>, rb: RollbackResult): boolean =>
+  [...unauthorized].some((rel) => isSubmoduleConfig(rel)) && [...rb.failed, ...rb.preserved].every((rel) => !isSubmoduleConfig(rel));
+
 /** 只报不修的 TAMPERED 结果（mirror 不可得 / 仓处于冲突现场）。 */
 const tamperedOnly = (detail: string): PostDispatchReconcileResult => ({
   ok: false,
@@ -446,6 +476,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
         ...(headInfo.ok && headInfo.headOid ? { headOid: headInfo.headOid } : {}),
         worktreeAdmin: fingerprintWorktreeAdmin(headInfo.ok ? headInfo.commonDir : path.join(realRoot, '.git')),
         ...submoduleAdminField(realRoot, headInfo),
+        ...(await submoduleUrlsField(realRoot)),
       },
       MAX_STORED_MIRRORS,
     );
@@ -857,7 +888,9 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     const preserved = rb.preserved.length > 0 ? [`conflict-state preserved (fail-closed): ${rb.preserved.join(', ')}`] : [];
     const pruned = this.#pruneNewSubmoduleAdmin(realRoot, mirror, unauthorized, rb);
     const prunedNote = pruned.length > 0 ? [`submodule administration removed: ${pruned.join(', ')}`] : [];
-    return tampered(rb.rolledBack, [...details, ...failed, ...preserved, ...prunedNote]);
+    const urls = await this.#restoreSubmoduleUrls(realRoot, mirror, unauthorized, rb);
+    const urlsNote = urls.length > 0 ? [`submodule config rolled back: ${urls.join(', ')}`] : [];
+    return tampered(rb.rolledBack, [...details, ...failed, ...preserved, ...prunedNote, ...urlsNote]);
   }
 
   /**
@@ -870,9 +903,7 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
     unauthorized: ReadonlySet<string>,
     rb: RollbackResult,
   ): string[] {
-    const subCfgTouched = [...unauthorized].some((rel) => isSubmoduleConfig(rel));
-    const subCfgIntact = [...rb.failed, ...rb.preserved].every((rel) => !isSubmoduleConfig(rel));
-    if (!subCfgTouched || !subCfgIntact || mirror.submoduleAdmin === undefined) return [];
+    if (!submoduleConfigRolledBack(unauthorized, rb) || mirror.submoduleAdmin === undefined) return [];
     const now = inspectGitHead(realRoot);
     const commonDir = now.ok ? now.commonDir : path.join(realRoot, '.git');
     const current = listSubmoduleAdmin(commonDir);
@@ -889,6 +920,28 @@ export class GitWorkspaceEngine implements WorkspaceGitPort {
       }
     }
     return pruned;
+  }
+
+  /**
+   * R8：同一闸门（`.gitmodules` 类路径确在越权集且已成功回滚）下，把本地配置的 `submodule.<name>.url` 还原到派发前——
+   * 派发前不存在的键 `--unset-all`，被改写的键 `--replace-all` 回原值；派发前已存在且未被改动的模块不写。
+   */
+  async #restoreSubmoduleUrls(realRoot: string, mirror: SnapshotMirror, unauthorized: ReadonlySet<string>, rb: RollbackResult): Promise<string[]> {
+    if (!submoduleConfigRolledBack(unauthorized, rb) || mirror.submoduleUrls === undefined) return [];
+    const current = await readSubmoduleUrls(realRoot);
+    if (current === undefined) return [];
+    const done: string[] = [];
+    for (const name of current.keys()) {
+      if (mirror.submoduleUrls.has(name)) continue;
+      const r = await execHardenedGit(realRoot, ['config', '--local', '--unset-all', `submodule.${name}.url`]);
+      if (r.exitCode === 0) done.push(`submodule.${name}.url removed`);
+    }
+    for (const [name, url] of mirror.submoduleUrls) {
+      if (current.get(name) === url) continue;
+      const r = await execHardenedGit(realRoot, ['config', '--local', '--replace-all', `submodule.${name}.url`, url]);
+      if (r.exitCode === 0) done.push(`submodule.${name}.url restored`);
+    }
+    return done;
   }
 
   /** 与派发前 HEAD 树有差异的已跟踪路径（工作区 + 暂存区）；git 失败返回空集（dirty 集合仍作候选）。 */

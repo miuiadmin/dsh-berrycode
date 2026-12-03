@@ -1,6 +1,6 @@
 {
   "name": "dsh-berrycode-mutator",
-  "version": "2.0.15",
+  "version": "2.0.16",
   "private": true,
   "license": "MIT",
   "type": "module",

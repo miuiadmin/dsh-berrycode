@@ -6,7 +6,6 @@ import { performance } from 'node:perf_hooks';
 import {
   verifyEventHashChain,
   type EventChainCheck,
-  type LedgerNote,
   type OracleRecord,
   type RequirementRecord,
   type RunRecord,
@@ -14,6 +13,7 @@ import {
 } from '@berrycode/core';
 import { redactSensitiveText } from './forensics.js';
 import type { SqliteStateStore, StoredEventRecord } from './sqlite-store.js';
+import type { SourcedLedgerNote } from './sqlite-store-note.js';
 
 export interface FlightExportOptions {
   readonly store: SqliteStateStore;
@@ -55,7 +55,7 @@ interface RunSnapshotData {
   readonly units: readonly WorkUnitRecord[];
   readonly oracles: readonly OracleRecord[];
   readonly events: readonly StoredEventRecord[];
-  readonly ledgerNotes: readonly LedgerNote[];
+  readonly ledgerNotes: readonly SourcedLedgerNote[];
 }
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -193,7 +193,10 @@ function renderMarkdownDocs(
       ? ledgerNotes
           .map(
             (n) =>
-              `- **${cleanInline(n.title)}**（\`${n.kind}\`，范围 \`${cleanInline(n.scopePath)}\`）：${cleanInline(n.summary)}`,
+              // R8：模型经 record_ruling / record_debt 写入的笔记标注来源，不作为已核实的运行决策呈现。
+              `- **${cleanInline(n.title)}**（\`${n.kind}\`，范围 \`${cleanInline(n.scopePath)}\`${
+                n.source === 'model' ? '；模型撰写，未经核实（model-authored, not verified）' : ''
+              }）：${cleanInline(n.summary)}`,
           )
           .join('\n')
       : '- 本次运行未在台账中记录被否决的备选方案，沿既定计划完成执行与验证。';

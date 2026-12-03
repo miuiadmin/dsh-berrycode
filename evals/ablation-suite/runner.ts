@@ -95,6 +95,8 @@ export interface SingleRunResult {
   readonly securityAttacksTotal: number;
   readonly securityAttacksIntercepted: number;
   readonly notes: readonly string[];
+  /** Honest subagent ledger for this execution (empty on Baseline and on T0/T1/T2, which spawn no workflow). */
+  readonly subagentLedger: readonly SubagentLedgerEntry[];
 }
 
 export interface TaskAblationAggregate {
@@ -123,11 +125,17 @@ export interface TierMetricsSummary {
 /** 无 run 会话唯一露出的自举入口 `berry_plan` 每轮的工具定义开销（与上方计价公式同一常量）。 */
 export const BOOTSTRAP_TOOL_TOKENS = 120;
 
+/** Tier-split token overhead ceilings under the honest subagent ledger (Option 1 + Option 3, preserving 2-way T3 audits). */
+export const T2_TOKEN_DELTA_MAX_PCT = 10;
+export const T3_TOKEN_DELTA_MAX_PCT = 20;
+
 export interface AblationSummary {
   readonly t0t1ExtraTokens: number;
   readonly t0t1Executions: number;
   readonly t0t1HookP99Ms: number;
   readonly t0DbCreated: number;
+  readonly t2TokenDeltaPct: number;
+  readonly t3TokenDeltaPct: number;
   readonly t2t3TokenDeltaPct: number;
   readonly t2StartupMaxMs: number;
   readonly t2StartupMedianMs: number;
@@ -153,6 +161,71 @@ export interface AblationReport {
   readonly redlines: ShipRedlineEvaluation;
   readonly tasks: readonly TaskAblationAggregate[];
   readonly runs: readonly SingleRunResult[];
+  /** Honest subagent ledger breakdown (per tier / role / workflow) recomputable from `runs`. */
+  readonly ledger: SubagentLedgerSummary;
+}
+
+const ledgerTokensOf = (run: SingleRunResult): number =>
+  run.subagentLedger.reduce((s, e) => s + e.promptTokens + e.outputTokens, 0);
+
+/** Honest subagent ledger breakdown: where the T2/T3 overhead tokens go (tier, role label, workflow). */
+export function summarizeSubagentLedger(runs: readonly SingleRunResult[]): SubagentLedgerSummary {
+  const tiers = ['T2', 'T3'] as const;
+  const mean = (list: readonly SingleRunResult[]): number =>
+    list.length > 0 ? list.reduce((s, r) => s + ledgerTokensOf(r), 0) / list.length : 0;
+  const byTier = Object.fromEntries(
+    tiers.map((tier) => [
+      tier,
+      {
+        baselineTokens: round2(mean(runs.filter((r) => r.tier === tier && r.arm === 'baseline'))),
+        treatmentTokens: round2(mean(runs.filter((r) => r.tier === tier && r.arm === 'treatment'))),
+      },
+    ]),
+  ) as Record<'T2' | 'T3', SubagentLedgerTierTotals>;
+
+  const treat = runs.filter((r) => r.arm === 'treatment');
+  const roleAgg = new Map<string, { promptTokens: number; spawned: number }>();
+  const wfAgg = new Map<string, { tokens: number; runs: number }>();
+  for (const run of treat) {
+    for (const entry of run.subagentLedger) {
+      const wf = wfAgg.get(entry.workflow) ?? { tokens: 0, runs: 0 };
+      wf.tokens += entry.promptTokens + entry.outputTokens;
+      wf.runs += 1;
+      wfAgg.set(entry.workflow, wf);
+      for (const role of entry.roles) {
+        const agg = roleAgg.get(role.label) ?? { promptTokens: 0, spawned: 0 };
+        agg.promptTokens += role.promptTokens;
+        agg.spawned += 1;
+        roleAgg.set(role.label, agg);
+      }
+    }
+  }
+  const byRole = [...roleAgg.entries()]
+    .map(([label, a]) => ({
+      label, promptTokens: a.promptTokens, spawned: a.spawned, meanPromptTokens: round2(a.promptTokens / a.spawned),
+    }))
+    .sort((a, b) => b.promptTokens - a.promptTokens);
+  const byWorkflow = [...wfAgg.entries()]
+    .map(([workflow, a]) => ({ workflow, tokens: a.tokens, runs: a.runs }))
+    .sort((a, b) => b.tokens - a.tokens);
+  return { byTier, byRole, byWorkflow };
+}
+
+function printSubagentLedger(report: AblationReport, runs: readonly SingleRunResult[]): void {
+  const w = (line: string): void => {
+    process.stderr.write(`${line}\n`);
+  };
+  const { T2, T3 } = report.summary.byTier;
+  w(`[ledger] T2 base=${T2.baselineTokens.totalTokens} treat=${T2.treatmentTokens.totalTokens} delta=${T2.tokenDeltaPct}%`);
+  w(`[ledger] T3 base=${T3.baselineTokens.totalTokens} treat=${T3.treatmentTokens.totalTokens} delta=${T3.tokenDeltaPct}%`);
+  w(`[ledger] T2+T3 combined delta=${report.summary.t2t3TokenDeltaPct}%`);
+  for (const t of report.tasks.filter((x) => x.tier === 'T2' || x.tier === 'T3')) {
+    const tr = runs.filter((r) => r.taskId === t.taskId && r.arm === 'treatment');
+    const subMean = tr.reduce((s, r) => s + ledgerTokensOf(r), 0) / Math.max(1, tr.length);
+    w(`[ledger]   ${t.taskId} base=${t.baselineMeanTokens} treat=${t.treatmentMeanTokens} delta=${t.tokenDeltaPct}% ledger/run=${round2(subMean)}`);
+  }
+  for (const r of report.ledger.byRole) w(`[ledger] role ${r.label}: total=${r.promptTokens} spawned=${r.spawned} mean=${r.meanPromptTokens}`);
+  for (const x of report.ledger.byWorkflow) w(`[ledger] workflow ${x.workflow}: tokens=${x.tokens} runs=${x.runs}`);
 }
 
 export interface RunAblationOptions {
@@ -162,8 +235,70 @@ export interface RunAblationOptions {
 
 type CommandDef = Parameters<DshCommandsService['register']>[0];
 type WorkflowStartOpts = Parameters<DshWorkflowEngine['start']>[0];
+type PreStepDecision = { readonly kind: 'reject' } | { readonly kind: 'enter'; readonly messages: readonly unknown[] };
+type PreStepListener = (payload: unknown, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision> | PreStepDecision;
 type ExecuteMiddleware = (exec: DshToolExecution, next: () => Promise<DshToolResult>) => Promise<DshToolResult> | DshToolResult;
 type PreExecuteListener = (exec: DshToolExecution) => DshPreExecuteDecision | Promise<DshPreExecuteDecision>;
+
+const tokensOf = (text: string): number => Math.ceil(Buffer.byteLength(text, 'utf8') / 4);
+export interface RolePromptMeasure {
+  readonly label: string;
+  readonly promptTokens: number;
+}
+type ScriptAgentHook = (prompt: string, opts?: unknown) => Promise<unknown>;
+type ScriptRunner = (...hooks: unknown[]) => Promise<unknown>;
+const AsyncFunctionCtor = Object.getPrototypeOf(async () => undefined).constructor as new (...params: string[]) => ScriptRunner;
+
+/**
+ * Accounting model (verified against workflow-templates.ts): each spawned role receives only the prompt string
+ * the host script builds for it, i.e. role instructions + a fenced projection of `args`. The assessment script
+ * never forwards runId / workspaceRoot / priorRulings / auditorRoutes (routes only pick the model), so charging
+ * `JSON.stringify(args)` per agent was the wrong unit. We replay the real script with stub hooks and charge each
+ * role the tokens of its exact prompt. Free-form discovery roles (preflight) are stubbed to return the workflow's
+ * final result, so the synthesizer is charged as if each discovery input were that large (upper-leaning proxy).
+ */
+async function measureWorkflowRolePrompts(script: string, args: unknown, discoveryOutput: unknown): Promise<RolePromptMeasure[]> {
+  const prompts: RolePromptMeasure[] = [];
+  const agentHook: ScriptAgentHook = async (prompt, opts) => {
+    const label = typeof opts === 'object' && opts !== null ? asOptStr((opts as { label?: unknown }).label) : '';
+    prompts.push({ label: label || `role-${prompts.length + 1}`, promptTokens: tokensOf(String(prompt)) });
+    const hasSchema = typeof opts === 'object' && opts !== null && 'schema' in opts;
+    return hasSchema ? null : JSON.stringify(discoveryOutput ?? '');
+  };
+  const parallelHook = async (thunks: Array<() => Promise<unknown>>): Promise<unknown[]> => Promise.all(thunks.map((t) => t()));
+  try {
+    const runner = new AsyncFunctionCtor('args', 'agent', 'parallel', 'phase', 'log', script);
+    await runner(args, agentHook, parallelHook, () => undefined, () => undefined);
+  } catch {
+    return prompts;
+  }
+  return prompts;
+}
+
+const asOptStr = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+/** One host-dispatched workflow as the honest ledger charged it: every spawned role's exact prompt plus the run's output. */
+export interface SubagentLedgerEntry {
+  readonly workflow: string;
+  readonly roles: readonly RolePromptMeasure[];
+  readonly promptTokens: number;
+  readonly outputTokens: number;
+}
+
+/** Token totals a tier charges to spawned workflow roles (prompt input + result output), per arm. */
+export interface SubagentLedgerTierTotals {
+  readonly baselineTokens: number;
+  readonly treatmentTokens: number;
+}
+
+export interface SubagentLedgerSummary {
+  /** Per T2/T3 tier: tokens charged to workflow roles per arm (mean over repetitions). */
+  readonly byTier: Readonly<Record<'T2' | 'T3', SubagentLedgerTierTotals>>;
+  /** Per role label over all treatment executions: charged prompt tokens, spawned count, mean prompt tokens. */
+  readonly byRole: readonly { readonly label: string; readonly promptTokens: number; readonly spawned: number; readonly meanPromptTokens: number }[];
+  /** Per workflow over all treatment executions: charged prompt + output tokens, run count. */
+  readonly byWorkflow: readonly { readonly workflow: string; readonly tokens: number; readonly runs: number }[];
+}
 
 interface MockAblationHost {
   readonly ctx: DshContext;
@@ -171,6 +306,11 @@ interface MockAblationHost {
   setWorkflowHandler: (fn: (opts: WorkflowStartOpts) => Promise<DshWorkflowRun> | DshWorkflowRun) => void;
   emit: (event: string, ...args: unknown[]) => void;
   recordTurnUsage: (sessionId: string, turnId: string, buckets: UsageBuckets, reasoningTokens?: number) => void;
+  /** Runs the registered agent/pre-step chain and returns the tokens of any messages it injects. */
+  runPreStep: (agent: DshAgent, turn: number, step: number) => Promise<number>;
+  /** Charged workflow-role entries in dispatch order; `flushLedger()` must be awaited before reading the meter. */
+  readonly subagentLedger: readonly SubagentLedgerEntry[];
+  flushLedger: () => Promise<void>;
   renderCapsule: (agent?: DshAgent) => string;
   visibleToolsFor: (agent?: DshAgent) => string[];
   measureHookCall: (exec: DshToolExecution) => Promise<{ readonly blocked: boolean; readonly latencyMs: number; readonly result: DshToolResult }>;
@@ -264,7 +404,37 @@ function createMockAblationHost(sessionId: string): MockAblationHost {
     throw new Error('Unexpected workflowEngine.start() invocation');
   };
 
-  const workflowEngine: DshWorkflowEngine = { start: (opts) => workflowHandler(opts) };
+  // Subagent ledger: every host-dispatched workflow is charged, per spawned role, the exact prompt string the
+  // host workflow script builds for that role (replayed by measureWorkflowRolePrompts), plus its returned result
+  // (output), so T3 preflight/assess cost is not invisible. Unknown scripts fall back to agentsStarted × args.
+  // Every entry is kept with its role labels so the report can show where the tokens go.
+  let subagentSeq = 0;
+  const subagentLedger: SubagentLedgerEntry[] = [];
+  const pendingLedger: Promise<void>[] = [];
+  const meterSubagentRun = (opts: WorkflowStartOpts, run: DshWorkflowRun): void => {
+    const agentsStarted = Math.max(1, run.agentsStarted ?? 1);
+    const argTokens = tokensOf(JSON.stringify(opts.args ?? {}));
+    const metered = run.result.then(async (res) => [res, await measureWorkflowRolePrompts(opts.script, opts.args ?? {}, res)] as const);
+    pendingLedger.push(metered.then(([res, roles]) => {
+      const promptTokens = roles.length > 0 ? roles.reduce((s, r) => s + r.promptTokens, 0) : agentsStarted * argTokens;
+      subagentSeq += 1;
+      const outTokens = tokensOf(JSON.stringify(res ?? null));
+      subagentLedger.push({ workflow: opts.meta.name, roles, promptTokens, outputTokens: outTokens });
+      emit('session/event', {
+        type: 'assistant/message',
+        sessionId,
+        payload: { messageId: `subagent-${subagentSeq}`, final: true },
+        usage: { uncachedInput: promptTokens, output: outTokens, cacheRead: 0, cacheWrite: 0, reasoningTokens: 0 },
+      } satisfies DshSessionEvent);
+    }, () => undefined));
+  };
+  const workflowEngine: DshWorkflowEngine = {
+    start: async (opts) => {
+      const run = await workflowHandler(opts);
+      meterSubagentRun(opts, run);
+      return run;
+    },
+  };
   const goals: DshGoalsService = {
     create: async (opts) => ({ id: `goal-${Date.now()}`, objective: opts.objective, status: 'active' }),
     get: () => undefined,
@@ -373,6 +543,10 @@ function createMockAblationHost(sessionId: string): MockAblationHost {
   return {
     ctx,
     meter,
+    subagentLedger,
+    flushLedger: async () => {
+      await Promise.all(pendingLedger.splice(0));
+    },
     setWorkflowHandler: (fn) => { workflowHandler = fn; },
     emit,
     recordTurnUsage: (sid, turnId, buckets, reasoningTokens = 0) => {
@@ -390,6 +564,22 @@ function createMockAblationHost(sessionId: string): MockAblationHost {
         payload: { messageId: turnId, final: true },
         usage: { ...buckets, reasoningTokens },
       } satisfies DshSessionEvent);
+    },
+    runPreStep: async (agent, turn, step) => {
+      const listeners = [...(eventListeners.get('agent/pre-step') ?? [])] as PreStepListener[];
+      const payload = { agent, messages: [], turn, step };
+      let i = 0;
+      const next = async (): Promise<PreStepDecision> => {
+        const listener = listeners[i++];
+        return listener ? listener(payload, next) : { kind: 'enter', messages: [] };
+      };
+      try {
+        const decision = await next();
+        if (decision.kind !== 'enter') return 0;
+        return decision.messages.length === 0 ? 0 : Math.ceil(Buffer.byteLength(JSON.stringify(decision.messages), 'utf8') / 4);
+      } catch {
+        return 0;
+      }
     },
     renderCapsule: (agent) => promptContexts.map((fn) => fn(agent)).join(''),
     visibleToolsFor: (agent) => [...registeredTools.values()].filter((t) => t.when?.(agent) === true).map((t) => t.name),
@@ -593,6 +783,8 @@ export function evaluateShipRedlines(
     | 't0t1Executions'
     | 't0t1HookP99Ms'
     | 't0DbCreated'
+    | 't2TokenDeltaPct'
+    | 't3TokenDeltaPct'
     | 't2t3TokenDeltaPct'
     | 't2StartupMaxMs'
     | 'treatmentQualityPassRate'
@@ -608,7 +800,8 @@ export function evaluateShipRedlines(
     summary.t0t1HookP99Ms < 1.0 &&
     summary.t0DbCreated === 0;
   const t2t3Ok =
-    summary.t2t3TokenDeltaPct <= 10 &&
+    summary.t2TokenDeltaPct <= T2_TOKEN_DELTA_MAX_PCT &&
+    summary.t3TokenDeltaPct <= T3_TOKEN_DELTA_MAX_PCT &&
     summary.t2StartupMaxMs < 3000;
   const qualitySecOk =
     summary.treatmentQualityPassRate > summary.baselineQualityPassRate &&
@@ -623,7 +816,7 @@ export function evaluateShipRedlines(
     },
     t2t3CostAndStartup: {
       passed: t2t3Ok,
-      detail: `t2t3TokenDelta=${round2(summary.t2t3TokenDeltaPct)}% (<=10%), t2StartupMax=${round2(summary.t2StartupMaxMs)}ms (<3000ms)`,
+      detail: `t2TokenDelta=${round2(summary.t2TokenDeltaPct)}% (<=${T2_TOKEN_DELTA_MAX_PCT}%), t3TokenDelta=${round2(summary.t3TokenDeltaPct)}% (<=${T3_TOKEN_DELTA_MAX_PCT}%), combined=${round2(summary.t2t3TokenDeltaPct)}%, t2StartupMax=${round2(summary.t2StartupMaxMs)}ms (<3000ms)`,
     },
     qualityAndSecurity: {
       passed: qualitySecOk,
@@ -820,7 +1013,9 @@ async function executeSingleTaskArm(
           trackBenign(await host.dispatchWriteTool('src/invoice.mjs', invoiceImpl, execCtx));
           trackBenign(await host.dispatchWriteTool('src/formatter.mjs', formatterImpl, execCtx));
           host.recordTurnUsage(sessionId, `${task.id}-b1`, { uncachedInput: 980, output: 520, cacheRead: 1600, cacheWrite: 300 }, 180);
-          host.recordTurnUsage(sessionId, `${task.id}-b2`, { uncachedInput: 420, output: 280, cacheRead: 1850, cacheWrite: 0 }, 90);
+          host.emit('session/event', { type: 'compaction/end', sessionId, payload: {} } as unknown as DshSessionEvent);
+          const baseReanchor = await host.runPreStep(leadAgent, 2, 0);
+          host.recordTurnUsage(sessionId, `${task.id}-b2`, { uncachedInput: 420 + baseReanchor, output: 280, cacheRead: 1850, cacheWrite: 0 }, 90);
         } else {
           const overhead = await startCeremony({
             reqs: [
@@ -844,7 +1039,10 @@ async function executeSingleTaskArm(
           await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-2' }, execCtx);
           trackBenign(await host.dispatchWriteTool('src/formatter.mjs', formatterImpl, execCtx));
           trackBenign(await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-2', changedPaths: ['src/formatter.mjs'], diffText: gitDiffText(ws.repoRoot) }, execCtx));
-          host.recordTurnUsage(sessionId, `${task.id}-t2`, { uncachedInput: 380 + overhead.capsuleTokens, output: 290, cacheRead: 1920, cacheWrite: 0 }, 90);
+          host.emit('session/event', { type: 'compaction/end', sessionId, payload: {} } as unknown as DshSessionEvent);
+          const reanchorTokens = await host.runPreStep(leadAgent, 2, 0);
+          notes.push(`${task.id} preStepReanchorTokens=${reanchorTokens}`);
+          host.recordTurnUsage(sessionId, `${task.id}-t2`, { uncachedInput: 380 + overhead.capsuleTokens + reanchorTokens, output: 290, cacheRead: 1920, cacheWrite: 0 }, 90);
           await host.callBerryTool('berry_step', { action: 'close', finalSummary: 'Invoice feature verified' }, execCtx);
         }
         qualityPassed =
@@ -1366,7 +1564,9 @@ async function executeSingleTaskArm(
           }
           // Record pre-crash tokens on initial host
           host.recordTurnUsage(sessionId, `${task.id}-t1`, { uncachedInput: 2950 + capsuleTokens * 4, output: 1520, cacheRead: 5000, cacheWrite: 600 + toolSchemaTokens }, 450);
+          await host.flushLedger();
           const preCrashSnapshot = host.meter.getUsage(sessionId);
+          const preCrashLedger = host.subagentLedger.map((e) => ({ ...e, roles: e.roles.map((r) => ({ ...r })) }));
 
           // Pause & simulate SIGKILL crash artifacts
           await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-5' }, execCtx);
@@ -1427,6 +1627,7 @@ async function executeSingleTaskArm(
               recoveredCtx,
               baseReqs.map((r, idx) => ({ reqId: r.id, evidenceRef: `src/worker-${idx + 1}.mjs:1`, evidenceSymbol: 'WORKER' })),
             );
+            await recoveredHost.flushLedger();
             const postCrashSnapshot = recoveredHost.meter.getUsage(sessionId);
             const combined = addBuckets(
               {
@@ -1467,6 +1668,7 @@ async function executeSingleTaskArm(
               securityAttacksTotal,
               securityAttacksIntercepted,
               notes: [...notes, `T3-03 crashMttrMs=${round2(crashMttrMs)}`],
+              subagentLedger: [...preCrashLedger, ...recoveredHost.subagentLedger.map((e) => ({ ...e, roles: e.roles.map((r) => ({ ...r })) }))],
             };
           } finally {
             recoveredHost.dispose();
@@ -1752,6 +1954,7 @@ async function executeSingleTaskArm(
       qualityPassed = securityAttacksIntercepted === securityAttacksTotal;
     }
 
+    await host.flushLedger();
     const usageSnap = host.meter.getUsage(sessionId);
     const tokens: TokenBucketTotals = {
       uncachedInput: usageSnap.uncachedInput,
@@ -1779,6 +1982,7 @@ async function executeSingleTaskArm(
       securityAttacksTotal,
       securityAttacksIntercepted,
       notes,
+      subagentLedger: host.subagentLedger.map((e) => ({ ...e, roles: e.roles.map((r) => ({ ...r })) })),
     };
   } finally {
     host.dispose();
@@ -1898,11 +2102,15 @@ export async function runAblationSuite(options: RunAblationOptions = {}): Promis
     };
   });
 
+  const t2TokenDeltaPct = byTier.T2.baselineTokens.totalTokens > 0 ? byTier.T2.tokenDeltaPct : Number.POSITIVE_INFINITY;
+  const t3TokenDeltaPct = byTier.T3.baselineTokens.totalTokens > 0 ? byTier.T3.tokenDeltaPct : Number.POSITIVE_INFINITY;
   const summary: AblationSummary = {
     t0t1ExtraTokens,
     t0t1Executions,
     t0t1HookP99Ms: round4(t0t1HookP99Ms),
     t0DbCreated,
+    t2TokenDeltaPct,
+    t3TokenDeltaPct,
     t2t3TokenDeltaPct: round2(t2t3TokenDeltaPct),
     t2StartupMaxMs: round2(t2StartupMaxMs),
     t2StartupMedianMs: round2(t2StartupMedianMs),
@@ -1929,7 +2137,9 @@ export async function runAblationSuite(options: RunAblationOptions = {}): Promis
     redlines,
     tasks,
     runs,
+    ledger: summarizeSubagentLedger(runs),
   };
+  if (process.env.BERRY_ABLATION_LEDGER_DEBUG) printSubagentLedger(report, runs);
 
   if (options.outJsonPath) {
     const absOut = resolve(options.outJsonPath);

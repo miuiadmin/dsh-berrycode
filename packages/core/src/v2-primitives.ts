@@ -111,8 +111,11 @@ export function isBenignNonRecursiveHomeList(scriptOrCmd: string): boolean {
 const GLOB_CHARS_RE = /[*?{]/;
 /** Path-shaped argv token carrying shell syntax: it is not a file path, so path coverage cannot be checked lexically. */
 const SHELL_SYNTAX_RE = /\$\(|`|[;|&<>]/;
-/** `--root <dir>` / `--rootdir=x` / `--dir d`: the runner resolves test paths against another tree than the locked one. */
-const REROOT_FLAG_RE = /^--(?:root|rootdir|dir)(?:=|$)/i;
+/**
+ * `--root <dir>` / `--rootdir=x` / `--dir d` / `--basetemp d` (R8, pytest): the runner resolves test paths — or its test base
+ * directory, which drags rootdir inference along — against another tree than the locked one. Refused outright, value irrelevant.
+ */
+const REROOT_FLAG_RE = /^--(?:root|rootdir|dir|basetemp)(?:=|$)/i;
 /**
  * `--config <file>` / `--config=<file>` / `-c <file>`: a runner config whose `root` / `include` can re-root the run and
  * which is not hash-locked unless it is itself in lockedTestPaths.
