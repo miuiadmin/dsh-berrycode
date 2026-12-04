@@ -120,12 +120,20 @@ const [codebase, decomposed, triaged] = await parallel([
   ),
   () => agent(
     'STRICT READ-ONLY ambiguity-triager. ' + roPrefix +
-    'Separate codebase-derivable defaults from blocking product decisions. ' +
-    'Capture the conditions under which an answer opens a new decision; do not ask the user. Objective: ' + obj,
+    'Resolve repo facts; list blocking decisions and prerequisite choices. Do not ask users. Objective: ' + obj,
     { label: 'ambiguity-triager', phase: 'preflight-discovery' },
   ),
 ]);
 phase('preflight-synthesis');
+// Share byte-identical reports across roles; distinct reports retain the same individual byte budgets.
+const byReport = new Map();
+for (const [role, value] of [['codebase', codebase], ['decomposed', decomposed], ['triaged', triaged]]) {
+  const report = clean(typeof value === 'string' ? value : JSON.stringify(value ?? ''));
+  const roles = byReport.get(report) ?? [];
+  roles.push('[' + role + ']');
+  byReport.set(report, roles);
+}
+const discovery = [...byReport].map(([report, roles]) => roles.join(' ') + '\\n' + clip(report)).join('\\n');
 const schema = {
   type: 'object',
   additionalProperties: false,
@@ -197,13 +205,9 @@ const schema = {
 };
 const result = await agent(
   'STRICT READ-ONLY preflight-synthesizer. ${READ_ONLY_RULES}' +
-  'Do not inspect files again: synthesize from the 3 discovery inputs below and return via structured_output. ' +
-  'Return a deduplicated graph of all blocking decisions, never an arbitrary subset. ' +
-  'Use short alphanumeric question and option IDs. Give each option a consequence and identify the recommendation by ID. ' +
-  'A dependent question must cite the earlier questionId and optionId that makes it necessary. ' +
-  'Independent questions have no dependsOn. Emit [] only when no decision requires human input.\\n' +
-  // Plain joined text, not JSON: no quote escaping, so the 3 x 768 B budget is spent on content, not on escaped quotes.
-  fence('discovery', ['[codebase]', clip(codebase), '[decomposed]', clip(decomposed), '[triaged]', clip(triaged)].join('\\n')),
+  'Use only the reports below; return via structured_output. List all blockers, deduplicated; [] if none. ' +
+  'Give short IDs, consequences and a recommended option. Set dependsOn to the triggering parent choice only.\\n' +
+  fence('discovery', discovery),
   { label: 'preflight-synthesizer', phase: 'preflight-synthesis', schema },
 );
 return result;

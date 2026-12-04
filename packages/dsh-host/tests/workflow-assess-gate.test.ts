@@ -197,6 +197,28 @@ afterEach(() => {
 });
 
 describe('workflow templates', () => {
+  it('deduplicates identical preflight reports but retains distinct reports with a shared clipped prefix', async () => {
+    const shared = 'COMMON_REPORT_' + 'x'.repeat(800);
+    const distinct = shared + 'distinct-suffix';
+    const inputs = new Map<string, string>([
+      ['codebase-mapper', shared], ['requirement-decomposer', shared], ['ambiguity-triager', distinct],
+    ]);
+    const prompts = new Map<string, string>();
+    const run = new Function('args', 'phase', 'parallel', 'agent', 'return (async () => {\n' + PREFLIGHT_WORKFLOW_SCRIPT + '\n})();');
+    await run(
+      { workspaceRoot: '/fixture', objective: 'Confirm readiness' }, () => {},
+      (jobs: Array<() => Promise<unknown>>) => Promise.all(jobs.map((job) => job())),
+      async (prompt: string, opts: { label: string }) => {
+        prompts.set(opts.label, prompt);
+        return inputs.get(opts.label);
+      },
+    );
+    const synthesis = prompts.get('preflight-synthesizer')!;
+    expect(synthesis).toContain('[codebase] [decomposed]\nCOMMON_REPORT_');
+    expect(synthesis).toContain('[triaged]\nCOMMON_REPORT_');
+    expect(synthesis.match(/COMMON_REPORT_/g)).toHaveLength(2);
+    expect(synthesis).not.toContain('distinct-suffix');
+  });
   it('defines syntactically valid host-authoritative preflight & assessment scripts with exact schemas', () => {
     expect(PREFLIGHT_WORKFLOW_META.name).toBe('ultracode-preflight-discovery');
     expect(ASSESSMENT_WORKFLOW_META.name).toBe('ultracode-progress-assessment');
