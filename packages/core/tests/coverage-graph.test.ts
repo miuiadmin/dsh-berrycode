@@ -1149,11 +1149,11 @@ describe('sha256Hex, computeEventHash, verifyEventHashChain & computeGapSignatur
       prev = eventHash;
     }
 
-    // Empty chain
-    expect(verifyEventHashChain([])).toEqual({ ok: true, headHash: GENESIS_HASH });
+    // R15: an empty chain has nothing to recompute, so it is UNVERIFIED — never "valid" (it used to report GENESIS as ok).
+    expect(verifyEventHashChain([])).toEqual({ ok: false, status: 'unverified', count: 0 });
 
-    // Valid multi-event chain
-    expect(verifyEventHashChain(chain)).toEqual({ ok: true, headHash: prev });
+    // Valid multi-event chain (R15 adds the `status` discriminator; the head contract is unchanged)
+    expect(verifyEventHashChain(chain)).toMatchObject({ ok: true, status: 'valid', headHash: prev });
 
     // Tamper middle event payload
     const tamperedMiddle: EventHashEntry[] = [

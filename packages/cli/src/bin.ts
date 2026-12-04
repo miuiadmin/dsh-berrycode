@@ -283,19 +283,48 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
   return { exitCode: passed ? 0 : 1, stdout: `${lines.join('\n')}\n`, stderr: '' };
 }
 
+/**
+ * R15: `sentinel=` 只描述句柄的开启期核验状态。取证（forensic）只读打开有意跳过核验，绝不能打印成 OK/PINNED@open：
+ * `FORENSIC_UNVERIFIED` = 跳过了核验且没看见异常；`FORENSIC_TAMPERED` = 跳过了核验但观察到了离线篡改特征。
+ */
+function sentinelLabelOf(store: SqliteCtx['store'], engines: SqliteCtx['engines']): string {
+  if (store.openIntegrity !== 'skipped-forensic') {
+    return store.snapshotPinned ? 'PINNED@open (read-only WAL snapshot; post-open writes are not observable)' : 'OK';
+  }
+  const seen = observeForensic(store, engines);
+  const label = seen.status === 'anomaly' ? 'FORENSIC_TAMPERED' : 'FORENSIC_UNVERIFIED';
+  return `${label} (forensic open: open-time verification skipped${seen.status === 'anomaly' ? `; ${seen.detail}` : ''})`;
+}
+
+/** 只读观察（与开启期同源的三项检查）；观察失败本身也绝不等于「通过」。 */
+function observeForensic(store: SqliteCtx['store'], engines: SqliteCtx['engines']): import('@berrycode/engines').ForensicObservation {
+  try {
+    return engines.observeHandle(store);
+  } catch (err) {
+    return { status: 'unobservable', detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** `export` 的三态标签：VALID 只在非空且逐条复算一致时出现；0 条事件是 UNVERIFIED，不是 VALID。 */
+function chainLabel(r: { readonly eventChainStatus: 'valid' | 'unverified' | 'broken' }): string {
+  return r.eventChainStatus === 'valid' ? 'VALID' : r.eventChainStatus === 'unverified' ? 'UNVERIFIED (0 events)' : 'BROKEN';
+}
+
 async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
   const { readPendingGitUndo, renderPendingGitUndo } = await loadPendingGitUndoTools();
-  const res = await withExistingStore(cwd, dshHome, ({ repoRoot, store }) => {
+  const res = await withExistingStore(cwd, dshHome, ({ engines, repoRoot, store }) => {
     const sentinel = store.assertIntegritySentinel();
     if (!sentinel.ok) return fail(`CONTROL_PLANE_TAMPERED: ${sentinel.detail}`);
-    const sentinelLabel = store.snapshotPinned
-      ? 'PINNED@open (read-only WAL snapshot; post-open writes are not observable)'
-      : 'OK';
+    const sentinelLabel = sentinelLabelOf(store, engines);
     const run = findActiveRun(store, repoRoot);
     if (!run) return ok(`BerryCode status: IDLE (no active run) | sentinel=${sentinelLabel}`);
     const chain = verifyEventHashChain(store.listEvents(run.runId));
     // Defense in depth: open() already rejects offline chain tamper; this catches a break that appears after open.
-    if (!chain.ok) return fail(`CONTROL_PLANE_TAMPERED: broken event chain at index ${chain.brokenAtIndex}`);
+    // R15: an empty chain is UNVERIFIED (never VALID); on a forensic handle a break is reported, not fail-closed.
+    if (chain.status === 'broken' && store.openIntegrity !== 'skipped-forensic') {
+      return fail(`CONTROL_PLANE_TAMPERED: broken event chain at index ${chain.brokenAtIndex}`);
+    }
+    const chainShort = chain.status === 'valid' ? 'VALID' : chain.status === 'broken' ? `BROKEN@${chain.brokenAtIndex}` : 'UNVERIFIED';
     const snap = store.runInShortTx((tx) => ({
       reqs: tx.listRequirements(run.runId),
       units: tx.listUnits(run.runId),
@@ -310,7 +339,7 @@ async function cmdStatus(cwd: string, dshHome?: string): Promise<CliResult> {
         `BerryCode status: run=${run.runId} state=${run.state} tier=T${run.tier} ` +
         `rev=${run.objectiveRevision} epoch=${run.workspaceTreeEpoch} reqs=${snap.reqs.length} ` +
         `units=${done}/${snap.units.length} oracles=${proven}/${snap.oracles.length} ` +
-        `sentinel=${sentinelLabel} tokens=${run.spentTokens} usd=${run.spentUsd.toFixed(4)}`,
+        `sentinel=${sentinelLabel} eventChain=${chainShort} tokens=${run.spentTokens} usd=${run.spentUsd.toFixed(4)}`,
         ...(pendingUndo
           ? ['', renderPendingGitUndo(pendingUndo, { currentHead: headOf(repoRoot), withheld: run.pauseReason === 'CONTROL_PLANE_TAMPERED' })]
           : []),
@@ -452,7 +481,7 @@ async function cmdExport(cwd: string, args: readonly string[], dshHome?: string)
       if (jsonMode) return ok(JSON.stringify(r, null, 2));
       return ok(
         [
-          `Exported run ${runId} (chain=${r.eventChainValid ? 'VALID' : 'BROKEN'}, ${r.durationMs}ms)`,
+          `Exported run ${runId} (chain=${chainLabel(r)}, ${r.durationMs}ms)`,
           `json: ${r.jsonPath}`,
           `md: ${r.mdPath}`,
           ...(r.curiaReportPath ? [`curiaReport: ${r.curiaReportPath}`] : []),

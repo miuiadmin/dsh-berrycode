@@ -21,11 +21,13 @@ Always call `berry_step(action='assess', checkpoint)`. The host directly invokes
 
 ## 2. Four-Proof Anti-Shell Attestation (`AttestationEnvelope`)
 
-Every LLM assessment must pass all 4 host proofs (failure returns `SHELL_WORKFLOW_REJECTED`):
+Every LLM assessment must pass all 4 host proofs (a P1/P2/P4 failure returns `SHELL_WORKFLOW_REJECTED`; P3 overrides the verdict):
 
 1. **P1 (Read-Only Subagent Count)**: `>= 2` real read-only auditors ran with zero write violations.
 2. **P2 (Real Evidence Reads)**: Auditors invoked actual read/search tools (`read`/`grep`/`glob`) against repository files.
-3. **P3 (SQLite Truth Override)**: `verifyAssessmentTruth` checks 100% coverage of active `REQ`/`EDGE`/`CLAR`, all bound Oracles `proven` with `proven_epoch >= dirty_epoch`, and zero `planMandatedDefects` / `remediationTasks`—otherwise the host overrides `verdict` to `REMEDIATION_REQUIRED`.
+3. **P3 (SQLite Truth Override)**: `verifyAssessmentTruth` checks 100% coverage of active `REQ`/`EDGE`/`CLAR`, all bound Oracles `proven` with `proven_epoch >= dirty_epoch`, and zero `planMandatedDefects` / `remediationTasks`.
+   - On any gap the host overrides a declared verdict to `REMEDIATION_REQUIRED`; only a declared `PAUSE_FOR_HUMAN` is kept as-is. Overriding is a verdict change, never a `SHELL_WORKFLOW_REJECTED`.
+   - Rung 3 closure is relocked only by a successful build-then-test run, and only for `dist/`/`build/`/`out/` (or `.gitignore`d) `UNRESOLVED:` specs; other `UNRESOLVED:` entries stay blocking.
 4. **P4 (Disk `file:line` & `evidenceSymbol` Verification)**: Every `VERIFIED_100` `evidenceRef` points to an existing file and valid line number on disk, with a mandatory non-keyword literal `evidenceSymbol` (`>= 4` chars) present within `±3` lines of `evidenceRef`.
 
 ## 3. Remediation & Closeout Gate

@@ -25,14 +25,14 @@ import { verifyEventHashChain, type RunOutcome, type RunState } from '@berrycode
 
 import { isLiveOwner } from './sqlite-store-lease.js';
 
-interface RunConsistencyRow {
+export interface RunConsistencyRow {
   readonly run_id: string;
   readonly state: string;
   readonly outcome: string | null;
   readonly pause_reason: string | null;
 }
 
-interface EventRow {
+export interface EventRow {
   readonly kind: string;
   readonly unit_id: string | null;
   readonly event_hash: string;
@@ -80,7 +80,7 @@ function legacyStepPair(
   return exactPayload(first, expected) ? event : null;
 }
 
-function consistencyDetail(run: RunConsistencyRow, events: readonly EventRow[]): string | null {
+export function consistencyDetail(run: RunConsistencyRow, events: readonly EventRow[]): string | null {
   const id = run.run_id;
   const state = run.state as RunState;
   const outcome = (run.outcome ?? null) as RunOutcome;
@@ -142,13 +142,23 @@ export function verifyRunsEventConsistency(db: ReadDb): string | null {
     const chain = verifyEventHashChain(
       events.map((e) => ({ kind: e.kind, eventHash: e.event_hash, payloadJson: e.payload_json })),
     );
-    if (!chain.ok) {
+    if (chain.status === 'broken') {
       return `Offline event hash chain tamper detected on open for ${run.run_id} at index ${chain.brokenAtIndex}`;
     }
     const detail = consistencyDetail(run, events);
     if (detail !== null) return detail;
   }
   return null;
+}
+
+/**
+ * 单 Run 的核验：先哈希链（断链拒绝），再 run 行 <-> 最后一条 transition 的一致性。空链（`unverified`）不单列为
+ * 篡改——「刚建好、还没记事件的 Run」必须能重开，删除事件由锚点兜底（取证观察器与开启期核验共用本函数）。
+ */
+export function runIntegrityDetail(run: RunConsistencyRow, events: readonly EventRow[]): string | null {
+  const chain = verifyEventHashChain(events.map((e) => ({ kind: e.kind, eventHash: e.event_hash, payloadJson: e.payload_json })));
+  if (chain.status === 'broken') return `Offline event hash chain tamper detected on open for ${run.run_id} at index ${chain.brokenAtIndex}`;
+  return consistencyDetail(run, events);
 }
 
 /** 重键判定结果：`rekeyed` 为可重键的 Run id，`refused` 为被拒绝项。 */

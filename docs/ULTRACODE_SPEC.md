@@ -2,11 +2,12 @@
 
 Type: standard
 Status: current
-Updated: 2026-12-03
-Version: 3.0.0
+Updated: 2026-12-05
+Version: 3.0.1
 
 > **所属体系**：`dsh-berrycode` 旗舰自治档位（**T3: UltraCode Mode**）  
 > **权威归属**：本文是 UltraCode 协议、强制 Workflow 结构与四重物理证明的唯一权威标准（v2.0 新增：只读审计子代理一次性 `tools.restrict()` 物理裁剪、paired `{ provider, model }` 跨模型异构审计且强剥 `reasoningEffort`、P1 `parent` 隔离、P2 按人头校验与 `preflight-synthesizer` 豁免、P4 `VERIFIED_100` 非关键字字面量 `evidenceSymbol` 校验及 `BASE..HEAD` 精简 diffstat）；宿主代码实现与工具契约见 `dsh-host/design.md`，总体架构与数据库 DDL 见 [ARCHITECTURE.md](./ARCHITECTURE.md)。  
+> **修订状态**：`v3.0.1` 只做事实性对齐，无契约变化，故升 PATCH：§3.2 强制评估返回 Schema 与宿主 `reqSchema` / `evSchema` 对齐（`checkpoint` / `evaluatedTreeEpoch` 改为脚本回填的说明性字段、`requirementAudit` 逐条加 `evidenceSymbol`）；§五 预算归属把 `≤ 7,500 LOC` 标注为 v1.x 物理行数口径（v2.0.0 起由 §8.1 四维代码健康门禁取代）。
 > **入口命令**：`/berry ultracode <目标> [--budget <usd>] [--hours <n>]`（短别名 `/ultracode <目标>`，兼容别名 `/berry marathon <目标>`）
 
 ---
@@ -191,13 +192,13 @@ Version: 3.0.0
 
 #### 强制评估返回 Schema
 
+以下 JSON 是编排脚本侧对两个审计子代理返回体的整体描述，**以 [`packages/dsh-host/src/bridges/workflow-templates.ts`](../packages/dsh-host/src/bridges/workflow-templates.ts) 的 `reqSchema` / `evSchema` 为准**：`reqSchema`（`requirement-100pct-auditor`）要求 `completionPct`、`verdict`、`requirementAudit`，逐条审计项的 `required` 含 `evidenceSymbol`；`evSchema`（`evidence-architecture-examiner`）要求 `evidenceAudit`、`architectureHealth`、`planMandatedDefects`、`remediationTasks`。`checkpoint` 与 `evaluatedTreeEpoch` **不在**子代理 schema 内，是脚本回填的说明性字段（取编排入参 `args.checkpoint` / `args.workspaceTreeEpoch`），不受 `required` 约束。
+
 ```json
 {
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "checkpoint",
-    "evaluatedTreeEpoch",
     "completionPct",
     "verdict",
     "requirementAudit",
@@ -222,11 +223,12 @@ Version: 3.0.0
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["reqId", "status", "evidenceRef", "gap"],
+        "required": ["reqId", "status", "evidenceRef", "evidenceSymbol", "gap"],
         "properties": {
           "reqId": { "type": "string" },
           "status": { "type": "string", "enum": ["VERIFIED_100", "PARTIAL", "MISSING", "DRIFTED"] },
           "evidenceRef": { "type": "string" },
+          "evidenceSymbol": { "type": "string" },
           "gap": { "type": "string" }
         }
       }
@@ -301,4 +303,4 @@ Version: 3.0.0
 
 ## 五、预算归属
 
-UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill、核心生产源码由 [code-health-budget.ts](../evals/helpers/code-health-budget.ts) 四维代码健康门禁约束，见 [ARCHITECTURE.md](./ARCHITECTURE.md) §8.1）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。
+UltraCode 全部宿主代码（`workflow-assess-gate.ts` + `workflow-templates.ts`）与结构预算（5 态 14 边 FSM、6+1 张 SQLite 表、≤ 3 锁存工具、≤ 4 按需 Skill；`≤ 7,500 LOC` 是 v1.x 物理行数红线，v2.0.0 起由 [code-health-budget.ts](../evals/helpers/code-health-budget.ts) 四维代码健康门禁取代，见 [ARCHITECTURE.md](./ARCHITECTURE.md) §8.1）统一归属 [ARCHITECTURE.md](./ARCHITECTURE.md) §5 与 §8，本文不再重复计账。

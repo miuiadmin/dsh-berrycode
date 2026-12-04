@@ -1027,7 +1027,8 @@ describe('Matrix 5 — Multi-Generation SQLite Amendment Chain (rev=1->2->3->4) 
     const events = store.listEvents(runId);
     expect(events.map((e) => e.kind)).toEqual(['transition', 'amendment', 'amendment', 'amendment']);
     expect(events.slice(1).map((e) => (JSON.parse(e.payloadJson) as { objectiveRevision: number }).objectiveRevision)).toEqual([2, 3, 4]);
-    expect(verifyEventHashChain(events)).toEqual({ ok: true, headHash: events[events.length - 1]!.eventHash });
+    // R15：三态结论新增 `status: 'valid'`，链头契约不变。
+    expect(verifyEventHashChain(events)).toMatchObject({ ok: true, headHash: events[events.length - 1]!.eventHash });
   });
 
   it('resets remediationRounds on every amendment and ignores already-superseded IDs without double-retiring', () => {
@@ -1061,7 +1062,8 @@ describe('Matrix 5 — Multi-Generation SQLite Amendment Chain (rev=1->2->3->4) 
 
     expect(store.assertIntegritySentinel()).toEqual({ ok: true });
     const events = store.listEvents(runId);
-    expect(verifyEventHashChain(events)).toEqual({ ok: true, headHash: events[events.length - 1]!.eventHash });
+    // R15：三态结论新增 `status: 'valid'`，链头契约不变。
+    expect(verifyEventHashChain(events)).toMatchObject({ ok: true, headHash: events[events.length - 1]!.eventHash });
   });
 
   it('supports selective ripple -> re-prove -> later-generation retirement without leaving dep_index ghosts', () => {
@@ -1105,7 +1107,8 @@ describe('Matrix 5 — Multi-Generation SQLite Amendment Chain (rev=1->2->3->4) 
     expect(store.invalidateOraclesByPaths(runId, ['src/amd2.ts'])).toEqual(['O-amd2']);
     expect(store.assertIntegritySentinel()).toEqual({ ok: true });
     const events = store.listEvents(runId);
-    expect(verifyEventHashChain(events)).toEqual({ ok: true, headHash: events[events.length - 1]!.eventHash });
+    // R15：三态结论新增 `status: 'valid'`，链头契约不变。
+    expect(verifyEventHashChain(events)).toMatchObject({ ok: true, headHash: events[events.length - 1]!.eventHash });
   });
 
   it('detects single-byte payload tampering at any generation in the multi-generation event hash chain', () => {

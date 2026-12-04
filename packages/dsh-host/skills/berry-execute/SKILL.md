@@ -21,13 +21,15 @@ Use this skill during `EXECUTING` to implement and verify one atomic `work_unit`
 5. **Submit for 5-Rung verification**:
    - Ensure zero write-capable background jobs or subagents remain running (`BACKGROUND_JOB_ACTIVE` blocks submission).
    - Call `berry_step(action='submit_unit', unitId, summary)`. The host freezes `candidateTreeDigest` and runs Rung 1 (`diff-guard`) → Rung 2 (native analyzers) → Rung 3 (closure-verified in-place Oracles with machine report) → Rung 4 (V8/LCOV coverage `>= 80%` & `dep_index` backfill) → commit.
+   - Rung 3 closure is strict: an unresolved `UNRESOLVED:` specifier, or a newly resolvable one outside `dist/` `build/` `out/` (or `.gitignore`d build output), fails `FIREWALL_BLOCKED`. Only a successful build-then-test relock may drop a build-output `UNRESOLVED:` entry; it never vouches for `src/`/`tests/` additions.
 
 ## 2. Hard Write-Time Guardrails (R1–R4)
 
 Enforced before every write and reconciled unconditionally after every non-read-only tool call (even when a tool errors; violations roll back with `FIREWALL_BLOCKED`):
 
 - **R1 (Control Plane & Secrets)**: Never read or write `$DSH_HOME/berrycode/**`, `~/.ssh/**`, `~/.aws/**`, `~/.oppo-agent/**`, `*USER-TOKEN.txt`, or `**/.env*`.
-- **R2 (Lease & Non-Goal Boundaries)**: Never write outside `allowedWriteGlobs`, into `NG` `forbiddenGlobs`, through symlink escapes, or into nested git submodules.
+  - **R1 Governance (R13)**: Governance/prompt files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `SKILL.md`, `.agents/**`, `.berrycode/**`, `.dsh/**`, `.claude/**`, `.cursor/**`, `.github/copilot-instructions.md`) are rejected by the `write` tool **and by shell writes** (redirection targets, `cp`/`mv`/`tee`/`ln`/`rm`/`install`/`dd` destinations), matched case-insensitively after folding `..`. The only exception is `.agents/notes/**` (with write-note). If a unit needs a governance edit, say so and let the human do it outside the run.
+- **R2 (Lease & Non-Goal Boundaries)**: Never write outside `allowedWriteGlobs`, into `NG` `forbiddenGlobs`, through symlink escapes, or into nested git submodules. The owner lease does not bound step length (owner-identity renewal), but staleness beyond `MAX_LEASE_MS` still fails `RUN_LOCKED_BY_OTHER_SESSION`; if a step is that long, stop and let the host renew the lease.
 - **R3 (Destructive & Obfuscated Ops)**: No irreversible DB/FS destruction, obfuscated shell pipelines (e.g. `base64 -d | sh`), or dangerous newly created scripts.
 - **R4 (Locked Test Closure & Hard Links)**: Never modify locked test files, their transitive test harness closure (`package.json`, `tsconfig*.json`, test configs, `setupFiles`, `conftest.py`, helpers, runner entries), or create hard links (`nlink !== 1`).
 

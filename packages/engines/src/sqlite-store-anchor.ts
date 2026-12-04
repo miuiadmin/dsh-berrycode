@@ -148,6 +148,12 @@ export class StateAnchorTracker {
     if (cur) cur.hash.update(buf);
   }
 
+  /** 单次 (c) 校验：开启期核验与取证只读观察共用同一份实现。 */
+  static check(db: QueryDb, anchor: AnchorReadResult, runIds: readonly string[]): string | null {
+    if (anchor.kind === 'corrupt') return anchor.detail;
+    return anchor.kind === 'ok' ? new StateAnchorTracker(db).verify(anchor.anchor, runIds) : null;
+  }
+
   /** (c) Returns a tamper detail when the DB is behind / diverged from the anchor, else null. */
   verify(anchor: StateAnchor, runIds: readonly string[]): string | null {
     const present = new Set(runIds);

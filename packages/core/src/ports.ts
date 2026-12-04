@@ -9,9 +9,14 @@ import type {
 export interface CancelSignal {
   readonly aborted: boolean;
 }
+/**
+ * 完整性哨兵结论。`FORENSIC_UNVERIFIED` = 该句柄是取证（forensic）打开：开启期核验被有意跳过，句柄本身没有
+ * 「通过」可言（观察到的篡改仍优先报 `CONTROL_PLANE_TAMPERED`）。
+ */
 export type IntegritySentinelResult =
   | { readonly ok: true; readonly degraded?: string }
-  | { readonly ok: false; readonly code: 'CONTROL_PLANE_TAMPERED'; readonly detail: string };
+  | { readonly ok: false; readonly code: 'CONTROL_PLANE_TAMPERED'; readonly detail: string }
+  | { readonly ok: false; readonly code: 'FORENSIC_UNVERIFIED'; readonly detail: string };
 export interface RunRecord {
   readonly runId: string;
   readonly workspaceRoot: string;

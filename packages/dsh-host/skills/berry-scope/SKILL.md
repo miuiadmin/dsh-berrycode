@@ -25,18 +25,19 @@ Follow `clarification.status` from the tool result:
 
 1. **Wave 0 first**: Place shared contracts, types, schemas, and cross-slice interfaces in acyclic `wave = 0` units before Wave 1+ implementation units.
 2. **Vertical slices & atomic tasks**:
-   - Break work into ordered `slice` and `task` units with tight `allowedWriteGlobs`, explicit `reqIds`, and acyclic `dependsOn`.
+   - Break work into ordered `slice` and `task` units with tight `allowedWriteGlobs` (governance/prompt files never), explicit `reqIds`, and acyclic `dependsOn`.
    - Distant slices may remain `is_sketch = 1` with static `reqIds`; later refine them via `berry_plan(action='refine_sketch')` ensuring `refinedReqIds ⊇ sketchReqIds` (which also compiles the frozen L1 Living Reuse Catalog).
 3. **Behavioral Oracles (Mandatory)**:
    - Bind every non-doc/non-config active `REQ`, `EDGE`, and `CLAR` to `>= 1` behavioral Oracle (`unit` or `integration`) and `>= 1` work unit.
    - Specify strict `argv` (no `node -e`, `sh -c`, or `--passWithNoTests`) and explicit `lockedTestPaths` so the host freezes the transitive test closure hashes at lock time.
+   - An unresolvable specifier is frozen as `UNRESOLVED:` and blocks Rung 3; after a successful build-then-test, only `dist/`/`build/`/`out/` (or `.gitignore`d) build outputs are re-locked. Never plan on adding `src/`/`tests/` files to resolve one.
    - Define Non-Goals (`NG`) with `forbiddenGlobs` to enforce write isolation.
-4. **Lock the plan**: Call `berry_plan(action='lock_plan')` to transition `SCOPING -> EXECUTING`.
+4. **Lock the plan**: Call `berry_plan(action='lock_plan')` to transition `SCOPING -> EXECUTING`. The lock persists in `state.db`, so a host restart is covered by the owner credential (`state.db.owner`) and needs no resume; only a paused/tampered Run does.
 
 ## 3. Hard Guardrails
 
 - **Never self-call `amend`**: `berry_plan(action='amend')` requires a human-issued one-time memory token from `/berry amend`. Model self-calls are rejected with `GUARD_BLOCKED`.
 - **No repo-wide write globs (`REPO_WIDE_WRITE_SCOPE`)**: Broad globs (`**`, `/*`, `*`) in `allowedWriteGlobs` are rejected by default at `lock_plan` / `refine_sketch`; keep write leases tight.
-- **Explicit pause/cancel**: Use `berry_step(cancel|pause)` (`action='cancel'` or `action='pause'`) if the run must be paused or cancelled cleanly.
+- **Explicit pause/cancel**: Use `berry_step(cancel|pause)` (`action='cancel'` or `action='pause'`) if the run must be paused or cancelled cleanly. The own session may resume it; another session only gets the pause-stuck `abort` escape hatch.
 - **Zero silent scope drops**: Never waive, omit, or weaken active `REQ`/`EDGE`/`CLAR` items to make locking easier.
 - **No direct workflow substitution**: Always use `berry_plan(action='preflight')` rather than authoring ad-hoc discovery workflows.

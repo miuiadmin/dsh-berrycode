@@ -220,6 +220,59 @@ describe('Cordis browser client plugin apply()', () => {
     expect(dispatched).toEqual(['/berry pause', '/berry status']);
   });
 
+  it('maps every state to its exact action set and never offers Resume while pauseReason is CONTROL_PLANE_TAMPERED', () => {
+    const ids = (proj: BerryDockProjection) => buildDockViewModel(proj)?.actions.map((a) => a.id);
+    // IDLE is a documented zero-render state (host also projects null for idle runs).
+    expect(buildDockViewModel(makeProjection({ state: 'IDLE' }))).toBeNull();
+    expect(buildDockViewModel(makeProjection({ state: 'IDLE', pauseReason: 'CONTROL_PLANE_TAMPERED' }))).toBeNull();
+    expect(ids(makeProjection({ state: 'SCOPING' }))).toEqual(['pause', 'status']);
+    expect(ids(makeProjection({ state: 'PAUSED', pauseReason: 'HUMAN_PAUSE' }))).toEqual(['resume', 'status']);
+    expect(ids(makeProjection({ state: 'PAUSED', pauseReason: 'BUDGET_EXCEEDED' }))).toEqual(['resume', 'status']);
+    for (const state of ['SCOPING', 'EXECUTING', 'VERIFYING', 'PAUSED'] as const) {
+      for (const tier of [2, 3] as const) {
+        const proj = makeProjection({ tier, state, pauseReason: 'CONTROL_PLANE_TAMPERED', assessDue: true });
+        expect(ids(proj), `${state}/T${tier}`).not.toContain('resume');
+        if (state === 'PAUSED') expect(ids(proj)).toEqual(['abort', 'status']);
+      }
+    }
+    // Nested/embedded markers are ordinary reasons: only the exact enum value switches to Abort (that value is unreachable,
+    // but the exact-match rule must not silently widen to substrings).
+    expect(ids(makeProjection({ state: 'PAUSED', pauseReason: 'R3_BREAKER: prefix CONTROL_PLANE_TAMPERED' }))).toEqual([
+      'resume',
+      'status',
+    ]);
+  });
+
+  it('never leaks absolute paths, credentials, or internal ids through dock text for every host-emitted pause reason', () => {
+    // PauseReason is a closed enum; the dock renders it verbatim, so every value must be an opaque token.
+    const pauseReasons = [
+      'BUDGET_EXCEEDED', 'CONTROL_PLANE_TAMPERED', 'UNCLOSED_RUN_STALL', 'FLAKY_STORM_EXCEEDED', 'INFRA_UNHEALTHY',
+      'REMEDIATION_LIMIT_REACHED', 'R3_BREAKER', 'C5_DEADLOCK', 'PHYSICAL_REDLINE', 'PREFLIGHT_FAILED',
+      'CLARIFICATION_TIMEOUT', 'HUMAN_PAUSE',
+    ];
+    const secrets = [/\/Users\//, /\/private\//, /[A-Z]:\\/, /token=\S+/i, /sk-live/, /refs\/berrycode/, /state\.db/, /index\.lock/];
+    for (const pauseReason of pauseReasons) {
+      const proj = makeProjection({
+        state: 'PAUSED',
+        pauseReason,
+        activeUnitId: 'U7',
+        runId: 'run-12345678',
+      });
+      const vm = buildDockViewModel(proj);
+      expect(vm).not.toBeNull();
+      const text = `${vm?.badge} ${vm?.text} ${vm!.actions.map((a) => `${a.label} ${a.command}`).join(' ')}`;
+      for (const re of secrets) expect(text, `${pauseReason} -> ${text}`).not.toMatch(re);
+      expect(text).toContain(pauseReason);
+      expect(text).not.toContain(proj.runId);
+      expect(text).not.toMatch(/[\r\n\u2028\u2029]/);
+    }
+    // Non-enum text can only surface through malformed projections; it stays single-line and tag-free.
+    const hostile = formatDockStatusText(
+      makeProjection({ state: 'PAUSED', pauseReason: 'x\r\n<script>alert(1)</script>\u2028y', assessDue: false }),
+    );
+    expect(hostile).toBe('T2 · PAUSED · r1/e3 · req 4/7 · unit U2 · paused: x alert(1) y');
+  });
+
   it('falls back cleanly to ui.registerSlot and resolves SessionProjection from connection service', () => {
     let capturedSlot: string | undefined;
     let capturedReg: BerryDockSlotRegistration | undefined;

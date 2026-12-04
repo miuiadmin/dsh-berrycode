@@ -77,6 +77,7 @@ export async function runCmdReanchor(deps: ReanchorDeps): Promise<V2CliResult> {
 /** Read-only pre-check: quick_check + the same run/event consistency rule as open; returns the PAUSED(TAMPERED) run ids or an error. */
 function consistentTamperedRuns(sqlite: SqliteMod, engines: EnginesMod, dbPath: string): string[] | string {
   const ro: Db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+  ro.exec('PRAGMA busy_timeout = 5000;');
   try {
     const qc = (ro.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined)?.quick_check;
     if (qc !== 'ok') return `CONTROL_PLANE_TAMPERED: state.db is still inconsistent (quick_check=${qc ?? 'failed'})`;
@@ -94,6 +95,7 @@ function consistentTamperedRuns(sqlite: SqliteMod, engines: EnginesMod, dbPath: 
 /** One BEGIN IMMEDIATE tx: row back to HUMAN_PAUSE + hash-chained `tamper_cleared` transition per run. Null on success. */
 function clearTamperedRuns(sqlite: SqliteMod, dbPath: string, runIds: readonly string[]): string | null {
   const db: Db = new sqlite.DatabaseSync(dbPath);
+  db.exec('PRAGMA busy_timeout = 5000;');
   try {
     db.exec('BEGIN IMMEDIATE;');
     for (const runId of runIds) {

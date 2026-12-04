@@ -28,7 +28,7 @@ Never treat all failures identically. Follow the deterministic 3-bucket classifi
 
 - `ZERO_TESTS_EXECUTED`: Machine report recorded 0 executed tests or skipped cases; fix test discovery/filter—never add `--passWithNoTests`.
 - `WORKSPACE_MUTATED_DURING_VERIFY`: Background process mutated files during verification; kill orphan writers before re-submitting.
-- `CONTROL_PLANE_TAMPERED` / `SCHEMA_VERSION_TOO_NEW`: Fail-closed `PAUSED`; stop all writes immediately and escalate to the human operator. `CONTROL_PLANE_TAMPERED` refuses `/berry resume` until offline `berrycode rollback --reanchor` (human TTY) or `/berry abort`.
+- `CONTROL_PLANE_TAMPERED` / `SCHEMA_VERSION_TOO_NEW`: Fail-closed `PAUSED`; stop all writes immediately and escalate to the human operator. `CONTROL_PLANE_TAMPERED` refuses `/berry resume` until an offline `berrycode rollback --reanchor` (human TTY; clears the pause) or `/berry abort`.
 - `UNCLOSED_RUN_STALL`: Turn stopping occurred twice without a valid `berry_step(close)`; resolve remaining unmet invariants before retrying closeout.
 
 ## 3. `PAUSED` & Crash Recovery Procedure
@@ -36,4 +36,7 @@ Never treat all failures identically. Follow the deterministic 3-bucket classifi
 1. **Read `RecoveryBriefing` first** (`<= 1.5KB`, pre-redacted): inspect `runId`, `state`, `activeUnitId`, `crashRef`, `restoredPaths`, `preservedWipPaths`, `lastEventsSummary`, and `redactedLogTail`.
 2. **Inspect `refs/berrycode/crash/<run>/<ts>`**: Use read-only git inspection (`git show` / `git diff`) to verify what dirty state was snapshotted versus restored.
    - Never run `git reset --hard` or overwrite `preservedWipPaths` (pre-run human WIP is preserved losslessly).
-3. **Resume cleanly**: After human ruling (`/berry resume` or `/berry amend`), allow the A4 recovery gate (`<50ms` deterministic check, escalating to LLM only on tree drift/conflict) to confirm control-plane integrity before resuming `EXECUTING` or `SCOPING`.
+3. **Who may resume or abort**: every Run records an owner session, persisted in `state.db` plus the `state.db.owner` credential (`0600`, pid + process start time).
+   - A host that restarts with the same credential re-adopts its own Run on open and keeps writing it without a resume dance, so a restart alone does not mean "resume required".
+   - Another live session cannot `resume` this PAUSED Run (`RUN_LOCKED_BY_OTHER_SESSION`, wall clock resets nothing), but `abort` is the deliberate pause-stuck escape hatch: a new session may abort it, and `/berry start` in that workspace supersedes it. A stale host that lost ownership is fenced out of both.
+4. **Resume cleanly**: after a human ruling, `/berry resume` re-takes the lease, runs the A4 `recovery` checkpoint (read-only; escalates to the LLM auditors on tree drift, stale-oracle ripple, `>= 12` units or `>= 2` slices since the last assessment) and only then continues `EXECUTING` or `SCOPING`. `/berry abort` releases it instead; `CONTROL_PLANE_TAMPERED` refuses resume until the human clears it (see §2).

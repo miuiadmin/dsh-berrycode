@@ -597,6 +597,54 @@ describe('dsh-berrycode-mutator security & stress', () => {
     expect(res.passedCount).toBe(0);
     expect(res.skippedCount).toBe(1);
   });
+
+  it('MUT-R15-01: a budget that runs out after some mutants were tested fails closed instead of reporting a partial ok score', async () => {
+    const repoRoot = makeTempDir('berry-sec-mut-partial-');
+    writeFileSync(join(repoRoot, 'guard.mjs'), 'export const a = (n) => n >= 10;\nexport const b = (n) => n <= 3;\n', 'utf8');
+    writeFileSync(
+      join(repoRoot, 'slow-pair.mjs'),
+      [
+        "import { a, b } from './guard.mjs';",
+        'await new Promise((r) => setTimeout(r, 60));',
+        'process.exit(a(10) && b(3) ? 0 : 1);',
+      ].join('\n'),
+      'utf8',
+    );
+    const input = {
+      repoRoot,
+      kind: 'unit' as const,
+      argv: [process.execPath, 'slow-pair.mjs'],
+      timeoutTier: 'fast_30s' as const,
+      lockedClosureHashes: {},
+      candidateTreeDigest: 'd-partial',
+    };
+
+    // Sweep the time budget: every exhaustion variant must fail closed, never `ok: true` with skipped mutants.
+    const seen: string[] = [];
+    for (let i = 1; i <= 8; i += 1) {
+      const timeoutMs = 90 + i * 25;
+      const verifier = mutatorPlugin.createMutatorVerifier({ targetPaths: ['guard.mjs'], timeoutMs, maxMutants: 2 });
+      const res = await verifier.verify({ ...input, oracleId: `O-MUT-PARTIAL-${i}` });
+      if (res.skippedCount > 0) {
+        seen.push(res.summary);
+        expect(res.ok).toBe(false);
+        expect(res.exitCode).toBe(1);
+        expect(res.failureCategory).toBe('ENV_INFRA');
+        expect(res.errorCode).toBe('INFRA_UNHEALTHY');
+        expect(res.summary).not.toMatch(/: killed [\d/]+ mutants \(0 survived\)/);
+      }
+    }
+    // At least one sweep point must have tested a mutant before the budget ran out (the red case before the fix).
+    expect(seen.some((s) => s.includes('budget exhausted before testing all mutants'))).toBe(true);
+
+    // Control: a budget that covers both mutants still scores normally.
+    const green = await mutatorPlugin
+      .createMutatorVerifier({ targetPaths: ['guard.mjs'], timeoutMs: 30_000, maxMutants: 2 })
+      .verify({ ...input, oracleId: 'O-MUT-PARTIAL-GREEN' });
+    expect(green.ok).toBe(true);
+    expect(green.skippedCount).toBe(0);
+    expect(green.passedCount).toBe(2);
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -33,7 +33,10 @@ export interface FlightExportResult {
   readonly curiaReportPath: string | null;
   readonly curiaNotePath: string | null;
   readonly durationMs: number;
+  /** 仅当 `eventChainStatus === 'valid'` 时为 true；空事件链（unverified）与断链均为 false。 */
   readonly eventChainValid: boolean;
+  /** `valid` = 非空且逐条复算一致；`unverified` = 0 条事件，无可校验内容；`broken` = 断裂。 */
+  readonly eventChainStatus: EventChainCheck['status'];
 }
 
 interface ReqMatrixRow {
@@ -182,9 +185,10 @@ function renderMarkdownDocs(
   const obj = cleanInline(run.currentObjective);
   const baseSha = cleanInline(run.baseCommitSha.slice(0, 12));
   const outcome = run.outcome ?? 'in_progress';
-  const okLabel = chain.ok ? '通过' : '失败';
+  const okLabel = chain.status === 'valid' ? '通过' : chain.status === 'broken' ? '失败' : '无法验证（0 条事件，空链必然自洽）';
   const budget = run.maxBudgetUsd !== null ? `预算上限 ${run.maxBudgetUsd.toFixed(2)} USD` : '未设预算上限';
-  const head = chain.ok ? `\`${chain.headHash.slice(0, 16)}\`` : `索引 ${chain.brokenAtIndex} 处断裂`;
+  const head =
+    chain.status === 'valid' ? `\`${chain.headHash.slice(0, 16)}\`` : chain.status === 'broken' ? `索引 ${chain.brokenAtIndex} 处断裂` : '无可校验事件（未验证）';
   const doneUnits = units.filter((u) => u.status === 'done').length;
   const provenOracles = oracles.filter((o) => o.proofStatus === 'proven').length;
   const debtCount = ledgerNotes.filter((n) => n.kind === 'debt' && n.status !== 'retired').length;
@@ -201,7 +205,12 @@ function renderMarkdownDocs(
           .join('\n')
       : '- 本次运行未在台账中记录被否决的备选方案，沿既定计划完成执行与验证。';
 
-  const chainSummary = chain.ok ? `VALID（${events.length} 条，head=${head}）` : `BROKEN（${head}）`;
+  const chainSummary =
+    chain.status === 'valid'
+      ? `VALID（${events.length} 条，head=${head}）`
+      : chain.status === 'broken'
+        ? `BROKEN（${head}）`
+        : 'UNVERIFIED（0 条事件，空链无可校验内容）';
   const metaLines = [
     `- 导出日期：${date}`,
     `- 目标仓库：\`${cleanInline(run.workspaceRoot)}\``,
@@ -275,12 +284,12 @@ interface CuriaTargets {
  * ② `.agents/research` / `.agents/notes/implemented` 的 realpath 须在仓内；③ 已存在的文件默认不覆盖，
  *    git 已跟踪的须显式 `overwriteCuria: true`（决策记录默认不可变）。
  */
-function resolveCuriaTargets(options: FlightExportOptions, curiaFile: string, chainOk: boolean): CuriaTargets {
+function resolveCuriaTargets(options: FlightExportOptions, curiaFile: string, chainNotBroken: boolean): CuriaTargets {
   const curiaDir = resolve(options.writeCuriaDir!);
   const repoRoot = dirname(curiaDir);
   const reportPath = join(curiaDir, 'research', curiaFile);
   const notePath = join(curiaDir, 'notes', 'implemented', curiaFile);
-  if (!chainOk) {
+  if (!chainNotBroken) {
     throw new Error(
       `CONTROL_PLANE_TAMPERED: run ${options.runId} has a broken event hash chain; ` +
         'refusing to write Curia records for a tampered run (use the external export)',
@@ -331,7 +340,8 @@ export function exportFlightReport(options: FlightExportOptions): FlightExportRe
   assertSafeWriteTarget(jsonPath, { allowExisting: true, label: 'export json' });
   assertSafeWriteTarget(mdPath, { allowExisting: true, label: 'export md' });
   // R5：Curia 落盘前先全部核验（跟踪 / 存在 / 链接 / 目录逃逸 / 事件链），任一失败则一个字节都不写。
-  const curiaTargets = options.writeCuriaDir ? resolveCuriaTargets(options, curiaFile, chain.ok) : null;
+  // 只有断链才拒绝写 Curia（断链 = 篡改证据）；空链（UNVERIFIED）不是篡改证据，照常落盘并在正文如实标注。
+  const curiaTargets = options.writeCuriaDir ? resolveCuriaTargets(options, curiaFile, chain.status !== 'broken') : null;
 
   const elapsedHours = Math.round(Math.max(0, (data.run.updatedAt - data.run.startedAt) / 3_600_000) * 1000) / 1000;
   const payload = {
@@ -339,10 +349,11 @@ export function exportFlightReport(options: FlightExportOptions): FlightExportRe
     date,
     run: data.run,
     eventChain: {
-      valid: chain.ok,
+      valid: chain.status === 'valid',
+      status: chain.status,
       count: data.events.length,
-      headHash: chain.ok ? chain.headHash : null,
-      brokenAtIndex: chain.ok ? null : chain.brokenAtIndex,
+      headHash: chain.status === 'valid' ? chain.headHash : null,
+      brokenAtIndex: chain.status === 'broken' ? chain.brokenAtIndex : null,
     },
     budget: {
       maxBudgetUsd: data.run.maxBudgetUsd,
@@ -379,6 +390,7 @@ export function exportFlightReport(options: FlightExportOptions): FlightExportRe
     curiaReportPath,
     curiaNotePath,
     durationMs: roundMs(performance.now() - started),
-    eventChainValid: chain.ok,
+    eventChainValid: chain.status === 'valid',
+    eventChainStatus: chain.status,
   };
 }

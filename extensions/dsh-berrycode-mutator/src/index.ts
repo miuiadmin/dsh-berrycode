@@ -882,6 +882,18 @@ export function createMutatorVerifier(config: MutatorConfig = {}): BerrycodeVeri
           summary: `Rung 5 fast_30s mutator: budget exhausted before testing any mutant (0/${mutants.length}, ${skipped} skipped)`,
         };
       }
+      if (skipped > 0) {
+        // 预算在测完基线后中途耗尽：未跑的 mutant 不是「被杀死」的证据，分数不完整就不得判绿。
+        return {
+          oracleId: input.oracleId, ok: false, exitCode: 1, durationMs: Date.now() - started,
+          passedCount: killed, failedCount: survivors.length, skippedCount: skipped,
+          failureCategory: 'ENV_INFRA', errorCode: 'INFRA_UNHEALTHY',
+          coveredPaths, v8DiffCoverage: null,
+          summary:
+            `Rung 5 fast_30s mutator: budget exhausted before testing all mutants ` +
+            `(${killed}/${mutants.length} killed, ${survivors.length} survived, ${skipped} skipped); refusing a partial mutation score`,
+        };
+      }
       const ok = survivors.length === 0;
       return {
         oracleId: input.oracleId, ok, exitCode: ok ? 0 : 1, durationMs: Date.now() - started,

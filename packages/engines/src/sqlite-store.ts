@@ -50,6 +50,12 @@ import {
   verifyRunsEventConsistency,
 } from './sqlite-store-consistency.js';
 export { anchorPathFor, readStateAnchor } from './sqlite-store-anchor.js';
+export { observeHandle } from './sqlite-store-forensic-verify.js';
+export type { OpenIntegrityAccessors };
+export type { ForensicObservation, OpenIntegrityStatus, OpenIntegrityState } from './sqlite-store-forensic.js';
+import { inspected, observeForensicIntegrity, type ForensicObservation, type OpenIntegrityAccessors } from './sqlite-store-forensic.js';
+import { throwing, toSentinel as projectSentinel } from './sqlite-store-forensic-verify.js';
+import { verifyOpenIntegrity } from './sqlite-store-forensic-verify.js';
 export { verifyRunsEventConsistency } from './sqlite-store-consistency.js';
 import {
   assertSchemaCurrent,
@@ -115,6 +121,9 @@ export {
   type UpsertUnitInput,
 } from './sqlite-store-codec.js';
 
+/** 哨兵失败结论（与 `IntegritySentinelResult` 的失败分支同形）。 */
+type SentinelFailure = { readonly ok: false; readonly detail: string };
+
 interface SentinelTriple {
   readonly ino: number;
   readonly dataVersion: number;
@@ -127,6 +136,7 @@ interface SentinelTriple {
   readonly auxSha256: string;
 }
 
+export interface SqliteStateStore extends OpenIntegrityAccessors {}
 export class SqliteStateStore implements StateStorePort {
   readonly dbPath: string;
   readonly #db: DatabaseSync;
@@ -144,6 +154,12 @@ export class SqliteStateStore implements StateStorePort {
     { readonly sessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number }
   >();
   #byOwner = false;
+  /** R15：取证观察所需的开启期事实（锚点读取结果 + 锚点路径）；句柄私有状态不能越类访问。 */
+  readonly forensicCtx: { anchorOnDisk: AnchorReadResult; anchorPath: string | null };
+
+  /** R15：取证观察入口（只读，箭头方法自带 this）；外部模块拿到的方法引用可直接调用。 */
+  readonly forensicObserve = (): ForensicObservation =>
+    observeForensicIntegrity(this.#db, this.forensicCtx.anchorOnDisk, this.forensicCtx.anchorPath);
   /** R14-B：`<state.db>.owner` 凭据的 dbPath（`:memory:` / 只读打开为 null：不读不写）。 */
   readonly #credentialPath: string | null;
   /** R14-B：本 store 的持有者标识（同一进程内多个 store 之间的认领互斥）。 */
@@ -186,12 +202,15 @@ export class SqliteStateStore implements StateStorePort {
     this.#anchorOnDisk = anchor;
     this.#assertSchemaInventory();
     this.#anchorTracker = this.#anchorPath === null || (readOnly && forensic) ? null : new StateAnchorTracker(this.#db);
+    this.forensicCtx = { anchorOnDisk: anchor, anchorPath: this.#anchorPath };
     if (!(readOnly && forensic)) this.#assertOpenIntegrity();
     this.#sentinel = this.#captureSentinel();
     // R14-B：重启后的宿主只认回「本进程写下、未被他人接管、且没有别的 store 还持有」的 Run。
     if (this.#credentialPath !== null) adoptCredentialOnHost(this.#credentialHost());
     // First upgrade (existing DB, no anchor yet) and every writable open: materialise the anchor immediately.
     if (!readOnly) this.#writeAnchor();
+    // R15 构造收尾：装 openIntegrity / openIntegrityState，并把取证句柄的哨兵分流成「永不说通过」的取证哨兵。
+    verifyOpenIntegrity(this, readOnly && forensic);
   }
 
   static open(options: SqliteStateStoreOptions): SqliteStateStore {
@@ -356,7 +375,7 @@ export class SqliteStateStore implements StateStorePort {
    */
   #writeAnchorOnClose(): void {
     try {
-      if (!this.#evalSentinel().ok) return;
+      this.#assertClean();
       this.#writeAnchor();
     } catch {
       // best effort: the previous anchor stays on disk and is a safe prefix of the DB
@@ -608,50 +627,32 @@ export class SqliteStateStore implements StateStorePort {
     if (shaChanged) diffs.push('criticalTableSha256 mismatch');
     return diffs;
   }
-
-  #evalSentinel():
-    | { readonly ok: true; readonly cur: SentinelTriple }
-    | { readonly ok: false; readonly code: 'CONTROL_PLANE_TAMPERED'; readonly detail: string } {
-    const fail = (err: unknown) => ({
-      ok: false as const,
-      code: 'CONTROL_PLANE_TAMPERED' as const,
-      detail: `Unable to inspect state DB: ${err instanceof Error ? err.message : String(err)}`,
-    });
-    let cur: SentinelTriple;
-    try {
-      cur = this.#captureSentinel();
-    } catch (err) {
-      return fail(err);
-    }
+  /**
+   * 哨兵结论：无篡改返回当前快照，有篡改（含无法检查）返回 `ok:false` 结论（由调用方决定抛错还是返回）。
+   * 所有权轮转前后的快照差异若只在「恢复事件」上，由 `#collectSentinelDiffs` 按既有规则判定。
+   */ #evalSentinel(): SentinelTriple | SentinelFailure {
     const pruned = this.#pruneRecoveredOwners();
-    if (pruned) {
-      try {
-        cur = this.#captureSentinel();
-      } catch (err) {
-        return fail(err);
-      }
-    }
+    const cur = inspected(() => this.#captureSentinel());
+    if ('ok' in cur) return cur;
     const diffs = this.#collectSentinelDiffs(cur);
-    if (diffs.length > 0) {
-      return { ok: false, code: 'CONTROL_PLANE_TAMPERED', detail: `Control-plane tamper detected: ${diffs.join(', ')}` };
-    }
+    if (diffs.length > 0) return { ok: false, detail: `Control-plane tamper detected: ${diffs.join(', ')}` };
     if (pruned) this.#sentinel = cur;
-    return { ok: true, cur };
+    return cur;
   }
 
-  assertIntegritySentinel(): IntegritySentinelResult {
-    const r = this.#evalSentinel();
-    return r.ok ? { ok: true } : r;
+  /** 篡改（含无法检查）即抛 `ControlPlaneTamperedError`：写路径与关库重置点用这个入口失败关闭。 */
+  #assertClean(): SentinelTriple {
+    return throwing(() => this.#evalSentinel() as SentinelTriple);
   }
+
+  /** R15：取证句柄已被 `verifyOpenIntegrity` 换成永不 `ok:true` 的取证哨兵；本方法只服务已核验句柄。 */
+  assertIntegritySentinel = (): IntegritySentinelResult => projectSentinel(this.#evalSentinel());
 
   get snapshotPinned(): boolean {
     return this.#readOnly;
   }
 
-  verifyBeforeWrite(): void {
-    const r = this.#evalSentinel();
-    if (!r.ok) throw new ControlPlaneTamperedError(r.detail);
-  }
+  verifyBeforeWrite = (): void => void this.#assertClean();
 
   #createTx(): StateTx {
     const db = this.#db;
@@ -710,7 +711,7 @@ export class SqliteStateStore implements StateStorePort {
     this.#inTx = true;
     try {
       const pre = this.#evalSentinel();
-      if (!pre.ok) throw new ControlPlaneTamperedError(pre.detail);
+      if ('ok' in pre) throw new ControlPlaneTamperedError(pre.detail);
       const result = fn(this.#createTx());
       if (isThenable(result)) {
         Promise.resolve(result).then(undefined, () => undefined);
@@ -718,7 +719,7 @@ export class SqliteStateStore implements StateStorePort {
       }
       if (this.#readOnly) return result;
       const nextSentinel = this.#captureSentinel();
-      if (nextSentinel.ino !== pre.cur.ino || nextSentinel.dataVersion !== pre.cur.dataVersion) {
+      if (nextSentinel.ino !== pre.ino || nextSentinel.dataVersion !== pre.dataVersion) {
         throw new ControlPlaneTamperedError('Control-plane changed during transaction');
       }
       this.#db.exec('COMMIT;');

@@ -555,24 +555,35 @@ export function sha256Hex(input: string): string {
 /** events 表不可变链：sha256(prev_event_hash || kind || payload_json)。 */
 export function computeEventHash(prevHash: string, kind: string, payloadJson: string): string { return sha256Hex(prevHash + kind + payloadJson); }
 
-export interface EventHashEntry { readonly kind: string; readonly payloadJson: string; readonly eventHash: string; }
+/** 链上一项的最小投影：kind + payload_json（哈希输入）+ 已存储的 event_hash。 */
+export interface EventHashEntry {
+  readonly kind: string;
+  readonly payloadJson: string;
+  readonly eventHash: string;
+}
 
+/**
+ * 三态结论：
+ * - `valid`：非空且逐条复算一致；
+ * - `unverified`：0 条事件——空集没有可复算的输入，任何人都能得到 GENESIS 头，恒自洽，因此不算「通过」；
+ * - `broken`：第 `brokenAtIndex` 项与复算结果不符。
+ */
 export type EventChainCheck =
-  | { readonly ok: true; readonly headHash: string }
-  | { readonly ok: false; readonly brokenAtIndex: number; readonly expected: string; readonly actual: string };
+  | { readonly ok: true; readonly status: 'valid'; readonly headHash: string }
+  | { readonly ok: false; readonly status: 'unverified'; readonly count: 0 }
+  | { readonly ok: false; readonly status: 'broken'; readonly brokenAtIndex: number; readonly expected: string; readonly actual: string };
 
-/** 逐条复算并校验 events 不可变哈希链。 */
-export function verifyEventHashChain(entries: readonly EventHashEntry[], initialPrevHash: string = GENESIS_HASH,): EventChainCheck {
+/** 逐条复算并校验 events 不可变哈希链；空集不判通过（见 `EventChainCheck` 三态说明）。 */
+export function verifyEventHashChain(entries: readonly EventHashEntry[], initialPrevHash: string = GENESIS_HASH): EventChainCheck {
+  if (entries.length === 0) return { ok: false, status: 'unverified', count: 0 };
   let prev = initialPrevHash;
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i] as EventHashEntry;
     const expected = computeEventHash(prev, entry.kind, entry.payloadJson);
-    if (entry.eventHash !== expected) {
-      return { ok: false, brokenAtIndex: i, expected, actual: entry.eventHash };
-    }
+    if (entry.eventHash !== expected) return { ok: false, status: 'broken', brokenAtIndex: i, expected, actual: entry.eventHash };
     prev = expected;
   }
-  return { ok: true, headHash: prev };
+  return { ok: true, status: 'valid', headHash: prev };
 }
 
 /** 跨轮返工指纹：sha256(sorted(reqId + ':' + status + ':' + normalizedGap))。 */

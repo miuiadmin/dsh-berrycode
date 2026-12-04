@@ -354,7 +354,8 @@ describe('sqlite-store', () => {
     // Hash-chained events verify cleanly
     const events = store.listEvents('run-1');
     expect(events.map((e) => e.kind)).toEqual(['transition', 'amendment']);
-    expect(verifyEventHashChain(events)).toEqual({ ok: true, headHash: events[1]!.eventHash });
+    // R15：三态结论新增 `status: 'valid'`，断言的链头契约保持不变。
+    expect(verifyEventHashChain(events)).toMatchObject({ ok: true, headHash: events[1]!.eventHash });
     expect(store.assertIntegritySentinel()).toEqual({ ok: true });
   });
 

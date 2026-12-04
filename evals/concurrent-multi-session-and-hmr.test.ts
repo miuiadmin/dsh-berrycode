@@ -1661,8 +1661,8 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
 
     const chainA = verifyEventHashChain(eventsA);
     const chainB = verifyEventHashChain(eventsB);
-    expect(chainA).toEqual({ ok: true, headHash: eventsA[eventsA.length - 1]!.eventHash });
-    expect(chainB).toEqual({ ok: true, headHash: eventsB[eventsB.length - 1]!.eventHash });
+    expect(chainA).toMatchObject({ ok: true, headHash: eventsA[eventsA.length - 1]!.eventHash });
+    expect(chainB).toMatchObject({ ok: true, headHash: eventsB[eventsB.length - 1]!.eventHash });
     if (!chainA.ok || !chainB.ok) throw new Error('Expected both event hash chains to be valid');
     expect(chainA.headHash).not.toBe(GENESIS_HASH);
     expect(chainB.headHash).not.toBe(GENESIS_HASH);
