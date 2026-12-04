@@ -7,7 +7,9 @@
  *   (a) the last `transition` event's `to` equals `runs.state`, `outcome` matches the transition's `outcome`
  *       exactly, and a PAUSED run's `pause_reason` equals the pause transition's `pauseReason`/`reason`.
  *
- * Exceptions (fail-closed by construction, resume is refused under CONTROL_PLANE_TAMPERED):
+ * Exceptions:
+ *   - Pre-F-03 berry_step(cancel|pause) appended a second transition without the terminal outcome or durable pause
+ *     reason. Interpret only the exact pair written by that host; never modify events or bypass the hash/anchor.
  *   - `PAUSED` + `pause_reason = CONTROL_PLANE_TAMPERED`: the direct-SQL fallback pause in the host writes no
  *     transition event, so its shape (any last transition, outcome NULL) is accepted.
  *   - a run without any transition event is only skipped when the row is still in its `createRun` shape (pause_reason
@@ -32,6 +34,7 @@ interface RunConsistencyRow {
 
 interface EventRow {
   readonly kind: string;
+  readonly unit_id: string | null;
   readonly event_hash: string;
   readonly payload_json: string;
 }
@@ -40,19 +43,41 @@ type ReadDb = { prepare(sql: string): { all(...params: unknown[]): unknown[] } }
 
 const TAMPERED = 'CONTROL_PLANE_TAMPERED' as const;
 
-function lastTransition(events: readonly EventRow[]): Record<string, unknown> | null | 'unparseable' {
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const ev = events[i]!;
-    if (ev.kind !== 'transition') continue;
-    try {
-      const parsed = JSON.parse(ev.payload_json) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'unparseable';
-      return parsed as Record<string, unknown>;
-    } catch {
-      return 'unparseable';
-    }
+function transitionPayload(event: EventRow): Record<string, unknown> | 'unparseable' {
+  try {
+    const parsed = JSON.parse(event.payload_json) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'unparseable';
+    return parsed as Record<string, unknown>;
+  } catch {
+    return 'unparseable';
   }
-  return null;
+}
+
+function exactPayload(actual: Record<string, unknown>, expected: Record<string, unknown>): boolean {
+  return Object.keys(actual).length === Object.keys(expected).length &&
+    Object.entries(expected).every(([key, value]) => Object.hasOwn(actual, key) && actual[key] === value);
+}
+
+/** Infer from the two historical transitions, not from the row being verified. */
+function legacyStepPair(
+  events: readonly EventRow[],
+  index: number,
+  last: Record<string, unknown>,
+): 'cancel' | 'pause_scoping' | null {
+  const event = last['event'];
+  const reason = last['reason'];
+  if (event !== 'cancel' && event !== 'pause_scoping') return null;
+  if (typeof reason !== 'string' || events[index]?.unit_id !== null) return null;
+  const edge = { event, from: 'SCOPING', to: event === 'cancel' ? 'IDLE' : 'PAUSED' };
+  if (!exactPayload(last, { ...edge, reason })) return null;
+  let previous = index - 1;
+  while (previous >= 0 && events[previous]?.kind !== 'transition') previous -= 1;
+  const firstEvent = events[previous];
+  if (!firstEvent || firstEvent.unit_id !== null) return null;
+  const first = transitionPayload(firstEvent);
+  if (first === 'unparseable') return null;
+  const expected = { ...edge, ...(event === 'cancel' ? { outcome: 'cancelled' } : {}), ...(reason ? { reason } : {}) };
+  return exactPayload(first, expected) ? event : null;
 }
 
 function consistencyDetail(run: RunConsistencyRow, events: readonly EventRow[]): string | null {
@@ -61,18 +86,22 @@ function consistencyDetail(run: RunConsistencyRow, events: readonly EventRow[]):
   const outcome = (run.outcome ?? null) as RunOutcome;
   const pauseReason = run.pause_reason;
   if (state === 'PAUSED' && pauseReason === TAMPERED) return null;
-  const last = lastTransition(events);
+  const index = events.findLastIndex((event) => event.kind === 'transition');
   // No transition at all: only a row still in its createRun shape may have none. Anything else on such a row was written
   // outside the hash chain (deleted history + edited row, or an edited fresh row).
-  if (last === null) return creationShapeDetail(run);
+  if (index < 0) return creationShapeDetail(run);
+  const last = transitionPayload(events[index]!);
   if (last === 'unparseable') return `Run/event consistency tamper detected on open for ${id}: last transition payload is not a JSON object`;
   const to = typeof last['to'] === 'string' ? last['to'] : null;
   if (to !== state) return stateDetail(id, state, to);
-  const eventOutcome = (last['outcome'] ?? null) as RunOutcome;
+  const legacy = legacyStepPair(events, index, last);
+  const eventOutcome = legacy === 'cancel' ? 'cancelled' : ((last['outcome'] ?? null) as RunOutcome);
   if (eventOutcome !== outcome) return outcomeDetail(id, outcome, eventOutcome);
   if (state !== 'PAUSED') return null;
-  // Forced pause written by the fail-closed direct fallback (state=PAUSED, outcome NULL, no PAUSED transition).
-  if (to !== 'PAUSED') return outcome === null ? null : `Run/event consistency tamper detected on open for ${id}: forced PAUSED run carries outcome=${outcome}`;
+  if (legacy === 'pause_scoping') {
+    // In the historical writer, the note was never a persisted pause reason.
+    return pauseReason === null ? null : tamper(id, `runs.pause_reason=${pauseReason} but the legacy pause records no reason`);
+  }
   return pauseReasonDetail(id, pauseReason, (last['pauseReason'] ?? last['reason'] ?? null) as string | null);
 }
 
@@ -108,7 +137,7 @@ export function verifyRunsEventConsistency(db: ReadDb): string | null {
     .all() as RunConsistencyRow[];
   for (const run of runs) {
     const events = db
-      .prepare('SELECT kind,event_hash,payload_json FROM events WHERE run_id = ? ORDER BY seq ASC')
+      .prepare('SELECT kind,unit_id,event_hash,payload_json FROM events WHERE run_id = ? ORDER BY seq ASC')
       .all(run.run_id) as EventRow[];
     const chain = verifyEventHashChain(
       events.map((e) => ({ kind: e.kind, eventHash: e.event_hash, payloadJson: e.payload_json })),

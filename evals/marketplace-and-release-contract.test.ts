@@ -503,7 +503,7 @@ describe('marketplace & release contract', () => {
       const pkg = readPackageJson(pkgDir);
       const label = `${pkgDir}/package.json`;
 
-      expect(pkg.version, `${label} version`).toBe('2.1.1');
+      expect(pkg.version, `${label} version`).toBe('2.1.2');
       expect(pkg.license, `${label} license`).toBe('MIT');
       expect(pkg.type, `${label} type`).toBe('module');
 
