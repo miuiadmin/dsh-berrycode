@@ -40,6 +40,7 @@
  * Run with: node examples/run-bundle-partial-clone-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
 import { perfBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -1555,6 +1556,7 @@ async function main() {
     const dbPath = store.dbPath;
     assert.ok(dbPath.startsWith(dshHome), `SQLite DB must reside under external DSH_HOME: ${dbPath}`);
 
+    await reviewT2Fixture(hostMain, agent, 'services/assets-ts/tests/rendition.test.ts');
     const lockRes = parseJson(
       await hostMain.callBerryTool(
         'berry_plan',

@@ -319,6 +319,9 @@ describe("oracle argv, machine reports, and verification-chain semantics", () =>
       const start = await executeBerryCommand('/berry fix chain', { sessionId: 's-w73-4', workspaceRoot: repo }, { state, service, config: { dshHome } });
       expect(start.ok).toBe(true);
       openStores.push(state.stores.get(repo)!);
+      expect(await call('berry_plan', {
+        action: 'preflight', evidence: ['Fixture defines the chain verifier failure boundary'], blockingQuestions: [],
+      })).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
       expect((await call('berry_plan', {
         action: 'lock_plan',
@@ -357,6 +360,9 @@ describe("oracle argv, machine reports, and verification-chain semantics", () =>
         JSON.parse((await tools1.find((t) => t.name === name)!.execute(args, { sessionId: 's-w73-5' })).content);
 
       expect((await executeBerryCommand('/berry test cwd persist', { sessionId: 's-w73-5', workspaceRoot: repo }, { state: state1, service: service1, config: { dshHome } })).ok).toBe(true);
+      expect(await call1('berry_plan', {
+        action: 'preflight', evidence: ['Fixture specifies sdk/control-ts as the oracle cwd'], blockingQuestions: [],
+      })).toMatchObject({ ok: true, clarification: { status: 'closed' } });
       expect((await call1('berry_plan', {
         action: 'lock_plan',
         reqs: [{ reqId: 'REQ-SDK', statement: 'SDK add works' }],

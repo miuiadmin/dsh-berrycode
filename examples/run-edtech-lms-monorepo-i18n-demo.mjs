@@ -14,6 +14,7 @@
  * Run with: node examples/run-edtech-lms-monorepo-i18n-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { fixtureDecision, reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1304,18 +1305,16 @@ async function main() {
     host.registerAgent(agent);
 
     let wfSeq = 0;
-    const allReqIds = ['REQ-VITEST-I18N', 'REQ-GO-PROCTOR', 'REQ-PY-IRT', 'CLAR-I18N-1'];
+    const allReqIds = ['REQ-VITEST-I18N', 'REQ-GO-PROCTOR', 'REQ-PY-IRT'];
     const reqEvidenceSymbol = new Map([
       ['REQ-VITEST-I18N', 'evaluateMultilingualCohort'],
       ['REQ-GO-PROCTOR', 'CountValidUTF8Runes'],
       ['REQ-PY-IRT', 'irt_2pl_probability'],
-      ['CLAR-I18N-1', 'tsconfig.base.json'],
     ]);
     const reqEvidenceRef = new Map([
       ['REQ-VITEST-I18N', 'packages/lms-assessment/src/index.ts:24'],
       ['REQ-GO-PROCTOR', 'services/proctor-go/proctor/proctor.go:9'],
       ['REQ-PY-IRT', 'services/analytics-py/analytics/irt.py:3'],
-      ['CLAR-I18N-1', 'config/tsconfig.strict.json:1'],
     ]);
 
     host.setWorkflowHandler(async (opts) => {
@@ -1330,9 +1329,7 @@ async function main() {
           result: Promise.resolve({
             codebaseSummary:
               '1,700+ file Global EdTech LMS monorepo with 5-script i18n modules (中文/日本語/한국어/العربية/Кириллица + 4-byte emoji), 3-level nested tsconfig extends, and Vitest + Go + Python oracles.',
-            blockingQuestions: [
-              { id: 'Q-LMS-1', question: 'Confirm all 3 built-in runners (Vitest, Go go test -json, Python unittest) run with 0 custom verifiers under core.quotepath=true?' },
-            ],
+            blockingQuestions: [fixtureDecision('Q-LMS-1', 'LMS verification', 'Require the three built-in runners under core.quotepath=true and enforce noUncheckedIndexedAccess across the 3-level tsconfig chain?', 'Lock the strict tsconfig chain and run Vitest, Go, and Python without custom verifiers', 'Allow a looser tsconfig chain or custom verifiers')],
             autoResolvedDecisions: [
               { topic: 'tsconfig-chain', decision: 'Enforce 3-level nested tsconfig extends (base -> config/tsconfig.strict.json -> package)', evidence: 'config/tsconfig.strict.json:1' },
             ],
@@ -1375,37 +1372,10 @@ async function main() {
     demo.tier(3);
     assert.equal(bootSummary.state, 'SCOPING');
 
-    assert.equal(parseJson(await host.callBerryTool('berry_plan', { action: 'preflight' }, agent)).ok, true);
-    host.emit('session/event', {
-      type: 'ask_user/resolved',
-      sessionId,
-      payload: {
-        answers: [
-          {
-            id: 'Q-LMS-1',
-            answer: 'Confirmed: keep core.quotepath=true, lock tsconfig.base.json & config/tsconfig.strict.json, and prove Vitest + Go + Python with 0 custom verifiers.',
-          },
-        ],
-      },
-    });
-    assert.equal(
-      parseJson(
-        await host.callBerryTool(
-          'berry_plan',
-          {
-            action: 'record_clarification',
-            items: [
-              {
-                reqId: 'CLAR-I18N-1',
-                statement: 'Nested 3-level tsconfig.json extends chain must enforce noUncheckedIndexedAccess across all 5-script and 4-byte emoji modules.',
-              },
-            ],
-          },
-          agent,
-        ),
-      ).ok,
-      true,
-    );
+    const { clarificationReqId } = await reviewT3Fixture(host, agent, { 'Q-LMS-1': 'accept' });
+    allReqIds.push(clarificationReqId);
+    reqEvidenceSymbol.set(clarificationReqId, 'tsconfig.base.json');
+    reqEvidenceRef.set(clarificationReqId, 'config/tsconfig.strict.json:1');
 
     const lockPlanRes = parseJson(
       await host.callBerryTool(
@@ -1431,7 +1401,7 @@ async function main() {
               wave: 1,
               title: 'REQ-VITEST-I18N: 5-script + emoji cohort assessment aggregator 🎓',
               scopeSummary: 'Implement packages/lms-assessment/src/index.ts',
-              reqIds: ['REQ-VITEST-I18N', 'CLAR-I18N-1'],
+              reqIds: ['REQ-VITEST-I18N', clarificationReqId],
               dependsOn: [],
               allowedWriteGlobs: ['packages/lms-assessment/src/**'],
             },
@@ -1462,7 +1432,7 @@ async function main() {
             {
               oracleId: 'orc-vitest-i18n',
               kind: 'unit',
-              reqIds: ['REQ-VITEST-I18N', 'CLAR-I18N-1'],
+              reqIds: ['REQ-VITEST-I18N', clarificationReqId],
               argv: [VITEST_BIN, 'run', 'packages/lms-assessment/tests/assessment.test.ts'],
               lockedTestPaths: ['packages/lms-assessment/tests/assessment.test.ts'],
               timeoutTier: 'fast_30s',

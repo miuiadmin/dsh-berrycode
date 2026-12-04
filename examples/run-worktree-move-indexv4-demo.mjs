@@ -53,6 +53,7 @@
  * Run with: node examples/run-worktree-move-indexv4-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -1424,6 +1425,7 @@ try {
   assert.equal(storeOld.assertIntegritySentinel().ok, true);
   assert.equal(tmsState.stores.get(wtNew), undefined, 'No store may be keyed by the future moved path yet');
 
+  await reviewT2Fixture(hostTms, ctxOld, tmsTestRel);
   const lockPlan = parseJson(
     await hostTms.callBerryTool(
       'berry_plan',

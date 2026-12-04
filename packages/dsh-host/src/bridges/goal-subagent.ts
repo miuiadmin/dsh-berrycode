@@ -254,6 +254,33 @@ async function releaseLegacyGoal(
   return true;
 }
 
+/** A human amendment can return an executing run to SCOPING. Do not drive that goal while the user is deciding. */
+export async function disarmOwnedGoalForPlanning(ctx: DshContext, agent: DshAgent | undefined, runId: string): Promise<void> {
+  const ref = getGoalRefStore(undefined, ctx).runGoals.get(runId);
+  const goals = probeGoalsService(ctx, agent);
+  if (!ref || !agent || !goals?.get || !goals.disarm) return;
+  try {
+    const live = extractGoalRef(await goals.get(agent));
+    if (live?.goalId === ref.goalId) await goals.disarm(agent);
+  } catch {
+    // No other goal is an acceptable target.
+  }
+}
+
+async function resumeOwnedGoal(
+  goals: DshGoalsService, agent: DshAgent | undefined, runId: string, store: GoalRefStore,
+): Promise<unknown> {
+  const owned = store.runGoals.get(runId);
+  if (!owned || !agent || !goals.get || !goals.resume) return undefined;
+  const live = await goals.get(agent);
+  const ref = extractGoalRef(live);
+  if (!ref || ref.goalId !== owned.goalId || typeof ref.revision !== 'number') return undefined;
+  const view = live as Record<string, unknown>;
+  if (view.phase === 'complete') return undefined;
+  if (view.phase === 'active' && view.activation === 'armed') return live;
+  return goals.resume(agent, { id: ref.goalId, revision: ref.revision });
+}
+
 /** 优先挂载原生 ctx.goals 驱动长跑；精简 Profile 缺失时无异常降级至 agent.followup。 */
 export async function ensureRunGoalDriver(
   ctx: DshContext,
@@ -266,6 +293,8 @@ export async function ensureRunGoalDriver(
   const goalStore = getGoalRefStore(state, ctx);
   if (goals?.create) {
     try {
+      const resumed = await resumeOwnedGoal(goals, agent, input.runId, goalStore);
+      if (resumed) return { driver: 'goals', goal: resumed };
       const req = {
         objective: input.objective,
         ...(input.maxGoalRounds !== undefined ? { maxGoalRounds: input.maxGoalRounds } : {}),

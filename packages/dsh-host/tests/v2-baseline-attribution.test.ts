@@ -9,6 +9,7 @@ import type { DshPluginConfig, DshToolExecution, DshToolResult } from '../src/ds
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
 import { createBerryToolDefinitions } from '../src/tools.js';
 import { baselineFailureSignature, isBaselineAttributedFailure } from '../src/v2-oracle-baseline.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 const cleanupPaths: string[] = [];
 const cleanupStates: BerrycodeRuntimeState[] = [];
@@ -84,6 +85,7 @@ async function lockRun(
     runId, workspaceRoot: repoRoot, ownerSessionId: sessionId, ownerPid: process.pid, leaseMs: 60_000,
     tier: 2, state: 'SCOPING', originalObjective: 'Baseline attribution', baseCommitSha: baseSha,
   });
+  seedClosedClarification(store, runId);
   const defs = createBerryToolDefinitions(service, state, { runAnalyzers: false, config });
   const byName = new Map(defs.map((d) => [d.name, d]));
   const call = async (tool: 'berry_plan' | 'berry_step', args: Record<string, unknown>) =>

@@ -15,6 +15,7 @@
  * Run with: node examples/run-nested-worktree-bisect-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -429,6 +430,7 @@ async function main() {
   const sentinelNested = storeNested.assertIntegritySentinel();
   assert.equal(sentinelNested.ok, true, `False CONTROL_PLANE_TAMPERED on wt-nested: ${sentinelNested.detail}`);
 
+  await reviewT2Fixture(hostNested, nestedCtx, 'tests/calc.test.mjs');
   const lockNested = parseJson(
     await hostNested.callBerryTool(
       'berry_plan',

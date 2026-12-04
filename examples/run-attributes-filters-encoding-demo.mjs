@@ -38,6 +38,7 @@
  * Run with: node examples/run-attributes-filters-encoding-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -867,6 +868,7 @@ async function main() {
     demo.tier(2);
     assert.equal(store.assertIntegritySentinel().ok, true);
 
+    await reviewT2Fixture(hostMain, ctx, 'services/content-ts/tests/content.test.ts');
     const lockRes = parseJson(
       await hostMain.callBerryTool('berry_plan', {
         action: 'lock_plan',

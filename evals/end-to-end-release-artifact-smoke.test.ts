@@ -18,6 +18,8 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
+import type { DshPreStepDecision, DshPreStepPayload } from '../packages/dsh-host/src/index.js';
+import type { ClarificationView } from '../packages/dsh-host/src/tiered-clarification.js';
 
 function loadClassicClientBundle<T>(bundlePath: string): T {
   let loaded: { readonly id: string; readonly factory: (req: (id: string) => unknown) => T } | undefined;
@@ -424,6 +426,23 @@ function createStandaloneT3MockHost() {
       };
       return dispatch(exec, () => result);
     },
+    dispatchHumanClarificationReply: async (text: string, execCtx: StandaloneExecCtx): Promise<DshPreStepDecision> => {
+      const payload: DshPreStepPayload = {
+        agent: execCtx.agent, turn: 2, step: 1,
+        messages: [{
+          id: 'human-clarification-reply', role: 'user', source: { kind: 'user' },
+          content: [{ type: 'text', text }],
+        }],
+      };
+      const hooks = [...(listeners.get('agent/pre-step') ?? [])] as Array<
+        (input: DshPreStepPayload, next: () => Promise<DshPreStepDecision>) => Promise<DshPreStepDecision>
+      >;
+      const next = async (): Promise<DshPreStepDecision> => {
+        const hook = hooks.shift();
+        return hook ? hook(payload, next) : { kind: 'enter', messages: payload.messages };
+      };
+      return next();
+    },
     dispose: (): void => {
       while (cleanups.length > 0) {
         cleanups.pop()?.();
@@ -705,10 +724,10 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
                   id: 'Q1',
                   header: 'Rounding Mode',
                   question: 'Should invoice totals round to nearest cent (2 decimal places)?',
-                  multi_select: false,
+                  recommendedOptionId: 'A',
                   options: [
-                    { label: 'Yes (Recommended)', description: 'Standard half-up cent rounding' },
-                    { label: 'No', description: 'Return unrounded floating point value' },
+                    { id: 'A', label: 'Yes', description: 'Standard half-up cent rounding' },
+                    { id: 'B', label: 'No', description: 'Return unrounded floating point value' },
                   ],
                 },
               ],
@@ -723,7 +742,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
           workflowId: 'wf-preflight-release-interop',
         });
 
-        // Stage 1: Clarification (host-captured ask_user_question answer -> record_clarification)
+        // Stage 1: Reject a synthetic tool answer, then record an authenticated human text choice
         await host.dispatchAskUserTool(
           {
             isError: false,
@@ -735,19 +754,31 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
           execCtx,
         );
 
-        const clarRes = await host.callTool(
-          'berry_plan',
-          {
-            action: 'record_clarification',
-            items: [{ reqId: 'CLAR-1', statement: 'Round invoice totals to 2 decimal places (nearest cent)' }],
-          },
-          execCtx,
-        );
-        expect(clarRes.isError, clarRes.content).toBe(false);
-        expect(parseToolJson<{ ok: boolean; ultracodeClarified: boolean }>(clarRes)).toMatchObject({
-          ok: true,
-          ultracodeClarified: true,
+        const round = parseToolJson<{ clarification: ClarificationView }>(preflightRes).clarification;
+        expect(round).toMatchObject({ status: 'awaiting', questions: [{ id: 'Q1' }] });
+        if (round.status !== 'awaiting') throw new Error('Expected an awaiting clarification round');
+
+        // A synthetic tool result and model-authored items cannot settle the round.
+        const forged = await host.callTool('berry_plan', {
+          action: 'record_clarification', items: [{ reqId: 'CLAR-FORGED', statement: 'Model-authored choice' }],
+        }, execCtx);
+        expect(forged.isError, forged.content).toBe(true);
+        expect(parseToolJson<{ code: string; detail: string }>(forged)).toMatchObject({
+          code: 'GUARD_BLOCKED', detail: expect.stringContaining('model-authored CLAR items'),
         });
+        const stillAwaiting = await host.callTool('berry_plan', { action: 'record_clarification' }, execCtx);
+        expect(stillAwaiting.isError, stillAwaiting.content).toBe(false);
+        expect(parseToolJson<{ clarification: ClarificationView }>(stillAwaiting).clarification).toEqual(round);
+
+        // Explicit user-origin text passes through the registered host ingress, not the model tool.
+        const reply = await host.dispatchHumanClarificationReply(`berry reply ${round.roundId} Q1=A`, execCtx);
+        expect(reply).toMatchObject({ kind: 'enter', messages: [{ source: { kind: 'dsh-berrycode' } }] });
+        const clarRes = await host.callTool('berry_plan', { action: 'record_clarification' }, execCtx);
+        expect(clarRes.isError, clarRes.content).toBe(false);
+        const closed = parseToolJson<{ clarification: ClarificationView }>(clarRes).clarification;
+        expect(closed).toMatchObject({ status: 'closed', clarityReqIds: [`CLAR-${runId}-${activeSummary!.objectiveRevision}-Q1`] });
+        if (closed.status !== 'closed') throw new Error('Expected a host-closed clarification');
+        const clarReqId = closed.clarityReqIds[0]!;
 
         // Stage 2: lock_plan with REQ-1, u-1, and real node --test oracle
         const lockRes = await host.callTool(
@@ -768,7 +799,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
                 seq: 1,
                 wave: 1,
                 title: 'Implement invoice pricing calculator',
-                reqIds: ['REQ-1', 'CLAR-1'],
+                reqIds: ['REQ-1', clarReqId],
                 dependsOn: [],
                 allowedWriteGlobs: ['src/pricing.mjs'],
               },
@@ -776,7 +807,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
             oracles: [
               {
                 oracleId: 'orc-pricing',
-                reqIds: ['REQ-1', 'CLAR-1'],
+                reqIds: ['REQ-1', clarReqId],
                 kind: 'unit',
                 argv: [process.execPath, '--test', 'tests/pricing.test.mjs'],
                 lockedTestPaths: ['tests/pricing.test.mjs'],
@@ -928,7 +959,7 @@ describe('End-to-End Release Artifact Binary-to-Binary Smoke', () => {
               verdict: 'READY_FOR_100PCT_CLOSEOUT',
               requirementAudit: [
                 { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', evidenceSymbol: 'computeInvoiceTotal', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'computeInvoiceTotal', gap: '' },
+                { reqId: clarReqId, status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'computeInvoiceTotal', gap: '' },
               ],
               evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
               planMandatedDefects: [],

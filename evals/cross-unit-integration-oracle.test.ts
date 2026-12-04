@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { DshPreStepDecision, DshUserMessage } from '../packages/dsh-host/src/dsh-types.js';
 import {
   verifyAssessmentTruth,
   type AssessmentAuditReport,
@@ -398,6 +399,14 @@ function createCompiledHostHarness() {
     setWorkflowHandler: (fn: (opts: WorkflowStartOpts) => Promise<WorkflowRunHandle> | WorkflowRunHandle): void => {
       workflowHandler = fn;
     },
+    submitHumanText: async (agent: MockAgent, turn: number, text: string): Promise<DshPreStepDecision> => {
+      const preStep = listeners.get('agent/pre-step')?.[0];
+      if (!preStep) throw new Error('Host did not register the pre-step bridge');
+      const messages: DshUserMessage[] = [{
+        id: `user-turn-${turn}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }],
+      }];
+      return await preStep({ agent, messages, turn, step: 1 }, async () => ({ kind: 'enter', messages })) as DshPreStepDecision;
+    },
     emit: (event: string, ...args: unknown[]): void => {
       for (const fn of [...(listeners.get(event) ?? [])]) {
         fn(...args);
@@ -700,6 +709,10 @@ describe('Cross-Unit Deferred Integration Oracles & P4 Bare evidenceRef (Built p
         execCtx,
       );
       expect(startReply).toContain('Started T2 run');
+      const preflight = await harness.callTool('berry_plan', {
+        action: 'preflight', evidence: ['Fixture defines auth, billing, and the shared integration contract'], blockingQuestions: [],
+      }, execCtx);
+      expect(JSON.parse(preflight.content)).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
       const summary = service.getActiveRunSummary(sessionId);
       expect(summary).not.toBeNull();
@@ -840,6 +853,10 @@ describe('Cross-Unit Deferred Integration Oracles & P4 Bare evidenceRef (Built p
         execCtx,
       );
       expect(startReply).toContain('Started T2 run');
+      const preflight = await harness.callTool('berry_plan', {
+        action: 'preflight', evidence: ['Fixture defines auth, billing, and the shared integration contract'], blockingQuestions: [],
+      }, execCtx);
+      expect(JSON.parse(preflight.content)).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
       const runId = String(service.getActiveRunSummary(sessionId)!.runId);
       const store = state.stores.get(repoRoot)!;
@@ -1009,25 +1026,31 @@ describe('Cross-Unit Deferred Integration Oracles & P4 Bare evidenceRef (Built p
             autoResolvedDecisions: [
               { topic: 'Test runner', decision: 'Use node --test', evidence: 'tests/auth.test.mjs:1' },
             ],
-            blockingQuestions: [],
+            blockingQuestions: [{
+              id: 'Q1', header: 'Supported tiers', question: 'Which billing tiers must auth and billing support?',
+              recommendedOptionId: 'A', multi_select: false, options: [
+                { id: 'A', label: 'Starter and pro only', description: 'Exclude enterprise from this release' },
+                { id: 'B', label: 'Starter, pro, and enterprise', description: 'Apply the same tier contract in both modules' },
+              ],
+            }],
           }),
         };
       });
 
       const preflightRes = await harness.callTool('berry_plan', { action: 'preflight' }, execCtx);
       expect(preflightRes.isError, preflightRes.content).toBe(false);
+      const preflight = JSON.parse(preflightRes.content) as { clarification: { roundId: string } };
+      expect(preflight).toMatchObject({ ok: true, workflowId: 'wf-preflight-s3', clarification: { status: 'awaiting' } });
 
-      const clarRes = await harness.callTool(
-        'berry_plan',
-        {
-          action: 'record_clarification',
-          items: [{ reqId: 'CLAR-1', statement: 'Support starter, pro, and enterprise tiers consistently' }],
-        },
-        execCtx,
-      );
+      const reply = await harness.submitHumanText(execCtx.agent, 2, `berry reply ${preflight.clarification.roundId} Q1=B`);
+      expect(reply).toMatchObject({ kind: 'enter', messages: [{ content: [{ text: expect.stringContaining('authenticated clarification reply') }] }] });
+      const clarityReqId = `CLAR-${runId}-1-Q1`;
+      const clarRes = await harness.callTool('berry_plan', { action: 'record_clarification' }, execCtx);
       expect(clarRes.isError, clarRes.content).toBe(false);
+      expect(JSON.parse(clarRes.content)).toMatchObject({ ok: true, clarification: { status: 'closed', clarityReqIds: [clarityReqId] } });
 
-      const lockRes = await harness.callTool('berry_plan', buildCrossUnitPlanArgs(['CLAR-1']), execCtx);
+
+      const lockRes = await harness.callTool('berry_plan', buildCrossUnitPlanArgs([clarityReqId]), execCtx);
       expect(lockRes.isError, lockRes.content).toBe(false);
 
       // Execute u-1 then u-2 so all oracles (including orc-integration) are proven and run reaches VERIFYING
@@ -1057,7 +1080,7 @@ describe('Cross-Unit Deferred Integration Oracles & P4 Bare evidenceRef (Built p
         requirementAudit: [
           { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: authRef, evidenceSymbol: 'authenticateUser', gap: '' },
           { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: billingRef, evidenceSymbol: 'TIER_PRICE_CENTS', gap: '' },
-          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: authRef, evidenceSymbol: 'authenticateUser', gap: '' },
+          { reqId: clarityReqId, status: 'VERIFIED_100', evidenceRef: authRef, evidenceSymbol: 'authenticateUser', gap: '' },
         ],
         evidenceAudit: {
           allOraclesProvenAndFresh: true,

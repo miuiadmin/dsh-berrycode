@@ -8,8 +8,10 @@ import { SqliteStateStore } from '@berrycode/engines';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DshContext, DshToolDefinition, DshToolExecution, DshToolResult } from '../src/dsh-types.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
+import { acceptNativeClarification, acceptTextClarification, type ClarificationView } from '../src/tiered-clarification.js';
 import { createBerryToolDefinitions, registerBerryTools, type ToolHostHooks } from '../src/tools.js';
 import { hasUnitTargetStub } from '../src/v2-tool-gates.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 const cleanupPaths: string[] = [];
 const cleanupStates: BerrycodeRuntimeState[] = [];
@@ -57,6 +59,25 @@ function setupHarness(opts: { tier?: 2 | 3; runId?: string; sessionId?: string; 
     return def.execute(args, makeExec(tool, sess, args));
   };
   return { state, service, store, defs, byName, call, workspaceRoot, sessionId, runId };
+}
+
+const authQuestion = {
+  id: 'Q1', header: 'Authentication', question: 'JWT or Session?', recommendedOptionId: 'A',
+  options: [
+    { id: 'A', label: 'Session cookies', description: 'Keep server-managed sessions' },
+    { id: 'B', label: 'JWT tokens', description: 'Use stateless signed tokens' },
+  ],
+};
+
+function pendingClarification(res: DshToolResult): Extract<ClarificationView, { status: 'awaiting' }> {
+  expect(res.isError).toBe(false);
+  const view = parseBody(res).clarification as ClarificationView | undefined;
+  if (view?.status !== 'awaiting') throw new Error('Expected preflight to issue a clarification round');
+  return view;
+}
+
+function clarificationContext(h: ReturnType<typeof setupHarness>) {
+  return { store: h.store, run: h.store.runInShortTx((tx) => tx.getRun(h.runId))! };
 }
 
 function passReceipt(oracleId: string, coveredPaths: readonly string[] = []): OracleExecutionReceipt {
@@ -129,13 +150,13 @@ describe('BerryCode tool latching & registration', () => {
     const cmdHost = register(false);
     expect(visible(cmdHost.registered)).toEqual([]);            // 桌面/Web：T0 零工具，/berry 可用
     expect(planActionEnum(cmdHost.registered)).not.toContain('start');
-    expect(cmdHost.registered.find((d) => d.name === 'berry_plan')!.description).not.toContain('action="start"');
+    expect(cmdHost.registered.find((d) => d.name === 'berry_plan')!.description).not.toMatch(/\bstart\b.*no run is active/i);
     cmdHost.dispose();
 
     const noCmdHost = register(true);
     expect(visible(noCmdHost.registered)).toEqual(['berry_plan']); // ACP/headless：自举入口可见
     expect(planActionEnum(noCmdHost.registered)).toContain('start');
-    expect(noCmdHost.registered.find((d) => d.name === 'berry_plan')!.description).toContain('action="start"');
+    expect(noCmdHost.registered.find((d) => d.name === 'berry_plan')!.description).toMatch(/\bstart\b.*no run is active/i);
     noCmdHost.dispose();
   });
 
@@ -189,12 +210,32 @@ describe('berry_plan actions', () => {
     expect(parseBody(replay)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
   });
 
+  it('requires T2 local evidence and closes zero-question preflight with no user receipt', async () => {
+    const h = setupHarness({ tier: 2 });
+    const rc = clarificationContext(h);
+    const noProof = await h.call('berry_plan', { action: 'preflight', blockingQuestions: [] });
+    expect(noProof.isError).toBe(true);
+    expect(parseBody(noProof)).toMatchObject({ code: 'GUARD_BLOCKED', detail: expect.stringMatching(/evidence/i) });
+    expect(h.store.getClarificationCheckpoint(h.runId, rc.run.objectiveRevision)).toBeNull();
+
+    const evidence = ['The existing authentication test defines the required compatibility contract'];
+    const pre = await h.call('berry_plan', { action: 'preflight', evidence, blockingQuestions: [] });
+    expect(pre.isError).toBe(false);
+    expect(parseBody(pre)).toMatchObject({
+      action: 'preflight', clarification: { status: 'closed', roundsUsed: 0, questionsShown: 0, clarityReqIds: [] },
+    });
+    const saved = h.store.getClarificationCheckpoint(h.runId, rc.run.objectiveRevision)!;
+    expect(JSON.parse(saved.payloadJson)).toMatchObject({ proof: { kind: 'local', evidence }, snapshot: { status: 'closed', rounds: [] } });
+    expect(h.store.getActiveRun(h.workspaceRoot)?.ultracodeClarified).toBe(false);
+    expect(h.store.runInShortTx((tx) => tx.listRequirements(h.runId))).toEqual([]);
+  });
+
   it('enforces preflight -> record_clarification -> lock_plan -> refine_sketch invariants', async () => {
     const refinedSlices: string[] = [];
     const hooks: ToolHostHooks = {
       runPreflightWorkflow: vi.fn(async ({ runId }) => ({
         workflowId: `wf-pre-${runId}`,
-        blockingQuestions: [{ id: 'q1', prompt: 'JWT or Session?' }],
+        blockingQuestions: [authQuestion],
         codebaseSummary: 'Clean TS workspace',
       })),
       onSliceRefined: (runId, sliceId) => { refinedSlices.push(`${runId}:${sliceId}`); },
@@ -205,36 +246,62 @@ describe('berry_plan actions', () => {
     mkdirSync(join(h.workspaceRoot, 'tests'), { recursive: true });
     writeFileSync(join(h.workspaceRoot, 'tests', 'auth.test.mjs'), 'export const x = 1;\n');
 
-    // record_clarification before preflight -> GUARD_BLOCKED
-    const earlyClar = await h.call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Use JWT' }] });
+    const earlyClar = await h.call('berry_plan', { action: 'record_clarification' });
     expect(earlyClar.isError).toBe(true);
-    expect(parseBody(earlyClar).code).toBe('GUARD_BLOCKED');
+    expect(parseBody(earlyClar)).toMatchObject({ code: 'GUARD_BLOCKED', detail: expect.stringMatching(/preflight/i) });
 
-    // preflight executes hook, stores receipt, logs assessment event
     const pre = await h.call('berry_plan', { action: 'preflight' });
-    expect(pre.isError).toBe(false);
+    const awaiting = pendingClarification(pre);
     expect(parseBody(pre)).toMatchObject({ ok: true, workflowId: 'wf-pre-run-1', codebaseSummary: 'Clean TS workspace' });
-    expect(h.state.preflightReceipts.get(h.runId)?.blockingQuestionCount).toBe(1);
-    expect(h.store.listEvents(h.runId).some((e) => e.kind === 'assessment')).toBe(true);
+    expect(awaiting).toMatchObject({ roundsUsed: 1, questionsShown: 1, questions: [authQuestion] });
+    expect(hooks.runPreflightWorkflow).toHaveBeenCalledTimes(1);
+    const rc = clarificationContext(h);
+    const saved = h.store.getClarificationCheckpoint(h.runId, rc.run.objectiveRevision)!;
+    expect(JSON.parse(saved.payloadJson)).toMatchObject({
+      proof: { kind: 'workflow', workflowId: 'wf-pre-run-1' },
+      snapshot: { status: 'open', rounds: [{ status: 'issued', answers: [] }] },
+    });
 
-    // blockingQuestionCount > 0 without human answer -> GUARD_BLOCKED
-    const fakeClar = await h.call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Guess JWT' }] });
-    expect(fakeClar.isError).toBe(true);
-    expect(parseBody(fakeClar).code).toBe('GUARD_BLOCKED');
+    const stillPending = await h.call('berry_plan', { action: 'record_clarification' });
+    expect(parseBody(stillPending)).toMatchObject({ ok: true, clarification: { status: 'awaiting', roundId: awaiting.roundId } });
+    const earlyLock = await h.call('berry_plan', { action: 'lock_plan' });
+    expect(earlyLock.isError).toBe(true);
+    expect(parseBody(earlyLock)).toMatchObject({ code: 'GUARD_BLOCKED', detail: expect.stringMatching(/clarification/i) });
+    expect(h.store.getClarificationCheckpoint(h.runId, rc.run.objectiveRevision)).toEqual(saved);
+    expect(h.store.runInShortTx((tx) => tx.listRequirements(h.runId))).toEqual([]);
 
-    // Provide recorded human answer -> succeeds & sets ultracode_clarified = 1
-    h.state.clarificationAnswers.set(h.runId, [{ questionId: 'q1', answer: 'JWT' }]);
-    const clar = await h.call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Use JWT tokens' }] });
+    // Adopt the verified native selection, deliberately not the recommended option.
+    const card = awaiting.nativeRequest.questions[0]!;
+    const chosen = card.options.find((option) => option.label === 'B. JWT tokens')!;
+    expect(acceptNativeClarification(rc, {
+      sessionId: h.sessionId, callId: 'verified-call', toolName: 'ask_user_question', questions: [card],
+      answers: [{ questionId: card.id, selected: [chosen.label] }],
+    })).toMatchObject({ status: 'record' });
+    const adopted = h.store.getClarificationCheckpoint(h.runId, rc.run.objectiveRevision)!;
+    expect(adopted.seq).toBeGreaterThan(saved.seq);
+    expect(JSON.parse(adopted.payloadJson)).toMatchObject({
+      source: { kind: 'native', sessionId: h.sessionId, roundId: awaiting.roundId, callId: 'verified-call' },
+      snapshot: { status: 'open', rounds: [{ status: 'answered', answers: [{ questionId: 'Q1', optionId: 'B' }] }] },
+    });
+    const clar = await h.call('berry_plan', { action: 'record_clarification' });
     expect(clar.isError).toBe(false);
-    expect(parseBody(clar)).toMatchObject({ ok: true, clarifiedCount: 1, ultracodeClarified: true });
+    const clarReqId = `CLAR-${h.runId}-${rc.run.objectiveRevision}-Q1`;
+    expect(parseBody(clar)).toMatchObject({ ok: true, clarification: { status: 'closed', clarityReqIds: [clarReqId] } });
     expect(h.store.getActiveRun(h.workspaceRoot)?.ultracodeClarified).toBe(true);
+    expect(h.store.runInShortTx((tx) => tx.listRequirements(h.runId))).toMatchObject([
+      { reqId: clarReqId, kind: 'CLAR', status: 'active', statement: 'JWT or Session? — JWT tokens' },
+    ]);
+    const closed = h.store.getClarificationCheckpoint(h.runId, rc.run.objectiveRevision)!;
+    expect(closed.seq).toBeGreaterThan(adopted.seq);
+    expect(JSON.parse(closed.payloadJson)).toMatchObject({ snapshot: { status: 'closed' } });
+
 
     // lock_plan missing behavioral oracle -> GUARD_BLOCKED + rollback (nothing written!)
     const badLock = await h.call('berry_plan', {
       action: 'lock_plan', sliceId: 'S-1',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Sign JWT' }],
-      units: [{ unitId: 'U-1', kind: 'task', title: 'Impl JWT', reqIds: ['REQ-1', 'CLAR-1'], allowedWriteGlobs: ['src/jwt.ts'] }],
-      oracles: [{ oracleId: 'O-STAT', reqIds: ['REQ-1', 'CLAR-1'], kind: 'static', argv: ['tsc', '--noEmit'] }],
+      units: [{ unitId: 'U-1', kind: 'task', title: 'Impl JWT', reqIds: ['REQ-1', clarReqId], allowedWriteGlobs: ['src/jwt.ts'] }],
+      oracles: [{ oracleId: 'O-STAT', reqIds: ['REQ-1', clarReqId], kind: 'static', argv: ['tsc', '--noEmit'] }],
     });
     expect(badLock.isError).toBe(true);
     expect(parseBody(badLock).code).toBe('GUARD_BLOCKED');
@@ -249,12 +316,12 @@ describe('berry_plan actions', () => {
         { reqId: 'REQ-2', kind: 'REQ', statement: 'Refresh JWT' },
       ],
       units: [
-        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, title: 'Slice 1', reqIds: ['REQ-1', 'CLAR-1'] },
-        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, title: 'Impl JWT', reqIds: ['REQ-1', 'CLAR-1'], allowedWriteGlobs: ['src/jwt.ts'] },
+        { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, title: 'Slice 1', reqIds: ['REQ-1', clarReqId] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, title: 'Impl JWT', reqIds: ['REQ-1', clarReqId], allowedWriteGlobs: ['src/jwt.ts'] },
         { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, title: 'Slice 2', reqIds: ['REQ-2'] },
       ],
       oracles: [
-        { oracleId: 'O-1', reqIds: ['REQ-1', 'CLAR-1', 'REQ-2'], kind: 'unit', argv: ['node', '--test', 'tests/auth.test.mjs'], lockedTestPaths: ['tests/auth.test.mjs'] },
+        { oracleId: 'O-1', reqIds: ['REQ-1', clarReqId, 'REQ-2'], kind: 'unit', argv: ['node', '--test', 'tests/auth.test.mjs'], lockedTestPaths: ['tests/auth.test.mjs'] },
       ],
     });
     expect(goodLock.isError).toBe(false);
@@ -324,9 +391,7 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
     writeFileSync(join(h.workspaceRoot, 'src', 'add.mjs'), 'export function add(a, b) { return a + b; }\n');
     writeFileSync(join(h.workspaceRoot, 'add.test.mjs'), `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './src/add.mjs';\ntest('adds numbers', () => { assert(add(2, 3) === 5); });\n`);
 
-    // Preflight (local fallback path) & clarify
-    await h.call('berry_plan', { action: 'preflight' });
-    await h.call('berry_plan', { action: 'record_clarification', items: [] });
+    seedClosedClarification(h.store, h.runId);
 
     // Lock plan with 2 tasks
     const lock = await h.call('berry_plan', {
@@ -427,6 +492,7 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
     git(['commit', '-m', 'init']);
 
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot, hooks: { runAnalyzers: false } });
+    seedClosedClarification(h.store, h.runId);
     let failNum = 0;
     const mockVerifier: BerrycodeVerifierExt = {
       id: 'mock-v',
@@ -512,6 +578,7 @@ describe('berry_step lifecycle, verification, failure ladder & closeout', () => 
 
   it('routes ENV_INFRA and SUSPECTED_FLAKE through failure ladder without burning retryRung until caps', async () => {
     const h = setupHarness({ tier: 2 });
+    seedClosedClarification(h.store, h.runId);
     let mode: 'ENV_INFRA' | 'SUSPECTED_FLAKE' = 'ENV_INFRA';
     h.service.registerVerifier({
       id: 'flaky-v',
@@ -636,6 +703,7 @@ describe('berry_recall & external DB tamper fail-closed', () => {
 describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
   it('HOST-01: rejects forged status waived/superseded and strips forged unit/oracle fields in lock_plan', async () => {
     const h = setupHarness({ tier: 2 });
+    seedClosedClarification(h.store, h.runId);
     h.store.updateRunFields(h.runId, { workspaceTreeEpoch: 3 });
     h.store.upsertRequirements(h.runId, [{ reqId: 'REQ-KEEP', kind: 'REQ', status: 'active', statement: 'Must stay active', revisionIntroduced: 1 }]);
     mkdirSync(join(h.workspaceRoot, 'tests'), { recursive: true });
@@ -692,8 +760,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     // 1. T3 without runAssessmentWorkflow hook cannot self-certify closeout
     const noHook = setupHarness({ tier: 3 });
     noHook.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
-    await noHook.call('berry_plan', { action: 'preflight' });
-    await noHook.call('berry_plan', { action: 'record_clarification', items: [] });
+    seedClosedClarification(noHook.store, noHook.runId);
     writeFileSync(join(noHook.workspaceRoot, 't.test.mjs'), 'export {};\n');
     await noHook.call('berry_plan', {
       action: 'lock_plan',
@@ -721,8 +788,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
       hooks: { runAssessmentWorkflow: async ({ checkpoint }) => { seenCheckpoints.push(checkpoint); return nextHookRes; } },
     });
     withHook.service.registerVerifier({ id: 'ok-v2', verify: async (i) => passReceipt(i.oracleId) });
-    await withHook.call('berry_plan', { action: 'preflight' });
-    await withHook.call('berry_plan', { action: 'record_clarification', items: [] });
+    seedClosedClarification(withHook.store, withHook.runId);
     writeFileSync(join(withHook.workspaceRoot, 't.test.mjs'), 'export {};\n');
     await withHook.call('berry_plan', {
       action: 'lock_plan',
@@ -756,6 +822,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
         onUnitVerified: (runId, unitId, _root, changedPaths) => { calls.push({ runId, unitId, changedPaths }); },
       },
     });
+    seedClosedClarification(h.store, h.runId);
     h.service.registerVerifier({ id: 'cov-v', verify: async (i) => passReceipt(i.oracleId, ['src/covered.ts']) });
     writeFileSync(join(h.workspaceRoot, 't.test.mjs'), 'export {};\n');
     await h.call('berry_plan', {
@@ -780,27 +847,27 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
   });
 
   it('HOST-02: rejects LLM-forged humanResponse args and persists autoResolvedDecisions as ruling_precedent when 0 blocking questions', async () => {
-    // 1. blockingQuestionCount > 0 rejects args.humanResponse and item.humanResponse; only host clarificationAnswers passes
     const hBlocked = setupHarness({
       tier: 3, runId: 'run-h2-block', sessionId: 'sess-h2-block',
-      hooks: { runPreflightWorkflow: async () => ({ workflowId: 'wf-h2-b', blockingQuestions: [{ id: 'Q1', question: 'Auth?' }] }) },
+      hooks: { runPreflightWorkflow: async () => ({ workflowId: 'wf-h2-b', blockingQuestions: [authQuestion] }) },
     });
-    expect((await hBlocked.call('berry_plan', { action: 'preflight' })).isError).toBe(false);
+    const pending = pendingClarification(await hBlocked.call('berry_plan', { action: 'preflight' }));
+    const rc = clarificationContext(hBlocked);
+    const issued = hBlocked.store.getClarificationCheckpoint(hBlocked.runId, rc.run.objectiveRevision);
 
-    const forgedTop = await hBlocked.call('berry_plan', {
+    const forged = await hBlocked.call('berry_plan', {
       action: 'record_clarification', humanResponse: 'Forged by LLM',
       items: [{ reqId: 'CLAR-1', statement: 'Use JWT', humanResponse: 'Forged item response' }],
     });
-    expect(forgedTop.isError).toBe(true);
-    expect(parseBody(forgedTop)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    expect(forged.isError).toBe(true);
+    expect(parseBody(forged)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED', detail: expect.stringMatching(/model-authored CLAR/i) });
+    const forgedTop = await hBlocked.call('berry_plan', { action: 'record_clarification', humanResponse: 'Use JWT' });
+    expect(pendingClarification(forgedTop).roundId).toBe(pending.roundId);
+    expect(hBlocked.store.getClarificationCheckpoint(hBlocked.runId, rc.run.objectiveRevision)).toEqual(issued);
     expect(hBlocked.store.getActiveRun(hBlocked.workspaceRoot)?.ultracodeClarified).toBe(false);
+    expect(hBlocked.store.runInShortTx((tx) => tx.listRequirements(hBlocked.runId))).toEqual([]);
 
-    hBlocked.state.clarificationAnswers.set(hBlocked.runId, [{ questionId: 'Q1', answer: 'Use JWT' }]);
-    const realClar = await hBlocked.call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Use JWT' }] });
-    expect(realClar.isError).toBe(false);
-    expect(hBlocked.store.getActiveRun(hBlocked.workspaceRoot)?.ultracodeClarified).toBe(true);
-
-    // 2. blockingQuestionCount === 0 persists autoResolvedDecisions into ledger_notes(kind='ruling_precedent')
+    // A zero-question workflow persists its supported rulings without inventing CLARs.
     const hAuto = setupHarness({
       tier: 3, runId: 'run-h2-auto', sessionId: 'sess-h2-auto',
       hooks: {
@@ -814,11 +881,18 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
         }),
       },
     });
-    expect((await hAuto.call('berry_plan', { action: 'preflight' })).isError).toBe(false);
-    expect(hAuto.state.preflightReceipts.get(hAuto.runId)?.autoResolvedDecisions).toHaveLength(2);
-    const autoClar = await hAuto.call('berry_plan', { action: 'record_clarification', items: [] });
+    const autoPre = await hAuto.call('berry_plan', { action: 'preflight' });
+    expect(autoPre.isError).toBe(false);
+    expect(parseBody(autoPre)).toMatchObject({
+      ok: true, workflowId: 'wf-h2-a', autoResolvedCount: 2,
+      clarification: { status: 'record', questionsShown: 0, roundsUsed: 0 },
+    });
+    expect(hAuto.store.getActiveRun(hAuto.workspaceRoot)?.ultracodeClarified).toBe(false);
+    const autoClar = await hAuto.call('berry_plan', { action: 'record_clarification' });
     expect(autoClar.isError).toBe(false);
-    expect(parseBody(autoClar)).toMatchObject({ ok: true, autoResolvedCount: 2, ultracodeClarified: true });
+    expect(parseBody(autoClar)).toMatchObject({ ok: true, clarification: { status: 'closed', clarityReqIds: [] } });
+    expect(hAuto.store.getActiveRun(hAuto.workspaceRoot)?.ultracodeClarified).toBe(true);
+    expect(hAuto.store.runInShortTx((tx) => tx.listRequirements(hAuto.runId))).toEqual([]);
     const rulings = hAuto.store.listLedgerNotes(hAuto.workspaceRoot, 'ruling_precedent');
     expect(rulings).toHaveLength(2);
     expect(rulings.map((n) => n.title).sort()).toEqual(['Formatter', 'Test runner']);
@@ -839,6 +913,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     git(['commit', '-m', 'init']);
 
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot });
+    seedClosedClarification(h.store, h.runId);
     const lock = await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Calc' }],
@@ -904,6 +979,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     git(['add', '-A']);
     git(['commit', '-m', 'init']);
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot, hooks: { runAnalyzers: false } });
+    seedClosedClarification(h.store, h.runId);
     const lock = await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'App' }],
@@ -949,6 +1025,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     git(['add', '-A']); git(['commit', '-m', 'init']);
 
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot });
+    seedClosedClarification(h.store, h.runId);
     h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
     expect((h.byName.get('berry_step')?.parameters as { additionalProperties?: boolean })?.additionalProperties).toBe(false);
     expect(Object.keys((h.byName.get('berry_step')?.parameters?.properties ?? {}) as Record<string, unknown>)).not.toContain('diffText');
@@ -976,6 +1053,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
 
   it('R2-02 & R2-03: enforces lockedTestPaths coverage and blocks refine_sketch outside SCOPING / overwrite / empty / uncovered', async () => {
     const h = setupHarness({ tier: 2 });
+    seedClosedClarification(h.store, h.runId);
     mkdirSync(join(h.workspaceRoot, 'tests'), { recursive: true });
     writeFileSync(join(h.workspaceRoot, 'tests/app.test.mjs'), 'export const ok = 1;\n');
     writeFileSync(join(h.workspaceRoot, 'tests/other.test.mjs'), 'export const ok = 2;\n');
@@ -1057,6 +1135,7 @@ describe('HOST-01 / HOST-03 / HOST-04 hardening regressions', () => {
     git(['add', '-A']); git(['commit', '-m', 'init']);
 
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot });
+    seedClosedClarification(h.store, h.runId);
     h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
@@ -1125,13 +1204,17 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       checkSchema(schema);
       return Object.keys((schema.properties ?? {}) as Record<string, unknown>);
     };
-    expect(propsOf('berry_plan')).toEqual(expect.arrayContaining(['action', 'sliceId', 'reqs', 'units', 'oracles', 'items', 'tasks', 'newObjective', 'supersededReqIds', 'addedReqs', 'impactedUnitIds']));
+    const planProps = propsOf('berry_plan');
+    expect(planProps).toEqual(expect.arrayContaining(['action', 'sliceId', 'reqs', 'units', 'oracles', 'evidence', 'blockingQuestions', 'tasks', 'reqIds', 'newObjective', 'supersededReqIds', 'addedReqs', 'impactedUnitIds']));
+    expect(planProps).not.toContain('items');
+    expect(planProps).not.toContain('humanResponse');
     expect(propsOf('berry_step')).toEqual(expect.arrayContaining(['action', 'unitId', 'summary', 'checkpoint', 'scopePath', 'title', 'finalSummary']));
     expect(propsOf('berry_recall')).toEqual(expect.arrayContaining(['action', 'query', 'scopePath', 'maxBytes', 'ceiling', 'dueAt', 'maxFileLoc', 'upgradePlan']));
   });
 
   it('DC-02: runs 2-probe flaky check on config.autoFlakyProbe=true and persists debt note on ISOLATE_DEBT', async () => {
     const h = setupHarness({ tier: 2, hooks: { config: { autoFlakyProbe: true } } });
+    seedClosedClarification(h.store, h.runId);
     const markerDir = makeTempDir('berry-flake-marker-');
     const marker = join(markerDir, 'seen');
     writeFileSync(join(h.workspaceRoot, 'flaky.test.mjs'), `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { existsSync, writeFileSync } from 'node:fs';\ntest('flaky', () => { const p = ${JSON.stringify(marker)}; if (!existsSync(p)) { writeFileSync(p, '1'); assert(false, 'transient'); } assert(1 === 1); });\n`);
@@ -1156,6 +1239,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       tier: 2,
       hooks: { dispatchR2Subagent: async (a) => { dispatches.push(a); return { dispatched: true, selection: 'frontier' }; } },
     });
+    seedClosedClarification(h.store, h.runId);
     let n = 0;
     h.service.registerVerifier({ id: 'fail-v', verify: async (i) => ({ oracleId: i.oracleId, ok: false, exitCode: 1, durationMs: 5, passedCount: 0, failedCount: 1, skippedCount: 0, failureCategory: 'DETERMINISTIC_CODE_DEFECT', errorCode: 'ORACLE_FAILED', coveredPaths: [], v8DiffCoverage: null, summary: `boom #${++n}` }) });
     writeFileSync(join(h.workspaceRoot, 'r2.test.mjs'), 'export {};\n');
@@ -1195,9 +1279,15 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     const badPre = await h.call('berry_plan', { action: 'preflight' });
     expect(badPre.isError).toBe(true);
     expect(parseBody(badPre)).toMatchObject({ ok: false, code: 'SHELL_WORKFLOW_REJECTED', workflowId: 'wf-bad-pre' });
+    const rc = clarificationContext(h);
+    expect(h.store.getClarificationCheckpoint(h.runId, rc.run.objectiveRevision)).toBeNull();
     rejectPreflight = false;
-    expect((await h.call('berry_plan', { action: 'preflight' })).isError).toBe(false);
-    expect((await h.call('berry_plan', { action: 'record_clarification', items: [] })).isError).toBe(false);
+    const goodPre = await h.call('berry_plan', { action: 'preflight' });
+    expect(goodPre.isError).toBe(false);
+    expect(parseBody(goodPre)).toMatchObject({ workflowId: 'wf-ok-pre', clarification: { status: 'record', questionsShown: 0 } });
+    const recorded = await h.call('berry_plan', { action: 'record_clarification' });
+    expect(recorded.isError).toBe(false);
+    expect(parseBody(recorded)).toMatchObject({ clarification: { status: 'closed', clarityReqIds: [] } });
 
     // AUD2-05: lock_plan, claim_unit, submit_unit, assess, refine_sketch each reset turnStopInterventions
     h.state.turnStopInterventions.set(h.runId, 1);
@@ -1247,6 +1337,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
 
   it('DC-10: upgrades dueAt / maxFileLoc debt notes to upgrade_due and blocks close with I5 until retired', async () => {
     const h = setupHarness({ tier: 2 });
+    seedClosedClarification(h.store, h.runId);
     h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
     writeFileSync(join(h.workspaceRoot, 'd.test.mjs'), 'export {};\n');
     writeFileSync(join(h.workspaceRoot, 'big.ts'), 'line1\nline2\nline3\nline4\n');
@@ -1281,6 +1372,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
 
   it('T2 slice completion marks parent slice done directly without sliceCloseoutRequired', async () => {
     const h = setupHarness({ tier: 2 });
+    seedClosedClarification(h.store, h.runId);
     h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
     writeFileSync(join(h.workspaceRoot, 't2.test.mjs'), 'export {};\n');
     expect((await h.call('berry_plan', {
@@ -1319,6 +1411,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     );
 
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot, baseCommitSha: baseSha, hooks: { runAnalyzers: false } });
+    seedClosedClarification(h.store, h.runId);
     // Verify legacy STEP_PARAMS coverage fields were stripped & additionalProperties is false
     const stepSchema = h.byName.get('berry_step')!.parameters as { properties: Record<string, unknown>; additionalProperties?: boolean };
     expect(stepSchema.additionalProperties).toBe(false);
@@ -1408,6 +1501,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
 
     const seenAnalyzerPaths: string[][] = [];
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot });
+    seedClosedClarification(h.store, h.runId);
     h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
     h.service.registerAnalyzer({ id: 'spy-a', analyze: async (_root, paths) => { seenAnalyzerPaths.push([...paths]); return []; } });
     expect((await h.call('berry_plan', {
@@ -1447,7 +1541,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
   it('W7-04: berry_recall(retire_debt) verifies maxFileLoc before retiring and evaluateDebtLedger unblocks sole-maxFileLoc upgrade_due notes once back within limit', async () => {
     const h = setupHarness({ tier: 3, hooks: { runAssessmentWorkflow: async () => ({ ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT', workflowId: 'wf-w704' }) } });
     h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
-    h.store.updateRunFields(h.runId, { ultracodeClarified: true });
+    seedClosedClarification(h.store, h.runId);
     writeFileSync(join(h.workspaceRoot, 't.test.mjs'), 'export {};\n');
     writeFileSync(join(h.workspaceRoot, 'big.ts'), '1\n2\n3\n4\n');
     expect((await h.call('berry_plan', {
@@ -1489,7 +1583,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
   it('W10-02 & W10-03: requires human auth for dueAt/flake/upgrade_due non-LOC debt retirement, rejects symlink/dir/escape scopePath, and restores dual maxFileLoc+future dueAt debt to active', async () => {
     const h = setupHarness({ tier: 3, hooks: { runAssessmentWorkflow: async () => ({ ok: true, verdict: 'READY_FOR_100PCT_CLOSEOUT', workflowId: 'wf-w1002' }) } });
     h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
-    h.store.updateRunFields(h.runId, { ultracodeClarified: true });
+    seedClosedClarification(h.store, h.runId);
     writeFileSync(join(h.workspaceRoot, 't.test.mjs'), 'export {};\n');
     writeFileSync(join(h.workspaceRoot, 'dual.ts'), '1\n2\n3\n4\n');
     writeFileSync(join(h.workspaceRoot, 'tiny.ts'), '1\n');
@@ -1541,6 +1635,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       tier: 2,
       hooks: { dispatchR2Subagent: async () => { throw new Error('subagent service crashed'); } },
     });
+    seedClosedClarification(h.store, h.runId);
     let n = 0;
     h.service.registerVerifier({ id: 'fv', verify: async (i) => ({ oracleId: i.oracleId, ok: false, exitCode: 1, durationMs: 2, passedCount: 0, failedCount: 1, skippedCount: 0, failureCategory: 'DETERMINISTIC_CODE_DEFECT', errorCode: 'ORACLE_FAILED', coveredPaths: [], v8DiffCoverage: null, summary: `boom-${++n}` }) });
     writeFileSync(join(h.workspaceRoot, 'r2.test.mjs'), 'export {};\n');
@@ -1567,6 +1662,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
 
   it('DC-13: persists lastFailureSig across fresh tool instance so R0 -> R2 duplicate-signature escalation survives restart/HMR', async () => {
     const h = setupHarness({ tier: 2 });
+    seedClosedClarification(h.store, h.runId);
     writeFileSync(join(h.workspaceRoot, 'dc13.test.mjs'), 'export {};\n');
     h.service.registerVerifier({
       id: 'same-err',
@@ -1603,8 +1699,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
       },
     });
     writeFileSync(join(h.workspaceRoot, 'amd.test.mjs'), 'export {};\n');
-    await h.call('berry_plan', { action: 'preflight' });
-    await h.call('berry_plan', { action: 'record_clarification', items: [] });
+    seedClosedClarification(h.store, h.runId);
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'R2' }],
@@ -1633,8 +1728,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
   it('W13-03: refine_sketch blocks tied-seq and multi-wave sketches until preceding non-sketch and earlier tied-seq sketches finish', async () => {
     const h = setupHarness({ tier: 3 });
     writeFileSync(join(h.workspaceRoot, 'w1303.test.mjs'), 'export {};\n');
-    await h.call('berry_plan', { action: 'preflight' });
-    await h.call('berry_plan', { action: 'record_clarification', items: [] });
+    seedClosedClarification(h.store, h.runId);
     h.store.upsertRequirements(h.runId, [
       { reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'R1', revisionIntroduced: 1 },
       { reqId: 'REQ-2', kind: 'REQ', status: 'active', statement: 'R2', revisionIntroduced: 1 },
@@ -1669,6 +1763,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
   it('W13-04: clears lastFailureSig & mem.failSigs on done/lock_plan and prefers hydrated DB null over stale mem.failSigs', async () => {
     let shouldFail = true;
     const h = setupHarness({ tier: 2 });
+    seedClosedClarification(h.store, h.runId);
     writeFileSync(join(h.workspaceRoot, 'w1304.test.mjs'), 'export {};\n');
     h.service.registerVerifier({
       id: 'v-w1304',
@@ -1699,6 +1794,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     // 2) Amend + lock_plan resets U-1 to R0; same failure must enter R1 (RETRY_SAME_CONTEXT), not jump to R2
     h.state.issueHumanAmendToken(h.runId, 'replan U-1');
     expect((await h.call('berry_plan', { action: 'amend', newObjective: 'Replan', supersededReqIds: [], addedReqs: [], impactedUnitIds: ['U-1'] })).isError).toBe(false);
+    seedClosedClarification(h.store, h.runId);
     expect((await h.call('berry_plan', {
       action: 'lock_plan',
       units: [{ unitId: 'U-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/a.ts'] }],
@@ -1751,10 +1847,11 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     // Start run-1 (T3) and prefix-similar concurrent run-10 (T2)
     state.latchSessionRun('s-1', 'run-1', ws1, 3);
     store1.createRun({ runId: 'run-1', workspaceRoot: ws1, ownerSessionId: 's-1', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'Run 1', baseCommitSha: '0'.repeat(16) });
-    store1.updateRunFields('run-1', { ultracodeClarified: true });
+    seedClosedClarification(store1, 'run-1');
 
     state.latchSessionRun('s-10', 'run-10', ws10, 2);
     store10.createRun({ runId: 'run-10', workspaceRoot: ws10, ownerSessionId: 's-10', ownerPid: process.pid, leaseMs: 60_000, tier: 2, state: 'SCOPING', originalObjective: 'Run 10', baseCommitSha: '0'.repeat(16) });
+    seedClosedClarification(store10, 'run-10');
 
     // Populate oracleMeta, sketchReqIds, failSigs, ladder, and attestations for run-1
     expect((await call('berry_plan', {
@@ -1805,7 +1902,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     state.stores.set(ws1, store1b);
     state.latchSessionRun('s-1', 'run-1', ws1, 3);
     store1b.createRun({ runId: 'run-1', workspaceRoot: ws1, ownerSessionId: 's-1', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'Run 1b', baseCommitSha: '0'.repeat(16) });
-    store1b.updateRunFields('run-1', { ultracodeClarified: true });
+    seedClosedClarification(store1b, 'run-1');
     expect((await call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-NEW', kind: 'REQ', statement: 'New' }],
@@ -1866,7 +1963,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     // Populate oracleMeta, sketchReqIds, failSigs, ladder, and attestations for run-ab
     state.latchSessionRun('s-ab', 'run-ab', ws, 3);
     store1.createRun({ runId: 'run-ab', workspaceRoot: ws, ownerSessionId: 's-ab', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'Abort run', baseCommitSha: '0'.repeat(16) });
-    store1.updateRunFields('run-ab', { ultracodeClarified: true });
+    seedClosedClarification(store1, 'run-ab');
     expect((await call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-OLD', kind: 'REQ', statement: 'Old' }],
@@ -1894,7 +1991,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     state.stores.set(ws, store2);
     state.latchSessionRun('s-ab', 'run-ab', ws, 3);
     store2.createRun({ runId: 'run-ab', workspaceRoot: ws, ownerSessionId: 's-ab', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'Fresh run', baseCommitSha: '0'.repeat(16) });
-    store2.updateRunFields('run-ab', { ultracodeClarified: true });
+    seedClosedClarification(store2, 'run-ab');
     expect((await call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }, { reqId: 'REQ-NEW', kind: 'REQ', statement: 'New' }],
@@ -2085,16 +2182,42 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     }
   });
 
-  it('AUD-TOOLS-HEADLESS-EMPTY-CLAR-05: rejects blank/missing statements in headless record_clarification without setting ultracodeClarified', async () => {
-    const h = setupHarness({ tier: 3, runId: 'run-clar-empty', state: 'SCOPING', hooks: { canAskUser: () => false } });
-    h.state.preflightReceipts.set(h.runId, { runId: h.runId, workflowId: 'wf-pf', blockingQuestionCount: 1, completedAt: Date.now() });
+  it('AUD-TOOLS-HEADLESS-EMPTY-CLAR-05: keeps a headless round open until an explicit verified text selection', async () => {
+    const h = setupHarness({ tier: 3, runId: 'run-clar-empty', hooks: {
+      canAskUser: () => false,
+      runPreflightWorkflow: async () => ({ workflowId: 'wf-pf', blockingQuestions: [authQuestion] }),
+    } });
+    const pre = await h.call('berry_plan', { action: 'preflight' });
+    expect(parseBody(pre)).toMatchObject({ canAskUser: false });
+    const pending = pendingClarification(pre);
+    expect(pending.textReplyExample).toMatch(new RegExp(`^berry reply ${pending.roundId} Q1=`));
+    const rc = clarificationContext(h);
+    const issued = h.store.getClarificationCheckpoint(h.runId, rc.run.objectiveRevision);
     for (const items of [[{ reqId: 'CLAR-1', statement: '   ' }], [{}]]) {
       const res = await h.call('berry_plan', { action: 'record_clarification', items });
       expect(res.isError).toBe(true);
-      expect(parseBody(res).code).toBe('GUARD_BLOCKED');
+      expect(parseBody(res)).toMatchObject({ code: 'GUARD_BLOCKED', detail: expect.stringMatching(/model-authored CLAR/i) });
     }
-    expect(h.store.runInShortTx((tx) => tx.getRun(h.runId))?.ultracodeClarified).toBe(false);
-    expect(h.store.runInShortTx((tx) => tx.listRequirements(h.runId))).toHaveLength(0);
+    expect(pendingClarification(await h.call('berry_plan', { action: 'record_clarification' })).roundId).toBe(pending.roundId);
+    expect(h.store.getClarificationCheckpoint(h.runId, rc.run.objectiveRevision)).toEqual(issued);
+    expect(h.store.getActiveRun(h.workspaceRoot)?.ultracodeClarified).toBe(false);
+    expect(h.store.runInShortTx((tx) => tx.listRequirements(h.runId))).toEqual([]);
+
+    expect(acceptTextClarification(rc, {
+      sessionId: h.sessionId, roundId: pending.roundId, selections: [{ questionId: 'Q1', optionId: 'B' }],
+    })).toMatchObject({ status: 'record' });
+    const adopted = h.store.getClarificationCheckpoint(h.runId, rc.run.objectiveRevision)!;
+    expect(JSON.parse(adopted.payloadJson)).toMatchObject({
+      source: { kind: 'user-text', sessionId: h.sessionId, roundId: pending.roundId },
+      snapshot: { rounds: [{ answers: [{ questionId: 'Q1', optionId: 'B' }] }] },
+    });
+    const recorded = await h.call('berry_plan', { action: 'record_clarification' });
+    expect(recorded.isError).toBe(false);
+    expect(parseBody(recorded)).toMatchObject({ clarification: { status: 'closed', roundsUsed: 1, questionsShown: 1 } });
+    expect(h.store.getActiveRun(h.workspaceRoot)?.ultracodeClarified).toBe(true);
+    expect(h.store.runInShortTx((tx) => tx.listRequirements(h.runId))).toMatchObject([
+      { kind: 'CLAR', statement: 'JWT or Session? — JWT tokens' },
+    ]);
   });
 
   it('V013-DRAFT-CANON-01 / V013-DRAFT-CLOSURE-02 / V013-FILTER-CLOSURE-03: canonicalizes lockedTestPaths, rejects wildcards, preserves node_modules/setup & frozen proven closures, and detects draft closure tamper', async () => {
@@ -2124,6 +2247,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     const db2 = SqliteStateStore.open({ dbPath: join(ws, 'state.db') });
     h.state.stores.set(ws, db2);
     db2.createRun({ runId: h.runId, workspaceRoot: ws, ownerSessionId: h.sessionId, ownerPid: process.pid, leaseMs: 60_000, tier: 2, state: 'SCOPING', originalObjective: 'Test', baseCommitSha: baseSha });
+    seedClosedClarification(db2, h.runId);
 
     // Reject wildcard lockedTestPaths
     expect((await h.call('berry_plan', {
@@ -2187,6 +2311,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     symlinkSync(join(ws, 'tests', 'base.test.mjs'), join(ws, 'links', 'link.test.mjs'));
 
     const h = setupHarness({ tier: 2, runId: 'run-w70-argv', workspaceRoot: ws, state: 'SCOPING', hooks: { runAnalyzers: false } });
+    seedClosedClarification(h.store, h.runId);
     const lock = await h.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Canonical argv' }, { reqId: 'REQ-2', kind: 'REQ', statement: 'Selector argv' }],
@@ -2226,6 +2351,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     symlinkSync(join(ws, 'tests', 'base.test.ts'), join(ws, 'tests', 'link.test.ts'));
 
     const h = setupHarness({ tier: 2, runId: 'run-w71-argv', workspaceRoot: ws, state: 'SCOPING', hooks: { runAnalyzers: false } });
+    seedClosedClarification(h.store, h.runId);
     for (const badArg of ['tests/evil.test.ts:2', 'tests/evil.test.ts:2:4', 'tests/missing.test.ts:1']) {
       const bad = await h.call('berry_plan', {
         action: 'lock_plan',
@@ -2274,6 +2400,7 @@ describe('AUD2-01 / AUD2-05 / AUD2-12 / DC-02 / DC-03 / DC-08 / DC-10 regression
     git(['commit', '-m', 'init']);
 
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot, hooks: { runAnalyzers: false } });
+    seedClosedClarification(h.store, h.runId);
     const disposeVerifier = h.service.registerVerifier({ id: 'w116-pass', verify: async (input) => passReceipt(input.oracleId) });
     try {
       const lock = await h.call('berry_plan', {
@@ -2310,6 +2437,7 @@ describe('F3/F4: diff-or-artifact and Red Receipt preconditions', () => {
     const testRel = 'tests/existing.test.mjs';
     const repoRoot = initRepoWithTest(testRel, "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.ok(true));\n");
     const h = setupHarness({ tier: 2, workspaceRoot: repoRoot, hooks: { runAnalyzers: false } });
+    seedClosedClarification(h.store, h.runId);
     const dispose = h.service.registerVerifier({ id: 'f3-v', verify: async (i) => passReceipt(i.oracleId) });
     try {
       const lock = await h.call('berry_plan', {
@@ -2348,6 +2476,7 @@ describe('F3/F4: diff-or-artifact and Red Receipt preconditions', () => {
 
     const strictRepo = initRepoWithTest(testRel, testBody);
     const strict = setupHarness({ tier: 2, workspaceRoot: strictRepo, hooks: { config: { requireRedReceipt: 'always' }, runAnalyzers: false } });
+    seedClosedClarification(strict.store, strict.runId);
     try {
       expect((await strict.call('berry_plan', { action: 'lock_plan', ...plan([testRel]) })).isError).toBe(false);
       expect((await strict.call('berry_step', { action: 'claim_unit', unitId: 'U-1' })).isError).toBe(false);
@@ -2360,6 +2489,7 @@ describe('F3/F4: diff-or-artifact and Red Receipt preconditions', () => {
 
     const defaultRepo = initRepoWithTest(testRel, testBody);
     const shippedDefault = setupHarness({ tier: 2, workspaceRoot: defaultRepo, hooks: { config: {}, runAnalyzers: false } });
+    seedClosedClarification(shippedDefault.store, shippedDefault.runId);
     try {
       expect((await shippedDefault.call('berry_plan', { action: 'lock_plan', ...plan([testRel]) })).isError).toBe(false);
       expect((await shippedDefault.call('berry_step', { action: 'claim_unit', unitId: 'U-1' })).isError).toBe(false);

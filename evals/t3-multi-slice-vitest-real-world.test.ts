@@ -438,6 +438,18 @@ function createCompiledHostHarness() {
       };
       return dispatch(exec, leaf);
     },
+    submitClarificationText: async (execCtx: MockExecCtx, text: string) => {
+      const messages = [{ id: 'human-clarification', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }];
+      const payload = { agent: execCtx.agent, turn: 2, step: 1, messages };
+      const handlers = [...(listeners.get('agent/pre-step') ?? [])];
+      const next = async (): Promise<unknown> => {
+        const handler = handlers.shift();
+        return handler ? handler(payload, next) : { kind: 'enter', messages };
+      };
+      const decision = await next() as { kind: string; messages: readonly { source: { kind: string } }[] };
+      expect(decision.kind).toBe('enter');
+      expect(decision.messages[0]?.source.kind).toBe('dsh-berrycode');
+    },
     dispose: (): void => {
       while (cleanups.length > 0) {
         cleanups.pop()?.();
@@ -754,37 +766,34 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
                   header: 'Currency rounding',
                   question: 'Round all converted USD totals to 2 decimal places?',
                   multi_select: false,
-                  options: [{ label: '2 decimals USD (Recommended)', description: 'Standard minor-unit USD rounding' }],
+                  recommendedOptionId: 'A',
+                  options: [{ id: 'A', label: '2 decimals USD', description: 'Apply standard USD minor-unit rounding' }, { id: 'B', label: 'Preserve unrounded USD', description: 'Retain full computed precision' }],
                 },
               ],
             }),
           };
         });
-        const preflight = parseJson<{ ok: boolean; workflowId: string; blockingQuestions: unknown[] }>(
-          await harness.callTool('berry_plan', { action: 'preflight' }, execCtx),
-        );
-        expect(preflight.ok).toBe(true);
-        expect(preflight.blockingQuestions).toHaveLength(1);
+        const preflight = await harness.callTool('berry_plan', { action: 'preflight' }, execCtx);
+        expect(preflight.isError, preflight.content).toBe(false);
+        const { clarification: round } = parseJson<{ clarification: { roundId: string; questions: { id: string }[] } }>(preflight);
+        expect(parseJson(preflight)).toMatchObject({ ok: true, workflowId: 'wf-preflight-commerce', clarification: { status: 'awaiting' } });
+        expect(round.questions.map(({ id }) => id)).toEqual(['Q1']);
 
-        // Human clarification via ask_user_question -> record_clarification
+        // An unrelated tool result is not a host-issued answer receipt.
         await harness.dispatchTool('ask_user_question', {}, execCtx, async () => ({
           isError: false,
-          content: JSON.stringify({
-            status: 'answered',
-            answers: [{ id: 'Q1', selected: ['2 decimals USD (Recommended)'] }],
-          }),
+          content: JSON.stringify({ status: 'answered', answers: [{ id: 'Q1', selected: ['2 decimals USD'] }] }),
         }));
-        const clarRes = parseJson<{ ok: boolean; ultracodeClarified: boolean }>(
-          await harness.callTool(
-            'berry_plan',
-            {
-              action: 'record_clarification',
-              items: [{ reqId: 'CLAR-1', statement: 'Round all USD monetary values to 2 decimal places' }],
-            },
-            execCtx,
-          ),
-        );
-        expect(clarRes).toMatchObject({ ok: true, ultracodeClarified: true });
+        const pending = await harness.callTool('berry_plan', { action: 'record_clarification' }, execCtx);
+        expect(parseJson(pending)).toMatchObject({ ok: true, clarification: { status: 'awaiting', roundId: round.roundId } });
+
+        await harness.submitClarificationText(execCtx, 'berry reply ' + round.roundId + ' Q1=A');
+        const clarRes = await harness.callTool('berry_plan', { action: 'record_clarification' }, execCtx);
+        expect(clarRes.isError, clarRes.content).toBe(false);
+        const { clarification: closed } = parseJson<{ clarification: { status: string; clarityReqIds: string[] } }>(clarRes);
+        expect(closed.status).toBe('closed');
+        expect(closed.clarityReqIds).toHaveLength(1);
+        const [roundingRequirement] = closed.clarityReqIds;
 
         // lock_plan: Slice 1 (u-1 [REQ-1, CLAR-1] + u-2 [REQ-2]) + Sketch Slice 2 (S-2 [REQ-3, REQ-4])
         const lockS1 = await harness.callTool(
@@ -803,7 +812,7 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
                 seq: 1,
                 isSketch: false,
                 title: 'Slice 1: Currency & Cart foundation',
-                reqIds: ['REQ-1', 'REQ-2', 'CLAR-1'],
+                reqIds: ['REQ-1', 'REQ-2', roundingRequirement],
               },
               {
                 unitId: 'u-1',
@@ -812,7 +821,7 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
                 seq: 1,
                 wave: 1,
                 title: 'Implement src/currency.mjs',
-                reqIds: ['REQ-1', 'CLAR-1'],
+                reqIds: ['REQ-1', roundingRequirement],
                 allowedWriteGlobs: ['src/currency.mjs'],
               },
               {
@@ -838,7 +847,7 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
               {
                 oracleId: 'orc-currency',
                 kind: 'unit',
-                reqIds: ['REQ-1', 'CLAR-1'],
+                reqIds: ['REQ-1', roundingRequirement],
                 argv: [VITEST_BIN, 'run', 'tests/currency.test.mjs'],
                 lockedTestPaths: ['tests/currency.test.mjs'],
                 timeoutTier: 'fast_30s',
@@ -995,7 +1004,7 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
               requirementAudit: [
                 { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:1', evidenceSymbol: 'roundMoney', gap: '' },
                 { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/cart.mjs:1', evidenceSymbol: 'createCart', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', evidenceSymbol: 'convertToBaseCurrency', gap: '' },
+                { reqId: roundingRequirement, status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', evidenceSymbol: 'convertToBaseCurrency', gap: '' },
               ],
               evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
               planMandatedDefects: [],
@@ -1210,7 +1219,7 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
               requirementAudit: [
                 { reqId: 'REQ-1', status: 'PARTIAL', evidenceRef: 'src/currency.mjs:1', evidenceSymbol: 'roundMoney', gap: 'currency codes are not normalized before rate lookup' },
                 { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/cart.mjs:1', evidenceSymbol: 'createCart', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', evidenceSymbol: 'convertToBaseCurrency', gap: '' },
+                { reqId: roundingRequirement, status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', evidenceSymbol: 'convertToBaseCurrency', gap: '' },
                 { reqId: 'REQ-3', status: 'VERIFIED_100', evidenceRef: 'src/discount.mjs:1', evidenceSymbol: 'PROMO_RULES', gap: '' },
                 { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/checkout.mjs:1', evidenceSymbol: 'roundMoney', gap: '' },
               ],
@@ -1321,7 +1330,7 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
               requirementAudit: [
                 { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:1', evidenceSymbol: 'roundMoney', gap: '' },
                 { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/cart.mjs:1', evidenceSymbol: 'createCart', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', evidenceSymbol: 'convertToBaseCurrency', gap: '' },
+                { reqId: roundingRequirement, status: 'VERIFIED_100', evidenceRef: 'src/currency.mjs:5', evidenceSymbol: 'convertToBaseCurrency', gap: '' },
                 { reqId: 'REQ-3', status: 'VERIFIED_100', evidenceRef: 'src/discount.mjs:1', evidenceSymbol: 'PROMO_RULES', gap: '' },
                 { reqId: 'REQ-4', status: 'VERIFIED_100', evidenceRef: 'src/checkout.mjs:1', evidenceSymbol: 'roundMoney', gap: '' },
               ],

@@ -23,6 +23,8 @@ import {
   verifyEventHashChain,
 } from '../packages/core/src/index.js';
 import { resolveExternalDbPath } from '../packages/engines/src/index.js';
+import type { DshPreStepDecision, DshPreStepPayload } from '../packages/dsh-host/src/index.js';
+import type { ClarificationView } from '../packages/dsh-host/src/tiered-clarification.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const LIB_INDEX_PATH = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
@@ -413,6 +415,7 @@ interface MultiSessionCordisHost {
     leaf: () => Promise<ToolResult> | ToolResult,
   ) => Promise<ToolResult>;
   dispatchAskUserTool: (result: ToolResult, execCtx: SessionExecContext) => Promise<ToolResult>;
+  dispatchHumanClarificationReply: (text: string, execCtx: SessionExecContext) => Promise<DshPreStepDecision>;
   disposeAsRemoval: () => void;
 }
 
@@ -836,6 +839,23 @@ function createMultiSessionCordisHost(): MultiSessionCordisHost {
       };
       return dispatchToolPipeline(exec, async () => result);
     },
+    dispatchHumanClarificationReply: async (text, execCtx) => {
+      const payload: DshPreStepPayload = {
+        agent: execCtx.agent, turn: 2, step: 1,
+        messages: [{
+          id: 'human-clarification-reply', role: 'user', source: { kind: 'user' },
+          content: [{ type: 'text', text }],
+        }],
+      };
+      const hooks = [...(eventListeners.get('agent/pre-step') ?? [])] as Array<
+        (input: DshPreStepPayload, next: () => Promise<DshPreStepDecision>) => Promise<DshPreStepDecision>
+      >;
+      const next = async (): Promise<DshPreStepDecision> => {
+        const hook = hooks.shift();
+        return hook ? hook(payload, next) : { kind: 'enter', messages: payload.messages };
+      };
+      return next();
+    },
     disposeAsRemoval,
   };
 
@@ -883,12 +903,12 @@ function makeThreeSessionContexts(repoRoot: string): {
 
 /**
  * Bootstraps Session A (`sess-owner`) into T3 UltraCode `EXECUTING`:
- * `/berry ultracode` -> host-direct Preflight (3 read-only agents) -> Clarification -> `lock_plan` (`u-1`, `REQ-1`, `CLAR-1`, real `node --test`).
+ * `/berry ultracode` -> host-direct Preflight (3 read-only agents) -> Clarification -> `lock_plan` (`u-1`, `REQ-1`, host-issued `CLAR-*`, real `node --test`).
  */
 async function startOwnerT3IntoExecuting(
   host: MultiSessionCordisHost,
   owner: SessionExecContext,
-): Promise<{ readonly runAId: string }> {
+): Promise<{ readonly runAId: string; readonly clarReqId: string }> {
   const startReply = await host.runCommandHandler(
     'berry',
     'ultracode "Implement order total calculator" --budget 15 --hours 2',
@@ -927,10 +947,10 @@ async function startOwnerT3IntoExecuting(
             id: 'Q1',
             header: 'Empty cart behavior',
             question: 'Should computeOrderTotal([]) return 0?',
-            multi_select: false,
+            recommendedOptionId: 'A',
             options: [
-              { label: 'Return 0 (Recommended)', description: 'Zero total for empty arrays' },
-              { label: 'Throw', description: 'Reject empty input' },
+              { id: 'A', label: 'Return 0', description: 'Zero total for empty arrays' },
+              { id: 'B', label: 'Throw', description: 'Reject empty input' },
             ],
           },
         ],
@@ -942,7 +962,7 @@ async function startOwnerT3IntoExecuting(
   expect(preflightRes.isError, preflightRes.content).toBe(false);
   expect(parseToolJson(preflightRes)).toMatchObject({ ok: true, workflowId: 'wf-preflight-owner' });
 
-  // Stage 1: Clarification captured via host tools/post-execute ask_user_question + record_clarification
+  // Stage 1: Reject a synthetic tool answer, then record an authenticated human text choice
   await host.dispatchAskUserTool(
     {
       isError: false,
@@ -953,16 +973,29 @@ async function startOwnerT3IntoExecuting(
     },
     owner,
   );
-  const clarRes = await host.callBerryTool(
-    'berry_plan',
-    {
-      action: 'record_clarification',
-      items: [{ reqId: 'CLAR-1', statement: 'Empty input array returns 0' }],
-    },
-    owner,
-  );
+  const round = parseToolJson(preflightRes).clarification as ClarificationView;
+  expect(round).toMatchObject({ status: 'awaiting', questions: [{ id: 'Q1' }] });
+  if (round.status !== 'awaiting') throw new Error('Expected an awaiting clarification round');
+
+  const forged = await host.callBerryTool('berry_plan', {
+    action: 'record_clarification', items: [{ reqId: 'CLAR-FORGED', statement: 'Model-authored choice' }],
+  }, owner);
+  expect(forged.isError, forged.content).toBe(true);
+  expect(parseToolJson(forged)).toMatchObject({
+    code: 'GUARD_BLOCKED', detail: expect.stringContaining('model-authored CLAR items'),
+  });
+  const stillAwaiting = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, owner);
+  expect(stillAwaiting.isError, stillAwaiting.content).toBe(false);
+  expect(parseToolJson(stillAwaiting).clarification).toEqual(round);
+
+  const reply = await host.dispatchHumanClarificationReply(`berry reply ${round.roundId} Q1=A`, owner);
+  expect(reply).toMatchObject({ kind: 'enter', messages: [{ source: { kind: 'dsh-berrycode' } }] });
+  const clarRes = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, owner);
   expect(clarRes.isError, clarRes.content).toBe(false);
-  expect(parseToolJson(clarRes)).toMatchObject({ ok: true, ultracodeClarified: true, clarifiedCount: 1 });
+  const closed = parseToolJson(clarRes).clarification as ClarificationView;
+  expect(closed).toMatchObject({ status: 'closed', clarityReqIds: [`CLAR-${runAId}-${activeRun!.objectiveRevision}-Q1`] });
+  if (closed.status !== 'closed') throw new Error('Expected a host-closed clarification');
+  const clarReqId = closed.clarityReqIds[0]!;
 
   // Stage 2: lock_plan transitions SCOPING -> EXECUTING
   const lockRes = await host.callBerryTool(
@@ -977,7 +1010,7 @@ async function startOwnerT3IntoExecuting(
           seq: 1,
           wave: 1,
           title: 'Implement computeOrderTotal',
-          reqIds: ['REQ-1', 'CLAR-1'],
+          reqIds: ['REQ-1', clarReqId],
           dependsOn: [],
           allowedWriteGlobs: ['src/calculator.mjs'],
         },
@@ -985,7 +1018,7 @@ async function startOwnerT3IntoExecuting(
       oracles: [
         {
           oracleId: 'orc-calc',
-          reqIds: ['REQ-1', 'CLAR-1'],
+          reqIds: ['REQ-1', clarReqId],
           kind: 'unit',
           argv: ['node', '--test', 'tests/calculator.test.mjs'],
           lockedTestPaths: ['tests/calculator.test.mjs'],
@@ -1005,7 +1038,7 @@ async function startOwnerT3IntoExecuting(
     oraclesUpserted: 1,
   });
 
-  return { runAId };
+  return { runAId, clarReqId };
 }
 
 /** Asserts Session B's competing `/berry "Conflicting T2"` is cleanly rejected with same-repo session conflict (`RUN_LOCKED_BY_OTHER_SESSION`). */
@@ -1046,6 +1079,7 @@ async function finishOwnerUnitAssessAndClose(
   host: MultiSessionCordisHost,
   owner: SessionExecContext,
   runAId: string,
+  clarReqId: string,
 ): Promise<void> {
   const claimRes = await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-1' }, owner);
   expect(claimRes.isError, claimRes.content).toBe(false);
@@ -1108,7 +1142,7 @@ async function finishOwnerUnitAssessAndClose(
         // P3 + P4: verified disk evidenceRef lines inside repoRoot
         requirementAudit: [
           { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/calculator.mjs:3', evidenceSymbol: 'computeOrderTotal', gap: '' },
-          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/calculator.mjs:2', evidenceSymbol: 'computeOrderTotal', gap: '' },
+          { reqId: clarReqId, status: 'VERIFIED_100', evidenceRef: 'src/calculator.mjs:2', evidenceSymbol: 'computeOrderTotal', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
         architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
@@ -1312,7 +1346,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
     const serviceV1 = await host.mountBuiltHost(hostModV1, { dshHome });
     host.mountBuiltClient(clientMod);
 
-    const { runAId } = await startOwnerT3IntoExecuting(host, owner);
+    const { runAId, clarReqId } = await startOwnerT3IntoExecuting(host, owner);
     await assertContenderRejectedWithSessionConflict(host, contender, runAId, dshHome);
 
     // Capture live pre-HMR handles & invariants
@@ -1398,7 +1432,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
     expect(host.renderBrowserDock(observer.sessionId)).toBeNull();
 
     // Verify Session A finishes unit u-1 (real `node --test`), passes P1-P4 assess, and closes -> IDLE (Dock=null, 0 tools)
-    await finishOwnerUnitAssessAndClose(host, owner, runAId);
+    await finishOwnerUnitAssessAndClose(host, owner, runAId, clarReqId);
 
     const closedRunA = storeAfter.runInShortTx((tx) => tx.getRun(runAId));
     expect(closedRunA).toMatchObject({ runId: runAId, state: 'IDLE', outcome: 'completed' });
@@ -1421,7 +1455,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
     host.mountBuiltClient(clientMod);
 
     // Phase 1: Session A T3 run -> EXECUTING, Session B rejected, Session C observes read-only
-    const { runAId } = await startOwnerT3IntoExecuting(host, owner);
+    const { runAId, clarReqId } = await startOwnerT3IntoExecuting(host, owner);
     await assertContenderRejectedWithSessionConflict(host, contender, runAId, dshHome);
 
     const obsStatusA = await host.runCommandHandler('berry', 'status', observer);
@@ -1433,7 +1467,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
     // Phase 2: Live mid-run Cordis HMR replacement -> Session B still rejected -> Session A completes u-1 + P1-P4 assess + close
     await host.triggerHmrReplacement(hostModV1, { dshHome });
     await assertContenderRejectedWithSessionConflict(host, contender, runAId, dshHome);
-    await finishOwnerUnitAssessAndClose(host, owner, runAId);
+    await finishOwnerUnitAssessAndClose(host, owner, runAId, clarReqId);
 
     // Phase 3: Immediately after Session A closes, Session B starts `/berry "Follow-up T2 task"` -> succeeds cleanly!
     const startB = await host.runCommandHandler('berry', '"Follow-up T2 task"', contender);
@@ -1489,6 +1523,12 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
     expect(obsStatusB.text).toContain('tier=T2');
     expect(capsuleBytes(host.renderPromptCapsule(observer.agent))).toBe(0);
     expect(host.renderBrowserDock(observer.sessionId)).toBeNull();
+
+    const t2Preflight = await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['The invoice rendering fixture specifies its label and fixed currency amount'], blockingQuestions: [],
+    }, contender);
+    expect(t2Preflight.isError, String(t2Preflight.content)).toBe(false);
+    expect(parseToolJson(t2Preflight)).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
     // Session B locks plan -> EXECUTING (Dock shows T2 · EXECUTING, tone: 'running')
     const lockBRes = await host.callBerryTool(

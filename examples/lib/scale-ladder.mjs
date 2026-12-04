@@ -22,6 +22,7 @@
  * Run directly through a thin tier demo (examples/run-*-scale-demo.mjs).
  */
 import assert from 'node:assert/strict';
+import { fixtureDecision, reviewT2Fixture, reviewT3Fixture } from './clarification-fixture.mjs';
 import { machineBudget, perfBudget } from '../perf-budget.mjs';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
@@ -1586,6 +1587,7 @@ function createIsolatedDshHost(label) {
     activeScope = {
       mod,
       service,
+      ctx,
       dispose: () => {
         registryCallbacks.delete(mod.apply);
         disposeScope();
@@ -1642,6 +1644,9 @@ function createIsolatedDshHost(label) {
 
   return {
     label,
+    get ctx() {
+      return activeScope?.ctx ?? null;
+    },
     registerAgent: (agent) => agentsMap.set(agent.id, agent),
     setWorkflowHandler: (fn) => {
       workflowHandler = fn;
@@ -2689,7 +2694,7 @@ export async function runScaleTier(options) {
         agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: `${totalFiles}-file ${svcCount}-${cfg.serviceNoun} ${cfg.dir} monorepo seeded via git fast-import + git gc with linked ${cfg.worktreeName} worktree`,
-          blockingQuestions: [{ id: 'Q1', question: `Confirm ${svcCount}-layer ${cfg.dir} DAG, 0-custom-verifier polyglot execution, and canonical ${cfg.canonicalFn} in ${cfg.dir}/${lastSvc}/src/unit.mjs?` }],
+          blockingQuestions: [fixtureDecision('Q1', 'Scale architecture', `Confirm the ${svcCount}-layer ${cfg.dir} DAG, built-in polyglot oracles, and canonical ${cfg.canonicalFn} with 100% V8 diff coverage?`, 'Enforce the DAG, built-in oracles, worktree isolation, and 100% canonical diff coverage', 'Relax the canonical coverage and custom verifier constraints')],
           autoResolvedDecisions: [
             {
               topic: `${svcCount}-layer ${cfg.dir} DAG`,
@@ -2700,36 +2705,7 @@ export async function runScaleTier(options) {
         }),
       };
     });
-    const preflight = parseJson(await hostMain.callBerryTool('berry_plan', { action: 'preflight' }, mainCtx));
-    assert.equal(preflight.ok, true, `preflight failed: ${JSON.stringify(preflight)}`);
-    hostMain.emit('session/event', {
-      type: 'ask_user/resolved',
-      sessionId: mainCtx.sessionId,
-      payload: {
-        answers: [
-          {
-            id: 'Q1',
-            answer: `Enforce ${svcCount}-layer ${cfg.dir} DAG, dual-worktree shared state.db isolation, and 100% V8 diff coverage for ${cfg.canonicalFn}`,
-          },
-        ],
-      },
-    });
-    const clarify = parseJson(
-      await hostMain.callBerryTool(
-        'berry_plan',
-        {
-          action: 'record_clarification',
-          items: [
-            {
-              reqId: 'CLAR-1',
-              statement: `Enforce ${svcCount}-layer ${cfg.dir} DAG, 0-custom-verifier polyglot oracles, and 100% V8 diff coverage on canonical ${cfg.dir}/${lastSvc}/src/unit.mjs`,
-            },
-          ],
-        },
-        mainCtx,
-      ),
-    );
-    assert.equal(clarify.ok, true, `record_clarification failed: ${JSON.stringify(clarify)}`);
+    const { clarificationReqId } = await reviewT3Fixture(hostMain, mainCtx, { 'Q1': 'accept' });
 
     const oracleFor = (svc, extraReqIds = []) => ({
       oracleId: `orc-${svc}`,
@@ -2751,12 +2727,12 @@ export async function runScaleTier(options) {
             { reqId: `REQ-${midSvc.toUpperCase()}`, kind: 'REQ', statement: `Implement compute${cfg.unitPrefix}${pad(midSvcNum, cfg.idPad)}Score in ${cfg.dir}/${midSvc}/src/unit.mjs` },
           ],
           units: [
-            { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, title: `Slice 1: ${firstSvc} ingress & ${midSvc} regional core`, reqIds: ['CLAR-1', `REQ-${firstSvc.toUpperCase()}`, `REQ-${midSvc.toUpperCase()}`] },
-            { unitId: `u-s1-${firstSvc}`, parentId: 'S-1', kind: 'task', seq: 1, wave: 0, title: `Implement compute${cfg.unitPrefix}${pad(1, cfg.idPad)}Score in ${cfg.dir}/${firstSvc}/src/unit.mjs`, reqIds: ['CLAR-1', `REQ-${firstSvc.toUpperCase()}`], allowedWriteGlobs: [`${cfg.dir}/${firstSvc}/src/**`] },
+            { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, title: `Slice 1: ${firstSvc} ingress & ${midSvc} regional core`, reqIds: [clarificationReqId, `REQ-${firstSvc.toUpperCase()}`, `REQ-${midSvc.toUpperCase()}`] },
+            { unitId: `u-s1-${firstSvc}`, parentId: 'S-1', kind: 'task', seq: 1, wave: 0, title: `Implement compute${cfg.unitPrefix}${pad(1, cfg.idPad)}Score in ${cfg.dir}/${firstSvc}/src/unit.mjs`, reqIds: [clarificationReqId, `REQ-${firstSvc.toUpperCase()}`], allowedWriteGlobs: [`${cfg.dir}/${firstSvc}/src/**`] },
             { unitId: `u-s1-${midSvc}`, parentId: 'S-1', kind: 'task', seq: 2, wave: 1, title: `Implement compute${cfg.unitPrefix}${pad(midSvcNum, cfg.idPad)}Score in ${cfg.dir}/${midSvc}/src/unit.mjs`, reqIds: [`REQ-${midSvc.toUpperCase()}`], allowedWriteGlobs: [`${cfg.dir}/${midSvc}/src/**`] },
             { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, title: `Slice 2: ${prevSvc} relay & canonical ${cfg.canonicalFn} V8 100% (${lastSvc}) (Sketch)`, reqIds: [`REQ-${prevSvc.toUpperCase()}`, 'REQ-CANONICAL'] },
           ],
-          oracles: [oracleFor(firstSvc, ['CLAR-1']), oracleFor(midSvc)],
+          oracles: [oracleFor(firstSvc, [clarificationReqId]), oracleFor(midSvc)],
         },
         mainCtx,
       ),
@@ -2782,6 +2758,7 @@ export async function runScaleTier(options) {
       lockedTestPaths: [p.testPath],
       timeoutTier: 'fast_30s',
     }));
+    await reviewT2Fixture(hostWt, wtCtx, langPacks[0].testPath);
     const lockGround = parseJson(
       await hostWt.callBerryTool(
         'berry_plan',
@@ -2802,8 +2779,8 @@ export async function runScaleTier(options) {
     assert.ok(dockMain && JSON.stringify(dockMain).includes('T3'), `Expected live T3 dock on main, got ${JSON.stringify(dockMain)}`);
     assert.ok(dockWt && JSON.stringify(dockWt).includes('T2'), `Expected live T2 dock on wt, got ${JSON.stringify(dockWt)}`);
 
-    const reqEvidenceRef = new Map([['CLAR-1', '.berrycode/arch-manifest.yaml:1']]);
-    const provenReqIds = ['CLAR-1'];
+    const reqEvidenceRef = new Map([[clarificationReqId, '.berrycode/arch-manifest.yaml:1']]);
+    const provenReqIds = [clarificationReqId];
 
     // S-1 first unit: dynamic secret -> diff-guard + /berry review; multi-line arch gate; then clean.
     assert.equal(parseJson(await hostMain.callBerryTool('berry_step', { action: 'claim_unit', unitId: `u-s1-${firstSvc}` }, mainCtx)).ok, true);
@@ -2936,7 +2913,7 @@ export async function runScaleTier(options) {
         agentsStarted: 2,
         result: Promise.resolve({
           verdict: 'REFINE_NEXT_SLICE',
-          requirementAudit: provenReqIds.map((reqId) => ({ reqId, status: 'VERIFIED_100', evidenceRef: reqEvidenceRef.get(reqId) ?? '.berrycode/arch-manifest.yaml:1', evidenceSymbol: reqId === 'CLAR-1' || !reqEvidenceRef.has(reqId) ? 'Architecture Manifest' : reqId === 'REQ-CANONICAL' ? cfg.canonicalFn : 'Score(', gap: '' })),
+          requirementAudit: provenReqIds.map((reqId) => ({ reqId, status: 'VERIFIED_100', evidenceRef: reqEvidenceRef.get(reqId) ?? '.berrycode/arch-manifest.yaml:1', evidenceSymbol: reqId === clarificationReqId || !reqEvidenceRef.has(reqId) ? 'Architecture Manifest' : reqId === 'REQ-CANONICAL' ? cfg.canonicalFn : 'Score(', gap: '' })),
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
           planMandatedDefects: [],
@@ -3083,7 +3060,7 @@ export async function runScaleTier(options) {
         agentsStarted: 2,
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
-          requirementAudit: provenReqIds.map((reqId) => ({ reqId, status: 'VERIFIED_100', evidenceRef: reqEvidenceRef.get(reqId) ?? '.berrycode/arch-manifest.yaml:1', evidenceSymbol: reqId === 'CLAR-1' || !reqEvidenceRef.has(reqId) ? 'Architecture Manifest' : reqId === 'REQ-CANONICAL' ? cfg.canonicalFn : 'Score(', gap: '' })),
+          requirementAudit: provenReqIds.map((reqId) => ({ reqId, status: 'VERIFIED_100', evidenceRef: reqEvidenceRef.get(reqId) ?? '.berrycode/arch-manifest.yaml:1', evidenceSymbol: reqId === clarificationReqId || !reqEvidenceRef.has(reqId) ? 'Architecture Manifest' : reqId === 'REQ-CANONICAL' ? cfg.canonicalFn : 'Score(', gap: '' })),
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
           planMandatedDefects: [],

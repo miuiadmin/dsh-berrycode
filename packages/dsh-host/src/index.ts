@@ -32,6 +32,7 @@ import { recordRootAgentBinding } from './bridges/firewall-helpers.js';
 import { attachFsIntentGuardBridge } from './bridges/fs-intent-guard.js';
 import {
   clearRunGoalRef,
+  disarmOwnedGoalForPlanning,
   dispatchFreshSubagent,
   ensureRunGoalDriver,
   releaseRunGoal,
@@ -51,13 +52,14 @@ import type { AssessCheckpoint } from './bridges/workflow-templates.js';
 import {
   attachSessionEventMeter,
   mountBundledSkills,
-  probeAskUserTool,
   probeSubagentsService,
+  probeToolForAgent,
   readContextPressure,
   resolveAgentService,
   type RunUsageSnapshot,
   type SessionEventMeter,
 } from './capabilities.js';
+import { acceptNativeClarification, acceptTextClarification, isApprovedClarificationCard } from './tiered-clarification.js';
 import {
   executeBerryCommand,
   parseBerryCommand,
@@ -87,6 +89,36 @@ import { fenceUntrusted } from './untrusted-fence.js';
 export const name = 'dsh-berrycode';
 export const inject = ['agents', 'tools'] as const;
 export const provide = ['berrycode'] as const;
+
+function clarificationRunForSession(state: BerrycodeRuntimeState, sessionId: string) {
+  if (state.ablated || state.resolveRootSession(sessionId) !== sessionId) return null;
+  const binding = state.sessionToRun.get(sessionId);
+  if (!binding || binding.tier < 2) return null;
+  const store = state.stores.get(binding.workspaceRoot);
+  const run = store?.runInShortTx((tx) => tx.getRun(binding.runId));
+  return store && run ? { store, run } : null;
+}
+
+function attachClarificationAskGuard(ctx: DshContext, state: BerrycodeRuntimeState) {
+  const eventOptions = { prepend: true, global: true };
+  return ctx.on('tools/pre-execute', (exec, next) => {
+    if (exec.name !== 'ask_user_question' && exec.name !== 'mcp__hapi__ask_user_question') return next?.();
+    const sessionId = exec.sessionId ?? dshAgentSessionId(exec.agent);
+    if (!sessionId || state.ablated) return next?.();
+    const binding = state.sessionToRun.get(state.resolveRootSession(sessionId));
+    if (!binding || binding.tier < 2) return next?.();
+    try {
+      const rc = clarificationRunForSession(state, sessionId);
+      if (rc && rc.run.state !== 'SCOPING') return next?.();
+      if (rc && exec.name === 'ask_user_question' && isApprovedClarificationCard(rc, sessionId, exec.arguments.questions)) {
+        return next?.();
+      }
+    } catch {
+      // Invalid or unavailable receipt state must not surface an unapproved question.
+    }
+    return { kind: 'deny' as const, reason: 'Only the current Berry clarification card can be used while planning' };
+  }, eventOptions);
+}
 
 interface UsageBaseline {
   readonly tokens: number;
@@ -695,16 +727,6 @@ function buildCommandHooks(
       if (ag) recordRootAgentBinding(h.state, ag, sessionId);
       h.emitProj(sessionId);
     },
-    onStartUltracode: async ({ runId, objective, sessionId, agent }) => {
-      const resolved = h.resolveAgent(agent, sessionId);
-      recordRootAgentBinding(h.state, resolved, sessionId);
-      await ensureRunGoalDriver(h.ctx, resolved, {
-        runId,
-        objective,
-        sessionId,
-      }, h.state);
-      h.emitProj(sessionId);
-    },
     onPause: async ({ runId, sessionId, agent }) => {
       const resolved = h.resolveAgent(agent, sessionId);
       recordRootAgentBinding(h.state, resolved, sessionId);
@@ -911,9 +933,12 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
         : null,
     onUserMessage: (first, ev) => handleUserMessageBoot(helpers, first, ev),
     onJobSettled: (event) => handleJobSettledEvent(helpers, event),
-    onClarificationResolved: (runId, answers) => {
-      if ([...state.sessionToRun.values()].some((b) => b.runId === runId && b.tier === 3)) {
-        state.clarificationAnswers.set(runId, answers);
+    onTrustedClarificationResolved: (receipt) => {
+      try {
+        const rc = clarificationRunForSession(state, receipt.sessionId);
+        if (rc) acceptNativeClarification(rc, receipt);
+      } catch {
+        // A conflicting, stale or unfenced native reply cannot advance clarification.
       }
     },
     onCompactionEnd: (runId) => {
@@ -999,8 +1024,18 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
       config,
       getCommandHooks: () => sharedCommandHooks,
       pendingBoots,
+      onClarificationReply: (reply) => {
+        try {
+          const rc = clarificationRunForSession(state, reply.sessionId);
+          if (!rc || !acceptTextClarification(rc, reply)) return null;
+          return '[BerryCode] The host recorded an authenticated clarification reply. Call berry_plan(record_clarification).';
+        } catch {
+          return null;
+        }
+      },
     }),
   );
+  disposers.push(attachClarificationAskGuard(ctx, state));
   disposers.push(attachStopGateBridge(ctx, state));
   disposers.push(attachSessionProjection(ctx, service, state, config));
 
@@ -1032,7 +1067,7 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
   disposers.push(
     registerBerryTools(ctx, service, state, {
       awaitPendingBoot: (sid) => pendingBoots.get(sid),
-      canAskUser: (agent) => !(Boolean(agent?.session) && probeAskUserTool(ctx, agent) === undefined),
+      canAskUser: (agent) => probeToolForAgent(ctx, 'ask_user_question', agent) !== undefined,
       config,
       commandDeps: () => ({ config, ...(sharedCommandHooks ? { hooks: sharedCommandHooks } : {}) }),
       // W110：斜杠命令通道检测——web/desktop（dsh-web-app）提供 webApp 服务，用户能打 /berry；
@@ -1123,6 +1158,14 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
         );
         return { dispatched: res.activation !== undefined, selection: res.route.selection };
       },
+      onPlanLocked: async (run, agent) => {
+        if (run.tier !== 3) return;
+        await ensureRunGoalDriver(ctx, resolveAgent(agent, run.ownerSessionId), {
+          runId: run.runId,
+          objective: run.originalObjective,
+          sessionId: run.ownerSessionId,
+        });
+      },
       onSliceRefined: (runId) => {
         const binding = [...state.sessionToRun.values()].find((b) => b.runId === runId);
         const store = binding ? state.stores.get(binding.workspaceRoot) : undefined;
@@ -1139,6 +1182,7 @@ export function apply(ctx: DshContext, rawConfig: DshPluginConfig = {}): Berryco
         const agentSid = dshAgentSessionId(agent);
         const rootSession = entry?.[0] ?? (agentSid ? state.resolveRootSession(agentSid) : undefined);
         const resolved = agent ?? (rootSession ? resolveAgent(undefined, rootSession) : undefined);
+        await disarmOwnedGoalForPlanning(ctx, resolved, runId);
         const cancelledSubagents = rootSession
           ? await cancelDescendantSubagents(ctx, state, rootSession, resolved)
           : 0;

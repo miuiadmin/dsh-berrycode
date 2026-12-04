@@ -3,8 +3,8 @@
  *
  * Spec check: `.agents/plans/2026-12-02-architecture-v2-plan.md` V2-R04 requires only a NON-EMPTY write scope for
  * every non-retired `task` (`EMPTY_ALLOWED_WRITE_GLOBS`); `docs/ULTRACODE_SPEC.md` does not constrain lease scope
- * and `docs/ARCHITECTURE.md` R2 describes the lease as the write boundary, never as "minimal". So repo-wide globs are
- * were NOT rejected (semantics unchanged) — they were surfaced as a non-blocking `scopeWarning` so the model and the human
+ * and `docs/ARCHITECTURE.md` R2 describes the lease as the write boundary, never as "minimal". In R7, repo-wide globs
+ * were not rejected — they surfaced as a non-blocking `scopeWarning` so the model and the human
  * can see that the lease is effectively repo-wide (minus locked / forbidden / governance paths).
  *
  * R8 (lead's product decision): repo-wide globs are now BLOCKING (`REPO_WIDE_WRITE_SCOPE`) unless config
@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { DshPluginConfig, DshToolResult } from '../src/dsh-types.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
 import { createBerryToolDefinitions } from '../src/tools.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 const tempDirs: string[] = [];
 const openStates: BerrycodeRuntimeState[] = [];
@@ -48,6 +49,7 @@ function makeHarness(config: DshPluginConfig = WIDE_ALLOWED) {
     runId, workspaceRoot, ownerSessionId: sessionId, ownerPid: process.pid, leaseMs: 60_000,
     tier: 2, state: 'SCOPING', originalObjective: 'r7', baseCommitSha: '0'.repeat(40),
   });
+  seedClosedClarification(store, runId);
   const defs = createBerryToolDefinitions(service, state, { config });
   const call = async (args: Record<string, unknown>): Promise<DshToolResult> =>
     defs.find((d) => d.name === 'berry_plan')!.execute(args, { token: `p-${Math.random()}`, name: 'berry_plan', arguments: args, sessionId });

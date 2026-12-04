@@ -1098,12 +1098,15 @@ describe('Chaos & Fault-Injection E2E Scenarios', () => {
 
       if (opts.meta.name.includes('preflight')) {
         emitAttestedAgents(3, id);
+        const amended = args.objective === 'Compute positive-rate invoice total with explicit taxRate validation';
         return {
           id,
           agentsStarted: 4,
           result: Promise.resolve({
             codebaseSummary: 'Invoice calculator module in src/calc.mjs',
-            candidateRequirements: [{ reqId: 'REQ-1', statement: 'Compute invoice total with tax' }],
+            candidateRequirements: amended
+              ? [{ reqId: 'AMD-1', statement: 'Reject negative taxRate and compute rounded invoice total' }]
+              : [{ reqId: 'REQ-1', statement: 'Compute invoice total with tax' }],
             autoResolvedDecisions: [
               { topic: 'Rounding', decision: 'Round to 2 decimal places', evidence: 'src/calc.mjs:1' },
             ],
@@ -1197,10 +1200,10 @@ describe('Chaos & Fault-Injection E2E Scenarios', () => {
     expect(preflightRes.ok).toBe(true);
 
     const clarRes = parseToolPayload(
-      await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx),
+      await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx),
     );
     expect(clarRes.ok).toBe(true);
-    expect(clarRes.ultracodeClarified).toBe(true);
+    expect(clarRes.clarification).toMatchObject({ status: 'closed', clarityReqIds: [] });
 
     const lock1Res = parseToolPayload(
       await host.callBerryTool(
@@ -1345,6 +1348,19 @@ describe('Chaos & Fault-Injection E2E Scenarios', () => {
     expect(postAmendRun?.state).toBe('SCOPING');
     expect(postAmendRun?.remediationRounds).toBe(0);
     expect(service.getActiveRunSummary(sessionId)?.pauseReason).toBeNull();
+
+    // The revision-1 clarification cannot authorize a revision-2 lock.
+    const staleLock = await host.callBerryTool('berry_plan', { action: 'lock_plan' }, execCtx);
+    expect(staleLock.isError).toBe(true);
+    expect(parseToolPayload(staleLock)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    expect(staleLock.content).toContain('current revision clarification');
+    const amendedPreflight = await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
+    expect(amendedPreflight.isError, String(amendedPreflight.content)).toBe(false);
+    expect(parseToolPayload(amendedPreflight)).toMatchObject({ ok: true, clarification: { status: 'record' } });
+    expect(parseToolPayload(amendedPreflight).workflowId).not.toBe(preflightRes.workflowId);
+    const amendedClarification = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
+    expect(amendedClarification.isError, String(amendedClarification.content)).toBe(false);
+    expect(parseToolPayload(amendedClarification)).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
     // 8. Lock amended plan -> complete u-2 -> P1–P4 final_100pct -> close (IDLE / completed)
     const lock2Res = parseToolPayload(

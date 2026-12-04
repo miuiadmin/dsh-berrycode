@@ -85,6 +85,22 @@ export interface MountBundledSkillsOptions {
   readonly loadSkillFilesystem?: () => Promise<unknown>;
 }
 
+export interface TrustedClarificationQuestion {
+  readonly id: string;
+  readonly question: string;
+  readonly header?: string;
+  readonly options: readonly { readonly label: string; readonly description?: string }[];
+  readonly multi_select?: boolean;
+}
+
+export interface TrustedClarificationReceipt {
+  readonly sessionId: string;
+  readonly callId: string;
+  readonly toolName: string;
+  readonly questions: readonly TrustedClarificationQuestion[];
+  readonly answers: readonly { readonly questionId: string; readonly selected: readonly string[] }[];
+}
+
 export interface SessionEventMeterOptions {
   readonly resolveRunId: (sessionId: string) => string | null | undefined;
   readonly onJobSettled?: (event: DshSessionEvent) => void;
@@ -94,10 +110,15 @@ export interface SessionEventMeterOptions {
     snapshot: RunUsageSnapshot,
     event: DshSessionEvent,
   ) => void;
+  /** Legacy metering only. Not evidence of a human decision. */
   readonly onClarificationResolved?: (
     runId: string,
     answers: readonly { readonly questionId: string; readonly answer: string }[],
   ) => void;
+  /** Only explicit selections from a settled, observed call in the same session. */
+  readonly onTrustedClarificationResolved?: (receipt: TrustedClarificationReceipt) => void;
+  /** Exact names of verified ask tools using the native schema; defaults to the built-in tool only. */
+  readonly trustedClarificationTools?: ReadonlySet<string>;
   readonly onUserMessage?: (session: unknown, event: DshSessionEvent) => void;
   readonly resolveCostUsd?: (buckets: UsageBuckets, event: DshSessionEvent) => number | null | undefined;
   readonly onCompactionEnd?: (runId: string, sessionId: string) => void;
@@ -113,6 +134,8 @@ export interface SessionEventMeter {
 interface ExtendedSessionEvent extends DshSessionEvent {
   readonly id?: string;
   readonly messageId?: string;
+  readonly seq?: number;
+  readonly sourceEventSeqs?: readonly number[];
   readonly attemptId?: string;
   readonly final?: boolean;
   readonly isFinal?: boolean;
@@ -142,6 +165,19 @@ interface MeterState {
   readonly readOnlyToolCounts: Map<string, number>;
   readonly seenToolCalls: Set<string>;
   readonly toolCallsById: Map<string, string>;
+  readonly trustedAskCalls: Map<string, Map<string, TrustedAskCall>>;
+}
+
+type AskPosition =
+  | { readonly kind: 'tool'; readonly turn: number; readonly step: number; readonly callSeq: number }
+  | { readonly kind: 'ptc'; readonly rootCallId: string; readonly parentCallId: string };
+
+interface TrustedAskCall {
+  readonly runId: string;
+  readonly toolName: string;
+  readonly questions: readonly TrustedClarificationQuestion[];
+  readonly position: AskPosition;
+  state: 'started' | 'pending' | 'settled';
 }
 
 export function probeToolForAgent(ctx: DshContext, toolName: string, agent?: DshAgent): unknown {
@@ -389,6 +425,190 @@ function applyUsageDelta(
     totals.pricingUnavailable = true;
   }
   return sumBuckets(next) - (prev ? sumBuckets(prev) : 0);
+}
+
+function readTrustedOptions(raw: unknown): TrustedClarificationQuestion['options'] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const options: { label: string; description?: string }[] = [];
+  const seenLabels = new Set<string>();
+  for (const option of raw) {
+    if (!isRecord(option)) return null;
+    const label = asStr(option.label);
+    const { description } = option;
+    if (!label || seenLabels.has(label) || (description !== undefined && typeof description !== 'string')) return null;
+    seenLabels.add(label);
+    options.push({ label, ...(description !== undefined ? { description } : {}) });
+  }
+  return options;
+}
+
+function readTrustedQuestions(raw: unknown, reply = false): readonly TrustedClarificationQuestion[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const questions: TrustedClarificationQuestion[] = [];
+  const seenIds = new Set<string>();
+  for (const entry of raw) {
+    if (!isRecord(entry)) return null;
+    const id = asStr(entry.id);
+    const question = asStr(entry.question);
+    const { header } = entry;
+    const multiSelect = reply ? entry.multiSelect : entry.multi_select;
+    if (!id || !question || seenIds.has(id) || (header !== undefined && typeof header !== 'string') ||
+        (multiSelect !== undefined && typeof multiSelect !== 'boolean')) return null;
+    const options = readTrustedOptions(entry.options);
+    if (!options) return null;
+    seenIds.add(id);
+    questions.push({ id, question, ...(header !== undefined ? { header } : {}), options,
+      ...(multiSelect !== undefined ? { multi_select: multiSelect } : {}) });
+  }
+  return questions;
+}
+
+function readTrustedAnswers(
+  raw: unknown,
+  questions: readonly TrustedClarificationQuestion[],
+): TrustedClarificationReceipt['answers'] | null {
+  if (!Array.isArray(raw) || raw.length > questions.length) return null;
+  const byId = new Map(questions.map((question) => [question.id, question]));
+  const answers: { questionId: string; selected: string[] }[] = [];
+  for (const answer of raw) {
+    if (!isRecord(answer) || 'custom' in answer || Object.keys(answer).length !== 2 || !Array.isArray(answer.selected)) return null;
+    const questionId = asStr(answer.id);
+    const question = questionId ? byId.get(questionId) : undefined;
+    if (!questionId || !question || (!question.multi_select && answer.selected.length > 1)) return null;
+    byId.delete(questionId);
+    if (answer.selected.length === 0) continue; // Explicit skip is not a decision.
+    const selected: string[] = [];
+    for (const label of answer.selected) {
+      if (typeof label !== 'string' || selected.includes(label) || !question.options.some((option) => option.label === label)) {
+        return null;
+      }
+      selected.push(label);
+    }
+    answers.push({ questionId, selected });
+  }
+  return answers.length > 0 ? answers : null;
+}
+
+function parseSingleJsonText(content: unknown): Record<string, unknown> | null {
+  if (!Array.isArray(content) || content.length !== 1) return null;
+  const block: unknown = content[0];
+  return isRecord(block) && block.type === 'text' && typeof block.text === 'string' ? parseObj(block.text) : null;
+}
+
+function askPosition(payload: Record<string, unknown>, ptc: boolean, callSeq: unknown): AskPosition | null {
+  if (ptc) {
+    const rootCallId = asStr(payload.rootCallId);
+    const parentCallId = asStr(payload.parentCallId);
+    return rootCallId && parentCallId ? { kind: 'ptc', rootCallId, parentCallId } : null;
+  }
+  const { turn, step } = payload;
+  return typeof turn === 'number' && Number.isSafeInteger(turn) && typeof step === 'number' && Number.isSafeInteger(step) &&
+    typeof callSeq === 'number' && Number.isSafeInteger(callSeq) && callSeq >= 0 ? { kind: 'tool', turn, step, callSeq } : null;
+}
+
+function samePosition(left: AskPosition, right: AskPosition | null): boolean {
+  return left.kind === 'ptc'
+    ? right?.kind === 'ptc' && left.rootCallId === right.rootCallId && left.parentCallId === right.parentCallId
+    : right?.kind === 'tool' && left.turn === right.turn && left.step === right.step && left.callSeq === right.callSeq;
+}
+
+function bindTrustedAskCall(
+  m: MeterState, sessionId: string, payload: Record<string, unknown>, ptc: boolean, callSeq?: number,
+): void {
+  const runId = m.options.resolveRunId(sessionId);
+  const callId = asStr(ptc ? payload.subCallId : payload.callId);
+  const toolName = asStr(payload.name);
+  if (!runId || !callId || !toolName || !(m.options.trustedClarificationTools?.has(toolName) ??
+      (toolName === 'ask_user_question'))) return;
+  const calls = m.trustedAskCalls.get(sessionId) ?? new Map<string, TrustedAskCall>();
+  if (calls.has(callId)) return;
+  const position = askPosition(payload, ptc, callSeq);
+  const args = ptc ? (isRecord(payload.arguments) ? payload.arguments : null)
+    : (typeof payload.arguments === 'string' ? parseObj(payload.arguments) : null);
+  const questions = readTrustedQuestions(args?.questions);
+  if (!position || !questions) return;
+  calls.set(callId, { runId, toolName, questions, position, state: 'started' });
+  m.trustedAskCalls.set(sessionId, calls);
+}
+
+function publishTrustedAnswers(m: MeterState, sessionId: string, callId: string, call: TrustedAskCall, raw: unknown): void {
+  call.state = 'settled'; // One final disposition per call, even for a skip, error, or duplicate event.
+  const answers = readTrustedAnswers(raw, call.questions);
+  if (answers) {
+    m.options.onTrustedClarificationResolved?.({ sessionId, callId, toolName: call.toolName, questions: call.questions, answers });
+  }
+}
+
+function handleTrustedAskReply(m: MeterState, sessionId: string, payload: Record<string, unknown>): void {
+  const source = payload.source;
+  if (payload.role !== 'user' || !isRecord(source) || source.kind !== 'user-question-reply' ||
+      source.outcome !== 'answered') return;
+  const callId = asStr(source.callId);
+  const call = callId ? m.trustedAskCalls.get(sessionId)?.get(callId) : undefined;
+  if (!callId || !call || call.state !== 'pending' || m.options.resolveRunId(sessionId) !== call.runId) return;
+  const reply = parseSingleJsonText(payload.content);
+  if (!reply || Object.keys(reply).length !== 5 || reply.kind !== 'answer_to_pending_question' ||
+      reply.callId !== callId || reply.tool !== call.toolName) return;
+  if (JSON.stringify(readTrustedQuestions(reply.questions, true)) !== JSON.stringify(call.questions)) return;
+  publishTrustedAnswers(m, sessionId, callId, call, reply.answers);
+}
+
+function hasNativeResultSource(message: Record<string, unknown>, callId: string): boolean {
+  const { source } = message;
+  return message.role === 'tool' && isRecord(source) && source.kind === 'tool' && source.callId === callId;
+}
+
+function matchesPtcAskResult(payload: Record<string, unknown>, call: TrustedAskCall): boolean {
+  return payload.name === call.toolName && isRecord(payload.arguments) &&
+    JSON.stringify(readTrustedQuestions(payload.arguments.questions)) === JSON.stringify(call.questions);
+}
+
+function isPendingAskResult(result: Record<string, unknown> | null, callId: string): boolean {
+  return result?.pending === true && result.callId === callId && typeof result.message === 'string' &&
+    Object.keys(result).length === 3;
+}
+
+function handleTrustedAskResult(
+  m: MeterState, sessionId: string, payload: Record<string, unknown>, ptc: boolean, sourceSeqs?: readonly number[],
+): void {
+  const msg = ptc ? payload : payload.message;
+  if (!isRecord(msg)) return;
+  const callId = asStr(ptc ? payload.subCallId : msg.toolCallId);
+  if (!callId) return;
+  if (!ptc && !hasNativeResultSource(msg, callId)) return;
+  const call = m.trustedAskCalls.get(sessionId)?.get(callId);
+  if (!call || call.state !== 'started' || m.options.resolveRunId(sessionId) !== call.runId ||
+      !samePosition(call.position, askPosition(payload, ptc, sourceSeqs?.length === 1 ? sourceSeqs[0] : undefined))) return;
+  if (ptc && !matchesPtcAskResult(payload, call)) return;
+  if (msg.isError !== false || payload.error !== undefined) {
+    call.state = 'settled';
+    return;
+  }
+  const result = parseSingleJsonText(msg.content);
+  if (isPendingAskResult(result, callId)) {
+    call.state = 'pending';
+    return;
+  }
+  publishTrustedAnswers(m, sessionId, callId, call,
+    result && Object.keys(result).length === 1 ? result.answers : undefined);
+}
+
+/** Use the installed DSH (Session, SessionEvent) ABI. Names, arguments and call identity must
+ * originate in the logged native call; a payload-only/legacy event cannot be substituted. */
+function handleTrustedClarificationEvent(m: MeterState, sessionId: string, event: ExtendedSessionEvent): void {
+  if (!m.options.onTrustedClarificationResolved || !isRecord(event.data) ||
+      (event.sessionId !== undefined && event.sessionId !== sessionId) ||
+      (event.data.sessionId !== undefined && event.data.sessionId !== sessionId) ||
+      event.final === false || event.isFinal === false ||
+      (event.status !== undefined && event.status !== 'completed')) return;
+  const payload = event.data;
+  switch (event.type) {
+    case 'tool/call': return bindTrustedAskCall(m, sessionId, payload, false, event.seq);
+    case 'tool/ptc-dispatch-start': return bindTrustedAskCall(m, sessionId, payload, true);
+    case 'tool/result': return handleTrustedAskResult(m, sessionId, payload, false, event.sourceEventSeqs);
+    case 'tool/ptc-dispatch': return handleTrustedAskResult(m, sessionId, payload, true);
+    case 'user/message': return handleTrustedAskReply(m, sessionId, payload);
+  }
 }
 
 function emitClarification(m: MeterState, sid: string | undefined, raw: unknown): boolean {
@@ -649,6 +869,7 @@ function dispatchSessionEvent(
   second?: DshSessionEvent,
 ): void {
   const { isPair, sessSid, payload, event } = normalizeSessionEvent(first, second);
+  if (second && sessSid) handleTrustedClarificationEvent(m, sessSid, second);
 
   if (event.type === 'job/settled') {
     m.options.onJobSettled?.(event);
@@ -695,11 +916,14 @@ export function attachSessionEventMeter(
     readOnlyToolCounts: new Map(),
     seenToolCalls: new Set(),
     toolCallsById: new Map(),
+    trustedAskCalls: new Map(),
   };
 
+  // Session events are scoped on DSH; the trusted observer needs the raw Session for every root.
+  const eventOptions = options.onTrustedClarificationResolved ? { prepend: false, global: true } : undefined;
   const unsubscribe = ctx.on('session/event', (first: ExtendedSessionEvent, second?: DshSessionEvent) => {
     dispatchSessionEvent(m, first, second);
-  });
+  }, eventOptions);
 
   const onToolAsk = (
     exec: { readonly name: string; readonly sessionId?: string; readonly agent?: DshAgent },
@@ -733,9 +957,14 @@ export function attachSessionEventMeter(
       for (const [sid, anon] of m.anonAttemptBySession) {
         if (anon.runId === runId) m.anonAttemptBySession.delete(sid);
       }
+      for (const [sid, calls] of m.trustedAskCalls) {
+        for (const [callId, call] of calls) if (call.runId === runId) calls.delete(callId);
+        if (calls.size === 0) m.trustedAskCalls.delete(sid);
+      }
     },
     dispose: () => {
       m.toolCallsById.clear();
+      m.trustedAskCalls.clear();
       disposeDsh(unsubscribe);
       disposeDsh(unsubscribeToolRes);
       disposeDsh(unsubscribePostExec);

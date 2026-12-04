@@ -29,6 +29,7 @@ import {
   type BerrycodeRuntimeState,
   type SessionRunBinding,
 } from '../service.js';
+import { awaitsClarification } from '../tiered-clarification.js';
 import { fenceUntrusted } from '../untrusted-fence.js';
 
 export const MAX_STOP_INTERVENTIONS = 2;
@@ -352,6 +353,10 @@ async function processTurnStopping(
     if (!run) return;
     if (run.state === 'IDLE' || run.state === 'PAUSED') {
       await handleInactiveRunStop(agent, run, state, tamperNotified);
+      return;
+    }
+    if (awaitsClarification({ run, store })) {
+      state.turnStopInterventions.delete(run.runId);
       return;
     }
     await handleActiveRunTurnStop(agent, state, store, checked.data, run, tamperNotified);

@@ -770,7 +770,7 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
       };
     });
     expect((await harness.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
-    expect((await harness.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
+    expect((await harness.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx)).isError).toBe(false);
     const lockRes = await harness.callBerryTool(
       'berry_plan',
       {
@@ -1090,7 +1090,7 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
       };
     });
     expect((await harness.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
-    expect((await harness.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
+    expect((await harness.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx)).isError).toBe(false);
     const lockRes = await harness.callBerryTool(
       'berry_plan',
       {

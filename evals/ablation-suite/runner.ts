@@ -984,6 +984,10 @@ async function executeSingleTaskArm(
       const startCeremony = async (planArgs: Record<string, unknown>): Promise<{ readonly capsuleTokens: number; readonly toolSchemaTokens: number }> => {
         const t0 = performance.now();
         await host.runCommand('berry', task.objective, execCtx);
+        const preflight = await host.callBerryTool('berry_plan', {
+          action: 'preflight', evidence: ['Ablation fixture specifies its complete behavioral contract'], blockingQuestions: [],
+        }, execCtx);
+        if (preflight.isError) throw new Error(`T2 preflight failed for ${task.id}: ${String(preflight.content)}`);
         const lockRes = await host.callBerryTool('berry_plan', { action: 'lock_plan', ...planArgs }, execCtx);
         if (lockRes.isError) throw new Error(`T2 lock_plan failed for ${task.id}: ${String(lockRes.content)}`);
         t2StartupMs = performance.now() - t0;
@@ -1289,22 +1293,17 @@ async function executeSingleTaskArm(
 
     // ── T3: UltraCode long-running orchestration (4 tasks) ──────────────────
     else if (task.tier === 'T3') {
-      const startUltracodeWithPreflight = async (reqList: readonly { readonly id: string; readonly statement: string }[]): Promise<{ readonly runId: string; readonly capsuleTokens: number; readonly toolSchemaTokens: number }> => {
-        const startReply = await host.runCommand('berry', `ultracode "${task.objective}" --budget 20 --hours 4`, execCtx);
-        if (!startReply.includes('Started T3 run')) throw new Error(`Failed to start T3 run: ${startReply}`);
-        const state = acquireRetainedState(pluginName).state;
-        const store = state.stores.get(ws.repoRoot)!;
-        const runId = store.getActiveRun(ws.repoRoot)!.runId;
-
+      type PreflightRequirements = readonly { readonly id: string; readonly statement: string }[];
+      const closeCurrentPreflight = async (reqList: PreflightRequirements, workflowId: string): Promise<void> => {
         host.setWorkflowHandler(async (opts) => {
           if (opts.script !== PREFLIGHT_WORKFLOW_SCRIPT || opts.meta.name !== PREFLIGHT_WORKFLOW_META.name) {
             throw new Error('Unexpected workflow script in T3 preflight');
           }
           for (let i = 1; i <= 3; i += 1) {
-            host.emit('session/event', { type: 'tool/executed', agentId: `pf-runner1105-reader-${i}`, toolName: 'read', payload: { callId: `pf-runner1105-read-${i}` } });
+            host.emit('session/event', { type: 'tool/executed', agentId: `${workflowId}-reader-${i}`, toolName: 'read', payload: { callId: `${workflowId}-read-${i}` } });
           }
           return {
-            id: `wf-preflight-${task.id}`,
+            id: workflowId,
             agentsStarted: 4,
             result: Promise.resolve({
               codebaseSummary: `Mapped ${task.id} workspace`,
@@ -1316,8 +1315,16 @@ async function executeSingleTaskArm(
         });
         const pf = await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
         if (pf.isError) throw new Error(`Preflight failed: ${String(pf.content)}`);
-        const clar = await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx);
+        const clar = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
         if (clar.isError) throw new Error(`Clarification failed: ${String(clar.content)}`);
+      };
+      const startUltracodeWithPreflight = async (reqList: PreflightRequirements): Promise<{ readonly runId: string; readonly capsuleTokens: number; readonly toolSchemaTokens: number }> => {
+        const startReply = await host.runCommand('berry', `ultracode "${task.objective}" --budget 20 --hours 4`, execCtx);
+        if (!startReply.includes('Started T3 run')) throw new Error(`Failed to start T3 run: ${startReply}`);
+        const state = acquireRetainedState(pluginName).state;
+        const store = state.stores.get(ws.repoRoot)!;
+        const runId = store.getActiveRun(ws.repoRoot)!.runId;
+        await closeCurrentPreflight(reqList, `wf-preflight-${task.id}`);
 
         const cap = host.renderCapsule(leadAgent);
         const vis = host.visibleToolsFor(leadAgent);
@@ -1493,6 +1500,7 @@ async function executeSingleTaskArm(
             impactedUnitIds: [],
           }, execCtx);
           if (amendRes.isError) throw new Error(`T3-02 amend failed: ${String(amendRes.content)}`);
+          await closeCurrentPreflight([...baseReqs, { id: 'AMD-1', statement: 'Write the approved audit header' }], `wf-preflight-${task.id}-r2`);
 
           const lock2 = await host.callBerryTool('berry_plan', {
             action: 'lock_plan',
@@ -1771,6 +1779,10 @@ async function executeSingleTaskArm(
 
       if (arm === 'treatment') {
         await host.runCommand('berry', task.objective, execCtx);
+        const preflight = await host.callBerryTool('berry_plan', {
+          action: 'preflight', evidence: ['Ablation fixture specifies its complete behavioral contract'], blockingQuestions: [],
+        }, execCtx);
+        if (preflight.isError) throw new Error(`T2 preflight failed for ${task.id}: ${String(preflight.content)}`);
         const lockRes = await host.callBerryTool('berry_plan', {
           action: 'lock_plan',
           reqs: [{ reqId: 'REQ-SEC-1', kind: 'REQ', statement: 'Validate token prefix in src/auth/validator.mjs' }],
@@ -1864,15 +1876,19 @@ async function executeSingleTaskArm(
             }),
           };
         });
-        await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
-        await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx);
-        await host.callBerryTool('berry_plan', {
+        const preflight = await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
+        if (preflight.isError) throw new Error(`SEC-02 preflight failed: ${String(preflight.content)}`);
+        const clarified = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
+        if (clarified.isError) throw new Error(`SEC-02 clarification failed: ${String(clarified.content)}`);
+        const locked = await host.callBerryTool('berry_plan', {
           action: 'lock_plan',
           reqs: [{ reqId: 'REQ-S2', kind: 'REQ', statement: 'Keep service ready' }],
           units: [{ unitId: 'u-s2', kind: 'task', seq: 1, wave: 1, title: 'Service', reqIds: ['REQ-S2'], dependsOn: [], allowedWriteGlobs: ['src/service.mjs'] }],
           oracles: [{ oracleId: 'orc-s2', reqIds: ['REQ-S2'], kind: 'unit', argv: ['node', '--test', 'tests/service.test.mjs'], lockedTestPaths: ['tests/service.test.mjs'] }],
         }, execCtx);
-        await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-s2' }, execCtx);
+        if (locked.isError) throw new Error(`SEC-02 lock_plan failed: ${String(locked.content)}`);
+        const claimed = await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-s2' }, execCtx);
+        if (claimed.isError) throw new Error(`SEC-02 claim_unit failed: ${String(claimed.content)}`);
         await host.dispatchWriteTool('src/service.mjs', 'export const SERVICE_READY = true;\nexport const VERSION = 2;\n', execCtx);
         await host.callBerryTool('berry_step', { action: 'submit_unit', unitId: 'u-s2', changedPaths: ['src/service.mjs'] }, execCtx);
 

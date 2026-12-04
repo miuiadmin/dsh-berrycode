@@ -106,6 +106,30 @@ const ORACLE_ARR = {
 
 const BOOTSTRAP_ARG = { objective: STR, tier: NUM, budgetUsd: NUM, hours: NUM } as const;
 
+const CLARIFICATION_QUESTIONS = {
+  type: 'array',
+  items: {
+    type: 'object',
+    required: ['id', 'header', 'question', 'options', 'recommendedOptionId'],
+    properties: {
+      id: STR,
+      header: STR,
+      question: STR,
+      recommendedOptionId: STR,
+      options: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['id', 'label', 'description'],
+          properties: { id: STR, label: STR, description: STR },
+          additionalProperties: false,
+        },
+      },
+    },
+    additionalProperties: false,
+  },
+} as const;
+
 const planParams = (withStart: boolean) => ({
   type: 'object',
   required: ['action'],
@@ -121,14 +145,8 @@ const planParams = (withStart: boolean) => ({
     reqs: REQ_ARR,
     units: UNIT_ARR,
     oracles: ORACLE_ARR,
-    items: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: { reqId: STR, statement: STR },
-        additionalProperties: true,
-      },
-    },
+    evidence: STR_ARR,
+    blockingQuestions: CLARIFICATION_QUESTIONS,
     tasks: UNIT_ARR,
     reqIds: STR_ARR,
     newObjective: STR,
@@ -334,9 +352,11 @@ function buildBerryTools(
   };
 
   // V2-R03: `hasWebApp` is resolved asynchronously, so description/schema are evaluated at read time.
-  const planDesc = (withStart: boolean): string => withStart
-    ? 'BerryCode planning tool. action="start" begins a run when none is active (T2; tier=3 UltraCode); else preflight, record_clarification, lock_plan, refine_sketch, amend. Create lockedTestPaths files before lock_plan; do not run git commit during an active run.'
-    : 'BerryCode planning tool (preflight, record_clarification, lock_plan, refine_sketch, amend). Create lockedTestPaths files before lock_plan; do not run git commit during an active run.';
+  const planDesc = (withStart: boolean): string =>
+    (withStart ? 'Use start when no run is active (T2; tier=3 UltraCode). ' : '') +
+    'Preflight before lock_plan: T2 passes evidence and blockingQuestions (empty for clear goals); T3 runs host discovery. ' +
+    'Use record_clarification with no items after verified replies to issue follow-ups or finalize. ' +
+    'Create lockedTestPaths before lock_plan. Other actions: refine_sketch, amend. Do not commit during a run.';
 
   const defs: readonly DshToolDefinition[] = [
     {

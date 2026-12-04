@@ -819,6 +819,10 @@ describe('Rust/Cargo Ecosystem, Build-Before-Test Pipeline & 4-Hook BerrycodeSer
     // Boot a real T2 Run via /berry, lock a 2-unit plan (U-1 active with hooks, U-2 after disposal), and claim U-1
     const startReply = await host.runCommand('berry', 'Verify all 4 BerrycodeService extension hooks', sessionId, repoRoot);
     expect(startReply).toContain('SCOPING');
+    const preflight = await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture specifies the greet contract'], blockingQuestions: [],
+    }, sessionId, repoRoot);
+    expect(preflight.isError, String(preflight.content)).toBe(false);
 
     const lockRes = await host.callBerryTool(
       'berry_plan',

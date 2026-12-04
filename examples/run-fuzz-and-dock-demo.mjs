@@ -5,6 +5,7 @@
  * Run with: node examples/run-fuzz-and-dock-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -884,8 +885,7 @@ try {
         }),
       };
     });
-    assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
-    assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).ok, true);
+  await reviewT3Fixture(host, execCtx);
     assert.equal(
       parseJson(
         await host.callTool(

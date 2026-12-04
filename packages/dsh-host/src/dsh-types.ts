@@ -242,6 +242,7 @@ export interface DshGoalsService {
     second?: { readonly objective: string; readonly maxGoalRounds?: number },
   ): Promise<unknown> | unknown;
   pause?(agent: DshAgent, ref: { readonly id: string; readonly revision: number }): Promise<unknown> | unknown;
+  resume?(agent: DshAgent, ref: { readonly id: string; readonly revision: number }): Promise<unknown> | unknown;
   disarm?(agent: DshAgent): Promise<unknown> | unknown;
   update?(opts: {
     readonly goalId: string;

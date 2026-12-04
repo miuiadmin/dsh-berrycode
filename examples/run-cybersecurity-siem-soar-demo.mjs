@@ -15,6 +15,7 @@
  * Run with: node examples/run-cybersecurity-siem-soar-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1213,10 +1214,7 @@ async function main() {
       };
     });
 
-    const pfS2 = parseJson(await hostStage2.callBerryTool('berry_plan', { action: 'preflight' }, agentS2));
-    assert.equal(pfS2.ok, true, `Stage 2 preflight failed: ${JSON.stringify(pfS2)}`);
-    const clS2 = parseJson(await hostStage2.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, agentS2));
-    assert.equal(clS2.ok, true, `Stage 2 record_clarification failed: ${JSON.stringify(clS2)}`);
+    await reviewT3Fixture(hostStage2, agentS2);
     const lockS2 = parseJson(
       await hostStage2.callBerryTool(
         'berry_plan',
@@ -1632,8 +1630,7 @@ async function main() {
       };
     });
 
-    assert.equal(parseJson(await hostMain.callBerryTool('berry_plan', { action: 'preflight' }, agent)).ok, true);
-    assert.equal(parseJson(await hostMain.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, agent)).ok, true);
+    await reviewT3Fixture(hostMain, agent);
 
     const lockRes = parseJson(
       await hostMain.callBerryTool(

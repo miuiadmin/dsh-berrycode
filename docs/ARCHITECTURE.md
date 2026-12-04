@@ -1,11 +1,13 @@
-# 《`dsh-berrycode` 终极架构白皮书（v2.0）》
+# 《`dsh-berrycode` 终极架构白皮书（v3.0）》
 
 Type: standard
 Status: current
-Updated: 2026-12-03
-Version: 2.4.0
+Updated: 2026-12-04
+Version: 3.0.0
 
-> **版本状态**：`v2.4.0`（在 `v2.3.0` 基础上新增 §7.3「已接受的边界」——把 2.0 收口矩阵中全部 ACCEPT 残余作为用户面合约一次性告知，登记 v2.0.16 新增配置 `allowRepoWideLeases`（默认 `false`，仓库级 glob 写域默认阻断）与诚实子代理账本下 T2 ≤ +10% / T3 ≤ +20% 分档消融红线（保留全阶段 2 路正交审计）；并对齐 v2.0.17（R9：生命周期与 W113–W115 修复、跨 ESM HMR 状态保留、Shell R1 通配与 `workdir=$HOME` 收紧、`client`/`extensions`/`skills` 收口、惰性 `baseInodes` 性能修复）与 v2.0.18（R10：惰性 `baseInodes` `.M`/`.A`/`RM` 排外与 `incomplete` 失败关闭、`GitWorkspaceEngine` HMR 保活、未细化 `is_sketch` 关单不变量、`lock_plan` 单调防篡改、`coverage-diff` 与 `arch-fitness` 加固、CLI `--reanchor`/`migrate` 守卫）既有实现状态（无新增用户面契约，保持 `v2.4.0`）；兼容新增，故升 MINOR；`v2.3.0` 在 `v2.2.0` 基础上写入 v2.0.7 已发版的 R6 机制——`tools/execute` 钩子顺序无关的执行身份锁、插件配置按 Run 世代钉死、审计子代理创建时刻的待派发只读标记、`lock_plan` 路径与行为型 argv 规范化、lock 期空心测试守卫、`berry_recall` FTS5 净化与降级扫描，以及 v2.0.8+（v2.0.16 起随版现行）已发版的旧 git（< 2.40）回滚属性门回退——其中「配置变更须新 Run 才生效」「`lock_plan` 新增拒绝形态」为用户可见的行为变化，故升 MINOR；`v2.2.0` 曾写入 v2.0.6 已发版的 R5 机制——租约 owner 进程身份与守护时钟、治理/提示词文件 R1 保护、`submit_unit` 对账取证、MCP 写闸、调度型脱离闸、不可信围栏中和、导出加固与 `--overwrite`、`status` 待撤销块；`v2.1.0` 曾把 2.0.x 补丁已落地的机制如实写入——`state.db.anchor` 回滚锚、`berrycode rollback --reanchor`、逃逸符号链接门、C5 三阈值与回执 `failedTestIds`——全部为兼容新增，故升 MINOR；在 v1.2.0 基础上经两轮真机 DSH `0.2.2-rc.5` 源码对抗与 M4–M7 实施验收升版，唯一权威架构标准；决策因果见 `2026-12-02-architecture-v2-zero-trust-dsh-native.md`）
+> **版本状态**：`v3.0.0` 在 `v2.4.0` 基础上引入 [T2/T3 分层澄清与锁盘](#54-分层澄清与锁盘)。当前目标修订必须有宿主核验的关闭回执，首次锁盘成功后才启动 T3 自动续跑；这是工具和生命周期契约变化，故升 MAJOR。
+>
+> **上一版**：`v2.4.0`（在 `v2.3.0` 基础上新增 §7.3「已接受的边界」——把 2.0 收口矩阵中全部 ACCEPT 残余作为用户面合约一次性告知，登记 v2.0.16 新增配置 `allowRepoWideLeases`（默认 `false`，仓库级 glob 写域默认阻断）与诚实子代理账本下 T2 ≤ +10% / T3 ≤ +20% 分档消融红线（保留全阶段 2 路正交审计）；并对齐 v2.0.17（R9：生命周期与 W113–W115 修复、跨 ESM HMR 状态保留、Shell R1 通配与 `workdir=$HOME` 收紧、`client`/`extensions`/`skills` 收口、惰性 `baseInodes` 性能修复）与 v2.0.18（R10：惰性 `baseInodes` `.M`/`.A`/`RM` 排外与 `incomplete` 失败关闭、`GitWorkspaceEngine` HMR 保活、未细化 `is_sketch` 关单不变量、`lock_plan` 单调防篡改、`coverage-diff` 与 `arch-fitness` 加固、CLI `--reanchor`/`migrate` 守卫）既有实现状态（无新增用户面契约，保持 `v2.4.0`）；兼容新增，故升 MINOR；`v2.3.0` 在 `v2.2.0` 基础上写入 v2.0.7 已发版的 R6 机制——`tools/execute` 钩子顺序无关的执行身份锁、插件配置按 Run 世代钉死、审计子代理创建时刻的待派发只读标记、`lock_plan` 路径与行为型 argv 规范化、lock 期空心测试守卫、`berry_recall` FTS5 净化与降级扫描，以及 v2.0.8+（v2.0.16 起随版现行）已发版的旧 git（< 2.40）回滚属性门回退——其中「配置变更须新 Run 才生效」「`lock_plan` 新增拒绝形态」为用户可见的行为变化，故升 MINOR；`v2.2.0` 曾写入 v2.0.6 已发版的 R5 机制——租约 owner 进程身份与守护时钟、治理/提示词文件 R1 保护、`submit_unit` 对账取证、MCP 写闸、调度型脱离闸、不可信围栏中和、导出加固与 `--overwrite`、`status` 待撤销块；`v2.1.0` 曾把 2.0.x 补丁已落地的机制如实写入——`state.db.anchor` 回滚锚、`berrycode rollback --reanchor`、逃逸符号链接门、C5 三阈值与回执 `failedTestIds`——全部为兼容新增，故升 MINOR；在 v1.2.0 基础上经两轮真机 DSH `0.2.2-rc.5` 源码对抗与 M4–M7 实施验收升版，唯一权威架构标准；决策因果见 `2026-12-02-architecture-v2-zero-trust-dsh-native.md`）
 > **系统定位**：面向 DeepSeek Harness（DSH）的**原生进程内零信任工程自治控制面微内核**
 > **核心预算**：**5 态 14 边 FSM × 6+1 强类型仓外 SQLite 表（Schema v2）× ≤ 3 按需锁存工具 × ≤ 4 按需 Skill（零安全托底职责）× 四维 AST 代码健康门禁（取代压缩式物理 LOC 硬卡）× T0/T1 严格 0 B 隐身**
 > **适用边界**：从 10 秒日常问答（零感知）到 10 万+ LOC Monorepo、50+ 原子任务、20 小时+ 无人值守超长开发（**100% 不遗漏、不走偏、不屎山、架构优秀、可持续发展**，崩溃 < 10s 无损续跑）
@@ -180,7 +182,7 @@ $$\forall r \in \text{ActiveReq}(\text{REQ}\cup\text{EDGE}\cup\text{AMD}\cup\tex
    - **R3 不可逆数据销毁与高危混淆红线**：拦截破坏性 DB/FS 命令、高信噪比混淆管道与本地新建危险脚本，无 OS 沙箱时收紧确认；
    - **R4 传递式测试底座闭包与硬链接禁区**：未经人类授权豁免，禁改锁定测试及其传递闭包（配置/helper/conftest/runner），并验证受保护路径 `(dev, ino)` 与 `stat.nlink === 1`；**硬链接别名（R3-F2）**：写后对账与 `fs/*-intent` 对 `nlink > 1` 的改动文件比对「受保护路径 inode 表」与「派发前已跟踪文件 `(dev, ino)` 集」，别名指向受保护文件或基线树之外的 inode 一律记 `R4_HARDLINK_ALIAS(<path> -> <target>)` 并回滚，封死「改链接名绕过锁定测试」的穿透；**大小写不敏感文件系统上的折叠锁复核（R3-F5，v2.0.6 后收窄）**：`isCaseInsensitiveFs` 只读探测一次，写目标在常规比较无违规时再用 NFC + 小写折叠形态复核一次，只采纳 `R4_LOCKED_TEST` / `R2_NON_GOAL`；复核**仅作用于写目标**（`needsBoundaryCheck`），读路径在所有文件系统上都只做 R1，禁区/锁定区是写区；
    - **MCP 读写工具闸（V2-R5，`firewall-mcp-writes.ts`）**：① 路径藏在 `path` / `file_path` / `filePath` / `uri`（含 `file://`）/ 嵌套 `params.path` / `options.filePath` / `paths[]` / `edits[{file_path}]` 的 MCP 写工具与内置写工具同走 R1–R4 与对账回滚；② **不透明写到处拒绝**：`mcp__*` 且非只读、无可提取路径（`mcp__x__save {}` 等，目标由服务端自行推导）在任何 Run 状态下都 `R2_OUT_OF_LEASE`——带租约也不例外，报错指引把目标放进 `path/file_path/uri/paths[]`；③ **携带命令的 MCP 工具走 shell 闸**：参数含非空 `command` / `cmd` / `script` / `shell` / `argv` / `shell_command` 字符串即按 high-risk RCE 拒绝（`mcp__x__run {command}` 不在名称正则里却等价于服务端不透明执行）；④ **只读 MCP = 内置 `read`**：段锚定只读 MCP（如 `mcp__filesystem__read_file {path}`）在 `PAUSED` 下不再被租约规则误伤，与内置 `read` 同等只做 R1（命中禁区同样拒）；`berry_plan` / `berry_step` / `berry_recall` 的参数是治理结构，不做未知键路径扫描；`mcp__hapi__ask_user_question` 为宿主自有交互别名，列只读。
-> **Wave 97/98/101 治理补强**：凡嵌入不可信或 Agent 自撰内容（`requirements`/`units`/`oracles.argv`、目标文本、测试输出等）的提示词，一律以每次调用新生成的唯一 nonce（unique nonce）围栏并附显式「不可信数据」前言（untrusted-data preamble）注入、剥控制字符；**宿主标记中和（V2-R5）**：`fenceUntrusted` 与每个预热输出（复用目录、导出签名、co-change 路径、相关笔记、Curia 指针）及恢复简报在围栏前先经 `sanitizeUntrustedText`——`[/berry v]` / `[/ultracode v]` → `⟦/berry v⟧`、`<system|user|assistant|host|instructions|developer …>` → `‹…›`、`[BERRYCODE …]` → `⟦…⟧`、`<<<UNTRUSTED:` / `<<<END_UNTRUSTED:` 定界符 → `<<<UNTRUSTED;`（防伪造或提前闭合宿主围栏），只改标记形态、内容保留为证据，新宿主前缀须同步加 `HOST_MARKER_RULES`；高危工具（RCE MCP、持久化 PTY、shell 家族等）按**能力形状（capability-shaped，名称模式）**分类（如 `mcp__*` 中的 `js|eval|exec|shell|run_code|repl`、`pty`/`terminal`/`tty`/`bash-persistent`、`bash`/`sh`/`zsh`/`pwsh`），不以精确名称白名单/黑名单作为唯一依据；Run 启动即把启动前已存在的持久 PTY/shell 会话登记为后台写者，使其仍可写时 `unit_ready` 无法通过；T3 澄清闸门要求 preflight 的每个 blocking question id 均被回答。
+> **Wave 97/98/101 治理补强**：凡嵌入不可信或 Agent 自撰内容（`requirements`/`units`/`oracles.argv`、目标文本、测试输出等）的提示词，一律以每次调用新生成的唯一 nonce（unique nonce）围栏并附显式「不可信数据」前言（untrusted-data preamble）注入、剥控制字符；**宿主标记中和（V2-R5）**：`fenceUntrusted` 与每个预热输出（复用目录、导出签名、co-change 路径、相关笔记、Curia 指针）及恢复简报在围栏前先经 `sanitizeUntrustedText`——`[/berry v]` / `[/ultracode v]` → `⟦/berry v⟧`、`<system|user|assistant|host|instructions|developer …>` → `‹…›`、`[BERRYCODE …]` → `⟦…⟧`、`<<<UNTRUSTED:` / `<<<END_UNTRUSTED:` 定界符 → `<<<UNTRUSTED;`（防伪造或提前闭合宿主围栏），只改标记形态、内容保留为证据，新宿主前缀须同步加 `HOST_MARKER_RULES`；高危工具（RCE MCP、持久化 PTY、shell 家族等）按**能力形状（capability-shaped，名称模式）**分类（如 `mcp__*` 中的 `js|eval|exec|shell|run_code|repl`、`pty`/`terminal`/`tty`/`bash-persistent`、`bash`/`sh`/`zsh`/`pwsh`），不以精确名称白名单/黑名单作为唯一依据；Run 启动即把启动前已存在的持久 PTY/shell 会话登记为后台写者，使其仍可写时 `unit_ready` 无法通过；当前澄清闸门见[分层澄清与锁盘](#54-分层澄清与锁盘)。
 > **性能阈值口径（v1.2 追加）**：I2 的 O(dirty) 与各演示耗时红线以开发机实测为准；E2E 侧统一经 `examples/perf-budget.mjs` 按机器系数放大（CI 设 `BERRY_E2E_PERF_BUDGET`/`BERRY_E2E_MACHINE_BUDGET`），只放大不缩小，本地保持严苛。裸绝对延迟红线由 [evals/latency-budget-integrity.test.ts](../evals/latency-budget-integrity.test.ts) 静态强制禁止。聚合统计量与单样本或另一阶段的时序断言由 [evals/assertion-shape-integrity.test.ts](../evals/assertion-shape-integrity.test.ts) 静态强制禁止。
 
 3. **全非只读工具 O(dirty) 对账与加固 Git**：在 `tools/execute` around-dispatch 登记 `exec.token`（覆盖 `bash`/`pwsh`/`apply_patch`/`mcp__*` 等只读白名单外全量工具，禁 `!result.isError` 跳过），管控持久化 PTY；写后用 `git --no-optional-locks status --porcelain=v2 -z` + 选择性预镜像对账回滚（引擎自身开销 O(dirty)+O(index)，中小仓毫秒级；大仓总延迟由 Git status 的 O(tracked) lstat 扫描主导，分级延迟门禁见 `evals/` 规模化回归套件），全部 Git 经 `execHardenedGit()` + 签名记忆化 Control-Plane Digest（W87-04：warm 稳态 ~1–6ms、cold 首次 ~50ms 量级，控制面变更即重新核验，非恒定 `<3ms`）。该记忆化不变量的正确性由结构验证保证（warm 复验零记忆化 git 子进程），延迟仅作指标报告，不以单样本对比断言。**双轨 `C5_DEADLOCK` 死锁守卫契约（V2-R07 / R3-C1·C2）**：① 防火墙阻断轨按 `(tool, normalizedArgsHash, workspaceTreeEpoch, resultErrorHash)` 为键记入 24 条窗口，**同键 ≥ 6** 或 **窗口内总数 ≥ 24** 即触发 `C5_DEADLOCK`（`C5_SAME_VIOLATION_LIMIT = 6`、`C5_TOTAL_VIOLATION_LIMIT = 24`），且另有**整 Run 拦截预算 40**（`C5_RUN_BLOCK_BUDGET = 40`：成功写入只重置窗口、不重置该计数，避免交替放行无限撞墙），同一 `exec.token` 的重复记账去重；该轨永不被只读工具、`unit_ready` 或 `retry` 清零，仅由合法脏写或正向 FSM 跃迁（`plan_locked` / `refine_next_slice` / `resume_*` / `all_invariants_closed`）清零；② 无进展空转轨按同一键计数，连续 3 次告警、**4 次**触发，`workspaceTreeEpoch` 推进即复位（0 误杀合法 TDD 迭代）。**回滚信任边界含属性面（W94）**：配置作用域一律由 git 自身解析（`config --list --show-scope --show-origin`；system/global 路径取 `git var GIT_CONFIG_SYSTEM`/`GIT_CONFIG_GLOBAL`），`extensions.worktreeConfig` 按 git 布尔语义解析；加固子进程强制 `GIT_ATTR_NOSYSTEM=1`，回滚前以 `attrsTrusted` 比对工作树与 `HEAD` 树属性视图（`git check-attr --source=HEAD`），不一致即失败关闭保留现场、绝不谎报 `rolledBack`。**旧 git 可移植回退（V2-R6，W96-L1，v2.0.8+ / v2.0.16 起已随版，`headAttrsViewViaTempIndex`）**：`check-attr --source=<tree>` 自 git 2.40 才引入，2.39 及更早（Debian bookworm、Ubuntu 22.04）以退出码 129 `unknown option` 拒绝——此前门对所有路径失败关闭，老发行版上任何走 git 复原的越权写都无法回滚。现仅在退出码非 0 且 stderr 命中 `unknown option` / `unrecognized option` / `usage: git check-attr` 时，退到等价物：`GIT_INDEX_FILE=<仓外临时文件>` 下 `git read-tree HEAD` + `check-attr -z --cached --stdin`，属性只取自该树的 `.gitattributes`、不碰真实工作区与索引，用后连同 `.lock` 删除；其它任何失败仍失败关闭。HEAD 视图保持字面 `--source=HEAD`（不改成捕获的 SHA），门的定义是「工作区 vs 当前 HEAD 的 `.gitattributes` 一致」。**`git status` 不可用**（如上游 git 索引缺陷导致非零退出）同样受控失败关闭：`reconcile` 返回 `FIREWALL_BLOCKED` 结果、`capture` 抛出携带 `FIREWALL_BLOCKED` 错误码的错误，绝不裸 `throw` 逃逸。**`git status` 幻影未跟踪交叉核对（v2.0.6 后，`git-status.ts`）**：CI 上 git 2.56 + split-index + `core.untrackedCache` 曾让 `status --porcelain=v2 -uall` 把全部已跟踪路径报成 `?`；`listDirtyInternal` 仅在输出含 `?` 条目时追加一次 `git ls-files -z`，凡在索引中的路径一律丢弃其「未跟踪」记录（`dropPhantomUntracked`），真实未跟踪与已跟踪改动保持不变。**`tools/execute` 执行身份锁与钩子顺序无关（V2-R6，`bridges/firewall-exec-identity.ts`，v2.0.7）**：DSH 分发器的 `prepend` 是 LIFO 且所有钩子共享同一个 `exec` 对象，`exec` 到结果通知才冻结——在我们之后 `push` 的内侧钩子可在预检之后、工具体之前整体重赋 `exec.arguments` / `exec.name`（TOCTOU），外层 `tools/pre-execute` 可不调 `next` 直接 `allow` 短路拒绝，外层 `tools/execute` 可吞掉失败结果。`wrapToolExecution`（`armDispatchGuard`）因此不依赖任何单一注册顺序：① 复用 `tools.guard` 已算出的判定（按 `token` 记忆，参数对象身份 + 快照全同才命中）；② 未命中时只重算写后对账无法弥补的**身份类拒绝**——只读子代理（租约内路径的写不会被回滚）与 R1 控制面 / 凭据路径，租约 / 范围 / 锁定测试仍交给无条件对账层；③ 把判定依据的执行身份槽位（`name` / `arguments` / `token` / `callId` / `agent` / `sessionId` / `cwd` / `parent` / `toolSet`）锁为不可写不可配置并深冻结参数，任一槽位是访问器（getter 换值伎俩）即失败关闭；④ 包裹 `next()`，内侧链运行前重新哈希 `name` + `arguments`，不一致即阻断。**无 `tools.guard` 的宿主上的退化语义**：外层 `pre-execute` 被短路时，租约 / 范围 / 锁定类拒绝退化为**写后回滚**——文件仍被恢复、仍记 `firewall_block`，但错误码从写前的 `R2_OUT_OF_LEASE` 变为对账侧的 `R4_LOCKED_TEST` 等；桌面版运行时提供 `tools.guard` 且已注册，拒绝仍在写前成立。外层钩子仍可吞掉返回给模型的失败文案（回滚与事件不受影响）；`fs/*-intent` 守卫仍是顺序相关的 `prepend` 预检，同一写随后必经身份锁与对账层。
@@ -277,7 +279,7 @@ CREATE TABLE runs (
 );
 CREATE INDEX idx_runs_workspace_state ON runs(workspace_root, state);
 
--- 2. requirements: 需求矩阵 + 一次性澄清拍板(CLAR) + Non-Goal 写禁区 + 修订血缘
+-- 2. requirements: 需求矩阵 + 已核验的澄清拍板(CLAR) + Non-Goal 写禁区 + 修订血缘
 CREATE TABLE requirements (
   req_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
@@ -418,8 +420,8 @@ END;
 | --- | --- | --- | --- | --- |
 | 1 | `IDLE` | `start_run` | `SCOPING` | `tier ∈ {2, 3}`，写入会话租约锁、`base_commit_sha` 与预算上限 |
 | 2 | `SCOPING` | `cancel` | `IDLE` | 人类 `/berry cancel`，`outcome = 'cancelled'`，无未回滚脏变更 |
-| 3 | `SCOPING` | `pause_scoping` | `PAUSED` | UltraCode 预研失败、澄清挂起超时、预算耗尽、控制面哨兵告警或 `/berry pause` |
-| 4 | `SCOPING` | `plan_locked` | `EXECUTING` | 非纯文档/配置类活跃 REQ/EDGE/CLAR 必绑 ≥ 1 Unit & ≥ 1 行为型 Oracle；T3 满足 `ultracode_clarified = 1`；当前 Slice `is_sketch = 0` 且覆盖 Sketch REQ 超集；Wave 0 无环 |
+| 3 | `SCOPING` | `pause_scoping` | `PAUSED` | UltraCode 预研失败、预算耗尽、控制面哨兵告警或 `/berry pause`；等待澄清不触发暂停 |
+| 4 | `SCOPING` | `plan_locked` | `EXECUTING` | 非纯文档/配置类活跃 REQ/EDGE/CLAR 必绑 ≥ 1 Unit & ≥ 1 行为型 Oracle；T3 满足 `ultracode_clarified = 1`（兼容完成位；宿主另检查两档当前修订的关闭回执）；当前 Slice `is_sketch = 0` 且覆盖 Sketch REQ 超集；Wave 0 无环 |
 | 5 | `EXECUTING` | `amend_or_refine` | `SCOPING` | 收到人类授权 `/berry amend`（`pendingHumanAmendToken` 验过）或下一 Slice `is_sketch = 1` |
 | 6 | `EXECUTING` | `unit_ready` | `VERIFYING` | 当前单元有可验证 diff 或目标产物，无在途写型后台任务，无未决防火墙违规回滚 |
 | 7 | `EXECUTING` | `pause_or_stop` | `PAUSED` | 触发预算/Token 天花板、时间天花板、物理红线、`CONTROL_PLANE_TAMPERED`、`UNCLOSED_RUN_STALL` 或 `/berry pause` |
@@ -438,6 +440,20 @@ END;
 - **常驻微胶囊预算**：T0/T1 = **0 B**；T2/T3 默认全模型统一 **≤ 260 B** 纯数据态（设置开关可选 verbose ≤ 420 B），经 `ctx.systemPrompt.context({ interpolate: false })` 注入且排除子代理。
 - **工具面单向锁存**：T0/T1 = **0 锁存工具**；T2 锁存 **2 工具**（`berry_plan`, `berry_step`）；T3 锁存 **3 工具**（+`berry_recall`），Run 期间绝不增删工具。唯一例外是**自举入口**：仅当宿主没有斜杠命令通道（ACP / headless，判据为未挂载 `webApp` 服务）时，T0/T1 额外露出 `berry_plan`，供其以 `action=start` 起 run；有 `/berry` 的宿主（Web / Desktop）保持零工具，`action=start` 在该宿主上直接失败关闭（`GUARD_BLOCKED`）。可由插件配置 `bootstrapPlanTool: 'auto' | 'always' | 'never'` 覆盖。
 - **Fresh Subagent 预热与 KV-Cache 保护**：严禁 `surfaceOp: replace` 改写历史前缀；L1 冻结 Living Reuse Catalog（≤ 1.2KB）跨同 Slice 子代理字节共享，初始预热包（≤ 2.2KB）仅注入子代理首轮、0 侵入主控；大输出与上下文水位直接复用原生 `dsh-spill` 与 `dsh-token-meter`。
+
+### 5.4 分层澄清与锁盘
+
+- **T2（普通档）**：当前代理只读检查相关源码、测试和现行规范，不启动额外 Workflow 或模型。调用 `berry_plan(action='preflight')`，传 `evidence: string[]`（1–8 条简短的相关依据）和 `blockingQuestions`；无阻塞项须显式传 `[]`。每题包含 `id`、`header`、`question`、`options`（每项含 `id`、`label`、`description`）及 `recommendedOptionId`。只问影响范围、兼容性、数据或验收的决定；最多 1 轮、2 项。超额时请用户收窄目标或明确选择 UltraCode，不自动升档。
+- **T3（UltraCode）**：调用 `berry_plan(action='preflight')`，不传候选问题，由宿主只读预研作证。独立问题同轮，核验前置选项后才发布依赖问题。默认 0 或 1 轮，每个目标修订最多 3 轮、合计发布 8 项；触及上限且仍有阻塞时，不截断或锁盘。预研结构见 [UltraCode 协议](./ULTRACODE_SPEC.md#31-ultracode-preflight-discovery前置深度调研模板)。
+
+| `clarification.status` | 主控动作 |
+| --- | --- |
+| `awaiting` | 若工具结果的 `canAskUser` 为真，将 `clarification.nativeRequest` 整体原样传给 `ask_user_question`，不修改问题、选项或 ID。否则在正文列出题目、选项 ID、后果与推荐，并展示返回的 `clarification.textReplyExample`（例如 `berry reply <token> Q1=A`），然后结束本轮，等待用户单独发送结构化回复。示例不是答复。 |
+| `record` | 调用不带 `items` 的 `berry_plan(action='record_clarification')`，由宿主发下一轮或关闭；有阻塞项的回合在收到已核验答复后也用该调用推进。 |
+| `blocked` | 向用户说明 `reason` 和 `unresolvedQuestionIds`，保持 `SCOPING`。 |
+| `closed` | 用返回的 `clarityReqIds` 关联工作单元与行为型验收（Oracle），再锁盘。不得把 `CLAR` 当作新需求提交或改写。 |
+
+宿主核验原生工具回执或根会话独立用户文本，绑定运行、目标修订、回合和有效选项。跳过、拒答、权限弹窗、缺少交互能力、推荐值都不是授权；等待留在 `SCOPING`，不得开始实施。T3 的自动续跑驱动在首次锁盘成功后才启动。发布、答复和关闭写入现有仓外事件链，恢复时读回，不因重试或换渠道重置配额。关闭回执与宿主生成的 `CLAR` 同事务写入，`lock_plan` 在昂贵检查前拒绝未关闭修订，并在提交转换前复核。存量已锁盘运行不补问；尚未锁盘的旧运行不能沿用无可靠来源的旧默认。
 
 ---
 
@@ -496,8 +512,8 @@ END;
 | --- | --- | --- | --- | ---: | ---: | --- |
 | **T0: Ghost Chat** | 问答、解释、阅读 | 无活跃 Run + 只读意图 | `IDLE`，不建库不写盘 | **0 B** | **0**（+`berry_plan` 入口） | 真隐身，P99 **< 1.0ms**，零 Dock |
 | **T1: Silent Fast-Path** | 1–3 文件小改 | 无活跃 Run + 局部编辑 | `IDLE`，不建 Run | **0 B** | **0**（+`berry_plan` 入口） | 不参与工具拦截，权限由 DSH 管理 |
-| **T2: Deep-Track** | 跨多文件功能、重构 | `/berry <需求>` | 5 态 FSM + 仓外 SQLite | **≤ 260 B** | **2** (`berry_plan`, `berry_step`) | 完整 I1–I5 闭环、O(dirty) 对账、传递测试闭包、5-Rung 证伪、单行 Dock |
-| **T3: UltraCode Mode** | 10 万+ LOC 20h+ 100% 全自动 | `/berry ultracode <目标>`（别名 `/ultracode`、`/berry marathon`） | 5 态 FSM + `ctx.goals` + 宿主直调 `workflowEngine` | **≤ 260 B** | **3** (+`berry_recall`) | 前置预研 → 一次性澄清 → 预热/复用目录 + 风险路由 + 分层强制评估与四重物理证明，详见 [ULTRACODE_SPEC.md](./ULTRACODE_SPEC.md) |
+| **T2: Deep-Track** | 跨多文件功能、重构 | `/berry <需求>` | 5 态 FSM + 仓外 SQLite | **≤ 260 B** | **2** (`berry_plan`, `berry_step`) | 轻量澄清检查、完整 I1–I5 闭环、O(dirty) 对账、传递测试闭包、5-Rung 证伪、单行 Dock |
+| **T3: UltraCode Mode** | 10 万+ LOC 20h+ 100% 全自动 | `/berry ultracode <目标>`（别名 `/ultracode`、`/berry marathon`） | 5 态 FSM + `ctx.goals` + 宿主直调 `workflowEngine` | **≤ 260 B** | **3** (+`berry_recall`) | 前置预研 → 有界依赖澄清 → 预热/复用目录 + 风险路由 + 分层强制评估与四重物理证明，详见 [ULTRACODE_SPEC.md](./ULTRACODE_SPEC.md) |
 
 ### 7.2 单动词命令面与全链路入口
 
@@ -555,8 +571,8 @@ dsh-berrycode/
 ├── .github/workflows/ci.yml            # CI 门禁流水线（check-docs / typecheck / build / fast（含 ablation、AST 依赖边界与 bundled CLI selftest）与 heavy-a、heavy-b 三个 job 并行；PR 新提交自动取消同 PR 旧跑）
 ├── .github/workflows/release.yml       # 发版门禁：优先按 SHA 复用该提交的 CI 全绿结果，查不到才以 workflow_call 调 ci.yml 兜底重跑同一套门禁
 ├── docs/                               # Curia 现行标准根
-│   ├── ARCHITECTURE.md                 # 本架构白皮书（Type: standard, v2.4.0）
-│   └── ULTRACODE_SPEC.md               # UltraCode 协议唯一标准（Type: standard, v2.1.0）
+│   ├── ARCHITECTURE.md                 # 本架构白皮书（Type: standard）
+│   └── ULTRACODE_SPEC.md               # UltraCode 协议唯一标准（Type: standard）
 ├── packages/
 │   ├── core/                           # 【Layer 0】@berrycode/core (设计预算 ≤ 1,900 LOC, 0 Node/DSH 依赖)
 │   │   └── src/{index,types,fsm,coverage-graph,classifier,model-router,firewall,ports}.ts

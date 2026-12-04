@@ -5,6 +5,7 @@
  * Run with: node examples/run-amend-flaky-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewAmendedT3Fixture, reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -412,8 +413,7 @@ try {
       }),
     };
   });
-  assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
-  assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).ok, true);
+  await reviewT3Fixture(host, execCtx);
 
   const initialLock = parseJson(
     await host.callTool(
@@ -541,6 +541,11 @@ try {
   );
 
   // Re-lock amended plan in SCOPING -> EXECUTING with units for AMD-1 & REQ-RETRY
+  await reviewAmendedT3Fixture(host, execCtx, {
+    id: 'wf-amend-r2-preflight',
+    summary: 'The amended objective and locked race oracle specify the loyalty discount without open decisions.',
+    evidence: 'tests/loyalty-race.test.mjs',
+  });
   const relockRes = parseJson(
     await host.callTool(
       'berry_plan',

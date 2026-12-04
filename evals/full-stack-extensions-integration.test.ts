@@ -674,9 +674,9 @@ describe('Full-Stack Extensions Integration (built dsh-berrycode + mutator + par
     expect(preflightRes.isError).toBe(false);
     expect(parseToolJson(preflightRes)).toMatchObject({ ok: true, workflowId: 'wf-fullstack-preflight' });
 
-    const clarRes = await host!.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx);
+    const clarRes = await host!.callTool('berry_plan', { action: 'record_clarification' }, execCtx);
     expect(clarRes.isError).toBe(false);
-    expect(parseToolJson(clarRes)).toMatchObject({ ok: true, ultracodeClarified: true });
+    expect(parseToolJson(clarRes)).toMatchObject({ ok: true, clarification: { status: 'closed', clarityReqIds: [] } });
 
     // 2) lock_plan -> transitions SCOPING -> EXECUTING
     const lockRes = await host!.callTool(

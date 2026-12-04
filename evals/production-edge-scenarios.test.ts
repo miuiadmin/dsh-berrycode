@@ -723,8 +723,11 @@ describe('Production edge-case scenarios', () => {
     // Advance Session A (T3) and Session B (T2) concurrently with zero cross-repo lock conflicts
     const preflightA = parseToolJson(await host.callBerryTool('berry_plan', { action: 'preflight' }, ctxAlpha));
     expect(preflightA.ok).toBe(true);
-    const clarifyA = parseToolJson(await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, ctxAlpha));
-    expect(clarifyA.ok).toBe(true);
+    const clarifyA = parseToolJson(await host.callBerryTool('berry_plan', { action: 'record_clarification' }, ctxAlpha));
+    expect(clarifyA).toMatchObject({ ok: true, clarification: { status: 'closed' } });
+    expect(parseToolJson(await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture specifies that beta returns beta-ok'], blockingQuestions: [],
+    }, ctxBeta))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
     const [lockA, lockB] = await Promise.all([
       host.callBerryTool(
@@ -873,7 +876,7 @@ describe('Production edge-case scenarios', () => {
 
     // C. Missing required fields across berry_plan, berry_step, berry_recall
     assertStructuredError(await host.callBerryTool('berry_plan', { action: 'refine_sketch' }, ctxT3), 'GUARD_BLOCKED', /not found/i);
-    assertStructuredError(await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, ctxT3), 'GUARD_BLOCKED', /preflight must complete/i);
+    assertStructuredError(await host.callBerryTool('berry_plan', { action: 'record_clarification' }, ctxT3), 'GUARD_BLOCKED', /preflight must complete/i);
     assertStructuredError(await host.callBerryTool('berry_plan', { action: 'amend', newObjective: 'Unauthorized' }, ctxT3), 'GUARD_BLOCKED', /amend/i);
     assertStructuredError(await host.callBerryTool('berry_step', { action: 'claim_unit' }, ctxT3), 'GUARD_BLOCKED', /unavailable to claim/i);
     assertStructuredError(await host.callBerryTool('berry_step', { action: 'submit_unit' }, ctxT3), 'GUARD_BLOCKED', /not found/i);
@@ -894,7 +897,7 @@ describe('Production edge-case scenarios', () => {
       /not found/i,
     );
 
-    // D. T2 calling berry_recall (all actions) & T2 calling preflight -> GUARD_BLOCKED
+    // D. T2 calling berry_recall (all actions) & T2 preflight missing local evidence -> GUARD_BLOCKED
     assertStructuredError(await host.callBerryTool('berry_recall', { action: 'search', query: 'debt' }, ctxT2), 'GUARD_BLOCKED', /only available for T3/i);
     assertStructuredError(
       await host.callBerryTool(
@@ -906,11 +909,15 @@ describe('Production edge-case scenarios', () => {
       /only available for T3/i,
     );
     assertStructuredError(await host.callBerryTool('berry_recall', { action: 'retire_debt', noteId: 'debt-1' }, ctxT2), 'GUARD_BLOCKED', /only available for T3/i);
-    assertStructuredError(await host.callBerryTool('berry_plan', { action: 'preflight' }, ctxT2), 'GUARD_BLOCKED', /only available for T3/i);
+    assertStructuredError(await host.callBerryTool('berry_plan', { action: 'preflight', blockingQuestions: [] }, ctxT2), 'GUARD_BLOCKED', /brief evidence references/i);
 
     // E. Wrong-state calls in SCOPING: claim_unit in SCOPING, close in SCOPING
     assertStructuredError(await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'U-1' }, ctxT3), 'GUARD_BLOCKED', /unavailable to claim/i);
     assertStructuredError(await host.callBerryTool('berry_step', { action: 'close', finalSummary: 'too early' }, ctxT3), 'INVALID_TRANSITION');
+
+    expect(parseToolJson(await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture provides the app and oracle contract for the error matrix'], blockingQuestions: [],
+    }, ctxT2))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
     // F. Empty requirements on lock_plan -> NO_ACTIVE_REQUIREMENTS (both T2 and T3 after clarification)
     const emptyPlanT2 = assertStructuredError(
@@ -960,7 +967,8 @@ describe('Production edge-case scenarios', () => {
 
     // Complete T3 preflight + clarification, then verify NO_ACTIVE_REQUIREMENTS on T3 too
     expect(parseToolJson(await host.callBerryTool('berry_plan', { action: 'preflight' }, ctxT3)).ok).toBe(true);
-    expect(parseToolJson(await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, ctxT3)).ok).toBe(true);
+    expect(parseToolJson(await host.callBerryTool('berry_plan', { action: 'record_clarification' }, ctxT3)))
+      .toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const emptyPlanT3 = assertStructuredError(
       await host.callBerryTool('berry_plan', { action: 'lock_plan', reqs: [], units: [], oracles: [] }, ctxT3),
       'GUARD_BLOCKED',
@@ -1006,7 +1014,8 @@ describe('Production edge-case scenarios', () => {
     );
     assertStructuredError(
       await host.callBerryTool('berry_plan', { action: 'lock_plan', reqs: [], units: [], oracles: [] }, ctxT3),
-      'INVALID_TRANSITION',
+      'GUARD_BLOCKED',
+      /Only the active root session can clarify and lock a SCOPING run/,
     );
     assertStructuredError(
       await host.callBerryTool('berry_step', { action: 'close', finalSummary: 'closing while executing' }, ctxT3),

@@ -13,6 +13,7 @@ import {
   isBaselineAttributedFailure,
   type ReceiptWithFailedTests,
 } from '../src/v2-oracle-baseline.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 const cleanupPaths: string[] = [];
 const cleanupStates: BerrycodeRuntimeState[] = [];
@@ -267,6 +268,7 @@ describe('R11 Item 1: fail-closed baseline attribution without coverage/ids and 
       originalObjective: 'Python unittest baseline attribution safety',
       baseCommitSha: baseSha,
     });
+    seedClosedClarification(store, runId);
     const defs = createBerryToolDefinitions(service, state, {
       runAnalyzers: false,
       config: { baselineAttribution: true },

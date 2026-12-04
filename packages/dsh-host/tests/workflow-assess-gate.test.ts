@@ -262,7 +262,7 @@ describe('workflow templates', () => {
 });
 
 describe('host-direct workflowEngine invocation & generic workflow isolation', () => {
-  it('passes built-in PREFLIGHT_WORKFLOW_SCRIPT to workflowEngine.start() via per-agent preset probe and records receipt', async () => {
+  it.each([1, 9])('invokes the built-in script and records every preflight candidate (%i)', async (questionCount) => {
     const state = createState();
     const repo = createTempRepo();
     const { runId } = seedRun(state, repo, { runState: 'SCOPING' });
@@ -278,13 +278,18 @@ describe('host-direct workflowEngine invocation & generic workflow isolation', (
           codebaseSummary: 'Mapped packages/dsh-host',
           candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Ship gate', source: 'objective' }],
           autoResolvedDecisions: [{ topic: 'Storage', decision: 'SQLite', evidence: 'sqlite-store.ts:1' }],
-          blockingQuestions: [{
-            id: 'Q1',
+          blockingQuestions: Array.from({ length: questionCount }, (_, index) => ({
+            id: `Q${index + 1}`,
             header: 'Rollout',
-            question: 'Enable strict mode?',
+            question: `Enable strict mode for group ${index + 1}?`,
             multi_select: false,
-            options: [{ label: 'Yes (Recommended)', description: 'Enforce P1-P4' }],
-          }],
+            recommendedOptionId: 'A',
+            options: [
+              { id: 'A', label: 'Yes', description: 'Enable strict mode for this group' },
+              { id: 'B', label: 'No', description: 'Keep the current policy' },
+            ],
+            ...(index > 0 ? { dependsOn: { questionId: 'Q1', optionId: 'A' } } : {}),
+          })),
         }),
       };
     });
@@ -303,8 +308,15 @@ describe('host-direct workflowEngine invocation & generic workflow isolation', (
     expect(state.preflightReceipts.get(runId)).toMatchObject({
       runId,
       workflowId: 'wf-preflight-host-1',
-      blockingQuestionCount: 1,
+      blockingQuestionCount: questionCount,
     });
+    expect(out.blockingQuestions).toHaveLength(questionCount);
+    if (questionCount > 1) {
+      expect(out.blockingQuestions?.at(-1)).toMatchObject({
+        id: `Q${questionCount}`,
+        dependsOn: { questionId: 'Q1', optionId: 'A' },
+      });
+    }
   });
 
   it('rejects preflight when agentsStarted < 3 without writing preflightReceipts', async () => {

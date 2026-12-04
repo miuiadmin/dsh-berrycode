@@ -4,6 +4,7 @@
  * Run with: node examples/run-extensions-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -276,6 +277,7 @@ try {
   const store = state.stores.get(repoRoot);
   const runId = store.getActiveRun(repoRoot).runId;
 
+  await reviewT2Fixture(host, execCtx, 'tests/guard.test.mjs');
   const locked = parseJson(await host.callTool('berry_plan', {
     action: 'lock_plan',
     reqs: [
@@ -358,6 +360,7 @@ try {
   ].join('\n');
   writeFileSync(join(repoRoot, 'tests/guard.test.mjs'), strongTestCode, 'utf8');
 
+  await reviewT2Fixture(host, execCtx, 'tests/guard.test.mjs');
   const relocked = parseJson(await host.callTool('berry_plan', {
     action: 'lock_plan',
     oracles: [

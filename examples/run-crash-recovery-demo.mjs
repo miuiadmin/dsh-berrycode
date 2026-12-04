@@ -4,6 +4,7 @@
  * Run with: node examples/run-crash-recovery-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -261,12 +262,8 @@ try {
       }),
     };
   });
-  const preflight = parseJson(await crashedHost.callTool('berry_plan', { action: 'preflight' }, crashedExec));
-  assert.equal(preflight.ok, true);
-
-  const clar = parseJson(await crashedHost.callTool('berry_plan', { action: 'record_clarification', items: [] }, crashedExec));
-  assert.equal(clar.ok, true);
-  assert.equal(clar.ultracodeClarified, true);
+  await reviewT3Fixture(crashedHost, crashedExec);
+  assert.equal(crashedStore.getActiveRun(repoRoot).ultracodeClarified, true);
 
   const locked = parseJson(await crashedHost.callTool('berry_plan', {
     action: 'lock_plan',

@@ -1142,7 +1142,7 @@ function buildCommandHandler(
             type: 'text',
             text:
               `${fenceUntrusted('command-result', res.text)}\n` +
-              'Begin immediately: use berry_plan(lock_plan) then berry_step(claim_unit / submit_unit / close).',
+              'Begin with berry_plan(preflight) using berry-scope. Resolve any waiting clarification before lock_plan and execution.',
           },
         ],
         source: { kind: 'dsh-berrycode' },

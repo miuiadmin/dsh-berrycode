@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { DshToolResult } from '../src/dsh-types.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
 import { createBerryToolDefinitions } from '../src/tools.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 const tempDirs: string[] = [];
 const openStates: BerrycodeRuntimeState[] = [];
@@ -38,6 +39,7 @@ function makeHarness() {
     runId, workspaceRoot, ownerSessionId: sessionId, ownerPid: process.pid, leaseMs: 60_000,
     tier: 2, state: 'SCOPING', originalObjective: 'r7', baseCommitSha: '0'.repeat(40),
   });
+  seedClosedClarification(store, runId);
   const defs = createBerryToolDefinitions(service, state);
   const call = async (args: Record<string, unknown>): Promise<DshToolResult> =>
     defs.find((d) => d.name === 'berry_plan')!.execute(args, { token: `p-${Math.random()}`, name: 'berry_plan', arguments: args, sessionId });

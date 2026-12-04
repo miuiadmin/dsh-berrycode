@@ -489,6 +489,9 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     const runId = store.getActiveRun(repoRoot)!.runId;
 
     // 2) Lock plan covering pricing domain & checkout API with real node --test oracle
+    expect((await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture specifies the discount tiers'], blockingQuestions: [],
+    }, execCtx)).isError).toBe(false);
     const lockRes = await host.callBerryTool(
       'berry_plan',
       {
@@ -727,7 +730,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
       };
     });
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
-    expect((await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
+    expect((await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx)).isError).toBe(false);
 
     const lockRes = await host.callBerryTool(
       'berry_plan',
@@ -1009,6 +1012,10 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     const crashedStore = crashedState.stores.get(repoRoot)!;
     const runId = crashedStore.getActiveRun(repoRoot)!.runId;
 
+    expect((await crashedHost.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture specifies the billing refactor'], blockingQuestions: [],
+    }, crashedExec)).isError).toBe(false);
+
     expect(
       (
         await crashedHost.callBerryTool(
@@ -1179,6 +1186,10 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     expect(replayAmend.isError).toBe(true);
     expect(parseToolBody(replayAmend)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
 
+    expect((await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Approved amendment specifies the revised billing behavior'], blockingQuestions: [],
+    }, execCtx)).isError).toBe(false);
+
     // Re-lock rev 2 plan, write clean implementation, submit_unit, close run -> IDLE (completed)
     expect(
       (
@@ -1279,6 +1290,9 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     expect(await host.runCommand('berry', '"Red-team hardening target"', execCtx)).toContain('Started T2 run');
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
+    expect((await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture specifies the red-team invariants'], blockingQuestions: [],
+    }, execCtx)).isError).toBe(false);
     let blockedCount = 0;
 
     // Attack 9: Forged berry_plan(lock_plan) with status: "done" / proofStatus: "proven" / superseded req -> rejected or stripped
@@ -1293,7 +1307,9 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
       execCtx,
     );
     expect(forgedReqLock.isError).toBe(true);
-    expect(parseToolBody(forgedReqLock).code).toBe('GUARD_BLOCKED');
+    expect(parseToolBody(forgedReqLock)).toMatchObject({
+      code: 'GUARD_BLOCKED', detail: expect.stringContaining('Requirement status "superseded" is forbidden in lock_plan'),
+    });
 
     const forgedStatusLock = await host.callBerryTool(
       'berry_plan',
@@ -1568,7 +1584,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
       };
     });
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
-    expect((await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
+    expect((await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx)).isError).toBe(false);
     expect(
       (
         await host.callBerryTool(

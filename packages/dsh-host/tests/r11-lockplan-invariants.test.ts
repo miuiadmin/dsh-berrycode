@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { DshAgent, DshToolResult } from '../src/dsh-types.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
 import { createBerryToolDefinitions } from '../src/tools.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 const tempDirs: string[] = [];
 const openStates: BerrycodeRuntimeState[] = [];
@@ -54,7 +55,7 @@ function setupHarness(stateName: 'SCOPING' | 'EXECUTING' = 'SCOPING') {
     originalObjective: 'R11 lock_plan invariants',
     baseCommitSha: '0'.repeat(16),
   });
-  store.updateRunFields(runId, { ultracodeClarified: true });
+  if (stateName === 'SCOPING') seedClosedClarification(store, runId);
   state.latchSessionRun(sessionId, runId, repoRoot, 3);
   const agent: DshAgent = { id: 'lead-r11', sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
   const defs = createBerryToolDefinitions(service, state, { runAnalyzers: false });

@@ -456,6 +456,12 @@ describe('Full Release-Readiness Smoke Suite', () => {
           },
         });
 
+        const t2Preflight = await host.callTool('berry_plan', {
+          action: 'preflight', evidence: ['The discount fixture specifies the rate and rounding to two decimal places'], blockingQuestions: [],
+        }, execCtx);
+        expect(t2Preflight.isError, String(t2Preflight.content)).toBe(false);
+        expect(JSON.parse(t2Preflight.content)).toMatchObject({ ok: true, clarification: { status: 'closed' } });
+
         // 9. Lock plan via unpacked berry_plan
         const lockRes = JSON.parse(
           (

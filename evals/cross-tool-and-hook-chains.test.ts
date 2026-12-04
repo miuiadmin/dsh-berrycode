@@ -368,6 +368,9 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     const execCtx: ExecContext = { sessionId, workspaceRoot: repoRoot, agent };
 
     const startReply = await host.runCommand('berry', '"Implement multi-file checkout guard"', execCtx);
+    expect(parseJsonBody(await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture defines the three patch paths and their write permissions'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     expect(startReply).toContain('Started T2 run');
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
@@ -607,6 +610,9 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     const execCtx: ExecContext = { sessionId, workspaceRoot: repoRoot, agent };
 
     const startReply = await host.runCommand('berry', '"Implement worker and queue"', execCtx);
+    expect(parseJsonBody(await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture defines worker and queue write scope'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     expect(startReply).toContain('Started T2 run');
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
@@ -751,6 +757,9 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
       const a2: DshAgent = { id: 'lead-s2b', sessionId: s2, workspaceRoot: ws2.repoRoot, cwd: ws2.repoRoot };
       const ctx2: ExecContext = { sessionId: s2, workspaceRoot: ws2.repoRoot, agent: a2 };
       expect(await host2.runCommand('berry', '"PTY bridge E2E"', ctx2)).toContain('Started T2 run');
+      expect(parseJsonBody(await host2.callBerryTool('berry_plan', {
+        action: 'preflight', evidence: ['Fixture defines the persistent PTY write scope'], blockingQuestions: [],
+      }, ctx2))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
       const run2Id = state2.stores.get(ws2.repoRoot)!.getActiveRun(ws2.repoRoot)!.runId;
       expect(
         (
@@ -978,13 +987,14 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
-    // 2) Preflight + record_clarification -> emits assessment
+    let preflightInvocation = 0;
     host.setWorkflowHandler(async () => {
+      const invocation = ++preflightInvocation;
       for (let i = 1; i <= 3; i += 1) {
-        host.emit('session/event', { type: 'tool/executed', agentId: `pf-crosstoola983-reader-${i}`, toolName: 'read', payload: { callId: `pf-crosstoola983-read-${i}` } });
+        host.emit('session/event', { type: 'tool/executed', agentId: `pf-crosstoola983-reader-${invocation}-${i}`, toolName: 'read', payload: { callId: `pf-crosstoola983-read-${invocation}-${i}` } });
       }
       return {
-        id: 'wf-preflight-s4',
+        id: `wf-preflight-s4-${invocation}`,
         agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: 'Payment gateway module at src/gateway.mjs with node:test oracle.',
@@ -994,8 +1004,10 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
         }),
       };
     });
-    expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
-    expect((await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
+    expect(parseJsonBody(await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)))
+      .toMatchObject({ ok: true, workflowId: 'wf-preflight-s4-1', clarification: { status: 'record' } });
+    expect(parseJsonBody(await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx)))
+      .toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
     // 3) Lock initial plan -> emits transition (SCOPING -> EXECUTING)
     const lock1 = await host.callBerryTool(
@@ -1080,36 +1092,43 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     expect(amendRes.isError).toBe(false);
     expect(parseJsonBody(amendRes)).toMatchObject({ ok: true, state: 'SCOPING', objectiveRevision: 2 });
 
-    // Re-lock updated plan with replacement unit u-2 covering REQ-1 and AMD-1
-    const lock2 = await host.callBerryTool(
-      'berry_plan',
-      {
-        action: 'lock_plan',
-        units: [
-          {
-            unitId: 'u-2',
-            kind: 'task',
-            seq: 2,
-            wave: 1,
-            title: 'Implement charge handler with idempotencyKey',
-            reqIds: ['REQ-1', 'AMD-1'],
-            dependsOn: [],
-            allowedWriteGlobs: ['src/gateway.mjs'],
-          },
-        ],
-        oracles: [
-          {
-            oracleId: 'orc-gateway',
-            reqIds: ['REQ-1', 'AMD-1'],
-            kind: 'unit',
-            argv: ['node', '--test', 'tests/gateway.test.mjs'],
-            lockedTestPaths: ['tests/gateway.test.mjs'],
-          },
-        ],
-      },
-      execCtx,
-    );
-    expect(lock2.isError).toBe(false);
+    // The amended objective must be reviewed in revision 2, not inherited from revision 1.
+    const revisedPlan = {
+      action: 'lock_plan',
+      units: [
+        {
+          unitId: 'u-2',
+          kind: 'task',
+          seq: 2,
+          wave: 1,
+          title: 'Implement charge handler with idempotencyKey',
+          reqIds: ['REQ-1', 'AMD-1'],
+          dependsOn: [],
+          allowedWriteGlobs: ['src/gateway.mjs'],
+        },
+      ],
+      oracles: [
+        {
+          oracleId: 'orc-gateway',
+          reqIds: ['REQ-1', 'AMD-1'],
+          kind: 'unit',
+          argv: ['node', '--test', 'tests/gateway.test.mjs'],
+          lockedTestPaths: ['tests/gateway.test.mjs'],
+        },
+      ],
+    };
+    const staleLock = await host.callBerryTool('berry_plan', revisedPlan, execCtx);
+    expect(staleLock.isError).toBe(true);
+    expect(parseJsonBody(staleLock)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED', detail: expect.stringMatching(/current revision clarification/i) });
+
+    expect(parseJsonBody(await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)))
+      .toMatchObject({ ok: true, workflowId: 'wf-preflight-s4-2', clarification: { status: 'record' } });
+    expect(parseJsonBody(await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx)))
+      .toMatchObject({ ok: true, clarification: { status: 'closed' } });
+
+    // Re-lock updated plan with replacement unit u-2 covering REQ-1 and AMD-1.
+    const lock2 = await host.callBerryTool('berry_plan', revisedPlan, execCtx);
+    expect(lock2.isError, lock2.content).toBe(false);
 
     // 9) Execute u-2, write real implementation, verify with real node --test oracle -> emits verification + transition
     expect((await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-2' }, execCtx)).isError).toBe(false);

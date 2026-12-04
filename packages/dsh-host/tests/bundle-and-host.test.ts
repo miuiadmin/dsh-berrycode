@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SqliteStateStore } from '@berrycode/engines';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { seedClosedClarification } from './clarification-fixture.js';
 import {
   BerrycodeServiceImpl,
   HMR_RETAINER_SYMBOL,
@@ -518,7 +519,7 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     expect(await callTool('berry_plan', { action: 'preflight' })).toMatchObject({ ok: false, code: 'SHELL_WORKFLOW_REJECTED' });
 
     // Lock plan + refine_sketch caches reuseCatalog (AUD2-10)
-    store.updateRunFields('run-w', { ultracodeClarified: true });
+    seedClosedClarification(store, 'run-w');
     store.upsertLedgerNote(ws, { noteId: 'sp-1', kind: 'shared_primitive', scopePath: 'src/util.ts', title: 'helper', summary: 'export function helper(): number', status: 'active' });
     expect((await callTool('berry_plan', {
       action: 'lock_plan',
@@ -585,10 +586,10 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     const berryCmd = host.registeredCommandDefs.find((c) => c.name === 'berry') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
     const ultraCmd = host.registeredCommandDefs.find((c) => c.name === 'ultracode') as { execute: (ctx: Record<string, unknown>, args: string) => Promise<string> };
 
-    // AUD2-04: /ultracode resolves agent via bySession and creates goal with sessionId
+    // Starting the command must not keep auto-driving while the user may be deciding.
     const startOut = await ultraCmd.execute({ sessionId: 'sess-cmd', workspaceRoot: repo }, 'Ship feature');
     expect(startOut).toContain('Started T3 run');
-    expect(goalCreates).toEqual([{ objective: 'Ship feature', sessionId: 'sess-cmd' }]);
+    expect(goalCreates).toEqual([]);
 
     // AUD2-02: /berry review catches diff-guard empty catch + arch-manifest layer violation
     writeFileSync(join(repo, 'src/core/c.ts'), "import { h } from '../host/h.js';\nexport const c = () => { try { return h; } catch {} };\n");
@@ -601,6 +602,29 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
 
     // AUD2-03: /berry pause -> /berry resume runs recoverCrashNonDestructively + A4 recovery assessment & preserves WIP
     writeFileSync(join(repo, 'src/core/c.ts'), 'export const c = 1;\n');
+    writeFileSync(join(repo, 'goal.test.mjs'), [
+      "import { test } from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "import { c } from './src/core/c.ts';",
+      "test('value c', () => assert.equal(c, 1));",
+      '',
+    ].join('\n'));
+    const bucket = acquireRetainedState(name);
+    const binding = bucket.state.sessionToRun.get('sess-cmd')!;
+    seedClosedClarification(bucket.state.stores.get(repo)!, binding.runId);
+    const plan = host.registeredTools.find((tool) => tool.name === 'berry_plan')!;
+    const args = {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Ship feature' }],
+      units: [
+        { unitId: 'S-1', kind: 'slice', seq: 1, reqIds: ['REQ-1'] },
+        { unitId: 'U-1', parentId: 'S-1', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/core/c.ts'] },
+      ],
+      oracles: [{ oracleId: 'O-1', kind: 'unit', reqIds: ['REQ-1'], argv: ['node', '--test', 'goal.test.mjs'], lockedTestPaths: ['goal.test.mjs'] }],
+    };
+    const locked = await plan.execute(args, { token: 't', name: 'berry_plan', arguments: args, sessionId: 'sess-cmd' });
+    expect(locked.isError, String(locked.content)).toBe(false);
+    expect(goalCreates).toEqual([{ objective: 'Ship feature', sessionId: 'sess-cmd' }]);
     writeFileSync(join(repo, 'wip.txt'), 'human wip\n');
     expect(await berryCmd.execute({ sessionId: 'sess-cmd', workspaceRoot: repo }, 'pause')).toContain('PAUSED');
     const resumeOut = await berryCmd.execute({ sessionId: 'sess-cmd', workspaceRoot: repo }, 'resume');
@@ -887,7 +911,7 @@ describe('DC-03/11/12 & AUD2-02/03/04/10/12 host wiring regressions', () => {
     bucket.state.stores.set(ws, store);
     bucket.state.latchSessionRun('s-a3', 'run-a3', ws, 3);
     store.createRun({ runId: 'run-a3', workspaceRoot: ws, ownerSessionId: 's-a3', ownerPid: process.pid, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'A3', baseCommitSha: '0'.repeat(40) });
-    store.updateRunFields('run-a3', { ultracodeClarified: true });
+    seedClosedClarification(store, 'run-a3');
     const callTool = async (toolName: string, args: Record<string, unknown>) => {
       const def = host.registeredTools.find((t) => t.name === toolName)!;
       return JSON.parse(String((await def.execute(args, { token: 't', name: toolName, arguments: args, sessionId: 's-a3', agent: { id: 'a-main', sessionId: 's-a3', workspaceRoot: ws } })).content)) as Record<string, unknown>;

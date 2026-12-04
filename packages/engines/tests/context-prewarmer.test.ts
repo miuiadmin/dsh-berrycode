@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -296,8 +296,11 @@ describe('resolveCuriaActivePointers', () => {
   it('resolves active pointers on the actual dsh-berrycode repository without returning superseded ultracode design', () => {
     const actualRoot = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
     const pointers = resolveCuriaActivePointers(actualRoot);
-    expect(pointers).toContain('docs/ARCHITECTURE.md (standard v2.4.0)');
-    expect(pointers).toContain('docs/ULTRACODE_SPEC.md (standard v2.1.0)');
+    for (const doc of ['docs/ARCHITECTURE.md', 'docs/ULTRACODE_SPEC.md']) {
+      const version = /^Version:\s*(\d+\.\d+\.\d+)\s*$/m.exec(readFileSync(join(actualRoot, doc), 'utf8'))?.[1];
+      expect(version, `${doc} must declare a Version`).toBeDefined();
+      expect(pointers).toContain(`${doc} (standard v${version})`);
+    }
     expect(pointers.some((p) => p.includes('plans/ultracode/design.md'))).toBe(false);
   });
 

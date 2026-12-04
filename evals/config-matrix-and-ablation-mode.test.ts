@@ -1132,7 +1132,7 @@ describe('Suite 3: maxRemediationRounds Override (1 vs 3) via Built lib/index.js
     const pfRes = await host.callBerryTool('berry_plan', { action: 'preflight' }, rootAgent);
     expect(pfRes.ok).toBe(true);
 
-    const clarRes = await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, rootAgent);
+    const clarRes = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, rootAgent);
     expect(clarRes.ok).toBe(true);
 
     const lockRes = await host.callBerryTool(
@@ -1388,6 +1388,10 @@ describe('Suite 4: Budget & Hours CLI Flags + Live Budget Breaker + dshHome & ru
       host.registerAgent(agent);
 
       expect((await host.runCommand('berry', 'Update docs guide', agent)).ok).toBe(true);
+      const preflight = await host.callBerryTool('berry_plan', {
+        action: 'preflight', evidence: ['The guide update and the analyzer behavior are specified by the fixture'], blockingQuestions: [],
+      }, agent);
+      expect(preflight).toMatchObject({ ok: true });
       expect(
         (
           await host.callBerryTool(

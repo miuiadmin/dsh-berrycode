@@ -1,22 +1,25 @@
 ---
 name: berry-scope
-description: "Scope T2/T3 runs during SCOPING: run host-authoritative preflight discovery, single-shot clarification, Wave 0 + slice/task + behavioral oracle decomposition, and lock_plan."
+description: "Scope T2/T3 runs during SCOPING: run tiered preflight and receipt-backed clarification, Wave 0 + slice/task + behavioral oracle decomposition, and lock_plan."
 ---
 
 # Berry Scope (`SCOPING` Phase)
 
 Use this skill whenever an active BerryCode run is in `SCOPING` (initial T2/T3 planning, refining a sketch slice, or re-scoping after a human `/berry amend`).
 
-## 1. T3 UltraCode Discovery & Single-Shot Clarification
+## 1. Preflight & Tiered Clarification
 
-1. **Run preflight first**: Call `berry_plan(action='preflight')`.
-   - The host directly invokes the authoritative read-only `ultracode-preflight-discovery` workflow (`codebase-mapper`, `requirement-decomposer`, `ambiguity-triager`).
-   - Do not ask shallow upfront questions before preflight completes.
-2. **Ask at most 1 blocking round**:
-   - Auto-decide anything answerable from the codebase or active specs (following Curia headers and `Superseded-by:` chains).
-   - If `blockingQuestions` is empty, ask **0** questions and move straight to `record_clarification`.
-   - If `blockingQuestions` is non-empty (`<= 8` items), ask **1** consolidated structured round (prefer native `ask_user_question` with `multi_select`; include a `(Recommended)` option and one-line trade-off per question).
-3. **Lock rulings**: Call `berry_plan(action='record_clarification')` to persist `CLAR-*` requirements (and `autoResolvedDecisions` as `ruling_precedent`) and set `ultracode_clarified = 1`.
+For an initial plan or a new human-approved objective revision, call `berry_plan(action='preflight')` before locking. Resolve facts from relevant source, tests, and current specs (follow Curia status and supersession links). Do not ask about reversible choices that do not change the deliverable.
+
+- **T2**: Do the read-only check yourself; don't start another workflow or agent. Pass `evidence: string[]` (1–8 brief, relevant references) and `blockingQuestions: []` when nothing is blocked, or supply the blocking questions. Each question has `{id, header, question, options: [{id, label, description}], recommendedOptionId}`. Ask only about decisions affecting scope, compatibility, data, or acceptance. At most 1 round and 2 questions; if over capacity, ask the user to narrow the goal or explicitly choose UltraCode. Do not drop questions or upgrade the tier yourself.
+- **T3**: Call preflight without caller-supplied questions. The host runs its read-only `ultracode-preflight-discovery`. Default to 0 or 1 round; only a verified choice can unlock a dependent follow-up. The host allows at most 3 rounds and 8 issued questions per revision.
+
+Follow `clarification.status` from the tool result:
+
+- **`awaiting`**: If the result's `canAskUser` is true, pass `clarification.nativeRequest` verbatim as the arguments to `ask_user_question`. Do not rename, relabel, reorder, or otherwise change any descriptor. If false, show the questions in your reply with their IDs, option IDs, one-line consequences and recommendations; include the returned `clarification.textReplyExample` with its actual token (format: `berry reply <token> Q1=A`). End the turn and wait for one standalone user reply; do not poll or block the current request. The example is not a selection. An unanswered or skipped question, a permission prompt, or a recommendation is not authorization; stay in `SCOPING`.
+- **`record`**: Call `berry_plan(action='record_clarification')` **without `items`**. Do the same after verified replies; the host issues the next round or closes clarification without asking again if no questions remain.
+- **`blocked`**: Explain the returned reason and unresolved question IDs. Do not lock the plan or start implementation.
+- **`closed`**: Reference the returned `clarityReqIds` in work units and behavioral oracles as applicable. Only the host creates `CLAR`; don’t manually add or rewrite these requirements in planning calls.
 
 ## 2. Decomposition & Plan Lock (T2 & T3)
 

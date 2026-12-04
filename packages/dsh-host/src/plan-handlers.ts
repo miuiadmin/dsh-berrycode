@@ -51,6 +51,14 @@ import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-
 import { clearRunGapSignature, isHostAttestedWorkflowId } from './bridges/workflow-assess-gate.js';
 import type { CommandHostHooks } from './commands.js';
 import {
+  advanceClarification,
+  assertNoClarificationOverrides,
+  clarificationView,
+  openClarification,
+  readClarification,
+  type ClarificationView,
+} from './tiered-clarification.js';
+import {
   dshAgentSessionId,
   type DshAgent,
   type DshPluginConfig,
@@ -112,6 +120,7 @@ export interface ToolHostHooks {
     readonly failureSummary: string;
     readonly agent?: DshAgent;
   }) => Promise<{ readonly dispatched: boolean; readonly selection?: string }>;
+  readonly onPlanLocked?: (run: RunRecord, agent?: DshAgent) => Promise<void> | void;
   readonly onSliceRefined?: (runId: string, sliceId: string) => void;
   readonly onAmended?: (args: {
     readonly runId: string;
@@ -824,22 +833,42 @@ function syncMetaRedReceipts(
   return metas.map(([k, m]) => [k, { ...m, redReceiptSha: byKey.get(k) ?? m.redReceiptSha }]);
 }
 
+function clarifyResult(
+  action: 'preflight' | 'record_clarification',
+  rc: RunContext,
+  view: ClarificationView,
+  exec: DshToolExecution,
+  hooks?: ToolHostHooks,
+  extra?: Record<string, unknown>,
+): DshToolResult {
+  return okRes({
+    action,
+    runId: rc.run.runId,
+    clarification: view,
+    ...(view.status === 'awaiting' ? { canAskUser: hooks?.canAskUser?.(exec.agent) === true } : {}),
+    ...extra,
+  });
+}
+
 async function handlePreflightAction(
+  args: Record<string, unknown>,
   exec: DshToolExecution,
   rc: RunContext,
-  state: BerrycodeRuntimeState,
   hooks?: ToolHostHooks,
 ): Promise<DshToolResult> {
   const { run, store, binding } = rc;
-  if (run.tier < 3) return errRes('GUARD_BLOCKED', 'preflight is only available for T3 UltraCode runs');
-  const res = hooks?.runPreflightWorkflow
-    ? await hooks.runPreflightWorkflow({
-        runId: run.runId,
-        workspaceRoot: binding.workspaceRoot,
-        ...(exec.agent ? { agent: exec.agent } : {}),
-      })
-    : { ok: true as const, workflowId: 'local-preflight', blockingQuestions: [] as readonly unknown[] };
-
+  const saved = readClarification(rc);
+  if (saved) return clarifyResult('preflight', rc, clarificationView(rc, saved.snapshot), exec, hooks);
+  if (run.tier === 2) {
+    const view = openClarification(rc, args.blockingQuestions, { kind: 'local', evidence: args.evidence });
+    return clarifyResult('preflight', rc, view, exec, hooks);
+  }
+  if (!hooks?.runPreflightWorkflow) return errRes('GUARD_BLOCKED', 'T3 requires a host-owned preflight workflow');
+  const res = await hooks.runPreflightWorkflow({
+    runId: run.runId,
+    workspaceRoot: binding.workspaceRoot,
+    ...(exec.agent ? { agent: exec.agent } : {}),
+  });
   if (res.ok === false) {
     const code = res.errorCode ?? 'SHELL_WORKFLOW_REJECTED';
     logEv(store, run.runId, 'assessment', {
@@ -851,49 +880,12 @@ async function handlePreflightAction(
     });
     return errRes(code, res.detail ?? 'Preflight workflow rejected', { workflowId: res.workflowId });
   }
-
-  const blockingQuestions = res.blockingQuestions ?? [];
-  const blockingQuestionIds = blockingQuestions
-    .map((q) => asStr((q as Record<string, unknown>)?.id))
-    .filter((id): id is string => id.length > 0);
-  const blockingQuestionOptions = Object.fromEntries(
-    blockingQuestions
-      .map((q) => {
-        const r = q as Record<string, unknown>;
-        const opts = Array.isArray(r?.options)
-          ? r.options.map((o) => asStr((o as Record<string, unknown>)?.label)).filter(Boolean)
-          : [];
-        return [asStr(r?.id), opts] as const;
-      })
-      .filter(([id]) => id.length > 0),
-  );
-  const prev = state.preflightReceipts.get(run.runId);
-  const autoResolvedDecisions =
-    res.autoResolvedDecisions ??
-    (prev?.workflowId === res.workflowId ? prev.autoResolvedDecisions : undefined);
-  state.preflightReceipts.set(run.runId, {
-    runId: run.runId,
+  const view = openClarification(rc, res.blockingQuestions, { kind: 'workflow', workflowId: res.workflowId });
+  const autoResolvedCount = res.blockingQuestions?.length === 0 ? persistAutoResolvedDecisions(rc, res.autoResolvedDecisions) : 0;
+  return clarifyResult('preflight', rc, view, exec, hooks, {
     workflowId: res.workflowId,
-    blockingQuestionCount: blockingQuestions.length,
-    ...(blockingQuestionIds.length > 0 ? { blockingQuestionIds } : {}),
-    ...(Object.keys(blockingQuestionOptions).length > 0 ? { blockingQuestionOptions } : {}),
-    ...(autoResolvedDecisions ? { autoResolvedDecisions } : {}),
-    completedAt: Date.now(),
-  });
-  logEv(store, run.runId, 'assessment', {
-    phase: 'preflight',
-    workflowId: res.workflowId,
-    blockingQuestionCount: blockingQuestions.length,
-  });
-  const headlessNoAskUserTool =
-    blockingQuestions.length > 0 && hooks?.canAskUser ? !hooks.canAskUser(exec.agent) : false;
-  return okRes({
-    action: 'preflight',
-    runId: run.runId,
-    workflowId: res.workflowId,
-    blockingQuestions,
-    ...(headlessNoAskUserTool ? { headlessNoAskUserTool: true } : {}),
-    ...(res.codebaseSummary !== undefined ? { codebaseSummary: res.codebaseSummary } : {}),
+    ...(res.codebaseSummary ? { codebaseSummary: res.codebaseSummary } : {}),
+    autoResolvedCount,
   });
 }
 
@@ -920,90 +912,16 @@ function persistAutoResolvedDecisions(
   }
   return count;
 }
-
-function validateClarificationGate(
-  receipt: NonNullable<ReturnType<BerrycodeRuntimeState['preflightReceipts']['get']>>,
-  answers: readonly { readonly questionId: string; readonly answer: string }[],
-  clarsCount: number,
-  interactiveAsk: boolean,
-): { readonly legacy: boolean; readonly headlessDefaultClar: boolean; readonly errorDetail: string | null } {
-  const answeredIds = new Set(answers.map((a) => a.questionId));
-  const legacy =
-    receipt.blockingQuestionCount > 0 &&
-    new Set(receipt.blockingQuestionIds ?? []).size !== receipt.blockingQuestionCount;
-  const missing = legacy
-    ? []
-    : (receipt.blockingQuestionIds ?? []).filter((id) => !answeredIds.has(id));
-  const headlessDefaultClar =
-    !interactiveAsk && receipt.blockingQuestionCount > 0 && answers.length === 0;
-  const blocked = interactiveAsk
-    ? (legacy ? answers.length === 0 : missing.length > 0) || clarsCount === 0
-    : clarsCount === 0;
-
-  if (receipt.blockingQuestionCount <= 0 || !blocked) {
-    return { legacy, headlessDefaultClar, errorDetail: null };
-  }
-  const missingLabel = legacy ? 'any one human answer; legacy receipt' : missing.join(', ') || 'all';
-  const errorDetail = interactiveAsk
-    ? 'Blocking preflight questions require host-recorded human clarification answers ' +
-      `(unanswered: ${missingLabel})`
-    : 'No ask_user_question tool in headless profile; ' +
-      'pass explicit Recommended default CLAR-* items in record_clarification(items)';
-  return { legacy, headlessDefaultClar, errorDetail };
-}
-
 function handleRecordClarificationAction(
   args: Record<string, unknown>,
   exec: DshToolExecution,
   rc: RunContext,
-  state: BerrycodeRuntimeState,
   hooks?: ToolHostHooks,
 ): DshToolResult {
-  const { run, store } = rc;
-  const receipt = state.preflightReceipts.get(run.runId);
-  if (!receipt) return errRes('GUARD_BLOCKED', 'preflight must complete before record_clarification');
-
-  const rawItems = Array.isArray(args.items) ? args.items.map(asRec) : [];
-  const clars: UpsertRequirementInput[] = rawItems
-    .map((i, idx) => {
-      const id = asStr(i.reqId) || `CLAR-${idx + 1}`;
-      return {
-        reqId: id.startsWith('CLAR-') ? id : `CLAR-${id}`,
-        kind: 'CLAR' as const,
-        status: 'active' as const,
-        statement: asStr(i.statement),
-        revisionIntroduced: run.objectiveRevision,
-      };
-    })
-    .filter((c) => c.statement.length > 0);
-
-  const interactiveAsk = hooks?.canAskUser ? hooks.canAskUser(exec.agent) : true;
-  const answers = state.clarificationAnswers.get(run.runId) ?? [];
-  const gate = validateClarificationGate(receipt, answers, clars.length, interactiveAsk);
-  if (gate.errorDetail) return errRes('GUARD_BLOCKED', gate.errorDetail);
-
-  if (clars.length > 0) store.upsertRequirements(run.runId, clars);
-  const autoResolvedCount =
-    receipt.blockingQuestionCount === 0
-      ? persistAutoResolvedDecisions(rc, receipt.autoResolvedDecisions)
-      : 0;
-  store.updateRunFields(run.runId, { ultracodeClarified: true });
-  logEv(store, run.runId, 'assessment', {
-    phase: 'clarification',
-    clarifiedCount: clars.length,
-    autoResolvedCount,
-    ...(gate.legacy ? { legacyReceipt: true } : {}),
-    ...(gate.headlessDefaultClar ? { mode: 'headless_recommended_defaults' } : {}),
-  });
-  return okRes({
-    action: 'record_clarification',
-    runId: run.runId,
-    clarifiedCount: clars.length,
-    autoResolvedCount,
-    ultracodeClarified: true,
-    ...(gate.legacy ? { legacyReceipt: true } : {}),
-    ...(gate.headlessDefaultClar ? { mode: 'headless_recommended_defaults' } : {}),
-  });
+  if (Array.isArray(args.items) && args.items.length > 0) {
+    return errRes('GUARD_BLOCKED', 'Do not supply model-authored CLAR items. Berry records verified user replies itself.');
+  }
+  return clarifyResult('record_clarification', rc, advanceClarification(rc), exec, hooks);
 }
 
 async function prepareLockOracles(
@@ -1029,6 +947,18 @@ async function prepareLockOracles(
   return { ok: true, oracles, metas: syncMetaRedReceipts(parsed.metas, oracles, run.runId) };
 }
 
+function verifyClarificationAtLock(rc: RunContext, expectedSeq: number | null): DshToolResult | undefined {
+  const { run, store } = rc;
+  const current = store.runInShortTx((tx) => tx.getRun(run.runId));
+  if (!current || current.state !== 'SCOPING' || current.objectiveRevision !== run.objectiveRevision) {
+    return errRes('GUARD_BLOCKED', 'Run revision or phase changed during lock_plan');
+  }
+  if (readClarification({ store, run: current })?.seq !== expectedSeq) {
+    return errRes('GUARD_BLOCKED', 'Clarification changed during lock_plan');
+  }
+  return undefined;
+}
+
 async function handleLockPlanAction(
   args: Record<string, unknown>,
   rc: RunContext,
@@ -1037,7 +967,12 @@ async function handleLockPlanAction(
   hooks?: ToolHostHooks,
 ): Promise<DshToolResult> {
   const { run, store, binding } = rc;
+  const clarification = readClarification(rc);
+  if (clarification?.snapshot.status !== 'closed') {
+    return errRes('GUARD_BLOCKED', 'Complete the current revision clarification before lock_plan');
+  }
   const reqs = parseReqs(args.reqs, run.objectiveRevision);
+  assertNoClarificationOverrides(reqs, rc.requirements);
   const units = inheritSketchReqIds(parseUnits(args.units, run.objectiveRevision), rc.units, mem.sketchReqIds, run.runId);
   const lockCfg = hooks?.config ?? hooks?.commandDeps?.()?.config;
   // R8: repo-wide leases block before anything is parsed / characterised / persisted (whole batch, nothing written).
@@ -1073,6 +1008,8 @@ async function handleLockPlanAction(
   if (testGuardErr) return errRes('FIREWALL_BLOCKED', testGuardErr);
   const prep = await prepareLockOracles(run, binding.workspaceRoot, parsed, allUnits, lockCfg);
   if (!prep.ok) return prep.res;
+  const freshnessError = verifyClarificationAtLock(rc, clarification.seq);
+  if (freshnessError) return freshnessError;
   const { oracles, metas } = prep;
 
   const cand = buildSnapshot(rc, state, mem, {
@@ -1388,11 +1325,19 @@ export async function handlePlan(
   hooks?: ToolHostHooks,
 ): Promise<DshToolResult> {
   const action = asStr(args.action);
-  if (action === 'preflight') return handlePreflightAction(exec, rc, state, hooks);
-  if (action === 'record_clarification') {
-    return handleRecordClarificationAction(args, exec, rc, state, hooks);
+  if (action === 'preflight' || action === 'record_clarification' || action === 'lock_plan') {
+    const sid = exec.sessionId ?? dshAgentSessionId(exec.agent) ?? exec.agent?.id;
+    if (rc.run.state !== 'SCOPING' || sid !== rc.rootSessionId || sid !== rc.run.ownerSessionId) {
+      return errRes('GUARD_BLOCKED', 'Only the active root session can clarify and lock a SCOPING run');
+    }
   }
-  if (action === 'lock_plan') return handleLockPlanAction(args, rc, state, mem, hooks);
+  if (action === 'preflight') return handlePreflightAction(args, exec, rc, hooks);
+  if (action === 'record_clarification') return handleRecordClarificationAction(args, exec, rc, hooks);
+  if (action === 'lock_plan') {
+    const result = await handleLockPlanAction(args, rc, state, mem, hooks);
+    if (!result.isError) await hooks?.onPlanLocked?.(rc.run, exec.agent);
+    return result;
+  }
   if (action === 'refine_sketch') return handleRefineSketchAction(args, rc, state, mem, hooks);
   if (action === 'amend') return handleAmendAction(args, exec, rc, state, mem, hooks);
   return errRes('GUARD_BLOCKED', `Unknown berry_plan action: ${action}`);

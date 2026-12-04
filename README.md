@@ -20,8 +20,10 @@
 | --- | --- | --- |
 | 日常问答、读代码 | 正常对话 | 零提示词注入；只露出一个启动入口 `berry_plan`，不锁存任何工具 |
 | 局部小修（1–3 个文件） | 正常对话 | 静默守护敏感文件与误删操作，零额外打扰 |
-| 中大型功能与重构 | `/berry <目标>` | 立项拆解、逐单元编码、真跑测试与代码检查，适合 15 分钟到数小时的研发任务 |
-| 超大型全自动交付 | `/berry ultracode <目标>` 或 `/ultracode <目标>` | 先只读调研代码库并一次性确认关键分歧，再分阶段推进、多代理交叉验收直至收口 |
+| 中大型功能与重构 | `/berry <目标>` | 先查需求边界，只问会影响交付的决定（最多 1 轮、2 项），再逐单元实现并跑测试 |
+| 超大型全自动交付 | `/berry ultracode <目标>` 或 `/ultracode <目标>` | 先只读调研，通常不提问或只问一轮，必要时按答案追问（最多 3 轮、8 项），再分阶段推进并交叉验收 |
+
+新澄清协议下，需求明确就不会弹卡；遇到关键未决项，Berry 会先等你拍板，不会把跳过或推荐项当成同意。如果没有提问卡，按对话中给出的格式单独回复一条消息，例如 `berry reply <token> Q1=A`：使用实际显示的标识与自己选定的选项 ID，不要夹带其他文字。详见[分层澄清与锁盘](./docs/ARCHITECTURE.md#54-分层澄清与锁盘)。
 
 ## 安装插件（DSH）
 
@@ -29,13 +31,13 @@
 
 ```bash
 # DeepSeek Harness Desktop 桌面客户端（推荐，带输入框上方单行进度条）
-dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.22/dsh-berrycode-2.0.22.tgz
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.0/dsh-berrycode-2.1.0.tgz
 
 # Web 版（带输入框上方单行进度条）
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.22/dsh-berrycode-2.0.22.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.0/dsh-berrycode-2.1.0.tgz
 
 # Headless 或 TUI 版
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.0.22/dsh-berrycode-2.0.22.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.0/dsh-berrycode-2.1.0.tgz
 ```
 
 > 使用 Desktop 桌面客户端时，先启动过一次客户端（自动初始化 `~/.dsh/profiles/desktop`），在终端执行上面的 `--profile desktop` 命令后，**完全退出并重启 DeepSeek Harness Desktop** 即可生效（Web 版重启 `dsh web`）。

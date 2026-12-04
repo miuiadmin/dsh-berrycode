@@ -115,6 +115,7 @@ interface CordisEnduranceHost {
   snapshotListenerCounts: () => Record<string, number>;
   totalListenerCount: () => number;
   emit: (event: string, ...args: unknown[]) => void;
+  submitClarificationText: (execCtx: ExecContext, text: string) => Promise<void>;
   emitAsync: (event: string, ...args: unknown[]) => Promise<void>;
   visibleToolsFor: (agent: DshAgent) => string[];
   renderPromptCapsule: (agent: DshAgent) => string;
@@ -602,6 +603,18 @@ function createCordisEnduranceHost(): CordisEnduranceHost {
         return { isError: false, content: `wrote ${relPath}` };
       });
     },
+    submitClarificationText: async (execCtx: ExecContext, text: string) => {
+      const messages = [{ id: 'human-clarification', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }];
+      const payload = { agent: execCtx.agent, turn: 2, step: 1, messages };
+      const handlers = [...(eventListeners.get('agent/pre-step') ?? [])];
+      const next = async (): Promise<unknown> => {
+        const handler = handlers.shift();
+        return handler ? handler(payload, next) : { kind: 'enter', messages };
+      };
+      const decision = await next() as { kind: string; messages: readonly { source: { kind: string } }[] };
+      expect(decision.kind).toBe('enter');
+      expect(decision.messages[0]?.source.kind).toBe('dsh-berrycode');
+    },
     dispatchAskUserTool: async (result, execCtx) =>
       host.dispatchTool('ask_user_question', {}, execCtx, async () => result),
   };
@@ -619,7 +632,6 @@ function getTransientMapSizes(state: BerrycodeRuntimeState): Record<string, numb
     pendingHumanAmendTokens: state.pendingHumanAmendTokens.size,
     pendingHumanDebtTokens: state.pendingHumanDebtTokens.size,
     preflightReceipts: state.preflightReceipts.size,
-    clarificationAnswers: state.clarificationAnswers.size,
     activeBackgroundWriters: state.activeBackgroundWriters.size,
     turnStopInterventions: state.turnStopInterventions.size,
     pauseReasons: state.pauseReasons.size,
@@ -706,7 +718,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
       const allRunIds: string[] = [];
       const expectedOutcomes = new Map<string, { readonly tier: number; readonly outcome: string }>();
 
-      // Track peak non-zero observations to prove every single one of the 12 transient Maps was genuinely exercised.
+      // Track peak non-zero observations to prove every single one of the 11 transient Maps was genuinely exercised.
       const observedPopulatedMaps = new Set<string>();
       const recordPopulatedMaps = (): void => {
         for (const [k, sz] of Object.entries(getTransientMapSizes(state))) {
@@ -727,6 +739,9 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
           allRunIds.push(runId);
           recordPopulatedMaps();
 
+          expect((await host.callBerryTool('berry_plan', {
+            action: 'preflight', evidence: ['Fixture specifies the T2 endurance update'], blockingQuestions: [],
+          }, execCtx)).isError).toBe(false);
           const lockRes = await host.callBerryTool(
             'berry_plan',
             {
@@ -819,11 +834,12 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
                 autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/endurance.test.mjs:1' }],
                 blockingQuestions: [
                   {
-                    id: `Q-${i}`,
+                    id: 'Q1',
                     header: 'Revision',
                     question: `Record REVISION = ${i}?`,
                     multi_select: false,
-                    options: [{ label: 'Yes (Recommended)', description: 'Increment revision counter' }],
+                    recommendedOptionId: 'A',
+                    options: [{ id: 'A', label: 'Use a numeric revision counter', description: 'Write the revision in the module' }, { id: 'B', label: 'Do not record a revision', description: 'Leave the module unversioned' }],
                   },
                 ],
               }),
@@ -833,21 +849,34 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
           expect(preflightRes.isError, String(preflightRes.content)).toBe(false);
           recordPopulatedMaps();
 
-          // Stage 1: Clarification (populates clarificationAnswers)
+          // Unauthenticated tool output cannot settle a pending round.
+          const { clarification: round } = parseToolJson(preflightRes) as { clarification: { status: string; roundId: string } };
+          expect(round.status).toBe('awaiting');
           await host.dispatchAskUserTool(
-            {
-              isError: false,
-              content: JSON.stringify({ status: 'answered', answers: [{ id: `Q-${i}`, selected: ['Yes (Recommended)'] }] }),
-            },
+            { isError: false, content: JSON.stringify({ answers: [{ id: 'Q1', selected: ['Use a numeric revision counter'] }] }) },
             execCtx,
           );
-          recordPopulatedMaps();
-          const clarRes = await host.callBerryTool(
-            'berry_plan',
-            { action: 'record_clarification', items: [{ reqId: `CLAR-${i}`, statement: `Use numeric REVISION=${i}` }] },
-            execCtx,
-          );
+          const pending = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
+          expect(parseToolJson(pending)).toMatchObject({ clarification: { status: 'awaiting', roundId: round.roundId } });
+          expect(state.clarificationAnswers.size).toBe(0);
+          await host.submitClarificationText(execCtx, 'berry reply ' + round.roundId + ' Q1=A');
+          const clarRes = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
           expect(clarRes.isError, String(clarRes.content)).toBe(false);
+          const { clarification: closed } = parseToolJson(clarRes) as { clarification: { status: string; clarityReqIds: string[] } };
+          expect(closed.status).toBe('closed');
+          expect(closed.clarityReqIds).toHaveLength(1);
+          const [revisionRequirement] = closed.clarityReqIds;
+          const receipt = store.getClarificationCheckpoint(runId, 1);
+          expect(JSON.parse(receipt!.payloadJson)).toMatchObject({ snapshot: { revision: 1, status: 'closed' } });
+          expect(store.listEvents(runId).some((event) => {
+            const data = JSON.parse(event.payloadJson);
+            if (event.kind !== 'assessment' || data.phase !== 'tiered_clarification' || data.objectiveRevision !== 1) return false;
+            const { source } = JSON.parse(data.payloadJson);
+            return source?.kind === 'user-text' && source.roundId === round.roundId;
+          })).toBe(true);
+          expect(store.runInShortTx((tx) => tx.listRequirements(runId))).toContainEqual(expect.objectContaining({
+            reqId: revisionRequirement, kind: 'CLAR', statement: `Record REVISION = ${i}? — Use a numeric revision counter`,
+          }));
 
           // On the first T3 run (i === 2), also exercise sketch slice -> refine_sketch to populate reuseCatalogs cleanly
           const useTwoSlices = i === 2;
@@ -866,7 +895,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
                     wave: 1,
                     isSketch: false,
                     title: 'Slice 1',
-                    reqIds: [`REQ-T3-${i}`, `CLAR-${i}`],
+                    reqIds: [`REQ-T3-${i}`, revisionRequirement],
                     dependsOn: [],
                     allowedWriteGlobs: ['src/endurance.mjs'],
                   },
@@ -877,7 +906,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
                     seq: 2,
                     wave: 1,
                     title: `T3 unit ${i}`,
-                    reqIds: [`REQ-T3-${i}`, `CLAR-${i}`],
+                    reqIds: [`REQ-T3-${i}`, revisionRequirement],
                     dependsOn: [],
                     allowedWriteGlobs: ['src/endurance.mjs'],
                   },
@@ -896,7 +925,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
                 oracles: [
                   {
                     oracleId: `orc-t3-${i}`,
-                    reqIds: [`REQ-T3-${i}`, `CLAR-${i}`, `REQ-T3-S2-${i}`],
+                    reqIds: [`REQ-T3-${i}`, revisionRequirement, `REQ-T3-S2-${i}`],
                     kind: 'unit',
                     argv: ['node', '--test', 'tests/endurance.test.mjs'],
                     lockedTestPaths: ['tests/endurance.test.mjs'],
@@ -913,7 +942,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
                     seq: 1,
                     wave: 1,
                     title: `T3 unit ${i}`,
-                    reqIds: [`REQ-T3-${i}`, `CLAR-${i}`],
+                    reqIds: [`REQ-T3-${i}`, revisionRequirement],
                     dependsOn: [],
                     allowedWriteGlobs: ['src/endurance.mjs'],
                   },
@@ -921,7 +950,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
                 oracles: [
                   {
                     oracleId: `orc-t3-${i}`,
-                    reqIds: [`REQ-T3-${i}`, `CLAR-${i}`],
+                    reqIds: [`REQ-T3-${i}`, revisionRequirement],
                     kind: 'unit',
                     argv: ['node', '--test', 'tests/endurance.test.mjs'],
                     lockedTestPaths: ['tests/endurance.test.mjs'],
@@ -1052,7 +1081,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
                   verdict: 'REFINE_NEXT_SLICE',
                   requirementAudit: [
                     { reqId: `REQ-T3-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:2', evidenceSymbol: 'computeStep', gap: '' },
-                    { reqId: `CLAR-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:4', evidenceSymbol: 'REVISION', gap: '' },
+                    { reqId: revisionRequirement, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:4', evidenceSymbol: 'REVISION', gap: '' },
                     { reqId: `REQ-T3-S2-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/slice2.mjs:2', evidenceSymbol: 'doubleVal', gap: '' },
                   ],
                   evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
@@ -1137,7 +1166,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
                 verdict: 'READY_FOR_100PCT_CLOSEOUT',
                 requirementAudit: [
                   { reqId: `REQ-T3-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:2', evidenceSymbol: 'computeStep', gap: '' },
-                  { reqId: `CLAR-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:4', evidenceSymbol: 'REVISION', gap: '' },
+                  { reqId: revisionRequirement, status: 'VERIFIED_100', evidenceRef: 'src/endurance.mjs:4', evidenceSymbol: 'REVISION', gap: '' },
                   ...(useTwoSlices
                     ? [{ reqId: `REQ-T3-S2-${i}`, status: 'VERIFIED_100', evidenceRef: 'src/slice2.mjs:2', evidenceSymbol: 'doubleVal', gap: '' }]
                     : []),
@@ -1214,7 +1243,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
           });
           expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
           expect(
-            (await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError,
+            (await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx)).isError,
           ).toBe(false);
 
           const lockRes = await host.callBerryTool(
@@ -1297,8 +1326,8 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
         expect(capsuleBytes(host.renderPromptCapsule(leadAgent))).toBe(0);
       }
 
-      // Sanity check: confirm all 12 transient Maps were genuinely populated at least once during the 20 runs!
-      const allTwelveMapNames = [
+      // Sanity check: confirm all 11 transient Maps were genuinely populated at least once during the 20 runs!
+      const allTransientMapNames = [
         'sessionToRun',
         'childToRootSession',
         'childAgentToSession',
@@ -1306,13 +1335,12 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
         'pendingHumanAmendTokens',
         'pendingHumanDebtTokens',
         'preflightReceipts',
-        'clarificationAnswers',
         'activeBackgroundWriters',
         'turnStopInterventions',
         'pauseReasons',
         'reuseCatalogs',
       ] as const;
-      for (const mapName of allTwelveMapNames) {
+      for (const mapName of allTransientMapNames) {
         expect(observedPopulatedMaps.has(mapName), `Expected ${mapName} to be populated during the 20 runs`).toBe(true);
       }
 
@@ -1354,7 +1382,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
       }
       expect(validHashChains).toBe(20);
 
-      // 2) ALL 12 transient Maps in BerrycodeRuntimeState MUST have size === 0 after all 20 runs finish!
+      // 2) ALL 11 transient Maps in BerrycodeRuntimeState MUST have size === 0 after all 20 runs finish!
       const finalSizes = getTransientMapSizes(state);
       expect(finalSizes).toEqual({
         sessionToRun: 0,
@@ -1364,7 +1392,6 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
         pendingHumanAmendTokens: 0,
         pendingHumanDebtTokens: 0,
         preflightReceipts: 0,
-        clarificationAnswers: 0,
         activeBackgroundWriters: 0,
         turnStopInterventions: 0,
         pauseReasons: 0,
@@ -1427,7 +1454,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
       };
     });
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
-    expect((await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
+    expect((await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx)).isError).toBe(false);
     expect(
       (
         await host.callBerryTool(

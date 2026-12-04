@@ -11,6 +11,7 @@ import type { DshToolExecution, DshToolResult } from '../src/dsh-types.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
 import { createBerryToolDefinitions } from '../src/tools.js';
 import { baselineFailureSignature, isBaselineAttributedFailure } from '../src/v2-oracle-baseline.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const VITEST_BIN = resolve(REPO_ROOT, 'node_modules/.bin/vitest');
@@ -76,6 +77,7 @@ function setupRepoAndLock(
     baseCommitSha: baseSha,
   });
 
+  seedClosedClarification(store, runId);
   const defs = createBerryToolDefinitions(service, state, {
     runAnalyzers: false,
     config: { baselineAttribution: true, runBuildBeforeTest: false },

@@ -6,6 +6,7 @@ import { ContextPrewarmerEngine, SqliteStateStore } from '@berrycode/engines';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   SUBAGENT_PREWARM_MAX_BYTES,
+  disarmOwnedGoalForPlanning,
   dispatchFreshSubagent,
   ensureRunGoalDriver,
   releaseRunGoal,
@@ -123,6 +124,29 @@ function seedActiveRun(
 }
 
 describe('goal-subagent bridge', () => {
+  it('disarms only the owned goal during replanning and rearms it without creating a new goal', async () => {
+    const agent: DshAgent = { id: 'r2-agent', sessionId: 'r2-session' };
+    const input = { runId: 'revised-run-owned-goal', objective: 'Adjust the feature' };
+    let live = { id: 'owned-goal', revision: 1, phase: 'active', activation: 'armed' };
+    const create = vi.fn(() => live);
+    const get = vi.fn(() => live);
+    const disarm = vi.fn(() => { live = { ...live, activation: 'disarmed' }; });
+    const resume = vi.fn((_agent: DshAgent, ref: { id: string; revision: number }) => {
+      expect(ref).toEqual({ id: 'owned-goal', revision: 1 });
+      live = { ...live, activation: 'armed', revision: 2 };
+      return live;
+    });
+    const ctx = createHostMockContext({ goals: { create, get, disarm, resume } });
+    expect((await ensureRunGoalDriver(ctx, agent, input)).driver).toBe('goals');
+    await disarmOwnedGoalForPlanning(ctx, agent, 'some-unrelated-run');
+    expect(disarm).not.toHaveBeenCalled();
+    await disarmOwnedGoalForPlanning(ctx, agent, input.runId);
+    expect(live.activation).toBe('disarmed');
+    expect((await ensureRunGoalDriver(ctx, agent, input)).driver).toBe('goals');
+    expect(live.activation).toBe('armed');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
   it('ensureRunGoalDriver uses ctx.goals when available and falls back to agent.followup when absent', async () => {
     const createGoal = vi.fn(async (opts: { readonly objective: string; readonly sessionId?: string }) => ({
       id: 'goal-1',

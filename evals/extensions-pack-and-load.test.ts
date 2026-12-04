@@ -730,6 +730,12 @@ describe('Official Extensions Tarball Pack Purity & Out-of-Monorepo 3-Plugin Col
         expect(existsSync(slot.slotPath)).toBe(false);
         expect(listWorktrees(repoRoot)).toEqual([realpathSync(repoRoot)]);
 
+        const t2Preflight = await host.callTool('berry_plan', {
+          action: 'preflight', evidence: ['The threshold fixture specifies x >= 10 and its exact boundary cases'], blockingQuestions: [],
+        }, execCtx);
+        expect(t2Preflight.isError, String(t2Preflight.content)).toBe(false);
+        expect(parseToolJson(t2Preflight)).toMatchObject({ ok: true, clarification: { status: 'closed' } });
+
         // 9) Complete & close the T2 Run (lock_plan -> claim_unit -> submit_unit -> close -> IDLE / completed)
         const lockRes = await host.callTool(
           'berry_plan',

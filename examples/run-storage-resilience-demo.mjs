@@ -4,6 +4,7 @@
  * Run with: node examples/run-storage-resilience-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -359,8 +360,7 @@ try {
       }),
     };
   });
-  assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
-  assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).ok, true);
+  await reviewT3Fixture(host, execCtx);
 
   const lockRes = parseJson(
     await host.callTool(

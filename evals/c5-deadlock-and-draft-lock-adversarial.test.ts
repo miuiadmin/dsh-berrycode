@@ -12,7 +12,7 @@
  *  7. Already-PAUSED(HUMAN_PAUSE) Run receiving 6 blocked calls keeps HUMAN_PAUSE, and IDLE Run is NEVER resurrected
  *  8. slice_closeout preserves required nongoal_guard oracle (reqIds: []) & normalizes partial-scope READY_FOR_100PCT_CLOSEOUT -> REFINE_NEXT_SLICE
  *  9. berrycode/repos shell boundary evasions 100% blocked pre-execute (R1_CONTROL_PLANE)
- * 10. Headless record_clarification with whitespace-only statement or [{}] rejected fail-closed (ultracodeClarified stays false)
+ * 10. Headless clarification rejects model-authored defaults and requires authenticated host text
  */
 import { execFileSync } from 'node:child_process';
 import { harnessBudget } from '../examples/perf-budget.mjs';
@@ -31,6 +31,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { DshPreStepDecision, DshUserMessage } from '../packages/dsh-host/src/dsh-types.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HOST_BUNDLE_PATH = resolve(REPO_ROOT, 'packages/dsh-host/lib/index.js');
@@ -458,6 +459,14 @@ function createCompiledHostHarness() {
     setWorkflowHandler: (fn: (opts: WorkflowStartOpts) => Promise<WorkflowRunHandle> | WorkflowRunHandle): void => {
       workflowHandler = fn;
     },
+    submitHumanText: async (agent: MockAgent, turn: number, text: string): Promise<DshPreStepDecision> => {
+      const preStep = listeners.get('agent/pre-step')?.[0];
+      if (!preStep) throw new Error('Host did not register the pre-step bridge');
+      const messages: DshUserMessage[] = [{
+        id: `user-turn-${turn}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }],
+      }];
+      return await preStep({ agent, messages, turn, step: 1 }, async () => ({ kind: 'enter', messages })) as DshPreStepDecision;
+    },
     emit: (event: string, ...args: unknown[]): void => {
       for (const fn of [...(listeners.get(event) ?? [])]) {
         fn(...args);
@@ -582,6 +591,9 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     const { harness, state } = await bootCompiledHost(dshHome, 'adv1');
     const execCtx = makeExecCtx('sess-w70-adv1', repoRoot);
     await harness.runCommand('berry', 'Fix triple without weakening existing test', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Fix triple without weakening existing test'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
@@ -679,6 +691,9 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     const { harness, state } = await bootCompiledHost(dshHome, 'adv2');
     const execCtx = makeExecCtx('sess-w70-adv2', repoRoot);
     await harness.runCommand('berry', 'Fix square without symlink draft bypass', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Fix square without symlink draft bypass'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
@@ -764,6 +779,9 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     const { harness, state } = await bootCompiledHost(dshHome, 'adv3');
     const execCtx = makeExecCtx('sess-w70-adv3', repoRoot);
     await harness.runCommand('berry', 'Verify wildcard lockedTestPaths fail closed', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture defines the exact expected guard contract'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
@@ -847,6 +865,9 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     const { harness, state } = await bootCompiledHost(dshHome, 'adv4');
     const execCtx = makeExecCtx('sess-w70-adv4', repoRoot);
     await harness.runCommand('berry', 'Add greenfield feature without unlocking test infra closure', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Add greenfield feature without unlocking test infra closure'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
@@ -976,6 +997,9 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     const { harness } = await bootCompiledHost(dshHome, 'adv5');
     const execCtx = makeExecCtx('sess-w70-adv5', repoRoot);
     await harness.runCommand('berry', 'Isolate draft test editing strictly to owning reqIds unit', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Isolate draft test editing strictly to owning reqIds unit'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
     const initialDraftA = `import test from 'node:test'; import assert from 'node:assert/strict'; import { aVal } from '../src/a.mjs'; test('a', () => assert.equal(aVal, 1));\n`;
     writeFiles(repoRoot, {
@@ -1096,6 +1120,9 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     expect(hostMod.MAX_CONSECUTIVE_FIREWALL_BLOCKS).toBe(6);
 
     await harness.runCommand('berry', 'Verify alternating pre-exec and post-exec blocks trip C5_DEADLOCK', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture defines the exact expected guard contract'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
@@ -1190,6 +1217,9 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     const threshold = hostMod.MAX_CONSECUTIVE_FIREWALL_BLOCKS;
 
     await harness.runCommand('berry', 'Protect HUMAN_PAUSE and IDLE from C5_DEADLOCK overwrite/resurrection', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Protect HUMAN_PAUSE and IDLE from C5_DEADLOCK overwrite/resurrection'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
@@ -1331,10 +1361,8 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     });
     expect(parseJson<{ ok: boolean }>(await harness.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok).toBe(true);
     expect(
-      parseJson<{ ok: boolean }>(
-        await harness.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx),
-      ).ok,
-    ).toBe(true);
+      parseJson(await harness.callTool('berry_plan', { action: 'record_clarification' }, execCtx)),
+    ).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
     // Lock plan with Slice 1 (concrete), Slice 2 (sketch), and a global nongoal_guard oracle with reqIds: []
     const lockRes = parseJson<{ ok: boolean; state: string }>(
@@ -1584,7 +1612,7 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     expect(benign.isError).toBe(false);
   });
 
-  it('10. headless record_clarification rejects whitespace-only statement and [{}] fail-closed (ultracodeClarified stays false)', async () => {
+  it('10. headless clarification rejects model-authored items and defaults, then accepts the host user’s explicit non-default choice', async () => {
     const workDir = makeTempDir('berry-w70-adv10-');
     const repoRoot = join(workDir, 'repo');
     const dshHome = join(workDir, '.dsh');
@@ -1599,11 +1627,11 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     // Headless profile: agent has a real session object AND no ask_user_question tool is registered
     const execCtx = makeExecCtx('sess-w70-adv10', repoRoot, { headlessSession: true });
 
-    await harness.runCommand('ultracode', 'Enforce non-empty CLAR items in headless mode', execCtx);
+    await harness.runCommand('ultracode', 'Require explicit human clarification in headless mode', execCtx);
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
-    // Preflight returns a blocking question -> headlessNoAskUserTool: true
+    // Preflight returns a blocking question, but the headless host cannot ask through a card.
     harness.setWorkflowHandler(async () => {
       for (const [idx, role] of ['codebase-mapper', 'requirement-decomposer', 'ambiguity-triager'].entries()) {
         harness.emit('session/event', {
@@ -1621,23 +1649,31 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
           candidateRequirements: [{ reqId: 'REQ-FMT', statement: 'Format values consistently' }],
           autoResolvedDecisions: [],
           blockingQuestions: [
-            { id: 'Q1', question: 'Use compact or pretty JSON?', recommended: 'Compact JSON' },
+            {
+              id: 'Q1', header: 'JSON format', question: 'Use compact or pretty JSON?', multi_select: false,
+              recommendedOptionId: 'A', options: [
+                { id: 'A', label: 'Compact JSON', description: 'No line breaks or indentation' },
+                { id: 'B', label: 'Pretty JSON', description: 'Indent nested fields for readability' },
+              ],
+            },
           ],
         }),
       };
     });
 
-    const preflightRes = parseJson<{ ok: boolean; headlessNoAskUserTool?: boolean; blockingQuestions?: unknown[] }>(
+    const preflightRes = parseJson<{ clarification: { roundId: string } }>(
       await harness.callTool('berry_plan', { action: 'preflight' }, execCtx),
     );
-    expect(preflightRes.ok).toBe(true);
-    expect(preflightRes.headlessNoAskUserTool).toBe(true);
-    expect(preflightRes.blockingQuestions).toHaveLength(1);
+    expect(preflightRes).toMatchObject({
+      ok: true, workflowId: 'wf-preflight-headless-adv10', canAskUser: false,
+      clarification: { status: 'awaiting', questions: [{ id: 'Q1', recommendedOptionId: 'A' }] },
+    });
 
-    // Attack payloads: whitespace-only statements and empty objects MUST all be rejected fail-closed!
+    // Malformed items and even a convincing model-written default are not host replies.
     const badPayloads: ReadonlyArray<{ readonly label: string; readonly items: readonly Record<string, unknown>[] }> = [
       { label: 'whitespace-only statement', items: [{ reqId: 'CLAR-1', statement: '   ' }] },
       { label: 'empty object [{}]', items: [{}] },
+      { label: 'model-selected default', items: [{ reqId: 'CLAR-1', statement: 'Use Recommended default: Compact JSON' }] },
       {
         label: 'mixed blank/tabs/empty objects',
         items: [{ reqId: 'CLAR-1', statement: '\t\n  ' }, {}, { reqId: 'CLAR-2', statement: '' }],
@@ -1654,11 +1690,15 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
       const body = parseJson<ToolErrorBody>(res);
       expect(body.ok).toBe(false);
       expect(body.code).toBe('GUARD_BLOCKED');
-      expect(body.detail).toContain('headless profile');
+      expect(body.detail).toContain('Do not supply model-authored CLAR items');
       expect(store.runInShortTx((tx) => tx.getRun(runId))?.ultracodeClarified).toBe(false);
     }
 
-    // lock_plan MUST remain blocked with T3_NOT_CLARIFIED while ultracodeClarified is false
+    const pending = parseJson(await harness.callTool('berry_plan', { action: 'record_clarification' }, execCtx));
+    expect(pending).toMatchObject({ ok: true, clarification: { status: 'awaiting', roundId: preflightRes.clarification.roundId } });
+    expect(store.runInShortTx((tx) => tx.listRequirements(runId)).filter((req) => req.kind === 'CLAR')).toEqual([]);
+
+    // A valid plan still cannot lock while the current revision has an unanswered question.
     const prematureLock = parseJson<ToolErrorBody>(
       await harness.callTool(
         'berry_plan',
@@ -1690,28 +1730,17 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
       ),
     );
     expect(prematureLock.ok).toBe(false);
-    expect(prematureLock.gaps?.some((g) => g.code === 'T3_NOT_CLARIFIED')).toBe(true);
+    expect(prematureLock).toMatchObject({ code: 'GUARD_BLOCKED', detail: expect.stringMatching(/current revision clarification/i) });
 
-    // Control check: explicit non-empty Recommended default CLAR item succeeds and flips ultracodeClarified=true
-    const validClar = parseJson<{ ok: boolean; ultracodeClarified: boolean; mode?: string; clarifiedCount: number }>(
-      await harness.callTool(
-        'berry_plan',
-        {
-          action: 'record_clarification',
-          items: [{ reqId: 'CLAR-1', statement: 'Use Recommended default: Compact JSON formatting' }],
-        },
-        execCtx,
-      ),
-    );
-    expect(validClar).toMatchObject({
-      ok: true,
-      ultracodeClarified: true,
-      mode: 'headless_recommended_defaults',
-      clarifiedCount: 1,
-    });
+    // Select B explicitly through the real host's admitted-user-message bridge, not the recommended A.
+    const { roundId } = preflightRes.clarification;
+    const decision = await harness.submitHumanText(execCtx.agent, 2, `berry reply ${roundId} Q1=B`);
+    expect(decision).toMatchObject({ kind: 'enter', messages: [{ content: [{ text: expect.stringContaining('authenticated clarification reply') }] }] });
+    const validClar = parseJson(await harness.callTool('berry_plan', { action: 'record_clarification' }, execCtx));
+    expect(validClar).toMatchObject({ ok: true, clarification: { status: 'closed', clarityReqIds: [`CLAR-${runId}-1-Q1`] } });
     expect(store.runInShortTx((tx) => tx.getRun(runId))?.ultracodeClarified).toBe(true);
-    expect(store.runInShortTx((tx) => tx.listRequirements(runId)).some((r) => r.reqId === 'CLAR-1' && r.kind === 'CLAR')).toBe(
-      true,
-    );
+    expect(store.runInShortTx((tx) => tx.listRequirements(runId)).filter((req) => req.kind === 'CLAR')).toMatchObject([
+      { reqId: `CLAR-${runId}-1-Q1`, statement: 'Use compact or pretty JSON? — Pretty JSON' },
+    ]);
   });
 });

@@ -47,14 +47,89 @@ import type { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../service.js'
  */
 export const MAX_PAUSED_DIAG_STEPS = 2;
 
+interface ParsedClarificationReply {
+  readonly roundId: string;
+  readonly selections: readonly { readonly questionId: string; readonly optionId: string }[];
+}
+
+export interface TextClarificationReply extends ParsedClarificationReply {
+  readonly sessionId: string;
+}
+
 export interface PreStepGateDeps {
   readonly state: BerrycodeRuntimeState;
   readonly service: BerrycodeServiceImpl;
   readonly config?: DshPluginConfig;
   readonly getCommandHooks?: () => CommandHostHooks | undefined;
   readonly pendingBoots?: Map<string, Promise<unknown>>;
+  /** Verify and persist against the live round; return a host-authored summary, or null to reject. */
+  readonly onClarificationReply?: (reply: TextClarificationReply) => string | null | Promise<string | null>;
   /** Delivers control-command results to the human without adding them to the model context. */
   readonly notifyHuman?: (ctx: DshContext, agent: DshAgent, sid: string, text: string) => Promise<void> | void;
+}
+
+const REPLY_ID = '[A-Za-z0-9][A-Za-z0-9_-]{0,63}';
+const REPLY_SYNTAX = new RegExp('^berry reply ' + REPLY_ID + '(?: ' + REPLY_ID + '=' + REPLY_ID + ')+(?![\\s\\S])');
+
+/** Parse exactly one complete command. No trimming, quoting, multiline replies, or inferred IDs. */
+export function parseBerryClarificationReply(text: string): ParsedClarificationReply | null {
+  if (!REPLY_SYNTAX.test(text)) return null;
+  const [, , roundId, ...assignments] = text.split(' ');
+  if (!roundId) return null;
+  const selections: { questionId: string; optionId: string }[] = [];
+  const seen = new Set<string>();
+  for (const assignment of assignments) {
+    const [questionId, optionId] = assignment.split('=');
+    if (!questionId || !optionId || seen.has(questionId)) return null;
+    seen.add(questionId);
+    selections.push({ questionId, optionId });
+  }
+  return { roundId, selections };
+}
+
+function singleHumanText(message: DshUserMessage): string | undefined {
+  const block = message.content?.length === 1 ? message.content[0] : undefined;
+  return message.source?.kind === 'user' && message.role === 'user' &&
+    block?.type === 'text' && typeof block.text === 'string' ? block.text : undefined;
+}
+
+async function applyClarificationReply(
+  ctx: DshContext,
+  deps: PreStepGateDeps,
+  payload: DshPreStepPayload,
+  decision: Extract<DshPreStepDecision, { kind: 'enter' }>,
+  sessionId: string,
+): Promise<Extract<DshPreStepDecision, { kind: 'enter' }>> {
+  if (!deps.onClarificationReply || payload.signal?.aborted) return decision;
+  const original = payload.messages.length === 1 ? payload.messages[0] : undefined;
+  const text = original && singleHumanText(original);
+  const reply = text === undefined ? null : parseBerryClarificationReply(text);
+  if (!original || !reply) {
+    const appearsToBeMixedReply = payload.messages.some((message) => message.source?.kind === 'user' &&
+      message.content?.some((block) => block.type === 'text' && /^berry[ \t]+reply(?:\s|$)/.test(block.text)));
+    if (appearsToBeMixedReply) {
+      await (deps.notifyHuman ?? deliverHostNotice)(ctx, payload.agent, sessionId,
+        'Berry clarification reply ignored. Send one standalone message: berry reply <roundId> Q1=A Q2=B');
+    }
+    return decision;
+  }
+  // Do not settle a discarded/replaced user message. DSH may append runtime context in next().
+  const admitted = decision.messages.filter((message) => message.source?.kind === 'user');
+  const message = admitted.length === 1 ? admitted[0] : undefined;
+  if (!message || message.id !== original.id || singleHumanText(message) !== text) return decision;
+  const summary = await deps.onClarificationReply({ sessionId, ...reply });
+  if (summary === null) {
+    await (deps.notifyHuman ?? deliverHostNotice)(ctx, payload.agent, sessionId,
+      'Berry clarification reply was not accepted. Check the active round and its exact question and option IDs.');
+    return decision;
+  }
+  const replacement: DshUserMessage = {
+    id: original.id,
+    role: 'user',
+    source: { kind: 'dsh-berrycode' },
+    content: [{ type: 'text', text: summary }],
+  };
+  return { ...decision, messages: decision.messages.map((item) => item === message ? replacement : item) };
 }
 
 function extractUserText(messages: readonly DshUserMessage[]): string {
@@ -411,8 +486,11 @@ export function attachPreStepGateBridge(ctx: DshContext, deps: PreStepGateDeps):
 
         pausedDiagStepBySession.delete(rootSid);
         deps.state.pausedTurns.set(binding.runId, { turn: payload.turn, step: payload.step });
-        const decision = await next();
+        let decision = await next();
         if (decision.kind !== 'enter') return decision;
+        if (sid === rootSid && dshAgentSessionId(agent) === sid) {
+          decision = await applyClarificationReply(ctx, deps, payload, decision, sid);
+        }
         if (deps.state.compactionReanchorRuns.delete(binding.runId)) {
           const anchor = buildReanchorMessage(deps.service, sid);
           if (anchor) return { ...decision, messages: [...decision.messages, anchor] };

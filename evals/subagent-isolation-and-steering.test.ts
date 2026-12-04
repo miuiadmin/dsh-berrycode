@@ -581,7 +581,7 @@ describe('Subagent Isolation, Human Steering vs /berry amend, and Subprocess/TOC
 
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, leadExec)).isError).toBe(false);
     expect(
-      (await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, leadExec)).isError,
+      (await host.callBerryTool('berry_plan', { action: 'record_clarification' }, leadExec)).isError,
     ).toBe(false);
 
     const lockRes = await host.callBerryTool(
@@ -945,6 +945,10 @@ describe('Subagent Isolation, Human Steering vs /berry amend, and Subprocess/TOC
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
+    expect((await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture specifies plain formatter output'], blockingQuestions: [],
+    }, execCtx)).isError).toBe(false);
+
     const lockV1 = await host.callBerryTool(
       'berry_plan',
       {
@@ -1110,6 +1114,10 @@ describe('Subagent Isolation, Human Steering vs /berry amend, and Subprocess/TOC
       .filter((e) => e.kind === 'transition')
       .map((e) => JSON.parse(e.payloadJson) as { from?: string; to?: string });
     expect(transitions.some((t) => t.from === 'EXECUTING' && t.to === 'SCOPING')).toBe(true);
+
+    expect((await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Approved amendment specifies the JSON envelope'], blockingQuestions: [],
+    }, execCtx)).isError).toBe(false);
 
     // Re-lock rev 2 plan, verify against real node --test oracle, and close run cleanly
     const lockV2 = await host.callBerryTool(

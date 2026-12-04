@@ -979,18 +979,17 @@ export async function runHostPreflightWorkflow(
     }),
   });
   const att = exec.error ? null : verifyPreflightAttestation(input.workspaceRoot, exec);
-  if (exec.error || !att || !att.ok) {
+  const questionGraph = exec.raw.blockingQuestions;
+  if (exec.error || !att || !att.ok || !Array.isArray(questionGraph)) {
     return {
       ok: false,
       errorCode: 'SHELL_WORKFLOW_REJECTED',
-      detail: exec.error ?? `Preflight attestation failed: ${att && !att.ok ? att.detail : 'unknown'}`,
+      detail: exec.error ?? (att && !att.ok ? att.detail : 'Preflight did not provide an attested question graph'),
       workflowId: exec.workflowId,
       agentsStarted: exec.agentsStarted,
     };
   }
-  const blockingQuestions = (
-    Array.isArray(exec.raw.blockingQuestions) ? exec.raw.blockingQuestions : []
-  ).slice(0, 8) as BlockingQuestion[];
+  const blockingQuestions = questionGraph as BlockingQuestion[];
   const blockingQuestionIds = blockingQuestions.map((q) => asStr(q?.id)).filter(Boolean);
   const report: PreflightReport = {
     codebaseSummary: asStr(exec.raw.codebaseSummary),

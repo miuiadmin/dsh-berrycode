@@ -18,6 +18,7 @@
  * Run with: node examples/run-casefold-unicode-normalization-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
 import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -321,6 +322,7 @@ async function main() {
   const sentinel = store.assertIntegritySentinel();
   assert.equal(sentinel.ok, true, `False CONTROL_PLANE_TAMPERED: ${sentinel.detail}`);
 
+  await reviewT2Fixture(host, ctx, 'tests/casefold.test.mjs');
   const lock = parseJson(
     await host.callBerryTool(
       'berry_plan',

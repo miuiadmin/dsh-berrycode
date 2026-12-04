@@ -1,9 +1,9 @@
-# 《`UltraCode` 全自动旗舰模式协议规范（v2.0）》
+# 《`UltraCode` 全自动旗舰模式协议规范（v3.0）》
 
 Type: standard
 Status: current
 Updated: 2026-12-03
-Version: 2.1.0
+Version: 3.0.0
 
 > **所属体系**：`dsh-berrycode` 旗舰自治档位（**T3: UltraCode Mode**）  
 > **权威归属**：本文是 UltraCode 协议、强制 Workflow 结构与四重物理证明的唯一权威标准（v2.0 新增：只读审计子代理一次性 `tools.restrict()` 物理裁剪、paired `{ provider, model }` 跨模型异构审计且强剥 `reasoningEffort`、P1 `parent` 隔离、P2 按人头校验与 `preflight-synthesizer` 豁免、P4 `VERIFIED_100` 非关键字字面量 `evidenceSymbol` 校验及 `BASE..HEAD` 精简 diffstat）；宿主代码实现与工具契约见 `dsh-host/design.md`，总体架构与数据库 DDL 见 [ARCHITECTURE.md](./ARCHITECTURE.md)。  
@@ -13,10 +13,10 @@ Version: 2.1.0
 
 ## 一、UltraCode 四大铁律
 
-1. **先深研、再提问、只问一次（Host-Owned Discovery Workflow, Single-Shot Clarification）**  
-   进入 `ultracode` 后禁止向用户抛浅层追问，也禁止带着关键歧义盲目开工。必须经由 `berry_plan(action='preflight')` 触发宿主内置权威 `ultracode-preflight-discovery` 模板吃透代码库与边界；代码库或规范可推导项自主决策不打扰用户；仅把真正需要人类拍板的阻塞分叉收敛为**唯一一次结构化提问**（零阻塞歧义则 0 提问直接锁盘）。
+1. **先深研，再按依赖有界澄清（Host-Owned Discovery & Bounded Clarification）**\
+   `berry_plan(action='preflight')` 由宿主运行只读 `ultracode-preflight-discovery`，调用者不传问题。代码库或现行规范可推导的项自行解决；独立的阻塞决定合并在同一轮，只有已核验的答案解锁了新分歧才追问。默认 0 或 1 轮，每个目标修订最多 3 轮、合计发布 8 项。
 2. **一经澄清锁定，全自动跑到极致 100%（Zero-Compromise 100% Closure）**  
-   用户一次性答复（或跳过采用默认推荐）后，所有需求（`REQ`）、边界（`EDGE`）、非目标（`NG`）与澄清拍板（`CLAR`）写入仓外防篡改 SQLite 并记入不可变 `events.event_hash` 链。此后进入无人值守全自动研发——除非触发 R1–R4 硬红线、R3 熔断或跨轮返工熔断，绝不中途碎碎念打断人类。
+   只有宿主核验的明确答复才能生成 `CLAR`；跳过、推荐项和无原生提问工具均不构成授权。当前目标修订的澄清关闭后才能锁盘。需求与验收绑定存于仓外 SQLite，澄清回执写入 `events.event_hash` 链。此后进入无人值守全自动研发——除非触发 R1–R4 硬红线、R3 熔断或跨轮返工熔断，绝不中途碎碎念打断人类。
 3. **关键评估强制由宿主直调 `workflowEngine`（Host-Authoritative Workflow Assessment）**  
    彻底消除「执行者自评 = 球员兼裁判」与「模型传 3 行空壳/傀儡脚本绕过校验」两类顽疾。UltraCode 强制进度评估统一由 `berry_step(action='assess')` 在宿主工具体内**直接调用原生 `workflowEngine.start({ script: HOST_TEMPLATE, meta, args: sqliteTruth, parent: exec.agent })` 并同步 `await run.result`**——模型绝无机会传入自定义脚本，模型自行调用通用 `workflow` 工具永不计入 UltraCode 关单回执。
 4. **检查点分层 + 四重物理证明（Tiered Checkpoints & Anti-Shell Attestation）**  
@@ -29,7 +29,7 @@ Version: 2.1.0
 ```text
 [/berry ultracode "<开发目标>"]
         │
-        ▼ (锁存 3 工具 + 启动 ctx.goals + 进入 SCOPING)
+        ▼ (锁存 3 工具 + 进入 SCOPING)
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Stage 0: Pre-Flight Discovery Workflow (宿主直调 workflowEngine.start)   │
 │   ├─ Agent A (Codebase & Arch Mapper): 测绘模块、契约、测试基线与现行规范  │
@@ -37,17 +37,14 @@ Version: 2.1.0
 │   └─ Agent C (Ambiguity Triager):      分离「可自主推导」vs「必须人类拍板」│
 └───────────────────────────────────┬─────────────────────────────────────┘
                                     │
-                  ┌─────────────────┴─────────────────┐
-                  │ blockingQuestions.length === 0    │ blockingQuestions.length > 0
-                  ▼                                   ▼
-         [零打扰直通锁盘]               ┌───────────────────────────────────┐
-                  │                    │ Stage 1: Single-Shot Clarification│
-                  │                    │  · 优先原生 ask_user_question     │
-                  │                    │    (参数 multi_select，兼容 timed) │
-                  │                    │  · 回答/跳过 → 写 CLAR-* 锁定      │
-                  └─────────┬──────────┴─────────────────┬─────────────────┘
-                            └──────────────┬─────────────┘
-                                           ▼ (ultracode_clarified = 1, plan_locked)
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Stage 1: Bounded Clarification (SCOPING)                                │
+│   · 无阻塞 → 不提问 → record_clarification 关闭                         │
+│   · 有阻塞 → 原生卡或文本 → 核验回复 → 按依赖继续或关闭                   │
+│   · 未答或超额 → 留在 SCOPING，不锁盘                                    │
+└───────────────────────────────────┬─────────────────────────────────────┘
+                                    ▼ (澄清关闭 → 锁盘成功 → 启动 T3 续跑驱动)
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Stage 2: 100% 全自动极致研发闭环 (EXECUTING ⇄ VERIFYING)                 │
 │   · Wave 0 共享契约前置 + Fresh Subagent (预热包 ≤2.2KB + 复用目录 ≤1.2KB)│
@@ -79,15 +76,15 @@ Version: 2.1.0
 
 ### 3.1 `ultracode-preflight-discovery`（前置深度调研模板）
 
-进入 `SCOPING` 且 `runs.ultracode_clarified === 0` 时，由 `berry_plan(action='preflight')` 在宿主侧直接调用 `workflowEngine.start()` 运行 3 路只读分析 + 1 路汇总（全部子代理自动继承只读 `tools.guard`）：
+当前目标修订尚无预研回执时，`berry_plan(action='preflight')` 在宿主侧直接调用 `workflowEngine.start()`，运行 3 路只读分析和 1 路汇总（全部子代理受只读工具约束）：
 
 1. **并发 Phase 1（3 路只读调研）**：
    - `codebase-mapper`：扫描目标相关源码、导出契约、测试框架、现有公共原语与现行文档（遵循 Curia 读前解析头块与 `Superseded-by:` 取代链规则，见 `.agents/README.md`）；
    - `requirement-decomposer`：将原始目标拆解为候选 `REQ-*`、`EDGE-*`、`NG-*`，标注依赖关系与破坏性变更风险；
    - `ambiguity-triager`：严格按「代码库/规范已有答案 → 自主推导（不问）；真实业务分叉/不可逆权衡/外部权限边界 → 阻塞澄清项（问）」过滤。
-2. **汇总 Phase 2（Single-Shot 澄清包编译）**：
-   - 阻塞项去重合并（硬上限 **≤ 8 题**，每题必带推荐项 `(Recommended)` 与一句话权衡说明）。
-   - 严格 JSON Schema 输出（字段名与 DSH `dsh-tool-ask-user` 对齐，采用 `multi_select`）：
+2. **汇总 Phase 2（澄清依赖图）**：
+   - 去重但不截断；每个选项说明后果，每题以 `recommendedOptionId` 指定建议。可选 `dependsOn` 只在前置题选择指定选项时生效；宿主校验依赖无环，并排除不相容分支。
+   - 下列为宿主预研的结构化输出，不是调用者的 `preflight` 参数或原生卡请求。每题单选（`multi_select: false`）：
 
 ```json
 {
@@ -128,19 +125,30 @@ Version: 2.1.0
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "header", "question", "options", "multi_select"],
+        "required": ["id", "header", "question", "options", "multi_select", "recommendedOptionId"],
         "properties": {
           "id": { "type": "string" },
           "header": { "type": "string" },
           "question": { "type": "string" },
-          "multi_select": { "type": "boolean" },
+          "multi_select": { "type": "boolean", "enum": [false] },
+          "recommendedOptionId": { "type": "string" },
+          "dependsOn": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["questionId", "optionId"],
+            "properties": {
+              "questionId": { "type": "string" },
+              "optionId": { "type": "string" }
+            }
+          },
           "options": {
             "type": "array",
             "items": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["label", "description"],
+              "required": ["id", "label", "description"],
               "properties": {
+                "id": { "type": "string" },
                 "label": { "type": "string" },
                 "description": { "type": "string" }
               }
@@ -153,10 +161,9 @@ Version: 2.1.0
 }
 ```
 
-3. **一次性澄清防绕过锁盘**：
-   - `berry_plan(action='record_clarification')` 硬验宿主已记录真实的 `preflight` 执行回执；
-   - 若 `blockingQuestions.length === 0`：自动将 `autoResolvedDecisions` 写入 `ledger_notes(kind='ruling_precedent')`，置 `ultracode_clarified = 1` 直通开工；
-   - 若 `blockingQuestions.length > 0`：硬验宿主已捕获真实的 `ask_user_question` 完整答复（兼容 `mode: 'timed'` pending 态等待收敛）或人类明确回复，且每个 preflight blocking question id 均已被回答（缺一即 `GUARD_BLOCKED`）；随后将每条答复（或默认推荐）原子写入 `requirements(kind='CLAR')` 并置 `ultracode_clarified = 1`。
+3. **宿主回执与锁盘**：
+   - 无阻塞问题时，预研可把 `autoResolvedDecisions` 写入 `ledger_notes(kind='ruling_precedent')`；仍须调用不带 `items` 的 `berry_plan(action='record_clarification')` 关闭澄清。收到已核验的答复后也用同一调用，由宿主发布下一轮或关闭。
+   - 无可信答复时保持待答；到达 3 轮或 8 个已发布问题的上限、且仍有待发阻塞项时，不截断、不锁盘。见[分层澄清与锁盘](./ARCHITECTURE.md#54-分层澄清与锁盘)的状态、渠道和回执契约。
 
 ---
 
@@ -287,8 +294,8 @@ Version: 2.1.0
 ### 4.3 DSH 能力探测与优雅降级
 
 - **Preset 作用域动态探测**：按当前会话 `agent` 依序探测 `agent?.ctx?.get('workflowEngine') ?? ctx.get('agentPresets')?.serviceFor(agent, 'workflowEngine') ?? ctx.get('workflowEngine')`（不依赖顶层无参缓存）；若精简 Profile 无 `workflowEngine`，自动降级为宿主并发拉起等价数量的只读隔离 `ctx.subagents.startActivation` 并执行同一四重物理证明，绝不退化为主控自评。
-- **原生 `ask_user_question`**：缺失时渲染单次结构化编号选项文本等待人类单次回复；`mode: 'timed'` 下显式处理 pending 态直到收敛。
-- **原生 `ctx.goals`**：缺失时启用内置轻量 `agent.followup` 续跑器。
+- **原生 `ask_user_question`**：有该能力时原样使用宿主返回的请求；无卡时显示结构化问题并结束本轮，不轮询或阻塞等待。见[渠道与回执契约](./ARCHITECTURE.md#54-分层澄清与锁盘)。
+- **T3 续跑**：首次锁盘成功后才启动 `ctx.goals`；服务缺失时用 `agent.followup`。斜杠入口可触发一次规划回合，但等待澄清不消耗自动续跑轮次。
 
 ---
 

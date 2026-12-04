@@ -106,6 +106,9 @@ describe('Wave 103 FSM hardening', () => {
     const { root, head } = initRepo('wave103-aud01-', { 'tests/feature.test.mjs': "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert.ok(true); });\n" });
     const h = host(root);
     h.service.registerVerifier({ id: 'ok-v', verify: async (i) => passReceipt(i.oracleId) });
+    expect(await h.body('berry_plan', {
+      action: 'preflight', evidence: ['Fixture defines the required physical source diff'], blockingQuestions: [],
+    })).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const lock = await h.body('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Feature' }],

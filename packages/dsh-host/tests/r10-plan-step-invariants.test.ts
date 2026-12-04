@@ -11,6 +11,7 @@ import { isHostAttestedWorkflowId, runHostAssessmentWorkflow } from '../src/brid
 import { checkHostGuards } from '../src/plan-handlers.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
 import { createBerryToolDefinitions } from '../src/tools.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 const tempDirs: string[] = [];
 const openStates: BerrycodeRuntimeState[] = [];
@@ -57,7 +58,7 @@ function setupNonGitHarness(opts: {
     originalObjective: 'R10 test',
     baseCommitSha: '0'.repeat(16),
   });
-  if (tier >= 3) store.updateRunFields(runId, { ultracodeClarified: true });
+  if ((opts.state ?? 'SCOPING') === 'SCOPING') seedClosedClarification(store, runId);
   state.latchSessionRun(sessionId, runId, repoRoot, tier);
   const agent: DshAgent = { id: 'lead-r10', sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
   const defs = createBerryToolDefinitions(service, state, {
@@ -308,7 +309,7 @@ describe('R10 Item 2: lock_plan monotonic reqs, no unamended overwrite of done/p
     const store1 = SqliteStateStore.open({ dbPath, now: () => 1_700_000_000_000 });
     state1.stores.set(repoRoot, store1);
     store1.createRun({ runId, workspaceRoot: repoRoot, ownerSessionId: sess1, ownerPid: 999991, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'Restart sketch', baseCommitSha: '0'.repeat(16) });
-    store1.updateRunFields(runId, { ultracodeClarified: true });
+    seedClosedClarification(store1, runId);
     state1.latchSessionRun(sess1, runId, repoRoot, 3);
     const agent1: DshAgent = { id: 'a1', sessionId: sess1, workspaceRoot: repoRoot, cwd: repoRoot };
     const svc1 = new BerrycodeServiceImpl(state1);
@@ -593,6 +594,7 @@ describe('R10 Item 5: non-Node flaky touches fallback and persistent flakeIsolat
 
     const h1 = mkHost(1_700_000_000_000);
     h1.store.createRun({ runId, workspaceRoot: repoRoot, ownerSessionId: sess, ownerPid: 999992, leaseMs: 60_000, tier: 2, state: 'SCOPING', originalObjective: 'Flake persist', baseCommitSha: '0'.repeat(16) });
+    seedClosedClarification(h1.store, runId);
     expect((await h1.call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'R1' }],

@@ -34,6 +34,7 @@
  * Run with: node examples/run-rebase-rerere-recovery-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
@@ -1476,6 +1477,7 @@ async function main() {
     const dbPath = store.dbPath;
     assert.ok(dbPath.startsWith(dshHome), `SQLite DB must reside under external DSH_HOME: ${dbPath}`);
 
+    await reviewT2Fixture(hostMain, agent, matchingTestRel);
     const lockRes = parseJson(
       await hostMain.callBerryTool(
         'berry_plan',

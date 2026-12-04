@@ -370,6 +370,10 @@ describe("workspace store, sentinel, and ledger canonicalisation", () => {
 
       const tools = new Map(createBerryToolDefinitions(service, state, { runAnalyzers: false }).map((t) => [t.name, t]));
       const exec: DshToolExecution = { token: 't-gw', name: 'berry_plan', sessionId: 's-gw', cwd: repo };
+      const preflight = await tools.get('berry_plan')!.execute({
+        action: 'preflight', evidence: ['Fixture defines root go.work and both module paths'], blockingQuestions: [],
+      }, exec);
+      expect(JSON.parse(preflight.content)).toMatchObject({ ok: true, clarification: { status: 'closed' } });
       const lockRes = await tools.get('berry_plan')!.execute({
         action: 'lock_plan',
         reqs: [{ reqId: 'REQ-GW', kind: 'REQ', statement: 'Run go.work tests' }],

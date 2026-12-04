@@ -51,6 +51,7 @@ interface StressHost {
   readonly workflowStartSpy: ReturnType<typeof vi.fn>;
   setWorkflowHandler: (fn: (opts: WorkflowStartOpts) => Promise<DshWorkflowRun> | DshWorkflowRun) => void;
   emit: (event: string, ...args: unknown[]) => void;
+  submitClarificationText: (execCtx: ExecContext, text: string) => Promise<void>;
   runCommand: (commandName: string, args: string, execCtx: ExecContext) => Promise<string>;
   callBerryTool: (
     toolName: 'berry_plan' | 'berry_step' | 'berry_recall',
@@ -294,6 +295,18 @@ function createStressHost(): StressHost {
     setWorkflowHandler: (fn) => {
       workflowHandler = fn;
     },
+    submitClarificationText: async (execCtx: ExecContext, text: string) => {
+      const messages = [{ id: 'human-clarification', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }];
+      const payload = { agent: execCtx.agent, turn: 2, step: 1, messages };
+      const handlers = [...(eventListeners.get('agent/pre-step') ?? [])];
+      const next = async (): Promise<unknown> => {
+        const handler = handlers.shift();
+        return handler ? handler(payload, next) : { kind: 'enter', messages };
+      };
+      const decision = await next() as { kind: string; messages: readonly { source: { kind: string } }[] };
+      expect(decision.kind).toBe('enter');
+      expect(decision.messages[0]?.source.kind).toBe('dsh-berrycode');
+    },
     emit: (event, ...args) => {
       for (const listener of [...(eventListeners.get(event) ?? [])]) {
         listener(...args);
@@ -386,6 +399,28 @@ afterEach(async () => {
   }
 });
 
+async function closeRevisedPreflight(host: StressHost, execCtx: ExecContext, workflowId: string): Promise<void> {
+  host.setWorkflowHandler(async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      host.emit('session/event', { type: 'tool/executed', agentId: workflowId + '-reader-' + i, toolName: 'read', payload: { callId: workflowId + '-read-' + i } });
+    }
+    return {
+      id: workflowId,
+      agentsStarted: 4,
+      result: Promise.resolve({
+        codebaseSummary: 'The approved amendment resolves all behavior questions in this fixture',
+        candidateRequirements: [], autoResolvedDecisions: [], blockingQuestions: [],
+      }),
+    };
+  });
+  const preflight = await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
+  expect(preflight.isError, String(preflight.content)).toBe(false);
+  expect(parseToolBody(preflight)).toMatchObject({ workflowId, clarification: { status: 'record' } });
+  const closed = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
+  expect(closed.isError, String(closed.content)).toBe(false);
+  expect(parseToolBody(closed)).toMatchObject({ clarification: { status: 'closed' } });
+}
+
 describe('Stress & Endurance End-to-End Scenarios', () => {
   it('Scenario 1: 25-Task, 3-Slice UltraCode Marathon with mid-run amend, A1 slice closeouts, W7-03 fallback remediation synthesis, P1-P4 closeout, and >= 50-event hash chain', async () => {
     const { repoRoot, dshHome } = createTempGitWorkspace({
@@ -445,9 +480,10 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
               header: 'Module Contract',
               question: 'Should every slice module export computeModN() returning its index?',
               multi_select: false,
+              recommendedOptionId: 'A',
               options: [
-                { label: 'Yes (Recommended)', description: 'Uniform numeric export contract' },
-                { label: 'No', description: 'Custom export per module' },
+                { id: 'A', label: 'Export computeModN() across S-1..S-3', description: 'Uniform numeric export contract' },
+                { id: 'B', label: 'No', description: 'Custom export per module' },
               ],
             },
           ],
@@ -459,30 +495,23 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     expect(preflightRes.isError).toBe(false);
     expect(parseToolBody(preflightRes)).toMatchObject({ ok: true, workflowId: 'wf-marathon-preflight' });
 
-    await host.dispatchAskUserTool(
-      {
-        isError: false,
-        content: JSON.stringify({
-          status: 'answered',
-          answers: [{ id: 'Q1', selected: ['Yes (Recommended)'], custom: 'export computeModN() across S-1..S-3' }],
-        }),
-      },
-      execCtx,
-    );
-    expect(state.clarificationAnswers.get(runId)).toEqual([
-      { questionId: 'Q1', answer: 'Yes (Recommended); export computeModN() across S-1..S-3' },
-    ]);
-
-    const clarRes = await host.callBerryTool(
-      'berry_plan',
-      {
-        action: 'record_clarification',
-        items: [{ reqId: 'CLAR-1', statement: 'All marathon modules export computeModN() returning their index' }],
-      },
-      execCtx,
-    );
-    expect(clarRes.isError).toBe(false);
-    expect(parseToolBody(clarRes)).toMatchObject({ ok: true, ultracodeClarified: true, clarifiedCount: 1 });
+    const { clarification: round } = parseToolBody(preflightRes) as { clarification: { roundId: string } };
+    await host.dispatchAskUserTool({
+      isError: false,
+      content: JSON.stringify({ answers: [{ id: 'Q1', selected: ['Export computeModN() across S-1..S-3'] }] }),
+    }, execCtx);
+    const pending = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
+    expect(parseToolBody(pending)).toMatchObject({ clarification: { status: 'awaiting', roundId: round.roundId } });
+    await host.submitClarificationText(execCtx, 'berry reply ' + round.roundId + ' Q1=A');
+    const clarRes = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
+    expect(clarRes.isError, String(clarRes.content)).toBe(false);
+    const { clarification: closed } = parseToolBody(clarRes) as { clarification: { status: string; clarityReqIds: string[] } };
+    expect(closed.status).toBe('closed');
+    expect(closed.clarityReqIds).toHaveLength(1);
+    const [marathonRequirement] = closed.clarityReqIds;
+    expect(store.runInShortTx((tx) => tx.listRequirements(runId))).toContainEqual(expect.objectContaining({
+      reqId: marathonRequirement, statement: 'Should every slice module export computeModN() returning its index? — Export computeModN() across S-1..S-3',
+    }));
 
     // 3) Lock Slice 1 (S-1, u-1..u-8, REQ-1..REQ-8) + sketch S-2 (REQ-9..REQ-16) + sketch S-3 (REQ-17..REQ-25)
     const allReqs = Array.from({ length: 25 }, (_, i) => ({
@@ -490,7 +519,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
       kind: 'REQ',
       statement: `Implement marathon module ${i + 1} in src/mod-${i + 1}.mjs`,
     }));
-    const s1ReqIds = ['CLAR-1', ...Array.from({ length: 8 }, (_, i) => `REQ-${i + 1}`)];
+    const s1ReqIds = [marathonRequirement, ...Array.from({ length: 8 }, (_, i) => `REQ-${i + 1}`)];
     const s2ReqIds = Array.from({ length: 8 }, (_, i) => `REQ-${i + 9}`);
     const s3ReqIds = Array.from({ length: 9 }, (_, i) => `REQ-${i + 17}`);
 
@@ -501,7 +530,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
       seq: i + 1,
       wave: 1,
       title: `Implement S-1 module ${i + 1}`,
-      reqIds: i === 0 ? ['REQ-1', 'CLAR-1'] : [`REQ-${i + 1}`],
+      reqIds: i === 0 ? ['REQ-1', marathonRequirement] : [`REQ-${i + 1}`],
       dependsOn: i === 0 ? [] : [`u-${i}`],
       allowedWriteGlobs: [`src/mod-${i + 1}.mjs`],
     }));
@@ -551,7 +580,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
         oracles: [
           {
             oracleId: 'orc-marathon',
-            reqIds: ['CLAR-1', ...allReqs.map((r) => r.reqId)],
+            reqIds: [marathonRequirement, ...allReqs.map((r) => r.reqId)],
             kind: 'unit',
             argv: ['node', '--test', 'tests/marathon.test.mjs'],
             lockedTestPaths: ['tests/marathon.test.mjs'],
@@ -706,6 +735,8 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     const postAmendReqs = store.runInShortTx((tx) => tx.listRequirements(runId));
     expect(postAmendReqs.find((r) => r.reqId === 'REQ-10')?.status).toBe('superseded');
     expect(postAmendReqs.find((r) => r.reqId === 'AMD-1')?.status).toBe('active');
+
+    await closeRevisedPreflight(host, execCtx, 'wf-marathon-revision-2');
 
     // Re-lock Slice 2 with replacement unit u-10-amd and oracle orc-amd-1 covering AMD-1
     const relockS2Res = await host.callBerryTool(
@@ -939,6 +970,10 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     expect(leasedA.ownerSessionId).toBe(sessionA);
     expect(leasedA.ownerPid).toBe(sessionAPid);
 
+    expect((await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture specifies the worker readiness contract'], blockingQuestions: [],
+    }, execA)).isError).toBe(false);
+
     const lockRes = await host.callBerryTool(
       'berry_plan',
       {
@@ -1116,21 +1151,23 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
               header: 'HMR Behavior',
               question: 'Return boolean true from hmrReady()?',
               multi_select: false,
-              options: [{ label: 'Yes (Recommended)', description: 'Return true' }],
+              recommendedOptionId: 'A',
+              options: [{ id: 'A', label: 'Return boolean true', description: 'Expose a ready boolean' }, { id: 'B', label: 'Return a status object', description: 'Expose details instead of a boolean' }],
             },
           ],
         }),
       };
     });
-    expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
-    await host.dispatchAskUserTool(
-      { isError: false, content: JSON.stringify({ status: 'answered', answers: [{ id: 'Q1', selected: ['Yes (Recommended)'] }] }) },
-      execCtx,
-    );
-    expect(
-      (await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'hmrReady returns boolean true' }] }, execCtx))
-        .isError,
-    ).toBe(false);
+    const preflight = await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
+    expect(preflight.isError, String(preflight.content)).toBe(false);
+    const { clarification: round } = parseToolBody(preflight) as { clarification: { roundId: string } };
+    await host.submitClarificationText(execCtx, 'berry reply ' + round.roundId + ' Q1=A');
+    const clar = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
+    expect(clar.isError, String(clar.content)).toBe(false);
+    const { clarification: closed } = parseToolBody(clar) as { clarification: { status: string; clarityReqIds: string[] } };
+    expect(closed.status).toBe('closed');
+    expect(closed.clarityReqIds).toHaveLength(1);
+    const [hmrRequirement] = closed.clarityReqIds;
 
     expect(
       (
@@ -1146,7 +1183,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
                 seq: 1,
                 wave: 1,
                 title: 'Implement hmrReady',
-                reqIds: ['REQ-1', 'CLAR-1'],
+                reqIds: ['REQ-1', hmrRequirement],
                 dependsOn: [],
                 allowedWriteGlobs: ['src/hmr.mjs'],
               },
@@ -1154,7 +1191,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
             oracles: [
               {
                 oracleId: 'orc-hmr',
-                reqIds: ['REQ-1', 'CLAR-1'],
+                reqIds: ['REQ-1', hmrRequirement],
                 kind: 'unit',
                 argv: ['node', '--test', 'tests/hmr.test.mjs'],
                 lockedTestPaths: ['tests/hmr.test.mjs'],
@@ -1166,7 +1203,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
       ).isError,
     ).toBe(false);
 
-    // 2) Issue /berry amend token & populate reuseCatalogs, clarificationAnswers, childPolicies, AbortController
+    // 2) Issue /berry amend token & populate reuseCatalogs, childPolicies, AbortController
     const amendCmdReply = await host.runCommand('berry', 'amend Add AMD-1 hot-reload resilience requirement', execCtx);
     expect(amendCmdReply).toContain("berry_plan(action='amend')");
     const issuedAmendToken = stateBefore.pendingHumanAmendTokens.get(runId);
@@ -1178,8 +1215,8 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     const abortCtrl = new AbortController();
     bucketBefore.abortControllers.set('hmr-active-wf', abortCtrl);
 
-    const clarSnapshot = stateBefore.clarificationAnswers.get(runId);
-    expect(clarSnapshot).toEqual([{ questionId: 'Q1', answer: 'Yes (Recommended)' }]);
+    const clarSnapshot = storeBefore.getClarificationCheckpoint(runId, 1);
+    expect(JSON.parse(clarSnapshot!.payloadJson)).toMatchObject({ snapshot: { status: 'closed', revision: 1 } });
 
     // 3) Emit internal/plugin { uid: 42, reason: 'replacement' }, dispose old effects, and re-invoke apply(ctx, { dshHome })
     host.emit('internal/plugin', { uid: 42, reason: 'replacement' });
@@ -1197,7 +1234,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     expect(stateAfter.sessionToRun.get(sessionId)?.runId).toBe(runId);
     expect(stateAfter.pendingHumanAmendTokens.get(runId)).toEqual(issuedAmendToken);
     expect(stateAfter.reuseCatalogs.get(runId)).toBe(catalogSnapshot);
-    expect(stateAfter.clarificationAnswers.get(runId)).toEqual(clarSnapshot);
+    expect(stateAfter.stores.get(repoRoot)!.getClarificationCheckpoint(runId, 1)).toEqual(clarSnapshot);
     expect(stateAfter.childPolicies.get('child-auditor-hmr')).toBe('readonly');
     expect(abortCtrl.signal.aborted).toBe(false);
     expect(bucketAfter.abortControllers.get('hmr-active-wf')).toBe(abortCtrl);
@@ -1230,6 +1267,8 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     expect(replayAmend.isError).toBe(true);
     expect(parseToolBody(replayAmend)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
 
+    await closeRevisedPreflight(host, execCtx, 'wf-hmr-revision-2');
+
     // Re-lock, complete unit, pass P1-P4 final_100pct, and close run cleanly
     expect(
       (
@@ -1244,7 +1283,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
                 seq: 2,
                 wave: 1,
                 title: 'Implement hmrReady with AMD-1',
-                reqIds: ['REQ-1', 'CLAR-1', 'AMD-1'],
+                reqIds: ['REQ-1', hmrRequirement, 'AMD-1'],
                 dependsOn: [],
                 allowedWriteGlobs: ['src/hmr.mjs'],
               },
@@ -1252,7 +1291,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
             oracles: [
               {
                 oracleId: 'orc-hmr-v2',
-                reqIds: ['REQ-1', 'CLAR-1', 'AMD-1'],
+                reqIds: ['REQ-1', hmrRequirement, 'AMD-1'],
                 kind: 'unit',
                 argv: ['node', '--test', 'tests/hmr.test.mjs'],
                 lockedTestPaths: ['tests/hmr.test.mjs'],
@@ -1282,7 +1321,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
           requirementAudit: [
-            { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/hmr.mjs:1', evidenceSymbol: 'hmrReady', gap: '' },
+            { reqId: hmrRequirement, status: 'VERIFIED_100', evidenceRef: 'src/hmr.mjs:1', evidenceSymbol: 'hmrReady', gap: '' },
             { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/hmr.mjs:1', evidenceSymbol: 'hmrReady', gap: '' },
             { reqId: 'AMD-1', status: 'VERIFIED_100', evidenceRef: 'src/hmr.mjs:2', evidenceSymbol: 'hmrReady', gap: '' },
           ],
@@ -1388,7 +1427,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
       };
     });
     expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
-    expect((await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).isError).toBe(false);
+    expect((await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx)).isError).toBe(false);
 
     expect(
       (

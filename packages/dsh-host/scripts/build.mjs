@@ -173,6 +173,8 @@ try {
     format: 'esm',
     platform: 'node',
     target: 'node22',
+    // Shrink generated expressions without collapsing source lines or renaming symbols.
+    minifySyntax: true,
     sourcemap: true,
     external: ['node:*', '@deepseek-ai/*'],
   });

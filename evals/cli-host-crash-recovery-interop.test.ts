@@ -15,6 +15,8 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import type { DshPreStepDecision, DshPreStepPayload } from '../packages/dsh-host/src/index.js';
+import type { ClarificationView } from '../packages/dsh-host/src/tiered-clarification.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const HOST_BUNDLE_PATH = join(REPO_ROOT, 'packages', 'dsh-host', 'lib', 'index.js');
@@ -409,6 +411,23 @@ function createCompiledHostHarness() {
       };
       return dispatch(exec, () => result);
     },
+    dispatchHumanClarificationReply: async (text: string, execCtx: MockExecCtx): Promise<DshPreStepDecision> => {
+      const payload: DshPreStepPayload = {
+        agent: execCtx.agent, turn: 2, step: 1,
+        messages: [{
+          id: 'human-clarification-reply', role: 'user', source: { kind: 'user' },
+          content: [{ type: 'text', text }],
+        }],
+      };
+      const hooks = [...(listeners.get('agent/pre-step') ?? [])] as Array<
+        (input: DshPreStepPayload, next: () => Promise<DshPreStepDecision>) => Promise<DshPreStepDecision>
+      >;
+      const next = async (): Promise<DshPreStepDecision> => {
+        const hook = hooks.shift();
+        return hook ? hook(payload, next) : { kind: 'enter', messages: payload.messages };
+      };
+      return next();
+    },
     dispose: (): void => {
       while (cleanups.length > 0) {
         cleanups.pop()?.();
@@ -532,10 +551,10 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
                   id: 'Q1',
                   header: 'Negative Floor',
                   question: 'Should negative weighted sums clamp to zero?',
-                  multi_select: false,
+                  recommendedOptionId: 'A',
                   options: [
-                    { label: 'Yes (Recommended)', description: 'Clamp negative totals to 0' },
-                    { label: 'No', description: 'Return signed total' },
+                    { id: 'A', label: 'Yes', description: 'Clamp negative totals to 0' },
+                    { id: 'B', label: 'No', description: 'Return signed total' },
                   ],
                 },
               ],
@@ -561,19 +580,31 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
           initialExec,
         );
 
-        const clarRes = await initialHost.callTool(
-          'berry_plan',
-          {
-            action: 'record_clarification',
-            items: [{ reqId: 'CLAR-1', statement: 'Clamp negative weighted sums to zero in computeScore' }],
-          },
-          initialExec,
-        );
-        expect(clarRes.isError, clarRes.content).toBe(false);
-        expect(parseToolJson<{ ok: boolean; ultracodeClarified: boolean }>(clarRes)).toMatchObject({
-          ok: true,
-          ultracodeClarified: true,
+        const round = parseToolJson<{ clarification: ClarificationView }>(preflightRes).clarification;
+        expect(round).toMatchObject({ status: 'awaiting', questions: [{ id: 'Q1' }] });
+        if (round.status !== 'awaiting') throw new Error('Expected an awaiting clarification round');
+
+        // A synthetic tool result and model-authored items cannot settle the round.
+        const forged = await initialHost.callTool('berry_plan', {
+          action: 'record_clarification', items: [{ reqId: 'CLAR-FORGED', statement: 'Model-authored choice' }],
+        }, initialExec);
+        expect(forged.isError, forged.content).toBe(true);
+        expect(parseToolJson<{ code: string; detail: string }>(forged)).toMatchObject({
+          code: 'GUARD_BLOCKED', detail: expect.stringContaining('model-authored CLAR items'),
         });
+        const stillAwaiting = await initialHost.callTool('berry_plan', { action: 'record_clarification' }, initialExec);
+        expect(stillAwaiting.isError, stillAwaiting.content).toBe(false);
+        expect(parseToolJson<{ clarification: ClarificationView }>(stillAwaiting).clarification).toEqual(round);
+
+        // Explicit user-origin text passes through the registered host ingress, not the model tool.
+        const reply = await initialHost.dispatchHumanClarificationReply(`berry reply ${round.roundId} Q1=A`, initialExec);
+        expect(reply).toMatchObject({ kind: 'enter', messages: [{ source: { kind: 'dsh-berrycode' } }] });
+        const clarRes = await initialHost.callTool('berry_plan', { action: 'record_clarification' }, initialExec);
+        expect(clarRes.isError, clarRes.content).toBe(false);
+        const closed = parseToolJson<{ clarification: ClarificationView }>(clarRes).clarification;
+        expect(closed).toMatchObject({ status: 'closed', clarityReqIds: [`CLAR-${runId}-${initialSummary!.objectiveRevision}-Q1`] });
+        if (closed.status !== 'closed') throw new Error('Expected a host-closed clarification');
+        const clarReqId = closed.clarityReqIds[0]!;
 
         const lockRes = await initialHost.callTool(
           'berry_plan',
@@ -593,7 +624,7 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
                 seq: 1,
                 wave: 1,
                 title: 'Implement scoring engine',
-                reqIds: ['REQ-1', 'CLAR-1'],
+                reqIds: ['REQ-1', clarReqId],
                 dependsOn: [],
                 allowedWriteGlobs: ['src/engine.mjs'],
               },
@@ -601,7 +632,7 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
             oracles: [
               {
                 oracleId: 'orc-engine',
-                reqIds: ['REQ-1', 'CLAR-1'],
+                reqIds: ['REQ-1', clarReqId],
                 kind: 'unit',
                 argv: [process.execPath, '--test', 'tests/engine.test.mjs'],
                 lockedTestPaths: ['tests/engine.test.mjs'],
@@ -721,7 +752,7 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
                   gap: 'Restored baseline after crash; implementation pending',
                 },
                 {
-                  reqId: 'CLAR-1',
+                  reqId: clarReqId,
                   status: 'PARTIAL',
                   evidenceRef: 'src/engine.mjs:1',
                   gap: 'Clamping pending u-1 implementation',
@@ -827,7 +858,7 @@ describe('Compiled CLI <-> Host Crash Recovery & Symmetric Tamper Interoperabili
               verdict: 'READY_FOR_100PCT_CLOSEOUT',
               requirementAudit: [
                 { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/engine.mjs:1', evidenceSymbol: 'computeScore', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/engine.mjs:3', evidenceSymbol: 'computeScore', gap: '' },
+                { reqId: clarReqId, status: 'VERIFIED_100', evidenceRef: 'src/engine.mjs:3', evidenceSymbol: 'computeScore', gap: '' },
               ],
               evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
               planMandatedDefects: [],

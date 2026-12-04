@@ -669,6 +669,9 @@ describe('Suite 2: Symlink argv Bait-and-Switch Canonicalization E2E (Compiled p
     const { harness, state } = await bootCompiledHost(dshHome, 'argv-canon');
     const execCtx = makeExecCtx('sess-w70-argv-canon', repoRoot);
     await harness.runCommand('berry', 'Fix compute without symlink argv bait-and-switch', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Fix compute without symlink argv bait-and-switch'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
@@ -878,6 +881,9 @@ describe('Suite 3: Non-Behavioral Oracle Directory Lock & Win32 Backslash Canoni
     const { harness, state } = await bootCompiledHost(dshHome, 'static-dir-lock');
     const execCtx = makeExecCtx('sess-w70-static-dir', repoRoot);
     await harness.runCommand('berry', 'Verify unproven static oracle directory lock remains active under owning unit', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture defines the exact expected guard contract'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;

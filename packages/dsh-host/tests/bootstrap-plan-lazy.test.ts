@@ -25,12 +25,13 @@ describe('V2-R03 bootstrapPlan dynamic evaluation', () => {
     const plan = registered.find((d) => d.name === 'berry_plan')!;
     const actionEnum = () => (plan.parameters as { properties: { action: { enum: readonly string[] } } }).properties.action.enum;
     expect(actionEnum()).not.toContain('start');
-    expect(plan.description).not.toContain('action="start"');
+    expect(plan.description).not.toMatch(/\bstart\b.*no run is active/i);
     bootstrap = true; // hasWebApp probe resolved late: no slash-command channel
     expect(actionEnum()).toContain('start');
-    expect(plan.description).toContain('action="start"');
+    expect(plan.description).toMatch(/\bstart\b.*no run is active/i);
     bootstrap = false;
     expect(actionEnum()).not.toContain('start');
+    expect(plan.description).not.toMatch(/\bstart\b.*no run is active/i);
     dispose();
   });
 });

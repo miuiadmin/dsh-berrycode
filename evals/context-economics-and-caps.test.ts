@@ -676,8 +676,14 @@ describe('Suite 2: KV-Cache Prefix Stability Invariant', () => {
     if (tier === 3) {
       const preRes = await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
       expect(preRes.isError).toBe(false);
-      const clarRes = await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx);
+      const clarRes = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
       expect(clarRes.isError).toBe(false);
+    } else {
+      const preRes = await host.callBerryTool('berry_plan', {
+        action: 'preflight', evidence: ['The fixture defines double(value) and its expected result'], blockingQuestions: [],
+      }, execCtx);
+      expect(preRes.isError, String(preRes.content)).toBe(false);
+      expect(parseJsonObject(preRes.content)).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     }
 
     // 2. SCOPING -> EXECUTING

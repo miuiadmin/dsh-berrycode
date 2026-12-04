@@ -9,6 +9,7 @@ import type { DshToolExecution, DshToolResult } from '../src/dsh-types.js';
 import { BerrycodeRuntimeState, BerrycodeServiceImpl } from '../src/service.js';
 import { createBerryToolDefinitions, type ToolHostHooks } from '../src/tools.js';
 import { checkHostRedReceiptRequirement } from '../src/v2-tool-gates.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 const cleanupPaths: string[] = [];
 const cleanupStates: BerrycodeRuntimeState[] = [];
@@ -58,6 +59,7 @@ function setupHarness(opts: { tier: 2 | 3; workspaceRoot: string; baseCommitSha:
     runId, workspaceRoot: opts.workspaceRoot, ownerSessionId: sessionId, ownerPid: process.pid, leaseMs: 60_000,
     tier: opts.tier, state: 'SCOPING', originalObjective: 'Red receipt gaps', baseCommitSha: opts.baseCommitSha,
   });
+  seedClosedClarification(store, runId);
   const defs = createBerryToolDefinitions(service, state, { runAnalyzers: false, ...opts.hooks });
   const byName = new Map(defs.map((d) => [d.name, d]));
   const call = async (tool: 'berry_plan' | 'berry_step', args: Record<string, unknown>) =>

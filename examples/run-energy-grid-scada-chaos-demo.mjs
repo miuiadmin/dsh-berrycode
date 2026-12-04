@@ -13,6 +13,7 @@
  * Run with: node examples/run-energy-grid-scada-chaos-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1175,10 +1176,7 @@ async function main() {
       };
     });
 
-    const preflightRes = parseJson(await host.callBerryTool('berry_plan', { action: 'preflight' }, agent));
-    assert.equal(preflightRes.ok, true, `preflight failed: ${JSON.stringify(preflightRes)}`);
-    const clarifyRes = parseJson(await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, agent));
-    assert.equal(clarifyRes.ok, true, `record_clarification failed: ${JSON.stringify(clarifyRes)}`);
+    await reviewT3Fixture(host, agent);
 
     const lockRes = parseJson(
       await host.callBerryTool(

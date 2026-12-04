@@ -5,6 +5,7 @@
  * Run with: node examples/run-polyglot-monorepo-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -738,6 +739,7 @@ try {
   assert.ok(activeRun && activeRun.tier === 2);
   const runId = activeRun.runId;
 
+  await reviewT2Fixture(host, execCtx, 'services/api-js/tests/handler.test.mjs');
   const lockRes = parseJson(
     await host.callTool(
       'berry_plan',

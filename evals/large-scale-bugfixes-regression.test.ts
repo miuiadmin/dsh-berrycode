@@ -29,6 +29,7 @@ import {
   type DshContext,
   type DshSessionEvent,
 } from '../packages/dsh-host/src/index.js';
+import { seedClosedClarification } from '../packages/dsh-host/tests/clarification-fixture.js';
 import { createMutatorVerifier } from '../extensions/dsh-berrycode-mutator/src/index.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -132,6 +133,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
     const call = async (toolName: string, args: Record<string, unknown>) =>
       tools.find((t) => t.name === toolName)!.execute(args, { token: 't', name: toolName, arguments: args, sessionId, cwd: repo });
 
+    expect((await call('berry_plan', { action: 'preflight', evidence: ['Fixture specifies the money and notification contracts'], blockingQuestions: [] })).isError).toBe(false);
     expect((await call('berry_plan', {
       action: 'lock_plan',
       reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Money helper' }],
@@ -271,6 +273,7 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
     const call = async (toolName: string, args: Record<string, unknown>) =>
       tools.find((t) => t.name === toolName)!.execute(args, { token: 't', name: toolName, arguments: args, sessionId, cwd: repo });
 
+    expect((await call('berry_plan', { action: 'preflight', evidence: ['Fixture specifies the money and notification contracts'], blockingQuestions: [] })).isError).toBe(false);
     expect((await call('berry_plan', {
       action: 'lock_plan',
       reqs: [
@@ -534,8 +537,10 @@ describe('Large-Scale 9-Bug Regression Suite', () => {
     const store = SqliteStateStore.open({ gitCommonDir: join(repo, '.git'), dshHome, workspaceRoot: repo });
     openStores.push(store);
     const runId = 'run-resume-cat';
-    store.createRun({ runId, workspaceRoot: repo, ownerSessionId: 's-old', ownerPid: 999999, leaseMs: 60_000, tier: 3, state: 'EXECUTING', originalObjective: 'E-commerce marathon', currentObjective: 'E-commerce marathon', baseCommitSha: git(repo, ['rev-parse', 'HEAD']) });
-    store.updateRunFields(runId, { ultracodeClarified: true });
+    store.createRun({ runId, workspaceRoot: repo, ownerSessionId: 's-old', ownerPid: 999999, leaseMs: 60_000, tier: 3, state: 'SCOPING', originalObjective: 'E-commerce marathon', currentObjective: 'E-commerce marathon', baseCommitSha: git(repo, ['rev-parse', 'HEAD']) });
+    seedClosedClarification(store, runId);
+    expect(store.getClarificationCheckpoint(runId, 1)).not.toBeNull();
+    store.runInShortTx((tx) => tx.updateRunState(runId, 'EXECUTING', null));
     store.upsertRequirements(runId, [{ reqId: 'REQ-1', kind: 'REQ', status: 'active', statement: 'Keep catalog', revisionIntroduced: 1 }]);
     store.upsertUnits(runId, [{ unitId: 'U-1', parentId: null, kind: 'task', seq: 1, wave: 1, isSketch: false, title: 'Unit 1', scopeSummary: 'src', reqIds: ['REQ-1'], dependsOn: [], allowedWriteGlobs: ['src/**'], revisionBound: 1, retryRung: 0, status: 'in_progress', commitSha: null }]);
     store.updateRunFields(runId, { activeUnitId: 'U-1' });

@@ -4,6 +4,7 @@
  * Run with: node examples/run-monorepo-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -363,6 +364,7 @@ try {
   const runId = store.getActiveRun(repoRoot).runId;
   assert.equal(store.dbPath.startsWith(repoRoot), false);
 
+  await reviewT2Fixture(host, execCtx, 'packages/shared/tests/money.test.mjs');
   const locked = parseJson(
     await host.callTool(
       'berry_plan',

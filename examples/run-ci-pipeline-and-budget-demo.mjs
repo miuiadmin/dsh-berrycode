@@ -5,6 +5,7 @@
  * Run with: node examples/run-ci-pipeline-and-budget-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewAmendedT3Fixture, fixtureDecision, reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -465,8 +466,7 @@ try {
       }),
     };
   });
-  assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
-  assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).ok, true);
+  await reviewT3Fixture(host, execCtx);
 
   const s1Lock = parseJson(
     await host.callTool(
@@ -753,22 +753,11 @@ try {
           { id: 'REQ-CB-1', kind: 'REQ', statement: 'Compute deterministic exponential backoff in src/backoff.mjs', source: 'objective' },
           { id: 'REQ-CB-2', kind: 'REQ', statement: 'Legacy jitter window helper in src/backoff.mjs', source: 'objective' },
         ],
-        autoResolvedDecisions: [{ topic: 'Determinism', decision: 'Zero Math.random in backoff calculation', evidence: 'src/backoff.mjs:1' }],
-        blockingQuestions: [],
+        blockingQuestions: [fixtureDecision('Q-CB-1', 'Retry determinism', 'Should exponential backoff remain deterministic?', 'Keep backoff deterministic without randomness', 'Add randomness to the backoff schedule')],
       }),
     };
   });
-  assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
-  assert.equal(
-    parseJson(
-      await host.callTool(
-        'berry_plan',
-        { action: 'record_clarification', items: [{ reqId: 'CLAR-CB-1', statement: 'Keep backoff deterministic without randomness' }] },
-        execCtx,
-      ),
-    ).ok,
-    true,
-  );
+  const { clarificationReqId } = await reviewT3Fixture(host, execCtx, { 'Q-CB-1': 'accept' });
 
   const s3Lock1 = parseJson(
     await host.callTool(
@@ -786,7 +775,7 @@ try {
             seq: 1,
             isSketch: false,
             title: 'Backoff baseline slice',
-            reqIds: ['REQ-CB-1', 'REQ-CB-2', 'CLAR-CB-1'],
+            reqIds: ['REQ-CB-1', 'REQ-CB-2', clarificationReqId],
           },
           {
             unitId: 'u-cb-1',
@@ -795,14 +784,14 @@ try {
             seq: 1,
             wave: 1,
             title: 'Verify baseline exponential backoff',
-            reqIds: ['REQ-CB-1', 'REQ-CB-2', 'CLAR-CB-1'],
+            reqIds: ['REQ-CB-1', 'REQ-CB-2', clarificationReqId],
             allowedWriteGlobs: ['src/backoff.mjs'],
           },
         ],
         oracles: [
           {
             oracleId: 'orc-cb-1',
-            reqIds: ['REQ-CB-1', 'CLAR-CB-1'],
+            reqIds: ['REQ-CB-1', clarificationReqId],
             kind: 'unit',
             argv: [process.execPath, '--test', 'tests/backoff.test.mjs'],
             lockedTestPaths: ['tests/backoff.test.mjs'],
@@ -845,7 +834,7 @@ try {
           requirementAudit: [
             { reqId: 'REQ-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:1', evidenceSymbol: 'computeBackoffMs', gap: '' },
             { reqId: 'REQ-CB-2', status: 'PARTIAL', evidenceRef: 'src/backoff.mjs:5', gap: 'Legacy jitter conflicts with deterministic cap requirement' },
-            { reqId: 'CLAR-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', evidenceSymbol: 'computeBackoffMs', gap: '' },
+            { reqId: clarificationReqId, status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', evidenceSymbol: 'computeBackoffMs', gap: '' },
           ],
           evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
           architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
@@ -910,7 +899,7 @@ try {
         requirementAudit: [
           { reqId: 'REQ-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:1', evidenceSymbol: 'computeBackoffMs', gap: '' },
           { reqId: 'AMD-CB-2', status: 'MISSING', evidenceRef: '', gap: 'AMD-CB-2 capped backoff not yet planned/implemented' },
-          { reqId: 'CLAR-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', evidenceSymbol: 'computeBackoffMs', gap: '' },
+          { reqId: clarificationReqId, status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', evidenceSymbol: 'computeBackoffMs', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
         architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },
@@ -958,6 +947,11 @@ try {
   );
 
   // Lock rev-2 plan -> implement AMD-CB-2 -> verify -> P1-P4 final_100pct -> close (IDLE / completed)
+  await reviewAmendedT3Fixture(host, execCtx, {
+    id: 'wf-s3-revised-preflight',
+    summary: 'Capped backoff remains deterministic under the existing backoff oracle.',
+    evidence: 'tests/backoff.test.mjs',
+  });
   const s3Lock2 = parseJson(
     await host.callTool(
       'berry_plan',
@@ -971,7 +965,7 @@ try {
             seq: 2,
             wave: 1,
             title: 'Implement deterministic capped backoff (AMD-CB-2)',
-            reqIds: ['REQ-CB-1', 'AMD-CB-2', 'CLAR-CB-1'],
+            reqIds: ['REQ-CB-1', 'AMD-CB-2', clarificationReqId],
             allowedWriteGlobs: ['src/backoff.mjs'],
           },
         ],
@@ -1026,7 +1020,7 @@ try {
         requirementAudit: [
           { reqId: 'REQ-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:1', evidenceSymbol: 'computeBackoffMs', gap: '' },
           { reqId: 'AMD-CB-2', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:5', evidenceSymbol: 'computeCappedBackoffMs', gap: '' },
-          { reqId: 'CLAR-CB-1', status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', evidenceSymbol: 'computeBackoffMs', gap: '' },
+          { reqId: clarificationReqId, status: 'VERIFIED_100', evidenceRef: 'src/backoff.mjs:2', evidenceSymbol: 'computeBackoffMs', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, antiSlopClean: true, blockingFindings: [] },
         architectureHealth: { status: 'CLEAN', entropyRisks: [], duplicatePrimitives: [] },

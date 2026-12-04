@@ -195,15 +195,11 @@ export class SqliteStateStore implements StateStorePort {
   }
 
   static open(options: SqliteStateStoreOptions): SqliteStateStore {
-    let dbPath = options.dbPath;
-    let dir: string | null = null;
-    if (!dbPath) {
-      if (!options.gitCommonDir) throw new Error('SqliteStateStore.open requires dbPath or gitCommonDir');
-      ({ dbPath, dir } = resolveExternalDbPath(options.gitCommonDir, options.dshHome));
-    } else if (dbPath !== ':memory:') {
-      dir = dirname(dbPath);
-    }
-    const file = dbPath;
+    const { dbPath, gitCommonDir, dshHome } = options;
+    if (!dbPath && !gitCommonDir) throw new Error('SqliteStateStore.open requires dbPath or gitCommonDir');
+    const { dbPath: file, dir } = dbPath
+      ? { dbPath, dir: dbPath === ':memory:' ? null : dirname(dbPath) }
+      : resolveExternalDbPath(gitCommonDir!, dshHome);
     const pidAlive = options.isPidAlive ?? isPidAlive;
     const guarded: GuardedClock | null = options.now ? null : createGuardedClock();
     const clock = options.now ?? guarded!.now;
@@ -226,30 +222,23 @@ export class SqliteStateStore implements StateStorePort {
         throw err;
       }
     };
-    if (options.readOnly) {
-      const db = new DatabaseSync(file, { readOnly: true });
-      return launch(db, true, () => {
-        db.exec('PRAGMA busy_timeout = 5000;');
-        assertSchemaCurrent(db);
-        db.exec('BEGIN;');
-      });
-    }
-    if (dir !== null) {
+    const readOnly = options.readOnly === true;
+    if (!readOnly && dir !== null) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       chmodSync(dir, 0o700);
     }
-    const db = new DatabaseSync(file);
-    if (options.migrate === false) {
-      return launch(db, false, () => {
+    const db = new DatabaseSync(file, { readOnly });
+    return launch(db, readOnly, () => {
+      if (readOnly || options.migrate === false) {
         db.exec('PRAGMA busy_timeout = 5000;');
         assertSchemaCurrent(db);
-      });
-    }
-    return launch(db, false, () => {
-      runSqliteMigrations(db, { dbPath: file });
-      if (dir !== null) {
-        chmodSync(dir, 0o700);
-        chmodSync(file, 0o600);
+        if (readOnly) db.exec('BEGIN;');
+      } else {
+        runSqliteMigrations(db, { dbPath: file });
+        if (dir !== null) {
+          chmodSync(dir, 0o700);
+          chmodSync(file, 0o600);
+        }
       }
     });
   }
@@ -275,9 +264,7 @@ export class SqliteStateStore implements StateStorePort {
 
   #trackWs(ws: string): void {
     if (!ws) return;
-    for (const k of wsMatch(ws)) {
-      if (!this.#workspaces.has(k)) this.#workspaces.add(k);
-    }
+    for (const k of wsMatch(ws)) this.#workspaces.add(k);
   }
 
   #markOwner(runId: string, sessionId: string, ownerPid = process.pid, leaseExpiresAt = this.#now() + 1_800_000): void {
@@ -719,21 +706,7 @@ export class SqliteStateStore implements StateStorePort {
 
   runInShortTx<T>(fn: (tx: StateTx) => T): T {
     if (this.#inTx) throw new Error('Nested runInShortTx is not permitted');
-    if (this.#readOnly) {
-      this.verifyBeforeWrite();
-      this.#inTx = true;
-      try {
-        const res = fn(this.#createTx());
-        if (isThenable(res)) {
-          Promise.resolve(res).then(undefined, () => undefined);
-          throw new Error('runInShortTx callback must be synchronous; Promises/thenables are forbidden');
-        }
-        return res;
-      } finally {
-        this.#inTx = false;
-      }
-    }
-    this.#db.exec('BEGIN IMMEDIATE;');
+    if (!this.#readOnly) this.#db.exec('BEGIN IMMEDIATE;');
     this.#inTx = true;
     try {
       const pre = this.#evalSentinel();
@@ -743,6 +716,7 @@ export class SqliteStateStore implements StateStorePort {
         Promise.resolve(result).then(undefined, () => undefined);
         throw new Error('runInShortTx callback must be synchronous; Promises/thenables are forbidden');
       }
+      if (this.#readOnly) return result;
       const nextSentinel = this.#captureSentinel();
       if (nextSentinel.ino !== pre.cur.ino || nextSentinel.dataVersion !== pre.cur.dataVersion) {
         throw new ControlPlaneTamperedError('Control-plane changed during transaction');
@@ -753,10 +727,12 @@ export class SqliteStateStore implements StateStorePort {
       this.#writeAnchor();
       return result;
     } catch (err) {
-      try {
-        this.#db.exec('ROLLBACK;');
-      } catch {
-        // already rolled back
+      if (!this.#readOnly) {
+        try {
+          this.#db.exec('ROLLBACK;');
+        } catch {
+          // already rolled back
+        }
       }
       throw err;
     } finally {
@@ -1039,6 +1015,44 @@ export class SqliteStateStore implements StateStorePort {
     return this.#claimLease(runId, sessionId, pid, leaseMs, false, true, pidAlive);
   }
 
+  /** Read only this revision's latest reserved assessment, ignoring other assessment events. */
+  getClarificationCheckpoint(runId: string, objectiveRevision: number): { seq: number; payloadJson: string } | null {
+    if (!this.#inTx) this.verifyBeforeWrite();
+    return (this.#db.prepare(`
+      SELECT seq, json_extract(payload_json, '$.payloadJson') AS payloadJson FROM events
+      WHERE run_id=? AND kind='assessment' AND CASE WHEN json_valid(payload_json) THEN
+        json_extract(payload_json, '$.phase')='tiered_clarification' AND json_extract(payload_json, '$.objectiveRevision')=?
+        AND json_type(payload_json, '$.payloadJson')='text' END
+      ORDER BY seq DESC LIMIT 1
+    `).get(runId, objectiveRevision) as { seq: number; payloadJson: string } | undefined) ?? null;
+  }
+
+  /** A stale checkpoint is a no-op; lease, integrity and input failures throw. An empty finalRequirements still closes. */
+  commitClarificationCheckpoint(input: {
+    runId: string;
+    objectiveRevision: number;
+    expectedSeq: number | null;
+    payloadJson: string;
+    finalRequirements?: readonly UpsertRequirementInput[];
+  }): boolean {
+    const { runId, objectiveRevision, expectedSeq, payloadJson, finalRequirements } = input;
+    return this.runInShortTx((tx) => {
+      const run = tx.getRun(runId);
+      if (!run || run.state !== 'SCOPING' || run.objectiveRevision !== objectiveRevision) return false;
+      if ((this.getClarificationCheckpoint(runId, objectiveRevision)?.seq ?? null) !== expectedSeq) return false;
+      JSON.parse(payloadJson);
+      tx.appendEvent(runId, 'assessment', JSON.stringify({ phase: 'tiered_clarification', objectiveRevision, payloadJson }));
+      if (finalRequirements) {
+        if (finalRequirements.some((req) => req.kind !== 'CLAR' || req.revisionIntroduced !== objectiveRevision)) {
+          throw new Error('Clarification requirements must be CLARs introduced in the current objective revision');
+        }
+        this.#upsertRequirementsInTx(runId, finalRequirements);
+        if (run.tier === 3) this.updateRunFields(runId, { ultracodeClarified: true });
+      }
+      return true;
+    });
+  }
+
   reconcileAmendment(input: AmendmentReconcileInput): AmendmentReconcileResult {
     return this.runInShortTx((tx) => {
       this.#touchLease(input.runId);
@@ -1180,30 +1194,27 @@ export class SqliteStateStore implements StateStorePort {
   upsertRequirements(runId: string, reqs: readonly UpsertRequirementInput[]): void {
     this.runInShortTx(() => {
       this.#touchLease(runId);
-      const now = this.#now();
-      const sql = buildUpsertSql(
-        'requirements',
-        'req_id',
-        REQ_COLS,
-        ['run_id', 'created_at'],
-        'requirements.run_id=excluded.run_id',
-      );
-      const s = this.#db.prepare(sql);
-      for (const r of reqs) {
-        const res = s.run(
-          r.reqId,
-          runId,
-          r.kind,
-          r.statement,
-          r.revisionIntroduced,
-          JSON.stringify(r.forbiddenGlobs ?? []),
-          r.status,
-          r.supersededBy ?? null,
-          now,
-        );
-        if (Number(res.changes) === 0) throw new Error(`Requirement ${r.reqId} belongs to another run`);
-      }
+      this.#upsertRequirementsInTx(runId, reqs);
     });
+  }
+
+  #upsertRequirementsInTx(runId: string, reqs: readonly UpsertRequirementInput[]): void {
+    const now = this.#now();
+    const s = this.#db.prepare(buildUpsertSql('requirements', 'req_id', REQ_COLS, ['run_id', 'created_at'], 'requirements.run_id=excluded.run_id'));
+    for (const r of reqs) {
+      const res = s.run(
+        r.reqId,
+        runId,
+        r.kind,
+        r.statement,
+        r.revisionIntroduced,
+        JSON.stringify(r.forbiddenGlobs ?? []),
+        r.status,
+        r.supersededBy ?? null,
+        now,
+      );
+      if (Number(res.changes) === 0) throw new Error(`Requirement ${r.reqId} belongs to another run`);
+    }
   }
 
   upsertUnits(runId: string, units: readonly UpsertUnitInput[]): void {
@@ -1388,16 +1399,11 @@ export class SqliteStateStore implements StateStorePort {
       this.#touchLease(runId);
       const sets = entries.map(([k]) => `${toSnake(k)}=?`);
       const vals: SQLInputValue[] = entries.map(([, v]) => (typeof v === 'boolean' ? (v ? 1 : 0) : (v as SQLInputValue)));
-      sets.push('updated_at=?');
-      vals.push(this.#now(), runId);
-      const res = this.#db.prepare(`UPDATE runs SET ${sets.join(',')} WHERE run_id=?`).run(...vals);
+      const res = this.#db.prepare(`UPDATE runs SET ${sets.join(',')},updated_at=? WHERE run_id=?`).run(...vals, this.#now(), runId);
       if (Number(res.changes) === 0) throw new Error(`Run not found: ${runId}`);
     };
-    if (this.#inTx) {
-      if (this.#readOnly) throw new ReadOnlyStoreWriteError(`run field patch on ${runId}`);
-      apply();
-      return;
-    }
-    this.runInShortTx(apply);
+    if (!this.#inTx) return this.runInShortTx(apply);
+    if (this.#readOnly) throw new ReadOnlyStoreWriteError(`run field patch on ${runId}`);
+    apply();
   }
 }

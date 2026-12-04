@@ -4,6 +4,7 @@
  * Run with: node examples/run-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { fixtureDecision, reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -261,27 +262,13 @@ try {
           { id: 'REQ-2', kind: 'REQ', statement: 'Implement formatInvoice in src/invoice.mjs', source: 'objective' },
         ],
         autoResolvedDecisions: [{ topic: 'Runner', decision: 'node --test', evidence: 'tests/pricing.test.mjs:1' }],
-        blockingQuestions: [{
-          id: 'Q1', header: 'Rounding', question: 'Round totals to 2 decimal places?', multi_select: false,
-          options: [{ label: 'Yes (Recommended)', description: 'Standard 2-decimal currency rounding' }],
-        }],
+        blockingQuestions: [fixtureDecision('Q1', 'Rounding', 'Round totals to 2 decimal places?', 'Use standard 2-decimal currency rounding', 'Retain unrounded totals')],
       }),
     };
   });
-  const preflight = parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx));
-  assert.equal(preflight.ok, true);
-  console.log(`Preflight      : workflow=${preflight.workflowId}, blockingQuestions=${preflight.blockingQuestions.length}`);
-
-  await host.dispatchTool('ask_user_question', {}, execCtx, async () => ({
-    isError: false,
-    content: JSON.stringify({ status: 'answered', answers: [{ id: 'Q1', selected: ['Yes (Recommended)'] }] }),
-  }));
-  const clar = parseJson(await host.callTool('berry_plan', {
-    action: 'record_clarification',
-    items: [{ reqId: 'CLAR-1', statement: 'Round currency totals to 2 decimal places' }],
-  }, execCtx));
-  assert.equal(clar.ok, true);
-  console.log(`Clarification  : captured via ask_user_question -> CLAR-1 locked (ultracodeClarified=${clar.ultracodeClarified})`);
+  const { preflight, clarificationReqId } = await reviewT3Fixture(host, execCtx, { 'Q1': 'accept' });
+  console.log(`Preflight      : workflow=${preflight.workflowId}, blockingQuestions=${preflight.clarification.questions.length}`);
+  console.log(`Clarification  : captured via ask_user_question -> ${clarificationReqId} locked`);
 
   const locked = parseJson(await host.callTool('berry_plan', {
     action: 'lock_plan',
@@ -289,16 +276,16 @@ try {
       { reqId: 'REQ-1', kind: 'REQ', statement: 'Implement calculateSubtotal in src/pricing.mjs' },
     ],
     units: [
-      { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, title: 'Pricing slice', reqIds: ['REQ-1', 'CLAR-1'] },
-      { unitId: 'u-1', parentId: 'S-1', kind: 'task', seq: 1, wave: 1, title: 'Implement pricing subtotal', reqIds: ['REQ-1', 'CLAR-1'], allowedWriteGlobs: ['src/pricing.mjs'] },
+      { unitId: 'S-1', kind: 'slice', seq: 1, isSketch: false, title: 'Pricing slice', reqIds: ['REQ-1', clarificationReqId] },
+      { unitId: 'u-1', parentId: 'S-1', kind: 'task', seq: 1, wave: 1, title: 'Implement pricing subtotal', reqIds: ['REQ-1', clarificationReqId], allowedWriteGlobs: ['src/pricing.mjs'] },
       { unitId: 'S-2', kind: 'slice', seq: 2, isSketch: true, title: 'Invoice slice (sketch)', reqIds: [] },
     ],
     oracles: [
-      { oracleId: 'orc-pricing', reqIds: ['REQ-1', 'CLAR-1'], kind: 'unit', argv: ['node', '--test', 'tests/pricing.test.mjs'], lockedTestPaths: ['tests/pricing.test.mjs'], timeoutTier: 'fast_30s' },
+      { oracleId: 'orc-pricing', reqIds: ['REQ-1', clarificationReqId], kind: 'unit', argv: ['node', '--test', 'tests/pricing.test.mjs'], lockedTestPaths: ['tests/pricing.test.mjs'], timeoutTier: 'fast_30s' },
     ],
   }, execCtx));
   assert.equal(locked.ok, true);
-  console.log(`Plan locked    : state=${locked.state}, reqs=${locked.reqsUpserted}+CLAR-1, units=${locked.unitsUpserted}, oracles=${locked.oraclesUpserted}`);
+  console.log(`Plan locked    : state=${locked.state}, reqs=${locked.reqsUpserted}+${clarificationReqId}, units=${locked.unitsUpserted}, oracles=${locked.oraclesUpserted}`);
 
   // 3. Live firewall drift-correction
   stage(3, 'Live Firewall Drift-Correction');
@@ -382,7 +369,7 @@ try {
         verdict: 'REFINE_NEXT_SLICE',
         requirementAudit: [
           { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', evidenceSymbol: 'calculateSubtotal', gap: '' },
-          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'calculateSubtotal', gap: '' },
+          { reqId: clarificationReqId, status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'calculateSubtotal', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
         planMandatedDefects: [],
@@ -445,7 +432,7 @@ try {
         verdict: 'CONTINUE',
         requirementAudit: [
           { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', evidenceSymbol: 'calculateSubtotal', gap: '' },
-          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'calculateSubtotal', gap: '' },
+          { reqId: clarificationReqId, status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'calculateSubtotal', gap: '' },
           { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/invoice.mjs:3', evidenceSymbol: 'formatInvoice', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
@@ -472,7 +459,7 @@ try {
         verdict: 'READY_FOR_100PCT_CLOSEOUT',
         requirementAudit: [
           { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:1', evidenceSymbol: 'calculateSubtotal', gap: '' },
-          { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'calculateSubtotal', gap: '' },
+          { reqId: clarificationReqId, status: 'VERIFIED_100', evidenceRef: 'src/pricing.mjs:3', evidenceSymbol: 'calculateSubtotal', gap: '' },
           { reqId: 'REQ-2', status: 'VERIFIED_100', evidenceRef: 'src/invoice.mjs:3', evidenceSymbol: 'formatInvoice', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },

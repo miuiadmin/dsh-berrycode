@@ -103,7 +103,7 @@ interface CompiledHostStore {
   readonly runInShortTx: <T>(
     fn: (tx: {
       readonly getRun: (id: string) => CompiledHostRunRecord | null;
-      readonly listRequirements: (id: string) => readonly { readonly reqId: string; readonly kind: string; readonly status: string }[];
+      readonly listRequirements: (id: string) => readonly { readonly reqId: string; readonly kind: string; readonly status: string; readonly statement: string }[];
       readonly listUnits: (id: string) => readonly { readonly unitId: string; readonly status: string }[];
       readonly listOracles: (id: string) => readonly { readonly oracleId: string; readonly proofStatus: string }[];
       readonly appendEvent: (runId: string, kind: string, payloadJson: string, unitId?: string | null) => string;
@@ -436,6 +436,18 @@ function createCompiledHostHarness() {
       runGuardsOnly(makeExec(toolName, args, execCtx)),
     probePreExecute: (toolName: string, args: Record<string, unknown>, execCtx: MockExecCtx) =>
       runPreExecuteOnly(makeExec(toolName, args, execCtx)),
+    submitClarificationText: async (execCtx: MockExecCtx, text: string) => {
+      const messages = [{ id: 'human-clarification', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }];
+      const payload = { agent: execCtx.agent, turn: 2, step: 1, messages };
+      const handlers = [...(listeners.get('agent/pre-step') ?? [])];
+      const next = async (): Promise<unknown> => {
+        const handler = handlers.shift();
+        return handler ? handler(payload, next) : { kind: 'enter', messages };
+      };
+      const decision = await next() as { kind: string; messages: readonly { source: { kind: string } }[] };
+      expect(decision.kind).toBe('enter');
+      expect(decision.messages[0]?.source.kind).toBe('dsh-berrycode');
+    },
     dispose: (): void => {
       while (cleanups.length > 0) {
         cleanups.pop()?.();
@@ -461,7 +473,7 @@ afterEach(() => {
 
 describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-Process WAL Stress (Compiled Bundles)', () => {
   it(
-    '1. Headless T3 UltraCode without ask_user_question (record_clarification path) -> real node --test -> P1-P4 assess + close -> CLI export --json --curia + check-docs --strict (0 warnings)',
+    '1. Headless T3 UltraCode without ask_user_question (authenticated text, no automatic defaults) -> real node --test -> P1-P4 assess + close -> CLI export --json --curia + check-docs --strict (0 warnings)',
     async () => {
       expect(existsSync(HOST_BUNDLE_PATH), 'packages/dsh-host/lib/index.js must be compiled').toBe(true);
       expect(existsSync(CLI_BUNDLE_PATH), 'packages/cli/lib/bin.js must be compiled').toBe(true);
@@ -587,13 +599,23 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
                 blockingQuestions: [
                   {
                     id: 'Q1',
+                    header: 'Money representation',
                     question: 'How should monetary amounts be represented?',
-                    recommended: 'Strict non-negative integer cents (reject floats and negatives)',
+                    recommendedOptionId: 'A',
+                    options: [
+                      { id: 'A', label: 'Allow fractional currency amounts', description: 'Permit floating-point values' },
+                      { id: 'B', label: 'Strict non-negative integer cents (reject floats and negatives)', description: 'Validate input amounts strictly' },
+                    ],
                   },
                   {
                     id: 'Q2',
+                    header: 'Ledger line format',
                     question: 'What output format should formatLedgerLine emit?',
-                    recommended: 'Pipe-delimited deterministic string: <id> | <currency> | subtotal=<n> | tax=<n> | total=<n>',
+                    recommendedOptionId: 'A',
+                    options: [
+                      { id: 'A', label: 'Serialize as JSON', description: 'Emit an object as JSON' },
+                      { id: 'B', label: 'Pipe-delimited deterministic string: <id> | <currency> | subtotal=<n> | tax=<n> | total=<n>', description: 'Emit stable plain text fields' },
+                    ],
                   },
                 ],
               },
@@ -603,61 +625,42 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
         throw new Error(`Unexpected workflow during preflight phase: ${wfName}`);
       });
 
-      // Run Preflight and confirm headlessNoAskUserTool hint is surfaced
+      // A headless run still needs an authenticated, explicit decision on each blocking question.
       const preflightRes = await harness.callTool('berry_plan', { action: 'preflight' }, execCtx);
       expect(preflightRes.isError, preflightRes.content).toBe(false);
-      const preflightBody = parseJson<{
-        ok: boolean;
-        workflowId: string;
-        blockingQuestions: unknown[];
-        headlessNoAskUserTool?: boolean;
+      const { clarification: round } = parseJson<{
+        clarification: { roundId: string; questions: { id: string }[]; textReplyExample: string };
       }>(preflightRes);
-      expect(preflightBody.ok).toBe(true);
-      expect(preflightBody.workflowId).toBe('wf-headless-preflight-1');
-      expect(preflightBody.blockingQuestions).toHaveLength(2);
-      expect(preflightBody.headlessNoAskUserTool).toBe(true);
+      expect(parseJson(preflightRes)).toMatchObject({
+        ok: true, workflowId: 'wf-headless-preflight-1', canAskUser: false, clarification: { status: 'awaiting' },
+      });
+      expect(round.questions.map(({ id }) => id)).toEqual(['Q1', 'Q2']);
+      expect(round.textReplyExample).toBe(`berry reply ${round.roundId} Q1=A Q2=A`);
 
-      // Guardrail check: headless profile still refuses empty items when blocking questions exist
-      const emptyClarRes = await harness.callTool(
-        'berry_plan',
-        { action: 'record_clarification', items: [] },
-        execCtx,
-      );
-      expect(emptyClarRes.isError).toBe(true);
-      expect(emptyClarRes.content).toContain('No ask_user_question tool in headless profile');
+      const unauthenticated = await harness.callTool('berry_plan', {
+        action: 'record_clarification', items: [{ reqId: 'CLAR-model', statement: 'Assume the recommended options' }],
+      }, execCtx);
+      expect(unauthenticated.isError).toBe(true);
+      expect(unauthenticated.content).toContain('Do not supply model-authored CLAR items');
+      const noReply = await harness.callTool('berry_plan', { action: 'record_clarification' }, execCtx);
+      expect(parseJson(noReply)).toMatchObject({ ok: true, clarification: { status: 'awaiting', roundId: round.roundId } });
+      const prematureLock = await harness.callTool('berry_plan', { action: 'lock_plan' }, execCtx);
+      expect(prematureLock.isError).toBe(true);
+      expect(prematureLock.content).toContain('Complete the current revision clarification');
       expect(store!.getActiveRun(repoRoot)?.ultracodeClarified).toBe(false);
 
-      // Headless record_clarification path with explicit Recommended default CLAR-* items
-      const clarRes = await harness.callTool(
-        'berry_plan',
-        {
-          action: 'record_clarification',
-          items: [
-            {
-              reqId: 'CLAR-1',
-              statement: 'Represent all monetary line amounts as non-negative integer cents and throw RangeError on invalid inputs',
-            },
-            {
-              reqId: 'CLAR-2',
-              statement: 'Format ledger lines deterministically as "<id> | <currency> | subtotal=<n> | tax=<n> | total=<n>"',
-            },
-          ],
-        },
-        execCtx,
-      );
+      await harness.submitClarificationText(execCtx, `berry reply ${round.roundId} Q1=B Q2=B`);
+      const clarRes = await harness.callTool('berry_plan', { action: 'record_clarification' }, execCtx);
       expect(clarRes.isError, clarRes.content).toBe(false);
-      const clarBody = parseJson<{
-        ok: boolean;
-        ultracodeClarified: boolean;
-        clarifiedCount: number;
-        mode?: string;
-      }>(clarRes);
-      expect(clarBody).toMatchObject({
-        ok: true,
-        ultracodeClarified: true,
-        clarifiedCount: 2,
-        mode: 'headless_recommended_defaults',
-      });
+      const { clarification: closed } = parseJson<{ clarification: { clarityReqIds: string[] } }>(clarRes);
+      expect(parseJson(clarRes)).toMatchObject({ ok: true, clarification: { status: 'closed' } });
+      expect(closed.clarityReqIds).toHaveLength(2);
+      const [centsRequirement, formatRequirement] = closed.clarityReqIds;
+      const requirements = store!.runInShortTx((tx) => tx.listRequirements(runId));
+      expect(requirements.filter((req) => req.kind === 'CLAR')).toEqual(expect.arrayContaining([
+        expect.objectContaining({ reqId: centsRequirement, statement: 'How should monetary amounts be represented? — Strict non-negative integer cents (reject floats and negatives)' }),
+        expect.objectContaining({ reqId: formatRequirement, statement: 'What output format should formatLedgerLine emit? — Pipe-delimited deterministic string: <id> | <currency> | subtotal=<n> | tax=<n> | total=<n>' }),
+      ]));
       expect(store!.getActiveRun(repoRoot)?.ultracodeClarified).toBe(true);
 
       // Lock plan binding REQ-1, EDGE-1, NG-1, CLAR-1, CLAR-2 to unit-ledger-1 and real node --test oracle
@@ -683,7 +686,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
               wave: 1,
               isSketch: false,
               title: 'Implement src/ledger.mjs invoice calculator and formatter',
-              reqIds: ['REQ-1', 'EDGE-1', 'CLAR-1', 'CLAR-2'],
+              reqIds: ['REQ-1', 'EDGE-1', centsRequirement, formatRequirement],
               dependsOn: [],
               allowedWriteGlobs: ['src/ledger.mjs'],
             },
@@ -691,7 +694,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
           oracles: [
             {
               oracleId: 'ora-ledger-node-test',
-              reqIds: ['REQ-1', 'EDGE-1', 'CLAR-1', 'CLAR-2'],
+              reqIds: ['REQ-1', 'EDGE-1', centsRequirement, formatRequirement],
               kind: 'unit',
               argv: [process.execPath, '--test', 'tests/ledger.test.mjs'],
               lockedTestPaths: ['tests/ledger.test.mjs'],
@@ -803,8 +806,8 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
               requirementAudit: [
                 { reqId: 'REQ-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', evidenceSymbol: 'computeInvoiceTotals', gap: '' },
                 { reqId: 'EDGE-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', evidenceSymbol: 'subtotalCents', gap: '' },
-                { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:7', evidenceSymbol: 'subtotalCents', gap: '' },
-                { reqId: 'CLAR-2', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:16', evidenceSymbol: 'formatLedgerLine', gap: '' },
+                { reqId: centsRequirement, status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:7', evidenceSymbol: 'subtotalCents', gap: '' },
+                { reqId: formatRequirement, status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:16', evidenceSymbol: 'formatLedgerLine', gap: '' },
               ],
               evidenceAudit: {
                 allOraclesProvenAndFresh: true,
@@ -896,7 +899,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
       expect(reportPayload.eventChain.valid).toBe(true);
       expect(reportPayload.eventChain.count).toBeGreaterThanOrEqual(6);
       const auditedRows = reportPayload.requirementMatrix.filter((r) => r.kind !== 'NG');
-      expect(auditedRows.map((r) => r.reqId).sort()).toEqual(['CLAR-1', 'CLAR-2', 'EDGE-1', 'REQ-1']);
+      expect(auditedRows.map((r) => r.reqId).sort()).toEqual([centsRequirement, formatRequirement, 'EDGE-1', 'REQ-1'].sort());
       expect(auditedRows.every((r) => r.proven)).toBe(true);
       expect(reportPayload.requirementMatrix.some((r) => r.reqId === 'NG-1' && r.kind === 'NG')).toBe(true);
 

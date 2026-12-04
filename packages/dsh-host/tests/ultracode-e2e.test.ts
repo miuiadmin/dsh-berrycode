@@ -26,6 +26,8 @@ import {
   type DshCommandsService,
   type DshContext,
   type DshGoalsService,
+  type DshPreStepDecision,
+  type DshPreStepPayload,
   type DshPreExecuteDecision,
   type DshSessionEvent,
   type DshSystemPromptService,
@@ -37,6 +39,8 @@ import {
   type DshWorkflowRun,
   type HmrRetainedBucket,
 } from '../src/index.js';
+import type { ClarificationView } from '../src/tiered-clarification.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 type CommandDef = Parameters<DshCommandsService['register']>[0];
 type WorkflowStartOpts = Parameters<DshWorkflowEngine['start']>[0];
@@ -56,7 +60,8 @@ interface MockE2EHost {
   runCommand: (commandName: string, args: string, ctx: { readonly sessionId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<string>;
   callBerryTool: (toolName: 'berry_plan' | 'berry_step' | 'berry_recall', args: Record<string, unknown>, execCtx: { readonly sessionId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<DshToolResult>;
   dispatchWriteTool: (relPath: string, content: string, execCtx: { readonly sessionId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }) => Promise<DshToolResult>;
-  dispatchAskUserTool: (result: DshToolResult, execCtx: { readonly sessionId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }, toolName?: 'ask_user_question' | 'mcp__hapi__ask_user_question') => Promise<DshToolResult>;
+  dispatchAskUserTool: (args: Record<string, unknown>, execCtx: { readonly sessionId: string; readonly workspaceRoot: string; readonly agent?: DshAgent }, toolName?: 'ask_user_question' | 'mcp__hapi__ask_user_question') => Promise<DshToolResult>;
+  runPreStep: (payload: DshPreStepPayload) => Promise<DshPreStepDecision>;
   dispose: () => void;
 }
 
@@ -295,16 +300,26 @@ function createMockE2EHost(extraServices: Record<string, unknown> = {}): MockE2E
         return { isError: false, content: `wrote ${relPath}` };
       });
     },
-    dispatchAskUserTool: async (result, execCtx, toolName = 'ask_user_question') => {
+    dispatchAskUserTool: async (args, execCtx, toolName = 'ask_user_question') => {
       const exec: DshToolExecution = {
         token: `tok-${++tokenSeq}`,
         name: toolName,
-        arguments: {},
+        arguments: args,
         sessionId: execCtx.sessionId,
         cwd: execCtx.workspaceRoot,
         ...(execCtx.agent ? { agent: execCtx.agent } : {}),
       };
-      return dispatchPipeline(exec, async () => result);
+      return dispatchPipeline(exec, async () => ({ isError: false, content: '{}' }));
+    },
+    runPreStep: async (payload) => {
+      const listeners = [...(eventListeners.get('agent/pre-step') ?? [])] as Array<
+        (payload: DshPreStepPayload, next: () => Promise<DshPreStepDecision>) => Promise<DshPreStepDecision>
+      >;
+      const next = async (): Promise<DshPreStepDecision> => {
+        const listener = listeners.shift();
+        return listener ? listener(payload, next) : { kind: 'enter', messages: payload.messages };
+      };
+      return next();
     },
     dispose: () => {
       while (effectCleanups.length > 0) effectCleanups.pop()?.();
@@ -318,6 +333,66 @@ function createMockE2EHost(extraServices: Record<string, unknown> = {}): MockE2E
 function parseToolBody(res: DshToolResult): Record<string, unknown> {
   expect(typeof res.content).toBe('string');
   return JSON.parse(res.content as string) as Record<string, unknown>;
+}
+
+type AwaitingClarification = Extract<ClarificationView, { status: 'awaiting' }>;
+
+function pendingRound(res: DshToolResult, questionIds: string[]): AwaitingClarification {
+  expect(res.isError, String(res.content)).toBe(false);
+  const round = parseToolBody(res).clarification as ClarificationView;
+  expect(round.status).toBe('awaiting');
+  if (round.status !== 'awaiting') throw new Error('Expected an issued clarification round');
+  expect(round.questions.map((q) => q.id)).toEqual(questionIds);
+  return round;
+}
+
+function nativeAsk(
+  host: MockE2EHost,
+  sessionId: string,
+  seq: number,
+  request: AwaitingClarification['nativeRequest'],
+  name = 'ask_user_question',
+) {
+  const callId = 'ask-clarification-' + seq;
+  const location = { turn: seq, step: 1 };
+  host.emit('session/event', { id: sessionId }, {
+    type: 'tool/call', seq, data: { ...location, callId, name, arguments: JSON.stringify(request) },
+  });
+  return (
+    outcome: { answers: readonly { id: string; selected: readonly string[] }[] } | { pending: true },
+    opts: { sessionId?: string; sourceSeq?: number } = {},
+  ) => {
+    const result = 'pending' in outcome ? { ...outcome, callId, message: 'Answer later' } : outcome;
+    host.emit('session/event', { id: opts.sessionId ?? sessionId }, {
+      type: 'tool/result', seq: seq + 1, surfaceOp: 'append', sourceEventSeqs: [opts.sourceSeq ?? seq],
+      data: {
+        ...location,
+        message: {
+          role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, isError: false,
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+        },
+      },
+    });
+  };
+}
+
+function selections(round: AwaitingClarification, ...optionIds: Array<string | null>) {
+  expect(optionIds).toHaveLength(round.nativeRequest.questions.length);
+  return {
+    answers: round.nativeRequest.questions.map((q, i) => {
+      const optionId = optionIds[i];
+      const option = q.options.find(({ label }) => label.startsWith(optionId + '. '));
+      if (optionId !== null && !option) throw new Error('Test requested an unknown option: ' + optionId);
+      return { id: q.id, selected: option ? [option.label] : [] };
+    }),
+  };
+}
+
+function binaryQuestion(id: string, question: string) {
+  return {
+    id, header: 'Choice', question, recommendedOptionId: 'A',
+    options: [{ id: 'A', label: 'Yes', description: 'Include this behavior' }, { id: 'B', label: 'No', description: 'Leave it unchanged' }],
+  };
 }
 
 afterEach(() => {
@@ -363,12 +438,9 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(startReply).toContain('budget=$20');
     expect(startReply).toContain('hours=4h');
 
-    // Verify T3 tools latched, external SQLite created outside repo, ctx.goals.create invoked, single-line Dock rendered
+    // Verify the tools latch without arming autonomous execution during scoping.
     expect(host.visibleToolsFor(leadAgent)).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
-    expect(host.goalsCreateSpy).toHaveBeenCalledTimes(1);
-    expect(host.goalsCreateSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ objective: expect.stringContaining('Build 15-module pipeline') }),
-    );
+    expect(host.goalsCreateSpy).not.toHaveBeenCalled();
 
     const store = state.stores.get(repoRoot);
     expect(store).toBeDefined();
@@ -418,10 +490,10 @@ describe('UltraCode M2 End-to-End Integration', () => {
               id: 'Q1',
               header: 'Module Export Contract',
               question: 'Should each pipeline module export runModN() returning its index?',
-              multi_select: false,
+              recommendedOptionId: 'YES',
               options: [
-                { label: 'Yes (Recommended)', description: 'Uniform numeric contract across all 15 modules' },
-                { label: 'No', description: 'Custom export signature per module' },
+                { id: 'YES', label: 'Yes', description: 'Uniform numeric contract across all 15 modules' },
+                { id: 'NO', label: 'No', description: 'Custom export signature per module' },
               ],
             },
           ],
@@ -433,61 +505,34 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(preflightRes.isError).toBe(false);
     const preflightBody = parseToolBody(preflightRes);
     expect(preflightBody.workflowId).toBe('wf-preflight-15');
-    expect(Array.isArray(preflightBody.blockingQuestions)).toBe(true);
-    expect((preflightBody.blockingQuestions as unknown[]).length).toBe(1);
+    const round = pendingRound(preflightRes, ['Q1']);
     expect(host.workflowStartSpy).toHaveBeenCalledTimes(1);
     expect(host.workflowStartSpy.mock.calls[0]?.[0]?.script).toBe(PREFLIGHT_WORKFLOW_SCRIPT);
     expect(host.workflowStartSpy.mock.calls[0]?.[0]?.meta).toEqual(PREFLIGHT_WORKFLOW_META);
 
-    // Stage 1: live host-side tools/post-execute ask_user_question capture unlocks record_clarification (pending stays blocked)
+    // Stage 1: a real host-issued card accepts a matching native receipt, not model-authored CLAR text.
+    const execCtx = { sessionId, workspaceRoot: repoRoot, agent: leadAgent };
     expect(state.preflightReceipts.get(runId)?.autoResolvedDecisions).toHaveLength(1);
-    await host.dispatchAskUserTool(
-      { isError: false, content: JSON.stringify({ status: 'pending', pending: true, requestId: 'req-timed-1' }) },
-      { sessionId, workspaceRoot: repoRoot, agent: leadAgent },
-    );
-    expect(state.clarificationAnswers.get(runId)).toBeUndefined();
-    const blockedClarRes = await host.callBerryTool(
-      'berry_plan',
-      { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Premature' }] },
-      { sessionId, workspaceRoot: repoRoot, agent: leadAgent },
-    );
+    const blockedClarRes = await host.callBerryTool('berry_plan', {
+      action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Premature' }],
+    }, execCtx);
     expect(blockedClarRes.isError).toBe(true);
     expect(parseToolBody(blockedClarRes)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
+    nativeAsk(host, sessionId, 10, round.nativeRequest)(selections(round, 'YES'));
 
-    await host.dispatchAskUserTool(
-      {
-        isError: false,
-        content: JSON.stringify({
-          status: 'answered',
-          answers: [{ id: 'Q1', selected: ['Yes (Recommended)'], custom: 'export runModN() returning N for modules 1..15' }],
-        }),
-      },
-      { sessionId, workspaceRoot: repoRoot, agent: leadAgent },
-    );
-    expect(state.clarificationAnswers.get(runId)).toEqual([
-      { questionId: 'Q1', answer: 'Yes (Recommended); export runModN() returning N for modules 1..15' },
-    ]);
-    const clarRes = await host.callBerryTool(
-      'berry_plan',
-      {
-        action: 'record_clarification',
-        items: [
-          {
-            reqId: 'CLAR-1',
-            statement: 'Every module exports runModN() returning its 1-based module index',
-          },
-        ],
-      },
-      { sessionId, workspaceRoot: repoRoot, agent: leadAgent },
-    );
-    expect(clarRes.isError).toBe(false);
-    expect(parseToolBody(clarRes)).toMatchObject({ ok: true, clarifiedCount: 1, ultracodeClarified: true });
+    const clarRes = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
+    expect(clarRes.isError, String(clarRes.content)).toBe(false);
+    const clarReqId = 'CLAR-' + runId + '-' + activeRun!.objectiveRevision + '-Q1';
+    expect(parseToolBody(clarRes)).toMatchObject({ ok: true, clarification: { status: 'closed', clarityReqIds: [clarReqId] } });
     const postClar = store!.runInShortTx((tx) => ({
       run: tx.getRun(runId)!,
       reqs: tx.listRequirements(runId),
     }));
     expect(postClar.run.ultracodeClarified).toBe(true);
-    expect(postClar.reqs.some((r) => r.reqId === 'CLAR-1' && r.kind === 'CLAR' && r.status === 'active')).toBe(true);
+    expect(postClar.reqs).toContainEqual(expect.objectContaining({
+      reqId: clarReqId, kind: 'CLAR', status: 'active',
+      statement: 'Should each pipeline module export runModN() returning its index? — Yes',
+    }));
 
     // 3) Stage 2: lock_plan with 15 atomic tasks (u-1..u-15), REQ-1..REQ-15, and behavioral unit oracle
     const reqs = Array.from({ length: 15 }, (_, idx) => ({
@@ -501,11 +546,11 @@ describe('UltraCode M2 End-to-End Integration', () => {
       seq: idx + 1,
       wave: Math.floor(idx / 5) + 1,
       title: `Build module ${idx + 1}`,
-      reqIds: idx === 0 ? ['REQ-1', 'CLAR-1'] : [`REQ-${idx + 1}`],
+      reqIds: idx === 0 ? ['REQ-1', clarReqId] : [`REQ-${idx + 1}`],
       dependsOn: idx === 0 ? [] : [`u-${idx}`],
       allowedWriteGlobs: [`src/mod-${idx + 1}.ts`],
     }));
-    const allAuditedReqIds = ['CLAR-1', ...reqs.map((r) => r.reqId)];
+    const allAuditedReqIds = [clarReqId, ...reqs.map((r) => r.reqId)];
     const oracles = [
       {
         oracleId: 'orc-pipeline',
@@ -522,7 +567,11 @@ describe('UltraCode M2 End-to-End Integration', () => {
       { action: 'lock_plan', reqs, units, oracles },
       { sessionId, workspaceRoot: repoRoot, agent: leadAgent },
     );
-    expect(lockRes.isError).toBe(false);
+    expect(lockRes.isError, String(lockRes.content)).toBe(false);
+    expect(host.goalsCreateSpy).toHaveBeenCalledTimes(1);
+    expect(host.goalsCreateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ objective: expect.stringContaining('Build 15-module pipeline') }),
+    );
     expect(parseToolBody(lockRes)).toMatchObject({
       ok: true,
       state: 'EXECUTING',
@@ -589,7 +638,7 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(store!.getActiveRun(repoRoot)?.state).toBe('VERIFYING');
 
     const validRequirementAudit = [
-      { reqId: 'CLAR-1', status: 'VERIFIED_100', evidenceRef: 'src/mod-1.ts:2', evidenceSymbol: 'runMod1', gap: '' },
+      { reqId: clarReqId, status: 'VERIFIED_100', evidenceRef: 'src/mod-1.ts:2', evidenceSymbol: 'runMod1', gap: '' },
       ...Array.from({ length: 15 }, (_, idx) => ({
         reqId: `REQ-${idx + 1}`,
         status: 'VERIFIED_100',
@@ -788,23 +837,7 @@ describe('UltraCode M2 End-to-End Integration', () => {
     const initialStore = initialState.stores.get(repoRoot)!;
     const runId = initialStore.getActiveRun(repoRoot)!.runId;
 
-    initialHost.setWorkflowHandler(async () => {
-      for (let i = 1; i <= 3; i += 1) {
-        initialHost.emit('session/event', { type: 'tool/executed', agentId: `pf-ultracodee787-reader-${i}`, toolName: 'read', payload: { callId: `pf-ultracodee787-read-${i}` } });
-      }
-      return {
-        id: 'wf-preflight-crash',
-        agentsStarted: 4,
-        result: Promise.resolve({
-          codebaseSummary: 'Single app service in src/app.ts',
-          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Harden app', source: 'objective' }],
-          autoResolvedDecisions: [],
-          blockingQuestions: [],
-        }),
-      };
-    });
-    expect((await initialHost.callBerryTool('berry_plan', { action: 'preflight' }, { sessionId, workspaceRoot: repoRoot, agent: leadAgent })).isError).toBe(false);
-    expect((await initialHost.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, { sessionId, workspaceRoot: repoRoot, agent: leadAgent })).isError).toBe(false);
+    seedClosedClarification(initialStore, runId);
     expect(
       (
         await initialHost.callBerryTool(
@@ -936,130 +969,139 @@ describe('UltraCode M2 End-to-End Integration', () => {
     expect(parseToolBody(replayAmendRes)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
   });
 
-  it('converges mode: timed ask_user_question via session/event ask_user/resolved for T3 only (never populates T2 runs)', async () => {
+  it('T2 groups its two blockers in one round and ignores skips, wrong sessions, and unlinked results', async () => {
     const { repoRoot, dshHome } = createTempGitWorkspace({ 'src/app.ts': 'export const ok = true;\n' });
     const host = createMockE2EHost();
+    host.ctx.tools!.register({ name: 'ask_user_question', execute: async () => ({ content: '{}' }) });
     apply(host.ctx, { dshHome });
-    const state = acquireRetainedState(pluginName).state;
+    const sessionId = 'sess-t2-only';
+    const agent: DshAgent = { id: 'lead-t2', sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
+    const execCtx = { sessionId, workspaceRoot: repoRoot, agent };
+    const plan = (args: Record<string, unknown>) => host.callBerryTool('berry_plan', args, execCtx);
+    expect(await host.runCommand('berry', 'start "Small T2 task"', execCtx)).toContain('Started T2 run');
+    const runId = acquireRetainedState(pluginName).state.sessionToRun.get(sessionId)!.runId;
+    const store = acquireRetainedState(pluginName).state.stores.get(repoRoot)!;
+    const preflight = await plan({ action: 'preflight', evidence: ['src/app.ts:1'], blockingQuestions: [
+      binaryQuestion('Q1', 'Enable retries?'), binaryQuestion('Q2', 'Expose retry counts?'),
+    ] });
+    expect(parseToolBody(preflight)).toMatchObject({ canAskUser: true });
+    const round = pendingRound(preflight, ['Q1', 'Q2']);
+    expect(round).toMatchObject({ roundsUsed: 1, questionsShown: 2 });
+    expect((await host.dispatchAskUserTool(round.nativeRequest, execCtx)).isError).toBe(false);
 
-    // T2 run must NOT capture clarificationAnswers
-    const t2Session = 'sess-t2-only';
-    const t2Agent: DshAgent = { id: 'lead-t2', sessionId: t2Session, workspaceRoot: repoRoot, cwd: repoRoot };
-    await host.runCommand('berry', 'start "Small T2 task"', { sessionId: t2Session, workspaceRoot: repoRoot, agent: t2Agent });
-    const t2RunId = state.sessionToRun.get(t2Session)!.runId;
-    await host.dispatchAskUserTool(
-      { isError: false, content: JSON.stringify({ answers: [{ id: 'Q1', selected: ['Yes'] }] }) },
-      { sessionId: t2Session, workspaceRoot: repoRoot, agent: t2Agent },
-      'mcp__hapi__ask_user_question',
-    );
-    expect(state.clarificationAnswers.get(t2RunId)).toBeUndefined();
-    state.clearSessionRun(t2Session);
+    const deliver = nativeAsk(host, sessionId, 10, round.nativeRequest);
+    deliver({ pending: true });
+    deliver(selections(round, 'B', 'A'), { sessionId: 'another-session' });
+    deliver(selections(round, 'B', 'A'), { sourceSeq: 9 });
+    nativeAsk(host, sessionId, 20, round.nativeRequest)(selections(round, null, null));
+    expect(pendingRound(await plan({ action: 'record_clarification' }), ['Q1', 'Q2'])).toEqual(round);
+    expect(await plan({ action: 'lock_plan' })).toMatchObject({ isError: true });
+    expect(store.runInShortTx((tx) => tx.listRequirements(runId))).toEqual([]);
 
-    // T3 run with mode: timed pending -> blocked -> resolved via session/event ask_user/resolved -> unlocked
-    const { repoRoot: t3Repo, dshHome: t3Home } = createTempGitWorkspace({ 'src/app.ts': 'export const ok = true;\n' });
-    host.dispose();
-    resetRetainedPluginBucket();
-    const t3Host = createMockE2EHost();
-    apply(t3Host.ctx, { dshHome: t3Home });
-    const t3State = acquireRetainedState(pluginName).state;
-    const t3Session = 'sess-t3-timed';
-    const t3Agent: DshAgent = { id: 'lead-t3', sessionId: t3Session, workspaceRoot: t3Repo, cwd: t3Repo };
-    await t3Host.runCommand('berry', 'ultracode "Timed clarification test"', { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent });
-    const t3RunId = t3State.sessionToRun.get(t3Session)!.runId;
+    nativeAsk(host, sessionId, 30, round.nativeRequest)(selections(round, 'B', null));
+    const remaining = pendingRound(await plan({ action: 'record_clarification' }), ['Q2']);
+    expect(remaining.roundId).toBe(round.roundId);
+    expect(remaining).toMatchObject({ roundsUsed: 1, questionsShown: 2 });
+    expect(await plan({ action: 'lock_plan' })).toMatchObject({ isError: true });
+    expect(store.runInShortTx((tx) => tx.listRequirements(runId))).toEqual([]);
 
-    t3Host.setWorkflowHandler(async () => {
-      for (let i = 1; i <= 3; i += 1) {
-        t3Host.emit('session/event', { type: 'tool/executed', agentId: `pf-ultracodee961-reader-${i}`, toolName: 'read', payload: { callId: `pf-ultracodee961-read-${i}` } });
-      }
-      return {
-        id: 'wf-preflight-timed',
-        agentsStarted: 4,
-        result: Promise.resolve({
-          codebaseSummary: 'Minimal repo',
-          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Do work', source: 'objective' }],
-          autoResolvedDecisions: [],
-          blockingQuestions: [{ id: 'Q1', header: 'Choice', question: 'Pick one', multi_select: false, options: [{ label: 'A (Recommended)', description: 'Default' }] }],
-        }),
-      };
-    });
-    expect((await t3Host.callBerryTool('berry_plan', { action: 'preflight' }, { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent })).isError).toBe(false);
-
-    // Pending timed tool return leaves record_clarification blocked
-    await t3Host.dispatchAskUserTool(
-      { isError: false, content: JSON.stringify({ status: 'pending', pending: true }) },
-      { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent },
-    );
-    expect((await t3Host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent })).isError).toBe(true);
-
-    // Async convergence via session/event ask_user/resolved with skipped answer unlocks record_clarification
-    t3Host.emit('session/event', {
-      type: 'ask_user/resolved',
-      sessionId: t3Session,
-      payload: { status: 'resolved', answers: [{ id: 'Q1', selected: [], custom: '' }] },
-    } satisfies DshSessionEvent);
-    expect(t3State.clarificationAnswers.get(t3RunId)).toEqual([{ questionId: 'Q1', answer: '(skipped — default recommended)' }]);
-    const okClar = await t3Host.callBerryTool(
-      'berry_plan',
-      { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Use default recommended option A' }] },
-      { sessionId: t3Session, workspaceRoot: t3Repo, agent: t3Agent },
-    );
-    expect(okClar.isError).toBe(false);
-    expect(parseToolBody(okClar)).toMatchObject({ ok: true, clarifiedCount: 1, ultracodeClarified: true });
+    nativeAsk(host, sessionId, 40, remaining.nativeRequest)(selections(remaining, 'A'));
+    const closed = await plan({ action: 'record_clarification' });
+    expect(parseToolBody(closed)).toMatchObject({ ok: true, clarification: { status: 'closed', roundsUsed: 1, questionsShown: 2 } });
+    expect(store.runInShortTx((tx) => tx.listRequirements(runId)).map(({ statement }) => statement).sort()).toEqual([
+      'Enable retries? — No', 'Expose retry counts? — Yes',
+    ]);
+    expect(host.workflowStartSpy).not.toHaveBeenCalled();
   });
 
-  it('AUD-HOST-HAPI-ASKUSER-04: recognizes mcp__hapi__ask_user_question in interactive sessions (no false headless fallback)', async () => {
+  it('T3 resumes the same issued batch from SQLite and groups only applicable follow-ups in the next round', async () => {
     const { repoRoot, dshHome } = createTempGitWorkspace({ 'src/app.ts': 'export const ok = true;\n' });
-    const host = createMockE2EHost();
-    host.ctx.tools!.register({ name: 'mcp__hapi__ask_user_question', execute: async () => ({ isError: false, content: '{}' }) });
+    let host = createMockE2EHost();
     apply(host.ctx, { dshHome });
-
-    const sessionId = 'sess-hapi-interactive';
-    const agent: DshAgent = { id: 'lead-hapi', session: { id: sessionId }, sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
-    await host.runCommand('berry', 'ultracode "Interactive HAPI clarification"', { sessionId, workspaceRoot: repoRoot, agent });
+    const sessionId = 'sess-t3-timed';
+    const agent: DshAgent = { id: 'lead-t3', sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
+    const execCtx = { sessionId, workspaceRoot: repoRoot, agent };
+    const plan = (action: string) => host.callBerryTool('berry_plan', { action }, execCtx);
+    expect(await host.runCommand('berry', 'ultracode "Configure export"', execCtx)).toContain('Started T3 run');
     host.setWorkflowHandler(async () => {
       for (let i = 1; i <= 3; i += 1) {
-        host.emit('session/event', { type: 'tool/executed', agentId: `pf-ultracodee1005-reader-${i}`, toolName: 'read', payload: { callId: `pf-ultracodee1005-read-${i}` } });
+        host.emit('session/event', { type: 'tool/executed', agentId: 'pf-reader-' + i, toolName: 'read', payload: { callId: 'pf-read-' + i } });
       }
-      return {
-        id: 'wf-preflight-hapi',
-        agentsStarted: 4,
-        result: Promise.resolve({
-          codebaseSummary: 'Minimal repo',
-          candidateRequirements: [{ id: 'REQ-1', kind: 'REQ', statement: 'Do work', source: 'objective' }],
-          autoResolvedDecisions: [],
-          blockingQuestions: [{ id: 'Q1', header: 'Choice', question: 'Pick one', multi_select: false, options: [{ label: 'A (Recommended)', description: 'Default' }] }],
-        }),
-      };
+      return { id: 'wf-preflight-timed', agentsStarted: 4, result: Promise.resolve({
+        codebaseSummary: 'Minimal repo', candidateRequirements: [], autoResolvedDecisions: [],
+        blockingQuestions: [
+          binaryQuestion('Q1', 'Enable export?'), binaryQuestion('Q2', 'Enable sharing?'),
+          { ...binaryQuestion('Q3', 'Include details?'), dependsOn: { questionId: 'Q1', optionId: 'A' } },
+          { ...binaryQuestion('Q4', 'Include timestamps?'), dependsOn: { questionId: 'Q1', optionId: 'A' } },
+          { ...binaryQuestion('Q5', 'Update sharing settings?'), dependsOn: { questionId: 'Q2', optionId: 'A' } },
+        ],
+      }) };
     });
-
-    const preflightRes = await host.callBerryTool('berry_plan', { action: 'preflight' }, { sessionId, workspaceRoot: repoRoot, agent });
-    expect(preflightRes.isError).toBe(false);
-    const preflightBody = parseToolBody(preflightRes);
-    expect(preflightBody.headlessNoAskUserTool).toBeUndefined();
-
-    // Without host-recorded human clarification answer, model cannot self-clarify via headless fallback
-    const bypassRes = await host.callBerryTool(
-      'berry_plan',
-      { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Self-chosen default A' }] },
-      { sessionId, workspaceRoot: repoRoot, agent },
-    );
-    expect(bypassRes.isError).toBe(true);
-    expect(parseToolBody(bypassRes)).toMatchObject({ ok: false, code: 'GUARD_BLOCKED' });
-
-    // Once mcp__hapi__ask_user_question delivers real human answers, record_clarification succeeds
-    await host.dispatchAskUserTool(
-      { isError: false, content: JSON.stringify({ answers: [{ id: 'Q1', selected: ['A (Recommended)'] }] }) },
-      { sessionId, workspaceRoot: repoRoot, agent },
-      'mcp__hapi__ask_user_question',
-    );
-    const okClar = await host.callBerryTool(
-      'berry_plan',
-      { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Human selected option A' }] },
-      { sessionId, workspaceRoot: repoRoot, agent },
-    );
-    expect(okClar.isError).toBe(false);
-    expect(parseToolBody(okClar)).toMatchObject({ ok: true, clarifiedCount: 1, ultracodeClarified: true });
+    const first = pendingRound(await plan('preflight'), ['Q1', 'Q2']);
+    nativeAsk(host, sessionId, 10, first.nativeRequest)(selections(first, 'A', null));
+    const remaining = pendingRound(await plan('record_clarification'), ['Q2']);
+    expect(remaining.roundId).toBe(first.roundId);
+    expect(await host.runCommand('berry', 'pause', execCtx)).toContain('SCOPING -> PAUSED');
     host.dispose();
+    resetRetainedPluginBucket();
+    host = createMockE2EHost();
+    apply(host.ctx, { dshHome });
+    expect(await host.runCommand('berry', 'resume', execCtx)).toContain('SCOPING');
+    expect(pendingRound(await plan('preflight'), ['Q2'])).toEqual(remaining);
+    expect(host.workflowStartSpy).not.toHaveBeenCalled();
+
+    // Even a properly linked response for a real follow-up cannot be used before it is issued.
+    const premature = { ...first.nativeRequest.questions[0]!, id: first.roundId + '_Q3', question: 'Include details?' };
+    nativeAsk(host, sessionId, 20, { questions: [premature] })({
+      answers: [{ id: premature.id, selected: [premature.options[0]!.label] }],
+    });
+    expect(pendingRound(await plan('record_clarification'), ['Q2'])).toEqual(remaining);
+    nativeAsk(host, sessionId, 30, remaining.nativeRequest)(selections(remaining, 'B'));
+    const second = pendingRound(await plan('record_clarification'), ['Q3', 'Q4']);
+    expect(second.roundId).not.toBe(first.roundId);
+    expect(second).toMatchObject({ roundsUsed: 2, questionsShown: 4 });
+
+    nativeAsk(host, sessionId, 40, first.nativeRequest)(selections(first, 'B', 'A'));
+    expect(pendingRound(await plan('record_clarification'), ['Q3', 'Q4'])).toEqual(second);
+    expect(await plan('lock_plan')).toMatchObject({ isError: true });
+    nativeAsk(host, sessionId, 50, second.nativeRequest)(selections(second, 'B', 'A'));
+    const closed = await plan('record_clarification');
+    expect(parseToolBody(closed)).toMatchObject({ ok: true, clarification: { status: 'closed', roundsUsed: 2, questionsShown: 4 } });
+    const state = acquireRetainedState(pluginName).state;
+    const runId = state.sessionToRun.get(sessionId)!.runId;
+    expect(state.stores.get(repoRoot)!.runInShortTx((tx) => tx.listRequirements(runId)).map(({ statement }) => statement).sort()).toEqual([
+      'Enable export? — Yes', 'Enable sharing? — No', 'Include details? — No', 'Include timestamps? — Yes',
+    ]);
+  });
+
+  it('rejects an unapproved HAPI alias and resolves through an authenticated text reply instead', async () => {
+    const { repoRoot, dshHome } = createTempGitWorkspace({ 'src/app.ts': 'export const ok = true;\n' });
+    const host = createMockE2EHost();
+    host.ctx.tools!.register({ name: 'mcp__hapi__ask_user_question', execute: async () => ({ content: '{}' }) });
+    apply(host.ctx, { dshHome });
+    const sessionId = 'sess-hapi-only';
+    const agent: DshAgent = { id: 'lead-hapi', sessionId, workspaceRoot: repoRoot, cwd: repoRoot };
+    const execCtx = { sessionId, workspaceRoot: repoRoot, agent };
+    expect(await host.runCommand('berry', 'start "Confirm compatibility"', execCtx)).toContain('Started T2 run');
+    const preflight = await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['src/app.ts:1'], blockingQuestions: [binaryQuestion('Q1', 'Keep old API?')],
+    }, execCtx);
+    expect(parseToolBody(preflight)).toMatchObject({ canAskUser: false });
+    const round = pendingRound(preflight, ['Q1']);
+    expect((await host.dispatchAskUserTool(round.nativeRequest, execCtx, 'mcp__hapi__ask_user_question')).isError).toBe(true);
+    nativeAsk(host, sessionId, 10, round.nativeRequest, 'mcp__hapi__ask_user_question')(selections(round, 'A'));
+    expect(pendingRound(await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx), ['Q1'])).toEqual(round);
+    expect(round.textReplyExample).toBe('berry reply ' + round.roundId + ' Q1=A');
+    await host.runPreStep({ agent, turn: 2, step: 1, messages: [{
+      id: 'human-reply', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'berry reply ' + round.roundId + ' Q1=B' }],
+    }] });
+    const closed = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
+    expect(parseToolBody(closed)).toMatchObject({ ok: true, clarification: { status: 'closed' } });
+    const state = acquireRetainedState(pluginName).state;
+    const runId = state.sessionToRun.get(sessionId)!.runId;
+    expect(state.stores.get(repoRoot)!.runInShortTx((tx) => tx.listRequirements(runId))).toContainEqual(expect.objectContaining({
+      kind: 'CLAR', statement: 'Keep old API? — No',
+    }));
   });
 
   it('W110: a Web/desktop host (webApp service mounted) keeps T0 at zero Berry tools and never advertises berry_plan(action=start)', async () => {

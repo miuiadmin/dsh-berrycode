@@ -20,6 +20,7 @@ import {
 } from '../src/bridges/hmr-retainer.js';
 import type { DshContext, DshToolExecution, DshToolResult } from '../src/dsh-types.js';
 import { BerrycodeServiceImpl, type BerrycodeRuntimeState } from '../src/service.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 const tempDirs: string[] = [];
 const openStates: BerrycodeRuntimeState[] = [];
@@ -323,6 +324,7 @@ describe('HMR-7: HostMem, workflow-assess-gate HOST_MEM, and goal-subagent runGo
     const bucket = acquireRetainedState(pluginKey);
     const h = seedExecutingRun(bucket.state, 'berry-hmr7-tools-', 'sess-hmr7-t');
     h.store.updateRunFields(h.runId, { state: 'SCOPING', activeUnitId: null });
+    seedClosedClarification(h.store, h.runId);
     fs.writeFileSync(path.join(h.repoRoot, 'tests', 'hmr7.test.mjs'), 'import assert from "node:assert/strict"; assert(true);\n');
 
     const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
@@ -940,6 +942,7 @@ describe('Projection emitProj: SQLITE_BUSY resilience, onRunPaused, and berry_pl
     };
 
     // 1. Tool-driven transition via tools/execute: lock_plan (SCOPING -> EXECUTING) and claim_unit (activeUnitId = U-1)
+    seedClosedClarification(store, runId);
     projUpdates.length = 0;
     const lockRes = await runToolChain('berry_plan', {
       action: 'lock_plan',

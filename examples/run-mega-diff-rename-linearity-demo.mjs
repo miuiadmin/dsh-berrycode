@@ -41,6 +41,7 @@
  * Run with: node examples/run-mega-diff-rename-linearity-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
 import { perfBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -1252,6 +1253,7 @@ async function main() {
     assert.equal(activeRun.tier, 2);
     assert.equal(store.assertIntegritySentinel().ok, true);
 
+    await reviewT2Fixture(hostMain, ctx, 'services/etl-ts/tests/etl.test.ts');
     const lockRes = parseJson(
       await hostMain.callBerryTool('berry_plan', {
         action: 'lock_plan',

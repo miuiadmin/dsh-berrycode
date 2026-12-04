@@ -17,6 +17,8 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DshPreStepDecision, DshUserMessage } from '../packages/dsh-host/src/dsh-types.js';
+import type { ClarificationQuestion } from '../packages/dsh-host/src/clarification-protocol.js';
 import { evaluateWrite, verifyEventHashChain } from '../packages/core/src/index.js';
 import {
   acquireRetainedState,
@@ -70,6 +72,7 @@ interface GovernanceHost {
   readonly workflowStartSpy: ReturnType<typeof vi.fn>;
   setWorkflowHandler: (fn: (opts: WorkflowStartOpts) => Promise<DshWorkflowRun> | DshWorkflowRun) => void;
   emit: (event: string, ...args: unknown[]) => void;
+  submitHumanText: (agent: DshAgent, turn: number, text: string) => Promise<DshPreStepDecision>;
   visibleToolsFor: (agent?: DshAgent) => string[];
   runCommand: (commandName: string, args: string, execCtx: ExecContext) => Promise<string>;
   callBerryTool: (
@@ -338,6 +341,14 @@ function createGovernanceHost(): GovernanceHost {
     workflowStartSpy,
     setWorkflowHandler: (fn) => {
       workflowHandler = fn;
+    },
+    submitHumanText: async (agent: DshAgent, turn: number, text: string): Promise<DshPreStepDecision> => {
+      const preStep = eventListeners.get('agent/pre-step')?.[0];
+      if (!preStep) throw new Error('Host did not register the pre-step bridge');
+      const messages: DshUserMessage[] = [{
+        id: `user-turn-${turn}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }],
+      }];
+      return await preStep({ agent, messages, turn, step: 1 }, async () => ({ kind: 'enter', messages })) as DshPreStepDecision;
     },
     emit: (event, ...args) => {
       for (const listener of [...(eventListeners.get(event) ?? [])]) {
@@ -950,6 +961,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     const execCtx: ExecContext = { sessionId, workspaceRoot: repoRoot, agent };
 
     let wfSeq = 0;
+    let blockingQuestions: ClarificationQuestion[] = [];
     host.setWorkflowHandler(async (opts) => {
       const seq = ++wfSeq;
       if (opts.meta.name === 'ultracode-preflight-discovery') {
@@ -966,7 +978,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
             codebaseSummary: 'Clean invoice/settlement/audit workspace',
             candidateRequirements: [],
             autoResolvedDecisions: [{ topic: 'immutability', decision: 'Freeze audit entries via Object.freeze', evidence: 'src/audit.mjs:1' }],
-            blockingQuestions: [],
+            blockingQuestions,
           }),
         };
       }
@@ -1047,6 +1059,9 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     emitUsage({ uncachedInput: 1000, output: 200, cacheRead: 100, cacheWrite: 50 }, 0.025);
     expect(store.runInShortTx((tx) => tx.getRun(run1Id))?.spentTokens).toBe(1350);
 
+    expect(parseToolBody(await host.callBerryTool('berry_plan', {
+      action: 'preflight', evidence: ['Fixture specifies invoice subtotal and discount behavior'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const r1Lock = await host.callBerryTool(
       'berry_plan',
       {
@@ -1137,23 +1152,35 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     const run3Id = store.getActiveRun(repoRoot)!.runId;
     expect(new Set([run1Id, run2Id, run3Id]).size).toBe(3);
     expect(host.visibleToolsFor(agent)).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
-    expect(host.goalsCreateSpy).toHaveBeenCalledTimes(1);
+    expect(host.goalsCreateSpy).not.toHaveBeenCalled(); // No autonomous goal until the plan is locked.
 
     // Proves Run 2's onCancel cleared meter dedup state for (sessionId, sharedDedupId)!
     emitUsage({ uncachedInput: 800, output: 200, cacheRead: 50, cacheWrite: 50 }, 0.02);
     expect(store.runInShortTx((tx) => tx.getRun(run3Id))?.spentTokens).toBe(1100);
 
-    // Progress Run 3 into EXECUTING, pause it, then abort from PAUSED
-    expect((await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).isError).toBe(false);
-    expect(
-      (
-        await host.callBerryTool(
-          'berry_plan',
-          { action: 'record_clarification', items: [{ reqId: 'CLAR-R3-1', statement: 'Batch settlement uses integer cents' }] },
-          execCtx,
-        )
-      ).isError,
-    ).toBe(false);
+    const resolveRunClarification = async (runId: string, turn: number, question: ClarificationQuestion): Promise<string> => {
+      blockingQuestions = [question];
+      const preflight = await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
+      expect(preflight.isError, preflight.content).toBe(false);
+      const { clarification } = parseToolBody(preflight) as { clarification: { status: string; roundId: string } };
+      expect(clarification.status).toBe('awaiting');
+      const reply = await host.submitHumanText(agent, turn, `berry reply ${clarification.roundId} Q1=B`);
+      expect(reply).toMatchObject({ kind: 'enter', messages: [{ content: [{ text: expect.stringContaining('authenticated clarification reply') }] }] });
+      const reqId = `CLAR-${runId}-1-Q1`;
+      const result = await host.callBerryTool('berry_plan', { action: 'record_clarification' }, execCtx);
+      expect(result.isError, result.content).toBe(false);
+      expect(parseToolBody(result)).toMatchObject({ ok: true, clarification: { status: 'closed', clarityReqIds: [reqId] } });
+      return reqId;
+    };
+
+    // Progress Run 3 into EXECUTING, pause it, then abort from PAUSED.
+    const r3ClarId = await resolveRunClarification(run3Id, 3, {
+      id: 'Q1', header: 'Settlement precision', question: 'How should the batch represent monetary amounts?',
+      recommendedOptionId: 'B', options: [
+        { id: 'A', label: 'Decimal dollar amounts', description: 'Keep fractional cent precision' },
+        { id: 'B', label: 'Integer cents', description: 'Aggregate money without floating point rounding' },
+      ],
+    });
     const r3Lock = await host.callBerryTool(
       'berry_plan',
       {
@@ -1166,7 +1193,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
             seq: 1,
             wave: 1,
             title: 'Implement settlement batch',
-            reqIds: ['REQ-R3-1', 'CLAR-R3-1'],
+            reqIds: ['REQ-R3-1', r3ClarId],
             dependsOn: [],
             allowedWriteGlobs: ['src/settlement.mjs'],
           },
@@ -1174,7 +1201,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
         oracles: [
           {
             oracleId: 'orc-r3-settle',
-            reqIds: ['REQ-R3-1', 'CLAR-R3-1'],
+            reqIds: ['REQ-R3-1', r3ClarId],
             kind: 'unit',
             argv: ['node', '--test', 'tests/settlement.test.mjs'],
             lockedTestPaths: ['tests/settlement.test.mjs'],
@@ -1185,6 +1212,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
       execCtx,
     );
     expect(r3Lock.isError, r3Lock.content).toBe(false);
+    expect(host.goalsCreateSpy).toHaveBeenCalledTimes(1);
 
     const r3Pause = await host.runCommand('berry', 'pause', execCtx);
     expect(r3Pause).toContain('EXECUTING -> PAUSED');
@@ -1219,19 +1247,13 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     expect(r4MeterSnap?.spentTokens).toBe(2300);
     expect(r4MeterSnap?.spentUsd).toBeCloseTo(0.045, 6);
 
-    const r4Preflight = await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx);
-    expect(r4Preflight.isError, r4Preflight.content).toBe(false);
-
-    const r4Clar = await host.callBerryTool(
-      'berry_plan',
-      {
-        action: 'record_clarification',
-        items: [{ reqId: 'CLAR-R4-1', statement: 'Returned audit entry objects must be shallow-frozen' }],
-      },
-      execCtx,
-    );
-    expect(r4Clar.isError, r4Clar.content).toBe(false);
-    expect(parseToolBody(r4Clar)).toMatchObject({ ok: true, ultracodeClarified: true });
+    const r4ClarId = await resolveRunClarification(run4Id, 4, {
+      id: 'Q1', header: 'Audit immutability', question: 'What immutability guarantee must the audit entry provide?',
+      recommendedOptionId: 'B', options: [
+        { id: 'A', label: 'Immutable inputs only', description: 'Leave the returned entry mutable' },
+        { id: 'B', label: 'Shallow-frozen returned entry', description: 'Freeze properties on the entry itself' },
+      ],
+    });
 
     const r4Lock = await host.callBerryTool(
       'berry_plan',
@@ -1245,7 +1267,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
             seq: 1,
             wave: 1,
             title: 'Implement createAuditEntry',
-            reqIds: ['REQ-R4-1', 'CLAR-R4-1'],
+            reqIds: ['REQ-R4-1', r4ClarId],
             dependsOn: [],
             allowedWriteGlobs: ['src/audit.mjs'],
           },
@@ -1253,7 +1275,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
         oracles: [
           {
             oracleId: 'orc-r4-audit',
-            reqIds: ['REQ-R4-1', 'CLAR-R4-1'],
+            reqIds: ['REQ-R4-1', r4ClarId],
             kind: 'unit',
             argv: ['node', '--test', 'tests/audit.test.mjs'],
             lockedTestPaths: ['tests/audit.test.mjs'],
@@ -1264,6 +1286,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
       execCtx,
     );
     expect(r4Lock.isError, r4Lock.content).toBe(false);
+    expect(host.goalsCreateSpy).toHaveBeenCalledTimes(2);
 
     expect((await host.callBerryTool('berry_step', { action: 'claim_unit', unitId: 'u-r4-audit' }, execCtx)).isError).toBe(false);
 
@@ -1358,7 +1381,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     expect(payload4.requirementMatrix).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ reqId: 'REQ-R4-1', proven: true }),
-        expect.objectContaining({ reqId: 'CLAR-R4-1', proven: true }),
+        expect.objectContaining({ reqId: r4ClarId, proven: true }),
       ]),
     );
   }, Math.round(harnessBudget(30000)));

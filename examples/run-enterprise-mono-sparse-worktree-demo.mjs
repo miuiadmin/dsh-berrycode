@@ -14,6 +14,7 @@
  * Run with: node examples/run-enterprise-mono-sparse-worktree-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewAmendedT3Fixture, fixtureDecision, reviewT2Fixture, reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -1036,34 +1037,16 @@ async function main() {
         agentsStarted: 4,
         result: Promise.resolve({
           codebaseSummary: 'Sparse linked worktree wt-payments (600 files materialized from 4,000-file enterprise monorepo)',
-          blockingQuestions: [{ id: 'Q1', question: 'Confirm parallel slot fee router, Rung-5 >= clearing limit, and Go settlement netting?' }],
+          blockingQuestions: [fixtureDecision('Q1', 'Payments worktree', 'Confirm parallel fee routing, sparse cone isolation, 100% V8 Rung-5 clearing threshold, and built-in Go settlement netting?', 'Enforce all four payments constraints', 'Relax the mutator and oracle constraints')],
           autoResolvedDecisions: [
             { topic: 'Sparse cone isolation', decision: 'Operate strictly inside domains/payments cone', evidence: 'AGENTS.md:1' },
           ],
         }),
       };
     });
-    const preflightPay = parseJson(await hostPay.callTool('berry_plan', { action: 'preflight' }, payCtx));
-    assert.equal(preflightPay.ok, true, `preflight failed: ${JSON.stringify(preflightPay)}`);
-    hostPay.emit('session/event', {
-      type: 'ask_user/resolved',
-      sessionId: sessionPay,
-      payload: { answers: [{ id: 'Q1', answer: 'Deliver parallel fee router, 100% V8 Rung-5 mutator clearing limit, and Go settlement netting' }] },
-    });
-    assert.equal(
-      parseJson(
-        await hostPay.callTool(
-          'berry_plan',
-          {
-            action: 'record_clarification',
-            items: [{ reqId: 'CLAR-PAY', statement: 'Enforce sparse cone isolation, 100% V8 Rung-5 mutator kill, and Go go test -json' }],
-          },
-          payCtx,
-        ),
-      ).ok,
-      true,
-    );
+    const { clarificationReqId } = await reviewT3Fixture(hostPay, payCtx, { 'Q1': 'accept' });
 
+    await reviewT2Fixture(hostRisk, riskCtx, 'domains/risk/policy-ts/tests/exposure-guard.test.mjs');
     const [lockPay, lockRisk] = await Promise.all([
       hostPay.callTool(
         'berry_plan',
@@ -1081,7 +1064,7 @@ async function main() {
               seq: 1,
               wave: 0,
               title: 'Integrate routeClearingFee v2 via parallel slot',
-              reqIds: ['CLAR-PAY', 'REQ-PAY-FEE'],
+              reqIds: [clarificationReqId, 'REQ-PAY-FEE'],
               allowedWriteGlobs: ['domains/payments/clearing-ts/src/fee-router.mjs'],
             },
             {
@@ -1106,7 +1089,7 @@ async function main() {
           oracles: [
             {
               oracleId: 'orc-pay-fee',
-              reqIds: ['CLAR-PAY', 'REQ-PAY-FEE'],
+              reqIds: [clarificationReqId, 'REQ-PAY-FEE'],
               kind: 'unit',
               argv: [process.execPath, '--test', 'domains/payments/clearing-ts/tests/fee-router.test.mjs'],
               lockedTestPaths: ['domains/payments/clearing-ts/tests/fee-router.test.mjs'],
@@ -1388,6 +1371,11 @@ async function main() {
       true,
     );
     writeFileSync(join(wtPayments, 'domains/payments/clearing-ts/tests/clearing-limit.test.mjs'), PAY_CLEARING_LIMIT_STRONG_TEST, 'utf8');
+    await reviewAmendedT3Fixture(hostPay, payCtx, {
+      id: 'wf-pay-revised-preflight',
+      summary: 'The amended payments review pins the exact >= threshold and preserves sparse scope.',
+      evidence: 'domains/payments/clearing-ts/tests/clearing-limit.test.mjs',
+    });
     assert.equal(
       parseJson(
         await hostPay.callTool(
@@ -1525,7 +1513,7 @@ async function main() {
         result: Promise.resolve({
           verdict: 'READY_FOR_100PCT_CLOSEOUT',
           requirementAudit: [
-            { reqId: 'CLAR-PAY', status: 'VERIFIED_100', evidenceRef: 'domains/payments/clearing-ts/src/clearing-limit.mjs:1', evidenceSymbol: 'meetsClearingThreshold', gap: '' },
+            { reqId: clarificationReqId, status: 'VERIFIED_100', evidenceRef: 'domains/payments/clearing-ts/src/clearing-limit.mjs:1', evidenceSymbol: 'meetsClearingThreshold', gap: '' },
             { reqId: 'REQ-PAY-FEE', status: 'VERIFIED_100', evidenceRef: 'domains/payments/clearing-ts/src/fee-router.mjs:1', evidenceSymbol: 'routeClearingFee', gap: '' },
             { reqId: 'REQ-PAY-LIMIT', status: 'VERIFIED_100', evidenceRef: 'domains/payments/clearing-ts/src/clearing-limit.mjs:2', evidenceSymbol: 'meetsClearingThreshold', gap: '' },
             { reqId: 'REQ-PAY-GO', status: 'VERIFIED_100', evidenceRef: 'domains/payments/settlement-go/ledger/settlement.go:10', evidenceSymbol: 'NetSettlement', gap: '' },

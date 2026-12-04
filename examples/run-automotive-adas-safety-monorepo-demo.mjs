@@ -18,6 +18,7 @@
  * Run with: node examples/run-automotive-adas-safety-monorepo-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
@@ -1126,8 +1127,7 @@ async function main() {
     };
   });
 
-  assert.equal(parseJson(await host.callBerryTool('berry_plan', { action: 'preflight' }, execCtx)).ok, true);
-  assert.equal(parseJson(await host.callBerryTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx)).ok, true);
+  await reviewT3Fixture(host, execCtx);
 
   const lockRes = parseJson(
     await host.callBerryTool(

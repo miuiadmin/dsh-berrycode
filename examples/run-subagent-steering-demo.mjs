@@ -6,6 +6,7 @@
  * Run with: node examples/run-subagent-steering-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -512,8 +513,7 @@ try {
       }),
     };
   });
-  assert.equal(parseJson(await host.callTool('berry_plan', { action: 'preflight' }, leadExec)).ok, true);
-  assert.equal(parseJson(await host.callTool('berry_plan', { action: 'record_clarification', items: [] }, leadExec)).ok, true);
+  await reviewT3Fixture(host, leadExec);
 
   const lockRes = parseJson(
     await host.callTool(

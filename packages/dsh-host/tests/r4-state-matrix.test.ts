@@ -21,6 +21,7 @@ import {
   createBerryToolDefinitions,
   executeBerryCommand,
 } from '../src/index.js';
+import { seedClosedClarification } from './clarification-fixture.js';
 
 type PreStep = (p: DshPreStepPayload, n: () => Promise<DshPreStepDecision>) => Promise<DshPreStepDecision>;
 
@@ -219,6 +220,7 @@ describe('§3.2 SCOPING — test allowlist + diff-guard', () => {
       runId: 'run-lock', workspaceRoot: repo, ownerSessionId: 's-lock', ownerPid: process.pid, leaseMs: 60_000, tier: 2,
       state: 'SCOPING', originalObjective: 'Lock', baseCommitSha: '0'.repeat(40),
     });
+    seedClosedClarification(store, 'run-lock');
     state.latchSessionRun('s-lock', 'run-lock', repo, 2);
     mkdirSync(join(repo, 'tests'));
     writeFileSync(join(repo, 'tests/a.test.ts'), "import { it } from 'vitest';\nit.only('x', () => {});\n");

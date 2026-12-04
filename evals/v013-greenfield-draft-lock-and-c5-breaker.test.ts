@@ -537,6 +537,9 @@ describe('v0.1.3 E2E: greenfield draft-test first-green lock, prod closure exclu
 
     // Start Run so baseCommitSha captures HEAD (contains tests/existing.test.mjs, NOT tests/new-feature.test.mjs)
     const startText = await harness.runCommand('berry', 'Add greet feature while preserving existing doubleVal', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Add greet feature while preserving existing doubleVal'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     expect(startText).toContain('SCOPING');
 
     const store = state.stores.get(repoRoot);
@@ -780,6 +783,9 @@ describe('v0.1.3 E2E: greenfield draft-test first-green lock, prod closure exclu
     const execCtx = makeExecCtx('sess-v013-t2', repoRoot);
 
     await harness.runCommand('berry', 'Fix services/app calc addition bug', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Fix services/app calc addition bug'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
@@ -927,6 +933,9 @@ describe('v0.1.3 E2E: greenfield draft-test first-green lock, prod closure exclu
     expect(threshold).toBe(6);
 
     await harness.runCommand('berry', 'Fix counter increment with guarded lease', execCtx);
+    expect(parseJson(await harness.callTool('berry_plan', {
+      action: 'preflight', evidence: ['Fix counter increment with guarded lease'], blockingQuestions: [],
+    }, execCtx))).toMatchObject({ ok: true, clarification: { status: 'closed' } });
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
@@ -1140,10 +1149,8 @@ describe('v0.1.3 E2E: greenfield draft-test first-green lock, prod closure exclu
     );
     expect(preflightRes).toMatchObject({ ok: true, workflowId: 'wf-preflight-v013-t4' });
 
-    const clarRes = parseJson<{ ok: boolean; ultracodeClarified: boolean }>(
-      await harness.callTool('berry_plan', { action: 'record_clarification', items: [] }, execCtx),
-    );
-    expect(clarRes).toMatchObject({ ok: true, ultracodeClarified: true });
+    const clarRes = parseJson(await harness.callTool('berry_plan', { action: 'record_clarification' }, execCtx));
+    expect(clarRes).toMatchObject({ ok: true, clarification: { status: 'closed' } });
 
     // 2) lock_plan with Slice 1 (concrete task T-S1 -> REQ-S1, ORA-S1) AND unrefined Sketch Slice 2 (S-2 -> REQ-S2, ORA-S2)
     //    Notice REQ-S2 is active and ORA-S2 remains UNVERIFIED throughout Slice 1!

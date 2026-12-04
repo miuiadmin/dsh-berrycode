@@ -657,6 +657,13 @@ describe('Suite 1: Strict DSH 0.2.2-rc.5 snapshotJsonValue() Lossless-JSON Audit
     ];
 
     for (const { tool, args, out } of liveExecOutputs) {
+      if (args.action === 'lock_plan') {
+        // This is the wrong-state guard in EXECUTING, not a missing SCOPING proof.
+        expect(out.isError).toBe(true);
+        expect(JSON.parse(String(out.content))).toMatchObject({
+          code: 'GUARD_BLOCKED', detail: expect.stringContaining('active root session can clarify and lock a SCOPING run'),
+        });
+      }
       expect(() => assertDshSnapshotJsonValue(out), `${tool.name} raw execute result must pass snapshotJsonValue`).not.toThrow();
       const rendered = tool.output!.render!(args, out);
       expect(Array.isArray(rendered)).toBe(true);

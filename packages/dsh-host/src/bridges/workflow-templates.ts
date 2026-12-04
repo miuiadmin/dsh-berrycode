@@ -33,6 +33,7 @@ export interface PreflightAutoDecision {
 }
 
 export interface BlockingQuestionOption {
+  readonly id?: string;
   readonly label: string;
   readonly description: string;
 }
@@ -43,6 +44,8 @@ export interface BlockingQuestion {
   readonly question: string;
   readonly multi_select: boolean;
   readonly options: readonly BlockingQuestionOption[];
+  readonly recommendedOptionId?: string;
+  readonly dependsOn?: { readonly questionId: string; readonly optionId: string };
 }
 
 export interface PreflightReport {
@@ -72,7 +75,7 @@ export const ASSESSMENT_ROLE_SPECS: readonly AuditRoleSpec[] = Object.freeze([
 
 export const PREFLIGHT_WORKFLOW_META = Object.freeze({
   name: 'ultracode-preflight-discovery',
-  description: 'Host-owned 3-way read-only preflight discovery + single-shot clarification synthesizer.',
+  description: 'Host-owned 3-way read-only preflight discovery and dependency-aware clarification synthesis.',
 });
 
 export const PREFLIGHT_WORKFLOW_SCRIPT = `
@@ -117,8 +120,8 @@ const [codebase, decomposed, triaged] = await parallel([
   ),
   () => agent(
     'STRICT READ-ONLY ambiguity-triager. ' + roPrefix +
-    'Separate codebase-derivable auto-decisions from truly blocking human forks ' +
-    '(max 8 questions, each with Recommended option) for objective: ' + obj,
+    'Separate codebase-derivable defaults from blocking product decisions. ' +
+    'Capture the conditions under which an answer opens a new decision; do not ask the user. Objective: ' + obj,
     { label: 'ambiguity-triager', phase: 'preflight-discovery' },
   ),
 ]);
@@ -161,19 +164,27 @@ const schema = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['id', 'header', 'question', 'options', 'multi_select'],
+        required: ['id', 'header', 'question', 'options', 'multi_select', 'recommendedOptionId'],
         properties: {
           id: { type: 'string' },
           header: { type: 'string' },
           question: { type: 'string' },
-          multi_select: { type: 'boolean' },
+          multi_select: { type: 'boolean', enum: [false] },
+          recommendedOptionId: { type: 'string' },
+          dependsOn: {
+            type: 'object',
+            required: ['questionId', 'optionId'],
+            additionalProperties: false,
+            properties: { questionId: { type: 'string' }, optionId: { type: 'string' } },
+          },
           options: {
             type: 'array',
             items: {
               type: 'object',
               additionalProperties: false,
-              required: ['label', 'description'],
+              required: ['id', 'label', 'description'],
               properties: {
+                id: { type: 'string' },
                 label: { type: 'string' },
                 description: { type: 'string' },
               },
@@ -187,7 +198,10 @@ const schema = {
 const result = await agent(
   'STRICT READ-ONLY preflight-synthesizer. ${READ_ONLY_RULES}' +
   'Do not inspect files again: synthesize from the 3 discovery inputs below and return via structured_output. ' +
-  'Return <=8 deduplicated blockingQuestions, or [] when the objective already specifies all contracts.\\n' +
+  'Return a deduplicated graph of all blocking decisions, never an arbitrary subset. ' +
+  'Use short alphanumeric question and option IDs. Give each option a consequence and identify the recommendation by ID. ' +
+  'A dependent question must cite the earlier questionId and optionId that makes it necessary. ' +
+  'Independent questions have no dependsOn. Emit [] only when no decision requires human input.\\n' +
   // Plain joined text, not JSON: no quote escaping, so the 3 x 768 B budget is spent on content, not on escaped quotes.
   fence('discovery', ['[codebase]', clip(codebase), '[decomposed]', clip(decomposed), '[triaged]', clip(triaged)].join('\\n')),
   { label: 'preflight-synthesizer', phase: 'preflight-synthesis', schema },

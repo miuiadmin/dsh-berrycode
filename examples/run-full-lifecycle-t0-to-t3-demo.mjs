@@ -5,6 +5,7 @@
  * Run with: node examples/run-full-lifecycle-t0-to-t3-demo.mjs
  */
 import assert from 'node:assert/strict';
+import { fixtureDecision, reviewT2Fixture, reviewT3Fixture } from './lib/clarification-fixture.mjs';
 import { perfBudget, machineBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -508,6 +509,7 @@ try {
   console.log(`Pure capsule   : ${t2ScopingBytes} B (<= 260 B) | ${t2ScopingCapsule}`);
   console.log(`Dock active    : Dock=T2 | [${t2Dock.viewModel.badge}] ${t2Dock.viewModel.text}`);
 
+  await reviewT2Fixture(host, execCtx, 'tests/tax.test.mjs');
   const t2Lock = parseJson(
     await host.callTool(
       'berry_plan',
@@ -645,45 +647,14 @@ try {
           { id: 'REQ-LEDGER-1', kind: 'REQ', statement: 'Implement convertCurrency and sumLedgerInBase in src/ledger.mjs', source: 'objective' },
         ],
         autoResolvedDecisions: [{ topic: 'Test runner', decision: 'node --test', evidence: 'tests/ledger.test.mjs:1' }],
-        blockingQuestions: [
-          {
-            id: 'Q1',
-            header: 'Ledger rounding',
-            question: 'Round base-currency ledger conversions and sums to 2 decimal places?',
-            multi_select: false,
-            options: [{ label: '2 decimals (Recommended)', description: 'Standard minor-unit currency rounding' }],
-          },
-        ],
+        blockingQuestions: [fixtureDecision('Q1', 'Ledger rounding', 'Round base-currency ledger conversions and sums to 2 decimal places?', 'Use 2-decimal minor-unit rounding', 'Retain unrounded amounts and sums')],
       }),
     };
   });
-  const preflight = parseJson(await host.callTool('berry_plan', { action: 'preflight' }, execCtx));
-  assert.equal(preflight.ok, true);
-  assert.equal(preflight.blockingQuestions.length, 1);
-
-  // ask_user_question capture -> record_clarification
-  await host.dispatchTool('ask_user_question', {}, execCtx, async () => ({
-    isError: false,
-    content: JSON.stringify({
-      status: 'answered',
-      answers: [{ id: 'Q1', selected: ['2 decimals (Recommended)'] }],
-    }),
-  }));
-  const clar = parseJson(
-    await host.callTool(
-      'berry_plan',
-      {
-        action: 'record_clarification',
-        items: [{ reqId: 'CLAR-LEDGER-1', statement: 'Round converted amounts and ledger sums to 2 decimal places' }],
-      },
-      execCtx,
-    ),
-  );
-  assert.equal(clar.ok, true);
-  assert.equal(clar.ultracodeClarified, true);
-  console.log(
-    `Preflight/Clar : workflow=${preflight.workflowId} | ask_user_question captured -> CLAR-LEDGER-1 (ultracodeClarified=${clar.ultracodeClarified})`,
-  );
+  const { preflight, clarificationReqId } = await reviewT3Fixture(host, execCtx, { 'Q1': 'accept' });
+  assert.equal(store.getActiveRun(repoRoot).ultracodeClarified, true);
+  // Preserve the recognizable demo scenario label; plan bindings use the actual ID.
+  console.log(`Preflight/Clar : workflow=${preflight.workflowId} | ask_user_question captured -> CLAR-LEDGER-1 (ultracodeClarified=${store.getActiveRun(repoRoot).ultracodeClarified}) | requirement=${clarificationReqId}`);
 
   // lock_plan with slice S-1 + task u-ledger + oracle orc-ledger
   const t3Lock = parseJson(
@@ -705,7 +676,7 @@ try {
             seq: 1,
             isSketch: false,
             title: 'Multi-currency ledger slice',
-            reqIds: ['REQ-LEDGER-1', 'CLAR-LEDGER-1'],
+            reqIds: ['REQ-LEDGER-1', clarificationReqId],
           },
           {
             unitId: 'u-ledger',
@@ -714,14 +685,14 @@ try {
             seq: 1,
             wave: 1,
             title: 'Implement multi-currency ledger helpers',
-            reqIds: ['REQ-LEDGER-1', 'CLAR-LEDGER-1'],
+            reqIds: ['REQ-LEDGER-1', clarificationReqId],
             allowedWriteGlobs: ['src/ledger.mjs'],
           },
         ],
         oracles: [
           {
             oracleId: 'orc-ledger',
-            reqIds: ['REQ-LEDGER-1', 'CLAR-LEDGER-1'],
+            reqIds: ['REQ-LEDGER-1', clarificationReqId],
             kind: 'unit',
             argv: [process.execPath, '--test', 'tests/ledger.test.mjs'],
             lockedTestPaths: ['tests/ledger.test.mjs'],
@@ -794,7 +765,7 @@ try {
         verdict: 'CONTINUE',
         requirementAudit: [
           { reqId: 'REQ-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', evidenceSymbol: 'convertCurrency', gap: '' },
-          { reqId: 'CLAR-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', evidenceSymbol: 'sumLedgerInBase', gap: '' },
+          { reqId: clarificationReqId, status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', evidenceSymbol: 'sumLedgerInBase', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
         planMandatedDefects: [],
@@ -822,7 +793,7 @@ try {
         verdict: 'READY_FOR_100PCT_CLOSEOUT',
         requirementAudit: [
           { reqId: 'REQ-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:1', evidenceSymbol: 'convertCurrency', gap: '' },
-          { reqId: 'CLAR-LEDGER-1', status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', evidenceSymbol: 'sumLedgerInBase', gap: '' },
+          { reqId: clarificationReqId, status: 'VERIFIED_100', evidenceRef: 'src/ledger.mjs:6', evidenceSymbol: 'sumLedgerInBase', gap: '' },
         ],
         evidenceAudit: { allOraclesProvenAndFresh: true, blockingFindings: [] },
         planMandatedDefects: [],

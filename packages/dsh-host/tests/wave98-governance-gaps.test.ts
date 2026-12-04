@@ -1,7 +1,7 @@
 /**
  * Wave 98（dsh-host Wave 97 审计残项）回归：
  * - F8：Run 启动前已存活的 PTY/后台壳会话必须计入该 Run 的背景写者，unit_ready 硬门禁必须看见它们；job/settled 后解除。
- * - F12：T3 澄清门禁必须绑定 preflight 的 blocking question id，答非阻塞问题不得通关；legacy 回执退回计数检查并在 detail 标注。
+ * - F12：T3 澄清门禁绑定当前预研问题；旧内存回执或无问答工具均不能替代人工选择。
  */
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -92,63 +92,67 @@ describe('Wave 98 F8 — pre-existing PTY/background sessions are seeded into th
   });
 });
 
-describe('Wave 98 F12 — the T3 clarification gate is bound to blocking question ids', () => {
+describe('Wave 98 F12 — the T3 gate requires host-verified current clarification', () => {
   const blocking = [
-    { id: 'Q1', header: 'Auth', question: 'JWT or session?', multi_select: false, options: [{ label: 'JWT (Recommended)', description: 'Stateless' }, { label: 'Session', description: 'Stateful' }] },
-    { id: 'Q2', header: 'Docs', question: 'Generate docs?', multi_select: false, options: [{ label: 'No (Recommended)', description: 'Skip' }] },
+    { id: 'Q1', header: 'Auth', question: 'JWT or session?', multi_select: false as const, recommendedOptionId: 'JWT',
+      options: [{ id: 'JWT', label: 'JWT', description: 'Stateless' }, { id: 'SESSION', label: 'Session', description: 'Stateful' }] },
+    { id: 'Q2', header: 'Docs', question: 'Generate docs?', multi_select: false as const, recommendedOptionId: 'NO',
+      options: [{ id: 'NO', label: 'No', description: 'Keep docs as-is' }, { id: 'YES', label: 'Yes', description: 'Generate docs' }] },
   ];
-  const hooks = (canAskUser?: boolean): ToolHostHooks => ({
+  const hooks: ToolHostHooks = {
     runPreflightWorkflow: async () => ({ workflowId: 'wf-w98', blockingQuestions: blocking }),
-    ...(canAskUser === undefined ? {} : { canAskUser: () => canAskUser }),
+  };
+
+  it('persists the precise blocking questions and rejects model-authored CLAR items', async () => {
+    const { store, runId, call } = setup({ tier: 3, hooks, canAskUser: true });
+    const preflight = await call('berry_plan', { action: 'preflight' });
+    expect(preflight.isError, String(preflight.content)).toBe(false);
+    expect(bodyOf(preflight)).toMatchObject({
+      workflowId: 'wf-w98', canAskUser: true,
+      clarification: { status: 'awaiting', questionsShown: 2, roundsUsed: 1, questions: blocking.map(({ multi_select: _, ...q }) => q) },
+    });
+    const revision = store.runInShortTx((tx) => tx.getRun(runId)!).objectiveRevision;
+    const checkpoint = store.getClarificationCheckpoint(runId, revision)!;
+    expect(JSON.parse(checkpoint.payloadJson)).toMatchObject({
+      proof: { kind: 'workflow', workflowId: 'wf-w98' },
+      snapshot: { rounds: [{ status: 'issued', answers: [] }] },
+    });
+
+    const authored = await call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'JWT and no docs' }] });
+    expect(authored.isError).toBe(true);
+    expect(bodyOf(authored)).toMatchObject({ code: 'GUARD_BLOCKED', detail: expect.stringContaining('model-authored CLAR') });
+    expect(store.getClarificationCheckpoint(runId, revision)).toEqual(checkpoint);
+    expect(store.runInShortTx((tx) => tx.listRequirements(runId))).toEqual([]);
   });
 
-  it('persists ids/options, rejects a NON-blocking answer, and succeeds only when every blocking id is answered', async () => {
-    const { state, runId, call } = setup({ tier: 3, hooks: hooks() });
-    expect((await call('berry_plan', { action: 'preflight' })).isError).toBe(false);
-    const receipt = state.preflightReceipts.get(runId)!;
-    expect(receipt.blockingQuestionIds).toEqual(['Q1', 'Q2']);
-    expect(receipt.blockingQuestionOptions).toEqual({ Q1: ['JWT (Recommended)', 'Session'], Q2: ['No (Recommended)'] });
-
-    // Trivial/non-blocking question answered: must NOT satisfy the gate.
-    state.clarificationAnswers.set(runId, [{ questionId: 'Q9', answer: 'trivial' }]);
-    const unrelated = await call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Self-composed' }] });
-    expect(unrelated.isError).toBe(true);
-    expect(bodyOf(unrelated).code).toBe('GUARD_BLOCKED');
-    expect(String(bodyOf(unrelated).detail)).toContain('Q1, Q2');
-
-    // Partial coverage: still blocked on the missing blocking id.
-    state.clarificationAnswers.set(runId, [{ questionId: 'Q1', answer: 'JWT' }]);
-    const partial = await call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'JWT' }] });
-    expect(partial.isError).toBe(true);
-    expect(String(bodyOf(partial).detail)).toContain('Q2');
-
-    // Every blocking id answered -> succeeds and hard-closes clarification.
-    state.clarificationAnswers.set(runId, [{ questionId: 'Q1', answer: 'JWT' }, { questionId: 'Q2', answer: 'No' }]);
-    const ok = await call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'JWT stateless' }, { reqId: 'CLAR-2', statement: 'No docs' }] });
-    expect(ok.isError).toBe(false);
-    expect(bodyOf(ok)).toMatchObject({ ok: true, clarifiedCount: 2, ultracodeClarified: true });
-    expect(bodyOf(ok).legacyReceipt).toBeUndefined();
-  });
-
-  it('keeps legacy receipts on the old count check and marks them legacy in the detail/payload', async () => {
-    const { state, runId, call } = setup({ tier: 3, hooks: hooks() });
+  it('does not upgrade legacy count-only receipts or unbound answers into current approval', async () => {
+    const { state, store, runId, call } = setup({ tier: 3, hooks, canAskUser: true });
     state.preflightReceipts.set(runId, { runId, workflowId: 'wf-legacy', blockingQuestionCount: 2, completedAt: Date.now() });
-    const noAnswer = await call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'x' }] });
-    expect(noAnswer.isError).toBe(true);
-    expect(String(bodyOf(noAnswer).detail)).toContain('legacy receipt');
+    state.clarificationAnswers.set(runId, [{ questionId: 'Q1', answer: 'JWT' }, { questionId: 'Q2', answer: 'No' }]);
+    const legacy = await call('berry_plan', { action: 'record_clarification' });
+    expect(legacy.isError).toBe(true);
+    expect(bodyOf(legacy).detail).toContain('Preflight must complete');
 
-    state.clarificationAnswers.set(runId, [{ questionId: 'anything', answer: 'human said so' }]);
-    const legacyOk = await call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'x' }] });
-    expect(legacyOk.isError).toBe(false);
-    expect(bodyOf(legacyOk).legacyReceipt).toBe(true);
+    const preflight = await call('berry_plan', { action: 'preflight' });
+    const pending = await call('berry_plan', { action: 'record_clarification' });
+    expect(bodyOf(preflight)).toMatchObject({ workflowId: 'wf-w98', clarification: { status: 'awaiting' } });
+    expect(bodyOf(pending).clarification).toEqual(bodyOf(preflight).clarification);
+    expect(store.runInShortTx((tx) => tx.getRun(runId)?.ultracodeClarified)).toBe(false);
   });
 
-  it('keeps the documented headless recommended-defaults path (no ask tool) working', async () => {
-    const { state, runId, call } = setup({ tier: 3, hooks: hooks(), canAskUser: false });
-    expect((await call('berry_plan', { action: 'preflight' })).isError).toBe(false);
-    expect(state.preflightReceipts.get(runId)?.blockingQuestionIds).toEqual(['Q1', 'Q2']);
-    const ok = await call('berry_plan', { action: 'record_clarification', items: [{ reqId: 'CLAR-1', statement: 'Use recommended defaults' }] });
-    expect(ok.isError).toBe(false);
-    expect(bodyOf(ok)).toMatchObject({ ok: true, ultracodeClarified: true, mode: 'headless_recommended_defaults' });
+  it('stays locked without a human reply even when headless questions have recommendations', async () => {
+    const { store, runId, call } = setup({ tier: 3, hooks, canAskUser: false });
+    const preflight = await call('berry_plan', { action: 'preflight' });
+    expect(bodyOf(preflight)).toMatchObject({
+      canAskUser: false,
+      clarification: { status: 'awaiting', textReplyExample: expect.stringMatching(/^berry reply C[0-9a-f]+ Q1=JWT Q2=NO$/) },
+    });
+    const pending = await call('berry_plan', { action: 'record_clarification' });
+    expect(bodyOf(pending).clarification).toEqual(bodyOf(preflight).clarification);
+    const lock = await call('berry_plan', { action: 'lock_plan' });
+    expect(lock.isError).toBe(true);
+    expect(bodyOf(lock)).toMatchObject({ code: 'GUARD_BLOCKED', detail: expect.stringContaining('current revision clarification') });
+    expect(store.runInShortTx((tx) => tx.getRun(runId))).toMatchObject({ state: 'SCOPING', ultracodeClarified: false });
+    expect(store.runInShortTx((tx) => tx.listRequirements(runId))).toEqual([]);
   });
 });

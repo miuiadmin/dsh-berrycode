@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Script, createContext } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
+import { seedClosedClarification } from '../packages/dsh-host/tests/clarification-fixture.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const DSH_HOST_DIR = join(REPO_ROOT, 'packages', 'dsh-host');
@@ -1076,6 +1077,14 @@ describe('Suite 5: Real DSH 0.2.2-rc.5 Strict Contract Regressions (Tools/Host/H
     const workDir = makeTempDir('berry-rc5-s5a-');
     const repoDir = initTempGitRepo(workDir, 'repo');
     const wdOverrideDir = initTempGitRepo(workDir, 'repo-wd');
+    const lockedTestPath = 'tests/compat.test.mjs';
+    mkdirSync(join(repoDir, 'tests'));
+    writeFileSync(join(repoDir, lockedTestPath), [
+      "import assert from 'node:assert/strict';",
+      "import test from 'node:test';",
+      "import { VERSION } from '../src/app.ts';",
+      "test('preserves the compatibility version', () => assert.equal(VERSION, '0.1.1'));",
+    ].join('\n') + '\n', 'utf8');
     const dshHome = join(workDir, '.dsh');
     mkdirSync(dshHome, { recursive: true });
 
@@ -1150,6 +1159,7 @@ describe('Suite 5: Real DSH 0.2.2-rc.5 Strict Contract Regressions (Tools/Host/H
 
     const retained = acquireRetainedState('dsh-berrycode').state as {
       sessionToRun: Map<string, { runId: string; tier: number; workspaceRoot: string }>;
+      stores: Map<string, Parameters<typeof seedClosedClarification>[0]>;
       childToRootSession: Map<string, string>; childPolicies: Map<string, string>; childAgentToSession: Map<string, string>;
       clearSessionRun: (s: string) => void; disposeAllStores: () => void; issueHumanAmendToken: (r: string, n: string) => void;
     };
@@ -1168,13 +1178,11 @@ describe('Suite 5: Real DSH 0.2.2-rc.5 Strict Contract Regressions (Tools/Host/H
     expect(wdStart.ok).toBe(true);
     expect(retained.sessionToRun.get('sess-wd')?.workspaceRoot).toBe(wdOverrideDir);
 
-    // DSH-HOST-01 + F-GS-01: /ultracode resolves agent via agents.get(sid) (no bySession) & calls goals.create(agent, req)
+    // DSH-HOST-01: /ultracode accepts the rc.5 session shape without an explicit agent.
     const ultraCmd = registeredCmds.get('ultracode')!;
     const startRes = await ultraCmd.handler!({ rawInput: 'Real rc.5 run', session: { id: sid, header: { cwd: repoDir } } });
     expect(startRes.ok).toBe(true);
-    expect(goalCreateCalls).toHaveLength(1);
-    expect(goalCreateCalls[0]?.[0]).toBe(realAgent);
-    expect((goalCreateCalls[0]?.[1] as { objective: string }).objective).toBe('Real rc.5 run');
+    expect(goalCreateCalls).toHaveLength(0);
 
     // DSH-TOOLS-01: when receives ToolActivationContext { agent, modelSelection, signal } where agent has ONLY id + session.id
     for (const { def, opts } of registeredTools) {
@@ -1198,13 +1206,35 @@ describe('Suite 5: Real DSH 0.2.2-rc.5 Strict Contract Regressions (Tools/Host/H
     expect(cap.text({ agent: { id: 'sub-depth', session: { id: sid, header: { delegationDepth: 1 } } } })).toBe('');
     expect(cap.text({ agent: { id: 'sub-parent', session: { id: sid, header: { parentSession: sid } } } })).toBe('');
 
+    // F-GS-01: the registered tool creates the native goal only after a valid lock,
+    // resolving the agent via agents.get(sid) (no bySession and no exec.agent).
+    const { runId, workspaceRoot } = retained.sessionToRun.get(sid)!;
+    const planTool = registeredTools.find((t) => t.def.name === 'berry_plan')!.def as { execute: (a: Record<string, unknown>, e: Record<string, unknown>) => Promise<{ isError?: boolean; content?: string }> };
+    const lockArgs = {
+      action: 'lock_plan',
+      reqs: [{ reqId: 'REQ-1', kind: 'REQ', statement: 'Preserve the app version export for compatibility' }],
+      units: [{ unitId: 'u-compat', kind: 'task', seq: 1, reqIds: ['REQ-1'], allowedWriteGlobs: ['src/app.ts'] }],
+      oracles: [{ oracleId: 'o-compat', kind: 'unit', reqIds: ['REQ-1'], argv: ['node', '--test', lockedTestPath], lockedTestPaths: [lockedTestPath] }],
+    };
+    const lockPlan = () => planTool.execute(lockArgs, { token: Symbol('dsh.tool.execution'), callId: 'call-lock', name: 'berry_plan', arguments: lockArgs, sessionId: sid });
+    const rejected = await lockPlan();
+    expect(rejected.isError).toBe(true);
+    expect(rejected.content).toContain('clarification');
+    expect(goalCreateCalls).toHaveLength(0);
+
+    seedClosedClarification(retained.stores.get(workspaceRoot)!, runId);
+    const lock = await lockPlan();
+    expect(lock.isError, String(lock.content)).toBe(false);
+    expect(svc.getActiveRunSummary(sid)).toMatchObject({ state: 'EXECUTING' });
+    expect(goalCreateCalls).toHaveLength(1);
+    expect(goalCreateCalls[0]?.[0]).toBe(realAgent);
+    expect(goalCreateCalls[0]?.[1]).toEqual({ objective: 'Real rc.5 run' });
+
     // DSH-HOST-03: onAmended cancels child subagent with ONLY agents.list()/get() and agent.session.id (no sessionId, no bySession)
-    const runId = retained.sessionToRun.get(sid)!.runId;
     const childAgent = { id: 'child-rc5-amend', session: { id: 'child-rc5-amend-sess', header: { parentSession: sid } } };
     agentsById.set(childAgent.id, childAgent);
     retained.childToRootSession.set(childAgent.session.id, sid);
     retained.issueHumanAmendToken(runId, 'Add rc5 amend test');
-    const planTool = registeredTools.find((t) => t.def.name === 'berry_plan')!.def as { execute: (a: Record<string, unknown>, e: Record<string, unknown>) => Promise<{ isError?: boolean; content?: string }> };
     await planTool.execute({ action: 'amend', newObjective: 'Updated rc5 objective', impactedUnitIds: [] }, { token: Symbol('dsh.tool.execution'), callId: 'call-amend', name: 'berry_plan', arguments: {}, agent: realAgent });
     expect(cancelledSubagents).toContain('child-rc5-amend');
 
