@@ -21,6 +21,8 @@
  */
 import { verifyEventHashChain, type RunOutcome, type RunState } from '@berrycode/core';
 
+import { isLiveOwner } from './sqlite-store-lease.js';
+
 interface RunConsistencyRow {
   readonly run_id: string;
   readonly state: string;
@@ -119,3 +121,96 @@ export function verifyRunsEventConsistency(db: ReadDb): string | null {
   }
   return null;
 }
+
+/** 重键判定结果：`rekeyed` 为可重键的 Run id，`refused` 为被拒绝项。 */
+export interface RekeyPlan {
+  readonly rekeyed: readonly string[];
+  readonly refused: readonly { readonly runId: string; readonly ownerSessionId: string; readonly ownerPid: number }[];
+}
+
+/** Demo #64：重键候选行（`workspace_root` 下的全部 Run）。 */
+export interface RekeyCandidateRow {
+  readonly run_id: unknown;
+  readonly owner_session_id: unknown;
+  readonly owner_pid: unknown;
+}
+
+/** 重键候选的完整行（含 `lease_expires_at`，判定需要）。 */
+export interface RekeyFullRow {
+  readonly run_id: unknown;
+  readonly owner_session_id: unknown;
+  readonly owner_pid: unknown;
+  readonly lease_expires_at: unknown;
+}
+
+/** 取出 `workspace_root` 下的全部 Run 行（重键候选）。 */
+export const rekeyCandidateRows = (
+  db: { prepare: (sql: string) => { all: (...args: string[]) => unknown } },
+  workspaceRoot: string,
+): RekeyFullRow[] =>
+  db.prepare('SELECT * FROM runs WHERE workspace_root=?').all(workspaceRoot) as RekeyFullRow[];
+
+/** 重键候选的行 id 列表（用于返回 `rekeyed`）。 */
+export const rekeyRowIds = (rows: readonly RekeyFullRow[]): string[] => rows.map((r) => String(r.run_id));
+
+
+/**
+ * V2-R3 S1 / Demo #64：重键前逐 Run 判定能否安全重键（纯函数，无 I/O、无事务；调用方保持原有事务边界与写库语句）。
+ * 一个 Run 被拒绝，当且仅当它不是本 store 持有、租约仍有效，且属主仍存活
+ * （本地存活会话或属主进程存活；属主是本进程时视为存活，避免 pid 复用误判）。
+ */
+export const rekeyRefusalsFrom = (input: {
+  readonly rows: readonly RekeyCandidateRow[];
+  readonly heldBy: (runId: string) => string | undefined;
+  readonly leaseValidOf: (run: RekeyCandidateRow) => boolean;
+  readonly ownerLiveOf: (run: RekeyCandidateRow) => boolean;
+  readonly selfPid: number;
+}): { readonly runId: string; readonly ownerSessionId: string; readonly ownerPid: number }[] =>
+  input.rows
+    .map((r) => ({
+      row: r,
+      runId: String(r.run_id),
+      ownerSessionId: String(r.owner_session_id),
+      ownerPid: Number(r.owner_pid),
+      liveLocal: isLiveOwner(String(r.run_id), String(r.owner_session_id)),
+    }))
+    .filter(
+      (r) =>
+        input.heldBy(r.runId) !== r.ownerSessionId &&
+        input.leaseValidOf(r.row) &&
+        (r.liveLocal || (r.ownerPid !== input.selfPid && input.ownerLiveOf(r.row))),
+    )
+    .map((r) => ({ runId: r.runId, ownerSessionId: r.ownerSessionId, ownerPid: r.ownerPid }));
+
+/** 重键目标工作树是否已被某个活跃 Run 占用。 */
+export const rekeyTargetOccupied = (
+  db: { prepare: (sql: string) => { get: (...args: string[]) => unknown } },
+  toWs: string,
+): boolean => db.prepare("SELECT 1 FROM runs WHERE workspace_root=? AND state!='IDLE' LIMIT 1").get(toWs) !== undefined;
+
+/** 重键的写库部分（`runs` 与 `ledger_notes` 的 `workspace_root` 一并改）。 */
+export const applyRekey = (db: { prepare: (sql: string) => { run: (...args: string[]) => unknown } }, fromWs: string, toWs: string): void => {
+  db.prepare('UPDATE runs SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs);
+  db.prepare('UPDATE ledger_notes SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs);
+};
+
+/**
+ * Demo #64：重键的完整判定 —— 返回 `{ refused, rekeyed }` 或 null（需拒绝）。纯函数，调用方保持事务与写库。
+ */
+export const rekeyPlan = (input: {
+  readonly rows: readonly RekeyFullRow[];
+  readonly heldBy: (runId: string) => string | undefined;
+  readonly leaseValidOf: (run: RekeyFullRow) => boolean;
+  readonly ownerLiveOf: (run: RekeyFullRow) => boolean;
+  readonly selfPid: number;
+  readonly targetOccupied: boolean;
+}): RekeyPlan => {
+  const refused = rekeyRefusalsFrom({
+    rows: input.rows,
+    heldBy: input.heldBy,
+    leaseValidOf: (r) => input.leaseValidOf(r as RekeyFullRow),
+    ownerLiveOf: (r) => input.ownerLiveOf(r as RekeyFullRow),
+    selfPid: input.selfPid,
+  });
+  return refused.length > 0 || input.targetOccupied ? { rekeyed: [], refused } : { rekeyed: rekeyRowIds(input.rows), refused };
+};

@@ -1142,10 +1142,17 @@ describe('judge-runner: security hardening regressions (ENG-05/06/14/15)', () =>
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
 
     // Cold build creates gitignored dist/mod.mjs + dist/mod.d.ts on first run -> PASSES (no false TOCTOU!)
+    //
+    // R14: lock AFTER the first build. This case is about "build outputs must not be exempt from
+    // verification", not about "the lock must precede the build": locking before `dist/` exists freezes a
+    // dependency that cannot resolve at lock time, which now (by design) fails closed as a closure
+    // violation. The assertions below are unchanged.
+    execFileSync('npm', ['run', 'build'], { cwd: repo, stdio: 'pipe' });
+    const coldLockedClosure = computeTestClosureHashes(repo, ['tests/dist.test.mjs']);
     const cold = await runOracleInPlace(
       {
         repoRoot: repo, oracleId: 'O-COLD', kind: 'unit', argv: ['node', '--test', 'tests/dist.test.mjs'],
-        timeoutTier: 'fast_30s', lockedClosureHashes: computeTestClosureHashes(repo, ['tests/dist.test.mjs']), candidateTreeDigest: '',
+        timeoutTier: 'fast_30s', lockedClosureHashes: coldLockedClosure, candidateTreeDigest: '',
       },
       { runBuildBeforeTest: true },
     );

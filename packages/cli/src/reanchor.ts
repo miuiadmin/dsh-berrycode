@@ -57,6 +57,12 @@ export async function runCmdReanchor(deps: ReanchorDeps): Promise<V2CliResult> {
   } catch {
     /* absent */
   }
+  // R14-B：凭据属于「被修复前的 DB 内容」，一并作废，避免重启后的宿主据它继续写一个已不再可信的 Run。
+  try {
+    unlinkSync(engines.credentialPathFor(dbPath));
+  } catch {
+    /* absent */
+  }
   const cleared = clearTamperedRuns(sqlite, dbPath, tampered);
   if (cleared !== null) return fail(cleared);
   try {

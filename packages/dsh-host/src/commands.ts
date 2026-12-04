@@ -431,15 +431,21 @@ async function handleRollback(
   };
 }
 
+/**
+ * R14-B：`rc` 是否已经持有 `run`。owner 身份是持久化的（重启后仍在），所以快速路径不能只看内存能力；同理，一个
+ * 租主进程仍然存活的 PAUSED Run 不能被「本进程恰好也是 owner」这一事实骗去走「owner 已死」的接管。
+ */
+function ownsRunNow(store: SqliteStateStore, run: RunRecord, rc: ResolvedExecContext): boolean {
+  return run.ownerSessionId === rc.rootSessionId && store.isOwnerProcessLive(run) && run.leaseExpiresAt > Date.now();
+}
+
 /** 恢复类命令写前接管已过期/owner 已死的租约。 */
 function takeoverExpiredLease(
   store: SqliteStateStore,
   run: RunRecord,
   rc: ResolvedExecContext,
 ): CommandResult | undefined {
-  if (store.ownerSessionOf(run.runId) === rc.rootSessionId && run.leaseExpiresAt > Date.now()) {
-    return undefined;
-  }
+  if (ownsRunNow(store, run, rc)) return undefined;
   const paused = run.state === 'PAUSED';
   try {
     store.takeoverRunLease(run.runId, rc.rootSessionId, rc.pid, DEFAULT_LEASE_MS, paused ? () => false : undefined);
@@ -493,7 +499,7 @@ async function supersedeLeftoverPausedRun(
 }
 
 function claimOwnershipForAbort(store: SqliteStateStore, run: RunRecord, rc: ResolvedExecContext): void {
-  if (store.ownerSessionOf(run.runId) === rc.rootSessionId && run.leaseExpiresAt > Date.now()) return;
+  if (ownsRunNow(store, run, rc)) return;
   store.takeoverRunLease(
     run.runId,
     rc.rootSessionId,

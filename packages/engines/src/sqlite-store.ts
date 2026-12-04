@@ -16,10 +16,39 @@ import {
   type TimeoutTier,
 } from '@berrycode/core';
 import { isPidAlive, processStartEpoch } from './internal.js';
-import { createGuardedClock, isOwnerProcessAlive, leaseValid, MAX_LEASE_MS, type GuardedClock } from './sqlite-store-lease.js';
+import {
+  addLiveOwner,
+  clampLeaseMs,
+  createGuardedClock,
+  heartbeat,
+  isLiveOwner,
+  removeLiveOwner,
+  isOwnerProcessAlive,
+  leaseValid,
+  MAX_LEASE_MS,
+  RENEW_LEASE_SQL,
+  renewLeaseRow,
+  type GuardedClock,
+} from './sqlite-store-lease.js';
 import { runSqliteMigrations, SCHEMA_V1_OBJECTS } from './sqlite-migrations.js';
+import {
+  adoptCredentialOnHost,
+  makeCredentialHost,
+  claimAndCredential,
+  ownerSessionFrom,
+  recoveryPayloadOf,
+  rowSnapshotOf,
+  releaseHolder,
+  type CredentialHost,
+} from './sqlite-store-owner-credential.js';
 import { anchorPathFor, readStateAnchor, StateAnchorTracker, writeStateAnchor, type AnchorReadResult } from './sqlite-store-anchor.js';
-import { verifyRunsEventConsistency } from './sqlite-store-consistency.js';
+import {
+  applyRekey,
+  rekeyCandidateRows,
+  rekeyPlan,
+  rekeyTargetOccupied,
+  verifyRunsEventConsistency,
+} from './sqlite-store-consistency.js';
 export { anchorPathFor, readStateAnchor } from './sqlite-store-anchor.js';
 export { verifyRunsEventConsistency } from './sqlite-store-consistency.js';
 import {
@@ -64,6 +93,7 @@ import {
 import { sourcedNoteFromRow, stampLedgerNoteSource, type LedgerNoteInput, type SourcedLedgerNote } from './sqlite-store-note.js';
 
 export { processStartEpoch } from './internal.js';
+export { credentialPathFor, type OwnerCredential } from './sqlite-store-owner-credential.js';
 export { createGuardedClock, isOwnerProcessAlive, leaseValid, MAX_LEASE_MS, OWNER_START_SKEW_MS, type GuardedClock } from './sqlite-store-lease.js';
 export {
   buildFtsOrQuery,
@@ -97,8 +127,6 @@ interface SentinelTriple {
   readonly auxSha256: string;
 }
 
-const liveRunOwners = new Map<string, Set<string>>();
-
 export class SqliteStateStore implements StateStorePort {
   readonly dbPath: string;
   readonly #db: DatabaseSync;
@@ -116,6 +144,10 @@ export class SqliteStateStore implements StateStorePort {
     { readonly sessionId: string; readonly ownerPid: number; readonly leaseExpiresAt: number }
   >();
   #byOwner = false;
+  /** R14-B：`<state.db>.owner` 凭据的 dbPath（`:memory:` / 只读打开为 null：不读不写）。 */
+  readonly #credentialPath: string | null;
+  /** R14-B：本 store 的持有者标识（同一进程内多个 store 之间的认领互斥）。 */
+  readonly #holderId = `store-${Math.random().toString(36).slice(2)}`;
   #sentinel: SentinelTriple;
   #inTx = false;
   #lastRekey: RekeyResult | null = null;
@@ -150,11 +182,14 @@ export class SqliteStateStore implements StateStorePort {
     this.#readOnly = readOnly;
     this.#workspaces = new Set(workspaceRoot ? this.#expandWs(workspaceRoot) : []);
     this.#anchorPath = dbPath === ':memory:' ? null : anchorPathFor(dbPath);
+    this.#credentialPath = this.#anchorPath === null || readOnly ? null : dbPath;
     this.#anchorOnDisk = anchor;
     this.#assertSchemaInventory();
     this.#anchorTracker = this.#anchorPath === null || (readOnly && forensic) ? null : new StateAnchorTracker(this.#db);
     if (!(readOnly && forensic)) this.#assertOpenIntegrity();
     this.#sentinel = this.#captureSentinel();
+    // R14-B：重启后的宿主只认回「本进程写下、未被他人接管、且没有别的 store 还持有」的 Run。
+    if (this.#credentialPath !== null) adoptCredentialOnHost(this.#credentialHost());
     // First upgrade (existing DB, no anchor yet) and every writable open: materialise the anchor immediately.
     if (!readOnly) this.#writeAnchor();
   }
@@ -248,15 +283,25 @@ export class SqliteStateStore implements StateStorePort {
   #markOwner(runId: string, sessionId: string, ownerPid = process.pid, leaseExpiresAt = this.#now() + 1_800_000): void {
     this.#owners.set(runId, sessionId);
     this.#ownerMeta.set(runId, { sessionId, ownerPid, leaseExpiresAt });
-    const s = liveRunOwners.get(runId) ?? new Set<string>();
-    s.add(sessionId);
-    liveRunOwners.set(runId, s);
+    addLiveOwner(runId, sessionId);
+    if (this.#credentialPath !== null) {
+      const at = this.#credentialPath;
+      const id = this.#holderId;
+      claimAndCredential({
+        dbPath: at,
+        holderId: id,
+        runId,
+        sessionId,
+        ownerPid,
+        leaseExpiresAt,
+        startEpoch: (pid) => this.#processStartEpoch(pid),
+      });
+    }
   }
 
   #clearOwner(runId: string): void {
-    const s = this.#owners.get(runId);
-    if (s !== undefined) liveRunOwners.get(runId)?.delete(s);
-    if ((liveRunOwners.get(runId)?.size ?? 0) === 0) liveRunOwners.delete(runId);
+    if (this.#owners.get(runId) !== undefined) removeLiveOwner(runId, this.#owners.get(runId)!);
+    if (this.#credentialPath !== null) releaseHolder(this.#credentialPath, this.#holderId, runId);
     this.#owners.delete(runId);
     this.#ownerMeta.delete(runId);
   }
@@ -354,28 +399,48 @@ export class SqliteStateStore implements StateStorePort {
 
   /** 该 store 持有的 (runId -> owner session) 能力；未持有返回 null（写者必须失败关闭）。 */
   ownerSessionOf(runId: string): string | null {
-    return this.#owners.get(runId) ?? null;
+    return this.#owners.get(runId) ?? ownerSessionFrom({
+      rowOf: () => this.#credentialHost().rowOf(runId),
+      recoveryPayloadOf: () => this.#credentialHost().recoveryPayloadOf(runId),
+    });
   }
 
+  /** R14-B：凭据宿主适配（逻辑全部在 `sqlite-store-owner-credential.ts`）。 */
+  #credentialHost(): CredentialHost {
+    const db = this.#db;
+    return makeCredentialHost({
+      dbPath: this.#credentialPath ?? this.dbPath,
+      holderId: this.#holderId,
+      startEpoch: this.#processStartEpoch(process.pid),
+      now: () => this.#now(),
+      rowOf: (id) => rowSnapshotOf(db, id),
+      recoveryPayloadOf: (id) => recoveryPayloadOf(db, id),
+      markOwner: (id, sid, pid, lease) => this.#markOwner(id, sid, pid, lease),
+      markOwning: () => {
+        this.#byOwner = true;
+        this.#sentinel = this.#captureSentinel();
+      },
+    });
+  }
+
+  /**
+   * R14-A：Run 级写入的续约。谓词是「所有者身份 + 未超出防篡改窗口下界」，而不是「租约尚未过期」——旧谓词
+   * `lease_expires_at > now` 让超过租约的长步骤把所有者自己也永久锁死（且生产上原本没有任何续约路径）。失去所有权仍然失败关闭。
+   * 刻意不用 `lease_expires_at <= now + MAX_LEASE_MS`：新租约到期时刻恒早于该上界，谓词恒真即退化成无条件覆盖，会让任何
+   * 过期租约被静默复活（破坏 W101 F-01）。因此只拒绝「到期时刻早于 now - MAX」的陈旧行。
+   */
   #touchLease(runId: string): void {
     if (this.#readOnly) throw new ReadOnlyStoreWriteError(`run-scoped write to ${runId}`);
     const owner = this.#owners.get(runId);
-    const now = this.#now();
-    const updated =
-      owner !== undefined
-        ? Number(
-            this.#db
-              .prepare(
-                'UPDATE runs SET lease_expires_at=?,updated_at=? WHERE run_id=? AND owner_session_id=? AND lease_expires_at>?',
-              )
-              .run(now + 1_800_000, now, runId, owner, now).changes,
-          )
-        : 0;
-    if (updated === 0) {
-      const r = this.#db.prepare('SELECT * FROM runs WHERE run_id=?').get(runId) as DbRow | undefined;
-      if (!r) throw new Error(`Run not found: ${runId}`);
-      throw new RunLockedError(mapRunRow(r));
-    }
+    const pid = this.#ownerMeta.get(runId)?.ownerPid ?? process.pid;
+    if (owner !== undefined && renewLeaseRow(this.#db, runId, owner, pid, this.#now()) > 0) return;
+    throw this.#lockedOrMissing(runId);
+  }
+
+  /** 续约未命中时失败关闭：行不存在报错，否则以当前行拒绝（`RunLockedError`）。 */
+  #lockedOrMissing(runId: string): Error {
+    const r = this.#db.prepare('SELECT * FROM runs WHERE run_id=?').get(runId) as DbRow | undefined;
+    return r ? new RunLockedError(mapRunRow(r)) : new Error(`Run not found: ${runId}`);
   }
 
   #runScopeHash(runId: string): string {
@@ -762,31 +827,15 @@ export class SqliteStateStore implements StateStorePort {
 
   #rekeyWs(fromWs: string, toWs: string): RekeyResult {
     return this.runInShortTx(() => {
-      const now = this.#now();
-      const rows = this.#db
-        .prepare('SELECT run_id,owner_session_id,owner_pid,lease_expires_at FROM runs WHERE workspace_root=?')
-        .all(fromWs) as DbRow[];
-      const refused = rows
-        .filter((r) => {
-          const runId = String(r.run_id);
-          const ownerSid = String(r.owner_session_id);
-          const ownerPid = Number(r.owner_pid);
-          if (this.#owners.get(runId) === ownerSid || !this.#leaseValid(mapRunRow(r), now)) return false;
-          const liveLocal = liveRunOwners.get(runId)?.has(ownerSid) ?? false;
-          return liveLocal || (ownerPid !== process.pid && this.#ownerProcessLive(mapRunRow(r)));
-        })
-        .map((r) => ({
-          runId: String(r.run_id),
-          ownerSessionId: String(r.owner_session_id),
-          ownerPid: Number(r.owner_pid),
-        }));
-      const targetOccupied = this.#db.prepare("SELECT 1 FROM runs WHERE workspace_root=? AND state!='IDLE' LIMIT 1").get(toWs);
-      if (refused.length > 0 || targetOccupied) {
-        return { rekeyed: [], refused };
-      }
-      this.#db.prepare('UPDATE runs SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs);
-      this.#db.prepare('UPDATE ledger_notes SET workspace_root=? WHERE workspace_root=?').run(toWs, fromWs);
-      return { rekeyed: rows.map((r) => String(r.run_id)), refused: [] };
+      const plan = rekeyPlan({
+        rows: rekeyCandidateRows(this.#db, fromWs),
+        heldBy: (id) => this.#owners.get(id),
+        leaseValidOf: (r) => this.#leaseValid(mapRunRow(r as unknown as DbRow)),
+        ownerLiveOf: (r) => this.#ownerProcessLive(mapRunRow(r as unknown as DbRow)),
+        selfPid: process.pid,
+        targetOccupied: rekeyTargetOccupied(this.#db, toWs),
+      });
+      return plan.refused.length > 0 || plan.rekeyed.length === 0 ? plan : (applyRekey(this.#db, fromWs, toWs), plan);
     });
   }
 
@@ -963,6 +1012,21 @@ export class SqliteStateStore implements StateStorePort {
     pidAlive?: (pid: number) => boolean,
   ): RunRecord {
     return this.#claimLease(runId, sessionId, pid, leaseMs, true, false, pidAlive);
+  }
+
+  /**
+   * R14-A2：所有者心跳。只有当前 owner（本 store 持有该 Run 的能力，且持久化的 `(owner_session_id, owner_pid)` 与
+   * 调用方一致）才能续租，长步骤不必依赖偶发写入即可保持租约新鲜；其他人一律 `RunLockedError` 失败关闭。
+   * `leaseMs` 夹到 `[1, MAX_LEASE_MS]`。
+   */
+  renewRunLease(runId: string, sessionId: string, pid: number, leaseMs: number = MAX_LEASE_MS): RunRecord {
+    return this.runInShortTx((tx) => {
+      const beat = { runId, sessionId, pid, ms: clampLeaseMs(leaseMs), at: this.#now() };
+      if (!heartbeat(this.#db, this.#owners.get(runId) === sessionId, beat)) throw new RunLockedError(tx.getRun(runId)!);
+      const renewed = tx.getRun(runId)!;
+      this.#markOwner(runId, sessionId, renewed.ownerPid, renewed.leaseExpiresAt);
+      return renewed;
+    });
   }
 
   takeoverRunLease(

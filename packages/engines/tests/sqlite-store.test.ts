@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildFtsOrQuery,
   ControlPlaneTamperedError,
+  MAX_LEASE_MS,
   resolveExternalDbPath,
   RunLockedError,
   SqliteStateStore,
@@ -745,15 +746,16 @@ describe('sqlite-store', () => {
   // invariants of the store, so they belong in its own suite: the evals tier
   // may be skipped in the inner loop, deleted during a slimming pass, or point
   // its failure at the eval instead of at the store.
-  it('W116: fencing rejects a run-scoped write after lease expiry without renewing the lease', () => {
+  it('W116: fencing rejects a run-scoped write whose lease is stale beyond the renewal window', () => {
     let clock = 1_000_000;
     const dir = makeTempDir();
     const dbPath = join(dir, 'fenced-expiry.db');
     const store = trackStore(SqliteStateStore.open({ dbPath, now: () => clock }));
     store.createRun(sampleRunInput({ runId: 'run-exp', workspaceRoot: '/tmp/fake-expired', leaseMs: 100 }));
-    // Move past the leased window while keeping the owner's PID alive: only the
-    // `lease_expires_at > now` predicate (not PID death) can authorise the write.
-    clock += 10_000;
+    // R14: an owner-expired lease still inside MAX_LEASE_MS is renewable by its OWNER (the anti-self-lock fix), so only
+    // a row whose expiry lies before `now - MAX_LEASE_MS` is fenced. Keep the owner's PID alive: only the lease-window
+    // predicate (not PID death) can authorise the write.
+    clock += 2 * MAX_LEASE_MS + 10_000;
     let caught: unknown;
     try { store.updateRunFields('run-exp', { spentTokens: 1 }); } catch (err) { caught = err; }
     expect(caught).toBeInstanceOf(RunLockedError);

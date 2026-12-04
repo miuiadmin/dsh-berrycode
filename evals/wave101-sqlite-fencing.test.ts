@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ControlPlaneTamperedError, RunLockedError, SqliteStateStore, type CreateRunInput } from '../packages/engines/src/index.js';
+import { ControlPlaneTamperedError, MAX_LEASE_MS, RunLockedError, SqliteStateStore, type CreateRunInput } from '../packages/engines/src/index.js';
 import { BerrycodeRuntimeState, pauseRunInStore } from '../packages/dsh-host/src/service.js';
 
 const dirs: string[] = [];
@@ -43,12 +43,15 @@ describe('W101 F-01 foreign store fencing', () => {
     ];
     for (const attempt of attempts) expect(attempt).toThrow(RunLockedError);
   });
-  it('rejects renewal of an expired lease instead of silently extending it', () => {
+  it('rejects a lease stale beyond its renewal window instead of silently extending it', () => {
     let clock = 1_000_000;
     const dbPath = join(temp(), 'state.db');
     const a = track(SqliteStateStore.open({ dbPath, now: () => clock }));
     a.createRun(input({ runId: 'run-exp', workspaceRoot: '/tmp/w101-exp', leaseMs: 100 }));
-    clock += 10_000;
+    // R14: an owner-expired lease whose expiry is still inside MAX_LEASE_MS is renewable by its OWNER (the anti-self-lock
+    // fix), so fencing now bites for a row whose expiry lies before `now - MAX_LEASE_MS` (a row from an older release,
+    // or a step that outlived the window). The security intent — an expired lease must not be silently revived — holds.
+    clock += 2 * MAX_LEASE_MS + 10_000;
     expect(() => a.updateRunFields('run-exp', { spentTokens: 1 })).toThrow(RunLockedError);
     const raw = new DatabaseSync(dbPath, { readOnly: true });
     try { expect((raw.prepare('SELECT lease_expires_at FROM runs WHERE run_id=?').get('run-exp') as { lease_expires_at: number }).lease_expires_at).toBe(1_000_100); } finally { raw.close(); }

@@ -28,6 +28,7 @@ import {
   isInsideRoot,
   verifyTestClosureHashes,
 } from './judge-closure.js';
+import { relockResolvedUnresolved } from './judge-closure-relock.js';
 import {
   augmentWithMachineReport,
   extractExecutedTestCount,
@@ -46,6 +47,7 @@ import {
 } from './judge-reports.js';
 
 export { computeTestClosureHashes, computeWorktreeDigest, verifyTestClosureHashes, type ClosureVerifyResult } from './judge-closure.js';
+export { relockResolvedUnresolved } from './judge-closure-relock.js';
 export {
   augmentWithMachineReport,
   extractFailedTestIds,
@@ -491,7 +493,8 @@ async function runBuildBeforeTestPhase(
     );
     return { ok: false, receipt };
   }
-  const c2 = verifyTestClosureHashes(input.repoRoot, input.lockedClosureHashes, opts.knownShadowCheckDirs);
+  const reLocked = relockResolvedUnresolved(input.repoRoot, input.lockedClosureHashes) ?? input.lockedClosureHashes;
+  const c2 = verifyTestClosureHashes(input.repoRoot, reLocked, opts.knownShadowCheckDirs);
   if (!c2.ok) return { ok: false, receipt: mk(false, c2.detail ?? 'Closure tampered', null, undefined, undefined, 'FIREWALL_BLOCKED') };
   if (preSrc !== null) {
     if ((await computeWorktreeDigest(input.repoRoot, true)) !== preSrc) {
