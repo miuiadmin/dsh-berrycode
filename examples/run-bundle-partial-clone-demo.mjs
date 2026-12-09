@@ -1754,7 +1754,7 @@ async function main() {
     assert.equal(cliCheck.status, 0, `Stage 4 CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
     assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'), cliCheck.stdout);
     assert.ok(cliCheck.stdout.includes('diff-guard: PASS'), cliCheck.stdout);
-    assert.ok(cliCheck.stdout.includes('analyzers: PASS') && cliCheck.stdout.includes('arch-manifest'), cliCheck.stdout);
+    assert.ok(cliCheck.stdout.includes('analyzers: ok (') && cliCheck.stdout.includes('arch-manifest'), cliCheck.stdout);
     assert.ok(cliCheck.stdout.includes('tsc'), cliCheck.stdout);
     assert.deepEqual(listTsEmitArtifacts(bundleRoot), [], 'CLI check must emit ZERO TS files to disk');
 
@@ -1791,7 +1791,7 @@ async function main() {
     assert.equal(cliRecheck.status, 0, `Post-export CLI re-check failed:\n${cliRecheck.stdout}\n${cliRecheck.stderr}`);
     assert.ok(cliRecheck.stdout.includes('curia-docs'), `Expected curia-docs analyzer on exported notes:\n${cliRecheck.stdout}`);
 
-    console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: PASS');
+    console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: ok');
     console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
     console.log(
       `CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | curia=work/.agents`,

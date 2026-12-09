@@ -1662,7 +1662,7 @@ async function main() {
     assert.equal(cliCheck.status, 0, `CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
     assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'), cliCheck.stdout);
     assert.ok(cliCheck.stdout.includes('diff-guard: PASS'), cliCheck.stdout);
-    assert.ok(cliCheck.stdout.includes('analyzers: PASS') && cliCheck.stdout.includes('arch-manifest'), cliCheck.stdout);
+    assert.ok(cliCheck.stdout.includes('analyzers: ok (') && cliCheck.stdout.includes('arch-manifest'), cliCheck.stdout);
 
     // Compiled CLI `status`
     const cliStatus = runCompiledCli(['status'], repoRoot, dshHome);

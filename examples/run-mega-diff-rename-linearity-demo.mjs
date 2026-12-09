@@ -19,7 +19,7 @@
  *      ~50,000-line unified diff whose ONLY slop (`as any` at line 99,990 + one EMPTY_CATCH at
  *      line 99,992) lives in the LAST hunk. runDiffGuard must catch BOTH in < 3s (O(N) proof,
  *      ms recorded at 10k / 25k / 50k diff lines). Compiled CLI `check` on the dirty mega-diff
- *      must stay within the mega-diff budget (diff-guard FAIL, analyzers PASS, no hang).
+ *      must stay within the mega-diff budget (diff-guard FAIL, analyzers ok, no hang).
  *   2. RENAME CHAINS: 500-file rename (guards/guard_NNN.ts -> archive/notes_NNN.ts) at exactly
  *      R050 similarity with diff.renameLimit=1000 — parseUnifiedDiff oldPath tracking must hold
  *      across ALL 500 renames (500 SECURITY_GUARD_REGRESSION findings at the NEW non-security
@@ -1063,7 +1063,7 @@ async function main() {
     console.log(`Mega-diff      : ${megaDiffLines} lines | hunks=${hunkHeaders.length} | slop=asAny@99990+EMPTY_CATCH@99992 (LAST hunk) | CAUGHT(2) in ${(dgMega.durationMs).toFixed(1)}ms (wall=${guardWallMs.toFixed(1)}ms) < 3000ms`);
     console.log(`Linearity O(N) : 10k=${lin['10k'].ms.toFixed(1)}ms(${lin['10k'].lines}L) | 25k=${lin['25k'].ms.toFixed(1)}ms(${lin['25k'].lines}L) | 50k=${lin['50k'].ms.toFixed(1)}ms(${lin['50k'].lines}L) | ratio50k/10k=${ratio.toFixed(2)}`);
 
-    // Compiled CLI check on the DIRTY mega-diff: mega-diff budget (diff-guard FAIL, analyzers PASS).
+    // Compiled CLI check on the DIRTY mega-diff: mega-diff budget (diff-guard FAIL, analyzers ok).
     const cliMegaT0 = performance.now();
     const cliMega = runCompiledCli(['check'], repo, dshHome);
     const cliMegaMs = Math.round(performance.now() - cliMegaT0);
@@ -1071,9 +1071,9 @@ async function main() {
     assert.ok(cliMega.stdout.includes('BerryCode check (git): FAIL'));
     assert.ok(cliMega.stdout.includes('diff-guard: FAIL'));
     assert.ok(cliMega.stdout.includes('UNJUSTIFIED_TYPE_SUPPRESSION') && cliMega.stdout.includes('EMPTY_CATCH'));
-    assert.ok(cliMega.stdout.includes('analyzers: PASS'), `tsc must pass on valid-TS slop:\n${cliMega.stdout}`);
+    assert.ok(cliMega.stdout.includes('analyzers: ok ('), `tsc must pass on valid-TS slop:\n${cliMega.stdout}`);
     assert.ok(cliMegaMs < perfBudget(30_000), `CLI mega-diff budget exceeded: ${cliMegaMs}ms`);
-    console.log(`CLI mega-budget: dirty check exit=1 | diff-guard=FAIL(2) | analyzers=PASS(tsc) | wall=${(cliMegaMs).toFixed(1)}ms < 30000ms`);
+    console.log(`CLI mega-budget: dirty check exit=1 | diff-guard=FAIL(2) | analyzers=ok(tsc) | wall=${(cliMegaMs).toFixed(1)}ms < 30000ms`);
 
     // Revert the mega-file; working tree clean again.
     gitSync(repo, ['checkout', '--', MEGA_REL]);
@@ -1355,7 +1355,7 @@ async function main() {
     assert.equal(cliCheck.status, 0, `CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
     assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'));
     assert.ok(cliCheck.stdout.includes('diff-guard: PASS'));
-    assert.ok(cliCheck.stdout.includes('analyzers: PASS') && cliCheck.stdout.includes('arch-manifest'));
+    assert.ok(cliCheck.stdout.includes('analyzers: ok (') && cliCheck.stdout.includes('arch-manifest'));
     const tsEmit = listMatchingFiles(join(repo, 'services/etl-ts'), (name, isDir) => !isDir && /\.(?:[cm]?js(?:\.map)?|d\.[cm]?ts(?:\.map)?|tsbuildinfo)$/i.test(name));
     assert.deepEqual(tsEmit, [], 'CLI check must emit ZERO TS files');
 
@@ -1385,7 +1385,7 @@ async function main() {
     assert.equal(cliRecheck.status, 0);
     assert.ok(cliRecheck.stdout.includes('curia-docs'));
 
-    console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: PASS');
+    console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: ok');
     console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
     console.log(`CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | curia=work/.agents`);
     console.log('Curia strict   : exit=0 | 告警 0 条');

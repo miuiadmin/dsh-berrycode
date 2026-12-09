@@ -199,7 +199,7 @@ describe('Operator CLI Zero-Mock Subprocess E2E Workflow', () => {
         expect(checkGreen.stderr).toBe('');
         expect(checkGreen.stdout).toContain('BerryCode check (git): PASS');
         expect(checkGreen.stdout).toContain('diff-guard: PASS (0 findings');
-        expect(checkGreen.stdout).toContain('analyzers: PASS (ran=[arch-manifest], 0 findings');
+        expect(checkGreen.stdout).toContain('analyzers: ok (ran=[arch-manifest], 0 findings');
         expect(readdirSync(hooksDir).sort()).toEqual(hooksBefore);
         expect(readFileSync(preCommitPath, 'utf8')).toBe(customHookBody);
         expect(existsSync(berryExternalDir)).toBe(false);

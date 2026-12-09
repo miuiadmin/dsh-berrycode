@@ -1637,7 +1637,7 @@ async function main() {
     assert.equal(cliCheckClean.status, 0, `CLI check failed:\n${cliCheckClean.stdout}\n${cliCheckClean.stderr}`);
     assert.ok(cliCheckClean.stdout.includes('BerryCode check (git): PASS'), cliCheckClean.stdout);
     assert.ok(cliCheckClean.stdout.includes('diff-guard: PASS'), cliCheckClean.stdout);
-    assert.ok(cliCheckClean.stdout.includes('analyzers: PASS') && cliCheckClean.stdout.includes('arch-manifest'), cliCheckClean.stdout);
+    assert.ok(cliCheckClean.stdout.includes('analyzers: ok (') && cliCheckClean.stdout.includes('arch-manifest'), cliCheckClean.stdout);
 
     // 4a-2. Compiled CLI `check` catches dirty 5-script file with EMPTY_CATCH + dynamic synthetic secret (unescaped UTF-8 path!)
     writeFileSync(
