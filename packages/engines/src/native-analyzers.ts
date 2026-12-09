@@ -589,6 +589,39 @@ function appendJsTsLinterSpecs(
   }
 }
 
+/** Same inputs appendTscSpecs uses, minus the checker byte. Returns the config
+ * tsc would have run, or null when nothing was expected (no config, skipped dir). */
+function expectedTscConfig(repoRoot: string, allMode: boolean, normalized: readonly string[]): string | null {
+  const tsPaths = allMode ? [] : normalized.filter((p) => TS_RE.test(p));
+  if (!allMode && tsPaths.length === 0) return null;
+  if (isSafeTsconfig(repoRoot, 'tsconfig.json')) return 'tsconfig.json';
+  const cfgs = allMode ? findAllTsconfigs(repoRoot) : findNearestTsconfigs(repoRoot, tsPaths);
+  return cfgs.find((cfg) => !cfg.split('/').some((part) => SKIP_SCAN.has(part))) ?? null;
+}
+
+/** Warn only where tsc registration was expected (TypeScript gate armed, no tsc
+ * spec, local tsc absent, an existing config needs it), never after cancellation. */
+function appendMissingTscWarn(findings: AnalyzerFinding[], repoRoot: string, changedPaths: readonly string[], signal?: CancelSignal): void {
+  if (signal?.aborted) return;
+  if (findings.some((f) => f.analyzer === 'tsc') || existsSync(localBin(repoRoot, 'tsc'))) return;
+  const allMode = changedPaths.length === 0;
+  const normalized = allMode ? [] : filterSafePaths(repoRoot, changedPaths).map((p) => p.rel);
+  const cfg = expectedTscConfig(repoRoot, allMode, normalized);
+  if (cfg !== null) pushMissingTscFinding(findings, cfg);
+}
+
+function abortedAnalyzerReport(start: number): AnalyzerReport {
+  return { ok: false, analyzersRun: [], durationMs: Math.round(performance.now() - start), findings: [] };
+}
+
+function pushMissingTscFinding(findings: AnalyzerFinding[], config: string): void {
+  findings.push({
+    analyzer: 'tsc',
+    severity: 'warn',
+    path: '.',
+    message: `tsc did not run: ${config} needs TypeScript, but node_modules/.bin/tsc is absent`,
+  });
+}
 export function detectNativeAnalyzers(
   repoRoot: string,
   changedPaths: readonly string[],
@@ -867,9 +900,7 @@ export async function runNativeAnalyzers(
   const opts: NativeAnalyzerOptions = isCancelSignal(optionsOrSignal) ? { signal: optionsOrSignal } : (optionsOrSignal ?? {});
   const { signal, retiredSymbols, timeoutMs = DEFAULT_TIMEOUT_MS, execCommand = defaultExecCommand, hasBinary } = opts;
   const archMode = opts.archFitnessMode ?? 'warn';
-  if (signal?.aborted) {
-    return { ok: false, analyzersRun: [], durationMs: Math.round(performance.now() - start), findings: [] };
-  }
+  if (signal?.aborted) return abortedAnalyzerReport(start);
   const specs = detectNativeAnalyzers(repoRoot, changedPaths, { hasBinary });
   const env = sanitizeEnv();
   const analyzersRun: string[] = [];
@@ -878,6 +909,7 @@ export async function runNativeAnalyzers(
   const useCache = opts.execCommand === undefined;
   const realRoot = realNative(repoRoot);
   const repoDigest = useCache && specs.some((s) => s.name === 'tsc') ? await tscRepoDigest(realRoot) : null;
+  appendMissingTscWarn(findings, repoRoot, changedPaths, signal);
   const ctx: SpecRunCtx = { repoRoot, realRoot, env, timeoutMs, signal, execCommand, useCache, repoDigest };
   let aborted = await executeSpecQueue(specs, ctx, analyzersRun, cachedAnalyzers, findings);
 

@@ -45,6 +45,68 @@ describe('detectNativeAnalyzers', () => {
     expect(report.findings).toEqual([]);
   });
 
+  it('warns that tsc did not run only where registration was expected', async () => {
+    const bare = makeTempRepo();
+    writeRepoFile(bare, 'tsconfig.json', '{"include":["*.ts"]}\n');
+    writeRepoFile(bare, 'a.ts', 'export const a = 1;\n');
+    const silent = await runNativeAnalyzers(bare, ['a.ts']);
+    expect(silent.ok).toBe(true);
+    expect(silent.analyzersRun).toEqual([]);
+    expect(silent.findings.map((f) => [f.analyzer, f.severity])).toEqual([['tsc', 'warn']]);
+
+    // Full mode and a monorepo whose only config sits in a package are warned too.
+    expect((await runNativeAnalyzers(bare, [])).findings.map((f) => f.analyzer)).toEqual(['tsc']);
+    const monorepo = makeTempRepo();
+    writeRepoFile(monorepo, 'packages/app/tsconfig.json', '{"include":["*.ts"]}\n');
+    writeRepoFile(monorepo, 'packages/app/a.ts', 'export const a = 1;\n');
+    expect((await runNativeAnalyzers(monorepo, ['packages/app/a.ts'])).findings.map((f) => f.analyzer)).toEqual(['tsc']);
+
+    // Nothing was expected: non-TypeScript change, no config, or a skipped scan dir.
+    expect((await runNativeAnalyzers(bare, ['notes.md'])).findings).toEqual([]);
+    const noConfig = makeTempRepo();
+    writeRepoFile(noConfig, 'a.ts', 'export const a = 1;\n');
+    expect((await runNativeAnalyzers(noConfig, ['a.ts'])).findings).toEqual([]);
+    const skipped = makeTempRepo();
+    writeRepoFile(skipped, 'dist/tsconfig.json', '{"include":["*.ts"]}\n');
+    writeRepoFile(skipped, 'dist/a.ts', 'export const a = 1;\n');
+    expect((await runNativeAnalyzers(skipped, ['dist/a.ts'])).findings).toEqual([]);
+
+    // A present checker registers tsc, so nothing is missing.
+    const withChecker = makeTempRepo();
+    writeRepoFile(withChecker, 'tsconfig.json', '{"include":["*.ts"]}\n');
+    writeRepoFile(withChecker, 'a.ts', 'export const a = 1;\n');
+    mkdirSync(join(withChecker, 'node_modules', '.bin'), { recursive: true });
+    writeRepoFile(withChecker, 'node_modules/.bin/tsc', '#!/bin/sh\nexit 0\n');
+    const ran = await runNativeAnalyzers(withChecker, ['a.ts'], { execCommand: async () => ({ exitCode: 0, stdout: '', stderr: '' }) });
+    expect(ran.analyzersRun).toEqual(['tsc']);
+    expect(ran.ok).toBe(true);
+    expect(ran.findings.filter((f) => f.analyzer === 'tsc')).toEqual([]);
+  });
+
+  it('never reports a missing checker after cancellation and honours a dangling checker link', async () => {
+    const repo = makeTempRepo();
+    writeRepoFile(repo, 'tsconfig.json', '{"include":["*.ts"]}\n');
+    writeRepoFile(repo, 'a.ts', 'export const a = 1;\n');
+    mkdirSync(join(repo, 'node_modules', '.bin'), { recursive: true });
+    symlinkSync(join(repo, 'absent-tsc-entry'), join(repo, 'node_modules', '.bin', 'tsc'));
+    const dangling = await runNativeAnalyzers(repo, ['a.ts']);
+    expect(dangling.analyzersRun).toEqual([]);
+    expect(dangling.findings.map((f) => f.analyzer)).toEqual(['tsc']);
+
+    // With the checker present the only remaining reason to warn is the config,
+    // so an aborted run must not add the finding at all.
+    const ready = makeTempRepo();
+    writeRepoFile(ready, 'tsconfig.json', '{"include":["*.ts"]}\n');
+    writeRepoFile(ready, 'a.ts', 'export const a = 1;\n');
+    mkdirSync(join(ready, 'node_modules', '.bin'), { recursive: true });
+    writeRepoFile(ready, 'node_modules/.bin/tsc', '#!/bin/sh\nexit 0\n');
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await runNativeAnalyzers(ready, ['a.ts'], { signal: controller.signal });
+    expect(aborted.ok).toBe(false);
+    expect(aborted.findings).toEqual([]);
+  });
+
   it('detects TS/JS analyzers (tsc, oxlint, biome, eslint) only when matching files or empty changedPaths', () => {
     const repo = makeTempRepo();
     writeRepoFile(repo, 'tsconfig.json', '{}');

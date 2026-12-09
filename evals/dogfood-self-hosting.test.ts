@@ -261,11 +261,13 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         const archFindings = runArchFitnessCheck(tmpClone, allPkgSrcFiles);
         expect(archFindings).toEqual([]);
 
-        // Full native analyzer pass (arch-manifest + curia-docs) -> ok: true, findings: []
+        // Full native analyzer pass (arch-manifest + curia-docs) -> ok: true, no errors.
+        // A clean clone has no node_modules, so tsc is reported as not run (warn only).
         const nativeReport = await runNativeAnalyzers(tmpClone, allPkgSrcFiles);
         expect(nativeReport.ok).toBe(true);
         expect(nativeReport.analyzersRun).toContain('arch-manifest');
-        expect(nativeReport.findings).toEqual([]);
+        expect(nativeReport.findings.filter((f) => f.severity === 'error')).toEqual([]);
+        expect(nativeReport.findings.filter((f) => f.analyzer === 'tsc').map((f) => f.severity)).toEqual(['warn']);
 
         // Compiled CLI check on clean clone with opt-in manifest -> exit 0
         const cleanCli = runCompiledCli(['check'], tmpClone, dshHome);
@@ -345,7 +347,9 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
           // Real git log co-change hints for packages/dsh-host/src/tools.ts
           expect(pack.coChangeHints.length).toBeGreaterThan(0);
           expect(pack.coChangeHints).not.toContain('packages/dsh-host/src/tools.ts');
-          if (existsSync(join(REPO_ROOT, '.agents'))) {
+          // Co-change hints need enough history to observe a sibling change; a
+          // shallow checkout legitimately yields other hints or none at all.
+          if (existsSync(join(REPO_ROOT, '.agents')) && Number(gitSync(tmpClone, ['rev-list', '--count', 'HEAD']).trim()) >= 5) {
             expect(pack.coChangeHints.some((p) => p.startsWith('packages/dsh-host/'))).toBe(true);
           }
 
@@ -502,7 +506,11 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
           .trim()
           .split(/\r?\n/)
           .filter(Boolean);
-        expect(prodShas.length).toBeGreaterThanOrEqual(existsSync(join(REPO_ROOT, '.agents')) ? 3 : 1);
+        // Shallow clones (CI, depth-limited fetch) carry fewer production commits;
+        // require 3 only when the checkout actually has that much history.
+        const historyDepth = Number(gitSync(tmpClone, ['rev-list', '--count', 'HEAD']).trim());
+        const minProdShas = historyDepth >= 5 ? 3 : 1;
+        expect(prodShas.length).toBeGreaterThanOrEqual(minProdShas);
 
         const prodShasWithParent = gitSync(tmpClone, ['rev-list', '--min-parents=1', '-n', '5', 'HEAD', '--', ...srcDirs])
           .trim()
