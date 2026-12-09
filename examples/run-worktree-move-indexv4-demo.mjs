@@ -1615,11 +1615,16 @@ try {
   assert.equal(stepCorrupt.state, 'PAUSED', 'Corruption must trip the breaker -> run PAUSED');
   assert.equal(storeOld.getActiveRun(wtNew).state, 'PAUSED');
   // Compiled CLI characterization: rev-parse agrees with git that this is no
-  // longer a repository, so check degrades to non-git mode (diff-guard blind)
-  // and status cannot even locate the shared DB (different repoHash).
+  // longer a repository, so check degrades to non-git mode (diff-guard blind),
+  // reports the verdict as SKIPPED (never PASS: nothing was compared) and status
+  // cannot even locate the shared DB (different repoHash).
   const cliCheckCorrupt = runCompiledCli(['check'], wtNew, dshHome, ['--import', forbidSqliteHook]);
   assert.equal(cliCheckCorrupt.status, 0);
-  assert.ok(cliCheckCorrupt.stdout.includes('BerryCode check (non-git): PASS'), `Expected non-git degradation: ${cliCheckCorrupt.stdout}`);
+  assert.ok(
+    cliCheckCorrupt.stdout.includes('BerryCode check (non-git): SKIPPED (no worktree diff to compare; not a git repository)'),
+    `Expected non-git degradation: ${cliCheckCorrupt.stdout}`,
+  );
+  assert.ok(!cliCheckCorrupt.stdout.includes('BerryCode check (non-git): PASS'), `Non-git check must never claim PASS: ${cliCheckCorrupt.stdout}`);
   const cliStatusCorrupt = runCompiledCli(['status'], wtNew, dshHome);
   assert.equal(cliStatusCorrupt.status, 0);
   assert.ok(cliStatusCorrupt.stdout.includes('IDLE'), cliStatusCorrupt.stdout);
