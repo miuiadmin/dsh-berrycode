@@ -180,8 +180,22 @@ describe('@berrycode/cli runCli', () => {
     writeFileSync(join(nonGit, 'hello.txt'), 'world\n', 'utf8');
 
     const nonGitRes = await runCli(['check'], { cwd: nonGit, dshHome });
+    const nonGitHead = 'BerryCode check (non-git): SKIPPED (no worktree diff to compare; not a git repository)';
+    // No worktree diff exists outside git: exit 0 stays (compat), but the verdict must read SKIPPED, never PASS.
     expect(nonGitRes.exitCode).toBe(0);
-    expect(nonGitRes.stdout).toContain('BerryCode check (non-git): PASS');
+    expect(nonGitRes.stderr).toBe('');
+    expect(nonGitRes.stdout.split('\n')[0]).toBe(nonGitHead);
+    expect(nonGitRes.stdout).toMatch(/^ {2}analyzers: (ok|FAIL) \(ran=\[[^\]]*\], \d+ findings, \d+ms\)$/m);
+    expect(nonGitRes.stdout).not.toContain('PASS');
+    expect(nonGitRes.stdout).not.toMatch(/non-git\): (PASS|FAIL)/);
+    expect(existsSync(join(dshHome, 'berrycode'))).toBe(false);
+
+    // A non-git dir that DOES hold files is still SKIPPED: no baseline means nothing was compared, so no PASS.
+    writeFileSync(join(nonGit, 'src'), 'not a directory\n', 'utf8');
+    const nonGitFiles = await runCli(['check'], { cwd: nonGit, dshHome });
+    expect(nonGitFiles.exitCode).toBe(0);
+    expect(nonGitFiles.stdout.split('\n')[0]).toBe(nonGitHead);
+    expect(nonGitFiles.stdout).not.toContain('PASS');
     expect(existsSync(join(dshHome, 'berrycode'))).toBe(false);
 
     const repoDir = makeTempDir('berry-cli-git-');

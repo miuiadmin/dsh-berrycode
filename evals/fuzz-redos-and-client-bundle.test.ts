@@ -972,12 +972,15 @@ describe('Suite 3: Compiled packages/cli/lib/bin.js Adversarial Input & Non-Git 
     const emptyNonGit = makeTempDir('berry-cli-nongit-empty-');
     const dshHome = makeTempDir('berry-cli-nongit-dsh-');
 
-    // 1. check on completely empty non-Git temp dir -> exitCode 0, zero files/DB created
+    // 1. check on completely empty non-Git temp dir -> exitCode 0, zero files/DB created, verdict SKIPPED (never PASS)
     const checkRes = execCompiledBin(['check'], { cwd: emptyNonGit, dshHome });
     assertNoUncaughtStackTrace(checkRes);
     expect(checkRes.exitCode).toBe(0);
     expect(checkRes.stderr).toBe('');
-    expect(checkRes.stdout).toContain('BerryCode check (non-git): PASS');
+    expect(checkRes.stdout.split('\n')[0]).toBe(
+      'BerryCode check (non-git): SKIPPED (no worktree diff to compare; not a git repository)',
+    );
+    expect(checkRes.stdout).not.toContain('PASS');
     expect(readdirSync(emptyNonGit)).toEqual([]);
     assertZeroDbCreated(dshHome, emptyNonGit);
 

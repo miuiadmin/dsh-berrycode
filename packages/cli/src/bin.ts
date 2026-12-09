@@ -323,6 +323,20 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
   if ('failure' in inputs) {
     return { exitCode: 1, stdout: `BerryCode check (git): FAIL\n  git: UNAVAILABLE - ${inputs.failure}\n`, stderr: '' };
   }
+  if (!isGit) {
+    // No worktree diff exists outside a git repository. Exit 0 keeps script compatibility, but a PASS verdict would
+    // claim the worktree was compared: report SKIPPED instead and keep the analyzer leg on its own line.
+    const a = await analyzerMod.runNativeAnalyzers(repoRoot, []);
+    const lines = [
+      'BerryCode check (non-git): SKIPPED (no worktree diff to compare; not a git repository)',
+      `  analyzers: ${a.ok ? 'ok' : 'FAIL'} (ran=[${a.analyzersRun.join(', ')}], ${a.findings.length} findings, ${a.durationMs}ms)`,
+      ...a.findings.map((f) => {
+        const loc = f.line ? `:${f.line}` : '';
+        return `    [${f.severity}] ${f.analyzer} ${escapeReportPath(f.path)}${loc} - ${f.message}`;
+      }),
+    ];
+    return { exitCode: 0, stdout: `${lines.join('\n')}\n`, stderr: '' };
+  }
   const { diffText, stagedDiff, dirtyPaths } = inputs;
   // Mode-only changes carry no hunks, so the diff guard cannot see them; say so
   // instead of implying the file was inspected.

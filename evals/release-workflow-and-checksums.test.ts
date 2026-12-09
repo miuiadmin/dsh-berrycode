@@ -1,14 +1,20 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { harnessBudget } from '../examples/perf-budget.mjs';
 import { PUBLIC_STRIP_PATHS } from '../scripts/public-mirror.mjs';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, test } from 'vitest';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+// The public mirror strips `.agents/` (see scripts/public-mirror.mjs) together with scripts/release.mjs
+// and scripts/publish-public.mjs, so the release-pipeline helpers can only be probed in the private tree.
+// Everything else in this file is public-safe and keeps running in the mirror; the three private-only
+// cases below register as skipped `test.todo` there instead of failing `publish-public.mjs` verification.
+const HAS_PRIVATE_TREE = existsSync(join(REPO_ROOT, '.agents'));
+const itWithPrivateTree = HAS_PRIVATE_TREE ? it : test.todo;
 const CI_WORKFLOW_PATH = join(REPO_ROOT, '.github', 'workflows', 'ci.yml');
 const RELEASE_WORKFLOW_PATH = join(REPO_ROOT, '.github', 'workflows', 'release.yml');
 const PACK_RELEASE_SCRIPT_PATH = join(REPO_ROOT, 'scripts', 'pack-release.mjs');
@@ -340,7 +346,7 @@ describe('release workflow security & checksum pack contract', () => {
     // enforced — the same blindness in another shape. Private workspace only: the mirror deliberately has
     // no publisher (that absence IS the reason the boundary was published), so gate on `.agents`, which
     // exists exactly in the private tree.
-    if (existsSync(join(REPO_ROOT, '.agents'))) {
+    if (HAS_PRIVATE_TREE) {
       const publisherPath = join(REPO_ROOT, 'scripts', 'publish-public.mjs');
       expect(existsSync(publisherPath), 'the private tree must keep scripts/publish-public.mjs').toBe(true);
       const publisherRaw = readFileSync(publisherPath, 'utf8');
@@ -569,4 +575,216 @@ describe('release workflow security & checksum pack contract', () => {
         rmSync(tmpRoot, { recursive: true, force: true });
       }
   }, Math.round(harnessBudget(30000)));
+
+  // scripts/release.mjs is private-only (publish-public strips it), so these run behind the same `.agents`
+  // gate the publisher guard above uses. The helpers are exercised as-is, in a child process: node refuses
+  // to import modules through data: URLs, and publishTag/waitForRun mutate cwd/PATH.
+  const releaseScript = join(REPO_ROOT, 'scripts', 'release.mjs');
+
+  /** INFO-block head of release.mjs (helpers only, no pipeline side effects) plus a JSON harness. */
+  function releaseProbeSource(root: string): string {
+    const src = readFileSync(releaseScript, 'utf8');
+    const prelude = src.slice(0, src.indexOf('// 1. 前置检查'));
+    const marker = 'export { findRun, waitForRun, publishTag, revisionOf, remoteTagCommit };';
+    expect(prelude.includes(marker), 'scripts/release.mjs must export its tag/run helpers for this contract test').toBe(true);
+    const harness = [
+      // argv[2] is the version the release INFO block insists on (it sets the tag under test);
+      // the result goes to a file because the release helpers also log progress to stdout.
+      "const mode = process.argv[3]; const report = (v) => writeFileSync(process.argv[4], JSON.stringify(v));",
+      'try {',
+      "  if (mode === 'findRun') report(await findRun(process.argv[5], process.argv[6]));",
+      "  else if (mode === 'waitForRun') report(await waitForRun(process.argv[5], process.argv[6], 'CI'));",
+      "  else if (mode === 'publishTag') { publishTag(process.argv[5]); report({ ok: true }); }",
+      "  else if (mode === 'remoteTagCommit') report({ commit: remoteTagCommit(process.argv[5]) });",
+      "  else throw new Error(`unknown mode ${mode}`);",
+      '} catch (err) {',
+      "  report({ error: err instanceof Error ? err.message : String(err) });",
+      '  process.exitCode = 1;',
+      '}',
+      '',
+    ].join('\n');
+    // ROOT is only cwd + file paths derived from the script's location; the probe points it at the temp repo
+    // (the release pipeline itself is never reached: every mode below calls a helper directly).
+    return `const ROOT = ${JSON.stringify(root)};\n` +
+      prelude.replace(/^#!.*\n/, '').replace(/^const ROOT = .*\n/m, '').replace(/^export \{.*$/m, '') + harness;
+  }
+
+  interface ProbeResult {
+    readonly status: number | null;
+    readonly json: Record<string, unknown> | null;
+    readonly stderr: string;
+  }
+
+  function gitIn(cwd: string, argv: string[]): string {
+    const r = spawnSync('git', argv, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    // `rev-parse <rev>` echoes an unresolved name instead of failing; report that as "absent".
+    return r.status === 0 ? r.stdout.trim() : '';
+  }
+
+  itWithPrivateTree('3. release.mjs: a re-run is idempotent but a published tag on another commit is never rewritten', () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    expect(existsSync(releaseScript), 'scripts/release.mjs must exist').toBe(true);
+    const source = readFileSync(releaseScript, 'utf8');
+    // The old behaviour force-moved a published tag; no code path may do that any more.
+    expect(source, 'release.mjs must not force-move tags').not.toMatch(/'tag',\s*'-f?a'/);
+    expect(source, 'release.mjs must not force-push tags').not.toMatch(/'push',\s*'--force'/);
+    expect(source, 'release.mjs must not scan a fixed window of recent runs').not.toMatch(/'--limit',\s*'20'/);
+    expect(source, 'release.mjs must query runs by commit SHA').toMatch(/'--commit',\s*sha/);
+
+    // Bare `origin` holds v1.0.0 -> first commit; pushing again moves main -> second commit.
+    const root = mkdtempSync(join(tmpdir(), 'berry-release-tag-'));
+    const origin = join(root, 'origin.git');
+    const work = join(root, 'work');
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'rel', GIT_AUTHOR_EMAIL: 'rel@t', GIT_COMMITTER_NAME: 'rel', GIT_COMMITTER_EMAIL: 'rel@t',
+    };
+    const git = (cwd: string, argv: string[]): void => {
+      execFileSync('git', argv, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    };
+    const commit = (file: string): void => {
+      writeFileSync(join(work, file), 'x\n');
+      git(work, ['add', file]);
+      git(work, ['commit', '-qm', file]);
+    };
+    // The probe must live inside the worktree: release.mjs pins every child process to cwd = ROOT, which is
+    // `<dir of the script>/..` — so "the repo" is wherever the probe module itself sits.
+    const probe = join(work, 'probe.mjs');
+    const call = (mode: string, ...rest: string[]): ProbeResult => {
+      const report = join(root, 'report.json');
+      rmSync(report, { force: true });
+      const r = spawnSync(process.execPath, [probe, '1.0.0', mode, report, ...rest], {
+        cwd: work, encoding: 'utf8', timeout: Math.round(harnessBudget(30000)),
+      });
+      const json = existsSync(report) ? (JSON.parse(readFileSync(report, 'utf8')) as Record<string, unknown>) : null;
+      return { status: r.status, json, stderr: r.stderr };
+    };
+    try {
+      execFileSync('git', ['init', '-q', '--bare', '--initial-branch=main', origin]);
+      execFileSync('git', ['init', '-q', '--initial-branch=main', work]);
+      writeFileSync(probe, releaseProbeSource(work));
+      // The probe is test scaffolding, not release content: keep it out of every commit below.
+      writeFileSync(join(work, '.git', 'info', 'exclude'), 'probe.mjs\n');
+      commit('a.txt');
+      const first = gitIn(work, ['rev-parse', 'HEAD']);
+      git(work, ['tag', 'v1.0.0']);
+      git(work, ['remote', 'add', 'origin', origin]);
+      git(work, ['push', '-q', 'origin', 'main', '--tags']);
+      commit('b.txt');
+      git(work, ['push', '-q', 'origin', 'main']);
+      const second = gitIn(work, ['rev-parse', 'HEAD']);
+      expect(second).not.toBe(first);
+      // Peel (^{commit}): `publishTag` annotates tags, and an annotated ref name resolves to a tag object.
+      const remoteTag = (): string => gitIn(origin, ['rev-parse', 'refs/tags/v1.0.0^{commit}']);
+      const localTag = (): string => gitIn(work, ['rev-parse', 'refs/tags/v1.0.0^{commit}']);
+
+      // (i) remote tag on another commit -> hard error; nothing rewritten locally or on the remote.
+      expect(call('remoteTagCommit', 'v1.0.0').json?.commit).toBe(first);
+      const refused = call('publishTag', second);
+      expect(refused.status, 'publishing a different commit under a published tag must exit non-zero').not.toBe(0);
+      expect(String(refused.json?.error)).toMatch(/already exists and points at/);
+      expect(String(refused.json?.error)).toMatch(/Refusing to rewrite a published tag/);
+      expect(remoteTag(), 'the remote tag must keep pointing at the published commit').toBe(first);
+      expect(localTag()).toBe(first);
+
+      // (ii) idempotent re-run: the published tag already points at the release target -> allowed, no rewrite.
+      const same = call('publishTag', first);
+      expect(same.status, JSON.stringify(same)).toBe(0);
+      expect(same.json?.ok).toBe(true);
+      expect(remoteTag()).toBe(first);
+
+      // (iii) a tag that exists only locally (the remote has none) is safe to move, then it is pushed.
+      git(work, ['push', '-q', 'origin', ':refs/tags/v1.0.0']);
+      git(work, ['tag', '-f', 'v1.0.0', first]);
+      expect(remoteTag()).toBe('');
+      const moved = call('publishTag', second);
+      expect(moved.status, JSON.stringify(moved)).toBe(0);
+      expect(localTag()).toBe(second);
+      expect(remoteTag(), 'a local-only tag must be pushed to the release target').toBe(second);
+
+      // (iv) no tag local or remote -> created and pushed.
+      git(work, ['tag', '-d', 'v1.0.0']);
+      git(work, ['push', '-q', 'origin', ':refs/tags/v1.0.0']);
+      expect(localTag()).toBe('');
+      const fresh = call('publishTag', second);
+      expect(fresh.status, JSON.stringify(fresh)).toBe(0);
+      expect(localTag()).toBe(second);
+      expect(remoteTag()).toBe(second);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(60000)));
+
+  itWithPrivateTree('4. release.mjs waitForRun: exact-SHA lookup separates absent, failed and passing runs', () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    const root = mkdtempSync(join(tmpdir(), 'berry-fake-gh-'));
+    const probe = join(root, 'probe.mjs');
+    writeFileSync(probe, releaseProbeSource(root));
+    const sha = 'a'.repeat(40);
+    const other = 'b'.repeat(40);
+    type Row = { id: number; sha: string; status: string; conclusion: string | null; attempt?: number };
+    /**
+     * Fake `gh` on PATH for one call: `run list` replays `rows`, `run watch` succeeds, anything else exits 9
+     * so an unanticipated command fails loudly instead of reaching the network.
+     */
+    const call = (rows: Row[], mode: 'findRun' | 'waitForRun', target = sha): { json: Record<string, unknown> | null; calls: string; status: number | null } => {
+      const bin = mkdtempSync(join(root, 'gh-'));
+      const payload = rows.map((r) => ({
+        databaseId: r.id, headSha: r.sha, status: r.status, conclusion: r.conclusion, attempt: r.attempt ?? 1,
+        url: `https://example.invalid/runs/${r.id}`, createdAt: `2026-01-0${Math.min(r.id, 9)}T00:00:00Z`,
+      }));
+      writeFileSync(join(bin, 'rows.json'), JSON.stringify(payload));
+      writeFileSync(
+        join(bin, 'gh'),
+        [
+          '#!/usr/bin/env node',
+          "const fs = require('node:fs'); const path = require('node:path');",
+          "const argv = process.argv.slice(2); const here = __dirname;",
+          "fs.appendFileSync(path.join(here, 'calls.log'), argv.join(' ') + '\\n');",
+          "if (argv[0] === 'run' && argv[1] === 'list') { process.stdout.write(fs.readFileSync(path.join(here, 'rows.json'), 'utf8')); process.exit(0); }",
+          "if (argv[0] === 'run' && argv[1] === 'watch') process.exit(0);",
+          "process.stderr.write('unexpected gh call: ' + argv.join(' ')); process.exit(9);",
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      const report = join(bin, 'report.json');
+      const r = spawnSync(process.execPath, [probe, '1.0.0', mode, report, 'ci.yml', target], {
+        cwd: root, encoding: 'utf8', timeout: Math.round(harnessBudget(20000)),
+        env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      const callsPath = join(bin, 'calls.log');
+      const calls = existsSync(callsPath) ? readFileSync(callsPath, 'utf8') : '';
+      const json = existsSync(report) ? (JSON.parse(readFileSync(report, 'utf8')) as Record<string, unknown>) : null;
+      rmSync(bin, { recursive: true, force: true });
+      return { json, calls, status: r.status };
+    };
+    try {
+      // (i) a red run for our SHA is FAILED (not "absent", not reused); runs for other SHAs are invisible.
+      const failed = call([{ id: 11, sha, status: 'completed', conclusion: 'failure' }, { id: 12, sha: other, status: 'in_progress', conclusion: null }], 'findRun');
+      expect(failed.json?.state, 'a red run for the exact SHA must be classified failed').toBe('failed');
+      expect(failed.json?.id).toBe('11');
+      expect(call([{ id: 11, sha, status: 'completed', conclusion: 'failure' }], 'findRun', 'c'.repeat(40)).json?.state).toBe('absent');
+      // The query is SHA-scoped, not "the newest 20 runs".
+      expect(failed.calls).toContain(`--commit ${sha}`);
+      expect(failed.calls).toContain('--workflow ci.yml');
+      expect(failed.calls).not.toMatch(/--limit 20\b/);
+
+      // (ii) queued/in-flight -> pending; a green sibling is not hidden by a newer red attempt at the same SHA.
+      expect(call([{ id: 21, sha, status: 'queued', conclusion: null }], 'findRun').json?.state).toBe('pending');
+      const mixed = call([
+        { id: 22, sha, status: 'completed', conclusion: 'success', attempt: 1 },
+        { id: 23, sha, status: 'completed', conclusion: 'failure', attempt: 2 },
+      ], 'findRun');
+      expect(mixed.json?.state, 'a newer failed attempt must not mask a passing run for the same SHA').toBe('passed');
+
+      // (iii) waitForRun fails closed on a dead run instead of waiting out the timeout or passing silently.
+      const dead = call([{ id: 31, sha, status: 'completed', conclusion: 'cancelled' }], 'waitForRun');
+      expect(dead.status, 'waitForRun must exit non-zero for a failed run').not.toBe(0);
+      expect(String(dead.json?.error)).toMatch(/run 31 for aaaaaaa finished as cancelled/);
+      expect(String(dead.json?.error)).toMatch(/refusing to reuse a failed run/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(60000)));
 });
