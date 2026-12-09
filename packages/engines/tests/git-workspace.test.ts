@@ -200,7 +200,7 @@ describe('resolveSafePath & verifyGitControlPlane & listDirtyPaths', () => {
 });
 
 describe('listModeOnlyPaths parses git diff --raw -z in a real repo', () => {
-  it('reports chmod-only paths, both sides of a rename, and never submodule entries', async () => {
+  it('reports chmod-only paths and never submodule or rename entries', async () => {
     const repo = initRepo({
       'a.ts': 'export const a = 1;\n',
       'b.ts': 'export const b = 1;\n',
@@ -243,8 +243,9 @@ describe('listModeOnlyPaths parses git diff --raw -z in a real repo', () => {
     const modeOnly = await listModeOnlyPaths(repo);
     expect(modeOnly).toEqual([...modeOnly].sort());
     expect(modeOnly).toContain('a.ts');
-    expect(modeOnly).toContain('s.txt');
-    expect(modeOnly).toContain('copy.txt');
+    // The s.txt -> copy.txt rename chmods only the new side; a rename is a structural change, not a mode flip.
+    expect(modeOnly).not.toContain('s.txt');
+    expect(modeOnly).not.toContain('copy.txt');
     // 160000 on either side is never a permission flip, whatever the diff status letter says.
     expect(modeOnly.some((p) => p === 'sub' || p === 'sub/' || p.startsWith('sub/'))).toBe(false);
     // b.ts is untouched: no content change and no mode change.
@@ -255,7 +256,7 @@ describe('listModeOnlyPaths parses git diff --raw -z in a real repo', () => {
     fs.rmdirSync(path.join(repo, 'sub'));
     const withoutDir = await listModeOnlyPaths(repo);
     expect(withoutDir.some((p) => p === 'sub' || p === 'sub/' || p.startsWith('sub/'))).toBe(false);
-    expect(withoutDir).toEqual(expect.arrayContaining(['a.ts', 's.txt', 'copy.txt']));
+    expect(withoutDir).toEqual(['a.ts']);
   });
 
   it('returns nothing for content changes and degrades to an empty list when git diff fails', async () => {
@@ -265,6 +266,46 @@ describe('listModeOnlyPaths parses git diff --raw -z in a real repo', () => {
 
     const nonRepo = makeTempDir('berry-mode-nogit-');
     expect(await listModeOnlyPaths(nonRepo)).toEqual([]);
+  });
+
+  it('keeps deletions and type changes out of the mode-only list in every staged/unstaged combination', async () => {
+    const repo = initRepo({
+      'del-staged.ts': 'export const d = 1;\n',
+      'del-wt.ts': 'export const d = 2;\n',
+      'tc-staged': 'plain file\n',
+      'tc-wt': 'plain file\n',
+      'chmod.ts': 'export const m = 1;\n',
+    });
+    // Staged deletion (index side gone) and worktree-only deletion: both render as mode 100644 -> 000000.
+    gitSync(repo, ['rm', '-q', 'del-staged.ts']);
+    fs.rmSync(path.join(repo, 'del-wt.ts'));
+    // Type changes: a regular file replaced by a symlink (T), plus a staged file deleted and a directory
+    // put in its place (D + A for the child, never a mode flip).
+    fs.rmSync(path.join(repo, 'tc-staged'));
+    fs.symlinkSync('tc-wt', path.join(repo, 'tc-staged'));
+    fs.rmSync(path.join(repo, 'tc-wt'));
+    fs.symlinkSync('chmod.ts', path.join(repo, 'tc-wt'));
+    // A genuine mode-only change must survive next to all of the above.
+    fs.chmodSync(path.join(repo, 'chmod.ts'), 0o755);
+
+    const raw = await execHardenedGit(repo, ['diff', '--raw', '-z', '--no-abbrev', 'HEAD', '--']);
+    expect(raw.exitCode).toBe(0);
+    const records = raw.stdout.split('\0').filter(Boolean);
+    expect(records.some((r) => /^:100644 000000 /.test(r))).toBe(true);
+    expect(records.some((r) => /^:[0-9a-f]{6} [0-9a-f]{6} [0-9a-f]+ [0-9a-f]+ T$/.test(r))).toBe(true);
+
+    const modeOnly = await listModeOnlyPaths(repo);
+    expect(modeOnly).toEqual(['chmod.ts']);
+  });
+
+  it('never reports a rename or copy as mode-only, whatever the mode bits say', async () => {
+    const repo = initRepo({ 'old.txt': 'payload that is long enough to rename-detect\n' });
+    gitSync(repo, ['mv', 'old.txt', 'new.txt']);
+    fs.chmodSync(path.join(repo, 'new.txt'), 0o755);
+    const raw = await execHardenedGit(repo, ['diff', '--raw', '-z', '--no-abbrev', 'HEAD', '--']);
+    expect(raw.exitCode).toBe(0);
+    expect(raw.stdout).toContain('R100');
+    expect(await listModeOnlyPaths(repo)).toEqual([]);
   });
 });
 

@@ -528,13 +528,28 @@ function walkIgnoredDir(
   }
 }
 
+/**
+ * One `diff --raw` record: `:<old mode> SP <new mode> SP <old sha> SP <new sha> SP <status> NUL <path>`.
+ * Only a content `M` with blob modes on both sides is mode-only; `R`/`C` are left out even when their modes
+ * differ (the engine never claimed rename detection here), and `D` (`new` mode 000000) or `T` (type change)
+ * are excluded — they are structural changes with nothing for the note line to point at.
+ */
+function isModeOnlyRecord(fields: readonly string[], status: string): boolean {
+  // A git mode that is neither a blob nor a gitlink: `000000` (absent side) and `160000` (submodule).
+  const nonBlob = (mode: string | undefined): boolean => mode === undefined || /^(?:0+|160000)$/.test(mode);
+  if (status !== 'M' || fields.length < 2) return false;
+  // A permission flip needs a different mode on each side; absent (`000000`) and gitlink (`160000`) sides
+  // are structural changes (deletion, type change, submodule), never a chmod.
+  const modeFlip = fields[0] !== fields[1];
+  return modeFlip && !nonBlob(fields[0]) && !nonBlob(fields[1]);
+}
+
 /** Tracked paths whose HEAD difference carries no content, even under git's own judgement. */
 export async function listModeOnlyPaths(repoRoot: string): Promise<readonly string[]> {
   const res = await execHardenedGit(repoRoot, ['diff', '--raw', '-z', '--no-abbrev', 'HEAD', '--']);
   if (res.exitCode !== 0) return [];
   const paths: string[] = [];
   const tokens = res.stdout.split('\0');
-  // <mode> SP <mode> SP <sha> SP <sha> SP <status> NUL <path> [NUL <path>] NUL
   for (let i = 0; i < tokens.length; ) {
     const meta = tokens[i];
     if (!meta || !meta.startsWith(':')) {
@@ -547,8 +562,7 @@ export async function listModeOnlyPaths(repoRoot: string): Promise<readonly stri
     // Renames and copies both carry the old and the new path.
     const entryPaths = status === 'R' || status === 'C' ? [tokens[i + 1], tokens[i + 2]] : [tokens[i + 1]];
     i += 1 + entryPaths.length;
-    const modesDiffer = fields[0] !== fields[1] && fields[0] !== '160000' && fields[1] !== '160000';
-    if (!modesDiffer) continue;
+    if (!isModeOnlyRecord(fields, status)) continue;
     for (const path of entryPaths) if (path) paths.push(path);
   }
   return paths.sort();

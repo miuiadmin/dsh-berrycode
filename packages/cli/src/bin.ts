@@ -211,6 +211,47 @@ function appendUntrackedSyntheticDiff(
   return diffText;
 }
 
+/** git 的 HEAD 不存在报错（各语言界面；stdio 是管道不是终端，非 C locale 下 locale-message 常关闭，但仍兜底匹配）。 */
+const UNBORN_HEAD_STDERR_RE =
+  /ambiguous argument 'HEAD'|unknown revision or path not in the working tree|bad revision 'HEAD'|Needed a single revision|HEAD 不明|HEAD.*未知的修订|致命错误/;
+
+/**
+ * HEAD 是否**真正**不存在（unborn 分支）。先读 git 的 stderr 只接受明确的 HEAD 缺失报错；既不是就再问 `rev-parse --verify`。
+ * `git diff` 也会因 HEAD 指向缺失对象而报「ambiguous argument/unknown revision」，所以 stderr 单独的「absent」判定不能放行回退
+ * 时必须佐证：`--verify` 只有在仓库本身可读时才一致地给出 exit 1 + 空 stderr，仓库/refs 损坏一律 exit 128 + 有内容。
+ */
+async function isUnbornHead(
+  repoRoot: string,
+  diffStderr: string,
+  gitMod: typeof import('@berrycode/engines/git-workspace'),
+): Promise<boolean> {
+  if (!UNBORN_HEAD_STDERR_RE.test(diffStderr)) {
+    const probe = await gitMod.execHardenedGit(repoRoot, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']);
+    return probe.exitCode !== 0 && probe.stdout.trim() === '' && probe.stderr.trim() === '';
+  }
+  // Report-only: a corrupt ref store must stay a failure, not a licence to fall back.
+  const probe = await gitMod.execHardenedGit(repoRoot, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']);
+  return probe.exitCode !== 0 && probe.stderr.trim() === '';
+}
+
+/** Path rendering for report lines: control characters become visible escapes so a path can never forge a line. */
+function escapeReportPath(p: string): string {
+  return p.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, (ch) => {
+    const named: Record<string, string> = { '\n': '\\n', '\r': '\\r', '\t': '\\t', '\0': '\\0' };
+    return named[ch] ?? `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`;
+  });
+}
+
+/** True when `p` still exists in the worktree (as any kind of entry, symlinks included). */
+function existsInWorktree(repoRoot: string, p: string): boolean {
+  try {
+    lstatSync(join(repoRoot, p));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function collectGitCheckInputs(
   repoRoot: string,
   gitMod: typeof import('@berrycode/engines/git-workspace'),
@@ -222,9 +263,14 @@ async function collectGitCheckInputs(
     gitMod.execHardenedGit(repoRoot, ['diff', '--cached', '--']),
     gitMod.listDirtyPaths(repoRoot),
   ]);
-  // W88 / W89-F3：unborn HEAD（orphan 未提交）时 `git diff HEAD` 失败。工作树↔索引差分照取；staged 不再整体抑制
-  // （新增暂存 slop 漏判），改经 unbornStagedDiff 以既有本地 ref 树为基线只判新增/改后重暂存内容，既有类文件不重判，与引擎 buildHostGitDiff 对齐。
-  const unborn = headDiff.exitCode !== 0;
+  // 只有 HEAD 真正不存在（unborn）才 `git diff` 回退：工作树↔索引差分照取；staged 不再整体抑制（新增暂存 slop 漏判），
+  // 改经 unbornStagedDiff 以既有本地 ref 树为基线只判新增/改后重暂存内容，与引擎 buildHostGitDiff 对齐。
+  // 其它任何 `git diff HEAD` 失败都不得回退：未暂存回退出来的差分不含已提交部分，全暂存改动会被看空并通过。
+  const unborn = headDiff.exitCode !== 0 && (await isUnbornHead(repoRoot, headDiff.stderr, gitMod));
+  if (!unborn && headDiff.exitCode !== 0) {
+    const detail = headDiff.stderr.trim().replace(/\s+/g, ' ').slice(0, 200);
+    return { failure: `diff-unavailable: ${detail || `exit ${headDiff.exitCode}`}` };
+  }
   const fallback = unborn ? await gitMod.execHardenedGit(repoRoot, ['diff', '--']) : headDiff;
   // Failing here used to degrade to an empty diff and report PASS; refuse instead.
   if (fallback.exitCode !== 0) return { failure: `diff-unavailable: ${fallback.stderr.trim().replace(/\s+/g, ' ').slice(0, 200)}` };
@@ -281,6 +327,8 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
   // Mode-only changes carry no hunks, so the diff guard cannot see them; say so
   // instead of implying the file was inspected.
   const modeOnly = isGit ? await gitMod.listModeOnlyPaths(repoRoot) : [];
+  // The note explains paths that still exist but carry no content hunk; a deleted side has nothing left to point at.
+  const modeOnlyPresent = modeOnly.filter((p) => existsInWorktree(repoRoot, p)).map(escapeReportPath);
   const baseGuard = diffMod.runDiffGuard({ repoRoot, diffText, changedPaths: dirtyPaths });
   const guard = mergeStagedDiffGuard(baseGuard, stagedDiff, diffText, repoRoot, dirtyPaths, diffMod.runDiffGuard);
   const analyzers = await analyzerMod.runNativeAnalyzers(repoRoot, dirtyPaths);
@@ -288,13 +336,15 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
   const lines = [
     `BerryCode check (${isGit ? 'git' : 'non-git'}): ${passed ? 'PASS' : 'FAIL'}`,
     `  diff-guard: ${guard.ok ? 'PASS' : 'FAIL'} (${guard.findings.length} findings, ${guard.durationMs}ms)`,
-    ...guard.findings.map((f) => `    [${f.severity}] ${f.ruleId} ${f.path}${f.line ? `:${f.line}` : ''} - ${f.message}`),
+    ...guard.findings.map((f) => `    [${f.severity}] ${f.ruleId} ${escapeReportPath(f.path)}${f.line ? `:${f.line}` : ''} - ${f.message}`),
     `  analyzers: ${analyzers.ok ? 'PASS' : 'FAIL'} ` +
       `(ran=[${analyzers.analyzersRun.join(', ')}], ${analyzers.findings.length} findings, ${analyzers.durationMs}ms)`,
     ...analyzers.findings.map(
-      (f) => `    [${f.severity}] ${f.analyzer} ${f.path}${f.line ? `:${f.line}` : ''} - ${f.message}`,
+      (f) => `    [${f.severity}] ${f.analyzer} ${escapeReportPath(f.path)}${f.line ? `:${f.line}` : ''} - ${f.message}`,
     ),
-    ...(modeOnly.length > 0 ? [`  note: ${modeOnly.length} path(s) changed mode only (no content to inspect): ${modeOnly.join(', ')}`] : []),
+    ...(modeOnlyPresent.length > 0
+      ? [`  note: ${modeOnlyPresent.length} path(s) changed mode only (no content to inspect): ${modeOnlyPresent.join(', ')}`]
+      : []),
   ];
   return { exitCode: passed ? 0 : 1, stdout: `${lines.join('\n')}\n`, stderr: '' };
 }

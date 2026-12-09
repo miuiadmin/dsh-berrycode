@@ -1,7 +1,9 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -448,16 +450,16 @@ describe('@berrycode/cli runCli', () => {
     expect(modeOnly.stdout).toContain('1 path(s) changed mode only (no content to inspect): a.ts');
     execFileSync('chmod', ['-x', join(repoDir, 'a.ts')]);
 
-    // Renames and copies must list both sides, including names with spaces.
+    // A rename is a structural change, not a mode flip: only the chmod-only file is listed, spaces intact.
     const renameDir = makeTempDir("berry-cli-mode-rename-");
     initGitRepo(renameDir, { "s.txt": "y\n", "src/a b.ts": "x\n" });
     execFileSync("git", ["mv", "s.txt", "copy.txt"], { cwd: renameDir });
     execFileSync("chmod", ["+x", "copy.txt", "src/a b.ts"], { cwd: renameDir });
     const renamed = await runCli(["check"], { cwd: renameDir, dshHome });
     expect(renamed.exitCode, renamed.stdout).toBe(0);
-    expect(renamed.stdout).toContain("3 path(s) changed mode only");
-    expect(renamed.stdout).toContain("copy.txt");
-    expect(renamed.stdout).toContain("src/a b.ts");
+    expect(renamed.stdout).toContain("1 path(s) changed mode only (no content to inspect): src/a b.ts");
+    expect(renamed.stdout).not.toContain("s.txt");
+    expect(renamed.stdout).not.toContain("copy.txt");
 
     // Real content changes still fail as before.
     writeFileSync(join(repoDir, 'b.ts'), 'try { f(); } catch {}\n', 'utf8');
@@ -465,6 +467,130 @@ describe('@berrycode/cli runCli', () => {
     expect(realChange.exitCode, realChange.stdout).toBe(1);
     expect(realChange.stdout).toContain('EMPTY_CATCH');
   }, 60_000);
+
+  it('check inspects index-only changes of a committed repo instead of falling back to the unstaged-only diff', async () => {
+    const dshHome = makeTempDir('berry-cli-staged-only-dsh-');
+    const repoDir = makeTempDir('berry-cli-staged-only-repo-');
+    initGitRepo(repoDir, { 'src/clean.ts': 'export const ok = 1;\n' });
+    const emptyCatchSnippet = `try { return 1; } ${'cat' + 'ch {}'}`;
+
+    // Committed repo: `git diff HEAD` succeeds, so the fallback `git diff` must never be used. The staged
+    // EMPTY_CATCH leaves the worktree byte-identical to the index, so the unstaged-only diff is empty.
+    writeFileSync(join(repoDir, 'src/sneaky.ts'), `export const f = () => { ${emptyCatchSnippet} };\n`, 'utf8');
+    execFileSync('git', ['add', 'src/sneaky.ts'], { cwd: repoDir, stdio: 'ignore' });
+    expect(execFileSync('git', ['diff', '--'], { cwd: repoDir, encoding: 'utf8' }).trim()).toBe('');
+    const stagedRes = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(stagedRes.exitCode, stagedRes.stdout).toBe(1);
+    expect(stagedRes.stdout).toContain('BerryCode check (git): FAIL');
+    expect(stagedRes.stdout).toContain('EMPTY_CATCH');
+    expect(stagedRes.stdout).toContain('src/sneaky.ts');
+
+    // Same shape on a tracked file whose old content is committed and whose new content is only staged.
+    writeFileSync(join(repoDir, 'src/clean.ts'), `export const ok = () => { ${emptyCatchSnippet} };\n`, 'utf8');
+    execFileSync('git', ['add', 'src/clean.ts'], { cwd: repoDir, stdio: 'ignore' });
+    const trackedRes = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(trackedRes.exitCode, trackedRes.stdout).toBe(1);
+    expect(trackedRes.stdout).toContain('EMPTY_CATCH');
+    expect(trackedRes.stdout).toContain('src/clean.ts');
+  });
+
+  it('check without the unstaged fallback: any failure of `git diff HEAD` other than an unborn HEAD is reported as unavailable', async () => {
+    const dshHome = makeTempDir('berry-cli-headdiff-dsh-');
+    const repoDir = makeTempDir('berry-cli-headdiff-repo-');
+    initGitRepo(repoDir, { 'a.ts': 'export const a = 1;\n' });
+    writeFileSync(join(repoDir, 'a.ts'), 'export const a = 2;\n', 'utf8');
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const runWithShim = async (name: string, script: string): Promise<{ status: number | null; stdout: string; stderr: string }> => {
+      const shimDir = makeTempDir(`berry-cli-headdiff-${name}-`);
+      writeFileSync(join(shimDir, 'git'), script.replace('@@REAL_GIT@@', realGit), { mode: 0o755 });
+      return spawnSync(process.execPath, [BIN_PATH, 'check'], {
+        cwd: repoDir, encoding: 'utf8', timeout: 60_000,
+        env: { ...process.env, PATH: `${shimDir}${delimiter}${process.env.PATH ?? ''}`, DSH_HOME: dshHome },
+      });
+    };
+
+    // A committed repo where `git diff HEAD` fails must stay a failure even though `git diff` would work:
+    // its output only carries unstaged hunks, and there are none. Fail closed on the HEAD diff itself.
+    const headFail = await runWithShim('fail',
+      '#!/bin/sh\nfor a in "$@"; do if [ "$a" = "HEAD" ]; then echo "fatal: simulated HEAD diff failure" >&2; exit 128; fi; done\nexec "@@REAL_GIT@@" "$@"\n');
+    expect(headFail.status, headFail.stderr).toBe(1);
+    expect(headFail.stdout).toContain('BerryCode check (git): FAIL');
+    expect(headFail.stdout).toContain('git: UNAVAILABLE - diff-unavailable');
+    expect(headFail.stdout).not.toContain('PASS');
+
+    // A HEAD that points at a missing object reports the same words as an unborn branch; it is not unborn
+    // (the ref store is readable), so the fallback must stay closed too.
+    const staleHead = await runWithShim('stale',
+      '#!/bin/sh\nfor a in "$@"; do case "$a" in HEAD) ' +
+      'echo "fatal: ambiguous argument \'HEAD\': unknown revision or path not in the working tree." >&2; exit 128;; esac; done\n' +
+      'exec "@@REAL_GIT@@" "$@"\n');
+    expect(staleHead.status, staleHead.stderr).toBe(1);
+    expect(staleHead.stdout).toContain('git: UNAVAILABLE - diff-unavailable');
+
+    // Sanity: without the shim the same tree is still inspectable.
+    const control = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(control.stdout).not.toContain('UNAVAILABLE');
+  }, 60_000);
+
+  it('check note lists only mode-only paths that still exist and never deletions or type changes', async () => {
+    const dshHome = makeTempDir('berry-cli-mode-absent-dsh-');
+    const repoDir = makeTempDir('berry-cli-mode-absent-');
+    initGitRepo(repoDir, {
+      'chmod.ts': 'export const m = 1;\n',
+      'gone-staged.ts': 'export const g = 1;\n',
+      'gone-worktree.ts': 'export const g = 2;\n',
+      'swapped.ts': 'export const s = 1;\n',
+    });
+
+    // Staged deletion (index side gone), worktree-only deletion, and a type change (file -> symlink):
+    // all three show a mode pair the raw diff cannot call a permission flip, yet none is mode-only.
+    execFileSync('git', ['rm', '-q', 'gone-staged.ts'], { cwd: repoDir, stdio: 'ignore' });
+    unlinkSync(join(repoDir, 'gone-worktree.ts'));
+    unlinkSync(join(repoDir, 'swapped.ts'));
+    symlinkSync('chmod.ts', join(repoDir, 'swapped.ts'));
+    // One genuine mode-only change must still be reported.
+    execFileSync('chmod', ['+x', join(repoDir, 'chmod.ts')]);
+
+    const res = await runCli(['check'], { cwd: repoDir, dshHome });
+    const noteLine = res.stdout.split('\n').filter((l) => l.includes('changed mode only'));
+    expect(noteLine).toHaveLength(1);
+    expect(noteLine[0]).toContain('chmod.ts');
+    expect(noteLine[0]).not.toContain('gone-staged.ts');
+    expect(noteLine[0]).not.toContain('gone-worktree.ts');
+    expect(noteLine[0]).not.toContain('swapped.ts');
+    expect(res.exitCode, res.stdout).toBe(0);
+  });
+
+  it('check report lines escape control characters in paths so a file name cannot forge a second line', async () => {
+    const dshHome = makeTempDir('berry-cli-escape-dsh-');
+    const repoDir = makeTempDir('berry-cli-escape-repo-');
+    initGitRepo(repoDir, { 'base.ts': 'export const a = 1;\n' });
+    const emptyCatchSnippet = `try { return 1; } ${'cat' + 'ch {}'}`;
+
+    // Staged so the finding path comes from git's own diff; the name carries a newline plus a forged
+    // `[error]` finding line, and a tab that once split the rendered path in two.
+    const names = ['src/evil\n[error] EMPTY_CATCH fake.ts', 'src/tab\tpad.ts', 'src/two\nlines.ts'];
+    mkdirSync(join(repoDir, 'src'), { recursive: true });
+    for (const rel of names) writeFileSync(join(repoDir, rel), `export const f = () => { ${emptyCatchSnippet} };\n`, 'utf8');
+    execFileSync('git', ['add', '--', ...names], { cwd: repoDir, stdio: 'ignore' });
+
+    const res = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(res.exitCode, res.stdout).toBe(1);
+    const lines = res.stdout.split('\n');
+    // One path contains `EMPTY_CATCH` and one newline: before escaping it could forge three finding lines.
+    const findingLines = lines.filter((l) => l.includes('EMPTY_CATCH'));
+    expect(findingLines).toHaveLength(names.length);
+    for (const line of findingLines) expect(line).toMatch(/^    \[error\] EMPTY_CATCH [^\n\t]+:1 - Added empty catch/);
+    // The newline and the tab are visible escapes, so neither name can open a second, forged line.
+    expect(res.stdout).toContain('src/evil\\n[error] EMPTY_CATCH fake.ts:1');
+    expect(res.stdout).toContain('src/tab\\tpad.ts:1');
+    expect(res.stdout).toContain('src/two\\nlines.ts:1');
+    // Every rendered line that names a finding keeps the report shape; no raw control byte survives.
+    for (const line of lines) expect(line).not.toMatch(/[\r\t]/);
+    // The forged `[error]` fragment stays inside the escaped file name instead of starting a finding line.
+    const forged = '    [error] EMPTY_CATCH fake.ts:1 - Added empty catch/except block without handling or explanation.';
+    expect(lines.includes(forged)).toBe(false);
+  });
 
   it('check handles unborn 0-commit repos (staged + untracked) and still runs arch-manifest with dirty paths from root or subdir', async () => {
     const dshHome = makeTempDir('berry-cli-unborn-dsh-');
