@@ -215,7 +215,8 @@ async function collectGitCheckInputs(
   repoRoot: string,
   gitMod: typeof import('@berrycode/engines/git-workspace'),
   decodeDiffBytes: typeof import('@berrycode/engines/diff-guard').decodeDiffBytes,
-): Promise<{ readonly diffText: string; readonly stagedDiff: string; readonly dirtyPaths: string[] }> {
+): Promise<{ readonly diffText: string; readonly stagedDiff: string; readonly dirtyPaths: string[] }
+  | { readonly failure: string }> {
   const [headDiff, cachedDiff, rawDirty] = await Promise.all([
     gitMod.execHardenedGit(repoRoot, ['diff', 'HEAD', '--']),
     gitMod.execHardenedGit(repoRoot, ['diff', '--cached', '--']),
@@ -225,12 +226,14 @@ async function collectGitCheckInputs(
   // （新增暂存 slop 漏判），改经 unbornStagedDiff 以既有本地 ref 树为基线只判新增/改后重暂存内容，既有类文件不重判，与引擎 buildHostGitDiff 对齐。
   const unborn = headDiff.exitCode !== 0;
   const fallback = unborn ? await gitMod.execHardenedGit(repoRoot, ['diff', '--']) : headDiff;
-  const baseDiff = fallback.exitCode === 0 ? fallback.stdout : '';
-  const stagedDiff = unborn
-    ? await gitMod.unbornStagedDiff(repoRoot)
-    : cachedDiff.exitCode === 0
-      ? cachedDiff.stdout
-      : '';
+  // Failing here used to degrade to an empty diff and report PASS; refuse instead.
+  if (fallback.exitCode !== 0) return { failure: `diff-unavailable: ${fallback.stderr.trim().replace(/\s+/g, ' ').slice(0, 200)}` };
+  const baseDiff = fallback.stdout;
+  const staged = unborn ? await gitMod.unbornStagedDiff(repoRoot) : cachedDiff.stdout;
+  if (!unborn && cachedDiff.exitCode !== 0) {
+    return { failure: `staged-diff-unavailable: ${cachedDiff.stderr.trim().replace(/\s+/g, ' ').slice(0, 200)}` };
+  }
+  const stagedDiff = staged;
   const dirty = rawDirty.filter((d) => d.status !== '!' && d.status !== 'R_ORIG');
   const diffText = appendUntrackedSyntheticDiff(repoRoot, dirty, gitMod.resolveSafePath, decodeDiffBytes, baseDiff);
   return { diffText, stagedDiff, dirtyPaths: dirty.map((d) => d.path) };
@@ -263,9 +266,21 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
     import('@berrycode/engines/git-workspace'),
   ]);
   const { isGit, repoRoot } = await resolveGitInfo(cwd);
-  const { diffText, stagedDiff, dirtyPaths } = isGit
-    ? await collectGitCheckInputs(repoRoot, gitMod, diffMod.decodeDiffBytes)
-    : { diffText: '', stagedDiff: '', dirtyPaths: [] as string[] };
+  let inputs: Awaited<ReturnType<typeof collectGitCheckInputs>>;
+  try {
+    inputs = isGit ? await collectGitCheckInputs(repoRoot, gitMod, diffMod.decodeDiffBytes) : { diffText: '', stagedDiff: '', dirtyPaths: [] };
+  } catch (err) {
+    // A crash here used to escape as a raw stack with no report; fail closed with a readable reason.
+    const detail = err instanceof Error ? err.message.replace(/\s+/g, ' ').slice(0, 200) : String(err);
+    return { exitCode: 1, stdout: `BerryCode check (git): FAIL\n  git: UNAVAILABLE - ${detail}\n`, stderr: '' };
+  }
+  if ('failure' in inputs) {
+    return { exitCode: 1, stdout: `BerryCode check (git): FAIL\n  git: UNAVAILABLE - ${inputs.failure}\n`, stderr: '' };
+  }
+  const { diffText, stagedDiff, dirtyPaths } = inputs;
+  // Mode-only changes carry no hunks, so the diff guard cannot see them; say so
+  // instead of implying the file was inspected.
+  const modeOnly = isGit ? await gitMod.listModeOnlyPaths(repoRoot) : [];
   const baseGuard = diffMod.runDiffGuard({ repoRoot, diffText, changedPaths: dirtyPaths });
   const guard = mergeStagedDiffGuard(baseGuard, stagedDiff, diffText, repoRoot, dirtyPaths, diffMod.runDiffGuard);
   const analyzers = await analyzerMod.runNativeAnalyzers(repoRoot, dirtyPaths);
@@ -279,6 +294,7 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
     ...analyzers.findings.map(
       (f) => `    [${f.severity}] ${f.analyzer} ${f.path}${f.line ? `:${f.line}` : ''} - ${f.message}`,
     ),
+    ...(modeOnly.length > 0 ? [`  note: ${modeOnly.length} path(s) changed mode only (no content to inspect): ${modeOnly.join(', ')}`] : []),
   ];
   return { exitCode: passed ? 0 : 1, stdout: `${lines.join('\n')}\n`, stderr: '' };
 }

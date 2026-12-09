@@ -8,6 +8,7 @@ import {
   execHardenedGit,
   GitWorkspaceEngine,
   listDirtyPaths,
+  listModeOnlyPaths,
   resolveSafePath,
   sanitizeChildEnv,
   verifyGitControlPlane,
@@ -195,6 +196,75 @@ describe('resolveSafePath & verifyGitControlPlane & listDirtyPaths', () => {
     expect(byPath.get('src/old.ts')?.status).toBe('R_ORIG');
     expect(byPath.get('src/new file.ts')).toEqual({ path: 'src/new file.ts', untracked: true, status: '?' });
     expect(listLooseObjects()).toEqual(objectsBefore);
+  });
+});
+
+describe('listModeOnlyPaths parses git diff --raw -z in a real repo', () => {
+  it('reports chmod-only paths, both sides of a rename, and never submodule entries', async () => {
+    const repo = initRepo({
+      'a.ts': 'export const a = 1;\n',
+      'b.ts': 'export const b = 1;\n',
+      's.txt': 'y\n',
+    });
+
+    // Submodule (gitlink, mode 160000) committed in a follow-up commit. Bumping a tracked
+    // gitlink needs no git transport, so no file:// protocol opt-in or origin repo is required.
+    const subWork = makeTempDir('berry-mode-sub-src-');
+    gitSync(subWork, ['init', '-b', 'main']);
+    gitSync(subWork, ['config', 'user.name', 'Test User']);
+    gitSync(subWork, ['config', 'user.email', 'test@example.com']);
+    fs.writeFileSync(path.join(subWork, 'payload.txt'), 'sub\n', 'utf8');
+    gitSync(subWork, ['add', '-A']);
+    gitSync(subWork, ['commit', '-m', 'sub init']);
+    const subSha = gitSync(subWork, ['rev-parse', 'HEAD']);
+    gitSync(repo, ['update-index', '--add', '--cacheinfo', `160000,${subSha},sub`]);
+    gitSync(repo, ['commit', '-q', '-m', 'add gitlink']);
+
+    // Clean baseline: nothing is mode-only.
+    expect(await listModeOnlyPaths(repo)).toEqual([]);
+
+    // a.ts: chmod +x only
+    fs.chmodSync(path.join(repo, 'a.ts'), 0o755);
+    // s.txt -> copy.txt rename plus chmod +x on the new path
+    gitSync(repo, ['mv', 's.txt', 'copy.txt']);
+    fs.chmodSync(path.join(repo, 'copy.txt'), 0o755);
+    // sub/: the gitlink now points at a different commit. Bumping a gitlink needs no git
+    // transport, so no file:// protocol opt-in or origin repo is required.
+    gitSync(repo, ['update-index', '--cacheinfo', `160000,${'f'.repeat(subSha.length)},sub`]);
+    // Its worktree directory exists, which is what makes `git diff HEAD` surface the gitlink as a
+    // raw entry (the `A` merge-base shape below). A real submodule checkout always has one.
+    fs.mkdirSync(path.join(repo, 'sub'));
+    const rawDiff = await execHardenedGit(repo, ['diff', '--raw', '-z', '--no-abbrev', 'HEAD', '--']);
+    expect(rawDiff.exitCode).toBe(0);
+    const rawTokens = rawDiff.stdout.split('\0').filter(Boolean);
+    expect(rawTokens.some((t) => t.startsWith(':000000 160000') || t.startsWith(':160000 160000'))).toBe(true);
+    expect(rawTokens).toContain('sub');
+
+    const modeOnly = await listModeOnlyPaths(repo);
+    expect(modeOnly).toEqual([...modeOnly].sort());
+    expect(modeOnly).toContain('a.ts');
+    expect(modeOnly).toContain('s.txt');
+    expect(modeOnly).toContain('copy.txt');
+    // 160000 on either side is never a permission flip, whatever the diff status letter says.
+    expect(modeOnly.some((p) => p === 'sub' || p === 'sub/' || p.startsWith('sub/'))).toBe(false);
+    // b.ts is untouched: no content change and no mode change.
+    expect(modeOnly).not.toContain('b.ts');
+
+    // Without the directory git reports the same gitlink as `:160000 000000 ...`; that shape must
+    // stay excluded as well.
+    fs.rmdirSync(path.join(repo, 'sub'));
+    const withoutDir = await listModeOnlyPaths(repo);
+    expect(withoutDir.some((p) => p === 'sub' || p === 'sub/' || p.startsWith('sub/'))).toBe(false);
+    expect(withoutDir).toEqual(expect.arrayContaining(['a.ts', 's.txt', 'copy.txt']));
+  });
+
+  it('returns nothing for content changes and degrades to an empty list when git diff fails', async () => {
+    const repo = initRepo({ 'c.ts': 'export const c = 1;\n' });
+    fs.writeFileSync(path.join(repo, 'c.ts'), 'export const c = 2;\n', 'utf8');
+    expect(await listModeOnlyPaths(repo)).toEqual([]);
+
+    const nonRepo = makeTempDir('berry-mode-nogit-');
+    expect(await listModeOnlyPaths(nonRepo)).toEqual([]);
   });
 });
 

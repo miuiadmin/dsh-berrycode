@@ -528,6 +528,32 @@ function walkIgnoredDir(
   }
 }
 
+/** Tracked paths whose HEAD difference carries no content, even under git's own judgement. */
+export async function listModeOnlyPaths(repoRoot: string): Promise<readonly string[]> {
+  const res = await execHardenedGit(repoRoot, ['diff', '--raw', '-z', '--no-abbrev', 'HEAD', '--']);
+  if (res.exitCode !== 0) return [];
+  const paths: string[] = [];
+  const tokens = res.stdout.split('\0');
+  // <mode> SP <mode> SP <sha> SP <sha> SP <status> NUL <path> [NUL <path>] NUL
+  for (let i = 0; i < tokens.length; ) {
+    const meta = tokens[i];
+    if (!meta || !meta.startsWith(':')) {
+      i += 1;
+      continue;
+    }
+    const fields = meta.slice(1).split(' ');
+    // Raw status carries a similarity score (R100/C75); only the letter matters here.
+    const status = (fields[4] ?? '').replace(/\d+$/, '');
+    // Renames and copies both carry the old and the new path.
+    const entryPaths = status === 'R' || status === 'C' ? [tokens[i + 1], tokens[i + 2]] : [tokens[i + 1]];
+    i += 1 + entryPaths.length;
+    const modesDiffer = fields[0] !== fields[1] && fields[0] !== '160000' && fields[1] !== '160000';
+    if (!modesDiffer) continue;
+    for (const path of entryPaths) if (path) paths.push(path);
+  }
+  return paths.sort();
+}
+
 function parsePorcelainV2Records(
   repoRoot: string,
   stdout: string,

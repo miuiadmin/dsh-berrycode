@@ -402,6 +402,70 @@ describe('@berrycode/cli runCli', () => {
     expect(failRes.stdout).not.toContain('src/git-config-link.ts');
   });
 
+  it('check fails closed when git diffs are unavailable and labels mode-only changes', async () => {
+    const dshHome = makeTempDir('berry-cli-gitfail-dsh-');
+    const repoDir = makeTempDir('berry-cli-gitfail-repo-');
+    initGitRepo(repoDir, { 'a.ts': 'export const a = 1;\n' });
+
+    // A PATH shim whose `status` fails drives the built binary (as shipped) into the unavailable branch.
+    const shimDir = makeTempDir('berry-cli-gitfail-shim-');
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(shimDir, 'git'),
+      `#!/bin/sh\ncase " $* " in *" status "*) echo "fatal: simulated status failure" >&2; exit 128;; esac\nexec "${realGit}" "$@"\n`,
+      { mode: 0o755 });
+    const blocked = spawnSync(process.execPath, [BIN_PATH, 'check'], {
+      cwd: repoDir, encoding: 'utf8', timeout: 60_000,
+      env: { ...process.env, PATH: `${shimDir}:${process.env.PATH ?? ''}`, DSH_HOME: dshHome },
+    });
+    expect(blocked.status, blocked.stderr).toBe(1);
+    expect(blocked.stdout).toContain('BerryCode check (git): FAIL');
+    expect(blocked.stdout).toContain('git: UNAVAILABLE');
+
+    // A shim where only `diff` fails (status stays healthy) must hit the new diff-failure
+    // return instead of the pre-existing exception branch: the diff cannot be inspected,
+    // so the check refuses rather than reporting PASS on an empty diff.
+    const diffShimDir = makeTempDir('berry-cli-gitfail-diffshim-');
+    writeFileSync(join(diffShimDir, 'git'),
+      `#!/bin/sh\ncase " $* " in *" diff "*) echo "fatal: simulated diff failure" >&2; exit 128;; esac\nexec "${realGit}" "$@"\n`,
+      { mode: 0o755 });
+    writeFileSync(join(repoDir, 'a.ts'), 'export const a = 2;\n', 'utf8');
+    const diffBlocked = spawnSync(process.execPath, [BIN_PATH, 'check'], {
+      cwd: repoDir, encoding: 'utf8', timeout: 60_000,
+      env: { ...process.env, PATH: `${diffShimDir}:${process.env.PATH ?? ''}`, DSH_HOME: dshHome },
+    });
+    expect(diffBlocked.status, diffBlocked.stderr).toBe(1);
+    expect(diffBlocked.stdout).toContain('BerryCode check (git): FAIL');
+    expect(diffBlocked.stdout).toContain('git: UNAVAILABLE - diff-unavailable');
+    expect(diffBlocked.stdout).not.toContain('BerryCode check (git): PASS');
+    // Restore the clean worktree so the later mode-only assertions start from a pristine tree.
+    execFileSync('git', ['checkout', '--', 'a.ts'], { cwd: repoDir });
+    expect(execFileSync('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' }).trim()).toBe('');
+
+    // A permission-only change has no hunks; the report must say so instead of implying it was inspected.
+    execFileSync('chmod', ['+x', join(repoDir, 'a.ts')]);
+    const modeOnly = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(modeOnly.exitCode, modeOnly.stdout).toBe(0);
+    expect(modeOnly.stdout).toContain('1 path(s) changed mode only (no content to inspect): a.ts');
+    execFileSync('chmod', ['-x', join(repoDir, 'a.ts')]);
+
+    // Renames and copies must list both sides, including names with spaces.
+    const renameDir = makeTempDir("berry-cli-mode-rename-");
+    initGitRepo(renameDir, { "s.txt": "y\n", "src/a b.ts": "x\n" });
+    execFileSync("git", ["mv", "s.txt", "copy.txt"], { cwd: renameDir });
+    execFileSync("chmod", ["+x", "copy.txt", "src/a b.ts"], { cwd: renameDir });
+    const renamed = await runCli(["check"], { cwd: renameDir, dshHome });
+    expect(renamed.exitCode, renamed.stdout).toBe(0);
+    expect(renamed.stdout).toContain("3 path(s) changed mode only");
+    expect(renamed.stdout).toContain("copy.txt");
+    expect(renamed.stdout).toContain("src/a b.ts");
+
+    // Real content changes still fail as before.
+    writeFileSync(join(repoDir, 'b.ts'), 'try { f(); } catch {}\n', 'utf8');
+    const realChange = await runCli(['check'], { cwd: repoDir, dshHome });
+    expect(realChange.exitCode, realChange.stdout).toBe(1);
+    expect(realChange.stdout).toContain('EMPTY_CATCH');
+  }, 60_000);
+
   it('check handles unborn 0-commit repos (staged + untracked) and still runs arch-manifest with dirty paths from root or subdir', async () => {
     const dshHome = makeTempDir('berry-cli-unborn-dsh-');
     const unbornDir = makeTempDir('berry-cli-unborn-repo-');
