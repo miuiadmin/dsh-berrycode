@@ -212,8 +212,18 @@ describe('V2-R03 every host-sent message carries source { kind: "dsh-berrycode" 
     readonly unsourcedUserRoles: number[];
   }
 
-  function scan(text: string, fileName: string): Scan {
-    const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  function scan(text: string, fileName: string, typed?: { source: ts.SourceFile; checker: ts.TypeChecker }): Scan {
+    const sf = typed?.source ?? ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    function isModelTransport(member: ts.PropertyAccessExpression): boolean {
+      if (member.name.text !== 'send') return false;
+      const declarations = typed?.checker.getSymbolAtLocation(member.name)?.declarations;
+      // The exact protocol member transports a counted model request, not a DSH session message.
+      if (declarations?.length !== 1) return false;
+      const [decl] = declarations;
+      return ts.isPropertySignature(decl) && ts.isInterfaceDeclaration(decl.parent) &&
+        decl.parent.name.text === 'AmplificationAdapter' &&
+        path.resolve(decl.getSourceFile().fileName) === path.resolve(HOST_SRC, 'context-amplification-budget.ts');
+    }
     const sites: SendSite[] = [];
     const userKindLiterals: number[] = [];
     const unsourcedUserRoles: number[] = [];
@@ -261,7 +271,7 @@ describe('V2-R03 every host-sent message carries source { kind: "dsh-berrycode" 
       const isSend = ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && SEND_METHODS.has(n.expression.name.text);
       const arg = ts.isCallExpression(n) ? n.arguments[0] : undefined;
       const isCordisInject = isSend && n.expression.name.text === 'inject' && Boolean(arg && ts.isArrayLiteralExpression(arg));
-      if (isSend && arg && !isCordisInject) {
+      if (isSend && arg && !isCordisInject && !isModelTransport(n.expression)) {
         const call = n.getText(sf).replace(/\s+/g, ' ').trim();
         let verdict: Verdict = 'violation';
         let detail = 'message carries no source { kind: "dsh-berrycode" }';
@@ -354,13 +364,17 @@ describe('V2-R03 every host-sent message carries source { kind: "dsh-berrycode" 
 
   it('every send/steer/inject/followup call site is sourced; bare-string fallbacks are exactly the enumerated ones', () => {
     const files = listSrcFiles(HOST_SRC);
+    const program = ts.createProgram(files, { module: ts.ModuleKind.NodeNext, target: ts.ScriptTarget.ES2022 });
+    const checker = program.getTypeChecker();
     const violations: string[] = [];
     const seen = new Map<string, Set<string>>();
     let okCount = 0;
     for (const f of files) {
       const base = path.basename(f);
       const rel = path.relative(HOST_SRC, f);
-      for (const s of scan(fs.readFileSync(f, 'utf8'), base).sites) {
+      const source = program.getSourceFile(f);
+      expect(source, rel).toBeDefined();
+      for (const s of scan(source!.text, base, { source: source!, checker }).sites) {
         if (s.verdict === 'ok') {
           okCount += 1;
           continue;

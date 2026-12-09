@@ -173,6 +173,7 @@ try {
     format: 'esm',
     platform: 'node',
     target: 'node22',
+    minifySyntax: true,
     sourcemap: true,
     banner: { js: '#!/usr/bin/env node' },
     external: ['node:*'],

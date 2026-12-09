@@ -179,6 +179,18 @@ try {
     external: ['node:*', '@deepseek-ai/*'],
   });
 
+  // The pilot is opt-in: build it separately, never import from index.ts.
+  await build({
+    absWorkingDir: pkgRoot,
+    entryPoints: [resolve(pkgRoot, 'src/context-amplification-staging-entry.ts')],
+    outfile: resolve(stageDir, 'ultracode-staging.mjs'),
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node22',
+    external: ['node:*', '@deepseek-ai/*'],
+  });
+
   const clientEntry = resolve(pkgRoot, '../client/src/index.ts');
   const clientBanner = `window.__ModuleLoader__.load({id:${JSON.stringify(pkgJson.name)},factory:function(require){var module={exports:{}};var exports=module.exports;`;
   const clientFooter = 'return module.exports;}});';

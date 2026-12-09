@@ -15,6 +15,7 @@ export interface ExecGitOptions {
   readonly indexFile?: string;
   /** 写入子进程 stdin（批量 `check-attr --stdin` 等），未提供时保持原行为。 */
   readonly input?: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface ExecGitResult {
@@ -200,6 +201,9 @@ export function sanitizeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.P
 
 /** 禁 shell 直调加固 Git，对 diff/show/log 家族自动追加 --no-ext-diff --no-textconv。 */
 export function execHardenedGit(repoRoot: string, args: readonly string[], options: ExecGitOptions = {}): Promise<ExecGitResult> {
+  const signal = options.signal;
+  const cancelled: ExecGitResult = { stdout: '', stderr: 'git-cancelled', exitCode: 1 };
+  if (signal?.aborted) return Promise.resolve(cancelled);
   let subIdx = -1;
   for (let i = 0; i < args.length; i += 1) {
     const t = args[i] as string;
@@ -222,6 +226,9 @@ export function execHardenedGit(repoRoot: string, args: readonly string[], optio
       GIT_ATTR_NOSYSTEM: '1',
       ...(options.indexFile ? { GIT_INDEX_FILE: options.indexFile } : {}),
     };
+    function onAbort(): void {
+      try { child.kill('SIGKILL'); } catch { /* The process may already have exited. */ }
+    }
     const child = execFile(
       'git',
       fullArgs,
@@ -233,6 +240,11 @@ export function execHardenedGit(repoRoot: string, args: readonly string[], optio
         encoding: 'utf8',
       },
       (err, stdout, stderr) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (signal?.aborted) {
+          resolve(cancelled);
+          return;
+        }
         const code = (err as NodeJS.ErrnoException | null)?.code;
         resolve({
           stdout: String(stdout ?? ''),
@@ -241,6 +253,11 @@ export function execHardenedGit(repoRoot: string, args: readonly string[], optio
         });
       },
     );
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
     if (options.input !== undefined) {
       child.stdin?.on('error', () => undefined);
       child.stdin?.end(options.input);

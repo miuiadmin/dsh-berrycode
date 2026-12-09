@@ -1,0 +1,16 @@
+{
+  "schema": "berry-amplification-http-vectors/v1",
+  "image": {
+    "routeRevision": "7777777777777777777777777777777777777777777777777777777777777777",
+    "maxOutput": 40,
+    "body": "{ \"text\": \"证据 🧪\", \"stage\": \"extract\" }\n"
+  },
+  "requestDigest": "4e9328d6ceef03e5873fb0ad44fa1435c9410251ec2d1af25c7855c6fe255bb1",
+  "ledgerImageDigest": "6a7b92dff5947f8d83947e8c097ec19fdf47885d1586104e52cb964cf11f262a",
+  "countReceipt": {
+    "kind": "proved-upper-bound",
+    "routeRevision": "7777777777777777777777777777777777777777777777777777777777777777",
+    "requestDigest": "4e9328d6ceef03e5873fb0ad44fa1435c9410251ec2d1af25c7855c6fe255bb1",
+    "tokens": 87
+  }
+}
