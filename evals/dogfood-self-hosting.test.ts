@@ -207,8 +207,15 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
         expect(checkRes.exitCode, `stdout:\n${checkRes.stdout}\nstderr:\n${checkRes.stderr}`).toBe(0);
         expect(checkRes.stdout).toContain('BerryCode check (git): PASS');
         expect(checkRes.stdout).toContain('diff-guard: PASS');
-        expect(checkRes.stdout).toContain('analyzers: PASS');
-        expect(checkRes.stdout).toMatch(/ran=\[[^\]]*\]/);
+        // Environment-independent: the analyzer line must use the ran=[...] form, but which analyzers
+        // actually ran depends on the checkout (tsc/tooling may not be detected, so the CLI appends a
+        // "(N analyzer(s) did not run)" suffix). Never require a specific analyzer name here.
+        expect(checkRes.stdout).not.toContain('analyzers: PASS');
+        expect(checkRes.stdout).toContain('analyzers: ok (');
+        // (Built with new RegExp so the pattern itself never depends on regex-literal escaping.)
+        const ranListPattern = 'analyzers: ok ' + '\\(' + '.*ran=' + '\\[' + '([^\\]]*)' + '\\]';
+        const ranList = new RegExp(ranListPattern, 'm').exec(checkRes.stdout);
+        expect(ranList?.[0], `stdout:\n${checkRes.stdout}\nstderr:\n${checkRes.stderr}`).toBeTruthy();
 
         const curiaReport = await runNativeAnalyzers(REPO_ROOT, []);
         expect(curiaReport.ok).toBe(true);

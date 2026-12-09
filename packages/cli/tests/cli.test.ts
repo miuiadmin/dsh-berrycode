@@ -221,6 +221,26 @@ describe('@berrycode/cli runCli', () => {
     expect(existsSync(join(dshHome, 'berrycode'))).toBe(false);
   });
 
+  it('check never labels an analyzer that did not run as ok (missing tsc on a change-planning repo stays visible)', async () => {
+    const dshHome = makeTempDir('berry-cli-tsc-dsh-');
+    const repoDir = makeTempDir('berry-cli-tsc-repo-');
+    initGitRepo(repoDir, {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true }, include: ['src/**/*.ts'] }, null, 2),
+      'src/app.ts': 'export const ok = (x: number): number => x + 1;\n',
+    });
+    // A dirty .ts file makes TypeScript the expected analyzer; without node_modules/.bin/tsc it cannot run.
+    writeFileSync(join(repoDir, 'src/app.ts'), 'export const ok = (x: number): number => x + 2;\n', 'utf8');
+
+    const res = await runCli(['check'], { cwd: repoDir, dshHome });
+    // Gate semantics are unchanged: a missing tool is a warn finding, not a failure.
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout.split('\n')[0]).toBe('BerryCode check (git): PASS');
+    expect(res.stdout).toMatch(/^ {2}analyzers: ok \(1 analyzer\(s\) did not run; see findings\) \(ran=\[[^\]]*\], \d+ findings, \d+ms\)$/m);
+    expect(res.stdout).toContain('[warn] tsc . - tsc did not run');
+    // Never the bare verdict that would read as "the analyzer ran and approved".
+    expect(res.stdout).not.toMatch(/^ {2}analyzers: ok \(ran=/m);
+  });
+
   it('status prints IDLE without creating DB and reports active external DB summary', async () => {
     const dshHome = makeTempDir('berry-cli-status-dsh-');
     const repoDir = makeTempDir('berry-cli-status-repo-');

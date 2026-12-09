@@ -585,7 +585,7 @@ describe('release workflow security & checksum pack contract', () => {
   function releaseProbeSource(root: string): string {
     const src = readFileSync(releaseScript, 'utf8');
     const prelude = src.slice(0, src.indexOf('// 1. 前置检查'));
-    const marker = 'export { findRun, waitForRun, publishTag, revisionOf, remoteTagCommit };';
+    const marker = 'export { findRun, waitForRun, publishTag, revisionOf, remoteTagCommit, assertTagAvailable };';
     expect(prelude.includes(marker), 'scripts/release.mjs must export its tag/run helpers for this contract test').toBe(true);
     const harness = [
       // argv[2] is the version the release INFO block insists on (it sets the tag under test);
@@ -596,6 +596,7 @@ describe('release workflow security & checksum pack contract', () => {
       "  else if (mode === 'waitForRun') report(await waitForRun(process.argv[5], process.argv[6], 'CI'));",
       "  else if (mode === 'publishTag') { publishTag(process.argv[5]); report({ ok: true }); }",
       "  else if (mode === 'remoteTagCommit') report({ commit: remoteTagCommit(process.argv[5]) });",
+      "  else if (mode === 'assertTagAvailable') report(assertTagAvailable(process.argv[5], process.argv[6]));",
       "  else throw new Error(`unknown mode ${mode}`);",
       '} catch (err) {',
       "  report({ error: err instanceof Error ? err.message : String(err) });",
@@ -714,6 +715,113 @@ describe('release workflow security & checksum pack contract', () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, Math.round(harnessBudget(60000)));
+
+  // (B): the pre-push tag probe. `publishTag` runs AFTER private/main and the public mirror were pushed, so a
+  // taken tag discovered there is already a half-release. The probe must decide before anything is pushed.
+  itWithPrivateTree('3b. release.mjs assertTagAvailable: a published tag on another commit blocks the release before any push', () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    expect(existsSync(releaseScript), 'scripts/release.mjs must exist').toBe(true);
+    const source = readFileSync(releaseScript, 'utf8');
+    // Wiring: the probe is called on the non-dry-run path, and before the first push.
+    const pushPrivate = source.indexOf("run('git', ['push', 'private',");
+    const pushPublic = source.indexOf("run('node', ['scripts/publish-public.mjs'");
+    const probeAt = source.indexOf('assertTagAvailable(tag, capture(');
+    expect(probeAt, 'release.mjs must call assertTagAvailable before publishing').toBeGreaterThan(-1);
+    expect(pushPrivate, 'release.mjs must push private/main').toBeGreaterThan(-1);
+    expect(pushPublic, 'release.mjs must publish the public mirror').toBeGreaterThan(-1);
+    expect(probeAt, 'the tag probe must run before pushing private/main').toBeLessThan(pushPrivate);
+    expect(probeAt, 'the tag probe must run before publishing the public mirror').toBeLessThan(pushPublic);
+
+    const root = mkdtempSync(join(tmpdir(), 'berry-release-tag-probe-'));
+    const origin = join(root, 'origin.git');
+    const work = join(root, 'work');
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'rel', GIT_AUTHOR_EMAIL: 'rel@t', GIT_COMMITTER_NAME: 'rel', GIT_COMMITTER_EMAIL: 'rel@t',
+    };
+    const git = (cwd: string, argv: string[]): void => {
+      execFileSync('git', argv, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    };
+    const commit = (file: string): void => {
+      writeFileSync(join(work, file), 'x\n');
+      git(work, ['add', file]);
+      git(work, ['commit', '-qm', file]);
+    };
+    const probe = join(work, 'probe.mjs');
+    const call = (mode: string, ...rest: string[]): ProbeResult => {
+      const report = join(root, 'report.json');
+      rmSync(report, { force: true });
+      const r = spawnSync(process.execPath, [probe, '1.0.0', mode, report, ...rest], {
+        cwd: work, encoding: 'utf8', timeout: Math.round(harnessBudget(30000)),
+      });
+      const json = existsSync(report) ? (JSON.parse(readFileSync(report, 'utf8')) as Record<string, unknown>) : null;
+      return { status: r.status, json, stderr: r.stderr };
+    };
+    try {
+      execFileSync('git', ['init', '-q', '--bare', '--initial-branch=main', origin]);
+      execFileSync('git', ['init', '-q', '--initial-branch=main', work]);
+      writeFileSync(probe, releaseProbeSource(work));
+      writeFileSync(join(work, '.git', 'info', 'exclude'), 'probe.mjs\n');
+      commit('a.txt');
+      const first = gitIn(work, ['rev-parse', 'HEAD']);
+      git(work, ['tag', 'v1.0.0']);
+      git(work, ['remote', 'add', 'origin', origin]);
+      git(work, ['push', '-q', 'origin', 'main', '--tags']);
+      commit('b.txt');
+      git(work, ['push', '-q', 'origin', 'main']);
+      const second = gitIn(work, ['rev-parse', 'HEAD']);
+      expect(second).not.toBe(first);
+      const remoteTag = (): string => gitIn(origin, ['rev-parse', 'refs/tags/v1.0.0^{commit}']);
+
+      // (i) v1.0.0 is published on the first commit; releasing the second one must be refused up front.
+      const refused = call('assertTagAvailable', 'v1.0.0', second);
+      expect(refused.status, 'a taken tag must fail the release before it pushes anything').not.toBe(0);
+      expect(String(refused.json?.error)).toMatch(/Remote tag v1\.0\.0 already exists and points at/);
+      expect(String(refused.json?.error)).toMatch(/nothing was pushed/);
+      expect(remoteTag(), 'the published tag must not move').toBe(first);
+      expect(gitIn(origin, ['rev-parse', 'refs/heads/main']), 'main must not move either').toBe(second);
+
+      // (ii) re-running the release that is already tagged is idempotent: no error, and publishTag will skip.
+      const same = call('assertTagAvailable', 'v1.0.0', first);
+      expect(same.status, JSON.stringify(same)).toBe(0);
+      expect(same.json).toEqual({ state: 'published', commit: first });
+
+      // (iii) an unknown tag is free to publish.
+      const free = call('assertTagAvailable', 'v1.0.1', second);
+      expect(free.status, JSON.stringify(free)).toBe(0);
+      expect(free.json).toEqual({ state: 'free', commit: '' });
+      expect(remoteTag()).toBe(first);
+
+      // (iv) a probe without a target commit cannot vouch for the tag.
+      const missing = call('assertTagAvailable', 'v1.0.0', '');
+      expect(missing.status).not.toBe(0);
+      expect(String(missing.json?.error)).toMatch(/needs the commit this release will tag/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(60000)));
+
+  // (A): --dry-run must stop before the version bump. After the bump the worktree is dirty, so check:docs
+  // (which treats modified tracked files as findings) can only fail — and the dirty bump would be left behind.
+  itWithPrivateTree('3c. release.mjs --dry-run stops before modifying files and never runs the post-bump local gates', () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    const source = readFileSync(releaseScript, 'utf8');
+    const dryExit = source.indexOf('process.exit(0)');
+    expect(dryExit, 'release.mjs must exit early for --dry-run').toBeGreaterThan(-1);
+    const bump = source.indexOf('// 2. 版本号、README 安装链接、发版契约');
+    const gates = source.indexOf("step('local gates: docs, typecheck, build, release contract')");
+    expect(bump, 'release.mjs must keep the version bump section').toBeGreaterThan(-1);
+    expect(gates).toBeGreaterThan(bump);
+    // The early exit sits between the preflight (section 1) and the first write (section 2).
+    const preflight = source.indexOf('// 1. 前置检查');
+    expect(dryExit).toBeGreaterThan(preflight);
+    expect(source.slice(preflight, dryExit), '--dry-run must exit before the version bump').not.toContain('writeFileSync');
+    expect(source.slice(preflight, dryExit)).toContain('dry-run: preflight passed');
+    // Non-dry-run: gates run on the bumped worktree and must leave a recovery hint instead of rolling back.
+    expect(source).toContain('GATE_RECOVERY');
+    expect(source).toMatch(/git checkout -- packages\/dsh-host\/package\.json/);
+    expect(source, 'gates must not auto-revert user changes').not.toMatch(/git',\s*\['checkout'/);
+  });
 
   itWithPrivateTree('4. release.mjs waitForRun: exact-SHA lookup separates absent, failed and passing runs', () => {
     expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);

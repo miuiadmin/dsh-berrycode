@@ -305,6 +305,13 @@ function mergeStagedDiffGuard(
   };
 }
 
+/** Analyzers that did not run at all (missing tooling) report `did not run` as a warn finding; the gate stays green, the label must not claim a check. */
+function analyzerVerdict(analyzers: { readonly ok: boolean; readonly findings: readonly { readonly message: string }[] }): string {
+  const skipped = analyzers.findings.filter((f) => /\bdid not run\b/.test(f.message)).length;
+  if (!analyzers.ok) return 'FAIL';
+  return skipped > 0 ? `ok (${skipped} analyzer(s) did not run; see findings)` : 'ok';
+}
+
 async function cmdCheck(cwd: string): Promise<CliResult> {
   const [diffMod, analyzerMod, gitMod] = await Promise.all([
     import('@berrycode/engines/diff-guard'),
@@ -329,7 +336,7 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
     const a = await analyzerMod.runNativeAnalyzers(repoRoot, []);
     const lines = [
       'BerryCode check (non-git): SKIPPED (no worktree diff to compare; not a git repository)',
-      `  analyzers: ${a.ok ? 'ok' : 'FAIL'} (ran=[${a.analyzersRun.join(', ')}], ${a.findings.length} findings, ${a.durationMs}ms)`,
+      `  analyzers: ${analyzerVerdict(a)} (ran=[${a.analyzersRun.join(', ')}], ${a.findings.length} findings, ${a.durationMs}ms)`,
       ...a.findings.map((f) => {
         const loc = f.line ? `:${f.line}` : '';
         return `    [${f.severity}] ${f.analyzer} ${escapeReportPath(f.path)}${loc} - ${f.message}`;
@@ -351,7 +358,7 @@ async function cmdCheck(cwd: string): Promise<CliResult> {
     `BerryCode check (${isGit ? 'git' : 'non-git'}): ${passed ? 'PASS' : 'FAIL'}`,
     `  diff-guard: ${guard.ok ? 'PASS' : 'FAIL'} (${guard.findings.length} findings, ${guard.durationMs}ms)`,
     ...guard.findings.map((f) => `    [${f.severity}] ${f.ruleId} ${escapeReportPath(f.path)}${f.line ? `:${f.line}` : ''} - ${f.message}`),
-    `  analyzers: ${analyzers.ok ? 'PASS' : 'FAIL'} ` +
+    `  analyzers: ${analyzerVerdict(analyzers)} ` +
       `(ran=[${analyzers.analyzersRun.join(', ')}], ${analyzers.findings.length} findings, ${analyzers.durationMs}ms)`,
     ...analyzers.findings.map(
       (f) => `    [${f.severity}] ${f.analyzer} ${escapeReportPath(f.path)}${f.line ? `:${f.line}` : ''} - ${f.message}`,
