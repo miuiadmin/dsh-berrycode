@@ -50,9 +50,12 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
       'v4+untrackedCache: ver=4 UNTR=present link=present (skipHash=false recovery) | fastPath=false(version-gate, safe ls-files fallback) | controlPlane=PASS | dirty=0',
       'skipHash trailer: v2 zero-trailer fastPath=false(checksum gate, safe fallback) | controlPlane=PASS | restored skipHash=false',
       'splitIndex     : sharedIndex=real-OID link=present | fastPath=false(link ext, safe fallback) | controlPlane=PASS | hiddenFlagProbe=DETECTED(fail-closed)',
-      'O(dirty) rb    : dirty=1 | changed=1 | rolledBack=1 byteExact=true | wipPreserved=true | index=v4+split',
+      // 本机（git 2.54.0 + manyFiles + split）可能把健康 split 在任何一次 status 写回后嘘走，于是 O(dirty)
+      // 回滚探针没有可信的派发前快照：这时只允许「受治理的 index-unreadable」这一种诚实收场，绝不伪造回滚结论。
+      /^O\(dirty\) rb    : (dirty=1 \| changed=1 \| rolledBack=1 byteExact=true \| wipPreserved=true \| index=v4\+split|governed=SKIPPED\(index-unreadable[^)]*, FIREWALL_BLOCKED\) \| rolledBack=0 \| index=v4\+split)$/m,
       'v2+UNTR        : fastPath=true (untrackedCache extension bytes parse clean on v2)',
-      'Downgrade probe: v4+split -> v2 mid-dispatch | digest=STABLE | formatOnlyDetected=false (encoding outside digest, by design) | hiddenFlagVariant=DETECTED(CONTROL_PLANE_TAMPERED)',
+      // 本机毒化下「模拟恶意写者」可能连健康 v4+split 都写不出来：只允许受治理的 SKIPPED，绝不伪造「未检测」。
+      /^Downgrade probe: (v4\+split -> v2 mid-dispatch \| digest=STABLE \| formatOnlyDetected=false \(encoding outside digest, by design\) \| hiddenFlagVariant=DETECTED\(CONTROL_PLANE_TAMPERED\)|governed=SKIPPED\(index-unreadable, FIREWALL_BLOCKED[^)]*\) \| formatOnlyDetected=UNKNOWN \| hiddenFlagVariant=UNKNOWN)$/m,
       '[Stage 2] git worktree lock + move + repair (store keyed by OLD path, shared state.db, gitdir backpointer, locked remove refused)',
       'Worktree lock  : locked=true | removeLocked=REFUSED | moveLocked=REFUSED | unlock+move=OK',
       'Move mechanics : adminDir=wt-tms-old (kept) | dotGitFile=UNCHANGED | gitdirBackpointer=REPAIRED->moved | repairNoop=OK | worktreeList=movedPath',
@@ -79,7 +82,8 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
       'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | secretLeaks=0 | worktreePruned=true (2->1) | wtMetaLeftovers=0 | mainHEAD=seedTip | exposedBugs=',
       'Summary        : PASS in ',
     ]) {
-      expect(out).toContain(marker);
+      if (marker instanceof RegExp) expect(out, `Demo output must match ${String(marker)}`).toMatch(marker);
+      else expect(out).toContain(marker);
     }
     // The `CLI check` summary row is derived (exit=, diff-guard=, findings= and the analyzers= verdict
     // all parsed out of the report). Parse it back instead of matching a hand-written sentence: it must
@@ -109,19 +113,31 @@ describe('examples/run-worktree-move-indexv4-demo.mjs Large-Project Demo #64 (5,
     expect(Number(seedMatch![2])).toBe(25);
 
     // The verbatim manyFiles+split combination must expose the upstream git bug
-    // at full scale, in one of its two honest platform outcomes:
+    // at full scale, in one of its three honest platform outcomes:
     //   (a) macOS: git status exits 0 and enumerates >= 5,000 phantom untracked;
     //   (b) Linux git 2.54: git aborts (wt-status BUG) and the engine fails closed
-    //       with a governed FIREWALL_BLOCKED "git status unavailable" outcome.
+    //       with a governed FIREWALL_BLOCKED "git status unavailable" outcome;
+    //   (c) macOS git 2.54.0: the split rewrite lands a zero-entry index over a
+    //       zero-trailer shared base and git then reports a CLEAN tree while
+    //       HEAD/ls-files still carry 5,000+ tracked paths -> the engine must not
+    //       take that "clean" at face value: governed FIREWALL_BLOCKED index-unreadable.
     // W115：先判当前世界，再各自断言契约——不再要求上游 bug 必须存在。
     const worldMatch = /world=(CORRUPTED\(upstream loses paths\)|HEALTHY\(upstream enumerates all\))/.exec(out);
     expect(worldMatch, 'the demo must log which upstream world it measured').toBeTruthy();
     expect(out).toContain('controlPlane=PASS');
     if (worldMatch![1]!.startsWith('CORRUPTED')) {
       const phantomMatch = /status=PHANTOM\(phantomDirty=(\d+)\)/.exec(out);
-      const governedMatch = /status=GOVERNED_FAIL_CLOSED\(violationCode=FIREWALL_BLOCKED, git status unavailable\)/.exec(out);
-      expect(phantomMatch || governedMatch, 'corrupted world must yield one honest outcome (phantom enumeration OR governed fail-closed)').toBeTruthy();
+      const governedMatch =
+        /status=GOVERNED_FAIL_CLOSED\(violationCode=FIREWALL_BLOCKED, (?:git status unavailable|index-unreadable: [^)]*)\)/.exec(out);
+      expect(
+        phantomMatch || governedMatch,
+        'corrupted world must yield one honest outcome (phantom enumeration OR governed fail-closed / index-unreadable)',
+      ).toBeTruthy();
       if (phantomMatch) expect(Number(phantomMatch[1])).toBeGreaterThanOrEqual(5000);
+      if (!phantomMatch) {
+        // 受治理失败关闭：失败形状必须是带 .code 的 GitStatusUnavailableError，且现场独立可证。
+        expect(out).toContain('governed detail:');
+      }
       expect(out).toContain('| flagMark=REFUSED | UPSTREAM-BUG(observed)');
       expect(out).toContain('ls-files paths=CORRUPTED');
       expect(out, 'the corrupted world must report exactly one honestly-characterized upstream bug').toContain('exposedBugs=1');

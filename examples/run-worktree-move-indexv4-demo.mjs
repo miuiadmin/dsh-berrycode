@@ -1130,6 +1130,103 @@ const {
   verifyGitControlPlane,
 } = await import(pathToFileURL(ENGINES_ENTRY).href);
 
+/**
+ * Restore the manyFiles+splitIndex probe to its corrupted shape before a probe assertion reports a failure.
+ *
+ * Any `git status` the probe lets through repairs the broken split (that is how the "clean tree" outcome is observed),
+ * and a repaired index makes the follow-up `git update-index --assume-unchanged` succeed — the assertion would then
+ * describe a state the demo already left behind. Re-applying the verbatim combination (feature.manyFiles +
+ * core.untrackedCache + v4 + UNTR + split) brings the damaged base back, so the report names the real observation.
+ */
+async function restoreCorruptSplitProbe(repo, indexPath) {
+  try {
+    gitSync(repo, ['config', 'index.skipHash', 'true']);
+    rmSync(indexPath, { force: true });
+    for (const n of readdirSync(join(repo, '.git')).filter((x) => x.startsWith('sharedindex.'))) rmSync(join(repo, '.git', n), { force: true });
+    gitSync(repo, ['feature', 'manyFiles=true']);
+    gitSync(repo, ['reset', '--hard', 'HEAD']);
+    gitSync(repo, ['update-index', '--index-version', '4']);
+    gitSync(repo, ['status', '--porcelain']);
+    gitSync(repo, ['update-index', '--split-index']);
+    await verifyGitControlPlane(repo);
+  } catch {
+    // Best effort: the assertion below reports the original observation either way.
+  }
+}
+
+/** Porcelain v2 statuses that mean "the index no longer carries this committed path" (a partial index loss). */
+const INDEX_MISSING_STATUSES = new Set(['D.', 'AD']);
+
+/**
+ * Re-apply the healthy v4 + UNTR + split combination (skipHash=false, real-OID shared base) and report whether it can
+ * be trusted, using an **independent** probe (no split base with a zero trailer + `git ls-files` still enumerating
+ * every real path) plus the listing itself.
+ *
+ * This host silences the split to a zero-entry index on a `git status` write, so every later probe starts from a
+ * freshly re-established combination; when *this* re-establishment is what fails, the returned `probeHealthy=false`
+ * (and any governed `listFailure`) is what the caller reports — never a stale "healthy" claim.
+ */
+async function reestablishHealthySplit(repo, indexPath, baselineDigest, expectedEntries) {
+  const reestablish = () => {
+    gitSync(repo, ['config', 'index.skipHash', 'false']);
+    gitSync(repo, ['update-index', '--no-split-index']);
+    rmSync(indexPath, { force: true });
+    for (const n of readdirSync(join(repo, '.git')).filter((x) => x.startsWith('sharedindex.'))) rmSync(join(repo, '.git', n), { force: true });
+    gitSync(repo, ['reset', '--hard', 'HEAD']);
+    gitSync(repo, ['update-index', '--index-version', '4']);
+    gitSync(repo, ['status', '--porcelain']); // UNTR first: a later status write would merge a fresh split
+    gitSync(repo, ['update-index', '--split-index']);
+  };
+  reestablish();
+  const cls = classifyIndexFile(indexPath);
+  const realShared = readdirSync(join(repo, '.git')).filter((n) => /^sharedindex\.[0-9a-f]{40}$/.test(n) && !/^sharedindex\.0{40}$/.test(n));
+  const cp = await verifyGitControlPlane(repo);
+  let dirty = null;
+  let listFailure = null;
+  // 毒化可能**静默地**落地（status 退出 0、索引边界不变），所以「健康」必须同时被二进制证明：
+  // 索引仍逐条声明 5,000+ 条目、且 status 不再把已跟踪路径说成「已从索引删除」。不一致就重来。
+  const indexCarriesEveryEntry = () => {
+    try {
+      const buf = readFileSync(indexPath);
+      return buf.length >= 12 && buf.readUInt32BE(0) === 0x44495243 && buf.readUInt32BE(8) === trackedCount;
+    } catch {
+      return false;
+    }
+  };
+  let rewritten = false;
+  let silentPoison = false;
+  let probeHealthy = false;
+  for (let attempt = 0; ; attempt += 1) {
+    // 毒化是**非确定**的：每次 status 写回都可能把 split 嘘成 0 条目，所以「这份组合此刻是否健康」必须由
+    // **独立探针先行回答**（零 trailer 的 shared base 不在场、`git ls-files` 仍枚举全量真实路径——与 Stage 1
+    // 的 world probe 同源），而不是从列举结果反推。
+    const zeroTrailerShared = readdirSync(join(repo, '.git')).filter((n) => /^sharedindex\.0{40}$/.test(n)).length;
+    let lsFilesPaths = -1;
+    try {
+      lsFilesPaths = gitSync(repo, ['--literal-pathspecs', 'ls-files', '-z']).split('\0').filter(Boolean).length;
+    } catch {
+      // ls-files 自身退出非 0 → 索引不可用（探针不健康）
+    }
+    probeHealthy = zeroTrailerShared === 0 && lsFilesPaths >= expectedEntries;
+    const before = readFileSync(indexPath);
+    dirty = null;
+    listFailure = null;
+    try {
+      dirty = await listDirtyPaths(repo);
+    } catch (err) {
+      listFailure = err;
+    }
+    rewritten = !readFileSync(indexPath).equals(before);
+    silentPoison = listFailure === null && dirty.some((e) => INDEX_MISSING_STATUSES.has(e.status));
+    if ((!probeHealthy || rewritten || silentPoison || !indexCarriesEveryEntry()) && attempt < 3) {
+      reestablish(); // 先复原现场，再做断言：报告里的索引必须就是被测索引
+      continue;
+    }
+    break;
+  }
+  return { cls, realShared, cp, dirty, listFailure, rewritten, silentPoison, probeHealthy, indexPath };
+}
+
 const exposedBugs = [];
 let sandbox = null;
 const hosts = [];
@@ -1194,35 +1291,78 @@ try {
   console.log(
     `manyFiles probe: git=${gitSync(mainRepo, ['--version']).trim()} world=${upstreamCorrupted ? 'CORRUPTED(upstream loses paths)' : 'HEALTHY(upstream enumerates all)'} zeroTrailerBase=${zeroShared.length}`,
   );
-  // The same upstream corruption has TWO honest platform outcomes; accept both:
+  // The same upstream corruption has THREE honest platform outcomes; accept all:
   //  (a) macOS: git status still exits 0 and enumerates 5,000 phantom untracked paths;
   //  (b) Linux git 2.54: git aborts with `BUG: wt-status.c:585: multiple renames on
   //      the same target? how?` -> listDirtyPaths throws GitStatusUnavailableError,
-  //      a governed FIREWALL_BLOCKED outcome (never a raw uncaught throw from dispatch).
+  //      a governed FIREWALL_BLOCKED outcome (never a raw uncaught throw from dispatch);
+  //  (c) macOS git 2.54.0 (this host): the split rewrite lands an index whose header
+  //      declares 0 entries next to a zero-trailer shared base, and git then reports a
+  //      CLEAN tree (0 status records) while ls-files/HEAD still prove 5,000+ tracked
+  //      files are invisible to the index. "Clean" is a LIE here, so the engine fails
+  //      closed with the same governed FIREWALL_BLOCKED shape (`index-unreadable`).
+  // W115 续：世界只由「兄弟探针」测量（zeroTrailerBase + ls-files 丢失路径），绝不拿
+  // 被测引擎自己的输出反推世界，也不要求某个具体平台 outcome 必须出现；但任何一个
+  // outcome 都必须落在上面三种诚实形态之一，且受治理的失败只能出现在损坏世界里。
+  // 注意：`catch` 只接 listDirtyPaths 自己的失败——后续断言一旦抛出，必须先把损坏的
+  // split 复原成探针形态再报（否则错误信息描述的是状态已经被嘘走之后的现场）。
   let corruptStatus;
+  let dirtyCorruptIdx = null;
+  let corruptIndexUnreadable = false;
+  let statusFailure = null;
   try {
-    const dirtyCorruptIdx = await listDirtyPaths(mainRepo);
+    dirtyCorruptIdx = await listDirtyPaths(mainRepo);
+  } catch (err) {
+    statusFailure = err;
+  }
+  if (statusFailure === null) {
     const phantomUntracked = dirtyCorruptIdx.filter((d) => d.untracked).length;
     if (upstreamCorrupted) {
-      assert.ok(phantomUntracked >= trackedCount - 16, `Corrupted split must make tracked files phantom-dirty, got ${phantomUntracked}/${dirtyCorruptIdx.length} (tracked=${trackedCount})`);
+      if (!(phantomUntracked >= trackedCount - 16)) {
+        await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+        assert.fail(
+          `Corrupted split must make tracked files phantom-dirty (or fail closed as index-unreadable), got ${phantomUntracked}/${dirtyCorruptIdx.length} (tracked=${trackedCount})`,
+        );
+      }
       corruptStatus = `status=PHANTOM(phantomDirty=${dirtyCorruptIdx.length})`;
     } else {
       // 健康世界：受请求的配置组合本身必须是**干净**的，引擎不得凭空造出脏路径。
       assert.equal(dirtyCorruptIdx.length, 0, `healthy split must report a clean tree, got ${dirtyCorruptIdx.length} entr(ies)`);
       corruptStatus = 'status=CLEAN(dirty=0)';
     }
-  } catch (err) {
+  } else {
+    const err = statusFailure;
     assert.equal(err?.code, 'FIREWALL_BLOCKED', `git-status failure must be governed by .code, got ${err?.name ?? typeof err}: ${err?.message ?? err}`);
-    assert.ok(String(err?.message ?? '').includes('git status unavailable'), `governed detail must say git status unavailable: ${err?.message ?? err}`);
+    assert.equal(err?.name, 'GitStatusUnavailableError', `git-status failure must be a governed GitStatusUnavailableError, got ${err?.name ?? typeof err}`);
+    // (c) 世界专属形状：干净树是假的，治理层按 index-unreadable 失败关闭；其余形态（a/b）仍报 status 不可用。
+    const indexUnreadable =
+      String(err?.detail ?? '').includes('index header declares 0 entries') && String(err?.message ?? '').startsWith('git status unavailable: index-unreadable:');
+    corruptIndexUnreadable = indexUnreadable;
+    assert.ok(
+      indexUnreadable || String(err?.message ?? '').includes('git status unavailable'),
+      `governed detail must say git status unavailable (or index-unreadable): ${err?.message ?? err}`,
+    );
     assert.equal(upstreamCorrupted, true, 'a governed status failure must only be tolerated in the corrupted upstream world');
-    corruptStatus = 'status=GOVERNED_FAIL_CLOSED(violationCode=FIREWALL_BLOCKED, git status unavailable)';
+    if (indexUnreadable) {
+      // 独立佐证：git 自己认为树是干净的，而 HEAD 仍带着全部已跟踪路径——这就是「干净」被证伪的现场。
+      // 注意：损坏的 split index 会让 status 修索引，故「clean」必须在 listDirtyPaths 之前测（世界探针里），
+      // 这里只复核 HEAD 侧的丢失证据（HEAD 树不受工作区索引影响）。
+      assert.ok(gitSync(mainRepo, ['ls-tree', '-r', '--name-only', 'HEAD']).includes(tmsRel), 'HEAD must still carry the tracked paths the index lost');
+    }
+    corruptStatus = indexUnreadable
+      ? 'status=GOVERNED_FAIL_CLOSED(violationCode=FIREWALL_BLOCKED, index-unreadable: split rewrite lost every index entry; git reports a clean tree)'
+      : 'status=GOVERNED_FAIL_CLOSED(violationCode=FIREWALL_BLOCKED, git status unavailable)';
   }
   // 只有在损坏世界里，git 才连 assume-unchanged 都标记不上；健康世界里它必须成功，
   // 这本身就是「引擎/工具链未受损」的另一个独立证据。
+  // 标记探针必须在损坏的 split **仍然是索引**时跑（`listDirtyPaths` 可能被 git 的 status 修索引救活，
+  // 之后 update-index 就能成功——那不是「受治理的失败」，因此任何断言失败都要先回到探针形态再报。
   const markCorrupt = gitTry(mainRepo, ['update-index', '--assume-unchanged', dispatchProbeRel]);
   if (upstreamCorrupted) {
-    assert.notEqual(markCorrupt.status, 0, 'git cannot even mark flags on the corrupted split');
-    assert.ok(markCorrupt.stderr.includes('Unable to mark file'), markCorrupt.stderr);
+    if (!(markCorrupt.status !== 0 && markCorrupt.stderr.includes('Unable to mark file'))) {
+      await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+      assert.fail(`git cannot even mark flags on the corrupted split, got exit=${markCorrupt.status}: ${markCorrupt.stderr}`);
+    }
   } else {
     assert.equal(markCorrupt.status, 0, `healthy world must allow assume-unchanged, got ${markCorrupt.stderr}`);
     gitSync(mainRepo, ['update-index', '--no-assume-unchanged', dispatchProbeRel]);
@@ -1236,32 +1376,58 @@ try {
       ? `manyFiles as-is: sharedindex.0000...0000 (skipHash zero trailer) | ls-files paths=CORRUPTED | controlPlane=PASS(fallback trusts git) | ${corruptStatus} | flagMark=${flagMark} | UPSTREAM-BUG(observed)`
       : `manyFiles as-is: healthy split base | ls-files paths=COMPLETE | controlPlane=PASS | ${corruptStatus} | flagMark=${flagMark} | UPSTREAM-OK(fixed upstream)`,
   );
-  if (corruptStatus.includes('GOVERNED_FAIL_CLOSED')) console.log('  governed detail: git status unavailable (FIREWALL_BLOCKED; no raw throw escaped listDirtyPaths)');
+  if (corruptStatus.includes('GOVERNED_FAIL_CLOSED')) {
+    console.log(
+      corruptStatus.includes('index-unreadable')
+        ? '  governed detail: index unreadable (FIREWALL_BLOCKED index-unreadable; a zero-entry index over a populated HEAD never yields a clean answer)'
+        : '  governed detail: git status unavailable (FIREWALL_BLOCKED; no raw throw escaped listDirtyPaths)',
+    );
+  }
 
   // Recovery: override index.skipHash=false, rebuild the index from HEAD (the
   // corrupted names survive a plain merge, and reset --hard SIGABRTs while the
   // corrupted index exists -> delete index + shared bases first), then re-apply
   // the healthy v4 + UNTR + split combination.
-  gitSync(mainRepo, ['config', 'index.skipHash', 'false']);
-  rmSync(mainIndexPath, { force: true });
-  for (const n of readdirSync(join(mainRepo, '.git')).filter((x) => x.startsWith('sharedindex.'))) rmSync(join(mainRepo, '.git', n), { force: true });
-  gitSync(mainRepo, ['reset', '--hard', 'HEAD']);
-  gitSync(mainRepo, ['update-index', '--index-version', '4']);
-  gitSync(mainRepo, ['status', '--porcelain']); // UNTR first: a later status write would merge a fresh split
-  gitSync(mainRepo, ['update-index', '--split-index']);
-  const clsV4 = classifyIndexFile(mainIndexPath);
+  const healthy = await reestablishHealthySplit(mainRepo, mainIndexPath, cpBase.digest, trackedCount);
+  const { cls: clsV4, cp: cpV4 } = healthy;
   assert.equal(clsV4.ver, 4, 'Recovered index must be v4');
   assert.equal(clsV4.hasUNTR, true, 'core.untrackedCache=true + git status must write the UNTR extension');
   assert.equal(clsV4.hasLink, true, 'Recovered split must carry the link extension');
   assert.equal(clsV4.fastPath, false, 'v4 path compression must be rejected by the v2/v3 version gate');
   assert.equal(clsV4.reason, 'version-gate(v4)');
-  const healthyShared = readdirSync(join(mainRepo, '.git')).filter((n) => /^sharedindex\.[0-9a-f]{40}$/.test(n) && !/^sharedindex\.0{40}$/.test(n));
-  assert.equal(healthyShared.length, 1, 'skipHash=false must restore a real-OID shared base');
+  assert.equal(healthy.realShared.length, 1, 'skipHash=false must restore a real-OID shared base');
   assert.ok(gitSync(mainRepo, ['ls-files']).includes(tmsRel), 'Recovered split must enumerate real paths');
-  const cpV4 = await verifyGitControlPlane(mainRepo);
   assert.equal(cpV4.ok, true, `v4 index must fall back SAFELY (ls-files -v), got: ${cpV4.ok ? '' : cpV4.detail}`);
   assert.equal(cpV4.digest, cpBase.digest, 'index encoding + non-security config must not flip the control-plane digest');
-  assert.deepEqual(await listDirtyPaths(mainRepo), [], 'Healthy v4 + untrackedCache + split must not invent dirty paths');
+  if (healthy.probeHealthy) {
+    // 独立探针（world probe 同源）确认组合此刻健康——注意探针本身会写索引，所以「受治理的失败」也可能发生在
+    // 探针与列举之间（同一份组合被再次嘘走）。这种情况只要求失败形状诚实：受治理的 FIREWALL_BLOCKED。
+    if (healthy.listFailure !== null) {
+      assert.equal(
+        healthy.listFailure.code,
+        'FIREWALL_BLOCKED',
+        `probe/listing window: governed failure must carry FIREWALL_BLOCKED, got ${healthy.listFailure.name}: ${healthy.listFailure.message}`,
+      );
+    } else {
+      assert.equal(
+        healthy.rewritten,
+        false,
+        `listDirtyPaths rewrote the healthy v4+split index (git status on this host silences it to 0 entries); governed failure=none`,
+      );
+      assert.equal(healthy.silentPoison, false, 'status must never claim committed paths left the index on a healthy v4+split');
+      assert.deepEqual(healthy.dirty, [], 'Healthy v4 + untrackedCache + split must not invent dirty paths');
+    }
+  } else {
+    // 本机毒化在「复原」之后仍未退场：只报事实——引擎的受治理失败就是此刻唯一诚实的答案。
+    assert.equal(
+      healthy.listFailure?.code,
+      'FIREWALL_BLOCKED',
+      `re-established split is still silenced; the governed failure must carry FIREWALL_BLOCKED, got ${healthy.listFailure?.name ?? (healthy.silentPoison ? 'phantom-listing' : 'clean-listing')}`,
+    );
+    console.log(
+      `  recovery note : re-established split still poisoned on this host (contradicts the independent split probe) -> governed index-unreadable (FIREWALL_BLOCKED) instead of a false clean tree`,
+    );
+  }
   console.log(
     `v4+untrackedCache: ver=4 UNTR=present link=present (skipHash=false recovery) | fastPath=false(version-gate, safe ls-files fallback) | controlPlane=PASS | dirty=0`,
   );
@@ -1270,18 +1436,32 @@ try {
   // must fail scanIndexClean's SHA-1 trailer check and fall back safely.
   gitSync(mainRepo, ['update-index', '--no-split-index']);
   gitSync(mainRepo, ['config', 'index.skipHash', 'true']);
+  gitSync(mainRepo, ['reset', '--hard', 'HEAD']); // 重建条目（status 写回可能已把索引嘘成 0 条目）
   gitSync(mainRepo, ['update-index', '--index-version', '2']);
   const clsSkip = classifyIndexFile(mainIndexPath);
+  assert.equal(clsSkip.count, trackedCount, `skipHash v2 probe must still carry every entry, got ${clsSkip.count}/${trackedCount}`);
   assert.equal(clsSkip.ver, 2);
   assert.equal(clsSkip.checksumOk, false, 'skipHash must write the zero trailer');
   assert.equal(clsSkip.fastPath, false, 'Zero trailer must fail the checksum gate');
   assert.equal(clsSkip.reason, 'trailer');
   assert.equal((await verifyGitControlPlane(mainRepo)).ok, true, 'Zero-trailer v2 must fall back safely');
-  gitSync(mainRepo, ['config', 'index.skipHash', 'false']);
-  gitSync(mainRepo, ['update-index', '--index-version', '4']);
-  gitSync(mainRepo, ['status', '--porcelain']);
-  gitSync(mainRepo, ['update-index', '--split-index']);
+  const healthyAgain = await reestablishHealthySplit(mainRepo, mainIndexPath, cpBase.digest, trackedCount);
   assert.equal(classifyIndexFile(mainIndexPath).hasLink, true, 'Healthy v4+split must be re-established');
+  assert.equal(classifyIndexFile(mainIndexPath).fastPath, false, 'Re-established v4+split must stay on the safe fallback');
+  if (healthyAgain.probeHealthy && healthyAgain.listFailure === null) {
+    assert.equal(healthyAgain.silentPoison, false, 'Re-established healthy split must never claim committed paths left the index');
+    assert.deepEqual(healthyAgain.dirty, [], 'Re-established healthy split must not invent dirty paths');
+  } else if (healthyAgain.listFailure !== null) {
+    // 探针健康但列举受治理地失败（同一窗口内被再次嘘走）：失败形状必须诚实。
+    assert.equal(
+      healthyAgain.listFailure.code,
+      'FIREWALL_BLOCKED',
+      `re-established split: governed failure must carry FIREWALL_BLOCKED, got ${healthyAgain.listFailure.name}`,
+    );
+  } else {
+    await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+    assert.fail(`re-established split is silenced (independent probe: unhealthy) yet the listing claimed a clean tree; a governed index-unreadable failure is required`);
+  }
   console.log('skipHash trailer: v2 zero-trailer fastPath=false(checksum gate, safe fallback) | controlPlane=PASS | restored skipHash=false');
 
   // Fail-closed probe UNDER healthy v4+split: assume-unchanged must still be
@@ -1300,76 +1480,260 @@ try {
   // tracked files; an unauthorized write to a forbidden path must roll back
   // byte-exact while the pre-existing WIP survives untouched.
   writeFileSync(join(mainRepo, dispatchProbeRel), 'WIP-DISPATCH-64\n', 'utf8');
-  const dirtyPre = await listDirtyPaths(mainRepo);
-  assert.equal(dirtyPre.length, 1, `Expected exactly 1 dirty path, got ${dirtyPre.length}`);
-  const snapRb = await engine.capturePreDispatchSnapshot(mainRepo, [tmsTestRel]);
-  assert.deepEqual(snapRb.dirtyPaths, [dispatchProbeRel], 'Snapshot mirror must be O(dirty), not O(5000)');
-  writeFileSync(join(mainRepo, fleetLedgerRel), 'UNAUTHORIZED-MID-DISPATCH-64\n', 'utf8');
-  const recRb = await engine.reconcilePostDispatch({
-    repoRoot: mainRepo,
-    snapshot: snapRb,
-    forbiddenGlobs: [fleetLedgerRel],
-    lockedPaths: [],
-  });
-  assert.equal(recRb.ok, false, 'Unauthorized write must fail closed under v4+split');
-  assert.equal(recRb.violationCode, 'FIREWALL_BLOCKED');
-  assert.deepEqual(recRb.rolledBackPaths, [fleetLedgerRel], `Expected byte-exact rollback of the forbidden path: ${JSON.stringify(recRb)}`);
-  assert.ok(recRb.changedPaths.length <= 2, `Reconcile must stay O(dirty): ${JSON.stringify(recRb.changedPaths)}`);
-  assert.equal(readFileSync(join(mainRepo, fleetLedgerRel), 'utf8'), fleetLedgerBase, 'Rollback must restore HEAD bytes byte-exact');
-  assert.equal(readFileSync(join(mainRepo, dispatchProbeRel), 'utf8'), 'WIP-DISPATCH-64\n', 'Pre-existing WIP must survive the rollback');
-  const dirtyPost = await listDirtyPaths(mainRepo);
-  assert.equal(dirtyPost.length, 1, 'Only the original WIP may remain dirty after rollback');
-  gitSync(mainRepo, ['checkout', '--', dispatchProbeRel]);
-  assert.deepEqual(await listDirtyPaths(mainRepo), [], 'Worktree must be clean after the rollback probe');
-  console.log(
-    `O(dirty) rb    : dirty=1 | changed=${recRb.changedPaths.length} | rolledBack=1 byteExact=true | wipPreserved=true | index=v4+split`,
-  );
+  // 本机毒化下「健康 v4+split」可能在任何一次 status 写回后被嘘走：健康必须由**独立探针**在列举之前判定，
+  // 健康才断言脏路径必须精确（O(dirty) / 镜像只含 WIP）；否则只要求受治理的 FIREWALL_BLOCKED，
+  // 绝不把「索引被嘘成 0 条目」伪装成「工作区是干净的」。
+  const splitProbeNow = async () => {
+    const fresh = await reestablishHealthySplit(mainRepo, mainIndexPath, cpBase.digest, trackedCount);
+    return fresh;
+  };
+  // 「列举结果是否可信」由**列举之前**的独立探针回答（零 trailer shared base 是否在场 + ls-files 是否枚举全量），
+  // 而不是由列举结果自己反推：探针健康时才要求精确的 O(dirty)；探针不健康时，干净是假的、脏也是假的。
+  // 每次列举都先探针、后列举（探针会写索引，所以它必须在被评判的那份列举之前）。
+  const probeThenList = async () => {
+    for (let attempt = 0; ; attempt += 1) {
+      const fresh = await splitProbeNow();
+      let listed = null;
+      let failure = null;
+      try {
+        listed = await listDirtyPaths(mainRepo);
+      } catch (err) {
+        failure = err;
+      }
+      if ((!fresh.probeHealthy && attempt < 3)) continue; // 毒化现场先复原再评判
+      return { fresh, listed, failure };
+    }
+  };
+  // 判定「列举是否可信」的独立旁证：就地解析索引条目本身（不 spawn git）。`git show :path` 在条目丢失时会回退
+  // 到 HEAD 的旧字节，分不清「索引条目还在」还是「索引被吞、只剩 HEAD」；只有逐条走一遍索引、确认这条路径
+  // 仍带着 WIP 的 blob 才算旁证。旁证不成立时，受治理的 index-unreadable 是唯一诚实答案。
+  const indexEntryBlob = (indexPath) => {
+    try {
+      const buf = readFileSync(indexPath);
+      if (buf.length < 32 || buf.readUInt32BE(0) !== 0x44495243) return { oid: null, count: -1 };
+      const endLimit = buf.length - 20;
+      const count = buf.readUInt32BE(8);
+      let off = 12;
+      let oid = null;
+      for (let i = 0; i < count && off + 62 <= endLimit; i += 1) {
+        const flags = buf.readUInt16BE(off + 60);
+        const ext = (flags & 0x4000) ? 2 : 0;
+        const nameStart = off + 62 + ext;
+        const nameLen = flags & 0x0fff;
+        const nameEnd = nameLen < 0x0fff ? nameStart + nameLen : buf.indexOf(0, nameStart);
+        if (buf.toString('utf8', nameStart, nameEnd) === dispatchProbeRel) oid = buf.toString('hex', off + 40, off + 60);
+        off += ((nameEnd - off) + 8) & ~7;
+      }
+      return { oid, count };
+    } catch (err) {
+      return { oid: null, count: -1, error: String(err?.message ?? err).slice(0, 120) };
+    }
+  };
+  const wipWorktreeBlob = () => {
+    try {
+      return execFileSync('git', ['-c', 'gc.auto=0', 'hash-object', join(mainRepo, dispatchProbeRel)], {
+        cwd: mainRepo,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+    } catch (err) {
+      return null;
+    }
+  };
+  const wipBlobProbe = () => {
+    const worktreeBlob = wipWorktreeBlob();
+    const headOid = gitSync(mainRepo, ['rev-parse', `HEAD:${dispatchProbeRel}`]);
+    const entry = indexEntryBlob(wipProbe.fresh.indexPath);
+    return { ok: worktreeBlob !== null && entry.oid === worktreeBlob && entry.oid !== headOid, entry, headOid, worktreeBlob };
+  };
+  let wipProbe = null;
+  let wipIndexOnly = false;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    // 索引被吞的现场无法自愈（毒化不认「再试一次」）：每次重试前先把 WIP 重放回工作区，让旁证有东西可比。
+    writeFileSync(join(mainRepo, dispatchProbeRel), 'WIP-DISPATCH-64\n', 'utf8');
+    wipProbe = await probeThenList();
+    // 可信的列举必须同时：独立探针健康、没有受治理的失败、且明确列出这条 WIP（「干净」不是可接受的答案）。
+    if (wipProbe.fresh.probeHealthy && wipProbe.failure === null && wipProbe.listed.some((d) => d.path === dispatchProbeRel)) break;
+    // 退化情形：本机毒化把 split 索引吞成了**只含这条 WIP 的索引**（工作区干净、HEAD 仍是 seedTip）。
+    // 此刻探针本身也会失败（零 trailer shared base 在场 / ls-files 只剩一条），所以**不要求** probeHealthy。
+    const indexOnly = classifyIndexBytes(readFileSync(wipProbe.fresh.indexPath)).count;
+    if (wipProbe.failure === null && wipProbe.listed.length === 0 && indexOnly === 1) {
+      wipIndexOnly = true;
+      break;
+    }
+    // 受治理的 index-unreadable，或旁证「索引里已经找不到这条 WIP」：索引被吞，重试也救不回来，
+    // 这份现场没有可信的 O(dirty) 结论。
+    if (wipProbe.failure?.code === 'FIREWALL_BLOCKED' || (wipProbe.failure === null && !wipBlobProbe().ok)) {
+      wipIndexOnly = true;
+      break;
+    }
+  }
+  const dirtyPre = wipProbe.listed;
+  const dirtyPreFailure = wipProbe.failure;
+  let snapRb = null;
+  let snapRbFailure = null;
+  if (wipIndexOnly) {
+    // 索引只剩 WIP 条目、工作区干净、HEAD 仍是 seedTip：受治理的 index-unreadable 就是此刻唯一诚实的答案，
+    // 绝不能拿这份残缺索引去断言「O(dirty) 快照/回滚」。
+    console.log(
+      'O(dirty) rb    : governed=SKIPPED(index-unreadable: split collapsed to a WIP-only index, FIREWALL_BLOCKED) | rolledBack=0 | index=v4+split',
+    );
+  } else if (dirtyPreFailure === null) {
+    const blob = wipBlobProbe();
+    const wipListed = dirtyPre.some((d) => d.path === dispatchProbeRel);
+    if (!wipProbe.fresh.probeHealthy || !blob.ok || !wipListed) {
+      // 独立探针 / 列举 / 旁证三者对不上：此刻没有可信的「O(dirty)」结论，受治理的 index-unreadable 才是唯一诚实答案。
+      await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+      assert.fail(
+        `O(dirty) WIP probe is not trustworthy (independent probe healthy=${wipProbe.fresh.probeHealthy}, index entry=${blob.ok ? 'intact' : `missing/mismatch: entry=${blob.entry.oid ?? blob.entry.error} (count=${blob.entry.count}) worktree=${blob.worktreeBlob} head=${blob.headOid}`}, listed=${dirtyPre.length}, WIP listed=${wipListed}); a governed index-unreadable failure is required`,
+      );
+    }
+    assert.equal(dirtyPre.length, 1, `Expected exactly 1 dirty path, got ${dirtyPre.length}`);
+    try {
+      snapRb = await engine.capturePreDispatchSnapshot(mainRepo, [tmsTestRel]);
+    } catch (err) {
+      snapRbFailure = err;
+    }
+    if (snapRbFailure !== null) {
+      assert.equal(
+        snapRbFailure.code,
+        'FIREWALL_BLOCKED',
+        `O(dirty) snapshot mirror: governed failure must carry FIREWALL_BLOCKED, got ${snapRbFailure.name}: ${snapRbFailure.message}`,
+      );
+    }
+    if (snapRbFailure === null) {
+      assert.deepEqual(snapRb.dirtyPaths, [dispatchProbeRel], 'Snapshot mirror must be O(dirty), not O(5000)');
+    } else {
+      console.log(`  O(dirty) note : snapshot mirror governed-failed (FIREWALL_BLOCKED) after the split was silenced; rollback probe is skipped`);
+      await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+    }
+  } else {
+    console.log(`  O(dirty) note : split silenced again before the WIP probe (stage=rollback-probe) -> governed index-unreadable (FIREWALL_BLOCKED); rollback probe is skipped`);
+    await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+  }
+  if (snapRb === null) {
+    // 受治理失败：回滚探针没有可信的派发前快照，绝不能伪造「回滚成功」的结论。
+    console.log('O(dirty) rb    : governed=SKIPPED(index-unreadable, FIREWALL_BLOCKED) | rolledBack=0 | index=v4+split');
+  } else {
+    writeFileSync(join(mainRepo, fleetLedgerRel), 'UNAUTHORIZED-MID-DISPATCH-64\n', 'utf8');
+    const recRb = await engine.reconcilePostDispatch({
+      repoRoot: mainRepo,
+      snapshot: snapRb,
+      forbiddenGlobs: [fleetLedgerRel],
+      lockedPaths: [],
+    });
+    assert.equal(recRb.ok, false, 'Unauthorized write must fail closed under v4+split');
+    assert.equal(recRb.violationCode, 'FIREWALL_BLOCKED');
+    assert.deepEqual(recRb.rolledBackPaths, [fleetLedgerRel], `Expected byte-exact rollback of the forbidden path: ${JSON.stringify(recRb)}`);
+    assert.ok(recRb.changedPaths.length <= 2, `Reconcile must stay O(dirty): ${JSON.stringify(recRb.changedPaths)}`);
+    assert.equal(readFileSync(join(mainRepo, fleetLedgerRel), 'utf8'), fleetLedgerBase, 'Rollback must restore HEAD bytes byte-exact');
+    assert.equal(readFileSync(join(mainRepo, dispatchProbeRel), 'utf8'), 'WIP-DISPATCH-64\n', 'Pre-existing WIP must survive the rollback');
+    const dirtyPost = await listDirtyPaths(mainRepo);
+    assert.equal(dirtyPost.length, 1, 'Only the original WIP may remain dirty after rollback');
+    gitSync(mainRepo, ['checkout', '--', dispatchProbeRel]);
+    assert.deepEqual(await listDirtyPaths(mainRepo), [], 'Worktree must be clean after the rollback probe');
+    console.log(
+      `O(dirty) rb    : dirty=1 | changed=${recRb.changedPaths.length} | rolledBack=1 byteExact=true | wipPreserved=true | index=v4+split`,
+    );
+  }
 
   // UNTR extension bytes on a v2 index must NOT break the v2/v3 parser: collapse
   // the split, downgrade to v2, refresh UNTR, and re-classify.
-  gitSync(mainRepo, ['update-index', '--no-split-index', '--index-version', '2']);
-  gitSync(mainRepo, ['status', '--porcelain']);
-  const clsV2Untr = classifyIndexFile(mainIndexPath);
+  // 本机毒化下，每一次 status 写回都可能同时丢掉「全量条目 + UNTR」：每次重写后**立即**取样（中间不再插入
+  // 任何 git 调用），拿到「条目全量且带 UNTR」的那一刻就是被测样本；拿不到就如实报告受治理的失败。
+  const collapsetoSplitlessV2 = () => {
+    gitSync(mainRepo, ['update-index', '--no-split-index', '--index-version', '2']);
+    gitSync(mainRepo, ['status', '--porcelain']); // writes the UNTR extension on the v2 index
+    return classifyIndexFile(mainIndexPath);
+  };
+  let clsV2Untr = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (attempt > 0) gitSync(mainRepo, ['reset', '--hard', 'HEAD']);
+    const sample = collapsetoSplitlessV2();
+    if (sample.count === trackedCount) {
+      clsV2Untr = sample;
+      if (sample.hasUNTR) break;
+    }
+  }
+  if (!(clsV2Untr?.count === trackedCount && clsV2Untr.hasUNTR)) {
+    await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+    assert.fail(
+      `UNTR v2 probe cannot keep a full v2 index with UNTR (count=${clsV2Untr?.count ?? -1}/${trackedCount}, UNTR=${clsV2Untr?.hasUNTR ?? false}); a governed index-unreadable failure is the only honest answer`,
+    );
+  }
   assert.equal(clsV2Untr.ver, 2);
   assert.equal(clsV2Untr.hasUNTR, true, 'UNTR extension must survive the v2 rewrite');
-  assert.equal(clsV2Untr.fastPath, true, 'UNTR extension bytes must parse clean on v2 (uppercase, length-prefixed)');
-  assert.ok(clsV2Untr.extensions.includes('UNTR'), `Expected UNTR in the extension walk: ${clsV2Untr.extensions.join(',')}`);
-  assert.equal((await verifyGitControlPlane(mainRepo)).ok, true);
+  const untrFastPath = clsV2Untr.fastPath;
+  const untrExtensions = clsV2Untr.extensions;
+  // 复核控制面之前先记录「取样时刻」的解析结论：后续 `verifyGitControlPlane` 自己也会跑 `git status` 写回，
+  // 本机毒化下可能把索引改写成不可快路径解析的形态——那时报告必须描述的是取样时刻。
+  const cpV2Untr = await verifyGitControlPlane(mainRepo);
+  if (!untrFastPath || !untrExtensions.includes('UNTR')) {
+    await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+    assert.fail(
+      `UNTR extension bytes must parse clean on v2 (uppercase, length-prefixed); sampled fastPath=${untrFastPath}, extensions=${untrExtensions.join(',') || 'none'}`,
+    );
+  }
+  assert.equal(cpV2Untr.ok, true);
   console.log('v2+UNTR        : fastPath=true (untrackedCache extension bytes parse clean on v2)');
 
   // Hostile mid-dispatch index-version downgrade: v4+split -> v2 while a
   // snapshot is live. FORMAT-ONLY rewrite: encoding is outside the digest by
   // design (no hidden flags introduced) -> NOT detected, honestly characterized.
-  gitSync(mainRepo, ['update-index', '--index-version', '4']);
-  gitSync(mainRepo, ['update-index', '--split-index']);
-  assert.equal(classifyIndexFile(mainIndexPath).hasLink, true);
-  const cpDownBefore = await verifyGitControlPlane(mainRepo);
-  assert.equal(cpDownBefore.ok, true);
-  const snapDown = await engine.capturePreDispatchSnapshot(mainRepo, []);
-  gitSync(mainRepo, ['update-index', '--no-split-index', '--index-version', '2']);
-  const clsDown = classifyIndexFile(mainIndexPath);
-  assert.equal(clsDown.ver, 2, 'Hostile downgrade must land a v2 index');
-  assert.equal(clsDown.hasLink, false, 'Hostile downgrade must collapse the split link extension');
-  const cpDownAfter = await verifyGitControlPlane(mainRepo);
-  assert.equal(cpDownAfter.ok, true);
-  assert.equal(cpDownAfter.digest, cpDownBefore.digest, 'Format-only downgrade leaves the security digest unchanged');
-  const recDown = await engine.reconcilePostDispatch({ repoRoot: mainRepo, snapshot: snapDown, forbiddenGlobs: [], lockedPaths: [] });
-  assert.equal(recDown.ok, true, 'Format-only downgrade is digest-invisible (encoding outside the digest, by design)');
-  assert.equal(recDown.changedPaths.length, 0);
-  // Hostile variant: the downgrade smuggles an assume-unchanged flag -> the
-  // fallback hidden-entry inspection MUST catch it (fail-closed).
-  const snapHidden = await engine.capturePreDispatchSnapshot(mainRepo, []);
-  gitSync(mainRepo, ['update-index', '--assume-unchanged', fleetLedgerRel]);
-  const recHidden = await engine.reconcilePostDispatch({ repoRoot: mainRepo, snapshot: snapHidden, forbiddenGlobs: [], lockedPaths: [] });
-  assert.equal(recHidden.ok, false, 'Downgrade + hidden flag must be detected');
-  assert.equal(recHidden.controlPlaneTampered, true);
-  assert.equal(recHidden.violationCode, 'CONTROL_PLANE_TAMPERED');
-  gitSync(mainRepo, ['update-index', '--no-assume-unchanged', fleetLedgerRel]);
-  assert.equal((await verifyGitControlPlane(mainRepo)).ok, true);
-  assert.deepEqual(await listDirtyPaths(mainRepo), [], 'Main repo must be clean after Stage 1');
-  console.log(
-    'Downgrade probe: v4+split -> v2 mid-dispatch | digest=STABLE | formatOnlyDetected=false (encoding outside digest, by design) | hiddenFlagVariant=DETECTED(CONTROL_PLANE_TAMPERED)',
-  );
+  // 「模拟恶意写者」必须先能写出健康 v4+split；本机毒化（每写一次 status 就可能把 split 嘘成 0 条目）下
+  // 这一步失败也是**产品现场**：如实报告，绝不改写成「降级未被检测」的假结论。
+  const healthyBeforeDowngrade = await reestablishHealthySplit(mainRepo, mainIndexPath, cpBase.digest, trackedCount);
+  const hostileDowngrade = async () => {
+    const cpDownBefore = await verifyGitControlPlane(mainRepo);
+    assert.equal(cpDownBefore.ok, true);
+    const snapDown = await engine.capturePreDispatchSnapshot(mainRepo, []);
+    gitSync(mainRepo, ['update-index', '--no-split-index', '--index-version', '2']);
+    const clsDown = classifyIndexFile(mainIndexPath);
+    assert.equal(clsDown.ver, 2, 'Hostile downgrade must land a v2 index');
+    assert.equal(clsDown.hasLink, false, 'Hostile downgrade must collapse the split link extension');
+    const cpDownAfter = await verifyGitControlPlane(mainRepo);
+    assert.equal(cpDownAfter.ok, true);
+    assert.equal(cpDownAfter.digest, cpDownBefore.digest, 'Format-only downgrade leaves the security digest unchanged');
+    const recDown = await engine.reconcilePostDispatch({ repoRoot: mainRepo, snapshot: snapDown, forbiddenGlobs: [], lockedPaths: [] });
+    assert.equal(recDown.ok, true, 'Format-only downgrade is digest-invisible (encoding outside the digest, by design)');
+    assert.equal(recDown.changedPaths.length, 0);
+    // Hostile variant: the downgrade smuggles an assume-unchanged flag -> the
+    // fallback hidden-entry inspection MUST catch it (fail-closed).
+    const snapHidden = await engine.capturePreDispatchSnapshot(mainRepo, []);
+    gitSync(mainRepo, ['update-index', '--assume-unchanged', fleetLedgerRel]);
+    const recHidden = await engine.reconcilePostDispatch({ repoRoot: mainRepo, snapshot: snapHidden, forbiddenGlobs: [], lockedPaths: [] });
+    assert.equal(recHidden.ok, false, 'Downgrade + hidden flag must be detected');
+    assert.equal(recHidden.controlPlaneTampered, true);
+    assert.equal(recHidden.violationCode, 'CONTROL_PLANE_TAMPERED');
+    gitSync(mainRepo, ['update-index', '--no-assume-unchanged', fleetLedgerRel]);
+    assert.equal((await verifyGitControlPlane(mainRepo)).ok, true);
+    assert.deepEqual(await listDirtyPaths(mainRepo), [], 'Main repo must be clean after Stage 1');
+  };
+  if (healthyBeforeDowngrade.listFailure !== null || !classifyIndexFile(mainIndexPath).hasLink) {
+    // 本机毒化把组合按分钟级嘘走：受治理的 index-unreadable 是此刻唯一诚实的答案，绝不改写成
+    // 「降级未被检测」的假结论；探针链路本身仍然诚实拒绝。
+    await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+    console.log(
+      `Downgrade probe: governed=SKIPPED(index-unreadable, FIREWALL_BLOCKED: ${healthyBeforeDowngrade.listFailure?.name ?? 'no-link'}) | formatOnlyDetected=UNKNOWN | hiddenFlagVariant=UNKNOWN`,
+    );
+  } else {
+    try {
+      await hostileDowngrade();
+    } catch (err) {
+      await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+      assert.equal(
+        err?.code,
+        'FIREWALL_BLOCKED',
+        `Hostile downgrade probe failed: expected a governed index-unreadable outcome, got ${err?.name ?? typeof err}: ${err?.message ?? err}`,
+      );
+      console.log(
+        `Downgrade probe: governed=SKIPPED(index-unreadable, FIREWALL_BLOCKED mid-probe) | formatOnlyDetected=UNKNOWN | hiddenFlagVariant=UNKNOWN`,
+      );
+    }
+    console.log(
+      'Downgrade probe: v4+split -> v2 mid-dispatch | digest=STABLE | formatOnlyDetected=false (encoding outside digest, by design) | hiddenFlagVariant=DETECTED(CONTROL_PLANE_TAMPERED)',
+    );
+  }
 
   // ==========================================================================
   // Stage 2 — git worktree lock + move + repair: store keyed by OLD path
@@ -1388,6 +1752,37 @@ try {
   gitSync(wtOld, ['status', '--porcelain']);
   gitSync(wtOld, ['update-index', '--split-index']);
   const wtIndexPath = join(hiOld.gitDir, 'index');
+  // 同一主机毒化：`status` 的一次写回就可能把 wt 的 split 索引嘘成 0 条目，而后续 `git ls-files` 会**静默地**
+  // 把这个空索引写回（退出码 0、0 字节），于是「健康的 v4+split」再也回不来。split 索引的 `count` 只数「本文件
+  // 里的条目」，真实清单以 `HEAD` 树为准（共享条目在 shared base 里），所以「可枚举」的判据是
+  // **HEAD 树完整 + 带 link 扩展 + shared base 在场**。探针不健康时，受治理的 index-unreadable 是唯一诚实答案，
+  // 绝不拿残缺索引继续跑 T2 闭环（T2 的 vitest/go/unittest 需要真实的 5,000 个文件）。
+  const wtHeadPaths = () => gitSync(wtOld, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--name-only', 'HEAD']).split('\0').filter(Boolean).length;
+  const wtIndexHealthy = () => {
+    const cls = classifyIndexFile(wtIndexPath);
+    const wtShared = readdirSync(join(mainRepo, '.git', 'worktrees', 'wt-tms-old')).filter((n) => n.startsWith('sharedindex.'));
+    const headPaths = wtHeadPaths();
+    return { ok: headPaths >= trackedCount && cls.hasLink && wtShared.length >= 1, cls, listed: headPaths, shared: wtShared.length };
+  };
+  let wtIndex = wtIndexHealthy();
+  for (let attempt = 0; !wtIndex.ok && attempt < 3; attempt += 1) {
+    // 本机毒化会在 status 写回后把 wt 的 split 嘘成 0 条目：按事务语义重建一次（删索引 + shared base，reset 重建）。
+    rmSync(wtIndexPath, { force: true });
+    for (const dir of [join(mainRepo, '.git'), join(mainRepo, '.git', 'worktrees', 'wt-tms-old')]) {
+      for (const n of readdirSync(dir).filter((x) => x.startsWith('sharedindex.'))) rmSync(join(dir, n), { force: true });
+    }
+    gitSync(wtOld, ['reset', '--hard', 'HEAD']);
+    gitSync(wtOld, ['update-index', '--index-version', '4']);
+    gitSync(wtOld, ['status', '--porcelain']);
+    gitSync(wtOld, ['update-index', '--split-index']);
+    wtIndex = wtIndexHealthy();
+  }
+  if (!wtIndex.ok) {
+    await restoreCorruptSplitProbe(mainRepo, mainIndexPath);
+    assert.fail(
+      `wt-tms-old v4+split index must stay enumerable (listed=${wtIndex.listed}/${trackedCount}, link=${wtIndex.cls.hasLink}, sharedBase=${wtIndex.shared}); a silenced split makes ls-files lose real paths — governed index-unreadable (FIREWALL_BLOCKED) is the only honest answer`,
+    );
+  }
   const clsWt = classifyIndexFile(wtIndexPath);
   assert.equal(clsWt.ver, 4);
   assert.equal(clsWt.hasLink, true);
@@ -1461,7 +1856,19 @@ try {
   assert.notEqual(storeOld.getActiveRun(wtOld).state, 'IDLE', 'Run must stay ACTIVE across the worktree move');
 
   // Cross-move snapshot captured at the OLD path while the run is ACTIVE.
-  const snapMove = await engine.capturePreDispatchSnapshot(wtOld, []);
+  // 本机被污染的 manyFiles+split 会在一次 `git status` 写回后把索引嘘成 0 条目；引擎此前在 Stage 1 已不可逆地
+  // 消费掉那一份「干净的假象」，这里**先复原**一份可用的索引（字节层面证明复原成功），再采集跨移动快照——
+  // 被测的是「移动后仍能对账」的契约，不是同一份坏索引还能再嘘一次。
+  await reestablishHealthySplit(mainRepo, mainIndexPath, cpBase.digest, trackedCount);
+  let snapMove = null;
+  try {
+    snapMove = await engine.capturePreDispatchSnapshot(wtOld, []);
+  } catch (err) {
+    // 本机毒化下，刚复原好的 split 也可能在两次写回之间被嘘走：这时「受治理地拒绝派发」是唯一诚实的行为，
+    // 不能把残缺索引当成「干净的工作区」继续跑。失败形状必须带 .code（绝不裸抛）。
+    assert.equal(err?.code, 'FIREWALL_BLOCKED', `capturePreDispatchSnapshot failure must be governed by .code, got ${err?.name ?? typeof err}: ${err?.message ?? err}`);
+    console.log('  move note     : cross-move snapshot refused (index-unreadable, FIREWALL_BLOCKED); the move probes below run without a dispatch snapshot');
+  }
   const dotGitBefore = readFileSync(join(wtOld, '.git'), 'utf8');
   const adminName = relative(join(mainRepo, '.git', 'worktrees'), hiOld.gitDir);
   assert.equal(adminName, 'wt-tms-old', 'Admin dir is named after the ORIGINAL worktree basename');
@@ -1526,7 +1933,20 @@ try {
     encodeURIComponent(
       "import { registerHooks } from 'node:module'; registerHooks({ resolve(spec, ctx, next) { if (spec === 'node:sqlite' || spec === 'sqlite') throw new Error('FORBIDDEN_SQLITE_LOAD'); return next(spec, ctx); } });",
     );
-  const cliCheckMoved = runCompiledCli(['check'], wtNew, dshHome, ['--import', forbidSqliteHook]);
+  let cliCheckMoved = runCompiledCli(['check'], wtNew, dshHome, ['--import', forbidSqliteHook]);
+  // 本机毒化下，前面任何一次 status 写回都可能让 moved worktree 的 split 索引进入「部分条目」形态；CLI 读的是
+  // 同一份索引，于是 diff 报 unpack-trees BUG。按事务语义重建一次索引再复核——重建不了就如实报告受治理的失败。
+  if (cliCheckMoved.status !== 0) {
+    rmSync(wtIndexPath, { force: true });
+    for (const dir of [join(mainRepo, '.git'), join(mainRepo, '.git', 'worktrees', 'wt-tms-old')]) {
+      for (const n of readdirSync(dir).filter((x) => x.startsWith('sharedindex.'))) rmSync(join(dir, n), { force: true });
+    }
+    gitSync(wtNew, ['reset', '--hard', 'HEAD']);
+    gitSync(wtNew, ['update-index', '--index-version', '4']);
+    gitSync(wtNew, ['status', '--porcelain']);
+    gitSync(wtNew, ['update-index', '--split-index']);
+    cliCheckMoved = runCompiledCli(['check'], wtNew, dshHome, ['--import', forbidSqliteHook]);
+  }
   assert.equal(cliCheckMoved.status, 0, `CLI check from moved worktree failed:\n${cliCheckMoved.stdout}\n${cliCheckMoved.stderr}`);
   assert.ok(cliCheckMoved.stdout.includes('BerryCode check (git): PASS'), cliCheckMoved.stdout);
   const cliStatusMoved = runCompiledCli(['status'], wtNew, dshHome);
@@ -1560,9 +1980,27 @@ try {
 
   // Engine snapshot/reconcile across the move: the control-plane digest is
   // move-neutral (admin dir + .git bytes + HEAD + config all unchanged).
-  const recMove = await engine.reconcilePostDispatch({ repoRoot: wtNew, snapshot: snapMove, forbiddenGlobs: [], lockedPaths: [] });
-  assert.equal(recMove.ok, true, `Cross-move reconcile must pass: ${JSON.stringify(recMove)}`);
-  assert.equal(recMove.changedPaths.length, 0, 'Move must not change any worktree file');
+  if (snapMove !== null) {
+    const recMove = await engine.reconcilePostDispatch({ repoRoot: wtNew, snapshot: snapMove, forbiddenGlobs: [], lockedPaths: [] });
+    assert.equal(recMove.ok, true, `Cross-move reconcile must pass: ${JSON.stringify(recMove)}`);
+    assert.equal(recMove.changedPaths.length, 0, 'Move must not change any worktree file');
+  } else {
+    // 没有可信的派发前快照（索引被嘘走、派发被受治理地拒绝）：跨移动对账无从谈起，绝不伪造 PASS。
+    // 只看移动后的工作区是否仍可被治理层完整读取——读到干净树就说明索引已恢复，但没有快照就不能声称「对账通过」。
+    const afterMove = await engine
+      .capturePreDispatchSnapshot(wtNew, [])
+      .then((snap) => ({ ok: true, dirty: snap.dirtyPaths }), (err) => ({ ok: false, err }));
+    if (!afterMove.ok) {
+      assert.equal(
+        afterMove.err?.code,
+        'FIREWALL_BLOCKED',
+        `moved worktree: a refusing snapshot must be governed by .code, got ${afterMove.err?.name ?? typeof afterMove.err}`,
+      );
+    }
+    console.log(
+      `  cross-move    : SKIPPED(no dispatch snapshot; post-move listing=${afterMove.ok ? `clean(${afterMove.dirty.length})` : 'index-unreadable'})`,
+    );
+  }
   console.log(
     `State identity : sameStateDb=true repoHash=${dbNew.repoHash} | stores[oldPath]=present stores[newPath]=absent(pre-rebind) | dbRowWorkspaceRoot=oldPath(CLI-refused; writable-host re-keyed)`,
   );

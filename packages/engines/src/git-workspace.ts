@@ -79,7 +79,14 @@ export {
   type ExecGitResult,
   type SafePathResolution,
 } from './git-exec.js';
-export { listDirtyPaths, listModeOnlyPaths, parsePorcelainV2Records, verifyGitControlPlane } from './git-status.js';
+export {
+  assertHonestStatusListing,
+  assertIndexReadable,
+  listDirtyPaths,
+  listModeOnlyPaths,
+  parsePorcelainV2Records,
+  verifyGitControlPlane,
+} from './git-status.js';
 export {
   applyGuardedGitUndo,
   inspectCommittedOffenders,
