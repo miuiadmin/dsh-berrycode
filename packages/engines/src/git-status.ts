@@ -719,89 +719,89 @@ async function appendDirtyGitlinks(
   }
 }
 
-/**
- * Honest-listing guard for the split-index family (git 2.54 + `feature.manyFiles` + `--split-index` on this platform):
- * the rewrite can land an `index` that lost entries (all of them, or all but a handful) next to a zero-trailer
- * `sharedindex.0000…0000`, and git then reports a **clean** tree (`status` = 0 records) or only a few phantom
- * `D.` ("deleted from the index") records while `HEAD` still carries every committed path.
- *
- * A listing that contradicts `HEAD` is not a dirty tree — it is an unavailable index, so it is reported as a governed
- * `FIREWALL_BLOCKED` (`index-unreadable`) instead of being believed. Without a split base an empty index is just an
- * empty index (freshly initialised repo), so the guard only applies while `sharedindex.<oid>` exists.
- */
-function splitBasePresent(commonDir: string): boolean {
-  try {
-    return fs.readdirSync(commonDir).some((n) => /^sharedindex\.[0-9a-f]{40}$/.test(n));
-  } catch {
-    return false;
-  }
-}
-
 /** The index file's declared entry count (`null` when absent / not a DIRC index). */
 function indexEntryCount(indexPath: string): number | null {
-  let buf: Buffer;
   try {
-    buf = fs.readFileSync(indexPath);
+    const buf = fs.readFileSync(indexPath);
+    if (buf.length < 12 || buf.readUInt32BE(0) !== 0x44495243) return null;
+    const count = buf.readUInt32BE(8);
+    return Number.isSafeInteger(count) ? count : null;
   } catch {
     return null;
   }
-  if (buf.length < 12 || buf.readUInt32BE(0) !== 0x44495243) return null;
-  const count = buf.readUInt32BE(8);
-  return Number.isSafeInteger(count) ? count : null;
 }
 
-/** The `D` / `AD` records that claim a committed path left the index, in a fresh array (callers may keep `out`). */
-const indexMissingRecords = (entries: readonly DirtyPathEntry[]): DirtyPathEntry[] =>
-  entries.filter((e) => INDEX_GONE_STATUSES.has(e.status));
+/** A `sharedindex.<40 hex>` base of `commonDir`: the zero-trailer shape (`sharedindex.0{40}`, what `index.skipHash=true`
+ * + `--split-index` writes — the demo's `zeroTrailerBase`) and `real` = every other base (`null` when unreadable). */
+function splitBases(commonDir: string): { readonly zeroTrailer: readonly string[]; readonly real: readonly string[] } | null {
+  try {
+    const all = fs.readdirSync(commonDir).filter((n) => /^sharedindex\.[0-9a-f]{40}$/.test(n));
+    return { zeroTrailer: all.filter((n) => /^sharedindex\.0{40}$/.test(n)), real: all.filter((n) => !/^sharedindex\.0{40}$/.test(n)) };
+  } catch {
+    return null;
+  }
+}
 
-/**
- * Fail closed when the status listing contradicts `HEAD`: every `D`/`AD` record means the path is still committed, so
- * a listing that claims committed paths left the index (while the index no longer carries every committed path) is a
- * lost-entry rewrite, not a working-tree change. Genuine deletions stay honest — they are uncommitted paths, and the
- * index keeps every committed entry. Returns normally for healthy / honest listings.
- */
-export async function assertHonestStatusListing(repoRoot: string, entries: readonly DirtyPathEntry[]): Promise<void> {
-  const missing = indexMissingRecords(entries);
-  if (missing.length === 0) return;
-  const info = inspectGitHead(repoRoot);
-  if (!info.ok || !splitBasePresent(info.commonDir)) return;
-  const committed = await execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--name-only', 'HEAD']);
-  if (committed.exitCode !== 0) return; // unborn / unreadable HEAD → nothing to contradict
-  const committedPaths = splitNul(committed.stdout).filter(Boolean);
-  if (committedPaths.length === 0) return;
-  const indexed = indexEntryCount(path.join(info.gitDir, 'index'));
-  if (indexed !== null && indexed >= committedPaths.length) return; // index still carries every committed path
-  // Every index-missing record names a path `HEAD` still carries — the index cannot have "deleted" what is committed,
-  // so the listing is lossy. A lossy listing is never believed: it is reported as an unavailable index (fail-closed).
-  throw new GitStatusUnavailableError(
-    `index-unreadable: status reports ${missing.length} committed path(s) as "deleted from the index" while the split index carries ${indexed ?? '?'} of ${committedPaths.length} entries (lost-entry rewrite; git's clean-tree answer is a lie)`,
-  );
+/** NUL-separated `ls-tree -r -z --name-only HEAD` → the committed paths of `HEAD` (one spawn per call). */
+async function listHeadPaths(repoRoot: string): Promise<string[] | null> {
+  try {
+    const head = await execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--name-only', 'HEAD']);
+    return head.exitCode === 0 ? splitNul(head.stdout).filter(Boolean) : null; // null: unborn / unreadable HEAD
+  } catch {
+    return null; // a rejected spawn never escapes as a different error shape
+  }
 }
 
 /**
- * Zero-entry index guard (the same split-index family as {@link assertHonestStatusListing}): an `index` whose header
- * declares 0 entries next to a split base is not a legitimate state for a repository whose `HEAD` says otherwise, so
- * the listing is treated as unavailable (governed `FIREWALL_BLOCKED`) instead of being believed.
+ * Fail-closed judgement for the split-index family (git 2.54 + `feature.manyFiles` + `--split-index`): the rewrite can
+ * land an `index` that lost entries next to a **zero-trailer** shared base, and git then answers a **clean** tree (`status`
+ * = 0 records) or fabricates `D.` / `AD` ("deleted from the index") records while `HEAD` still carries every committed
+ * path. Such a listing is not a dirty tree — it is an unreadable index, reported as a governed `FIREWALL_BLOCKED`
+ * (`index-unreadable`).
+ *
+ * Every leg must hold, so a normal split repository is never touched:
+ *  a) a zero-trailer `sharedindex.0…0` base exists (git's own "index unreadable" marker: git refuses it and never writes
+ *     its entries behind it); no split base at all is just an empty / unborn index and is left alone;
+ *  b) the index is measured in entries: the index header plus the real-OID shared bases declares fewer entries than
+ *     `HEAD` carries, **or** the listing reports `D.`/`AD` for paths `HEAD` still carries (the index cannot un-track what
+ *     is committed, so every such record is a fabrication);
+ *  c) the healthy layout — shared-base entries + index entries ≥ `HEAD` path count — is judged before the listing leg,
+ *     so a readable split index with staged deletions (`git rm --cached`, `shared + index ≥ HEAD`) answers honestly.
+ * `HEAD` unreadable / unborn → nothing to contradict, nothing is claimed here (other legs report it).
  */
-export async function assertIndexReadable(repoRoot: string): Promise<void> {
+async function assertSplitIndexReadable(repoRoot: string, entries: readonly DirtyPathEntry[]): Promise<void> {
   const info = inspectGitHead(repoRoot);
   if (!info.ok) return; // no control plane to compare against → nothing to prove here (other legs report it)
-  const indexPath = path.join(info.gitDir, 'index');
-  if (indexEntryCount(indexPath) !== 0) return;
-  if (!splitBasePresent(info.commonDir)) return; // no split base → just an empty index, not a lost rewrite
-  const head = await execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--name-only', 'HEAD']);
-  if (head.exitCode !== 0) return; // unborn / unreadable HEAD → cannot prove the index is lossy
-  const committed = splitNul(head.stdout).filter(Boolean).length;
-  if (committed === 0) return;
+  const bases = splitBases(info.commonDir);
+  if (bases === null || bases.zeroTrailer.length === 0) return; // leg (a): not the lossy split layout
+  const headPaths = await listHeadPaths(repoRoot);
+  if (headPaths === null || headPaths.length === 0) return; // unborn / unreadable HEAD → nothing to contradict
+  const headSet = new Set(headPaths.map(phantomCompareKey));
+  // A zero-OID base is never measured as entries: git refuses it, so its bytes cannot stand behind any index entry.
+  const declared = bases.real.reduce((sum, n) => sum + (indexEntryCount(path.join(info.commonDir, n)) ?? 0), 0);
+  const indexed = indexEntryCount(path.join(info.gitDir, 'index'));
+  if ((indexed ?? 0) + declared >= headPaths.length) return; // leg (c): healthy split layout — honest listing
+  const fabricated = entries.filter((e) => INDEX_GONE_STATUSES.has(e.status) && headSet.has(phantomCompareKey(e.path))).length;
+  if (fabricated > 0) {
+    // Leg (b), listing form: committed paths claimed gone while the index cannot account for them.
+    throw new GitStatusUnavailableError(
+      `index-unreadable: zero-trailer split base ${bases.zeroTrailer.join(',')} (lost-entry rewrite) yet the listing claims ` +
+        `${fabricated} committed path(s) "deleted from the index" while HEAD carries ${headPaths.length} path(s); ` +
+        'the listing is not a worktree fact',
+    );
+  }
+  // Leg (b), count form: the declared entries (header + real bases) account for fewer paths than HEAD tracks, so the
+  // layout does not resolve. Only the lost rewrite (or an index git cannot read at all) answers here.
   throw new GitStatusUnavailableError(
-    `index-unreadable: index header declares 0 entries while HEAD carries ${committed} path(s) (split-index rewrite lost every entry; git reports a clean tree)`,
+    `index-unreadable: index header declares ${indexed ?? '?'} entr(ies)${declared > 0 ? ` + ${declared} shared` : ''} ` +
+      `next to zero-trailer split base ${bases.zeroTrailer.join(',')} while HEAD carries ${headPaths.length} path(s) ` +
+      "(lost-entry rewrite; git's listing is not a worktree fact)",
   );
 }
 
 /** 零写 .git/objects 枚举当前脏路径（status --porcelain=v2 -z --ignored=matching）。 */
 export async function listDirtyInternal(repoRoot: string): Promise<DirtyListDetails> {
   const realRoot = realAbs(repoRoot);
-  await assertIndexReadable(realRoot);
   const statusBase = [
     '-c',
     'core.commitGraph=false',
@@ -834,8 +834,8 @@ export async function listDirtyInternal(repoRoot: string): Promise<DirtyListDeta
   // pathless entry from any source out of the caller's list).
   const kept = out.filter((e) => !isEmptyPathRecord(e.path));
   if (kept.length !== out.length) out.splice(0, out.length, ...kept);
-  // A listing that contradicts HEAD (split rewrite lost entries) is an unavailable index, never a dirty tree.
-  await assertHonestStatusListing(repoRoot, out);
+  // Split-index leg: a listing that contradicts HEAD (zero-trailer rewrite lost entries) is an unavailable index.
+  await assertSplitIndexReadable(realRoot, out);
   return { dirty: out, gitlinks: new Set(gitlinks.keys()), indexEntries, renames, ignoredTruncated, heavyDirs };
 }
 

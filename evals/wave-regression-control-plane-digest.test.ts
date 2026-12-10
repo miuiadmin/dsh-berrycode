@@ -1124,12 +1124,19 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
         expect(existsSync(join(repo, '.git', 'sharedindex.0000000000000000000000000000000000000000'))).toBe(true);
         // Engine safe fallback: control plane PASS (version/checksum gates -> ls-files -v hidden check).
         await controlPlaneOk('corrupted world: pre-rebuild');
-        const dirty = await listDirtyPaths(repo);
-        // R5 multi-source union (`dropPhantomUntracked`): a corrupted/empty index makes `git status` report every
-        // committed path as `?`, but `ls-tree -r --name-only HEAD` still enumerates them, so the engine must no longer
-        // inherit the phantom enumeration — every seeded path is tracked, the worktree is clean, nothing is invented.
-        expect(dirty.filter((d) => d.untracked && d.status === '?'), 'corrupted world: no phantom untracked entries').toEqual([]);
-        expect(dirty, 'corrupted world: engine must report the corrupted-index repo clean').toEqual([]);
+        // 方案 B: the lost-entry rewrite (zero-trailer base + an index that no longer accounts for HEAD) makes git's
+        // listing a non-fact — "clean", phantom `?` or fabricated `D.`. The engine must never believe it: the split-index
+        // criterion reports a governed `index-unreadable` (GitStatusUnavailableError / FIREWALL_BLOCKED) instead.
+        const governed = await listDirtyPaths(repo).then(
+          () => null,
+          (e: unknown) => e,
+        );
+        expect(governed, 'corrupted world: an unreadable split index must fail closed, not answer').toBeInstanceOf(Error);
+        expect((governed as { name?: string }).name, 'corrupted world: governed error name').toBe('GitStatusUnavailableError');
+        expect((governed as { code?: string }).code, 'corrupted world: governed error code').toBe('FIREWALL_BLOCKED');
+        expect(String((governed as Error).message), 'corrupted world: governed detail must name the split-index criterion').toMatch(
+          /^git status unavailable: index-unreadable: /,
+        );
       } else {
         // Fixed world: exactly 5,000 paths from the start, and no phantom untracked entries.
         expect(enumerated).toBe(FILE_COUNT);
