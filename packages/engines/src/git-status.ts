@@ -728,27 +728,72 @@ export async function listDirtyInternal(repoRoot: string): Promise<DirtyListDeta
 }
 
 /**
+ * NUL-separated `-z` listing → records. The separator is built with `String.fromCharCode(0)` instead of a `'\u0000'`
+ * literal: Vite's import-analysis (Babel) transform rewrites that escape inside a string literal into a real NUL and the
+ * resulting `split` silently stops splitting, which would make every listing parse as one non-matching key.
+ */
+const splitNul = (stdout: string): string[] => stdout.split(String.fromCharCode(0));
+
+/** Index-vs-HEAD statuses that mean "the index no longer carries this committed path" (`D.` deleted, `AD` added-then-deleted). */
+const INDEX_GONE_STATUSES: ReadonlySet<string> = new Set(['D.', 'AD']);
+
+/**
  * R5 (seen on CI with git 2.56 + split-index + core.untrackedCache): `status --porcelain=v2 -uall` listed every tracked
- * path as `?`. A path present in the index is tracked by definition, so such entries are dropped. The cross-check runs one
- * `ls-files -z` only when the status output contains untracked entries.
+ * path as `?`. A path present in the index or in `HEAD` is tracked by definition, so such entries are dropped. The
+ * cross-check runs only when the status output contains untracked entries.
+ *
+ * Multi-source union (fail-closed): the tracked set is the union of `ls-files -z` (index) and
+ * `ls-tree -r -z --name-only HEAD` (committed tree). A single source is not enough — when status reports every tracked
+ * path as untracked *and* `ls-files` reads the same broken index (missing / empty / locked index), `ls-files` answers
+ * nothing and every tracked path would survive as a phantom (the old code bailed out on an empty index listing). The
+ * HEAD tree comes from the object database and is independent of the working index.
+ *
+ * Index-unreadable widening: when `ls-files` cannot answer at all (`status` in the observed shape runs on a private
+ * empty index when the real one is missing, so its tracked / untracked split is meaningless), paths that `HEAD` proves
+ * were tracked by the index are dropped as untracked **and** as `D` / `A` index-vs-HEAD records. Under a readable index
+ * a `D` record means "deleted from the index", which is the caller's business — it is never touched.
+ *
+ * Discard policy is conservative:
+ *  - both sources unavailable (union empty) → discard nothing (fail-closed, as before);
+ *  - every reported untracked entry hit the union → the listing as a whole is phantom, drop them all (R5 shape);
+ *  - otherwise → drop only the entries that are actually tracked, so genuine untracked files always survive.
  */
 export async function dropPhantomUntracked(repoRoot: string, out: DirtyPathEntry[]): Promise<void> {
-  if (!out.some((e) => e.untracked && e.status === '?')) return;
-  // `--literal-pathspecs`: never let a pathspec-looking argument be glob/secondary-expanded; the listing must be exact.
-  const res = await execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-files', '-z']);
-  if (res.exitCode !== 0) return;
-  const tracked = new Set(res.stdout.split('\0').filter(Boolean).map(phantomCompareKey));
-  if (tracked.size === 0) return;
-  for (let i = out.length - 1; i >= 0; i -= 1) {
-    const e = out[i]!;
-    if (e.untracked && e.status === '?' && tracked.has(phantomCompareKey(e.path))) out.splice(i, 1);
+  const isUntracked = (e: DirtyPathEntry): boolean => e.untracked && e.status === '?';
+  const untracked = out.filter(isUntracked);
+  if (untracked.length === 0) return;
+  // `--literal-pathspecs`: never let a pathspec-looking argument be glob/secondary-expanded; the listings must be exact.
+  // Sequential on purpose: the R5 path is the common case, and both listings are cheap compared to one `git status`.
+  const lsFiles = await execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-files', '-z']);
+  const lsTree = await execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--name-only', 'HEAD']);
+  const tracked = new Set<string>();
+  for (const res of [lsFiles, lsTree]) {
+    // A source that failed contributes nothing; only a source that answered may enlarge the union.
+    if (res.exitCode !== 0) continue;
+    for (const entry of splitNul(res.stdout)) if (entry) tracked.add(phantomCompareKey(entry));
   }
+  if (tracked.size === 0) return;
+  const isTracked = (e: DirtyPathEntry): boolean => tracked.has(phantomCompareKey(e.path));
+  const hit = new Set<DirtyPathEntry>(untracked.filter(isTracked));
+  // Every reported untracked entry is tracked → the status listing as a whole is phantom; a partial hit only justifies
+  // dropping the individually matching entries and keeps the rest untouched.
+  if (hit.size === untracked.length) for (const e of untracked) hit.add(e);
+  // Index unreadable → status ran on a private empty index, so its tracked / untracked split is meaningless: committed
+  // paths it reports as "deleted from the index" are phantoms too. A readable index keeps every `D`/`A` record.
+  // `git ls-files` exits 0 with an empty listing for a missing / empty index (it is not an error to git), so "answered
+  // nothing" — not only a non-zero exit — is what makes the index untrustworthy here.
+  if (lsFiles.exitCode !== 0 || !lsFiles.stdout) for (const e of out) if (INDEX_GONE_STATUSES.has(e.status) && isTracked(e)) hit.add(e);
+  // Rebuild the caller's array from one `filter` (order and surviving-entry identity preserved): the predicate is the
+  // single source of truth for what survives, instead of a position-based in-place splice loop.
+  const kept = out.filter((e) => !hit.has(e));
+  out.splice(0, out.length, ...kept);
 }
 
 /**
  * Comparison key for `dropPhantomUntracked`: git 2.56 (split-index + `core.untrackedCache`) may report `ls-files` paths
  * with a `./` prefix while `status` reports them bare. Raw string equality then matched nothing and every tracked file
  * was kept as a phantom untracked entry; both sides are normalized (and any residual leading `./` stripped) first.
+ * Git's POSIX listings never carry a trailing `/`; dropping it keeps a directory-shaped spelling comparable.
  */
 export function phantomCompareKey(path: string): string {
   let key = normalizePosixPath(path);

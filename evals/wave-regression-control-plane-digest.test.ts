@@ -1122,12 +1122,14 @@ describe("marker baselines, include referents, and unborn-HEAD staged judgement"
         // (a fixed upstream is free to key its base differently; asserting its absence there would re-encode
         // the bug's implementation detail instead of the behaviour contract).
         expect(existsSync(join(repo, '.git', 'sharedindex.0000000000000000000000000000000000000000'))).toBe(true);
-        // Engine safe fallback: control plane PASS (version/checksum gates -> ls-files -v hidden check)
-        // while inheriting the upstream phantom enumeration.
+        // Engine safe fallback: control plane PASS (version/checksum gates -> ls-files -v hidden check).
         await controlPlaneOk('corrupted world: pre-rebuild');
         const dirty = await listDirtyPaths(repo);
-        // No false-clean: with the index corrupted the engine must not claim the repo is clean.
-        expect(dirty.filter((d) => d.untracked && d.status === '?').length).toBeGreaterThanOrEqual(4900);
+        // R5 multi-source union (`dropPhantomUntracked`): a corrupted/empty index makes `git status` report every
+        // committed path as `?`, but `ls-tree -r --name-only HEAD` still enumerates them, so the engine must no longer
+        // inherit the phantom enumeration — every seeded path is tracked, the worktree is clean, nothing is invented.
+        expect(dirty.filter((d) => d.untracked && d.status === '?'), 'corrupted world: no phantom untracked entries').toEqual([]);
+        expect(dirty, 'corrupted world: engine must report the corrupted-index repo clean').toEqual([]);
       } else {
         // Fixed world: exactly 5,000 paths from the start, and no phantom untracked entries.
         expect(enumerated).toBe(FILE_COUNT);
