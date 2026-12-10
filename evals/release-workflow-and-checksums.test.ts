@@ -653,7 +653,7 @@ describe('release workflow security & checksum pack contract', () => {
   function releaseProbeSource(root: string): string {
     const src = readFileSync(RELEASE_SCRIPT_PATH, 'utf8');
     const prelude = src.slice(0, src.indexOf('// 1. 前置检查'));
-    const marker = 'export { findRun, waitForRun, publishTag, revisionOf, remoteTagCommit, assertTagAvailable };';
+    const marker = 'export { findRun, waitForRun, tryRun, publishTag, tagRelease, revisionOf, remoteTagCommit, assertTagAvailable };';
     expect(prelude.includes(marker), 'scripts/release.mjs must export its tag/run helpers for this contract test').toBe(true);
     const harness = [
       // argv[2] is the version the release INFO block insists on (it sets the tag under test);

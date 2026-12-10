@@ -477,6 +477,17 @@ const afterSpace = (s: string, n: number): string | null => {
   return s.slice(p + 1);
 };
 
+/** Snapshot a heavy/ignored directory's identity (`dev:ino:mtime:ctime`) so a later swap is detectable. */
+function snapHeavy(repoRoot: string, heavyDirs: Map<string, string>, rel: string): void {
+  const key = normalizePosixPath(rel.replace(/\/$/, ''));
+  try {
+    const st = fs.lstatSync(path.join(repoRoot, key));
+    heavyDirs.set(key, `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}`);
+  } catch {
+    // absent
+  }
+}
+
 function walkIgnoredDir(
   repoRoot: string,
   relDir: string,
@@ -485,15 +496,6 @@ function walkIgnoredDir(
   out: DirtyPathEntry[],
 ): void {
   if (ignoredWalk.truncated) return;
-  const snapHeavy = (rel: string): void => {
-    const key = normalizePosixPath(rel.replace(/\/$/, ''));
-    try {
-      const st = fs.lstatSync(path.join(repoRoot, key));
-      heavyDirs.set(key, `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}`);
-    } catch {
-      // absent
-    }
-  };
   try {
     const entries = fs
       .readdirSync(path.join(repoRoot, relDir), { withFileTypes: true })
@@ -501,7 +503,7 @@ function walkIgnoredDir(
     for (const e of entries) {
       if (ignoredWalk.truncated) return;
       if (HEAVY_IGNORED_DIRS.has(e.name)) {
-        if (e.name !== '.git') snapHeavy(`${relDir}${e.name}`);
+        if (e.name !== '.git') snapHeavy(repoRoot, heavyDirs, `${relDir}${e.name}`);
         continue;
       }
       const rel = `${relDir}${e.name}`;
@@ -569,7 +571,17 @@ export async function listModeOnlyPaths(repoRoot: string): Promise<readonly stri
   return paths.sort();
 }
 
-function parsePorcelainV2Records(
+/**
+ * True for "no path": `null` (record too short to carry one) or `''` (`afterSpace` returns `''`, not `null`, for a
+ * record whose trailing path is empty — the shape git emits for an index-only `AD` record: `1 AD N... N... 100644
+ * 100644 <h> <h> ` with nothing after the last space). Such a record can never be a dirty path (an empty path
+ * would resolve to the repo root), so `parsePorcelainV2Records` and `listDirtyInternal` drop it. Real paths are
+ * untouched — no genuine entry is lost.
+ */
+const isEmptyPathRecord = (p: string | null): p is null => p === null || p === '';
+
+/** The record parser itself, shared with the regression suite: it must never let a pathless record into `out`. */
+export function parsePorcelainV2Records(
   repoRoot: string,
   stdout: string,
   out: DirtyPathEntry[],
@@ -579,64 +591,77 @@ function parsePorcelainV2Records(
 ): boolean {
   const tokens = stdout.split('\0');
   const ignoredWalk = { files: 0, sec: 0, truncated: false };
-  const snapHeavy = (rel: string): void => {
-    const key = normalizePosixPath(rel.replace(/\/$/, ''));
-    try {
-      const st = fs.lstatSync(path.join(repoRoot, key));
-      heavyDirs.set(key, `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}`);
-    } catch {
-      // absent
-    }
+  // `afterSpace` answers `''` for a record whose trailing path is missing and `null` for a short record; neither
+  // names a path, so both are dropped by the `path === null || path === ''` checks below.
+  const add = (p: string | null, untracked: boolean, status: string): p is string => {
+    if (p === null || p === '') return false;
+    out.push({ path: p, untracked, status });
+    return true;
   };
   for (let i = 0; i < tokens.length; i += 1) {
     const rec = tokens[i];
     if (!rec) continue;
     if (rec.startsWith('? ')) {
-      out.push({ path: rec.slice(2), untracked: true, status: '?' });
+      add(rec.slice(2), true, '?');
     } else if (rec.startsWith('! ')) {
       const p = rec.slice(2);
+      if (p === '') continue;
       const heavy = p.split('/').some((s) => s && HEAVY_IGNORED_DIRS.has(s));
       if (heavy) {
-        if (!p.startsWith('.git/')) snapHeavy(p);
+        if (!p.startsWith('.git/')) snapHeavy(repoRoot, heavyDirs, p);
       } else if (!IGNORED_CACHE_RE.test(p)) {
         if (p.endsWith('/')) walkIgnoredDir(repoRoot, p, ignoredWalk, heavyDirs, out);
-        else out.push({ path: p, untracked: true, status: '!' });
+        else add(p, true, '!');
       }
     } else if (rec.startsWith('1 ')) {
-      const p = afterSpace(rec, 8);
-      if (p !== null) {
-        const st = rec.slice(2, 4);
-        out.push({ path: p, untracked: false, status: st });
-        if (st[0] !== '.') {
-          const f = rec.split(' ');
-          indexEntries.set(normalizePosixPath(p), `${f[4]},${f[7]}`);
-        }
-      }
+      parseType1Record(rec, add, indexEntries);
     } else if (rec.startsWith('2 ')) {
-      const dest = afterSpace(rec, 9);
-      const orig = tokens[++i];
-      if (dest !== null) {
-        const st = rec.slice(2, 4);
-        out.push({ path: dest, untracked: false, status: st });
-        if (st[0] !== '.') {
-          const f = rec.split(' ');
-          indexEntries.set(normalizePosixPath(dest), `${f[4]},${f[7]}`);
-        }
-        if (orig && orig !== dest) {
-          out.push({ path: orig, untracked: false, status: 'R_ORIG' });
-          if (st[0] === 'R') {
-            const oNorm = normalizePosixPath(orig);
-            indexEntries.set(oNorm, '000000,0000000000000000000000000000000000000000');
-            renames.set(oNorm, normalizePosixPath(dest));
-          }
-        }
-      }
+      parseType2Record(rec, tokens[++i], add, indexEntries, renames);
     } else if (rec.startsWith('u ')) {
-      const p = afterSpace(rec, 10);
-      if (p !== null) out.push({ path: p, untracked: false, status: rec.slice(2, 4) });
+      add(afterSpace(rec, 10), false, rec.slice(2, 4));
     }
   }
+  // Belt and braces: every push above already checks the path, and this filter makes the invariant hold for the
+  // whole `out` array regardless of how a future record type is added — a pathless record is never a dirty path.
+  const kept = out.filter((e) => e.path !== '');
+  if (kept.length !== out.length) out.splice(0, out.length, ...kept);
   return ignoredWalk.truncated;
+}
+
+type RecordSink = (p: string | null, untracked: boolean, status: string) => boolean;
+const INDEX_GONE_OID = '000000,0000000000000000000000000000000000000000';
+
+/** `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` — one changed tracked path. */
+function parseType1Record(rec: string, add: RecordSink, indexEntries: Map<string, string>): void {
+  const p = afterSpace(rec, 8);
+  if (!add(p, false, rec.slice(2, 4)) || p === null) return;
+  const st = rec.slice(2, 4);
+  if (st[0] === '.') return;
+  const f = rec.split(' ');
+  indexEntries.set(normalizePosixPath(p), `${f[4]},${f[7]}`);
+}
+
+/** `2 <XY> … <Xscore> <path>` NUL `<origPath>` — a rename/copy; the original path is the NEXT NUL token. */
+function parseType2Record(
+  rec: string,
+  orig: string | undefined,
+  add: RecordSink,
+  indexEntries: Map<string, string>,
+  renames: Map<string, string>,
+): void {
+  const dest = afterSpace(rec, 9);
+  if (!add(dest, false, rec.slice(2, 4)) || dest === null) return;
+  const st = rec.slice(2, 4);
+  if (st[0] !== '.') {
+    const f = rec.split(' ');
+    indexEntries.set(normalizePosixPath(dest), `${f[4]},${f[7]}`);
+  }
+  if (!orig || orig === '' || orig === dest) return;
+  add(orig, false, 'R_ORIG');
+  if (st[0] !== 'R') return;
+  const oNorm = normalizePosixPath(orig);
+  indexEntries.set(oNorm, INDEX_GONE_OID);
+  renames.set(oNorm, normalizePosixPath(dest));
 }
 
 async function isGitlinkDirty(
@@ -725,6 +750,10 @@ export async function listDirtyInternal(repoRoot: string): Promise<DirtyListDeta
   const ignoredTruncated = parsePorcelainV2Records(repoRoot, res.stdout, out, indexEntries, renames, heavyDirs);
   await appendDirtyGitlinks(realRoot, gitlinks, fallback, out);
   await dropPhantomUntracked(repoRoot, out);
+  // Same invariant after every producer ran (gitlinks come from HEAD paths, which are never empty; this keeps a
+  // pathless entry from any source out of the caller's list).
+  const kept = out.filter((e) => !isEmptyPathRecord(e.path));
+  if (kept.length !== out.length) out.splice(0, out.length, ...kept);
   return { dirty: out, gitlinks: new Set(gitlinks.keys()), indexEntries, renames, ignoredTruncated, heavyDirs };
 }
 
