@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { parseAnalyzersSummary } from '../examples/lib/cli-check-output.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -49,7 +50,7 @@ describe('examples/run-mega-diff-rename-linearity-demo.mjs Large-Project Demo #6
         '[Stage 1] Mega-Diff Linearity: 5MB/100k-Line TS File + 50,000-Line Diff (slop only in LAST hunk) Caught < 3s (O(N))',
         'slop=asAny@99990+EMPTY_CATCH@99992 (LAST hunk) | CAUGHT(2) in ',
         'Linearity O(N) : 10k=',
-        'CLI mega-budget: dirty check exit=1 | diff-guard=FAIL(2) | analyzers=ok(tsc) | wall=',
+        'CLI mega-budget: dirty check diff-guard=FAIL(2) | analyzers=ok ran=[',
         '[Stage 2] Rename Chains: 500-File R050 (diff.renameLimit=1000) oldPath Tracking + 500-Hop Chain-End Security Evasion',
         '500-file R050  : renameFrom=500 | similarity50=500 | SECURITY_GUARD_REGRESSION=500 all at archive/notes_* (oldPath tracked)',
         'renameLimit=10 : renameFrom=0 (detection skipped) | findings=500 at guards/guard_* (old paths)',
@@ -68,16 +69,38 @@ describe('examples/run-mega-diff-rename-linearity-demo.mjs Large-Project Demo #6
         'Runner #3 (Py) : data-quality (cwd=services/quality-py) | python3 -m unittest | RED(fail=3) -> GREEN(passed=3, __pycache__=0) | customVerifiers=0',
         'tier=T2 | state=IDLE/completed | events=',
         '(chain=VALID) | PRAGMA integrity_check=ok',
-        'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: ok',
         'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
         'CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=3/3 | curia=work/.agents',
         'Curia strict   : exit=0 | 告警 0 条',
-        'CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)',
         'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | tsEmitInRepo=0 | secretLeaks=0 | HEAD=UNMOVED | exposedBugs=',
         'Summary        : PASS in ',
         'megaDiff(50k,O(N)<3s) | R050(500 renames+500-hop chain) | binary20MB(NUL-skip<500ms,noUTF16-FP) | 3-Lang+T2=PASS | Curia 0 warnings | exposedBugs=',
       ]) {
         expect(out).toContain(marker);
+      }
+      // The dirty mega-diff row is derived too: the diff-guard verdict/findings and the analyzers that
+      // really ran are parsed out of that report (a "did not run" tsc warn would not read as `tsc`).
+      expect(out, `mega-diff row must stay derived:\n${out}`).toMatch(
+        /^CLI mega-budget: dirty check diff-guard=FAIL\(2\) \| analyzers=ok ran=\[([^\]]*)\] \| wall=[\d.]+ms < 30000ms$/m,
+      );
+      const megaRan = /^CLI mega-budget: .*?ran=\[([^\]]*)\]/m.exec(out)?.[1]?.split(', ').map((s) => s.trim()) ?? [];
+      expect(megaRan, `tsc must appear as a completed run on the mega-diff:\n${out}`).toContain('tsc');
+      const checkRow = /^CLI check      : (exit=\d+) — diff-guard=(PASS|FAIL) \| analyzers=(ok|FAIL) \| findings=(\d+)$/m.exec(out);
+      expect(checkRow, `CLI check row must stay derived (no hand-written analyzer set):\n${out}`).toBeTruthy();
+      expect([checkRow![1], checkRow![2], checkRow![3]]).toEqual(['exit=0', 'PASS', 'ok']);
+      expect(Number(checkRow![4])).toBeGreaterThanOrEqual(0);
+      // The post-export re-check row is derived from its own report; cross-check what it claims:
+      // a `curia-docs ran` claim must correspond to the report, never to a hand-written sentence.
+      const reCheckRow = /^CLI re-check   : (exit=\d+) \| (.*) \(exported \.agents notes strict-clean\)$/m.exec(out);
+      expect(reCheckRow, `CLI re-check row must stay derived:\n${out}`).toBeTruthy();
+      expect(reCheckRow![1]).toBe('exit=0');
+      expect(reCheckRow![2], `row must be one coherent claim:\n${out}`).toMatch(/^(curia-docs ran|curia-docs (SKIPPED|not selected))/);
+      // Cross-check the claim against the analyzers summary the demo printed for that report.
+      const analyzersSummary = /^analyzers=\[[^\]]*\] \| findings=\d+ \| ([^\n]+)$/m.exec(out)?.[1] ?? '';
+      const summaryPairs = parseAnalyzersSummary(analyzersSummary);
+      if (summaryPairs.length > 0) {
+        const claimed = { ran: 'ran', SKIPPED: 'SKIPPED(did not run)' }[summaryPairs[0]?.[1] as string] ?? 'not selected on this host';
+        expect(reCheckRow![2]).toBe(`curia-docs ${claimed}`);
       }
 
       // Synthetic secrets must NEVER leak into stdout/stderr.

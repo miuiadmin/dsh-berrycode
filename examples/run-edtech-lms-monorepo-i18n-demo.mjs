@@ -15,6 +15,7 @@
  */
 import assert from 'node:assert/strict';
 import { fixtureDecision, reviewT3Fixture } from './lib/clarification-fixture.mjs';
+import { checkAnalyzerRan, checkAnalyzersGreen, checkAnalyzerState, checkFindingLines, checkHeadlineNonGitSkipped, cliCheckSummary, summarizeAnalyzers } from './lib/cli-check-output.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1637,7 +1638,9 @@ async function main() {
     assert.equal(cliCheckClean.status, 0, `CLI check failed:\n${cliCheckClean.stdout}\n${cliCheckClean.stderr}`);
     assert.ok(cliCheckClean.stdout.includes('BerryCode check (git): PASS'), cliCheckClean.stdout);
     assert.ok(cliCheckClean.stdout.includes('diff-guard: PASS'), cliCheckClean.stdout);
-    assert.ok(cliCheckClean.stdout.includes('analyzers: ok (') && cliCheckClean.stdout.includes('arch-manifest'), cliCheckClean.stdout);
+    // The arch-manifest analyzer must really have run (a 'did not run' warn is not a run); which
+    // OTHER analyzers run depends on host tooling, so nothing else is pinned here.
+    assert.ok(checkAnalyzersGreen(cliCheckClean.stdout) && checkAnalyzerRan(cliCheckClean.stdout, 'arch-manifest'), cliCheckClean.stdout);
 
     // 4a-2. Compiled CLI `check` catches dirty 5-script file with EMPTY_CATCH + dynamic synthetic secret (unescaped UTF-8 path!)
     writeFileSync(
@@ -1714,14 +1717,23 @@ async function main() {
     assert.equal(gitSync(repoRoot, ['rev-parse', 'HEAD']), baseHeadSha, 'main HEAD must remain UNMOVED');
     assert.equal(gitSync(repoRoot, ['config', '--local', '--get', 'core.quotepath']), 'true');
 
-    console.log(
-      `CLI check      : clean=exit=0(zero node:sqlite,diff-guard=PASS,arch-manifest=PASS) | dirtyI18n=exit=1(EMPTY_CATCH+SECRET_EXPOSURE on ${PATH_ZH})`,
+    // Summary rows derive `exit=` from the spawned processes; the analyzer facts come from the
+    // parsed clean report (see examples/lib/cli-check-output.mjs), never from a hand-copied
+    // analyzer set or verdict wording. The dirty half keeps its finding codes: they are the
+    // engine's contract for one EMPTY_CATCH plus one SECRET_EXPOSURE.
+    // The dirty half's codes are read from the report's finding lines (selector + message), never
+    // from a hand-written sentence.
+    const dirtyCodes = ['EMPTY_CATCH', 'SECRET_EXPOSURE'].filter((code) =>
+      checkFindingLines(cliCheckDirty.stdout).some((f) => f.analyzer.startsWith(code) || f.message.includes(code)),
     );
-    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
     console.log(
-      `CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | loneSurrogates=0 | curia=repoRoot/.agents`,
+      `CLI check      : clean=exit=${cliCheckClean.status}(${checkAnalyzerState(cliCheckClean.stdout, 'arch-manifest') === 'ran' ? 'arch-manifest ran' : 'arch-manifest skipped'}, ${summarizeAnalyzers(cliCheckClean.stdout)}) | dirtyI18n=exit=${cliCheckDirty.status}(${dirtyCodes.join('+')} on ${PATH_ZH})`,
     );
-    console.log(`Curia strict   : exit=0 | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);
+    console.log(`CLI status     : exit=${cliStatus.status} | ${cliStatus.stdout.trim().split('\n')[0]}`);
+    console.log(
+      `CLI export     : exit=${cliExport.status} | eventChainValid=${String(exportMeta.eventChainValid)} | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | loneSurrogates=0 | curia=repoRoot/.agents`,
+    );
+    console.log(`Curia strict   : exit=${checkDocs.status} | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);
     console.log(
       `Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | secretLeaks=0 | quotepath=true | mainHEAD=UNMOVED | exposedBugs=${exposedBugs.length}`,
     );

@@ -14,6 +14,7 @@
  */
 import assert from 'node:assert/strict';
 import { reviewT3Fixture } from './lib/clarification-fixture.mjs';
+import { checkAnalyzerRan, checkAnalyzersGreen, checkHeadlineNonGitSkipped, cliCheckSummary } from './lib/cli-check-output.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1662,7 +1663,9 @@ async function main() {
     assert.equal(cliCheck.status, 0, `CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
     assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'), cliCheck.stdout);
     assert.ok(cliCheck.stdout.includes('diff-guard: PASS'), cliCheck.stdout);
-    assert.ok(cliCheck.stdout.includes('analyzers: ok (') && cliCheck.stdout.includes('arch-manifest'), cliCheck.stdout);
+    // The arch-manifest analyzer must really have run (a 'did not run' warn is not a run); which
+    // OTHER analyzers run depends on host tooling, so nothing else is pinned here.
+    assert.ok(checkAnalyzersGreen(cliCheck.stdout) && checkAnalyzerRan(cliCheck.stdout, 'arch-manifest'), cliCheck.stdout);
 
     // Compiled CLI `status`
     const cliStatus = runCompiledCli(['status'], repoRoot, dshHome);
@@ -1712,12 +1715,15 @@ async function main() {
     const aSubDirMode = statSync(aSubDir).mode & 0o777;
     assert.equal(aSubDirMode, 0o755, `Expected a-substation/ restored to 0755, got 0${aSubDirMode.toString(8)}`);
 
-    console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest: PASS');
-    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
+    // Summary rows derive `exit=` from the spawned processes and the analyzer facts from the
+    // parsed report (see examples/lib/cli-check-output.mjs): no analyzer set or verdict wording
+    // is hand-copied here.
+    console.log(cliCheckSummary('CLI check      : ', [cliCheck]));
+    console.log(`CLI status     : exit=${cliStatus.status} | ${cliStatus.stdout.trim().split('\n')[0]}`);
     console.log(
-      `CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/5 | oracles=${exportedPayload.oracles.length}/5 | curia=repoRoot/.agents`,
+      `CLI export     : exit=${cliExport.status} | eventChainValid=${String(exportMeta.eventChainValid)} | units=${exportedPayload.units.length}/5 | oracles=${exportedPayload.oracles.length}/5 | curia=repoRoot/.agents`,
     );
-    console.log(`Curia strict   : exit=0 | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);
+    console.log(`Curia strict   : exit=${checkDocs.status} | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);
     console.log(
       `Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | targetInRepo=0 | survivingOrphanPids=0 | aSubDirMode=0755 | secretLeaks=0 | exposedBugs=${exposedBugs.length}`,
     );

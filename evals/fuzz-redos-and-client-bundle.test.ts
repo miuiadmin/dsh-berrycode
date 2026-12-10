@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { checkHeadlineNonGitSkipped, parseCheckVerdict } from './helpers/cli-check-output.js';
 import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -977,9 +978,13 @@ describe('Suite 3: Compiled packages/cli/lib/bin.js Adversarial Input & Non-Git 
     assertNoUncaughtStackTrace(checkRes);
     expect(checkRes.exitCode).toBe(0);
     expect(checkRes.stderr).toBe('');
-    expect(checkRes.stdout.split('\n')[0]).toBe(
-      'BerryCode check (non-git): SKIPPED (no worktree diff to compare; not a git repository)',
+    // The verdict is parsed, not copied: a non-git checkout must report SKIPPED and must say WHY
+    // (no worktree diff to compare), never a PASS.
+    expect(parseCheckVerdict(checkRes.stdout), checkRes.stdout).toEqual(
+      expect.objectContaining({ mode: 'non-git', verdict: 'SKIPPED' }),
     );
+    expect(checkHeadlineNonGitSkipped(checkRes.stdout), checkRes.stdout).toBe(true);
+    expect(checkRes.stdout.split('\n')[0]).toContain('no worktree diff to compare');
     expect(checkRes.stdout).not.toContain('PASS');
     expect(readdirSync(emptyNonGit)).toEqual([]);
     assertZeroDbCreated(dshHome, emptyNonGit);

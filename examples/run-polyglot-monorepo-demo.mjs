@@ -6,6 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
+import { cliCheckHeadline } from './lib/cli-check-output.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -1309,7 +1310,9 @@ try {
   assert.equal(cliCheck.status, 0, `CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
   assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'), `Unexpected CLI check stdout:\n${cliCheck.stdout}`);
   assert.ok(cliCheck.stdout.includes('diff-guard: PASS'));
-  console.log(`CLI check      : exit=${cliCheck.status} | BerryCode check (git): PASS`);
+  // Derived row: `exit=` from the spawned process and the headline verdict parsed from the report
+  // head (never the CLI's own sentence, which can carry a "why" that changes).
+  console.log(`CLI check      : exit=${cliCheck.status} — ${cliCheckHeadline(cliCheck.stdout)} (zero node:sqlite)`);
 
   const cliExport = spawnSync(process.execPath, ['--no-warnings', CLI_BUNDLE, 'export', '--json'], {
     cwd: repoRoot,

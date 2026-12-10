@@ -39,6 +39,7 @@
  */
 import assert from 'node:assert/strict';
 import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
+import { checkAnalyzerRan, checkAnalyzersGreen, checkHeadlineNonGitSkipped, cliCheckAnalyzersSummary, cliCheckSummary } from './lib/cli-check-output.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -970,7 +971,9 @@ async function main() {
     assert.equal(cliCheck.status, 0, `CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
     assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'));
     assert.ok(cliCheck.stdout.includes('diff-guard: PASS'));
-    assert.ok(cliCheck.stdout.includes('analyzers: ok (') && cliCheck.stdout.includes('arch-manifest'));
+    // The arch-manifest analyzer must really have run (a 'did not run' warn is not a run); which
+    // OTHER analyzers run depends on host tooling, so nothing else is pinned here.
+    assert.ok(checkAnalyzersGreen(cliCheck.stdout) && checkAnalyzerRan(cliCheck.stdout, 'arch-manifest'));
     const tsEmit = listMatchingFiles(join(repo, 'services/content-ts'), (name, isDir) => !isDir && /\.(?:[cm]?js(?:\.map)?|d\.[cm]?ts(?:\.map)?|tsbuildinfo)$/i.test(name));
     assert.deepEqual(tsEmit, [], 'CLI check must emit ZERO TS files');
 
@@ -1000,11 +1003,14 @@ async function main() {
     assert.equal(cliRecheck.status, 0);
     assert.ok(cliRecheck.stdout.includes('curia-docs'));
 
-    console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: ok');
+    // Summary rows derive `exit=` from the spawned processes and the analyzer facts from the
+    // parsed report (see examples/lib/cli-check-output.mjs): no analyzer set or verdict wording
+    // is hand-copied here.
+    console.log(cliCheckSummary('CLI check      : ', [cliCheck]));
     console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
     console.log(`CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | curia=work/.agents`);
     console.log('Curia strict   : exit=0 | 告警 0 条');
-    console.log('CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)');
+    console.log(`CLI re-check   : exit=${cliRecheck.status} | ${cliCheckAnalyzersSummary(cliRecheck.stdout)} (exported .agents notes strict-clean)`);
 
     // 4f. Final purity audit.
     assert.equal(existsSync(join(repo, '.dsh')), false);

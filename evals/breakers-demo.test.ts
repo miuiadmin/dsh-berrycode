@@ -37,17 +37,30 @@ describe('examples/run-ci-pipeline-and-budget-demo.mjs circuit breakers & CLI ga
       'advisory=true, paused=false, rounds=0',
       'P1-P4=READY_FOR_100PCT_CLOSEOUT (attested=true) | state=IDLE / completed',
       '[Stage 4] Built CLI Production Gate (check + status + debt + export --curia + selftest)',
-      'CLI 1/5 check  : exit=0 | BerryCode check (git): PASS',
+      'CLI 1/5 check  : exit=0 —',
       'CLI 2/5 status : exit=0 | BerryCode status: IDLE',
       'CLI 3/5 debt   : exit=0 | No active debt ledger',
       'CLI 4/5 export : exit=0 | eventChainValid=true',
       '告警 0 条',
-      'CLI 5/5 self   : exit=0 | BerryCode selftest: PASS (17/17)',
+      'CLI 5/5 self   : exit=0 — BerryCode selftest: PASS (',
       'Summary        : PASS in ',
       'debtGate=verified | budgetBreaker=verified | remRescue=verified | cliGate=5/5 | zero repo pollution',
     ]) {
       expect(out).toContain(marker);
     }
+
+    // The CLI gate rows are derived: `exit=` from each spawned process, the CLI's own first line
+    // echoed for check/selftest, and the analyzers that really ran. Pin them semantically: the check
+    // headline is a footnote-free PASS, and the selftest reports a full pass (passed leg == total
+    // legs, measured from the CLI's own report, not the demo's copy of the number).
+    expect(out, `CLI 1/5 row must stay derived:\n${out}`).toMatch(
+      /^CLI 1\/5 check  : exit=0 — BerryCode check \(git\): PASS \| analyzers=(ok|FAIL) ran=\[/m,
+    );
+    expect(out, `CLI 5/5 row must echo the selftest report:\n${out}`).toMatch(/^CLI 5\/5 self   : exit=0 — BerryCode selftest: PASS \((\d+)\/(\d+)\) in [\d.]+ms$/m);
+    const selftestLegs = /^CLI 5\/5 self .*?PASS \((\d+)\/(\d+)\)/m.exec(out);
+    expect(selftestLegs, out).toBeTruthy();
+    expect(Number(selftestLegs![1])).toBe(Number(selftestLegs![2]));
+    expect(Number(selftestLegs![2])).toBeGreaterThanOrEqual(10);
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();

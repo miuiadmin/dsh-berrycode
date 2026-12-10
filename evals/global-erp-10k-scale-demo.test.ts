@@ -85,8 +85,8 @@ describe('examples/run-global-erp-10k-scale-demo.mjs Scale-Ladder ENTRY tier (10
       'PRAGMA integrity_check=ok',
       '[Stage 4] Compiled CLI From Deep Nested erp/svc-25/src/ (Both Main & wt-erp) + Curia Strict + Worktree Cleanup Audit',
       'Deep CLI check : cwd=erp/svc-25/src',
-      'exit=0 | zero node:sqlite',
-      'BerryCode check (git): PASS',
+      'exit=0 — ',
+      '| verdicts=BerryCode check (git): PASS',
       'Deep CLI status: main=IDLE/sentinel=PINNED@open | wt-erp=IDLE/sentinel=PINNED@open',
       'Deep CLI export: main=4/4 units & oracles (VALID)',
       'Curia strict   : exit=0 |',
@@ -99,6 +99,14 @@ describe('examples/run-global-erp-10k-scale-demo.mjs Scale-Ladder ENTRY tier (10
     ]) {
       expect(out).toContain(marker);
     }
+
+    // The Deep CLI check row is derived: timing probes from the spawns and each report's own first
+    // line as its verdict (both worktrees, main + linked). Pin what it must say: both reports
+    // claimed PASS and the row lists them verbatim.
+    const deepRow = /^Deep CLI check : cwd=(\S+) \(main & (\S+)\) \| exit=0 — (.*) \| verdicts=(.*)$/m.exec(out);
+    expect(deepRow, `Deep CLI check row must stay derived:\n${out}`).toBeTruthy();
+    expect(deepRow![3]!.split(', ').filter((entry) => entry.endsWith('ms'))).toHaveLength(2);
+    expect(deepRow![4]!.split(' + ')).toEqual(['BerryCode check (git): PASS', 'BerryCode check (git): PASS']);
 
     const medianMs = Number(/O\(dirty\) bench\s+:\s+median=([\d.]+)ms/.exec(out)?.[1]);
     expect(Number.isFinite(medianMs)).toBe(true);

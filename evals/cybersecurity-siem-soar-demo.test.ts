@@ -61,7 +61,6 @@ describe('examples/run-cybersecurity-siem-soar-demo.mjs Large-Project Demo #47 (
         'P1-P4 closeout : wf-final-100pct-siem-47 attested | state=IDLE/completed | events=',
         '(chain=VALID) | PRAGMA integrity_check=ok',
         '[Stage 4] Compiled CLI check / status / export --json --curia + Real check-docs.mjs --strict (0 warnings)',
-        'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest: PASS',
         'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
         'CLI export     : exit=0 | eventChainValid=true | units=4/4 | oracles=4/4 | curia=repoRoot/.agents',
         'Curia strict   : exit=0 |',
@@ -72,6 +71,18 @@ describe('examples/run-cybersecurity-siem-soar-demo.mjs Large-Project Demo #47 (
       ]) {
         expect(out).toContain(marker);
       }
+
+      // The `CLI check` summary row is derived from the report (see examples/lib/cli-check-output.mjs):
+      // exit= from the spawn, diff-guard= and findings= parsed out, and diff-guard/analyzers verdicts.
+      // Parse it back instead of matching a hand-written sentence, and require exit 0, a passing
+      // diff-guard and a green analyzers leg.
+      // The `CLI check` summary row is derived (exit=, diff-guard=, findings= and the analyzers= verdict
+      // all parsed out of the report). Parse it back instead of matching a hand-written sentence: it must
+      // report exit 0, a passing diff-guard, a green analyzers leg and the report's own findings count.
+      const checkRow = /^CLI check      : (exit=\d+) — diff-guard=(PASS|FAIL) \| analyzers=(ok|FAIL) \| findings=(\d+)$/m.exec(out);
+      expect(checkRow, `CLI check row must stay derived (no hand-written analyzer set):\n${out}`).toBeTruthy();
+      expect([checkRow![1], checkRow![2], checkRow![3]]).toEqual(['exit=0', 'PASS', 'ok']);
+      expect(Number(checkRow![4])).toBeGreaterThanOrEqual(0);
 
       // Synthetic secrets must NEVER leak into stdout/stderr
       expect(out).not.toContain(SYNTH_SIEM_API_KEY);

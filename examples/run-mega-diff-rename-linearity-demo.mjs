@@ -42,6 +42,7 @@
  */
 import assert from 'node:assert/strict';
 import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
+import { checkAnalyzerRan, checkAnalyzersGreen, checkHeadlineNonGitSkipped, cliCheckAnalyzersSummary, cliCheckSummary, parseDiffGuardLine, summarizeAnalyzers } from './lib/cli-check-output.mjs';
 import { perfBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -1071,9 +1072,12 @@ async function main() {
     assert.ok(cliMega.stdout.includes('BerryCode check (git): FAIL'));
     assert.ok(cliMega.stdout.includes('diff-guard: FAIL'));
     assert.ok(cliMega.stdout.includes('UNJUSTIFIED_TYPE_SUPPRESSION') && cliMega.stdout.includes('EMPTY_CATCH'));
-    assert.ok(cliMega.stdout.includes('analyzers: ok ('), `tsc must pass on valid-TS slop:\n${cliMega.stdout}`);
+    // The analyzer leg is green AND tsc really ran on the valid-TS slop (the meta file is a
+    // .ts file, so a missing tsc would show up as a "did not run" warn instead of a run).
+    assert.ok(checkAnalyzersGreen(cliMega.stdout), `tsc must pass on valid-TS slop:\n${cliMega.stdout}`);
+    assert.ok(checkAnalyzerRan(cliMega.stdout, 'tsc'), `tsc must really run on valid-TS slop:\n${cliMega.stdout}`);
     assert.ok(cliMegaMs < perfBudget(30_000), `CLI mega-diff budget exceeded: ${cliMegaMs}ms`);
-    console.log(`CLI mega-budget: dirty check exit=1 | diff-guard=FAIL(2) | analyzers=ok(tsc) | wall=${(cliMegaMs).toFixed(1)}ms < 30000ms`);
+    console.log(`CLI mega-budget: dirty check diff-guard=${parseDiffGuardLine(cliMega.stdout)?.verdict ?? '?'}(${parseDiffGuardLine(cliMega.stdout)?.findings ?? '?'}) | ${summarizeAnalyzers(cliMega.stdout)} | wall=${(cliMegaMs).toFixed(1)}ms < 30000ms`);
 
     // Revert the mega-file; working tree clean again.
     gitSync(repo, ['checkout', '--', MEGA_REL]);
@@ -1355,7 +1359,9 @@ async function main() {
     assert.equal(cliCheck.status, 0, `CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
     assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'));
     assert.ok(cliCheck.stdout.includes('diff-guard: PASS'));
-    assert.ok(cliCheck.stdout.includes('analyzers: ok (') && cliCheck.stdout.includes('arch-manifest'));
+    // The arch-manifest analyzer must really have run (a 'did not run' warn is not a run); which
+    // OTHER analyzers run depends on host tooling, so nothing else is pinned here.
+    assert.ok(checkAnalyzersGreen(cliCheck.stdout) && checkAnalyzerRan(cliCheck.stdout, 'arch-manifest'));
     const tsEmit = listMatchingFiles(join(repo, 'services/etl-ts'), (name, isDir) => !isDir && /\.(?:[cm]?js(?:\.map)?|d\.[cm]?ts(?:\.map)?|tsbuildinfo)$/i.test(name));
     assert.deepEqual(tsEmit, [], 'CLI check must emit ZERO TS files');
 
@@ -1385,11 +1391,14 @@ async function main() {
     assert.equal(cliRecheck.status, 0);
     assert.ok(cliRecheck.stdout.includes('curia-docs'));
 
-    console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: ok');
+    // Summary rows derive `exit=` from the spawned processes and the analyzer facts from the
+    // parsed report (see examples/lib/cli-check-output.mjs): no analyzer set or verdict wording
+    // is hand-copied here.
+    console.log(cliCheckSummary('CLI check      : ', [cliCheck]));
     console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
     console.log(`CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | curia=work/.agents`);
     console.log('Curia strict   : exit=0 | 告警 0 条');
-    console.log('CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)');
+    console.log(`CLI re-check   : exit=${cliRecheck.status} | ${cliCheckAnalyzersSummary(cliRecheck.stdout)} (exported .agents notes strict-clean)`);
 
     // 4f. Final purity audit.
     assert.equal(existsSync(join(repo, '.dsh')), false);

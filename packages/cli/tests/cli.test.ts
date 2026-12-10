@@ -9,6 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveExternalDbPath, SELFTEST_LEG_COUNT, SqliteStateStore } from '@berrycode/engines';
 import { runCli } from '../src/bin.js';
+import {
+  checkAnalyzerRan,
+  checkHeadlineNonGitSkipped,
+  checkSkippedAnalyzerFindings,
+  parseAnalyzerLine,
+  parseCheckVerdict,
+} from '../../../evals/helpers/cli-check-output.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
 const BIN_PATH = resolve(REPO_ROOT, 'packages/cli/lib/bin.js');
@@ -180,11 +187,16 @@ describe('@berrycode/cli runCli', () => {
     writeFileSync(join(nonGit, 'hello.txt'), 'world\n', 'utf8');
 
     const nonGitRes = await runCli(['check'], { cwd: nonGit, dshHome });
-    const nonGitHead = 'BerryCode check (non-git): SKIPPED (no worktree diff to compare; not a git repository)';
     // No worktree diff exists outside git: exit 0 stays (compat), but the verdict must read SKIPPED, never PASS.
     expect(nonGitRes.exitCode).toBe(0);
     expect(nonGitRes.stderr).toBe('');
-    expect(nonGitRes.stdout.split('\n')[0]).toBe(nonGitHead);
+    // Parsed verdict (mode + verdict + reason), not a frozen copy of the sentence: the first line must
+    // be a non-git SKIPPED that says why, and nothing after it may claim PASS.
+    expect(parseCheckVerdict(nonGitRes.stdout)).toEqual({
+      mode: 'non-git',
+      verdict: 'SKIPPED',
+      detail: expect.stringContaining('no worktree diff to compare; not a git repository'),
+    });
     expect(nonGitRes.stdout).toMatch(/^ {2}analyzers: (ok|FAIL) \(ran=\[[^\]]*\], \d+ findings, \d+ms\)$/m);
     expect(nonGitRes.stdout).not.toContain('PASS');
     expect(nonGitRes.stdout).not.toMatch(/non-git\): (PASS|FAIL)/);
@@ -194,7 +206,7 @@ describe('@berrycode/cli runCli', () => {
     writeFileSync(join(nonGit, 'src'), 'not a directory\n', 'utf8');
     const nonGitFiles = await runCli(['check'], { cwd: nonGit, dshHome });
     expect(nonGitFiles.exitCode).toBe(0);
-    expect(nonGitFiles.stdout.split('\n')[0]).toBe(nonGitHead);
+    expect(checkHeadlineNonGitSkipped(nonGitFiles.stdout), nonGitFiles.stdout).toBe(true);
     expect(nonGitFiles.stdout).not.toContain('PASS');
     expect(existsSync(join(dshHome, 'berrycode'))).toBe(false);
 
@@ -235,9 +247,16 @@ describe('@berrycode/cli runCli', () => {
     // Gate semantics are unchanged: a missing tool is a warn finding, not a failure.
     expect(res.exitCode).toBe(0);
     expect(res.stdout.split('\n')[0]).toBe('BerryCode check (git): PASS');
-    expect(res.stdout).toMatch(/^ {2}analyzers: ok \(1 analyzer\(s\) did not run; see findings\) \(ran=\[[^\]]*\], \d+ findings, \d+ms\)$/m);
-    expect(res.stdout).toContain('[warn] tsc . - tsc did not run');
-    // Never the bare verdict that would read as "the analyzer ran and approved".
+    // Parsed, not sentence-matched: the leg is green, it carries the missing-tooling suffix with
+    // exactly one skipped analyzer, tsc is reported as a SKIP (not as a completed run), and the
+    // verdict is never the bare "ok (ran=...)" that would read as "the analyzer ran and approved".
+    const analyzers = parseAnalyzerLine(res.stdout);
+    expect(analyzers, res.stdout).not.toBeNull();
+    expect(analyzers!.verdict).toBe('ok');
+    expect(analyzers!.skippedSuffix).toBe(true);
+    expect(analyzers!.skippedCount).toBe(1);
+    expect(analyzers!.ranSet.has('tsc')).toBe(false);
+    expect(checkSkippedAnalyzerFindings(res.stdout, 'tsc').length, res.stdout).toBe(1);
     expect(res.stdout).not.toMatch(/^ {2}analyzers: ok \(ran=/m);
   });
 
@@ -684,7 +703,10 @@ describe('@berrycode/cli runCli', () => {
     const badRes = await runCli(['check'], { cwd: repoDir, dshHome });
     expect(badRes.exitCode).toBe(1);
     expect(badRes.stdout).toContain('BerryCode check (git): FAIL');
-    expect(badRes.stdout).toContain('ran=[tsc]');
+    // tsc really ran (parsed from ran=[...]); which other analyzers run is host tooling, so only
+    // the analyzers under test are named here.
+    expect(checkAnalyzerRan(badRes.stdout, 'tsc'), badRes.stdout).toBe(true);
+    expect(checkSkippedAnalyzerFindings(badRes.stdout, 'tsc'), badRes.stdout).toEqual([]);
     expect(badRes.stdout).toContain('TS2322');
     expect(badRes.stdout).toContain('packages/app/src/index.ts');
   }, 20_000);

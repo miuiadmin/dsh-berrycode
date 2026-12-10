@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { checkAnalyzerRan, checkAnalyzersGreen, checkErrorFindings, checkHeadlinePass } from './helpers/cli-check-output.js';
 import { harnessBudget } from '../examples/perf-budget.mjs';
 import {
   copyFileSync,
@@ -199,7 +200,14 @@ describe('Operator CLI Zero-Mock Subprocess E2E Workflow', () => {
         expect(checkGreen.stderr).toBe('');
         expect(checkGreen.stdout).toContain('BerryCode check (git): PASS');
         expect(checkGreen.stdout).toContain('diff-guard: PASS (0 findings');
-        expect(checkGreen.stdout).toContain('analyzers: ok (ran=[arch-manifest], 0 findings');
+        // Parse the report instead of matching a frozen analyzer list: the dogfood repo carries an
+        // arch-manifest, so that analyzer must really have RUN (a "did not run" warn is not a run),
+        // the leg is green, and no error finding is left. Which other analyzers run is host tooling;
+        // it is never pinned here.
+        expect(checkHeadlinePass(checkGreen.stdout), checkGreen.stdout).toBe(true);
+        expect(checkAnalyzersGreen(checkGreen.stdout), checkGreen.stdout).toBe(true);
+        expect(checkAnalyzerRan(checkGreen.stdout, 'arch-manifest'), checkGreen.stdout).toBe(true);
+        expect(checkErrorFindings(checkGreen.stdout), checkGreen.stdout).toEqual([]);
         expect(readdirSync(hooksDir).sort()).toEqual(hooksBefore);
         expect(readFileSync(preCommitPath, 'utf8')).toBe(customHookBody);
         expect(existsSync(berryExternalDir)).toBe(false);

@@ -54,6 +54,7 @@
  */
 import assert from 'node:assert/strict';
 import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
+import { checkAnalyzerRan, checkAnalyzersGreen, checkAnalyzerState, cliCheckAnalyzersSummary, cliCheckSummary, parseAnalyzerLine } from './lib/cli-check-output.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -1777,6 +1778,20 @@ try {
   assert.equal(cliCheck.status, 0, `Stage 4 CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
   assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'), cliCheck.stdout);
   assert.ok(cliCheck.stdout.includes('diff-guard: PASS'), cliCheck.stdout);
+  // Analyzers: the leg must be green for the moved worktree (the diff-guard line is covered by the
+  // headline). The verdict is parsed, never string-matched: which analyzers run depends on host
+  // tooling and a "did not run" warn must not count as a run.
+  assert.ok(
+    checkAnalyzersGreen(cliCheck.stdout),
+    `moved-worktree analyzers must be green:\n${cliCheck.stdout}`,
+  );
+  // arch-manifest runs only when the checkout declares one: assert the report matches the moved
+  // worktree's own facts instead of a hard-coded analyzer set (no false green either way).
+  assert.equal(
+    checkAnalyzerRan(cliCheck.stdout, 'arch-manifest'),
+    existsSync(join(wtNew, '.berrycode', 'arch-manifest.yaml')),
+    `arch-manifest must run exactly when the checkout declares one:\n${cliCheck.stdout}`,
+  );
   const cliStatus = runCompiledCli(['status'], wtNew, dshHome);
   assert.equal(cliStatus.status, 0, `CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
   assert.ok(cliStatus.stdout.includes('BerryCode status: IDLE (no active run) | sentinel=PINNED@open'), cliStatus.stdout);
@@ -1807,14 +1822,23 @@ try {
   assert.equal(checkDocs.stderr.trim(), '');
   const cliRecheck = runCompiledCli(['check'], wtNew, dshHome, ['--import', forbidSqliteHook]);
   assert.equal(cliRecheck.status, 0, `Post-export CLI re-check failed:\n${cliRecheck.stdout}\n${cliRecheck.stderr}`);
-  assert.ok(cliRecheck.stdout.includes('curia-docs'), `Expected curia-docs analyzer on exported notes:\n${cliRecheck.stdout}`);
-  console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS');
-  console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
+  // The post-export report is parsed, never substring-matched: it must carry a parsable analyzers
+  // line, the leg must be green, and curia-docs must not be reported as skipped while the exported
+  // .agents notes are right there (ran or not-selected on this host are both honest states).
+  const parsedRecheck = parseAnalyzerLine(cliRecheck.stdout);
+  assert.ok(parsedRecheck !== null, `Post-export CLI re-check must print a parsable analyzers line:\n${cliRecheck.stdout}`);
+  assert.ok(checkAnalyzersGreen(cliRecheck.stdout), cliRecheck.stdout);
+  assert.notEqual(checkAnalyzerState(cliRecheck.stdout, 'curia-docs'), 'skipped', cliRecheck.stdout);
+  // Summary rows derive `exit=` from the spawned process and the analyzer facts from the
+  // parsed report (see examples/lib/cli-check-output.mjs), so neither the analyzer set nor
+  // the verdict wording is hand-copied here.
+  console.log(cliCheckSummary('CLI check      : ', [cliCheck]));
+  console.log(`CLI status     : exit=${cliStatus.status} | ${cliStatus.stdout.trim().split('\n')[0]}`);
   console.log(
-    'CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=3/3 | curia=moved-wt/.agents | secretLeaks=0',
+    `CLI export     : exit=${cliExport.status} | eventChainValid=${String(exportMeta.eventChainValid)} | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | curia=moved-wt/.agents | secretLeaks=0`,
   );
-  console.log('Curia strict   : exit=0 | moved-wt=0warn | 告警 0 条');
-  console.log('CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)');
+  console.log(`Curia strict   : exit=${checkDocs.status} | ${checkDocs.stdout.trim().split('\n').pop()}`);
+  console.log(`CLI re-check   : exit=${cliRecheck.status} | ${cliCheckAnalyzersSummary(cliRecheck.stdout)} (exported .agents notes strict-clean)`);
 
   // Final purity audit across both checkouts + clean worktree removal.
   for (const [name, dir] of [['main-repo', mainRepo], ['wt-tms-moved', wtNew]]) {

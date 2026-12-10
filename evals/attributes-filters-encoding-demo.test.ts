@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { parseAnalyzersSummary } from '../examples/lib/cli-check-output.mjs';
 import { perfBudget as evalPerfBudget, harnessBudget } from '../examples/perf-budget.mjs';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -66,16 +67,34 @@ describe('examples/run-attributes-filters-encoding-demo.mjs Large-Project Demo #
         'Runner #3 (Py) : i18n (cwd=services/i18n-py) | python3 -m unittest | RED(fail=3) -> GREEN(passed=3, __pycache__=0) | customVerifiers=0',
         'tier=T2 | state=IDLE/completed | events=',
         '(chain=VALID) | PRAGMA integrity_check=ok',
-        'CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: ok',
         'CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open',
         'CLI export     : exit=0 | eventChainValid=true | units=3/3 | oracles=3/3 | curia=work/.agents',
         'Curia strict   : exit=0 | 告警 0 条',
-        'CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)',
         'Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | tsEmitInRepo=0 | secretLeaks=0 | HEAD=UNMOVED | hostileCanary=0 | mergeCanary=0 | exposedBugs=',
         'Summary        : PASS in ',
         '3-Lang+T2=PASS | Curia 0 warnings | exposedBugs=',
       ]) {
         expect(out).toContain(marker);
+      }
+      // The `CLI check` summary row is derived (exit=, diff-guard=, findings= and the analyzers= verdict
+      // all parsed out of the report). Parse it back instead of matching a hand-written sentence: it must
+      // report exit 0, a passing diff-guard, a green analyzers leg and the report's own findings count.
+      const checkRow = /^CLI check      : (exit=\d+) — diff-guard=(PASS|FAIL) \| analyzers=(ok|FAIL) \| findings=(\d+)$/m.exec(out);
+      expect(checkRow, `CLI check row must stay derived (no hand-written analyzer set):\n${out}`).toBeTruthy();
+      expect([checkRow![1], checkRow![2], checkRow![3]]).toEqual(['exit=0', 'PASS', 'ok']);
+      expect(Number(checkRow![4])).toBeGreaterThanOrEqual(0);
+      // The post-export re-check row is derived from its own report; cross-check what it claims:
+      // a `curia-docs ran` claim must correspond to the report, never to a hand-written sentence.
+      const reCheckRow = /^CLI re-check   : (exit=\d+) \| (.*) \(exported \.agents notes strict-clean\)$/m.exec(out);
+      expect(reCheckRow, `CLI re-check row must stay derived:\n${out}`).toBeTruthy();
+      expect(reCheckRow![1]).toBe('exit=0');
+      expect(reCheckRow![2], `row must be one coherent claim:\n${out}`).toMatch(/^(curia-docs ran|curia-docs (SKIPPED|not selected))/);
+      // Cross-check the claim against the analyzers summary the demo printed for that report.
+      const analyzersSummary = /^analyzers=\[[^\]]*\] \| findings=\d+ \| ([^\n]+)$/m.exec(out)?.[1] ?? '';
+      const summaryPairs = parseAnalyzersSummary(analyzersSummary);
+      if (summaryPairs.length > 0) {
+        const claimed = { ran: 'ran', SKIPPED: 'SKIPPED(did not run)' }[summaryPairs[0]?.[1] as string] ?? 'not selected on this host';
+        expect(reCheckRow![2]).toBe(`curia-docs ${claimed}`);
       }
 
       // Synthetic secrets must NEVER leak into stdout/stderr.

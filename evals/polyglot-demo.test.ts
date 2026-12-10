@@ -39,13 +39,16 @@ describe('examples/run-polyglot-monorepo-demo.mjs 4-language polyglot monorepo d
       '0-test=ZERO_TESTS_EXECUTED',
       '[Stage 5] Unified T2 Closeout + Built CLI check & export --json',
       'state=IDLE / completed',
-      'CLI check      : exit=0 | BerryCode check (git): PASS',
       'CLI export     : exit=0 | eventChainValid=true | units=4/4 done | oracles=4/4 proven',
       'Summary        : PASS in ',
       'langs=JS/TS+Python+Go+Rust(4/4) | cliCheck=0 | chainValid=true | zero repo pollution',
     ]) {
       expect(out).toContain(marker);
     }
+
+    // The `CLI check` row is derived (`exit=` from the spawn and the report head parsed to
+    // `<mode> <verdict>`), so no verdict sentence is hand-copied into the demo.
+    expect(out, `CLI check row must stay derived:\n${out}`).toMatch(/^CLI check      : exit=0 — git PASS \(zero node:sqlite\)$/m);
 
     const tempRepo = /Temp Git repo\s+:\s+(.+)/.exec(out)?.[1]?.trim();
     const tempDsh = /External DSH\s+:\s+(.+)/.exec(out)?.[1]?.trim();

@@ -25,6 +25,7 @@ import assert from 'node:assert/strict';
 import { fixtureDecision, reviewT2Fixture, reviewT3Fixture } from './clarification-fixture.mjs';
 import { machineBudget, perfBudget } from '../perf-budget.mjs';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { checkAnalyzerRan, checkAnalyzersGreen, checkHeadlinePass, parseCheckVerdict, parseDiffGuardLine } from './cli-check-output.mjs';
 import {
   chmodSync,
   copyFileSync,
@@ -3128,6 +3129,7 @@ export async function runScaleTier(options) {
       { name: cfg.worktreeName, root: worktree, subdir: join(worktree, cfg.dir, lastSvc, 'src'), runId: wtRunId, expectedUnits: langPacks.length, expectedOracles: langPacks.length, debtId: wtDebtId, debtTag: `${cfg.worktreeName.toUpperCase()}-DEBT`, foreignDebtId: mainDebtId },
     ];
     const cliCheckTimings = [];
+    const cliCheckVerdicts = [];
     const curiaSummaries = [];
     for (const wt of deepWorktrees) {
       assert.equal(existsSync(wt.subdir), true, `Missing deep nested subdir: ${wt.subdir}`);
@@ -3135,12 +3137,13 @@ export async function runScaleTier(options) {
       const cliCheck = runCompiledCli(['check'], wt.subdir, dshHome, ['--import', forbidSqliteHook], 90_000);
       const checkMs = performance.now() - tCheck;
       cliCheckTimings.push(`${wt.name}=${checkMs.toFixed(1)}ms`);
-      const checkMarker = cliCheck.stdout.split('\n').find((l) => l.includes('BerryCode check (git)'))?.trim();
-      if (checkMarker) cliCheckTimings.push(checkMarker);
+      if (parseCheckVerdict(cliCheck.stdout) !== null) cliCheckVerdicts.push(cliCheck.stdout.split('\n')[0].trim());
       assert.equal(cliCheck.status, 0, `${wt.name} deep CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
-      assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'));
-      assert.ok(cliCheck.stdout.includes('diff-guard: PASS'));
-      assert.ok(cliCheck.stdout.includes('arch-manifest'));
+      assert.ok(checkHeadlinePass(cliCheck.stdout), cliCheck.stdout);
+      assert.equal(parseDiffGuardLine(cliCheck.stdout)?.verdict, 'PASS', cliCheck.stdout);
+      // Parsed, not substring-matched: a "did not run" warn must never read as a completed run.
+      assert.ok(checkAnalyzersGreen(cliCheck.stdout), cliCheck.stdout);
+      assert.ok(checkAnalyzerRan(cliCheck.stdout, 'arch-manifest'), `arch-manifest must really run:\n${cliCheck.stdout}`);
 
       const cliStatus = runCompiledCli(['status'], wt.subdir, dshHome);
       assert.equal(cliStatus.status, 0, `${wt.name} deep CLI status failed:\n${cliStatus.stdout}\n${cliStatus.stderr}`);
@@ -3226,7 +3229,9 @@ export async function runScaleTier(options) {
     assert.deepEqual(remainingWtMeta, [], `Expected 0 leftover .git/worktrees entries, got ${remainingWtMeta.join(', ')}`);
 
     phaseMark('stage4:wt-remove');
-    console.log(`Deep CLI check : cwd=${cfg.dir}/${lastSvc}/src (main & ${cfg.worktreeName}) | exit=0 | zero node:sqlite | ${cliCheckTimings.join(', ')} | PASS`);
+    console.log(
+      `Deep CLI check : cwd=${cfg.dir}/${lastSvc}/src (main & ${cfg.worktreeName}) | exit=0 — ${cliCheckTimings.join(', ')} | verdicts=${cliCheckVerdicts.join(' + ')}`,
+    );
     console.log(`Deep CLI status: main=IDLE/sentinel=PINNED@open | ${cfg.worktreeName}=IDLE/sentinel=PINNED@open | debt=100% isolated (0 leaks)`);
     console.log(`Deep CLI export: main=4/4 units & oracles (VALID) | ${cfg.worktreeName}=${langPacks.length}/${langPacks.length} units & oracles (VALID) | curia=worktreeRoot/.agents`);
     console.log(`Curia strict   : exit=0 | ${curiaSummaries.join(', ')} | 告警 0 条`);

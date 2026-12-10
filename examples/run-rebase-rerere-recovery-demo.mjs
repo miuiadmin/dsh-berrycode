@@ -35,6 +35,7 @@
  */
 import assert from 'node:assert/strict';
 import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
+import { checkAnalyzersGreen, checkAnalyzerState, checkHeadlineNonGitSkipped, cliCheckAnalyzersSummary, cliCheckSummary, parseAnalyzerLine } from './lib/cli-check-output.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
@@ -1733,6 +1734,9 @@ async function main() {
     assert.equal(cliCheck.status, 0, `Stage 4 CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
     assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'), cliCheck.stdout);
     assert.ok(cliCheck.stdout.includes('diff-guard: PASS'), cliCheck.stdout);
+    // The analyzer leg is judged by parsing the report, not by matching a pinned analyzer set:
+    // a "did not run" warn must never be read as "the analyzer ran".
+    assert.ok(checkAnalyzersGreen(cliCheck.stdout), `CLI analyzers must be green:\n${cliCheck.stdout}`);
     assert.deepEqual(listTsEmitArtifacts(workRoot), [], 'CLI check must emit ZERO TS files to disk');
 
     const cliStatus = runCompiledCli(['status'], workRoot, dshHome);
@@ -1765,7 +1769,11 @@ async function main() {
 
     const cliRecheck = runCompiledCli(['check'], workRoot, dshHome, ['--import', forbidSqliteHook]);
     assert.equal(cliRecheck.status, 0, `Post-export CLI re-check failed:\n${cliRecheck.stdout}\n${cliRecheck.stderr}`);
-    assert.ok(cliRecheck.stdout.includes('curia-docs'), `Expected curia-docs analyzer on exported notes:\n${cliRecheck.stdout}`);
+    // Parsed, never substring-matched: the re-check must carry a parsable analyzers line, stay green,
+    // and must not report curia-docs as skipped while the exported .agents notes are right there.
+    assert.ok(parseAnalyzerLine(cliRecheck.stdout) !== null, `Post-export CLI re-check must print a parsable analyzers line:\n${cliRecheck.stdout}`);
+    assert.ok(checkAnalyzersGreen(cliRecheck.stdout), cliRecheck.stdout);
+    assert.notEqual(checkAnalyzerState(cliRecheck.stdout, 'curia-docs'), 'skipped', cliRecheck.stdout);
 
     // Final purity audit
     const sqliteInRepo = listMatchingFiles(workRoot, (name, isDir) => !isDir && /\.(?:db|sqlite|sqlite3)(?:-wal|-shm)?$/i.test(name));
@@ -1782,13 +1790,16 @@ async function main() {
     const finalDirty = await listDirtyPaths(workRoot);
     assert.ok(finalDirty.length >= 3, 'Expected legitimate Stage 4 edits + Curia export artifacts');
 
-    console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS');
-    console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
+    // Summary rows derive `exit=` from the spawned process and the analyzer facts from the
+    // parsed report (see examples/lib/cli-check-output.mjs), so neither the analyzer set nor
+    // the verdict wording is hand-copied here.
+    console.log(cliCheckSummary('CLI check      : ', [cliCheck]));
+    console.log(`CLI status     : exit=${cliStatus.status} | ${cliStatus.stdout.trim().split('\n')[0]}`);
     console.log(
-      `CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | curia=work/.agents`,
+      `CLI export     : exit=${cliExport.status} | eventChainValid=${String(exportMeta.eventChainValid)} | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | curia=work/.agents`,
     );
-    console.log(`Curia strict   : exit=0 | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);
-    console.log('CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)');
+    console.log(`Curia strict   : exit=${checkDocs.status} | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);
+    console.log(`CLI re-check   : exit=${cliRecheck.status} | ${cliCheckAnalyzersSummary(cliRecheck.stdout)} (exported .agents notes strict-clean)`);
     console.log(
       `Purity audit   : sqliteInRepo=0 | pycacheInRepo=0 | tsEmitInRepo=0 | secretLeaks=0 | CHERRY_PICK_HEAD=absent | rebase=absent | UU=0 | exposedBugs=${exposedBugs.length}`,
     );

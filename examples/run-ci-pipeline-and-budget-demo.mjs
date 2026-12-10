@@ -6,6 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { reviewAmendedT3Fixture, fixtureDecision, reviewT3Fixture } from './lib/clarification-fixture.mjs';
+import { checkAnalyzersGreen, checkHeadlineNonGitSkipped, cliCheckSummary, summarizeAnalyzers } from './lib/cli-check-output.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -1054,7 +1055,11 @@ try {
   const cliCheck = runCli(['check'], repoRoot, dshHome);
   assert.equal(cliCheck.status, 0, `CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
   assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'));
-  console.log(`CLI 1/5 check  : exit=0 | ${cliCheck.stdout.split('\n')[0]}`);
+  // Derived row: `exit=` from the spawned process, the verdict headline printed by the CLI, and
+  // the analyzers that really ran (see examples/lib/cli-check-output.mjs).
+  console.log(
+    `CLI 1/5 check  : exit=${cliCheck.status} — ${cliCheck.stdout.split('\n')[0]} | ${summarizeAnalyzers(cliCheck.stdout)}`,
+  );
 
   // 2/5: status
   const cliStatus = runCli(['status'], repoRoot, dshHome);
@@ -1100,8 +1105,10 @@ try {
   // 5/5: selftest
   const cliSelftest = runCli(['selftest'], repoRoot, dshHome);
   assert.equal(cliSelftest.status, 0, `CLI selftest failed:\n${cliSelftest.stdout}\n${cliSelftest.stderr}`);
-  assert.ok(cliSelftest.stdout.includes('PASS (17/17)'));
-  console.log(`CLI 5/5 self   : exit=0 | ${cliSelftest.stdout.split('\n')[0]}`);
+  // The leg counts come from the CLI's own report (`BerryCode selftest: PASS (p/t)`), so the demo
+  // never carries a second copy of the suite size; the row echoes the reported first line verbatim.
+  assert.match(cliSelftest.stdout.split('\n')[0], /^BerryCode selftest: PASS \((\d+)\/(\d+)\) in [\d.]+ms$/);
+  console.log(`CLI 5/5 self   : exit=${cliSelftest.status} — ${cliSelftest.stdout.split('\n')[0]}`);
 
   // Zero in-repo .dsh state pollution
   assert.equal(existsSync(join(repoRoot, '.dsh')), false);

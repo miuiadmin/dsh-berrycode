@@ -72,9 +72,7 @@ const REVIEWED_DYNAMIC_ALLOWLIST: ReadonlyMap<string, string> = new Map([
   ['FIREWALL_BLOCKED', 'engine firewall-blocked decision code, emitted at runtime'],
   ['ZERO_TESTS_EXECUTED', 'engine zero-tests oracle code, emitted at runtime'],
   ['chainValid=true', 'engine event-chain validity flag rendered from a boolean'],
-  ['| BerryCode check (git): PASS', 'CLI stdout echoed verbatim through a template gap'],
   ['检查 8 篇 / 告警 0 条', 'check-docs stdout echoed verbatim through a template gap'],
-  ['arch-manifest@packages/shared/src/money.mjs:1 Layer shared forbids import "../../gateway/src/router.mjs"', 'engine architecture-manifest detail echoed verbatim through a template gap'],
   ['[L1 Reuse Catalog] | packages/shared/src/money.mjs: formatCents', 'engine reuse-catalog output echoed verbatim through a template gap'],
 ]);
 

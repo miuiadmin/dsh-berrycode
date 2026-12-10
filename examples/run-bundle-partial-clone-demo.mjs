@@ -41,6 +41,7 @@
  */
 import assert from 'node:assert/strict';
 import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
+import { checkAnalyzerRan, checkAnalyzersGreen, checkHeadlineNonGitSkipped, cliCheckAnalyzersSummary, cliCheckSummary } from './lib/cli-check-output.mjs';
 import { perfBudget } from './perf-budget.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -1754,7 +1755,9 @@ async function main() {
     assert.equal(cliCheck.status, 0, `Stage 4 CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
     assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'), cliCheck.stdout);
     assert.ok(cliCheck.stdout.includes('diff-guard: PASS'), cliCheck.stdout);
-    assert.ok(cliCheck.stdout.includes('analyzers: ok (') && cliCheck.stdout.includes('arch-manifest'), cliCheck.stdout);
+    // The arch-manifest analyzer must really have run (a 'did not run' warn is not a run); which
+    // OTHER analyzers run depends on host tooling, so nothing else is pinned here.
+    assert.ok(checkAnalyzersGreen(cliCheck.stdout) && checkAnalyzerRan(cliCheck.stdout, 'arch-manifest'), cliCheck.stdout);
     assert.ok(cliCheck.stdout.includes('tsc'), cliCheck.stdout);
     assert.deepEqual(listTsEmitArtifacts(bundleRoot), [], 'CLI check must emit ZERO TS files to disk');
 
@@ -1791,13 +1794,16 @@ async function main() {
     assert.equal(cliRecheck.status, 0, `Post-export CLI re-check failed:\n${cliRecheck.stdout}\n${cliRecheck.stderr}`);
     assert.ok(cliRecheck.stdout.includes('curia-docs'), `Expected curia-docs analyzer on exported notes:\n${cliRecheck.stdout}`);
 
-    console.log('CLI check      : exit=0 | zero node:sqlite | BerryCode check (git): PASS | diff-guard: PASS | arch-manifest+tsc: ok');
+    // Summary rows derive `exit=` from the spawned processes and the analyzer facts from the
+    // parsed report (see examples/lib/cli-check-output.mjs): no analyzer set or verdict wording
+    // is hand-copied here.
+    console.log(cliCheckSummary('CLI check      : ', [cliCheck]));
     console.log('CLI status     : exit=0 | BerryCode status: IDLE (no active run) | sentinel=PINNED@open');
     console.log(
       `CLI export     : exit=0 | eventChainValid=true | units=${exportedPayload.units.length}/3 | oracles=${exportedPayload.oracles.length}/3 | curia=work/.agents`,
     );
     console.log(`Curia strict   : exit=0 | ${checkDocs.stdout.trim().replace(/\n/g, ' | ')}`);
-    console.log('CLI re-check   : exit=0 | curia-docs analyzer=PASS (exported .agents notes strict-clean)');
+    console.log(`CLI re-check   : exit=${cliRecheck.status} | ${cliCheckAnalyzersSummary(cliRecheck.stdout)} (exported .agents notes strict-clean)`);
 
     // 4f. Origin-objects-untouched audit (lazy fetches are read-only) + bundle integrity
     const finalOriginInventory = captureObjectInventory(originRoot, true);

@@ -5,6 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { reviewT2Fixture } from './lib/clarification-fixture.mjs';
+import { checkAnalyzerRan, checkAnalyzersGreen, checkHeadlineNonGitSkipped, cliCheckSummary, parseAnalyzerLine, parseDiffGuardLine, summarizeAnalyzers } from './lib/cli-check-output.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -710,8 +711,15 @@ try {
   assert.equal(cliCheck.status, 0, `CLI check failed:\n${cliCheck.stdout}\n${cliCheck.stderr}`);
   assert.ok(cliCheck.stdout.includes('BerryCode check (git): PASS'));
   assert.ok(cliCheck.stdout.includes('diff-guard: PASS'));
-  assert.ok(cliCheck.stdout.includes('arch-manifest'));
-  console.log(`CLI check      : exit=0 | ${cliCheck.stdout.trim().split('\n')[0]} (arch-manifest + diff-guard)`);
+  assert.ok(checkAnalyzerRan(cliCheck.stdout, 'arch-manifest'), cliCheck.stdout);
+  // The row is derived (see examples/lib/cli-check-output.mjs): `exit=` from the spawned process, the
+  // diff-guard verdict and findings parsed out of the report, then the analyzers that really ran -
+  // never a hand-copied analyzer set.
+  console.log(cliCheckSummary('CLI check      : ', [cliCheck]));
+  // The parsed analyzer facts on their own rows (see examples/lib/cli-check-output.mjs): the ran list
+  // is whatever really ran on this host, never a hand-written combination such as "arch-manifest+tsc".
+  const parsedAnalyzers = parseAnalyzerLine(cliCheck.stdout);
+  console.log(`analyzers=[${parsedAnalyzers?.ran.join(', ') ?? ''}] | findings=${parsedAnalyzers?.findings ?? '?'}`);
 
   const checkDocsDst = join(repoRoot, '.agents/tools/check-docs.mjs');
   mkdirSync(dirname(checkDocsDst), { recursive: true });
