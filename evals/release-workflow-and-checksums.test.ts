@@ -1,18 +1,19 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { harnessBudget } from '../examples/perf-budget.mjs';
 import { PUBLIC_STRIP_PATHS } from '../scripts/public-mirror.mjs';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, test } from 'vitest';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
-// The public mirror strips `.agents/` (see scripts/public-mirror.mjs) together with scripts/release.mjs
-// and scripts/publish-public.mjs, so the release-pipeline helpers can only be probed in the private tree.
-// Everything else in this file is public-safe and keeps running in the mirror; the three private-only
-// cases below register as skipped `test.todo` there instead of failing `publish-public.mjs` verification.
+// The public mirror strips `.agents/` (see scripts/public-mirror.mjs) and deletes the private release helpers
+// (scripts/release.mjs, scripts/publish-public.mjs — publish-public.mjs step 7), so the release-pipeline helpers
+// can only be probed in the private tree. Everything else in this file is public-safe and keeps running in the
+// mirror; the private-only cases (5/5c, 5b, 5d — and 5e, which imports publish-public.mjs) register as skipped
+// `test.todo` there instead of failing `publish-public.mjs`'s own verification of the published tree.
 const HAS_PRIVATE_TREE = existsSync(join(REPO_ROOT, '.agents'));
 const itWithPrivateTree = HAS_PRIVATE_TREE ? it : test.todo;
 const CI_WORKFLOW_PATH = join(REPO_ROOT, '.github', 'workflows', 'ci.yml');
@@ -20,6 +21,17 @@ const RELEASE_WORKFLOW_PATH = join(REPO_ROOT, '.github', 'workflows', 'release.y
 const PACK_RELEASE_SCRIPT_PATH = join(REPO_ROOT, 'scripts', 'pack-release.mjs');
 const HOST_PKG_PATH = join(REPO_ROOT, 'packages', 'dsh-host', 'package.json');
 const CLI_PKG_PATH = join(REPO_ROOT, 'packages', 'cli', 'package.json');
+const RELEASE_SCRIPT_PATH = join(REPO_ROOT, 'scripts', 'release.mjs');
+const PUBLISH_SCRIPT_PATH = join(REPO_ROOT, 'scripts', 'publish-public.mjs');
+
+/** INFO-block head of release.mjs (imports + helpers, no pipeline side effects); '' where the script is absent. */
+function releaseProbeTemplate(): string {
+  if (!existsSync(RELEASE_SCRIPT_PATH)) return '';
+  const src = readFileSync(RELEASE_SCRIPT_PATH, 'utf8');
+  const from = src.indexOf('import { execFileSync');
+  const to = src.indexOf('// 1. 前置检查');
+  return from >= 0 && to > from ? `${src.slice(from, to)}\n` : '';
+}
 
 interface ExtractedRunBlock {
   readonly line: number;
@@ -583,7 +595,7 @@ describe('release workflow security & checksum pack contract', () => {
 
   /** INFO-block head of release.mjs (helpers only, no pipeline side effects) plus a JSON harness. */
   function releaseProbeSource(root: string): string {
-    const src = readFileSync(releaseScript, 'utf8');
+    const src = readFileSync(RELEASE_SCRIPT_PATH, 'utf8');
     const prelude = src.slice(0, src.indexOf('// 1. 前置检查'));
     const marker = 'export { findRun, waitForRun, publishTag, revisionOf, remoteTagCommit, assertTagAvailable };';
     expect(prelude.includes(marker), 'scripts/release.mjs must export its tag/run helpers for this contract test').toBe(true);
@@ -651,11 +663,15 @@ describe('release workflow security & checksum pack contract', () => {
     // The probe must live inside the worktree: release.mjs pins every child process to cwd = ROOT, which is
     // `<dir of the script>/..` — so "the repo" is wherever the probe module itself sits.
     const probe = join(work, 'probe.mjs');
+    // Temp failure-log root: the release helpers now log real failures (the tag probe here is an expected one),
+    // and no test may write into the operator's real ~/.dsh.
+    const logDir = join(root, 'logs');
     const call = (mode: string, ...rest: string[]): ProbeResult => {
       const report = join(root, 'report.json');
       rmSync(report, { force: true });
       const r = spawnSync(process.execPath, [probe, '1.0.0', mode, report, ...rest], {
         cwd: work, encoding: 'utf8', timeout: Math.round(harnessBudget(30000)),
+        env: { ...process.env, BERRY_RELEASE_LOG_DIR: logDir },
       });
       const json = existsSync(report) ? (JSON.parse(readFileSync(report, 'utf8')) as Record<string, unknown>) : null;
       return { status: r.status, json, stderr: r.stderr };
@@ -748,11 +764,15 @@ describe('release workflow security & checksum pack contract', () => {
       git(work, ['commit', '-qm', file]);
     };
     const probe = join(work, 'probe.mjs');
+    // Temp failure-log root: the release helpers now log real failures (the tag probe here is an expected one),
+    // and no test may write into the operator's real ~/.dsh.
+    const logDir = join(root, 'logs');
     const call = (mode: string, ...rest: string[]): ProbeResult => {
       const report = join(root, 'report.json');
       rmSync(report, { force: true });
       const r = spawnSync(process.execPath, [probe, '1.0.0', mode, report, ...rest], {
         cwd: work, encoding: 'utf8', timeout: Math.round(harnessBudget(30000)),
+        env: { ...process.env, BERRY_RELEASE_LOG_DIR: logDir },
       });
       const json = existsSync(report) ? (JSON.parse(readFileSync(report, 'utf8')) as Record<string, unknown>) : null;
       return { status: r.status, json, stderr: r.stderr };
@@ -859,7 +879,8 @@ describe('release workflow security & checksum pack contract', () => {
       const report = join(bin, 'report.json');
       const r = spawnSync(process.execPath, [probe, '1.0.0', mode, report, 'ci.yml', target], {
         cwd: root, encoding: 'utf8', timeout: Math.round(harnessBudget(20000)),
-        env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+        // A dead run is an expected failure here; its log must land in this temp root, never in ~/.dsh.
+        env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`, BERRY_RELEASE_LOG_DIR: join(root, 'logs') },
       });
       const callsPath = join(bin, 'calls.log');
       const calls = existsSync(callsPath) ? readFileSync(callsPath, 'utf8') : '';
@@ -895,4 +916,317 @@ describe('release workflow security & checksum pack contract', () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, Math.round(harnessBudget(60000)));
+
+  // The failure-log contract: "the preflight/gate went red, a re-run passed, and there is no output to look at".
+  // A non-zero child must leave `<stamp>-<step>.log` under $BERRY_RELEASE_LOG_DIR with the exact command, exit
+  // code, time, HEAD sha and full stdout/stderr, and the thrown error must name that file. A green child leaves
+  // no log. Both scripts are driven for real (a temporary log root, a disposable git repo for HEAD);
+  // publish-public.mjs is importable without running the publisher, so it is driven directly.
+  // It is itself stripped from the public mirror, so cases 5 and 5c ride the same private-tree gate as 5b/5d:
+  // in the public tree they are skipped instead of asserting on a script that is not there by design.
+  interface FailureLogHarness {
+    readonly logDir: string;
+    /** Spawn `probe` in its own repo with BERRY_RELEASE_LOG_DIR = the temp root (never the real ~/.dsh). */
+    readonly spawnProbe: (probe: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
+    /** Same, but with the probe on stdin and no arguments — for `node --input-type=module` entry points. */
+    readonly spawnScript: (script: string) => { status: number | null; stdout: string; stderr: string };
+    readonly readLogs: () => { name: string; text: string }[];
+  }
+
+  function makeFailureLogHarness(): FailureLogHarness {
+    const logDir = mkdtempSync(join(tmpdir(), 'berry-release-logs-'));
+    const readLogs = (): { name: string; text: string }[] =>
+      readdirSync(logDir, { withFileTypes: true })
+        .filter((e) => e.isFile() && e.name.endsWith('.log'))
+        .map((e) => ({ name: e.name, text: readFileSync(join(logDir, e.name), 'utf8') }));
+    return {
+      logDir,
+      readLogs,
+      spawnProbe: (probe, args) => {
+        const r = spawnSync(process.execPath, [probe, ...args], {
+          cwd: probe,
+          encoding: 'utf8',
+          timeout: Math.round(harnessBudget(30000)),
+          env: { ...process.env, BERRY_RELEASE_LOG_DIR: logDir },
+        });
+        return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+      },
+      spawnScript: (script) => {
+        // `1 2.0.0`: an argv below `slice(2)`. The release INFO block parses the version into `tag` from
+        // process.argv, so a bare harness would fail closed on `slice(2)[0] === undefined` — on a real run this is
+        // the version being released.
+        const r = spawnSync(process.execPath, ['--input-type=module', '-', '1', '2.0.0'], {
+          cwd: REPO_ROOT,
+          input: script,
+          encoding: 'utf8',
+          timeout: Math.round(harnessBudget(30000)),
+          env: { ...process.env, BERRY_RELEASE_LOG_DIR: logDir },
+        });
+        return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+      },
+    };
+  }
+
+
+  /** A one-commit git repo: HEAD is stable and known, so the log's `head sha` line can be asserted exactly. */
+  function makeRepoWithHead(root: string): string {
+    execFileSync('git', ['init', '-q', '--initial-branch=main', root]);
+    writeFileSync(join(root, 'a.txt'), 'x\n');
+    const env = { ...process.env, GIT_AUTHOR_NAME: 'rel', GIT_AUTHOR_EMAIL: 'rel@t', GIT_COMMITTER_NAME: 'rel', GIT_COMMITTER_EMAIL: 'rel@t' };
+    execFileSync('git', ['add', 'a.txt'], { cwd: root, env });
+    execFileSync('git', ['commit', '-qm', 'a'], { cwd: root, env });
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+  }
+
+  itWithPrivateTree('5. publish-public.mjs: a failing child writes a log with the command, exit code, time and HEAD sha; a passing child writes none', async () => {
+    expect(HAS_PRIVATE_TREE, 'publish-public.mjs is private-only (the public mirror deletes it); run this in the private tree').toBe(true);
+    expect(existsSync(PUBLISH_SCRIPT_PATH), 'scripts/publish-public.mjs must exist').toBe(true);
+    expect(readFileSync(PUBLISH_SCRIPT_PATH, 'utf8'), 'HEAD must come from the script checkout itself').toContain(
+      "headShaOf(root) || '(not a git checkout)'",
+    );
+    const harness = makeFailureLogHarness();
+    const repo = join(harness.logDir, 'repo');
+    const head = makeRepoWithHead(repo);
+    // REPO_ROOT = parent of the copy's script dir, so copying the script one level down puts it exactly there.
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    const modPath = join(repo, 'scripts', 'publish-public.mjs');
+    copyFileSync(PUBLISH_SCRIPT_PATH, modPath);
+    copyFileSync(join(REPO_ROOT, 'scripts', 'public-mirror.mjs'), join(repo, 'scripts', 'public-mirror.mjs'));
+    const before = Date.now();
+    const saved = process.env.BERRY_RELEASE_LOG_DIR;
+    // The log root is fixed at module load (like every other script constant), so it is set before the import.
+    // Importing with it in place must not run the publisher — main() is entry-only — or this would rebuild the mirror.
+    process.env.BERRY_RELEASE_LOG_DIR = harness.logDir;
+    try {
+      const mod: typeof import('../scripts/publish-public.mjs') = await import(/* @vite-ignore */ modPath);
+      expect(typeof mod.run).toBe('function');
+      expect(mod.RELEASE_LOG_DIR, 'the temp root must win — never the real ~/.dsh').toBe(harness.logDir);
+      // A real non-zero child. `--version` + exit 3: deterministic on every platform, no network, no build.
+      // The env value `undefined` removes an unrelated variable, proving `extraEnv` is still merged per-run.
+      const cmd = 'node';
+      const args = ['-e', 'console.log("gate stdout marker"); console.error("gate stderr marker"); process.exit(3)'];
+      expect(() => mod.run(cmd, args, repo, { BERRY_TEST_UNUSED_FLAG: undefined }, { label: 'public gate' })).toThrow(
+        /exit 3[\s\S]*Full output: .*public-gate\.log/,
+      );
+      const logs = harness.readLogs();
+      expect(logs, 'exactly one failure log for one failing step').toHaveLength(1);
+      // <UTC yyyymmdd>-<hhmmssmmm>Z-<step>.log
+      expect(logs[0].name).toMatch(/^\d{8}-(?:[01]\d|2[0-3])[0-5]\d[0-5]\d\d{3}Z-public-gate\.log$/);
+      const text = logs[0].text;
+      const expectedCommand = `${cmd} -e 'console.log("gate stdout marker"); console.error("gate stderr marker"); process.exit(3)'`;
+      expect(text, 'the log must name the failing command, quoted so it can be re-run').toContain(`command   : ${expectedCommand}`);
+      expect(text).toMatch(/^exit code : 3$/m);
+      expect(text).toMatch(/^signal    : \(none\)$/m);
+      const logged = Date.parse(/^time      : (\S+)/m.exec(text)?.[1] ?? '');
+      expect(Number.isFinite(logged), 'the log must carry an ISO timestamp').toBe(true);
+      expect(logged, 'the log timestamp must be this run, not a stale value').toBeGreaterThanOrEqual(before - 1000);
+      expect(text).toMatch(/^head sha  : [0-9a-f]{40}$/m);
+      // Both scripts pin HEAD of their own checkout (ROOT = `<dir of scripts>/..`): a temp copy of the script
+      // parent is where "the repo" lives, so HEAD comes from there and the real checkout's history stays untouched.
+      expect(text, 'the log must record the sha of the tree it ran against').toContain(`head sha  : ${head}`);
+      expect(text, 'the complete captured stdout must be in the log').toContain('gate stdout marker');
+      expect(text, 'the complete captured stderr must be in the log').toContain('gate stderr marker');
+      // A green child returns its stdout and leaves no log behind.
+      expect(mod.run('node', ['-e', 'process.stdout.write("ok")'], repo)).toBe('ok');
+      expect(harness.readLogs().filter((l) => l.text.includes('process.stdout.write'))).toHaveLength(0);
+      expect(harness.readLogs(), 'a passing step must not add a log').toHaveLength(1);
+    } finally {
+      if (saved === undefined) delete process.env.BERRY_RELEASE_LOG_DIR;
+      else process.env.BERRY_RELEASE_LOG_DIR = saved;
+      rmSync(harness.logDir, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(30000)));
+
+  // Windows cannot import an extensionless ESM file at all, and this contract must not be a per-platform gap
+  // that the public-mirror verification silently skips: drive the probe on stdin everywhere it can run.
+  const HAS_RELEASE_PROBE = HAS_PRIVATE_TREE && releaseProbeTemplate().length > 0;
+  const itWithReleaseProbe = HAS_RELEASE_PROBE ? it : it.skip;
+
+  itWithReleaseProbe('5b. release.mjs: a failing gate step writes the log and GATE_RECOVERY points at it; a passing step leaves none', () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    expect(existsSync(releaseScript), 'scripts/release.mjs must exist').toBe(true);
+    const harness = makeFailureLogHarness();
+    const repo = join(harness.logDir, 'repo');
+    const head = makeRepoWithHead(repo);
+    expect(readFileSync(RELEASE_SCRIPT_PATH, 'utf8'), 'failure logs must be selectable by an env var').toMatch(/BERRY_RELEASE_LOG_DIR/);
+    // The pipeline body is replaced by the mode switch; the INFO block (helpers only) is the real source.
+    const probe = (mode: 'ok' | 'gate'): string => [
+      // ROOT comes from the release INFO block itself (the parent dir of scripts/); only its value is pointed at
+      // the temp repo, so the probe exercises the shipped ROOT handling rather than a substitute.
+      releaseProbeTemplate()
+        .replace(/^#!.*\n/, '')
+        .replace(/^const ROOT = .*$/m, `const ROOT = ${JSON.stringify(repo)};`),
+      `const mode = ${JSON.stringify(mode)};`,
+      "if (mode === 'ok') run('echo', ['fine']);",
+      // The child's source is generated twice (probe string -> eval'd line); plain console calls keep it readable.
+      "else if (mode === 'gate') runGate('typecheck', 'node', ['-e', 'console.log(\"TS2322 broken\"); console.error(\"tsc stderr detail\"); process.exit(2)']);",
+      'else throw new Error(`unknown mode ${mode}`);',
+      '',
+    ].join('\n');
+    try {
+      const ok = harness.spawnScript(probe('ok'));
+      expect(ok.status, `a green step must exit 0:\n${ok.stderr}`).toBe(0);
+      expect(harness.readLogs(), 'a green step must not write a log').toHaveLength(0);
+
+      const gate = harness.spawnScript(probe('gate'));
+      expect(gate.status, 'a red gate must exit non-zero').toBe(1);
+      const logs = harness.readLogs();
+      expect(logs, 'the red gate must leave exactly one log').toHaveLength(1);
+      expect(logs[0].name).toMatch(/-typecheck\.log$/);
+      const text = logs[0].text;
+      // Quoted so it can be pasted back into a shell: the failing command is the gate command, not a summary.
+      expect(text).toContain(`command   : node -e 'console.log("TS2322 broken"); console.error("tsc stderr detail"); process.exit(2)'`);
+      expect(text).toMatch(/^exit code : 2$/m);
+      expect(text).toMatch(/^time      : \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \(local /m);
+      expect(text).toMatch(/^head sha  : [0-9a-f]{40}$/m);
+      expect(text, 'the log must record the sha of the tree it ran against').toContain(`head sha  : ${head}`);
+      expect(text).toContain('TS2322 broken');
+      expect(text).toContain('tsc stderr detail');
+      // The one-line failure the operator sees must carry the same path and keep the (unchanged) recovery hint.
+      const logPath = join(harness.logDir, logs[0].name);
+      expect(gate.stderr).toContain(`Full output: ${logPath}`);
+      expect(gate.stderr).toMatch(/typecheck failed \(typecheck: exit 2 \(node -e /);
+      expect(gate.stderr).toContain('Local gate failed');
+      expect(gate.stderr).toContain('was NOT reverted');
+    } finally {
+      rmSync(harness.logDir, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(30000)));
+
+  // "A gate went red and nobody has the output any more": the public-mirror verifier has the same contract, and
+  // it goes through a real spawned step, so the mid-pipeline shape is covered on every platform.
+  itWithPrivateTree('5c. publish-public.mjs: a failing step writes its log the moment the child exits and the error names it', async () => {
+    expect(HAS_PRIVATE_TREE, 'publish-public.mjs is private-only (the public mirror deletes it); run this in the private tree').toBe(true);
+    expect(existsSync(PUBLISH_SCRIPT_PATH), 'scripts/publish-public.mjs must exist').toBe(true);
+    const repo = mkdtempSync(join(tmpdir(), 'berry-publish-probe-'));
+    const head = makeRepoWithHead(repo);
+    // Same shape as test 5: the script copy sits in <repo>/scripts, so the log's HEAD is the disposable repo's.
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    const modPath = join(repo, 'scripts', 'publish-public.mjs');
+    copyFileSync(PUBLISH_SCRIPT_PATH, modPath);
+    copyFileSync(join(REPO_ROOT, 'scripts', 'public-mirror.mjs'), join(repo, 'scripts', 'public-mirror.mjs'));
+    const saved = process.env.BERRY_RELEASE_LOG_DIR;
+    const logDir = mkdtempSync(join(tmpdir(), 'berry-publish-logs-'));
+    process.env.BERRY_RELEASE_LOG_DIR = logDir;
+    const logs = (): string[] => readdirSync(logDir).filter((n) => n.endsWith('.log')).map((n) => readFileSync(join(logDir, n), 'utf8'));
+    try {
+      const mod: typeof import('../scripts/publish-public.mjs') = await import(/* @vite-ignore */ modPath);
+      expect(mod.RELEASE_LOG_DIR, 'the temp log root must win over the real ~/.dsh').toBe(logDir);
+      const script = join(repo, 'strict-verify.mjs');
+      writeFileSync(script, [
+        "if (process.env.BERRY_TEST_SCENARIO !== 'red') { console.log('green'); process.exit(0); }",
+        "console.log('verified 3 of 4 fixtures'); console.error('fixture 4 drifted'); process.exit(4);",
+        '',
+      ].join('\n'));
+      expect(mod.spawnStep('node', [script], repo, { label: 'verify', env: { BERRY_TEST_SCENARIO: 'green' } })).toBe('green\n');
+      expect(logs(), 'a green step must not write a log').toHaveLength(0);
+      let thrown: Error | null = null;
+      try {
+        mod.spawnStep('node', [script], repo, { label: 'verify', env: { BERRY_TEST_SCENARIO: 'red' } });
+      } catch (err) {
+        thrown = err as Error;
+      }
+      expect(thrown, 'a red step must throw').not.toBeNull();
+      const names = readdirSync(logDir).filter((n) => n.endsWith('.log'));
+      expect(names, 'the red step must leave exactly one log').toHaveLength(1);
+      const logPath = join(logDir, names[0]);
+      expect(thrown?.message, 'the error must point at the log').toContain(`Full output: ${logPath}`);
+      expect((thrown as Error & { releaseLog?: string }).releaseLog).toBe(logPath);
+      const text = logs()[0];
+      expect(text).toContain(`command   : node ${script}`);
+      expect(text).toMatch(/^exit code : 4$/m);
+      expect(text).toMatch(/^head sha  : [0-9a-f]{40}$/m);
+      expect(text).toContain(`head sha  : ${head}`);
+      expect(text).toContain('verified 3 of 4 fixtures');
+      expect(text).toContain('fixture 4 drifted');
+    } finally {
+      if (saved === undefined) delete process.env.BERRY_RELEASE_LOG_DIR;
+      else process.env.BERRY_RELEASE_LOG_DIR = saved;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(logDir, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(30000)));
+
+  // Regression: publish-public.mjs pipes `git archive` bytes into `tar -xf -`. spawnStep used to pin stdio to
+  // ['ignore', 'pipe', 'pipe'], which throws the input away, so tar saw an empty stdin and "succeeded" with an
+  // empty tree — the export then silently lost .agents/ and the failure surfaced only much later. Driven for
+  // real: a disposable commit holding .agents/tools/check-docs.mjs is archived and fed to tar through spawnStep.
+  // It imports publish-public.mjs, which the public mirror deletes, so it rides the same private-tree gate as 5/5c.
+  itWithPrivateTree('5e. publish-public.mjs: spawnStep feeds input on stdin (git archive | tar extracts a real tree) and keeps stdin ignored without input', async () => {
+    expect(HAS_PRIVATE_TREE, 'publish-public.mjs is private-only (the public mirror deletes it); run this in the private tree').toBe(true);
+    expect(existsSync(PUBLISH_SCRIPT_PATH), 'scripts/publish-public.mjs must exist').toBe(true);
+    const repo = mkdtempSync(join(tmpdir(), 'berry-publish-stdin-'));
+    const stage = join(repo, 'stage');
+    mkdirSync(stage, { recursive: true });
+    const saved = process.env.BERRY_RELEASE_LOG_DIR;
+    const logDir = mkdtempSync(join(tmpdir(), 'berry-publish-stdin-logs-'));
+    process.env.BERRY_RELEASE_LOG_DIR = logDir;
+    try {
+      execFileSync('git', ['init', '-q', '--initial-branch=main', repo]);
+      mkdirSync(join(repo, '.agents', 'tools'), { recursive: true });
+      writeFileSync(join(repo, '.agents', 'tools', 'check-docs.mjs'), '// fixed-prefix check-docs probe\n');
+      const env = { ...process.env, GIT_AUTHOR_NAME: 'pub', GIT_AUTHOR_EMAIL: 'pub@t', GIT_COMMITTER_NAME: 'pub', GIT_COMMITTER_EMAIL: 'pub@t' };
+      execFileSync('git', ['add', '-A'], { cwd: repo, env });
+      execFileSync('git', ['commit', '-qm', 'archive probe'], { cwd: repo, env });
+      const archive = execFileSync('git', ['archive', '--format=tar', 'HEAD'], { cwd: repo, maxBuffer: 50 * 1024 * 1024 });
+      expect(archive.length, 'the archive must carry the file').toBeGreaterThan(0);
+
+      // Same shape as test 5: the script copy sits in <repo>/scripts so its module load is side-effect free.
+      mkdirSync(join(repo, 'scripts'), { recursive: true });
+      const modPath = join(repo, 'scripts', 'publish-public.mjs');
+      copyFileSync(PUBLISH_SCRIPT_PATH, modPath);
+      copyFileSync(join(REPO_ROOT, 'scripts', 'public-mirror.mjs'), join(repo, 'scripts', 'public-mirror.mjs'));
+      const mod: typeof import('../scripts/publish-public.mjs') = await import(/* @vite-ignore */ modPath);
+
+      mod.spawnStep('tar', ['-xf', '-', '-C', stage], repo, { label: 'tar extract', input: archive });
+      const extracted = join(stage, '.agents', 'tools', 'check-docs.mjs');
+      expect(existsSync(extracted), 'tar must receive the archive bytes on stdin').toBe(true);
+      expect(readFileSync(extracted, 'utf8')).toContain('fixed-prefix check-docs probe');
+      expect(readdirSync(stage).length, 'the extracted tree must not be empty').toBeGreaterThan(0);
+
+      // Without input stdin stays 'ignore': a child reading stdin sees EOF, never a TTY/hang.
+      expect(mod.spawnStep(process.execPath, ['-e', 'process.stdin.on("data", () => {}); process.stdin.on("end", () => process.stdout.write("eof")); setTimeout(() => {}, 0)'], repo)).toBe('eof');
+      // The source keeps the conditional (a pinned 'ignore' brings the empty-tree bug back).
+      expect(readFileSync(PUBLISH_SCRIPT_PATH, 'utf8')).toMatch(/stdio: \[input === undefined \? 'ignore' : 'pipe', 'pipe', 'pipe'\]/);
+      expect(readdirSync(logDir), 'both green steps must leave no failure log').toHaveLength(0);
+    } finally {
+      if (saved === undefined) delete process.env.BERRY_RELEASE_LOG_DIR;
+      else process.env.BERRY_RELEASE_LOG_DIR = saved;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(logDir, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(30000)));
+
+  // Every child process in both scripts goes through the logged runner; a raw piped spawn that skipped it would
+  // bring the "no output survives a failure" bug back for that one step.
+  itWithPrivateTree('5d. release.mjs/publish-public.mjs: no pipeline step bypasses the failure-logging runner', () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    const releaseSrc = readFileSync(RELEASE_SCRIPT_PATH, 'utf8');
+    const publishSrc = readFileSync(PUBLISH_SCRIPT_PATH, 'utf8');
+    const releasePipeline = releaseSrc.slice(releaseSrc.indexOf('// 1. 前置检查'));
+    const publishPipeline = publishSrc.slice(publishSrc.indexOf('function main() {'));
+    for (const [label, pipeline] of [['release.mjs', releasePipeline], ['publish-public.mjs', publishPipeline]] as const) {
+      expect(pipeline, `${label} must not hand a step an uncaptured stdio`).not.toMatch(/stdio:\s*\['ignore',\s*'ignore',\s*'inherit'\]|stdio:\s*'ignore'/);
+    }
+    // Steps (mutating or gate) go through `run`/`spawnStep`. The only raw children publish-public.mjs may keep are
+    // one-line read-only git queries whose options are inlined: anything with its options in a variable could
+    // quietly inherit `stdio: 'inherit'`, so it has to go through spawnStep (which also logs a failure).
+    expect(releasePipeline, 'release.mjs must not run a pipeline step outside run()').not.toMatch(/execFileSync\(/);
+    const rawCalls = [...publishPipeline.matchAll(/execFileSync\(.*$/gm)].map((m) => m[0]);
+    expect(rawCalls.length, 'the read-only queries are the only raw children').toBeGreaterThan(0);
+    for (const call of rawCalls) {
+      expect(call, 'publish-public.mjs may only pipe-capture read-only queries').toMatch(/stdio: \['ignore', ['"]pipe['"], ['"]pipe['"]\]/);
+      expect(call, 'a step must not be spawned here').not.toMatch(/\['(add|commit|fetch|reset|push|archive|init)'/);
+    }
+    expect(publishPipeline, 'publish-public.mjs probes such as `git archive` must fail through the log').toMatch(/if \(archive\.status !== 0\) \{\s*throw failStep\(/);
+    // release.mjs: the log is written inside the runner, from the synchronous spawn result, before the throw.
+    const runner = releaseSrc.slice(releaseSrc.indexOf('function spawnLogged('), releaseSrc.indexOf('const run = ('));
+    expect(runner.indexOf('writeFailureLog({'), 'the log must come from the sync spawn result').toBeGreaterThan(runner.indexOf('spawnSync('));
+    expect(runner, 'the log must carry the command, exit code and signal').toMatch(/command: display,[\s\S]*code, signal,/);
+    const writer = releaseSrc.slice(releaseSrc.indexOf('function writeFailureLog('), releaseSrc.indexOf('/** Failure message'));
+    expect(writer).toContain('head sha  : ${headShaOf(root)');
+    expect(writer).toContain('endedAt.toISOString()');
+    expect(writer, 'the log path is <stamp>-<step>.log under the log root').toContain('join(LOG_DIR, `${base}.log`)');
+    expect(releaseSrc).toMatch(/const LOG_DIR = process\.env\.BERRY_RELEASE_LOG_DIR\?\.trim\(\) \|\| join\(homedir\(\), '\.dsh', 'berrycode-release-logs'\);/);
+  });
 });
