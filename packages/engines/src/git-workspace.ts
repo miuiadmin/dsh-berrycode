@@ -64,6 +64,7 @@ import {
 
 export {
   execHardenedGit,
+  gitPathKey,
   GitStatusUnavailableError,
   inspectGitHead,
   realInside,

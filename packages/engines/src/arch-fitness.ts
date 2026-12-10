@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { globMatches, type AnalyzerFinding } from '@berrycode/core';
-import { inspectGitHead, realInside as insideRoot, sanitizeChildEnv, toPosixPath as norm } from './git-workspace.js';
+import { gitPathKey, inspectGitHead, realInside as insideRoot, sanitizeChildEnv, toPosixPath as norm } from './git-workspace.js';
 import { findImportCycle, stripCommentsAndStrings } from './import-graph.js';
 
 export interface ArchLayerRule {
@@ -420,7 +420,7 @@ function mergePorcelainStatusInto(realRoot: string, statusStdout: string, out: S
           // ignore
         }
       } else if (SRC_RE.test(p)) {
-        out.add(p);
+        out.add(gitPathKey(p));
       }
     } else {
       let p: string | null = null;
@@ -430,7 +430,7 @@ function mergePorcelainStatusInto(realRoot: string, statusStdout: string, out: S
         i += 1;
         p = afterSp(r, 9);
       } else if (r.startsWith('u ')) p = afterSp(r, 10);
-      if (p) out.add(p);
+      if (p) out.add(gitPathKey(p));
     }
   }
 }
@@ -474,7 +474,11 @@ function gitGrepCandidates(
     ':(exclude)*/dist/*',
     ':(exclude)*/lib/*',
   ];
-  const s = spawnSync('git', [...base, '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching'], opts);
+  const s = spawnSync(
+    'git',
+    [...base, '--no-optional-locks', '--literal-pathspecs', 'status', '--porcelain=v2', '-z', '-uall', '--ignored=matching'],
+    opts,
+  );
   if (s.error || s.status !== 0) return null;
 
   const hi = inspectGitHead(realRoot);
@@ -482,7 +486,7 @@ function gitGrepCandidates(
   if (packDir && existsSync(packDir) && readdirSync(packDir).some((f) => f.endsWith('.pack'))) {
     const g = spawnSync('git', [...base, 'grep', '-l', '-z', '-a', '-F', ...patArgs, 'HEAD', ...specs], opts);
     if (!g.error && (g.status === 0 || g.status === 1)) {
-      const files = g.stdout ? g.stdout.split('\0').filter(Boolean).map((p) => (p.startsWith('HEAD:') ? p.slice(5) : p)) : [];
+      const files = g.stdout ? g.stdout.split('\0').filter(Boolean).map((p) => gitPathKey(p.startsWith('HEAD:') ? p.slice(5) : p)) : [];
       const out = new Set<string>(files);
       mergePorcelainStatusInto(realRoot, s.stdout, out);
       return [...out].sort();
@@ -490,7 +494,7 @@ function gitGrepCandidates(
   }
   const res = spawnSync('git', [...base, 'grep', '-l', '-z', '-a', '-F', ...patArgs, ...specs], opts);
   if (res.error || (res.status !== 0 && res.status !== 1)) return null;
-  const out = new Set<string>(res.stdout ? res.stdout.split('\0').filter(Boolean) : []);
+  const out = new Set<string>(res.stdout ? res.stdout.split('\0').filter(Boolean).map((p) => gitPathKey(p)) : []);
   mergePorcelainStatusInto(realRoot, s.stdout, out);
   return [...out].sort();
 }

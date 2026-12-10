@@ -9,7 +9,7 @@ import { delimiter, isAbsolute, join, posix, relative, resolve } from 'node:path
 import { performance } from 'node:perf_hooks';
 import type { AnalyzerFinding, AnalyzerReport, CancelSignal } from '@berrycode/core';
 import { findArchManifestPath, runArchFitnessCheck } from './arch-fitness.js';
-import { execHardenedGit, inspectGitHead, resolveSafePath, sanitizeChildEnv } from './git-workspace.js';
+import { execHardenedGit, gitPathKey, inspectGitHead, resolveSafePath, sanitizeChildEnv } from './git-workspace.js';
 import { boundedSet } from './internal.js';
 
 export type NativeAnalyzerName = 'curia-docs' | 'tsc' | 'oxlint' | 'biome' | 'eslint' | 'ruff' | 'cargo-clippy' | 'go-vet';
@@ -88,7 +88,10 @@ const SKIP_SCAN = new Set(['node_modules', '.git', 'dist', 'lib', 'build', 'targ
 const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
 const localBin = (repoRoot: string, tool: string): string => join(repoRoot, 'node_modules', '.bin', tool);
 const hasAnyFile = (repoRoot: string, names: readonly string[]): boolean => names.some((n) => existsSync(join(repoRoot, n)));
-const isCuriaPath = (p: string): boolean => p === 'AGENTS.md' || p.startsWith('.agents/') || p.startsWith('docs/');
+const isCuriaPath = (p: string): boolean => {
+  const key = gitPathKey(p);
+  return key === 'AGENTS.md' || key.startsWith('.agents/') || key.startsWith('docs/');
+};
 
 /** Curia `check-docs.mjs` 候选位，按优先级：私有工作区 `.agents/tools/` → 公开镜像 `evals/fixtures/`（publish-public 的落点）。 */
 const CURIA_DOCS_PATHS = ['.agents/tools/check-docs.mjs', 'evals/fixtures/check-docs.mjs'] as const;
@@ -292,15 +295,15 @@ async function loadHeadSpecials(realRoot: string, commonDir: string, headOid: st
   const key = `${realNative(commonDir)}\0${headOid}`;
   const hit = TSC_HEAD_SPECIAL_CACHE.get(key);
   if (hit) return hit;
-  const ls = await execHardenedGit(realRoot, ['ls-tree', '-r', '-z', 'HEAD']);
+  const ls = await execHardenedGit(realRoot, ['--literal-pathspecs', 'ls-tree', '-r', '-z', 'HEAD']);
   if (ls.exitCode !== 0) return null;
   const syms: string[] = [];
   const subs: string[] = [];
   for (const rec of ls.stdout.split('\0')) {
     const t = rec.indexOf('\t');
     if (t <= 0) continue;
-    if (rec.startsWith('120000 ')) syms.push(rec.slice(t + 1));
-    else if (rec.startsWith('160000 ')) subs.push(rec.slice(t + 1));
+    if (rec.startsWith('120000 ')) syms.push(gitPathKey(rec.slice(t + 1)));
+    else if (rec.startsWith('160000 ')) subs.push(gitPathKey(rec.slice(t + 1)));
   }
   return boundedSet(TSC_HEAD_SPECIAL_CACHE, key, { syms, subs }, 64);
 }
@@ -409,7 +412,7 @@ function digestPorcelainV2ForTsc(
       } else if (rec.startsWith('u ')) p = afterSp(rec, 10);
       if (p) {
         h.update(rec).update('\0');
-        if (!subSet.has(p) && !hashTscEntry(realRoot, p, seenDirs, h)) return false;
+        if (!subSet.has(gitPathKey(p)) && !hashTscEntry(realRoot, p, seenDirs, h)) return false;
       }
     }
   }
@@ -435,7 +438,8 @@ async function computeSubmoduleDigests(
   depth: number,
 ): Promise<readonly (readonly [string, string | null | undefined])[]> {
   return Promise.all(
-    subs.map(async (rel) => {
+    subs.map(async (rawRel) => {
+      const rel = gitPathKey(rawRel);
       const subAbs = join(realRoot, rel);
       const sd = depth < 4 && isSubmoduleDir(subAbs) ? await tscRepoDigest(subAbs, depth + 1) : undefined;
       return [rel, sd] as const;

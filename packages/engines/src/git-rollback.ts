@@ -9,6 +9,7 @@ import * as path from 'node:path';
 import { evaluateWrite, normalizePosixPath } from '@berrycode/core';
 import {
   execHardenedGit,
+  gitPathKey,
   HARDENED_PREFIX,
   HEAD_BLOB_MIRRORS,
   inspectGitHead,
@@ -505,13 +506,13 @@ async function gitLines(realRoot: string, args: readonly string[]): Promise<read
   return r.exitCode === 0 ? r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : null;
 }
 
-/** 两个提交树之间有差异的仓内相对路径。 */
+/** 两个提交树之间有差异的仓内相对路径（统一成 gitPathKey 比较键；`--literal-pathspecs` 不让路径被当成通配）。 */
 async function committedDiffPaths(realRoot: string, from: string, to: string): Promise<readonly string[] | null> {
-  const r = await execHardenedGit(realRoot, ['diff', '--name-only', '-z', from, to, '--']);
-  return r.exitCode === 0 ? r.stdout.split('\0').filter(Boolean).map((p) => normalizePosixPath(p)) : null;
+  const r = await execHardenedGit(realRoot, ['--literal-pathspecs', 'diff', '--name-only', '-z', from, to, '--']);
+  return r.exitCode === 0 ? r.stdout.split('\0').filter(Boolean).map((p) => gitPathKey(p)) : null;
 }
 
-/** 不依赖租约 / 状态的越权判定：R1、越界、活跃 NG 禁区、锁定测试与闭包。 */
+/** 不依赖租约 / 状态的越权判定：R1、越界、活跃 NG 禁区、锁定测试与闭包。两侧路径都过 gitPathKey 再比较。 */
 function committedOffenders(
   realRoot: string,
   paths: readonly string[],
@@ -528,8 +529,8 @@ function committedOffenders(
       forbiddenGlobs: policy.forbiddenGlobs,
     },
   );
-  const bad = new Set(fw.violations.map((v) => normalizePosixPath(path.relative(realRoot, v.path))));
-  return paths.filter((p) => bad.has(p));
+  const bad = new Set(fw.violations.map((v) => gitPathKey(path.relative(realRoot, v.path))));
+  return paths.filter((p) => bad.has(gitPathKey(p)));
 }
 
 /**
