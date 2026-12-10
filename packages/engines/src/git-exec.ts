@@ -417,6 +417,18 @@ export const realInside = (root: string, target: string): string | null => {
 };
 
 export const toPosixPath = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '');
+
+/**
+ * 共享的「仓内相对路径比较键」：反斜杠归一为 `/`、折叠 `.`/`..` 与重复斜杠、循环剥掉开头 `./`、去掉尾部多余 `/`。
+ * 纯函数、不改路径大小写语义；git 输出（ls-files / status / log -z）与调用方目标路径两侧都过一遍，
+ * 避免 `./x`、`x/`、`a\b`、`a//b` 这类拼写差异导致漏比较。已有等价转换请复用本函数，不要另写一份。
+ */
+export function gitPathKey(p: string): string {
+  let key = normalizePosixPath(p.replace(/\\/g, '/'));
+  while (key.startsWith('./')) key = key.slice(2);
+  while (key.length > 1 && key.endsWith('/')) key = key.slice(0, -1);
+  return key;
+}
 export const toRepoRel = (root: string, raw: string): string => normalizePosixPath(path.relative(root, path.resolve(root, raw)));
 
 /** 逐段解析 realpath 校验仓内边界（含 `<symlink>/..` 与悬空 symlink 逃逸），并探测嵌套子模块/.git。 */

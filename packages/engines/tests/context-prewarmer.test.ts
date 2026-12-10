@@ -14,6 +14,7 @@ import {
   resolveCuriaActivePointers,
 } from '../src/context-prewarmer.js';
 import { ControlPlaneTamperedError, SqliteStateStore } from '../src/sqlite-store.js';
+import { gitPathKey } from '../src/git-exec.js';
 
 const tempDirs: string[] = [];
 const openStores: SqliteStateStore[] = [];
@@ -318,6 +319,25 @@ describe('resolveCuriaActivePointers', () => {
   });
 });
 
+describe('gitPathKey', () => {
+  it('normalizes ./ prefixes, trailing slashes, backslashes and repeated slashes', () => {
+    expect(gitPathKey('./x')).toBe('x');
+    expect(gitPathKey('.//./x')).toBe('x');
+    expect(gitPathKey('x/')).toBe('x');
+    expect(gitPathKey('x///')).toBe('x');
+    expect(gitPathKey('a\\b')).toBe('a/b');
+    expect(gitPathKey('a\\b\\c.ts')).toBe('a/b/c.ts');
+    expect(gitPathKey('a//b')).toBe('a/b');
+    expect(gitPathKey('./a//b//c.ts/')).toBe('a/b/c.ts');
+    expect(gitPathKey('a/./b/../b/c.ts')).toBe('a/b/c.ts');
+    expect(gitPathKey('')).toBe('');
+    expect(gitPathKey('src/计费/账单.mjs')).toBe('src/计费/账单.mjs');
+    // Pure function: no case folding, no filesystem access, stable on repeat calls.
+    expect(gitPathKey('Src/A.ts')).toBe('Src/A.ts');
+    expect(gitPathKey(gitPathKey('./a//b/'))).toBe('a/b');
+  });
+});
+
 describe('buildSubagentPack', () => {
   it('builds all 4 channels on a real temp Git repo in < 2000ms with exact totalBytes <= 2,200 B', async () => {
     const repo = makeTempDir('berry-prewarm-git-');
@@ -606,5 +626,53 @@ describe('compileSliceReuseCatalog import-distance ordering (M6)', () => {
     expect(engine.compileSliceReuseCatalog('run-1', targets)).toBe(engine.compileSliceReuseCatalog('run-1', targets));
     // Overlap on generic tokens only (src, ts) must not reorder: same catalog as the untargeted slice catalog.
     expect(engine.compileSliceReuseCatalog('run-1', ['src/other/thing.ts'])).toBe(engine.compileSliceReuseCatalog('run-1'));
+  });
+});
+
+describe('coChangeHints with tab/space paths (-z)', () => {
+  it('excludes a tab/space target from coChangeHints and still returns other paths (real temp git repo)', async () => {
+    const repo = makeTempDir('berry-prewarm-tab-');
+    const storeDir = makeTempDir('berry-prewarm-tab-db-');
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', '--local', 'core.quotepath', 'true']);
+    const target = 'src/with\ttab.ts';
+    const spaced = 'src/with space.ts';
+    writeFile(repo, target, 'export function tabTarget(): void {}\n');
+    writeFile(repo, spaced, 'export function spacedSibling(): void {}\n');
+    writeFile(repo, 'src/plain.ts', 'export const plain = 1;\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init tab paths']);
+    writeFile(repo, target, 'export function tabTarget(): void { /* v2 */ }\n');
+    writeFile(repo, spaced, 'export function spacedSibling(): void { /* v2 */ }\n');
+    writeFile(repo, 'src/plain.ts', 'export const plain = 2;\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'update tab paths']);
+
+    const store = openTempStore(storeDir);
+    const engine = new ContextPrewarmerEngine({ store, workspaceRoot: repo });
+    const pack = await engine.buildSubagentPack({
+      repoRoot: repo,
+      runId: 'run-tab',
+      unitId: 'unit-tab',
+      targetPaths: [target],
+    });
+    expect(pack.coChangeHints).not.toContain(target);
+    expect(pack.coChangeHints).toContain(spaced);
+    expect(pack.coChangeHints).toContain('src/plain.ts');
+    // Raw bytes survive -z: no quoted/octal-escaped forms and no fragments from line splitting.
+    for (const hint of pack.coChangeHints) {
+      expect(hint).not.toMatch(/^"|"$|\\[0-7]{3}/);
+      expect(hint.startsWith('src/')).toBe(true);
+    }
+
+    // The same target spelled with a leading "./" keys to the same path and is excluded too.
+    const dotted = await engine.buildSubagentPack({
+      repoRoot: repo,
+      runId: 'run-tab',
+      unitId: 'unit-tab',
+      targetPaths: [`./${target}`],
+    });
+    expect(dotted.coChangeHints).not.toContain(target);
+    expect(dotted.coChangeHints).toContain(spaced);
   });
 });

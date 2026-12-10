@@ -6,7 +6,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { HeavyWalkBudget } from './heavy-dir-walk.js';
-import { execHardenedGit } from './git-exec.js';
+import { execHardenedGit, gitPathKey } from './git-exec.js';
 
 export interface EscapingSymlinkScan {
   /** 仓内相对路径（posix），realpath 逃出仓库。 */
@@ -77,14 +77,17 @@ async function collectSymlinkCandidates(
   const out: CandidateLink[] = [];
   const deadline = Date.now() + budget.maxMs;
   const [tracked, untracked] = await Promise.all([
-    execHardenedGit(realRoot, ['ls-files', '-s', '-z'], { timeoutMs: 5000 }),
-    execHardenedGit(realRoot, ['ls-files', '-o', '--exclude-standard', '-z'], { timeoutMs: 5000 }),
+    execHardenedGit(realRoot, ['--literal-pathspecs', 'ls-files', '-s', '-z'], { timeoutMs: 5000 }),
+    execHardenedGit(realRoot, ['--literal-pathspecs', 'ls-files', '-o', '--exclude-standard', '-z'], { timeoutMs: 5000 }),
   ]);
   if (tracked.exitCode !== 0) incomplete(`git ls-files -s failed (exit ${tracked.exitCode})`);
   for (const rec of tracked.stdout.split('\0')) {
     if (!rec.startsWith(SYMLINK_MODE_PREFIX)) continue;
     const tab = rec.indexOf('\t');
-    if (tab > 0) out.push({ rel: toPosix(rec.slice(tab + 1)), abs: path.join(realRoot, rec.slice(tab + 1)) });
+    if (tab > 0) {
+      const rel = rec.slice(tab + 1);
+      out.push({ rel: gitPathKey(rel), abs: path.join(realRoot, rel) });
+    }
     if (out.length > budget.maxEntries) {
       incomplete(`tracked symlink listing exceeded ${budget.maxEntries} entries`);
       break;
@@ -105,7 +108,7 @@ async function collectSymlinkCandidates(
     }
     const abs = path.join(realRoot, rel);
     try {
-      if (fs.lstatSync(abs).isSymbolicLink()) out.push({ rel: toPosix(rel), abs });
+      if (fs.lstatSync(abs).isSymbolicLink()) out.push({ rel: gitPathKey(rel), abs });
     } catch {
       // 并发删除：忽略
     }
@@ -161,7 +164,7 @@ export async function listTrackedInodes(
 ): Promise<TrackedInodeScan> {
   const realRoot = safeRealpathBounded(repoRoot);
   if (realRoot === null) return { inodes: new Set(), incomplete: true };
-  const res = await execHardenedGit(realRoot, ['ls-files', '-z'], { timeoutMs: 5000 });
+  const res = await execHardenedGit(realRoot, ['--literal-pathspecs', 'ls-files', '-z'], { timeoutMs: 5000 });
   if (res.exitCode !== 0) return { inodes: new Set(), incomplete: true };
   const inodes = new Set<string>();
   let count = 0;
@@ -170,7 +173,7 @@ export async function listTrackedInodes(
     if (!rel) continue;
     count += 1;
     if (count > budget.maxEntries || Date.now() > deadline) return { inodes, incomplete: true };
-    if (exclude?.has(toPosix(rel))) continue;
+    if (exclude?.has(gitPathKey(rel))) continue;
     try {
       const st = fs.lstatSync(path.join(realRoot, rel));
       if (st.isFile() && st.ino) inodes.add(`${st.dev}:${st.ino}`);

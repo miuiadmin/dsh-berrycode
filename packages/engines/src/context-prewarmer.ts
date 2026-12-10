@@ -15,6 +15,7 @@ import {
   type PrewarmContextPack,
   type PrewarmInput,
 } from '@berrycode/core';
+import { gitPathKey } from './git-exec.js';
 import { execHardenedGit, realInside, realpathOf as realRootOf } from './git-workspace.js';
 import { computeImportDistances } from './import-graph.js';
 import type { SqliteStateStore } from './sqlite-store.js';
@@ -395,17 +396,19 @@ function collectNeighborExports(root: string, relTargets: readonly string[]): st
 
 async function collectCoChangeHints(root: string, relTargets: readonly string[]): Promise<string[]> {
   if (relTargets.length === 0) return [];
+  // `-z`：路径按字节原样输出（无引号转义、无 `core.quotePath` 折叠），含 tab/空格/换行的文件名不再被拆碎或转义；
+  // 目标路径与输出两侧统一走 gitPathKey 比较，`./x`、`x/`、`a\b`、重复斜杠的拼写差异不会漏排除目标自身。
   const log = await execHardenedGit(
     root,
-    ['--literal-pathspecs', 'log', '-n', '15', '--full-diff', '--name-only', '--pretty=format:', '--', ...relTargets],
+    ['--literal-pathspecs', 'log', '-z', '-n', '15', '--full-diff', '--name-only', '--pretty=format:', '--', ...relTargets],
     { timeoutMs: 3000 },
   );
   if (log.exitCode !== 0) return [];
-  const tSet = new Set(relTargets);
+  const tSet = new Set(relTargets.map(gitPathKey));
   const counts = new Map<string, number>();
-  for (const raw of log.stdout.split(/\r?\n/)) {
-    const p = normalizePosixPath(raw.trim());
-    if (p && !tSet.has(p)) counts.set(sanitizeUntrustedText(p), (counts.get(p) ?? 0) + 1);
+  for (const p of log.stdout.split('\0')) {
+    if (!p || tSet.has(gitPathKey(p))) continue;
+    counts.set(sanitizeUntrustedText(p), (counts.get(p) ?? 0) + 1);
   }
   return [...counts.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
