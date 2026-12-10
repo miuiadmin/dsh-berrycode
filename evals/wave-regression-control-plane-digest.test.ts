@@ -566,7 +566,13 @@ describe("commit-graph / multi-pack-index cache health and config security view"
       writeFiles(repo, { '.berrycode/arch-manifest.yaml': manifest });
       git(repo, ['add', '-A']);
       git(repo, ['commit', '-m', 'seed']);
-      git(repo, ['gc', '--quiet']);
+      // Test premise only: this case needs reachable objects packed (the assertion below plus the
+      // packed-HEAD grep fast-path), NOT the behavior of `gc` itself. `git gc` runs the geometric
+      // repack chain (git >= 2.48: repack --cruft / prune-packable), which deterministically fails
+      // with "unable to add cruft objects" inside a temp repo in a shallow checkout — an implementation
+      // detail unrelated to arch enforcement. A plain full repack produces the same single merged pack.
+      // (Real `gc` regression coverage stays in W86-02 above.)
+      git(repo, ['repack', '-q', '-a', '-d']);
       expect(existsSync(join(repo, '.git', 'objects', 'pack'))).toBe(true);
 
       // Plant a forbidden multi-line upward import svc-001 -> svc-002.

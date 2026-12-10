@@ -351,14 +351,29 @@ describe('BerryCode Self-Hosting Dogfood Suite (Real dsh-berrycode Monorepo)', (
           expect(pack.totalBytes).toBeLessThanOrEqual(2_200);
           expect(Buffer.byteLength(JSON.stringify(pack), 'utf8')).toBeLessThanOrEqual(2_200);
 
-          // Real git log co-change hints for packages/dsh-host/src/tools.ts
+          // Real git log co-change hints for packages/dsh-host/src/tools.ts. Hints are derived
+          // purely from the history AVAILABLE in this clone, so assert consistency with `git log`
+          // (ranked by count, top 6) instead of assuming a deep history or a narrow seed commit.
           expect(pack.coChangeHints.length).toBeGreaterThan(0);
-          expect(pack.coChangeHints).not.toContain('packages/dsh-host/src/tools.ts');
-          // Co-change hints need enough history to observe a sibling change; a
-          // shallow checkout legitimately yields other hints or none at all.
-          if (existsSync(join(REPO_ROOT, '.agents')) && Number(gitSync(tmpClone, ['rev-list', '--count', 'HEAD']).trim()) >= 5) {
-            expect(pack.coChangeHints.some((p) => p.startsWith('packages/dsh-host/'))).toBe(true);
+          const targetRelPath = 'packages/dsh-host/src/tools.ts';
+          expect(pack.coChangeHints).not.toContain(targetRelPath);
+          // Rebuild the same ranking collectCoChangeHints() uses: count-desc, ties by path.
+          const coChangeLog = gitSync(tmpClone, [
+            '--literal-pathspecs', 'log', '-n', '15', '--full-diff', '--name-only', '--pretty=format:', '--', targetRelPath,
+          ]);
+          const coChangeCounts = new Map<string, number>();
+          for (const raw of coChangeLog.split(/\r?\n/)) {
+            const p = raw.trim();
+            if (p && p !== targetRelPath) coChangeCounts.set(p, (coChangeCounts.get(p) ?? 0) + 1);
           }
+          const expectedHints = [...coChangeCounts.entries()]
+            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+            .slice(0, 6)
+            .map(([p]) => p);
+          // Hints must match what this clone's real history says (may legitimately be trimmed under
+          // the byte budget, never invented).
+          expect(expectedHints.length).toBeGreaterThan(0);
+          expect(pack.coChangeHints).toEqual(expectedHints.slice(0, pack.coChangeHints.length));
 
           // Real Curia active pointers include docs/ standards and exclude superseded / Archived docs
           expect(pack.curiaActivePointers.some((p) => p.startsWith('docs/ARCHITECTURE.md'))).toBe(true);
