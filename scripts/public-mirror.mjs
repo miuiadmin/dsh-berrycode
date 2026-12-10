@@ -16,6 +16,11 @@
  * one being enforced, which is the same blindness in a different shape.
  *
  * Entries are repo-relative and removed before the public commit is built.
+ *
+ * 注意边界的两层含义：本列表只列「路径」类剥离项。发布脚本自身（scripts/publish-public.mjs、
+ * scripts/release.mjs、scripts/release-markets.mjs）不在本列表里，而是由 publish-public.mjs 在复制公开树后
+ * 显式删除——所以它们同样不进入公开镜像。公开树里任何依赖这些发布脚本的断言都必须走私有树判定
+ * （private-tree gate）并在公开镜像里跳过，不能假设它们存在。
  */
 export const PUBLIC_STRIP_PATHS = Object.freeze([
   '.agents',

@@ -2,9 +2,9 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { harnessBudget } from '../examples/perf-budget.mjs';
 import { PUBLIC_STRIP_PATHS } from '../scripts/public-mirror.mjs';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, test } from 'vitest';
 
@@ -25,6 +25,62 @@ const RELEASE_SCRIPT_PATH = join(REPO_ROOT, 'scripts', 'release.mjs');
 const PUBLISH_SCRIPT_PATH = join(REPO_ROOT, 'scripts', 'publish-public.mjs');
 
 /** INFO-block head of release.mjs (imports + helpers, no pipeline side effects); '' where the script is absent. */
+interface ReleaseLogModule {
+  readonly RELEASE_LOG_DIR: string;
+  readonly writeFailureLog: (input: Record<string, unknown>) => string;
+  readonly redactLogText: (text: unknown) => string;
+  readonly rotateLogDir: (dir: string, options?: { max?: number; exclude?: string }) => { pruned: number; failed: number };
+  readonly LOG_DIR_MAX_ENTRIES: number;
+  readonly spawnLogged: (cmd: string, argv: string[], options?: { label?: string }) => { status: number | null; stdout: string; error: Error | null };
+  readonly runStep: (cmd: string, argv: string[], options?: Record<string, unknown>) => string;
+}
+
+/**
+ * Load scripts/release.mjs's INFO block (helpers only) as a real, importable module so the failure-log writer,
+ * redactor and rotator can be driven in-process instead of guessed from source text. The probe script gets the
+ * exact argv a real run has (`node scripts/release.mjs <version>`), because the INFO block parses the version from
+ * process.argv; ROOT points at `root` (the harness temp repo, not the real checkout). BERRY_RELEASE_LOG_DIR and HOME
+ * must already point into a temp root: LOG_DIR is fixed at module load, and the redactor reads homedir() per call.
+ */
+async function loadReleaseLogModule(root: string): Promise<ReleaseLogModule> {
+  const src = readFileSync(RELEASE_SCRIPT_PATH, 'utf8');
+  // The probe is the real file with the pipeline cut off: everything up to "1. 前置检查" is pure declarations plus
+  // the INFO block's own doc comments (they describe code, they are not code), so the constants (ROOT, LOG_DIR,
+  // CONTRACT_TEST) the helpers reference at call time all stay defined. Anchor the comment id, not the prose: the
+  // doc comment quotes it too.
+  const preludeStart = src.lastIndexOf('/**', src.indexOf(" * 一键发版（仅私密仓使用"));
+  const pipeline = src.indexOf('\n// 1. 前置检查\nstep(`preparing ${tag}`);\n');
+  expect(preludeStart, 'release.mjs must keep its version-pinned header inside the INFO block').toBeGreaterThan(-1);
+  expect(pipeline, 'release.mjs must keep the pipeline behind its INFO block').toBeGreaterThanOrEqual(0);
+  const prelude = `${src.slice(0, pipeline)}\n`;
+  mkdirSync(join(root, 'scripts'), { recursive: true });
+  const modPath = join(root, 'scripts', 'release.mjs');
+  writeFileSync(modPath, `${prelude}\nexport { writeFailureLog, redactLogText, rotateLogDir, LOG_DIR_MAX_ENTRIES, LOG_DIR as RELEASE_LOG_DIR, spawnLogged, run as runStep };\n`);
+  process.argv.push('9.9.9');
+  return (await import(/* @vite-ignore */ modPath)) as ReleaseLogModule;
+}
+
+/** One seed failure log in the harness log root (`stamp-<step>.log`), back-dated with an explicit mtime. */
+function seedLog(logDir: string, step: string, mtimeMs: number): string {
+  mkdirSync(logDir, { recursive: true });
+  const file = join(logDir, `20260101-000000000Z-${step}.log`);
+  writeFileSync(file, `seed ${step}\n`);
+  utimesSync(file, mtimeMs / 1000, mtimeMs / 1000);
+  return file;
+}
+
+/** Sorted entry names of a directory (empty when it does not exist). */
+function namesIn(dir: string): string[] {
+  return existsSync(dir) ? readdirSync(dir).sort() : [];
+}
+
+/** A synthetic writeFailureLog() call, the same shape spawnLogged hands the writer after a red child. */
+function writeSyntheticLog(mod: ReleaseLogModule, root: string, label: string, stdout: string, stderr = ''): string {
+  return mod.writeFailureLog({
+    cmd: 'node', argv: ['-e', 'selftest'], label, root, cwd: root, startedAt: new Date(), endedAt: new Date(),
+    command: 'node -e selftest', code: 3, signal: null, stdout, stderr,
+  });
+}
 function releaseProbeTemplate(): string {
   if (!existsSync(RELEASE_SCRIPT_PATH)) return '';
   const src = readFileSync(RELEASE_SCRIPT_PATH, 'utf8');
@@ -1229,4 +1285,165 @@ describe('release workflow security & checksum pack contract', () => {
     expect(writer, 'the log path is <stamp>-<step>.log under the log root').toContain('join(LOG_DIR, `${base}.log`)');
     expect(releaseSrc).toMatch(/const LOG_DIR = process\.env\.BERRY_RELEASE_LOG_DIR\?\.trim\(\) \|\| join\(homedir\(\), '\.dsh', 'berrycode-release-logs'\);/);
   });
+
+  // 审计 9 项的中风险日志加固：6a/7/8/9 各带一条反向断言（删掉实现必须变红）。
+  itWithPrivateTree('6a. release.mjs failure log (1): >50 entries are pruned to the newest 50 by mtime, and the log dir is created quietly', async () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    const src = readFileSync(RELEASE_SCRIPT_PATH, 'utf8');
+    const writer = src.slice(src.indexOf('function writeFailureLog('), src.indexOf('/** Failure message'));
+    expect(writer, 'the writer must prune the log directory before writing').toContain('rotateLogDir(LOG_DIR, { exclude: basename(file) })');
+    expect(src, 'the cap is 50').toMatch(/const LOG_DIR_MAX_ENTRIES = 50;/);
+
+    const root = mkdtempSync(join(tmpdir(), 'berry-log-rotate-'));
+    const home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    // Four levels deep and absent: the first write must create it quietly (no throw, no placeholder file).
+    const logDir = join(root, 'deep', 'nested', 'logs', 'berry');
+    const savedLog = process.env.BERRY_RELEASE_LOG_DIR;
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    process.env.BERRY_RELEASE_LOG_DIR = logDir;
+    process.env.HOME = home;
+    try {
+      const mod = await loadReleaseLogModule(root);
+      expect(mod.RELEASE_LOG_DIR, 'the temp log root must win over the real ~/.dsh').toBe(logDir);
+      expect(mod.LOG_DIR_MAX_ENTRIES, 'the rotation cap is 50').toBe(50);
+      expect(existsSync(logDir), 'loading the module must not create the log directory').toBe(false);
+
+      expect(mod.rotateLogDir(logDir), 'rotating an absent directory creates it quietly').toEqual({ pruned: 0, failed: 0 });
+      expect(existsSync(logDir), 'the directory exists after a quiet rotation').toBe(true);
+      rmSync(logDir, { recursive: true, force: true });
+
+      const base = Date.now() - 3_600_000;
+      for (let i = 0; i < 55; i += 1) seedLog(logDir, `old-${String(i).padStart(2, '0')}`, base + i * 1000);
+      const before = readdirSync(logDir).sort();
+      expect(before).toHaveLength(55);
+      const written = writeSyntheticLog(mod, root, 'after-rotation', 'rotation probe output');
+      expect(written).toBeTruthy();
+      const after = readdirSync(logDir).sort();
+      expect(after, 'a write must leave at most 50 entries').toHaveLength(50);
+      expect(after).toContain(basename(written));
+      expect(readFileSync(written, 'utf8')).toContain('rotation probe output');
+      // mtime order, not name order: six entries must go (55 on disk + 1 incoming − 50 kept) and they are old-00..05.
+      // The incoming file also claims a slot, so the oldest five alone are not enough.
+      for (const gone of before.slice(0, 6)) expect(after, `the oldest entry ${gone} must be pruned`).not.toContain(gone);
+      for (const kept of before.slice(6)) expect(after, `the newer entry ${kept} must survive`).toContain(kept);
+
+      // The exclude slot: with 50 logs already on disk, the incoming log takes the oldest slot; never exceeds the cap.
+      const exact = join(root, 'exact');
+      for (let i = 0; i < 50; i += 1) seedLog(exact, `e-${String(i).padStart(2, '0')}`, base + i * 1000);
+      expect(namesIn(exact)).toHaveLength(50);
+      expect(mod.rotateLogDir(exact, { exclude: 'incoming.log' }), 'the incoming file reserves one slot').toEqual({ pruned: 1, failed: 0 });
+      expect(namesIn(exact), 'the reserved slot is the oldest log').not.toContain('20260101-000000000Z-e-00.log');
+      expect(namesIn(exact)).toHaveLength(49);
+      expect(mod.rotateLogDir(exact, { exclude: 'incoming.log' }), 'the directory is already inside the cap').toEqual({ pruned: 0, failed: 0 });
+    } finally {
+      if (savedLog === undefined) delete process.env.BERRY_RELEASE_LOG_DIR; else process.env.BERRY_RELEASE_LOG_DIR = savedLog;
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(30000)));
+
+  itWithPrivateTree('7. release.mjs failure log (2): spawnLogged puts no timeout on long silent children (`gh run watch` is never killed)', async () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    const src = readFileSync(RELEASE_SCRIPT_PATH, 'utf8');
+    const runner = src.slice(src.indexOf('function spawnLogged('), src.indexOf('const run = ('));
+    expect(runner, 'spawnLogged must keep spawning through the logged runner').toContain('spawnSync(cmd, argv, {');
+    expect(runner, 'spawnLogged must not pass any timeout: a silent CI watch would be SIGTERMed mid-release').not.toMatch(/\btimeout\s*:/);
+    expect(src, 'the no-timeout decision must be documented at the call site').toMatch(/没有 timeout，而且\*\*不要加\*\*/);
+    expect(src, 'the only timeout left belongs to the local HEAD probe')
+      .toMatch(/spawnSync\('git', \['rev-parse', 'HEAD'\][\s\S]{0,120}timeout: 10_000/);
+
+    const root = mkdtempSync(join(tmpdir(), 'berry-log-timeout-'));
+    const savedLog = process.env.BERRY_RELEASE_LOG_DIR;
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    process.env.BERRY_RELEASE_LOG_DIR = join(root, 'logs');
+    process.env.HOME = join(root, 'home');
+    mkdirSync(process.env.HOME, { recursive: true });
+    try {
+      const mod = await loadReleaseLogModule(root);
+      // A child that stays silent for 3s and then exits 0 stands in for `gh run watch`: a timeout would kill it.
+      const quiet = mod.spawnLogged('node', ['-e', 'setTimeout(() => process.stdout.write("watched"), 3000)'], { label: 'gh run watch' });
+      // spawnLogged returns `error: null` for a green child (the field exists, it is just not an Error).
+      expect(quiet.error ?? undefined, 'a silent long-running child must not fail').toBeUndefined();
+      expect(quiet.status, 'the watch must run to completion').toBe(0);
+      expect(quiet.stdout).toBe('watched');
+      expect(existsSync(join(root, 'logs')), 'a successful watch leaves no failure log').toBe(false);
+    } finally {
+      if (savedLog === undefined) delete process.env.BERRY_RELEASE_LOG_DIR; else process.env.BERRY_RELEASE_LOG_DIR = savedLog;
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(30000)));
+
+  itWithPrivateTree('8. release.mjs failure log (3): the written log replaces the home prefix with ~ and masks Authorization/Bearer/token values', async () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    const root = mkdtempSync(join(tmpdir(), 'berry-log-redact-'));
+    const home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    const logDir = join(root, 'logs');
+    const savedLog = process.env.BERRY_RELEASE_LOG_DIR;
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    process.env.BERRY_RELEASE_LOG_DIR = logDir;
+    process.env.HOME = home;
+    try {
+      const mod = await loadReleaseLogModule(root);
+      const token = `ghp_${'Q'.repeat(30)}`;
+      const stdout = [
+        `trace ${home}/Documents/code/secret-project/main.ts:12`,
+        'curl -H "Authorization: Bearer BEA-RER-VALUE-123" https://api.example.invalid/runs',
+        'x-access-token: SECRET-XACCESS-999',
+        'NPM_TOKEN=NPM-SECRET-777',
+        'remote https://bob:PASS-WORD-42@github.com/miuiadmin/dsh-berrycode',
+        token,
+      ].join('\n');
+      const stderr = `stderr at ${home}/x/err.log\nAuthorization: token STDERR-TOK-1`;
+      const written = writeSyntheticLog(mod, root, 'redacted-step', stdout, stderr);
+      expect(written).toBeTruthy();
+      const text = readFileSync(written, 'utf8');
+      for (const secret of [home, 'BEA-RER-VALUE-123', 'SECRET-XACCESS-999', 'NPM-SECRET-777', 'PASS-WORD-42', token, 'STDERR-TOK-1']) {
+        expect(text, `the log must not contain ${secret}`).not.toContain(secret);
+      }
+      expect(text).toContain('trace ~/Documents/code/secret-project/main.ts:12');
+      // Readability is part of the contract: the command, the exit code and the step name survive.
+      expect(text).toMatch(/^command   : node -e selftest$/m);
+      expect(text).toMatch(/^exit code : 3$/m);
+      expect(text).toContain('# berrycode release failure log — step "redacted-step"');
+      expect(text).toContain('Bearer ***');
+      // The redactor itself: the same rules, callable without touching disk; the token VALUE is masked, the word stays.
+      expect(mod.redactLogText(`${home}/a ${home}/b`)).toBe('~/a ~/b');
+      expect(mod.redactLogText('Authorization: Bearer abc')).toContain('Bearer ***');
+      expect(mod.redactLogText('token=abc123')).toContain('token=***');
+    } finally {
+      if (savedLog === undefined) delete process.env.BERRY_RELEASE_LOG_DIR; else process.env.BERRY_RELEASE_LOG_DIR = savedLog;
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(30000)));
+
+  itWithPrivateTree('9. publish-public.mjs (4): the stripped release scripts are explained where they are defined, and public-tree assertions go through the private-tree gate', () => {
+    expect(HAS_PRIVATE_TREE, 'publish-public.mjs is private-only; run this in the private tree').toBe(true);
+    const publisher = readFileSync(PUBLISH_SCRIPT_PATH, 'utf8');
+    const boundary = readFileSync(join(REPO_ROOT, 'scripts', 'public-mirror.mjs'), 'utf8');
+    // [\s\S] instead of [^\n]: this engine's [^\n] does not reliably cross a line break in a multi-line block.
+    const explain = /发布脚本自身[\s\S]*?不进入公开镜像[\s\S]*?私有树判定/;
+    // One sentence at the script head, one at the boundary definition: the two places a reader lands first.
+    const headerEnd = publisher.indexOf(' * Usage:');
+    expect(headerEnd, 'the publisher must keep its top header block').toBeGreaterThan(0);
+    expect(publisher.slice(0, headerEnd), 'the publisher header must explain why stripping the script is not a contradiction').toMatch(explain);
+    expect(publisher, 'step 7 is what actually removes the scripts').toMatch(/for \(const helper of \['publish-public\.mjs', 'release\.mjs', 'release-markets\.mjs'\]\)/);
+    // The clarification sits in the doc comment right above the definition, so it is asserted over the whole module.
+    expect(boundary, 'the PUBLISHED boundary must carry the same clarification').toMatch(explain);
+    expect(PUBLIC_STRIP_PATHS, 'the release scripts are removed by step 7, not listed as strip paths').not.toContain('scripts/release.mjs');
+    // The guard itself obeys it: every case that leans on the release helpers rides the private-tree gate.
+    const testSrc = readFileSync(fileURLToPath(import.meta.url), 'utf8');
+    expect(testSrc, 'public-tree cases must not assert on release.mjs with a bare it()').not.toMatch(/^\s*it\('.*release\.mjs/m);
+    expect(testSrc, 'private-tree cases register as todo in the public mirror').toContain('HAS_PRIVATE_TREE ? it : test.todo');
+  });
+
 });
