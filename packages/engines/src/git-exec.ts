@@ -422,6 +422,10 @@ export const toPosixPath = (p: string): string => p.replace(/\\/g, '/').replace(
  * 共享的「仓内相对路径比较键」：反斜杠归一为 `/`、折叠 `.`/`..` 与重复斜杠、循环剥掉开头 `./`、去掉尾部多余 `/`。
  * 纯函数、不改路径大小写语义；git 输出（ls-files / status / log -z）与调用方目标路径两侧都过一遍，
  * 避免 `./x`、`x/`、`a\b`、`a//b` 这类拼写差异导致漏比较。已有等价转换请复用本函数，不要另写一份。
+ *
+ * **只可用于比较键，不可用于构造文件系统路径**：它按 POSIX `/` 归一（Windows 的 `\` 分隔符被换掉）、折叠 `..`、
+ * 抹掉尾部 `/`，且大小写不动；拿去 `join`/`resolve`/`readFile` 会得到与仓内实际文件不同的路径（Windows 上尤其错）。
+ * 要落到磁盘请用原始相对路径经 `path.join`／`resolveSafePath` 等真实路径函数处理。
  */
 export function gitPathKey(p: string): string {
   let key = normalizePosixPath(p.replace(/\\/g, '/'));

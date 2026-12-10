@@ -57,6 +57,8 @@ type HeadSpecials = { readonly syms: readonly string[]; readonly subs: readonly 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const TS_RE = /\.[cm]?tsx?$/i;
+/** 「被跳过但可选」的源文件后缀：HEAD 里指向目录、却带这些后缀的符号链接会让摘要失效（见 `validateSpecialSymlinks`）。 */
+const TSC_SPECIAL_SOURCE_RE = /\.[cm]?[jt]sx?$/i;
 const JS_TS_RE = /\.[cm]?[jt]sx?$/i;
 const PY_RE = /\.pyi?$/i;
 const RS_RE = /\.rs$/i;
@@ -80,7 +82,8 @@ const TSC_DIAG_RE = /^(.+?)\((\d+),\d+\):\s*(error|warning)\s+(TS\d+:\s*.+)$/;
 const COLON_DIAG_RE = /^([^:\s][^:]*?):(\d+)(?::\d+)?(?::|\s+-)\s+(.+)$/;
 const WARN_MSG_RE = /^(?:warning|warn)\b|\[Warning\//i;
 const TSC_CLEAN_CACHE = new Map<string, string>();
-const TSC_HEAD_SPECIAL_CACHE = new Map<string, HeadSpecials>();
+/** HEAD 里的符号链接 / 子模块路径（已是 `gitPathKey` 比较键）。 */
+const TSC_HEAD_SPECIALS = new Map<string, HeadSpecials>();
 const TSC_CFG_RE = /\.jsonc?$|(?:^|\/)(?:pnpm-lock\.yaml|yarn\.lock|bun\.lock)$/i;
 const DTS_RE = /\.d\.[cm]?ts$/i;
 const SKIP_SCAN = new Set(['node_modules', '.git', 'dist', 'lib', 'build', 'target']);
@@ -257,6 +260,29 @@ const TS_VFS_BUILD_SCRIPT = [
 
 export const sanitizeEnv = sanitizeChildEnv;
 
+/**
+ * 仅供测试的内部钩子（不属于公开契约）：暴露 tsc 摘要与其子步骤（head-specials、status 记录、子模块摘要），
+ * 用于断言子模块 / 符号链接一律按 `gitPathKey` 归一键参与比较。正常调用只走 `runNativeAnalyzers`，这里不改语义。
+ */
+export const __testing = {
+  tscRepoDigest,
+  computeSubmoduleDigests,
+  digestPorcelainV2ForTsc,
+  /** 当前实现的 head-specials 缓存（只读查看，供断言「命中缓存时不再 ls-tree」）。 */
+  headSpecialsCache: TSC_HEAD_SPECIALS,
+  /** 缓存键：`realpath(commonDir)\0headOid`（与 `loadHeadSpecials` / `tscRepoDigest` 内部一致）。 */
+  headSpecialsKey: (repoRoot: string): string | null => {
+    const hi = inspectGitHead(realNative(repoRoot));
+    return hi.ok && hi.headOid ? `${realNative(hi.commonDir)}\0${hi.headOid}` : null;
+  },
+  gitPathKey,
+  /** 走一次 `loadHeadSpecials`（命中缓存则直接返回），用来断言 head-specials 的键确实过了 `gitPathKey`。 */
+  loadHeadSpecials: async (repoRoot: string): Promise<HeadSpecials | null> => {
+    const hi = inspectGitHead(realNative(repoRoot));
+    return hi.ok && hi.headOid ? loadHeadSpecials(realNative(repoRoot), hi.commonDir, hi.headOid) : null;
+  },
+} as const;
+
 function filterSafePaths(repoRoot: string, paths: readonly string[]): { readonly rel: string; readonly abs: string }[] {
   const realRoot = resolveSafePath(repoRoot, '.').resolvedPath;
   const out: { rel: string; abs: string }[] = [];
@@ -293,7 +319,7 @@ function toRelPath(repoRoot: string, raw: string): string {
 
 async function loadHeadSpecials(realRoot: string, commonDir: string, headOid: string): Promise<HeadSpecials | null> {
   const key = `${realNative(commonDir)}\0${headOid}`;
-  const hit = TSC_HEAD_SPECIAL_CACHE.get(key);
+  const hit = TSC_HEAD_SPECIALS.get(key);
   if (hit) return hit;
   const ls = await execHardenedGit(realRoot, ['--literal-pathspecs', 'ls-tree', '-r', '-z', 'HEAD']);
   if (ls.exitCode !== 0) return null;
@@ -305,7 +331,7 @@ async function loadHeadSpecials(realRoot: string, commonDir: string, headOid: st
     if (rec.startsWith('120000 ')) syms.push(gitPathKey(rec.slice(t + 1)));
     else if (rec.startsWith('160000 ')) subs.push(gitPathKey(rec.slice(t + 1)));
   }
-  return boundedSet(TSC_HEAD_SPECIAL_CACHE, key, { syms, subs }, 64);
+  return boundedSet(TSC_HEAD_SPECIALS, key, { syms, subs }, 64);
 }
 
 const matchTscPath = (rel: string, inDist: boolean): boolean =>
@@ -423,6 +449,15 @@ function validateSpecialSymlinks(realRoot: string, syms: readonly string[]): boo
   for (const rel of syms) {
     const abs = join(realRoot, rel);
     if (matchTscPath(rel, /(?:^|\/)dist\//.test(rel))) return false;
+    // 带 JS/TS 后缀的符号链接若指向目录，说明「本该被摘要的源文件」实际是个目录：一律失效，不按跳过处理。
+    if (TSC_SPECIAL_SOURCE_RE.test(rel)) {
+      try {
+        if (statSync(abs).isDirectory()) return false;
+      } catch {
+        return false;
+      }
+      continue;
+    }
     try {
       if (statSync(abs).isDirectory()) return false;
     } catch {
@@ -452,7 +487,7 @@ async function tscRepoDigest(realRoot: string, depth = 0): Promise<string | null
   const seenDirs = new Set<string>();
   const hi = inspectGitHead(realRoot);
   if (hi.ok && hi.headOid) {
-    const cachedSp = TSC_HEAD_SPECIAL_CACHE.get(`${realNative(hi.commonDir)}\0${hi.headOid}`);
+    const cachedSp = TSC_HEAD_SPECIALS.get(`${realNative(hi.commonDir)}\0${hi.headOid}`);
     const stP = execHardenedGit(realRoot, [
       '--no-optional-locks',
       'status',
@@ -463,7 +498,7 @@ async function tscRepoDigest(realRoot: string, depth = 0): Promise<string | null
       '--ignore-submodules=none',
     ]);
     const spP = cachedSp ? Promise.resolve(cachedSp) : loadHeadSpecials(realRoot, hi.commonDir, hi.headOid);
-    const subP = cachedSp ? computeSubmoduleDigests(realRoot, cachedSp.subs, depth) : null;
+    const subP = cachedSp && depth === 0 ? computeSubmoduleDigests(realRoot, cachedSp.subs, depth) : null;
     const [st, special] = await Promise.all([stP, spP]);
     if (st.exitCode === 0 && special) {
       if (!validateSpecialSymlinks(realRoot, special.syms)) return null;

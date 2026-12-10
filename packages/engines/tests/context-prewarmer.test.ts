@@ -336,6 +336,23 @@ describe('gitPathKey', () => {
     expect(gitPathKey('Src/A.ts')).toBe('Src/A.ts');
     expect(gitPathKey(gitPathKey('./a//b/'))).toBe('a/b');
   });
+
+  // 边界：键只做拼写归一（比较用），不是路径解析——`..` 只在可折叠时折叠，根 / 空串保持原样。
+  it('keeps comparison-key invariants at the edges (a/../b, empty, "/", "..")', () => {
+    expect(gitPathKey('a/../b')).toBe('b');
+    expect(gitPathKey('./a/../b')).toBe('b');
+    expect(gitPathKey('')).toBe('');
+    expect(gitPathKey('./')).toBe('');
+    expect(gitPathKey('/')).toBe('/');
+    expect(gitPathKey('..')).toBe('..');
+    // 不可折叠：开头 / 连续 `..` 原样保留（不是 resolve，也不会把 `..` 抹掉）。
+    expect(gitPathKey('../a')).toBe('../a');
+    expect(gitPathKey('a/../../b')).toBe('../b');
+    // 绝对路径保留前导 `/`：键只用于比较，不是仓内相对路径。
+    expect(gitPathKey('/a/../b')).toBe('/b');
+    // 幂等：再取一次键不变。
+    for (const p of ['a/../b', '', '/', '..', '../a']) expect(gitPathKey(gitPathKey(p))).toBe(gitPathKey(p));
+  });
 });
 
 describe('buildSubagentPack', () => {

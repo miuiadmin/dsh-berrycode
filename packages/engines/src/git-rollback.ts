@@ -594,8 +594,9 @@ export async function applyGuardedGitUndo(realRoot: string, rec: PendingGitUndoR
     };
   }
   // 树里仍含记录的越权改动：每个 offender 仍须是 capturedHead → head 之间的差异路径。
+  // `changed` 已是 gitPathKey 键，offender 一侧也过同一键再比较（`./x`、`x/`、`a\b` 这类拼写不能被当成「改动已消失」）。
   const changed = await committedDiffPaths(realRoot, rec.capturedHead, rec.head);
-  if (!changed || !rec.offenders.every((p) => changed.includes(p))) {
+  if (!changed || !rec.offenders.every((p) => changed.includes(gitPathKey(p)))) {
     return { ok: false, reason: `refused: the commit no longer contains the recorded offending changes (${rec.offenders.join(', ')})` };
   }
   const soft = await execHardenedGit(realRoot, ['reset', '--soft', rec.capturedHead, '--']);
