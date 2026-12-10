@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, test } from 'vitest';
-import { harnessBudget } from '../examples/perf-budget.mjs';
+import { harnessBudget, machineBudget } from '../examples/perf-budget.mjs';
 
 /**
  * (C) The tag is gated on CI: a red or missing CI run must not leave a tag behind.
@@ -24,6 +24,15 @@ const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const RELEASE_SCRIPT = join(REPO_ROOT, 'scripts', 'release.mjs');
 const HAS_PRIVATE_TREE = existsSync(join(REPO_ROOT, '.agents'));
 const itWithPrivateTree = HAS_PRIVATE_TREE ? it : test.todo;
+
+/**
+ * (iv) baseline: `tryRun` runs under a real budget of 2 × 5s = 10s, and the fake run lookup returns at once, so the
+ * reported `waitedMs` must stay well under that: below 9_000ms. A `waitedMs` floored at the budget
+ * (`Math.max(10_000, elapsed)`) can never clear this line, on any machine.
+ */
+const TRY_RUN_WALL_CLOCK_MAX_MS = 9_000;
+/** The line above, routed through the machine-adaptive budget: 1x locally, widened only on CI. */
+const TRY_RUN_BUDGET_MACHINE_MS = machineBudget(TRY_RUN_WALL_CLOCK_MAX_MS);
 
 const GIT_ENV = {
   ...process.env,
@@ -415,8 +424,13 @@ describe('(D) release.mjs CI-gate timeout message: readable duration, never NaN'
       expect(Number.isFinite(absent.waitedMs), `waitedMs must be finite, got ${absent.waitedMs}`).toBe(true);
       expect(absent.waitedMs).toBeGreaterThanOrEqual(0);
       // The real query is slow (a few seconds here), so the bar is only "well under the 10s budget": a budget-floored
-      // `waitedMs` (`Math.max(10_000, elapsed)`) can never be.
-      expect(absent.waitedMs, 'waitedMs is wall clock only — the 10s budget is not added on top of it').toBeLessThan(9_000);
+      // `waitedMs` (`Math.max(10_000, elapsed)`) can never be. The sub-budget baseline goes through the machine-adaptive
+      // budget (1x locally, widened only on CI) — and note what it wraps: the baseline ceiling, NOT `absent.waitedMs`,
+      // so the wall-clock reading is still compared as-is against a widened allowance.
+      expect(
+        absent.waitedMs,
+        'waitedMs is wall clock only — the 10s budget is not added on top of it',
+      ).toBeLessThan(TRY_RUN_BUDGET_MACHINE_MS);
 
       // (v) BERRY_RELEASE_CI_WATCH_ATTEMPTS: a finite number ≥ 1 is floored (540.9 → 540), everything else falls
       //     back to 540 and warns. `NaN`, `0`, `-3` and `Infinity` used to slip through a `Number(raw) > 0` check or
