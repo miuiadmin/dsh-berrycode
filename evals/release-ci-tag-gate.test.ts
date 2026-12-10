@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, test } from 'vitest';
+import { harnessBudget } from '../examples/perf-budget.mjs';
 
 /**
  * (C) The tag is gated on CI: a red or missing CI run must not leave a tag behind.
@@ -321,6 +322,17 @@ describe('(D) release.mjs CI-gate timeout message: readable duration, never NaN'
   };
 
   /**
+   * Every top-level declaration of scripts/release.mjs whose name passes `want`, in source order, spliced by
+   * `declaration` — names that are one-line arrow helpers (`watchBudgetMs`) and names that are `async function`s
+   * (`tryRun`). A fixed list would silently break the moment a helper moves out of `tryRun`, which is how a
+   * regression test can start asserting against a probe that no longer compiles.
+   */
+  const topLevelDeclarations = (src: string, want: (name: string) => boolean): string[] => {
+    const heads = [...src.matchAll(/^(?:export )?(?:async function|function|const) ([A-Za-z_$][\w$]*)/gm)];
+    return heads.map((m) => m[1]).filter(want).map((name) => declaration(src, name));
+  };
+
+  /**
    * Probe that loads `tryRun` / `awaitRun` / `tagRelease` plus the wait-budget helpers from the shipped script, with
    * `findRun` / `run` / `gh` replaced by fakes: every SHA has "no run", so a real wait would only poll 90 × 5s for
    * nothing and the case would never depend on `gh` being installed. argv: `[probe, version, sha, mode, attempts, pollMs]` — `version` first, because the
@@ -341,9 +353,7 @@ describe('(D) release.mjs CI-gate timeout message: readable duration, never NaN'
       'const publishTag = () => { throw new Error("publish must not be reached on a timeout"); };',
       declaration(src, 'pollBudgetMs'),
       declaration(src, 'formatDuration'),
-      declaration(src, 'tryRun'),
-      declaration(src, 'awaitRun'),
-      declaration(src, 'tagRelease'),
+      ...topLevelDeclarations(src, (name) => ['discovery', 'tryRun', 'awaitRun', 'tagRelease'].includes(name)),
       'const failedRunText = (w, f, s, l) => `${l}: ${w} run ${f.id}`;',
       'const mode = process.argv[3]; const sha = process.argv[4];',
       'const opts = { attempts: Number(process.argv[5]), pollMs: Number(process.argv[6]) };',
@@ -428,4 +438,228 @@ describe('(D) release.mjs CI-gate timeout message: readable duration, never NaN'
       rmSync(root, { recursive: true, force: true });
     }
   }, 60_000);
+});
+
+/**
+ * (E) A watched run that finished green must END the gate as `passed`, not as "no run appeared".
+ *
+ * Field failure: `gh run watch <id> --exit-status` exited 0, the log printed `CI gate: passed (run <id>)`, and the
+ * very same `awaitRun` call then threw `no ci.yml run appeared for <sha> within 7.5min` (thrown from `awaitRun`,
+ * called by `tagRelease`) — the release aborted with a green CI. Root cause: `tryRun` counted the "no run yet" polls
+ * and the watch iterations in one `for (i < attempts)` counter, so a run that appeared after the budget was spent
+ * was watched (green) by a loop that had no iteration left, and the green result was dropped.
+ *
+ * These cases drive the shipped `tryRun` / `awaitRun` / `tagRelease` (real `findRun`, real `run`, real `publishTag`
+ * guards) against a fake `gh` on PATH, so "absent first, then queued, watch green, completed/success" and the empty
+ * run list are replayed as an operator would hit them.
+ */
+describe('(E) release.mjs CI gate: a watched green run is passed, never "no run appeared"', () => {
+  /**
+   * Fake `gh`: `run list` replays `plan[number of prior run list calls]` (the last entry repeats), `run watch` writes
+   * the watched run id and exits 0. Every call is appended to `calls.log` (the "published exactly once" evidence) and
+   * `grep -c` counts the prior `run list` calls, so no shared state can drift. Anything else exits 9.
+   */
+  const FAKE_GH = String.raw`const fs = require('node:fs');
+const path = require('node:path');
+const { execSync } = require('node:child_process');
+const argv = process.argv.slice(2);
+const dir = path.dirname(__filename);
+const log = path.join(dir, 'calls.log');
+fs.appendFileSync(log, 'gh ' + argv.join(' ') + '\n');
+const prior = Number(execSync('grep -c "gh run list" ' + JSON.stringify(log) + ' || true', { encoding: 'utf8', shell: '/bin/sh' }).trim());
+if (argv[0] === 'run' && argv[1] === 'list') {
+  const plan = JSON.parse(fs.readFileSync(path.join(dir, 'plan.json'), 'utf8'));
+  process.stdout.write(JSON.stringify(plan[Math.min(prior - 1, plan.length - 1)]));
+  process.exit(0);
+}
+if (argv[0] === 'run' && argv[1] === 'watch') {
+  fs.writeFileSync(path.join(dir, 'watched'), argv[2]);
+  process.exit(0);
+}
+process.stderr.write('unexpected gh call: ' + argv.join(' '));
+process.exit(9);
+`;
+
+  interface FakeCi {
+    readonly bin: string;
+    readonly watched: () => string;
+    readonly calls: () => string[];
+  }
+
+  /**
+   * Write the fake `gh` (and a fake `git` that exits 1, which `captureOr` reads as "no such ref") into `root/bin`.
+   * Both entries are `sh` launchers around this very node binary, so they work from any cwd.
+   */
+  function writeFakeCi(root: string, plan: readonly (readonly Record<string, unknown>[])[]): FakeCi {
+    const bin = join(root, 'bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'plan.json'), JSON.stringify(plan));
+    writeFileSync(join(bin, 'gh.js'), FAKE_GH);
+    writeFileSync(join(bin, 'git.js'), 'process.exit(1);\n');
+    for (const name of ['gh', 'git']) {
+      writeFileSync(join(bin, name), ['#!/bin/sh', `exec "${process.execPath}" "$0.js" "$@"`, ''].join('\n'), { mode: 0o755 });
+    }
+    return {
+      bin,
+      watched: () => (existsSync(join(bin, 'watched')) ? readFileSync(join(bin, 'watched'), 'utf8') : ''),
+      calls: () => (existsSync(join(bin, 'calls.log')) ? readFileSync(join(bin, 'calls.log'), 'utf8').split('\n').filter(Boolean) : []),
+    };
+  }
+
+  /** The field timeline: no run yet, then queued, then (after the watch) completed/success. */
+  const ABSENT_THEN_GREEN = (sha: string): (readonly Record<string, unknown>[])[] => {
+    const row = (status: string, conclusion: string | null): Record<string, unknown>[] => [
+      { databaseId: 4242, headSha: sha, status, conclusion, attempt: 1, url: 'https://example.invalid/runs/4242', createdAt: '2026-01-01T00:00:00Z' },
+    ];
+    // One "no run yet" poll (the field release spent its whole budget on those), then the run appears queued, the
+    // watch exits 0, and the re-check after it is completed/success.
+    return [[], row('queued', null), row('completed', 'success')];
+  };
+
+  /** A probe that loads the shipped INFO block with ROOT at `work` and runs `body`; argv: version, sha, scenario. */
+  function writeGateProbe(work: string, body: string, name: string): string {
+    const src = readFileSync(RELEASE_SCRIPT, 'utf8');
+    const prelude = src.slice(0, src.indexOf('// 1. 前置检查')).replace(/^#!.*\n/, '');
+    const probe = [
+      `const ROOT = ${JSON.stringify(work)};`,
+      prelude.replace(/^const ROOT = .*$/m, '').replace(/^export \{.*$/gm, ''),
+      'const sha = process.argv[3];',
+      'const scenario = JSON.parse(process.argv[4] || "{}");',
+      'let err = null;',
+      'let out = null;',
+      `try { out = await (async () => { ${body} })(); }`,
+      'catch (e) { err = e instanceof Error ? e.message : String(e); }',
+      "console.log('__REPORT__' + JSON.stringify({ err, out }));",
+    ].join('\n');
+    const probePath = join(work, name);
+    writeFileSync(probePath, probe);
+    writeFileSync(join(work, '.git', 'info', 'exclude'), `${name}\n`);
+    return probePath;
+  }
+
+  function runProbe(
+    root: string,
+    probePath: string,
+    sha: string,
+    fake: FakeCi,
+    scenario: Record<string, unknown> = {},
+  ): { err: string | null; out: unknown; stdout: string; calls: string[] } {
+    const r = spawnSync(process.execPath, [probePath, '1.0.0', sha, JSON.stringify(scenario)], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: Math.round(harnessBudget(30_000)),
+      env: { ...process.env, PATH: `${fake.bin}${delimiter}${process.env.PATH ?? ''}`, BERRY_RELEASE_LOG_DIR: join(root, 'logs') },
+    });
+    const line = (r.stdout ?? '').split('\n').find((l) => l.startsWith('__REPORT__'));
+    expect(line, `probe produced no report:\n${r.stdout}\n${r.stderr}`).toBeTruthy();
+    const report = JSON.parse(line!.slice('__REPORT__'.length)) as { err: string | null; out: unknown };
+    return { ...report, stdout: r.stdout ?? '', calls: fake.calls() };
+  }
+
+  itWithPrivateTree('5. e2e: absent → queued → watch exits 0 → completed/success is passed, and tagRelease publishes exactly once', () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    const root = mkdtempSync(join(tmpdir(), 'berry-ci-watch-green-'));
+    try {
+      const { work, sha } = seedRepo(root);
+      // Issue #1: the waiter hands back `passed` with id and url — not `absent` after a green watch.
+      const waiter = writeGateProbe(
+        work,
+        'const out = await tryRun("ci.yml", sha, "CI gate", { attempts: 2, pollMs: 0, watchAttempts: 1 }); return out;',
+        'waiter.mjs',
+      );
+      // Issue #2: the real gate over the real waiter (no `awaitRun` seam), counting publish calls.
+      const gate = writeGateProbe(
+        work,
+        [
+          'const published = [];',
+          'const fakeDispatch = async () => { published.push("dispatch"); return { state: "absent" }; };',
+          'const counting = (s) => { published.push(`publish:${s === sha}`); return { state: "ok" }; };',
+          'try { out = await tagRelease(sha, { dispatchCi: fakeDispatch, publish: counting }); }',
+          'catch (e) { return { error: e instanceof Error ? e.message : String(e), published }; }',
+          'return { error: null, published };',
+        ].join('\n'),
+        'gate.mjs',
+      );
+
+      const watching = writeFakeCi(root, ABSENT_THEN_GREEN(sha));
+      const waited = runProbe(root, waiter, sha, watching);
+      expect(waited.err, `a watched green run must not be reported as absent:\n${waited.stdout}`).toBeNull();
+      const out = waited.out as { state?: string; id?: string; url?: string };
+      expect(out.state, `tryRun must return passed, got ${JSON.stringify(out)}\n${waited.stdout}`).toBe('passed');
+      expect(out.id).toBe('4242');
+      expect(out.url).toBe('https://example.invalid/runs/4242');
+      expect(waited.calls.some((c) => c.startsWith('gh run watch 4242 ')), 'the run must be watched by id').toBe(true);
+      expect(watching.watched(), 'gh run watch must have run before the green answer').toBe('4242');
+      expect(waited.stdout, 'the green path logs "passed (run 4242)" before returning').toMatch(/passed \(run 4242\)/);
+      // The only "no ci.yml run" text allowed here is the progress line of a poll that found no run yet.
+      expect(waited.stdout).toMatch(/no ci\.yml run for .* yet/);
+      expect(waited.stdout).not.toMatch(/no ci\.yml run (?:appeared )?for \w+ within/);
+
+      const fake = writeFakeCi(root, ABSENT_THEN_GREEN(sha));
+      const published = runProbe(root, gate, sha, fake);
+      const res = published.out as { error: string | null; published: string[] };
+      expect(res.error, `tagRelease must not throw on a watched green run:\n${published.stdout}`).toBeNull();
+      expect(res.published, 'a watched green run publishes exactly once and never dispatches').toEqual(['publish:true']);
+      expect(published.calls.filter((c) => c.startsWith('gh run watch 4242 ')), 'one watch of the one run').toHaveLength(1);
+      expect(published.calls.some((c) => c.startsWith('gh workflow run')), 'no dispatch may be issued').toBe(false);
+      expect(published.stdout).not.toMatch(/no ci\.yml run (?:appeared )?for \w+ within/);
+      expect(localTag(work), 'the publish is a seam here; the gate creates no ref').toBe('');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(30_000)));
+
+  itWithPrivateTree('6. e2e: an empty run list is absent and never publishes; an in-flight run times out naming its id', () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    const root = mkdtempSync(join(tmpdir(), 'berry-ci-watch-absent-'));
+    try {
+      const { work, sha } = seedRepo(root);
+      const waiter = writeGateProbe(
+        work,
+        'const out = await awaitRun("ci.yml", sha, "CI gate", { attempts: 2, pollMs: 0 }); return out;',
+        'waiter-absent.mjs',
+      );
+      const gate = writeGateProbe(
+        work,
+        [
+          'const published = [];',
+          'const fakeDispatch = async (wf, s) => tryRun(wf, s, "CI gate", { attempts: 2, pollMs: 0, watchAttempts: 1 });',
+          'const counting = (s) => { published.push(`publish:${s === sha}`); return { state: "ok" }; };',
+          'try { out = await tagRelease(sha, { dispatchCi: fakeDispatch, publish: counting, attempts: 2, pollMs: 0 }); return { error: null, published }; }',
+          'catch (e) { return { error: e instanceof Error ? e.message : String(e), published }; }',
+          'return { error: null, published };',
+        ].join('\n'),
+        'gate-absent.mjs',
+      );
+
+      // (i) No run was ever listed: the waiter answers `absent` itself (the gate words the refusal), nothing is
+      //     watched, and the publisher is never reached.
+      const empty = writeFakeCi(root, [[]]);
+      const absent = runProbe(root, waiter, sha, empty);
+      expect(absent.out).toBeNull();
+      expect(absent.err).toMatch(/^CI gate: no ci\.yml run appeared for /);
+      expect(absent.err).toMatch(/within 0s/);
+      expect(absent.calls.filter((c) => c.startsWith('gh run watch')), 'nothing to watch').toEqual([]);
+
+      const gated = runProbe(root, gate, sha, writeFakeCi(root, [[]]));
+      const res = gated.out as { error: string | null; published: string[] };
+      expect(res.published, 'an empty run list must never reach the publisher').toEqual([]);
+      expect(res.error).toMatch(/^CI gate: no ci\.yml run appeared for /);
+      expect(res.error).toMatch(/never triggered, or queued for longer/);
+      expect(localTag(work)).toBe('');
+
+      // (ii) The run exists and stays queued for the whole budget: the message names it and says it is still queued —
+      //      it is NOT "no run appeared" (the run did appear).
+      const queued = [[{ databaseId: 5555, headSha: sha, status: 'queued', conclusion: null, attempt: 1, url: 'https://example.invalid/runs/5555', createdAt: '2026-01-01T00:00:00Z' }]];
+      const stillRunning = runProbe(root, gate, sha, writeFakeCi(root, queued));
+      const slow = stillRunning.out as { error: string | null; published: string[] };
+      expect(slow.published).toEqual([]);
+      expect(slow.error).toMatch(/run 5555/);
+      expect(slow.error).toMatch(/still queued/);
+      expect(slow.error).not.toMatch(/no ci\.yml run (?:appeared )?for/);
+      expect(slow.error).toMatch(/was still queued/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(30_000)));
 });
