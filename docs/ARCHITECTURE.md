@@ -483,7 +483,7 @@ END;
 
 ### 6.2 自包含 Bundle 打包规约
 
-`packages/dsh-host/` 是唯一可安装发布的 DSH 插件包：内含 `cordis.patch.yml`、`scripts/build.mjs`、`skills/`（4 个按需 Skill）、`lib/client.js`（由 `packages/client` 编入），esbuild 构建时将 `@berrycode/core` 与 `@berrycode/engines` 内联进 `lib/index.js`（runtime `dependencies` 零 `workspace:*`）；`package.json` 显式声明 `dsh.bundle: { patch: './cordis.patch.yml' }`、`dsh.client: { platform: 'web', inject: [...] }` 与 `exports['./client']: './lib/client.js'`（细节见 `dsh-host/design.md`）。
+`packages/dsh-host/` 是唯一可安装发布的 DSH 插件包：内含 `cordis.patch.yml`、包内 `scripts/build.mjs`（即 `packages/dsh-host/scripts/build.mjs`）、`skills/`（4 个按需 Skill）、`lib/client.js`（由 `packages/client` 编入），esbuild 构建时将 `@berrycode/core` 与 `@berrycode/engines` 内联进 `lib/index.js`（runtime `dependencies` 零 `workspace:*`）；`package.json` 显式声明 `dsh.bundle: { patch: './cordis.patch.yml' }`、`dsh.client: { platform: 'web', inject: [...] }` 与 `exports['./client']: './lib/client.js'`（细节见 `dsh-host/design.md`）。
 
 ### 6.3 插件配置默认值（`DshPluginConfig`，与 README 配置表同源）
 
@@ -586,11 +586,11 @@ dsh-berrycode/
 │   ├── dsh-host/                       # 【Layer 2】唯一可安装 DSH Bundle (初版预算 ≤ 1,650 LOC, esbuild 内联 core/engines; 实测见现场计数)
 │   │   ├── package.json                #   dsh.bundle + dsh.client(对象) + exports['./client'] + 0 workspace:*
 │   │   ├── cordis.patch.yml
-│   │   ├── scripts/build.mjs           #   esbuild 自包含打包脚本（同步编入 client.js）
+│   │   ├── scripts/build.mjs           #   esbuild 自包含打包脚本（同步编入 client.js，即 packages/dsh-host/scripts/build.mjs）
 │   │   ├── skills/                     #   严格 ≤ 4 按需 Skill (berry-scope / berry-execute / berry-review / berry-debug)
 │   │   └── src/{index,dsh-types,capabilities,service,tools,commands,projection,plan-handlers,step-handlers,v2-*}.ts + bridges/{prompt-context,pre-step-gate,fs-intent-guard,fs-error-capture,tool-surface-restrict,firewall-post-exec,firewall-helpers,draft-repair-gate,violation-context,stop-gate,workflow-assess-gate,workflow-templates,v2-assess-helpers,goal-subagent,hmr-retainer}.ts
 │   ├── client/                         # 【Layer 3a】纯浏览器极简前端 (设计预算 ≤ 250 LOC, 仅 Dock 胶囊, 编入 dsh-host/lib/client.js)
-│   └── cli/                            # 【Layer 3b】opt-in CLI (设计预算 ≤ 450 LOC, scripts/build.mjs esbuild 打包, check/status/debt/rollback/selftest/export/migrate/auth-token)
+│   └── cli/                            # 【Layer 3b】opt-in CLI (设计预算 ≤ 450 LOC, 包内 scripts/build.mjs esbuild 打包, check/status/debt/rollback/selftest/export/migrate/auth-token)
 ├── extensions/                         # 两大独立可选扩展示范（dsh-berrycode-mutator / parallel，独立计账；v2.0 已退场 cockpit）
 └── evals/                              # 消融基准与依赖方向/金丝雀 CI 门禁（不受核心代码健康门禁约束）
 ```

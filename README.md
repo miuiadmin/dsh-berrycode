@@ -31,13 +31,13 @@
 
 ```bash
 # DeepSeek Harness Desktop 桌面客户端（推荐，带输入框上方单行进度条）
-dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.35/dsh-berrycode-2.1.35.tgz
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.36/dsh-berrycode-2.1.36.tgz
 
 # Web 版（带输入框上方单行进度条）
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.35/dsh-berrycode-2.1.35.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.36/dsh-berrycode-2.1.36.tgz
 
 # Headless 或 TUI 版
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.35/dsh-berrycode-2.1.35.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.36/dsh-berrycode-2.1.36.tgz
 ```
 
 > 使用 Desktop 桌面客户端时，先启动过一次客户端（自动初始化 `~/.dsh/profiles/desktop`），在终端执行上面的 `--profile desktop` 命令后，**完全退出并重启 DeepSeek Harness Desktop** 即可生效（Web 版重启 `dsh web`）。
@@ -113,7 +113,7 @@ pnpm run test:heavy-a  # heavy 的 CI 分片 a（与 b 互补，并集等于完�
 pnpm run test:heavy-b  # heavy 的 CI 分片 b
 pnpm run test:all    # 全量：fast ∪ heavy，与分层前的完整套件逐项相等
 pnpm run verify      # 完整验证门禁：docs + typecheck + build + test:all + ablation
-node packages/cli/lib/bin.js selftest
+node packages/cli/lib/bin.js selftest  # 需先 pnpm run build：packages/cli/lib 是构建产物，不在 git 跟踪范围内
 ```
 
 测试分两层：`fast` 是默认内循环，`heavy` 是真实大规模集成；两层并集恒等于全量、不删任何测试。CI 是三个无条件并行 job——`fast`（额外执行消融套件）、`heavy-a`、`heavy-b`；后两者是 `heavy` 按实测单文件成本做 LPT（最长优先）静态分配的两条互补分片，并集仍等于完整 `heavy`，守卫会按成本重算并对照理论下界 `max(最大单文件, 总成本/2)` 校验平衡。层清单、分片规则与漂移守卫的唯一归属分别是 [evals/helpers/test-tiers.ts](./evals/helpers/test-tiers.ts) 与 [evals/test-tier-integrity.test.ts](./evals/test-tier-integrity.test.ts)，完整口径见[架构文档](./docs/ARCHITECTURE.md) §8.3。平衡原则：正确性与安全不变量留在 `fast` 层，让坏构建或安全回归在内循环就被抓住；昂贵的真实尺度证明留在 `heavy` 层，让它们服务发版而不拖累每次编辑。
