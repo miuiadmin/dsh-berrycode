@@ -118,10 +118,18 @@ describe('(B/C) release.mjs tags only after CI on the public commit went green',
     // The pipeline never calls publishTag directly: the one tag path is tagRelease's green branch.
     const pipeline = src.slice(src.indexOf('// 1. 前置检查'));
     expect(pipeline, 'the pipeline must not call publishTag outside tagRelease').not.toMatch(/^\s*publishTag\(/m);
-    const body = src.slice(src.indexOf('async function tagRelease('), src.indexOf('async function tagRelease(') + 2500);
-    const gate = body.indexOf("awaitGate('ci.yml', publicSha, 'CI gate')");
+    // The signature line, then up to the column-0 `}` that closes `tagRelease` — never a fixed window, which
+    // would silently cut the green branch off as soon as the red branch grows.
+    const signature = /^async function tagRelease\([^\n]*\n/m.exec(src)!;
+    const rest = src.slice(signature.index + signature[0].length);
+    const close = rest.search(/^\}/m);
+    const body = signature[0] + (close === -1 ? rest : rest.slice(0, close + 1));
+    // The gate receives the wait budget; the budget being passed on is what keeps the timeout message finite.
+    const gate = body.search(/awaitGate\('ci\.yml', publicSha, 'CI gate'[^)]*\)/);
     const live = body.indexOf("if (ci?.state === 'passed') return publish(publicSha, { additive: true });");
-    expect(gate).toBeGreaterThan(-1);
+    expect(gate, 'the CI gate must run first').toBeGreaterThan(-1);
+    expect(body.slice(gate, gate + 80), 'the gate gets its wait budget').toMatch(/budget/);
+    expect(live).toBeGreaterThan(-1);
     expect(live).toBeGreaterThan(gate);
     // Nothing after the green branch may publish: the red branch only throws.
     const redBranch = body.slice(live);
@@ -279,6 +287,143 @@ describe('(B/C) release.mjs tags only after CI on the public commit went green',
         rmSync(root2, { recursive: true, force: true });
       }
       expect(git(origin, ['rev-parse', 'refs/tags/v1.0.0^{commit}']), 'the pushed tag must not move').toBe(sha);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+/**
+ * (D) The CI-gate timeout message is readable and never interpolates `undefined`/`NaN`.
+ *
+ * A release once aborted with `no ci.yml run appeared for <sha> within NaNs …`: the waiter rendered a wait budget
+ * that was missing — `Math.round(undefined / 1000)` → `NaN` — instead of the bound in force. These cases drive the
+ * shipped `tryRun` / `awaitRun` / `tagRelease` with the real poll budget (against a temp repo, with the run lookup
+ * faked to "no run") and pin the message: no `NaN`/`undefined`, the human bound (`7.5min` = 90 × 5s) present, and
+ * a gate that also dispatched reporting both bounds instead of pretending it gave up after the first one.
+ */
+describe('(D) release.mjs CI-gate timeout message: readable duration, never NaN', () => {
+  /**
+   * Verbatim source of a top-level declaration of scripts/release.mjs: its `[async] function|const <name>` line plus
+   * the body up to the line that starts with `}` (or the whole line, for a one-line `const`). `async` stays in —
+   * splicing a function without it breaks every `await`.
+   */
+  const declaration = (src: string, name: string): string => {
+    const start = new RegExp(`^(?:export )?(?:async function|function|const) ${name}\\b`, 'm').exec(src);
+    expect(start, `release.mjs must declare ${name}`).toBeTruthy();
+    // A top-level declaration ends at its column-0 `}` line (or the whole line, for a one-line `const`); every line
+    // of the declaration between the header and that `}` is indented, so the search never stops inside the body.
+    const head = src.slice(start!.index).match(/^(?:export )?(?:async function|function|const) [^\n]*$/m)![0];
+    if (/^(?:export )?const /.test(head) && head.trimEnd().endsWith(';')) return head;
+    const body = src.slice(start!.index + head.length);
+    const closing = /^\}[^\n]*$/m.exec(body);
+    return head + (closing ? body.slice(0, closing.index + closing[0].length) : body);
+  };
+
+  /**
+   * Probe that loads `tryRun` / `awaitRun` / `tagRelease` plus the wait-budget helpers from the shipped script, with
+   * `findRun` / `run` / `gh` replaced by fakes: every SHA has "no run", so a real wait would only poll 90 × 5s for
+   * nothing and the case would never depend on `gh` being installed. argv: `[probe, version, sha, mode, attempts, pollMs]` — `version` first, because the
+   * release prelude parses `process.argv[2]` as the version.
+   */
+  function writeWaitingProbe(work: string): string {
+    const src = readFileSync(RELEASE_SCRIPT, 'utf8');
+    const probe = [
+      `const ROOT = ${JSON.stringify(work)};`,
+      'const PUBLIC_REPO = "o/r"; const TERMINAL_BAD = new Set();',
+      'const POLL_MS = 5000; const POLL_ATTEMPTS = 90; const runKeys = new Map();',
+      'const step = () => {}; const sleep = async () => {};',
+      'function findRun() { return { state: "absent" }; }',
+      'function gh() { return "[]"; }',
+      'function run() { return ""; }',
+      'const tag = "v1.0.0";',
+      'const dispatchWorkflow = async () => ({ state: "absent" });',
+      'const publishTag = () => { throw new Error("publish must not be reached on a timeout"); };',
+      declaration(src, 'pollBudgetMs'),
+      declaration(src, 'formatDuration'),
+      declaration(src, 'tryRun'),
+      declaration(src, 'awaitRun'),
+      declaration(src, 'tagRelease'),
+      'const failedRunText = (w, f, s, l) => `${l}: ${w} run ${f.id}`;',
+      'const mode = process.argv[3]; const sha = process.argv[4];',
+      'const opts = { attempts: Number(process.argv[5]), pollMs: Number(process.argv[6]) };',
+      'let err = null;',
+      'const failed = (e) => (e instanceof Error ? e.message : String(e));',
+      "if (mode === 'awaitRun') err = await awaitRun('ci.yml', sha, 'CI gate', opts).then(() => null, failed);",
+      "else if (mode === 'tagRelease') err = await tagRelease(sha, opts).then(() => null, failed);",
+      "else if (mode === 'tagReleaseSeam') err = await tagRelease(sha, { ...opts, awaitRun: async () => ({ state: 'absent' }) }).then(() => null, failed);",
+      "else throw new Error(`unknown mode ${mode}`);",
+      'const format = { s: formatDuration(45_000), min: formatDuration(450_000), nan: formatDuration(Number.NaN) };',
+      "console.log('__REPORT__' + JSON.stringify({ err, format }));",
+    ].join('\n');
+    const probePath = join(work, 'waiting-probe.mjs');
+    writeFileSync(probePath, probe);
+    writeFileSync(join(work, '.git', 'info', 'exclude'), 'waiting-probe.mjs\n');
+    return probePath;
+  }
+
+  interface WaitingReport {
+    readonly err: string | null;
+    readonly format: Record<string, string>;
+  }
+
+  itWithPrivateTree('4. the timeout message prints the bound in force (7.5min) and never NaN; dispatch totals add up', () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    expect(existsSync(RELEASE_SCRIPT), 'scripts/release.mjs must exist').toBe(true);
+    const root = mkdtempSync(join(tmpdir(), 'berry-ci-timeout-'));
+    try {
+      const { work, sha } = seedRepo(root);
+      const probePath = writeWaitingProbe(work);
+      const call = (mode: string, attempts: number, pollMs: number): WaitingReport => {
+        const r = spawnSync(process.execPath, [probePath, '1.0.0', mode, sha, String(attempts), String(pollMs)], {
+          cwd: work,
+          encoding: 'utf8',
+          timeout: 60_000,
+          env: { ...process.env, BERRY_RELEASE_LOG_DIR: join(root, 'logs') },
+        });
+        const line = (r.stdout ?? '').split('\n').find((l) => l.startsWith('__REPORT__'));
+        expect(line, `probe produced no report:\n${r.stdout}\n${r.stderr}`).toBeTruthy();
+        return JSON.parse(line!.slice('__REPORT__'.length)) as WaitingReport;
+      };
+
+      // (i) Default budget (90 × 5s, no second spent polling): the operator still sees the bound, 7.5min.
+      const fallback = call('awaitRun', 90, 5000);
+      expect(fallback.err).toBeTruthy();
+      expect(fallback.err).toMatch(/CI gate: no ci\.yml run appeared for/);
+      expect(fallback.err).toMatch(/\bwithin 7\.5min\b/);
+      expect(fallback.err).not.toMatch(/NaN/);
+      expect(fallback.err).not.toMatch(/undefined/);
+      expect(fallback.format.min).toBe('7.5min');
+      expect(fallback.format.s).toBe('45s');
+      expect(fallback.format.nan, 'a non-finite budget must render as 0s, never NaN').toBe('0s');
+
+      // (ii) A shrunk budget prints that budget (2 × 5s = 10s), still without NaN/undefined.
+      const small = call('awaitRun', 2, 5000);
+      expect(small.err).toMatch(/\bwithin 10s\b/);
+      expect(small.err).not.toMatch(/NaN|undefined/);
+
+      // (iii) tagRelease: the gate came back absent (its seam reports no `waitedMs`) and the dispatch produced no run
+      //       either → the bound in force, and the honest total of both bounds instead of "gave up after 7.5min".
+      const gated = call('tagReleaseSeam', 90, 5000);
+      expect(gated.err).toMatch(/no ci\.yml run for/);
+      expect(gated.err).toMatch(/\bwithin 7\.5min\b/);
+      expect(gated.err).toMatch(/15min in total/);
+      expect(gated.err).not.toMatch(/NaN|undefined/);
+      expect(gated.err).toMatch(/Refusing to tag v1\.0\.0/);
+
+      // (iv) A seam that reports `absent` without `waitedMs` — the exact "uninitialised budget" shape: the message
+      //      falls back to the bound in force instead of interpolating `undefined`.
+      const seam = call('tagReleaseSeam', 90, 5000);
+      expect(seam.err).toMatch(/\bwithin 7\.5min\b/);
+      expect(seam.err).not.toMatch(/NaN|undefined/);
+
+      // (v) Behavioural, the real waiter: `tryRun` on a SHA with no run spends its budget and reports a finite
+      //     `waitedMs` — the field the message renders (and the one whose absence used to become `NaN`).
+      const tryProbe = writeProbe(work, 'const out = await tryRun("ci.yml", sha, "CI gate", { attempts: 2, pollMs: 0 }); return out;');
+      const absent = runProbe(work, tryProbe, sha).out as { state: string; waitedMs: number };
+      expect(absent.state).toBe('absent');
+      expect(Number.isFinite(absent.waitedMs), `waitedMs must be finite, got ${absent.waitedMs}`).toBe(true);
+      expect(absent.waitedMs).toBeGreaterThanOrEqual(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
