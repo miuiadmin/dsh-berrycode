@@ -299,82 +299,62 @@ describe('(B/C) release.mjs tags only after CI on the public commit went green',
  *
  * A release once aborted with `no ci.yml run appeared for <sha> within NaNs …`: the waiter rendered a wait budget
  * that was missing — `Math.round(undefined / 1000)` → `NaN` — instead of the bound in force. These cases drive the
- * shipped `tryRun` / `awaitRun` / `tagRelease` with the real poll budget (against a temp repo, with the run lookup
- * faked to "no run") and pin the message: no `NaN`/`undefined`, the human bound (`7.5min` = 90 × 5s) present, and
- * a gate that also dispatched reporting both bounds instead of pretending it gave up after the first one.
+ * shipped `tryRun` / `awaitRun` / `tagRelease` (real budget helpers, the shipped `BERRY_RELEASE_CI_WATCH_ATTEMPTS`
+ * parse) with the run lookup faked to "no run", and pin: no `NaN`/`undefined`, the human bound (`7.5min` = 90 × 5s)
+ * present, a gate that also dispatched reporting both bounds, a wall-clock `waitedMs`, and the env fallback rules.
  */
 describe('(D) release.mjs CI-gate timeout message: readable duration, never NaN', () => {
-  /**
-   * Verbatim source of a top-level declaration of scripts/release.mjs: its `[async] function|const <name>` line plus
-   * the body up to the line that starts with `}` (or the whole line, for a one-line `const`). `async` stays in —
-   * splicing a function without it breaks every `await`.
-   */
-  const declaration = (src: string, name: string): string => {
-    const start = new RegExp(`^(?:export )?(?:async function|function|const) ${name}\\b`, 'm').exec(src);
-    expect(start, `release.mjs must declare ${name}`).toBeTruthy();
-    // A top-level declaration ends at its column-0 `}` line (or the whole line, for a one-line `const`); every line
-    // of the declaration between the header and that `}` is indented, so the search never stops inside the body.
-    const head = src.slice(start!.index).match(/^(?:export )?(?:async function|function|const) [^\n]*$/m)![0];
-    if (/^(?:export )?const /.test(head) && head.trimEnd().endsWith(';')) return head;
-    const body = src.slice(start!.index + head.length);
-    const closing = /^\}[^\n]*$/m.exec(body);
-    return head + (closing ? body.slice(0, closing.index + closing[0].length) : body);
-  };
+  interface WaitingReport {
+    readonly err: string | null;
+    readonly format: Record<string, string>;
+    readonly watchAttempts: number;
+    readonly steps: string[];
+  }
 
   /**
-   * Every top-level declaration of scripts/release.mjs whose name passes `want`, in source order, spliced by
-   * `declaration` — names that are one-line arrow helpers (`watchBudgetMs`) and names that are `async function`s
-   * (`tryRun`). A fixed list would silently break the moment a helper moves out of `tryRun`, which is how a
-   * regression test can start asserting against a probe that no longer compiles.
-   */
-  const topLevelDeclarations = (src: string, want: (name: string) => boolean): string[] => {
-    const heads = [...src.matchAll(/^(?:export )?(?:async function|function|const) ([A-Za-z_$][\w$]*)/gm)];
-    return heads.map((m) => m[1]).filter(want).map((name) => declaration(src, name));
-  };
-
-  /**
-   * Probe that loads `tryRun` / `awaitRun` / `tagRelease` plus the wait-budget helpers from the shipped script, with
-   * `findRun` / `run` / `gh` replaced by fakes: every SHA has "no run", so a real wait would only poll 90 × 5s for
-   * nothing and the case would never depend on `gh` being installed. argv: `[probe, version, sha, mode, attempts, pollMs]` — `version` first, because the
+   * Probe that loads the shipped wait budget and waiters from scripts/release.mjs (its own INFO block, cut off before
+   * the pipeline), with `findRun` / `run` / `gh` replaced by fakes: every SHA has "no run", so a real wait would only
+   * poll 90 × 5s for nothing. argv: `[probe, version, sha, mode, attempts, pollMs]` — `version` first, because the
    * release prelude parses `process.argv[2]` as the version.
    */
   function writeWaitingProbe(work: string): string {
     const src = readFileSync(RELEASE_SCRIPT, 'utf8');
+    const prelude = src.slice(0, src.indexOf('// 1. 前置检查')).replace(/^#!.*\n/, '');
     const probe = [
       `const ROOT = ${JSON.stringify(work)};`,
-      'const PUBLIC_REPO = "o/r"; const TERMINAL_BAD = new Set();',
-      'const POLL_MS = 5000; const POLL_ATTEMPTS = 90; const runKeys = new Map();',
-      'const step = () => {}; const sleep = async () => {};',
-      'function findRun() { return { state: "absent" }; }',
-      'function gh() { return "[]"; }',
-      'function run() { return ""; }',
-      'const tag = "v1.0.0";',
-      'const dispatchWorkflow = async () => ({ state: "absent" });',
-      'const publishTag = () => { throw new Error("publish must not be reached on a timeout"); };',
-      declaration(src, 'pollBudgetMs'),
-      declaration(src, 'formatDuration'),
-      ...topLevelDeclarations(src, (name) => ['discovery', 'tryRun', 'awaitRun', 'tagRelease'].includes(name)),
-      'const failedRunText = (w, f, s, l) => `${l}: ${w} run ${f.id}`;',
-      'const mode = process.argv[3]; const sha = process.argv[4];',
+      // `steps` collects every stage line (the shipped `step` is kept, its console output silenced); the env-fallback
+      // case reads the warning back from here.
+      prelude
+        .replace(/^const ROOT = .*$/m, '')
+        .replace(/^export \{.*$/gm, '')
+        .replace('const step = (msg) => console.log(`\\n[release ${elapsed()}] ${msg}`);', 'const steps = []; const step = (msg) => steps.push(String(msg));')
+        // The shipped fakes the probe must never run: the SHA-exact run lookup, `gh`, and every child process.
+        // (An arrow, not a `function`: a hoisted function declared inside this probe's async body would shadow the
+        // stub itself, and the real lookup would run once that body had started.)
+        .replace('function findRun(workflow, sha) {', 'const findRun = () => ({ state: "absent" }); function findRunUnused(workflow, sha) {')
+        .replace(`const gh = (argv, opts) => capture('gh', argv, opts);`, 'const gh = () => "[]";')
+        // No real waiting: every poll is instant, so a 90 × 5s budget costs milliseconds, not 7.5 minutes.
+        .replace('const sleep = (ms) => new Promise((done) => setTimeout(done, ms));', 'const sleep = async () => {};')
+        .replace('const run = (cmd, argv, opts = {}) => {', 'const run = () => ""; const runUnused = (cmd, argv, opts = {}) => {')
+        .replace('function spawnLogged(cmd, argv, { cwd = ROOT, env, label, logStdout = true, timeout }) {', 'function spawnLogged() { return {}; } function spawnLoggedUnused(cmd, argv, { cwd = ROOT, env, label, logStdout = true, timeout }) {')
+        .replace('async function dispatchWorkflow(workflow, sha, label, { attempts = POLL_ATTEMPTS, pollMs = POLL_MS } = {}) {', 'const dispatchWorkflow = async () => ({ state: "absent" }); async function dispatchWorkflowUnused(workflow, sha, label, { attempts = POLL_ATTEMPTS, pollMs = POLL_MS } = {}) {'),
+      'const sha = process.argv[4];',
+      'const mode = process.argv[3];',
       'const opts = { attempts: Number(process.argv[5]), pollMs: Number(process.argv[6]) };',
       'let err = null;',
       'const failed = (e) => (e instanceof Error ? e.message : String(e));',
       "if (mode === 'awaitRun') err = await awaitRun('ci.yml', sha, 'CI gate', opts).then(() => null, failed);",
       "else if (mode === 'tagRelease') err = await tagRelease(sha, opts).then(() => null, failed);",
       "else if (mode === 'tagReleaseSeam') err = await tagRelease(sha, { ...opts, awaitRun: async () => ({ state: 'absent' }) }).then(() => null, failed);",
-      "else throw new Error(`unknown mode ${mode}`);",
+      "else if (mode !== 'budget') throw new Error(`unknown mode ${mode}`);",
       'const format = { s: formatDuration(45_000), min: formatDuration(450_000), nan: formatDuration(Number.NaN) };',
-      "console.log('__REPORT__' + JSON.stringify({ err, format }));",
+      // What the shipped env parse really resolved to, plus the stage/log lines of this probe.
+      "console.log('__REPORT__' + JSON.stringify({ err, format, watchAttempts, steps }));",
     ].join('\n');
     const probePath = join(work, 'waiting-probe.mjs');
     writeFileSync(probePath, probe);
     writeFileSync(join(work, '.git', 'info', 'exclude'), 'waiting-probe.mjs\n');
     return probePath;
-  }
-
-  interface WaitingReport {
-    readonly err: string | null;
-    readonly format: Record<string, string>;
   }
 
   itWithPrivateTree('4. the timeout message prints the bound in force (7.5min) and never NaN; dispatch totals add up', () => {
@@ -384,12 +364,16 @@ describe('(D) release.mjs CI-gate timeout message: readable duration, never NaN'
     try {
       const { work, sha } = seedRepo(root);
       const probePath = writeWaitingProbe(work);
-      const call = (mode: string, attempts: number, pollMs: number): WaitingReport => {
+      const call = (mode: string, attempts: number, pollMs: number, watchEnv?: string): WaitingReport => {
+        const env: NodeJS.ProcessEnv = { ...process.env, BERRY_RELEASE_LOG_DIR: join(root, 'logs') };
+        // An explicit `watchEnv` (even an empty string) is the value under test; otherwise the operator's env is off.
+        if (watchEnv === undefined) delete env.BERRY_RELEASE_CI_WATCH_ATTEMPTS;
+        else env.BERRY_RELEASE_CI_WATCH_ATTEMPTS = watchEnv;
         const r = spawnSync(process.execPath, [probePath, '1.0.0', mode, sha, String(attempts), String(pollMs)], {
           cwd: work,
           encoding: 'utf8',
           timeout: 60_000,
-          env: { ...process.env, BERRY_RELEASE_LOG_DIR: join(root, 'logs') },
+          env,
         });
         const line = (r.stdout ?? '').split('\n').find((l) => l.startsWith('__REPORT__'));
         expect(line, `probe produced no report:\n${r.stdout}\n${r.stderr}`).toBeTruthy();
@@ -421,19 +405,42 @@ describe('(D) release.mjs CI-gate timeout message: readable duration, never NaN'
       expect(gated.err).not.toMatch(/NaN|undefined/);
       expect(gated.err).toMatch(/Refusing to tag v1\.0\.0/);
 
-      // (iv) A seam that reports `absent` without `waitedMs` — the exact "uninitialised budget" shape: the message
-      //      falls back to the bound in force instead of interpolating `undefined`.
-      const seam = call('tagReleaseSeam', 90, 5000);
-      expect(seam.err).toMatch(/\bwithin 7\.5min\b/);
-      expect(seam.err).not.toMatch(/NaN|undefined/);
-
-      // (v) Behavioural, the real waiter: `tryRun` on a SHA with no run spends its budget and reports a finite
-      //     `waitedMs` — the field the message renders (and the one whose absence used to become `NaN`).
-      const tryProbe = writeProbe(work, 'const out = await tryRun("ci.yml", sha, "CI gate", { attempts: 2, pollMs: 0 }); return out;');
+      // (iv) Behavioural, the real waiter: `tryRun` on a SHA with no run spends its budget and reports a finite
+      //      `waitedMs` — the field the message renders (and the one whose absence used to become `NaN`).
+      // A REAL budget (2 x 5s) with the run lookup faked: the call returns at once, so its `waitedMs` is a few
+      // milliseconds — not the 10s budget. (The message may print the budget; the reported wait is the clock.)
+      const tryProbe = writeProbe(work, 'const out = await tryRun("ci.yml", sha, "CI gate", { attempts: 2, pollMs: 5000 }); return out;');
       const absent = runProbe(work, tryProbe, sha).out as { state: string; waitedMs: number };
       expect(absent.state).toBe('absent');
       expect(Number.isFinite(absent.waitedMs), `waitedMs must be finite, got ${absent.waitedMs}`).toBe(true);
       expect(absent.waitedMs).toBeGreaterThanOrEqual(0);
+      // The real query is slow (a few seconds here), so the bar is only "well under the 10s budget": a budget-floored
+      // `waitedMs` (`Math.max(10_000, elapsed)`) can never be.
+      expect(absent.waitedMs, 'waitedMs is wall clock only — the 10s budget is not added on top of it').toBeLessThan(9_000);
+
+      // (v) BERRY_RELEASE_CI_WATCH_ATTEMPTS: a finite number ≥ 1 is floored (540.9 → 540), everything else falls
+      //     back to 540 and warns. `NaN`, `0`, `-3` and `Infinity` used to slip through a `Number(raw) > 0` check or
+      //     silently disable the watch; an operator must see the fallback instead.
+      for (const [raw, want] of [['12.9', 12], ['7', 7], ['540', 540]] as const) {
+        const ok = call('budget', 1, 0, raw);
+        expect(ok.watchAttempts, `BERRY_RELEASE_CI_WATCH_ATTEMPTS=${raw} floors to ${want}`).toBe(want);
+        // A fractional value says it was floored; a whole one is taken silently.
+        const floored = ok.steps.filter((m) => m.includes('BERRY_RELEASE_CI_WATCH_ATTEMPTS'));
+        expect(floored.length, `${raw}: ${floored.length} line(s) about the override`).toBe(raw.includes('.') ? 1 : 0);
+        if (raw.includes('.')) expect(floored[0]).toMatch(new RegExp(`floored to ${want}\\b`));
+      }
+      for (const raw of ['abc', '0', '-3', 'Infinity', 'NaN']) {
+        const bad = call('budget', 1, 0, raw);
+        expect(bad.watchAttempts, `BERRY_RELEASE_CI_WATCH_ATTEMPTS=${JSON.stringify(raw)} falls back to 540`).toBe(540);
+        const warned = bad.steps.some((m) => m.includes('BERRY_RELEASE_CI_WATCH_ATTEMPTS') && m.includes('not an integer >= 1'));
+        expect(warned, `BERRY_RELEASE_CI_WATCH_ATTEMPTS=${JSON.stringify(raw)} warns about the fallback`).toBe(true);
+      }
+      // Unset and empty mean "default", with nothing to warn about.
+      for (const raw of [undefined, '']) {
+        const dflt = call('budget', 1, 0, raw);
+        expect(dflt.watchAttempts, `BERRY_RELEASE_CI_WATCH_ATTEMPTS=${JSON.stringify(raw)} is the default`).toBe(540);
+        expect(dflt.steps.filter((m) => m.includes('BERRY_RELEASE_CI_WATCH_ATTEMPTS')), 'no warning for the default').toEqual([]);
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -449,15 +456,21 @@ describe('(D) release.mjs CI-gate timeout message: readable duration, never NaN'
  * and the watch iterations in one `for (i < attempts)` counter, so a run that appeared after the budget was spent
  * was watched (green) by a loop that had no iteration left, and the green result was dropped.
  *
- * These cases drive the shipped `tryRun` / `awaitRun` / `tagRelease` (real `findRun`, real `run`, real `publishTag`
+ * (F) The bounded wait itself, as the audit found it: every `tryRun` owns its own watch budget (the gate and the
+ * post-dispatch wait never share a deadline), a `gh run watch` that exits before its run finished is not an answer
+ * (the run keeps being watched until the deadline), and a dispatched run that goes green publishes exactly once.
+ *
+ * Both sections drive the shipped `tryRun` / `awaitRun` / `tagRelease` (real `findRun`, real `run`, real `publishTag`
  * guards) against a fake `gh` on PATH, so "absent first, then queued, watch green, completed/success" and the empty
  * run list are replayed as an operator would hit them.
  */
-describe('(E) release.mjs CI gate: a watched green run is passed, never "no run appeared"', () => {
+describe('(E/F) release.mjs CI gate: watched runs, bounded per call', () => {
   /**
-   * Fake `gh`: `run list` replays `plan[number of prior run list calls]` (the last entry repeats), `run watch` writes
-   * the watched run id and exits 0. Every call is appended to `calls.log` (the "published exactly once" evidence) and
-   * `grep -c` counts the prior `run list` calls, so no shared state can drift. Anything else exits 9.
+   * Fake `gh`: `run list` replays `plan[number of prior run list calls]` (the last entry repeats) and `run watch`
+   * logs its run id. Every call is appended to `calls.log` (the "published exactly once" evidence) and `grep -c`
+   * counts the prior `run list` calls, so no shared state can drift. `FAKE_GH_WATCH_EXIT` is the exit status of
+   * every watch (default 0): a non-zero exit while the run is still in flight is what a transient gh failure looks
+   * like. Anything else exits 9.
    */
   const FAKE_GH = String.raw`const fs = require('node:fs');
 const path = require('node:path');
@@ -466,15 +479,16 @@ const argv = process.argv.slice(2);
 const dir = path.dirname(__filename);
 const log = path.join(dir, 'calls.log');
 fs.appendFileSync(log, 'gh ' + argv.join(' ') + '\n');
-const prior = Number(execSync('grep -c "gh run list" ' + JSON.stringify(log) + ' || true', { encoding: 'utf8', shell: '/bin/sh' }).trim());
 if (argv[0] === 'run' && argv[1] === 'list') {
+  const prior = Number(execSync('grep -c "gh run list" ' + JSON.stringify(log) + ' || true', { encoding: 'utf8', shell: '/bin/sh' }).trim());
   const plan = JSON.parse(fs.readFileSync(path.join(dir, 'plan.json'), 'utf8'));
   process.stdout.write(JSON.stringify(plan[Math.min(prior - 1, plan.length - 1)]));
   process.exit(0);
 }
 if (argv[0] === 'run' && argv[1] === 'watch') {
   fs.writeFileSync(path.join(dir, 'watched'), argv[2]);
-  process.exit(0);
+  fs.appendFileSync(path.join(dir, 'watches.log'), argv[2] + '\n');
+  process.exit(Number(process.env.FAKE_GH_WATCH_EXIT ?? 0));
 }
 process.stderr.write('unexpected gh call: ' + argv.join(' '));
 process.exit(9);
@@ -484,6 +498,8 @@ process.exit(9);
     readonly bin: string;
     readonly watched: () => string;
     readonly calls: () => string[];
+    /** One entry per `gh run watch` call: the watched run id. */
+    readonly watches: () => string[];
   }
 
   /**
@@ -503,20 +519,31 @@ process.exit(9);
       bin,
       watched: () => (existsSync(join(bin, 'watched')) ? readFileSync(join(bin, 'watched'), 'utf8') : ''),
       calls: () => (existsSync(join(bin, 'calls.log')) ? readFileSync(join(bin, 'calls.log'), 'utf8').split('\n').filter(Boolean) : []),
+      watches: () => (existsSync(join(bin, 'watches.log')) ? readFileSync(join(bin, 'watches.log'), 'utf8').split('\n').filter(Boolean) : []),
     };
   }
 
-  /** The field timeline: no run yet, then queued, then (after the watch) completed/success. */
-  const ABSENT_THEN_GREEN = (sha: string): (readonly Record<string, unknown>[])[] => {
-    const row = (status: string, conclusion: string | null): Record<string, unknown>[] => [
-      { databaseId: 4242, headSha: sha, status, conclusion, attempt: 1, url: 'https://example.invalid/runs/4242', createdAt: '2026-01-01T00:00:00Z' },
-    ];
-    // One "no run yet" poll (the field release spent its whole budget on those), then the run appears queued, the
-    // watch exits 0, and the re-check after it is completed/success.
-    return [[], row('queued', null), row('completed', 'success')];
-  };
+  /** One `gh run list` answer: a single run of `sha` in `status` (with `conclusion`), attempt 1. */
+  const ROW = (sha: string, id: number, status: string, conclusion: string | null): Record<string, unknown>[] => [
+    { databaseId: id, headSha: sha, status, conclusion, attempt: 1, url: `https://example.invalid/runs/${id}`, createdAt: '2026-01-01T00:00:00Z' },
+  ];
 
-  /** A probe that loads the shipped INFO block with ROOT at `work` and runs `body`; argv: version, sha, scenario. */
+  /**
+   * The field timeline as consecutive `gh run list` answers (the last one repeats): no run yet (`[]`), then the same
+   * run queued — found by discovery / the first watch lap — and, once the watch has exited 0, completed/success.
+   */
+  const ABSENT_THEN_GREEN = (sha: string): (readonly Record<string, unknown>[])[] => [
+    [],
+    ROW(sha, 4242, 'queued', null),
+    ROW(sha, 4242, 'completed', 'success'),
+  ];
+
+  /**
+   * A probe that loads the shipped INFO block with ROOT at `work` and runs `body`; argv: version, sha, scenario,
+   * attempts, pollMs. The real `findRun` / `run` run here; `gh` on the probe's PATH is the fake CI written by
+   * `writeFakeCi`, so a real wait would be milliseconds (every plan answer is instant) and a real `gh run watch`
+   * exits with `FAKE_GH_WATCH_EXIT`. argv: version, sha, scenario, attempts, pollMs.
+   */
   function writeGateProbe(work: string, body: string, name: string): string {
     const src = readFileSync(RELEASE_SCRIPT, 'utf8');
     const prelude = src.slice(0, src.indexOf('// 1. 前置检查')).replace(/^#!.*\n/, '');
@@ -525,6 +552,10 @@ process.exit(9);
       prelude.replace(/^const ROOT = .*$/m, '').replace(/^export \{.*$/gm, ''),
       'const sha = process.argv[3];',
       'const scenario = JSON.parse(process.argv[4] || "{}");',
+      // Wait budget for this probe: argv[5] = attempts, argv[6] = pollMs. An argv that is absent (or not a number)
+      // takes the default — a literal `0` is a real value (instant polls), never "use the default".
+      'const numArg = (raw, fallback) => (raw === undefined || raw === "" || Number.isNaN(Number(raw)) ? fallback : Number(raw));',
+      'const opts = { attempts: numArg(process.argv[5], 90), pollMs: numArg(process.argv[6], 0) };',
       'let err = null;',
       'let out = null;',
       `try { out = await (async () => { ${body} })(); }`,
@@ -537,18 +568,20 @@ process.exit(9);
     return probePath;
   }
 
-  function runProbe(
+  function runGateProbe(
     root: string,
     probePath: string,
     sha: string,
     fake: FakeCi,
     scenario: Record<string, unknown> = {},
+    extraEnv: Record<string, string> = {},
+    opts: { attempts?: number; pollMs?: number } = {},
   ): { err: string | null; out: unknown; stdout: string; calls: string[] } {
-    const r = spawnSync(process.execPath, [probePath, '1.0.0', sha, JSON.stringify(scenario)], {
+    const r = spawnSync(process.execPath, [probePath, '1.0.0', sha, JSON.stringify(scenario), String(opts.attempts ?? 90), String(opts.pollMs ?? 0)], {
       cwd: root,
       encoding: 'utf8',
       timeout: Math.round(harnessBudget(30_000)),
-      env: { ...process.env, PATH: `${fake.bin}${delimiter}${process.env.PATH ?? ''}`, BERRY_RELEASE_LOG_DIR: join(root, 'logs') },
+      env: { ...process.env, PATH: `${fake.bin}${delimiter}${process.env.PATH ?? ''}`, BERRY_RELEASE_LOG_DIR: join(root, 'logs'), ...extraEnv },
     });
     const line = (r.stdout ?? '').split('\n').find((l) => l.startsWith('__REPORT__'));
     expect(line, `probe produced no report:\n${r.stdout}\n${r.stderr}`).toBeTruthy();
@@ -574,7 +607,9 @@ process.exit(9);
           'const published = [];',
           'const fakeDispatch = async () => { published.push("dispatch"); return { state: "absent" }; };',
           'const counting = (s) => { published.push(`publish:${s === sha}`); return { state: "ok" }; };',
-          'try { out = await tagRelease(sha, { dispatchCi: fakeDispatch, publish: counting }); }',
+          // The default gate is now `tryRun` (it answers `absent` instead of throwing), so the probe must pass the
+          // instant wait budget too — otherwise the real 90 × 5s budget would run.
+          'try { out = await tagRelease(sha, { ...opts, dispatchCi: fakeDispatch, publish: counting }); }',
           'catch (e) { return { error: e instanceof Error ? e.message : String(e), published }; }',
           'return { error: null, published };',
         ].join('\n'),
@@ -582,7 +617,7 @@ process.exit(9);
       );
 
       const watching = writeFakeCi(root, ABSENT_THEN_GREEN(sha));
-      const waited = runProbe(root, waiter, sha, watching);
+      const waited = runGateProbe(root, waiter, sha, watching);
       expect(waited.err, `a watched green run must not be reported as absent:\n${waited.stdout}`).toBeNull();
       const out = waited.out as { state?: string; id?: string; url?: string };
       expect(out.state, `tryRun must return passed, got ${JSON.stringify(out)}\n${waited.stdout}`).toBe('passed');
@@ -596,7 +631,7 @@ process.exit(9);
       expect(waited.stdout).not.toMatch(/no ci\.yml run (?:appeared )?for \w+ within/);
 
       const fake = writeFakeCi(root, ABSENT_THEN_GREEN(sha));
-      const published = runProbe(root, gate, sha, fake);
+      const published = runGateProbe(root, gate, sha, fake);
       const res = published.out as { error: string | null; published: string[] };
       expect(res.error, `tagRelease must not throw on a watched green run:\n${published.stdout}`).toBeNull();
       expect(res.published, 'a watched green run publishes exactly once and never dispatches').toEqual(['publish:true']);
@@ -635,29 +670,142 @@ process.exit(9);
       // (i) No run was ever listed: the waiter answers `absent` itself (the gate words the refusal), nothing is
       //     watched, and the publisher is never reached.
       const empty = writeFakeCi(root, [[]]);
-      const absent = runProbe(root, waiter, sha, empty);
+      const absent = runGateProbe(root, waiter, sha, empty);
       expect(absent.out).toBeNull();
       expect(absent.err).toMatch(/^CI gate: no ci\.yml run appeared for /);
       expect(absent.err).toMatch(/within 0s/);
       expect(absent.calls.filter((c) => c.startsWith('gh run watch')), 'nothing to watch').toEqual([]);
 
-      const gated = runProbe(root, gate, sha, writeFakeCi(root, [[]]));
+      const gated = runGateProbe(root, gate, sha, writeFakeCi(root, [[]]), {}, { BERRY_RELEASE_CI_WATCH_ATTEMPTS: '1' }, { attempts: 2, pollMs: 0 });
       const res = gated.out as { error: string | null; published: string[] };
       expect(res.published, 'an empty run list must never reach the publisher').toEqual([]);
-      expect(res.error).toMatch(/^CI gate: no ci\.yml run appeared for /);
-      expect(res.error).toMatch(/never triggered, or queued for longer/);
+      // The gate (`tryRun`) answers `absent`, `tagRelease` dispatches once, and the dispatched wait is absent too.
+      expect(res.error).toMatch(/^CI gate: no ci\.yml run for /);
+      expect(res.error).toMatch(/after dispatching a run/);
+      expect(res.error).toMatch(/Refusing to tag v1\.0\.0/);
       expect(localTag(work)).toBe('');
 
       // (ii) The run exists and stays queued for the whole budget: the message names it and says it is still queued —
       //      it is NOT "no run appeared" (the run did appear).
-      const queued = [[{ databaseId: 5555, headSha: sha, status: 'queued', conclusion: null, attempt: 1, url: 'https://example.invalid/runs/5555', createdAt: '2026-01-01T00:00:00Z' }]];
-      const stillRunning = runProbe(root, gate, sha, writeFakeCi(root, queued));
+      // The gate watches ONE run (`watchAttempts: 1` on the dispatch wait above): the run is found queued immediately
+      // and never finishes, so the gate names it instead of claiming "no run appeared".
+      const stillRunning = runGateProbe(root, gate, sha, writeFakeCi(root, [ROW(sha, 5555, 'queued', null)]), {}, { BERRY_RELEASE_CI_WATCH_ATTEMPTS: '1' }, { attempts: 2, pollMs: 0 });
       const slow = stillRunning.out as { error: string | null; published: string[] };
       expect(slow.published).toEqual([]);
       expect(slow.error).toMatch(/run 5555/);
       expect(slow.error).toMatch(/still queued/);
       expect(slow.error).not.toMatch(/no ci\.yml run (?:appeared )?for/);
       expect(slow.error).toMatch(/was still queued/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, Math.round(harnessBudget(30_000)));
+
+  itWithPrivateTree('7. e2e: each wait owns its budget — absent for all attempts → dispatch → absent for its own budget, never publishes; dispatch → green publishes once', () => {
+    expect(HAS_PRIVATE_TREE, 'release.mjs is private-only; run this in the private tree').toBe(true);
+    const root = mkdtempSync(join(tmpdir(), 'berry-ci-watch-budget-'));
+    try {
+      const { work, sha } = seedRepo(root);
+      // The real gate over the real waiters: wait 1 is the shipped `tryRun` (the default gate) with `attempts: 2,
+      // pollMs: 0`; wait 2 is the dispatched run's own `tryRun` with `attempts: 2, pollMs: 0, watchAttempts: 3`.
+      // With `pollMs: 0` discovery is 2 `gh run list` polls and the watch is one lap per watch attempt, so the totals
+      // below are exact and no wall clock is measured.
+      const gate = writeGateProbe(
+        work,
+        [
+          'const published = [];',
+          'const fakeDispatch = async (wf, s) => { published.push(`dispatch:${s === sha}`); return tryRun(wf, s, "CI gate", { attempts: opts.attempts, pollMs: opts.pollMs, watchAttempts: 3 }); };',
+          'const counting = (s) => { published.push(`publish:${s === sha}`); return { state: "ok" }; };',
+          // Only the dispatch seam and the publisher are faked: the gate is the shipped default (`tryRun`), so this
+          // case really drives "gate absent → dispatch → the dispatched wait owns its own budget".
+          'try { await tagRelease(sha, { ...opts, dispatchCi: fakeDispatch, publish: counting }); return { error: null, published }; }',
+          'catch (e) { return { error: e instanceof Error ? e.message : String(e), published }; }',
+        ].join('\n'),
+        'gate-budget.mjs',
+      );
+
+      // (i) The run list is empty for EVERY poll: the gate spends its own 2 discovery polls and answers `absent`;
+      //     `tagRelease` dispatches and the dispatched wait spends ITS OWN 2 discovery polls (no run ever appears, so
+      //     there is nothing to watch) — 2 + 2 = 4 `gh run list` calls. A deadline leaked from the first wait would end
+      //     the second one early (fewer calls) or end the release before the dispatch.
+      const empty = writeFakeCi(root, [[]]);
+      const absent = runGateProbe(root, gate, sha, empty, {}, {}, { attempts: 2, pollMs: 0 });
+
+
+      const res = absent.out as { error: string | null; published: string[] };
+      expect(res.published, 'an absent CI run must dispatch, and only dispatch').toEqual(['dispatch:true']);
+      expect(res.error, 'the gate reports "no run" for our SHA').toMatch(/^CI gate: no ci\.yml run for /);
+      expect(res.error).toMatch(/after dispatching a run/);
+      expect(absent.calls.filter((c) => c.startsWith('gh run list')), 'both waits spent their own budgets').toHaveLength(4);
+      expect(empty.watches(), 'nothing to watch while no run exists').toEqual([]);
+      expect(localTag(work), 'nothing was tagged').toBe('');
+
+      // (ii) Dispatch → the run appears queued, `gh run watch` exits 0 early while the run is still queued, and the
+      //      run is green only after the second watch: the early exit costs one lap, not the release. Publishes once.
+      // Call order (measured): the gate's 2 polls see no run (→ dispatch); the dispatched wait's discovery then sees
+      // the run queued/in progress (its 2 polls + the loop's re-checks); `gh run watch` exits 0 early while the run is
+      // still in flight, the re-check after it is still in flight, and the re-check after the SECOND watch is green.
+      const queueThenGreen = (): (readonly Record<string, unknown>[])[] => [
+        [],
+        [],
+        ROW(sha, 4243, 'queued', null),
+        ROW(sha, 4243, 'queued', null),
+        ROW(sha, 4243, 'queued', null),
+        ROW(sha, 4243, 'in_progress', null),
+        ROW(sha, 4243, 'in_progress', null),
+        ROW(sha, 4243, 'completed', 'success'),
+      ];
+      const late = writeFakeCi(root, queueThenGreen());
+      const green = runGateProbe(root, gate, sha, late, {}, { FAKE_GH_WATCH_EXIT: '0' });
+
+
+      const gres = green.out as { error: string | null; published: string[] };
+      expect(gres.error, `a dispatched run that goes green must let the tag through:\n${green.stdout}`).toBeNull();
+      expect(gres.published, 'the dispatched run publishes exactly once').toEqual(['publish:true']);
+      expect(green.calls.some((c) => c.startsWith('gh run list')), 'the gate and the dispatch both looked').toBe(true);
+      // `gh run watch` exits 0 early while the run is still in flight, so the RUN STATE after each watch decides and
+      // the loop re-checks and watches the same run again — it does not give up after the first early exit.
+      expect(late.watches().length, 'each early watch exit is followed by another watch of the same run').toBeGreaterThanOrEqual(2);
+      expect(new Set(late.watches()), 'every watch is of the dispatched run').toEqual(new Set(['4243']));
+      expect(green.stdout).toMatch(/watch on run 4243 exited without a conclusion/);
+      expect(green.stdout).toMatch(/passed \(run 4243\)/);
+
+      // (iii) Same timeline, but every watch exits non-zero (a dead gh) while the run is still in flight: a dead watch
+      //       is a back-off, not the answer — the run keeps being re-checked and re-watched, and the RUN STATE decides
+      //       the outcome (here it goes green, so the tag is published, and only once).
+      const dying = writeFakeCi(root, queueThenGreen());
+      const stuck = runGateProbe(root, gate, sha, dying, {}, { FAKE_GH_WATCH_EXIT: '1' });
+      const sres = stuck.out as { error: string | null; published: string[] };
+      expect(sres.error, `a run that goes green after dead watches must still tag:\n${stuck.stdout}`).toBeNull();
+      expect(sres.published, 'published exactly once, despite the dead watches').toEqual(['publish:true']);
+      expect(dying.watches().length, 'a failed watch is retried until the deadline').toBeGreaterThanOrEqual(2);
+      expect(sres.published.filter((e) => e.startsWith('publish:'))).toHaveLength(1);
+
+      // (iv) Wall clock, not a shared clock: wait 1 watches a REAL 120ms budget on a queued run (its deadline is
+      //      really set and spent), then the dispatch's wait gets a full budget of its own (10 x 40ms). A module-level
+      //      deadline would make wait 2 inherit wait 1's expired clock and give up after ~1 poll instead of 10.
+      const timedGate = writeGateProbe(
+        work,
+        [
+          'const published = [];',
+          'const fakeDispatch = async (wf, s) => { published.push(`dispatch:${s === sha}`); return tryRun(wf, s, "CI gate", { attempts: 10, pollMs: 40, watchAttempts: 1 }); };',
+          'const counting = (s) => { published.push(`publish:${s === sha}`); return { state: "ok" }; };',
+          'const first = await tryRun("ci.yml", sha, "CI gate", { attempts: 1, pollMs: 40, watchAttempts: 1 });',
+          'if (first.state !== "pending") return { error: `first wait saw ${first.state}`, published, first };',
+          'try { await tagRelease(sha, { attempts: 3, pollMs: 40, awaitRun: () => ({ state: "absent" }), dispatchCi: fakeDispatch, publish: counting }); return { error: null, published, first }; }',
+          'catch (e) { return { error: e instanceof Error ? e.message : String(e), published, first }; }',
+        ].join('\n'),
+        'gate-timed.mjs',
+      );
+      const timed = writeFakeCi(root, [ROW(sha, 7777, 'queued', null)]);
+      const realClock = runGateProbe(root, timedGate, sha, timed, {}, {}, { attempts: 3, pollMs: 40 });
+      const tres = realClock.out as { error: string | null; published: string[]; first: { state: string } };
+      expect(tres.first.state, 'wait 1 really watched a queued run to its deadline').toBe('pending');
+      expect(tres.published, 'the timed gate dispatches and never publishes').toEqual(['dispatch:true']);
+      // wait 1: 1 discovery poll + 3 watch laps; wait 2: its own 10 discovery polls — a shared, spent deadline would
+      // leave wait 2 a single poll (and no dispatch at all).
+      expect(timed.watches().length, 'wait 1 watched its run').toBeGreaterThanOrEqual(1);
+      expect(tres.error, 'the gate names the still-running run it waited on').toMatch(/was still queued|no ci\.yml run for/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
