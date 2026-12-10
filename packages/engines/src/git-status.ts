@@ -734,14 +734,26 @@ export async function listDirtyInternal(repoRoot: string): Promise<DirtyListDeta
  */
 export async function dropPhantomUntracked(repoRoot: string, out: DirtyPathEntry[]): Promise<void> {
   if (!out.some((e) => e.untracked && e.status === '?')) return;
-  const res = await execHardenedGit(repoRoot, ['ls-files', '-z']);
+  // `--literal-pathspecs`: never let a pathspec-looking argument be glob/secondary-expanded; the listing must be exact.
+  const res = await execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-files', '-z']);
   if (res.exitCode !== 0) return;
-  const tracked = new Set(res.stdout.split('\0').filter(Boolean));
+  const tracked = new Set(res.stdout.split('\0').filter(Boolean).map(phantomCompareKey));
   if (tracked.size === 0) return;
   for (let i = out.length - 1; i >= 0; i -= 1) {
     const e = out[i]!;
-    if (e.untracked && e.status === '?' && tracked.has(e.path)) out.splice(i, 1);
+    if (e.untracked && e.status === '?' && tracked.has(phantomCompareKey(e.path))) out.splice(i, 1);
   }
+}
+
+/**
+ * Comparison key for `dropPhantomUntracked`: git 2.56 (split-index + `core.untrackedCache`) may report `ls-files` paths
+ * with a `./` prefix while `status` reports them bare. Raw string equality then matched nothing and every tracked file
+ * was kept as a phantom untracked entry; both sides are normalized (and any residual leading `./` stripped) first.
+ */
+export function phantomCompareKey(path: string): string {
+  let key = normalizePosixPath(path);
+  while (key.startsWith('./')) key = key.slice(2);
+  return key;
 }
 
 export async function listDirtyPaths(repoRoot: string): Promise<readonly DirtyPathEntry[]> {
