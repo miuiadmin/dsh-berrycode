@@ -1831,20 +1831,30 @@ async function runIndexFormatCharacterization({ mainRepo, cfg, firstSvc, exposed
     assert.ok(!lsCorrupt.includes(`${cfg.dir}/${cfg.svcId(1)}/src/unit.mjs`), 'Corrupted split must lose real paths');
     const cpCorrupt = await verifyGitControlPlane(mainRepo);
     assert.equal(cpCorrupt.ok, true, 'Engine fallback trusts git plumbing: control plane stays PASS on the git-corrupted index');
+    // Contract (two legitimate outcomes, both honest):
+    //   (a1) THROW_WITH_GOVERNED_ERROR: `err.code === 'FIREWALL_BLOCKED'` and the message carries
+    //        `git status unavailable` (fail-closed; a raw error escaping is a breach);
+    //   (a2) LIST_WITH_ZERO_PHANTOM: a listing is returned with no phantom untracked entry (tracked paths that
+    //        `git status` misreported as `?` are cross-checked away against ls-files ∪ ls-tree). A phantom entry is
+    //        still a breach.
     try {
       const dirtyCorrupt = await listDirtyPaths(mainRepo);
       const phantom = dirtyCorrupt.filter((d) => d.untracked).length;
-      assert.ok(phantom > 0, `Corrupted split must make tracked files phantom-dirty, got ${phantom}`);
-      corruptStatus = `status=PHANTOM(phantomDirty=${dirtyCorrupt.length})`;
+      assert.equal(
+        phantom,
+        0,
+        `Corrupted split must not invent phantom untracked entries (either a governed FIREWALL_BLOCKED "git status unavailable" throw, or a listing with phantom=0), got ${phantom}: ${JSON.stringify(dirtyCorrupt.slice(0, 5))}`,
+      );
+      corruptStatus = `status=LIST_WITH_ZERO_PHANTOM(phantom=0,dirty=${dirtyCorrupt.length})`;
     } catch (err) {
-      assert.equal(err?.code, 'FIREWALL_BLOCKED', `git-status failure must be governed by .code, got ${err?.name ?? typeof err}`);
-      assert.ok(String(err?.message ?? '').includes('git status unavailable'));
-      corruptStatus = 'status=GOVERNED_FAIL_CLOSED(FIREWALL_BLOCKED)';
+      assert.equal(err?.code, 'FIREWALL_BLOCKED', `git-status failure must be governed by .code, got ${err?.name ?? typeof err}: ${String(err?.message ?? err)}`);
+      assert.ok(String(err?.message ?? '').includes('git status unavailable'), `governed failure must carry "git status unavailable", got: ${String(err?.message ?? '')}`);
+      corruptStatus = 'status=THROW_WITH_GOVERNED_ERROR(FIREWALL_BLOCKED, git status unavailable)';
     }
     const mark = gitTry(mainRepo, ['update-index', '--assume-unchanged', `${cfg.dir}/${firstSvc}/tests/unit.test.mjs`]);
     assert.notEqual(mark.status, 0, 'git cannot even mark flags on the corrupted split');
     exposedBugs.push(
-      `UPSTREAM ${gitVersion}: feature.manyFiles=true (implicit index.skipHash=true) + update-index --split-index writes a zero-trailer shared base (sharedindex.0{40}) and corrupts v4 path expansion (ls-files loses real paths). BerryCode scanIndexClean falls back safely (version gate + zero-trailer checksum gate); failing git status is governed as FIREWALL_BLOCKED instead of escaping raw.`,
+      `UPSTREAM ${gitVersion}: feature.manyFiles=true (implicit index.skipHash=true) + update-index --split-index writes a zero-trailer shared base (sharedindex.0{40}) and corrupts v4 path expansion (ls-files loses real paths). BerryCode scanIndexClean falls back safely (version gate + zero-trailer checksum gate); on the corrupted index the engine is either governed as FIREWALL_BLOCKED (${corruptStatus}) or returns a listing whose phantom untracked entries are cross-checked away against ls-files/ls-tree, leaving phantom=0 — neither a phantom entry nor a raw error escapes.`,
     );
   } else {
     const lsOk = gitSync(mainRepo, ['ls-files']);

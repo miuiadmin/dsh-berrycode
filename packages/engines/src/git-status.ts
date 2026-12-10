@@ -6,6 +6,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { normalizePosixPath, type GitControlPlaneCheck } from '@berrycode/core';
 import {
+  type ExecGitResult,
   execHardenedGit,
   GitStatusUnavailableError,
   HEAVY_IGNORED_DIRS,
@@ -738,6 +739,22 @@ const splitNul = (stdout: string): string[] => stdout.split(String.fromCharCode(
 const INDEX_GONE_STATUSES: ReadonlySet<string> = new Set(['D.', 'AD']);
 
 /**
+ * Cross-check sources (`ls-files` / `ls-tree`) are advisory, never authoritative: `execHardenedGit` normally resolves to
+ * an exit code, but a spawn/hardening failure can reject instead. Any rejection is folded into an "unavailable" answer
+ * (`exitCode 128`, empty listing) so the original exception never escapes `listDirtyPaths` and cannot change the error
+ * shape callers see (a status success must stay a success; a status failure stays `GitStatusUnavailableError`). Skipping
+ * a source only shrinks the tracked union — see the discard policy of `dropPhantomUntracked`, which discards nothing when
+ * the union is empty, so fail-closed behaviour is unchanged (a throwing source can never make MORE entries disappear).
+ */
+async function optionalTrackedSource(run: () => Promise<ExecGitResult>): Promise<ExecGitResult> {
+  try {
+    return await run();
+  } catch {
+    return { stdout: '', stderr: 'tracked-source-unavailable', exitCode: 128 };
+  }
+}
+
+/**
  * R5 (seen on CI with git 2.56 + split-index + core.untrackedCache): `status --porcelain=v2 -uall` listed every tracked
  * path as `?`. A path present in the index or in `HEAD` is tracked by definition, so such entries are dropped. The
  * cross-check runs only when the status output contains untracked entries.
@@ -753,6 +770,9 @@ const INDEX_GONE_STATUSES: ReadonlySet<string> = new Set(['D.', 'AD']);
  * were tracked by the index are dropped as untracked **and** as `D` / `A` index-vs-HEAD records. Under a readable index
  * a `D` record means "deleted from the index", which is the caller's business — it is never touched.
  *
+ * Failure containment: a cross-check source that rejects or exits non-zero is treated as unavailable (empty listing) —
+ * it never escapes as a raw exception, so it can never turn a successful status into a different error shape.
+ *
  * Discard policy is conservative:
  *  - both sources unavailable (union empty) → discard nothing (fail-closed, as before);
  *  - every reported untracked entry hit the union → the listing as a whole is phantom, drop them all (R5 shape);
@@ -764,8 +784,8 @@ export async function dropPhantomUntracked(repoRoot: string, out: DirtyPathEntry
   if (untracked.length === 0) return;
   // `--literal-pathspecs`: never let a pathspec-looking argument be glob/secondary-expanded; the listings must be exact.
   // Sequential on purpose: the R5 path is the common case, and both listings are cheap compared to one `git status`.
-  const lsFiles = await execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-files', '-z']);
-  const lsTree = await execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--name-only', 'HEAD']);
+  const lsFiles = await optionalTrackedSource(() => execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-files', '-z']));
+  const lsTree = await optionalTrackedSource(() => execHardenedGit(repoRoot, ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--name-only', 'HEAD']));
   const tracked = new Set<string>();
   for (const res of [lsFiles, lsTree]) {
     // A source that failed contributes nothing; only a source that answered may enlarge the union.

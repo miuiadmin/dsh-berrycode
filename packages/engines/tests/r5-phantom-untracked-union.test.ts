@@ -23,6 +23,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 /** 仅拦截 `ls-files` / `ls-tree`；未设置的那一项转调真实实现（真实临时仓、真实 argv）。 */
 const gitExec = vi.hoisted(() => ({
   intercept: false,
+  /** 注入「交叉核对来源抛裸异常」：模拟 spawn/加固层 reject（真实实现多为 resolve 出 exitCode，此路径是一次未覆盖的逃逸）。 */
+  throwOn: new Set<string>(),
   lsFiles: null as null | { readonly stdout: string; readonly exitCode?: number },
   lsTree: null as null | { readonly stdout: string; readonly exitCode?: number },
 }));
@@ -33,6 +35,13 @@ vi.mock('../src/git-exec.js', async (importOriginal) => {
     ...actual,
     execHardenedGit: async (root: string, args: readonly string[], opts?: unknown) => {
       if (gitExec.intercept) {
+        // 只命中交叉核对的两条精确 argv（`resolveHeadGitlinks` 的 ls-tree 等其他调用点不受影响）。
+        if (gitExec.throwOn.has('ls-files') && args.join(' ') === '--literal-pathspecs ls-files -z') {
+          throw new Error('injected ls-files spawn failure');
+        }
+        if (gitExec.throwOn.has('ls-tree') && args.join(' ') === '--literal-pathspecs ls-tree -r -z --name-only HEAD') {
+          throw new Error('injected ls-tree spawn failure');
+        }
         if (args.includes('ls-files') && gitExec.lsFiles) {
           return { stdout: gitExec.lsFiles.stdout, stderr: '', exitCode: gitExec.lsFiles.exitCode ?? 0 };
         }
@@ -46,6 +55,9 @@ vi.mock('../src/git-exec.js', async (importOriginal) => {
 });
 
 const { dropPhantomUntracked, listDirtyPaths, phantomCompareKey } = await import('../src/git-status.js');
+/** 被 mock 的 `git-exec` 模块：用来反证注入的 reject 确实发生（否则 (B3)/(B4) 是空转）。 */
+const { execHardenedGit: mockedExecGit } = await import('../src/git-exec.js');
+const gitExecCall = (repo: string) => mockedExecGit(repo, ['--literal-pathspecs', 'ls-files', '-z']);
 
 const GIT_ENV = {
   ...process.env,
@@ -74,6 +86,7 @@ const records = (listing: string): string[] => listing.split(String.fromCharCode
 
 afterEach(() => {
   gitExec.intercept = false;
+  gitExec.throwOn.clear();
   gitExec.lsFiles = null;
   gitExec.lsTree = null;
   while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -147,6 +160,44 @@ describe('R5 多源并集：ls-files ∪ ls-tree(-r --name-only HEAD)', () => {
     const out = [{ path: 'real.txt', untracked: true, status: '?' }];
     await dropPhantomUntracked(repo, out);
     expect(fmt(out)).toEqual(['? real.txt']);
+  });
+
+  it('(B3) 交叉核对来源抛裸异常时按「该来源不可用」跳过：不冒泡、保留真实未跟踪条目（回归）', async () => {
+    const repo = initRepo();
+    // 两个来源都 reject → 等价于两源不可用（并集为空）→ 绝不丢弃，且异常不得逃逸出 dropPhantomUntracked。
+    gitExec.intercept = true;
+    gitExec.throwOn.add('ls-files');
+    gitExec.throwOn.add('ls-tree');
+    const out = [
+      { path: 'tracked.txt', untracked: true, status: '?' },
+      { path: 'untracked.txt', untracked: true, status: '?' },
+    ];
+    await expect(dropPhantomUntracked(repo, out)).resolves.toBeUndefined();
+    expect(fmt(out)).toEqual(['? tracked.txt', '? untracked.txt']);
+  });
+
+  it('(B4) 端到端：一源 reject、另一源可用 → 只按可用来源裁剪，status 成功形态不变，异常不冒泡', async () => {
+    const repo = initRepo();
+    expect(fmt(await listDirtyPaths(repo))).toEqual(['.M tracked.txt', '? untracked.txt']);
+    fs.rmSync(path.join(repo, '.git', 'index'));
+    // ls-files 抛异常（被当作不可用），ls-tree 仍从 HEAD 树给出两个已跟踪路径。
+    gitExec.intercept = true;
+    gitExec.throwOn.add('ls-files');
+    const dirty = await listDirtyPaths(repo);
+    // 幻影被删、真实未跟踪保留；绝不因为一处异常变成 FIREWALL_BLOCKED 之类的另一种错误形态。
+    expect(fmt(dirty)).toEqual(['? untracked.txt']);
+    expect(dirty.every((d) => !d.untracked || d.status !== '?' || d.path === 'untracked.txt')).toBe(true);
+  });
+
+  it('(B5) 注入有效性反证：同一注入直接在 execHardenedGit 处 reject，而 listDirtyPaths 不冒泡', async () => {
+    const repo = initRepo();
+    gitExec.intercept = true;
+    gitExec.throwOn.add('ls-files');
+    gitExec.throwOn.add('ls-tree');
+    // 直接调用被 mock 的 execHardenedGit 证明注入生效（否则本组用例是空转）。
+    await expect(gitExecCall(repo)).rejects.toThrow(/injected ls-files spawn failure/);
+    // 再证明 listDirtyPaths 不会冒泡同一异常（正常返回列表，不抛出）。
+    await expect(listDirtyPaths(repo)).resolves.toBeTruthy();
   });
 
   it('(C) 解析层：status 未跟踪条目 100% 命中并集 → 整体丢弃（R5 形态），且不碰非未跟踪条目', async () => {
