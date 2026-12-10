@@ -1130,6 +1130,19 @@ describe('release workflow security & checksum pack contract', () => {
       expect(logs, 'the red gate must leave exactly one log').toHaveLength(1);
       expect(logs[0].name).toMatch(/-typecheck\.log$/);
       const text = logs[0].text;
+      // Traceability: the log's FIRST line is the startup line — script commit, target (private/main) commit, argv —
+      // and the script sha is a real `git rev-parse --short` answer for the tree this run started from (the temp repo).
+      const headShort = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+      expect(headShort, 'the temp repo must report a short sha').toMatch(/^[0-9a-f]{7,}$/);
+      const trace = text.split('\n')[0];
+      // The hashes are [0-9a-f]{4,}: git widens the abbreviation past 7 only for a large object set, and a repo whose
+      // commits are all created in the same second can see that already in a two-commit temp repo.
+      expect(trace, `the failure log must start with the [release] script@… line, got ${JSON.stringify(trace)}`).toMatch(
+        /^\[release\] script@(?:[0-9a-f]{4,}|unknown) target=(?:[0-9a-f]{4,}|unknown) argv=/,
+      );
+      expect(trace, 'the script sha must be the short sha of the commit the release started from (and contains a sha)').toContain(`script@${headShort}`);
+      // No private/main in the temp repo → the target renders as unknown, never a made-up sha.
+      expect(trace, 'an absent private/main must not invent a target sha').toContain('target=unknown ');
       // Quoted so it can be pasted back into a shell: the failing command is the gate command, not a summary.
       expect(text).toContain(`command   : node -e 'console.log("TS2322 broken"); console.error("tsc stderr detail"); process.exit(2)'`);
       expect(text).toMatch(/^exit code : 2$/m);
