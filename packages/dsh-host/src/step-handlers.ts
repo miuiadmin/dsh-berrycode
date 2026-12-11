@@ -43,7 +43,7 @@ import {
   type UpsertUnitInput,
 } from '@berrycode/engines';
 import { listBaseCommitFiles, toCanonicalBaseRelPath } from './bridges/firewall-post-exec.js';
-import { sha256FileCached } from './bridges/firewall-helpers.js';
+import { closureCoveredPaths, findLockedBaselineDrift, loadClaimLockedBaseline, sha256FileCached } from './bridges/firewall-helpers.js';
 import type { DshPluginConfig, DshToolResult, DshToolRunContext } from './dsh-types.js';
 import {
   applyTr,
@@ -65,7 +65,7 @@ import {
   type ToolHostHooks,
 } from './plan-handlers.js';
 import { applyFsmTransition, checkStopEvent, drainAndReleaseRun, inFlightWriterGate, isWorkspaceCleanForCancel } from './commands.js';
-import { asStr, type BerrycodeRuntimeState, type BerrycodeServiceImpl } from './service.js';
+import { asStr, pauseRunInStore, type BerrycodeRuntimeState, type BerrycodeServiceImpl } from './service.js';
 import { classifyOracleForRedReceipt, readOracleLocksViaStore } from './v2-enforcement.js';
 import { isBaselineAttributedFailure, rerunDeferredWave0Oracles } from './v2-oracle-baseline.js';
 import {
@@ -1135,6 +1135,27 @@ function ensureLadderLoaded(store: RunContext['store'], mem: HostMem, runId: str
   mem.ladder.set(runId, { infraRetries: 0, flakeIsolations });
 }
 
+/**
+ * R3-F3：`claim_unit` 持久化的锁定基线也可能在「两次派发之间」被分离守护进程或人工改掉，`submit_unit` 必须与
+ * `write`（pre-exec）一样失败关闭——否则直接 submit 就能让被篡改的锁定测试通过验证。返回漂移说明，无漂移为 null。
+ */
+function submitUnitLockedDrift(
+  state: BerrycodeRuntimeState,
+  store: RunContext['store'],
+  runId: string,
+  workspaceRoot: string,
+): string | null {
+  const claimBaseline = loadClaimLockedBaseline(store, runId);
+  if (!claimBaseline) return null;
+  const covered = closureCoveredPaths(store.getOracleMetaMap(runId));
+  const drifted = findLockedBaselineDrift(workspaceRoot, claimBaseline, covered);
+  if (drifted.length === 0) return null;
+  const plural = drifted.length > 1 ? 's' : '';
+  const msg = `locked file${plural} changed outside a wrapped dispatch since claim_unit: ${drifted.slice(0, 5).join(', ')}`;
+  pauseRunInStore(state, store, runId, 'CONTROL_PLANE_TAMPERED', { detail: msg });
+  return msg;
+}
+
 async function handleSubmitUnitAction(
   args: Record<string, unknown>,
   exec: DshToolRunContext,
@@ -1167,6 +1188,8 @@ async function handleSubmitUnitAction(
       `Unit ${unitId} does not match claimed active_unit_id ${run.activeUnitId}`,
     );
   }
+  const driftMsg = submitUnitLockedDrift(state, store, run.runId, binding.workspaceRoot);
+  if (driftMsg !== null) return errRes('CONTROL_PLANE_TAMPERED', driftMsg);
   const claimedSha = asStr(args.commitSha);
   if (claimedSha && claimedSha !== unit.commitSha) {
     const real = await isCommitInRepo(binding.workspaceRoot, claimedSha);
