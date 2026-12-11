@@ -3,6 +3,10 @@
  * `git status` prunes these trees and the top-level directory fingerprint misses in-place overwrites,
  * so reconcile compares a per-entry (dev, ino, size, mode, mtime, ctime, link target) map captured
  * before and after dispatch. Symlinks are not followed. Over budget => `truncated`, and reconcile fails closed.
+ *
+ * Test seam: the walk reads entries through the `stats` option (`lstat` / `readdir` / `readlink`). It defaults to the
+ * real `node:fs`, so production callers are unchanged; tests inject a scripted `lstat` to pin the fingerprint contract
+ * without depending on a file system allocator (inode numbers, timestamps).
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -21,20 +25,43 @@ export interface HeavyWalkResult {
   readonly elapsedMs: number;
 }
 
+/** The stat/listing primitives the walk needs; defaults to `node:fs` (the option exists so tests can inject stats). */
+export interface HeavyWalkStats {
+  readonly lstat: (abs: string) => fs.Stats;
+  readonly readdir: (abs: string) => string[];
+  readonly readlink: (abs: string) => string;
+}
+
+export interface HeavyWalkOptions {
+  readonly stats?: HeavyWalkStats;
+}
+
+const NODE_FS_STATS: HeavyWalkStats = {
+  lstat: (abs) => fs.lstatSync(abs),
+  readdir: (abs) => fs.readdirSync(abs),
+  readlink: (abs) => fs.readlinkSync(abs),
+};
+
+/** Per-entry fingerprint string: `d:` for directories, `f:`/`l:` (+ `>target` for symlinks) otherwise. */
+export function fingerprintEntry(st: fs.Stats, linkTarget?: string): string {
+  // Directory mtime/ctime only reflect entry churn, which the child-entry set diff already reports.
+  if (st.isDirectory()) return `d:${st.dev}:${st.ino}:${st.mode}`;
+  const kind = st.isSymbolicLink() ? 'l' : 'f';
+  const link = st.isSymbolicLink() ? `>${linkTarget ?? ''}` : '';
+  return `${kind}:${st.dev}:${st.ino}:${st.size}:${st.mode}:${st.mtimeMs}:${st.ctimeMs}${link}`;
+}
+
 interface WalkState {
   readonly root: string;
   readonly budget: HeavyWalkBudget;
+  readonly stats: HeavyWalkStats;
   readonly started: number;
   readonly entries: Map<string, string>;
   truncated: boolean;
 }
 
-function fingerprint(abs: string, st: fs.Stats): string {
-  const link = st.isSymbolicLink() ? `>${fs.readlinkSync(abs)}` : '';
-  // Directory mtime/ctime only reflect entry churn, which the child-entry set diff already reports.
-  if (st.isDirectory()) return `d:${st.dev}:${st.ino}:${st.mode}`;
-  const kind = st.isSymbolicLink() ? 'l' : 'f';
-  return `${kind}:${st.dev}:${st.ino}:${st.size}:${st.mode}:${st.mtimeMs}:${st.ctimeMs}${link}`;
+function fingerprint(ws: WalkState, abs: string, st: fs.Stats): string {
+  return fingerprintEntry(st, st.isSymbolicLink() ? ws.stats.readlink(abs) : undefined);
 }
 
 function overBudget(ws: WalkState): boolean {
@@ -48,7 +75,7 @@ function walkDir(ws: WalkState, rel: string): void {
     const dirRel = stack.pop()!;
     let names: string[];
     try {
-      names = fs.readdirSync(path.join(ws.root, dirRel));
+      names = ws.stats.readdir(path.join(ws.root, dirRel));
     } catch {
       continue;
     }
@@ -61,8 +88,8 @@ function walkDir(ws: WalkState, rel: string): void {
       const childRel = `${dirRel}/${name}`;
       const abs = path.join(ws.root, childRel);
       try {
-        const st = fs.lstatSync(abs);
-        ws.entries.set(childRel, fingerprint(abs, st));
+        const st = ws.stats.lstat(abs);
+        ws.entries.set(childRel, fingerprint(ws, abs, st));
         if (st.isDirectory()) stack.push(childRel);
       } catch {
         // vanished mid-walk: absence is compared on the other side
@@ -72,16 +99,28 @@ function walkDir(ws: WalkState, rel: string): void {
 }
 
 /** Walk every heavy dir (repo-relative, `.git` excluded); nested heavy dirs are covered once by their outermost ancestor. */
-export function walkHeavyDirs(repoRoot: string, heavyDirs: Iterable<string>, budget: HeavyWalkBudget): HeavyWalkResult {
+export function walkHeavyDirs(
+  repoRoot: string,
+  heavyDirs: Iterable<string>,
+  budget: HeavyWalkBudget,
+  options: HeavyWalkOptions = {},
+): HeavyWalkResult {
   const dirs = [...new Set(heavyDirs)].filter((d) => d !== '.git' && !d.split('/').includes('.git')).sort();
   const outer = dirs.filter((d, i) => !dirs.slice(0, i).some((p) => d.startsWith(`${p}/`)));
-  const ws: WalkState = { root: repoRoot, budget, started: performance.now(), entries: new Map(), truncated: false };
+  const ws: WalkState = {
+    root: repoRoot,
+    budget,
+    stats: options.stats ?? NODE_FS_STATS,
+    started: performance.now(),
+    entries: new Map(),
+    truncated: false,
+  };
   for (const d of outer) {
     if (ws.truncated) break;
     try {
       const abs = path.join(repoRoot, d);
-      const st = fs.lstatSync(abs);
-      ws.entries.set(d, fingerprint(abs, st));
+      const st = ws.stats.lstat(abs);
+      ws.entries.set(d, fingerprint(ws, abs, st));
       if (st.isDirectory()) walkDir(ws, d);
     } catch {
       // absent

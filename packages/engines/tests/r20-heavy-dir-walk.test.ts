@@ -11,7 +11,12 @@
  *     changes".
  *
  * No case depends on network, real file sizes or upstream tool versions:
- *   - fingerprint cases read their expected stat values back from the very file they walked (exact on any fs);
+ *   - the fingerprint CONTRACT cases (which stat fields are load-bearing, and that two entries differing only in one
+ *     of them never collide) are pure: they feed the walk scripted `lstat` values through the injectable `stats` seam,
+ *     so no real file system allocator is involved;
+ *   - the remaining real-fs fingerprint cases only read the stat values they expect back from the very file they
+ *     walked, so they hold on any fs; nothing assumes an inode number is fresh after a delete+recreate (inode reuse is
+ *     an allocator property of the file system — ext4/overlayfs reuse, APFS tends not to — not a contract);
  *   - budget cases walk one fixed tiny fixture with a scripted clock and assert on the SORTED kept set, so neither the
  *     wall clock nor a file system's `readdir` order can move them;
  *   - the caller contract case drives the real `GitWorkspaceEngine` in a temp git repo.
@@ -28,9 +33,12 @@ import {
   DEFAULT_HEAVY_WALK_MAX_ENTRIES,
   DEFAULT_HEAVY_WALK_MAX_MS,
   diffHeavyWalks,
+  fingerprintEntry,
   walkHeavyDirs,
   type HeavyWalkBudget,
+  type HeavyWalkOptions,
   type HeavyWalkResult,
+  type HeavyWalkStats,
 } from '../src/heavy-dir-walk.js';
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -83,6 +91,121 @@ const linkFp = (st: fs.Stats, target: string): string =>
 const dirFp = (st: fs.Stats): string => `d:${st.dev}:${st.ino}:${st.mode}`;
 
 const UNLIMITED: HeavyWalkBudget = { maxEntries: DEFAULT_HEAVY_WALK_MAX_ENTRIES, maxMs: DEFAULT_HEAVY_WALK_MAX_MS };
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Injected stats: pure fingerprint contract cases (no file system allocator involved)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** The stat fields a fingerprint reads (plus the kind predicates the walk branches on). */
+type FakeStatFields = {
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+  readonly mode: number;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+};
+
+/**
+ * A `Stats` stand-in holding exactly `fields`: the permissions file type of `mode` decides `isDirectory`/`isFile`/
+ * `isSymbolicLink` the way the real `Stats` getters do.
+ */
+function fakeStats(fields: FakeStatFields, type: 'file' | 'dir' | 'symlink' = 'file'): fs.Stats {
+  const S_IFMT = 0o170000;
+  const typeBits = type === 'dir' ? 0o040000 : type === 'symlink' ? 0o120000 : 0o100000;
+  const mode = (fields.mode & ~S_IFMT) | typeBits;
+  return {
+    ...fields,
+    mode,
+    isFile: () => type === 'file',
+    isDirectory: () => type === 'dir',
+    isSymbolicLink: () => type === 'symlink',
+    isBlockDevice: () => false,
+    isCharacterDevice: () => false,
+    isFIFO: () => false,
+    isSocket: () => false,
+  } as unknown as fs.Stats;
+}
+
+const BASE_STAT: FakeStatFields = {
+  dev: 16_777_219,
+  ino: 42,
+  size: 7,
+  mode: 0o100644,
+  mtimeMs: 1_700_000_000_000,
+  ctimeMs: 1_700_000_000_500,
+};
+
+const dirStat = (ino: number): fs.Stats => fakeStats({ ...BASE_STAT, ino, mode: 0o040755 }, 'dir');
+
+/** Injected stats answering from `byAbs` only; anything else is a vanished entry. */
+function fakeStatsSeam(byAbs: ReadonlyMap<string, fs.Stats>): HeavyWalkStats {
+  const enoent = (what: string, abs: string): never => {
+    throw Object.assign(new Error(`ENOENT: no such file or directory, ${what} '${abs}'`), { code: 'ENOENT' });
+  };
+  return {
+    lstat: (abs) => byAbs.get(abs) ?? enoent('lstat', abs),
+    readdir: (abs) => {
+      if (!byAbs.has(abs)) enoent('scandir', abs);
+      const prefix = `${abs}${path.sep}`;
+      return [...byAbs.keys()]
+        .filter((k) => k.startsWith(prefix) && !k.slice(prefix.length).includes(path.sep))
+        .map((k) => k.slice(prefix.length));
+    },
+    readlink: (abs) => enoent('readlink', abs),
+  };
+}
+
+/** Fingerprint and diff of two in-memory walks (`pre` vs `post`) over one repo root, with injected stats only. */
+function fakeWalkPair(
+  root: string,
+  dir: string,
+  pre: ReadonlyMap<string, fs.Stats>,
+  post: ReadonlyMap<string, fs.Stats>,
+): { readonly pre: string | undefined; readonly post: string | undefined; readonly changed: readonly string[] } {
+  const key = `${root}${path.sep}${dir.split('/').join(path.sep)}`;
+  const walk = (byAbs: ReadonlyMap<string, fs.Stats>): ReadonlyMap<string, string> =>
+    walkHeavyDirs(root, [dir], UNLIMITED, { stats: fakeStatsSeam(byAbs) }).entries;
+  const preEntries = walk(pre);
+  const postEntries = walk(post);
+  // The heavy dir itself is recorded by the caller before walking the stat seam; report it the same way.
+  const seed = (byAbs: ReadonlyMap<string, fs.Stats>, entries: Map<string, string>): void => {
+    if (entries.has(dir)) return; // walked for real
+    const st = dir === '' ? undefined : byAbs.get(key);
+    if (st) entries.set(dir, fingerprintEntry(st));
+  };
+  const preSeeded = new Map(preEntries);
+  const postSeeded = new Map(postEntries);
+  seed(pre, preSeeded);
+  seed(post, postSeeded);
+  return { pre: preSeeded.get(dir), post: postSeeded.get(dir), changed: diffHeavyWalks(preSeeded, postSeeded) };
+}
+
+/** The exact fingerprint string the walk's contract prescribes for one injected stat. */
+const fpOfStat = (st: fs.Stats, linkTarget?: string): string => fingerprintEntry(st, linkTarget);
+
+/** Fingerprint the walk actually reports for `heavy/<entry>` under injected stats (chain dirs are plain dirs). */
+function walkFp(entry: string, st: fs.Stats, options?: HeavyWalkOptions): string {
+  const root = makeTemp('berry-r20-fake-');
+  const rel = `heavy/${entry}`;
+  const byAbs = new Map<string, fs.Stats>();
+  // The temp root exists for real (the walk resolves paths through it) but every stat is injected.
+  for (const dir of chain(rel).slice(0, -1)) {
+    fs.mkdirSync(path.join(root, dir), { recursive: true });
+    byAbs.set(path.join(root, dir), dirStat(9_000 + dir.length));
+  }
+  byAbs.set(path.join(root, rel), st);
+  const res = walkHeavyDirs(root, ['heavy'], UNLIMITED, { ...options, stats: options?.stats ?? fakeStatsSeam(byAbs) });
+  const fp = res.entries.get(rel);
+  expect(fp, `${rel} was not fingerprinted`).toBeDefined();
+  return fp!;
+}
+
+/** Relative paths of one `a/b/c` chain: every ancestor directory, then the entry itself. */
+function chain(rel: string): string[] {
+  const parts = rel.split('/');
+  return parts.map((_, i) => parts.slice(0, i + 1).join('/'));
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Budget fixture: one fixed tiny tree, walked under the production budget with a stubbed clock
@@ -163,22 +286,78 @@ describe('R20 heavy-dir-walk: fingerprint signal', () => {
     expect([...got.keys()].sort()).toEqual(['heavy', 'heavy/b.js', 'heavy/lib', 'heavy/lib/a.js']);
   });
 
-  it('every fingerprinted field is load-bearing: ino (same bytes), size, mode and mtime each move the fingerprint', () => {
+  it('injected stats: two FakeStats differing ONLY in ino never share a fingerprint (the walk and the pure form)', () => {
+    // Contract, not file system: the fingerprint is injective over (dev, ino, size, mode, mtimeMs, ctimeMs). Whether a
+    // delete+recreate actually lands on a FRESH inode number is an allocator property of the fs (ext4/overlayfs reuse,
+    // APFS tends not to); nothing below touches the disk, the stats are injected into the walk.
+    const before = fakeStats(BASE_STAT);
+    const after = fakeStats({ ...BASE_STAT, ino: BASE_STAT.ino + 1 });
+    const expected = `f:${BASE_STAT.dev}:${BASE_STAT.ino}:${BASE_STAT.size}:${BASE_STAT.mode}:${BASE_STAT.mtimeMs}:${BASE_STAT.ctimeMs}`;
+
+    expect(fpOfStat(before)).toBe(expected);
+    expect(fpOfStat(after)).not.toBe(expected);
+    expect(walkFp('x.js', before)).toBe(expected);
+    expect(walkFp('x.js', after)).not.toBe(expected);
+    expect(walkFp('x.js', before)).not.toBe(walkFp('x.js', after));
+
+    // ... and through the diff the caller consumes: same key, same bytes, only ino moved -> reported as changed.
+    const root = makeTemp('berry-r20-fake-diff-');
+    const file = `${root}${path.sep}heavy${path.sep}x.js`;
+    const pair = fakeWalkPair(root, 'heavy/x.js', new Map([[file, before]]), new Map([[file, after]]));
+    expect(pair.pre).not.toBe(pair.post);
+    expect(pair.changed).toEqual(['heavy/x.js']);
+  });
+
+  it('injected stats: each of dev / size / mode / mtimeMs / ctimeMs, alone, moves the fingerprint (and only its own slot)', () => {
+    const base = walkFp('x.js', fakeStats(BASE_STAT));
+    const slotOf = (fp: string): string[] => fp.slice(2).split(':');
+    const slots = slotOf(base);
+    const index: Readonly<Record<keyof FakeStatFields, number>> = { dev: 0, ino: 1, size: 2, mode: 3, mtimeMs: 4, ctimeMs: 5 };
+
+    const solo: ReadonlyArray<readonly [keyof FakeStatFields, number]> = [
+      ['dev', BASE_STAT.dev + 1],
+      ['ino', BASE_STAT.ino + 1],
+      ['size', BASE_STAT.size + 1],
+      ['mode', 0o100755],
+      ['mtimeMs', BASE_STAT.mtimeMs + 1],
+      ['ctimeMs', BASE_STAT.ctimeMs + 1],
+    ];
+    for (const [field, value] of solo) {
+      const moved = walkFp('x.js', fakeStats({ ...BASE_STAT, [field]: value }));
+      expect(moved, `${field} alone must change the fingerprint`).not.toBe(base);
+      // ... and it is the ONLY field that moved: every other slot still equals the base value.
+      const fields = slotOf(moved);
+      expect(fields.length, `${field}: field count`).toBe(slots.length);
+      expect(fields[index[field]], `${field}: its slot carries the new value`).toBe(String(value));
+      slots.forEach((v, i) => {
+        if (i !== index[field]) expect(fields[i], `${field}: slot ${i} must not move`).toBe(v);
+      });
+      // The diff agrees for the same reason.
+      const root = makeTemp('berry-r20-fake-solo-');
+      const file = `${root}${path.sep}heavy${path.sep}x.js`;
+      const pair = fakeWalkPair(root, 'heavy/x.js', new Map([[file, fakeStats(BASE_STAT)]]), new Map([[file, fakeStats({ ...BASE_STAT, [field]: value })]]));
+      expect(pair.changed, `${field} alone must be a reported change`).toEqual(['heavy/x.js']);
+    }
+  });
+
+  it('injected stats: directory shape ignores timestamps but still separates dev / ino / mode', () => {
+    const dirFpOf = (patch: Partial<FakeStatFields>): string => walkFp('inner', fakeStats({ ...BASE_STAT, mode: 0o040755, ...patch }, 'dir'));
+    const base = dirFpOf({});
+    expect(base).toBe(`d:${BASE_STAT.dev}:${BASE_STAT.ino}:${0o040755}`);
+    // Timestamp churn on a directory alone is deliberately NOT part of the directory shape.
+    expect(dirFpOf({ mtimeMs: BASE_STAT.mtimeMs + 5_000, ctimeMs: BASE_STAT.ctimeMs + 5_000 })).toBe(base);
+    expect(dirFpOf({ dev: BASE_STAT.dev + 1 })).not.toBe(base);
+    expect(dirFpOf({ ino: BASE_STAT.ino + 1 })).not.toBe(base);
+    expect(dirFpOf({ mode: 0o040700 })).not.toBe(base);
+  });
+
+  it('every real-fs fingerprinted field is load-bearing (values read back from the same fs, never from an ino guess)', () => {
     const root = makeTemp('berry-r20-fp-fields-');
     const abs = (rel: string): string => path.join(root, rel);
-    write(root, 'heavy/ino.js', 'same');
     write(root, 'heavy/size.js', 'same');
     write(root, 'heavy/mode.js', 'same');
     write(root, 'heavy/mtime.js', 'same');
     const pre = fingerprintsOf(root);
-
-    // ino only: delete + recreate with identical bytes (same path, same content, new inode).
-    const inoBefore = statOf(abs('heavy/ino.js'));
-    fs.rmSync(abs('heavy/ino.js'));
-    fs.writeFileSync(abs('heavy/ino.js'), 'same');
-    const inoAfter = statOf(abs('heavy/ino.js'));
-    expect(inoAfter.ino).not.toBe(inoBefore.ino);
-    expect(inoAfter.size).toBe(inoBefore.size);
 
     // size: appears verbatim in the fingerprint.
     fs.writeFileSync(abs('heavy/size.js'), 'same-and-longer');
@@ -197,7 +376,6 @@ describe('R20 heavy-dir-walk: fingerprint signal', () => {
     expect(mtimeAfter.mtimeMs).toBe(future);
 
     const post = fingerprintsOf(root);
-    expect(post.get('heavy/ino.js')).toBe(fileFp(inoAfter));
     expect(post.get('heavy/size.js')).toBe(
       `f:${sizeAfter.dev}:${sizeAfter.ino}:15:${sizeAfter.mode}:${sizeAfter.mtimeMs}:${sizeAfter.ctimeMs}`,
     );
@@ -207,8 +385,29 @@ describe('R20 heavy-dir-walk: fingerprint signal', () => {
     expect(post.get('heavy/mtime.js')).toBe(
       `f:${mtimeAfter.dev}:${mtimeAfter.ino}:4:${mtimeAfter.mode}:${future}:${mtimeAfter.ctimeMs}`,
     );
-    // Directory shapes did not move; exactly the four files are reported.
-    expect(diffHeavyWalks(pre, post)).toEqual(['heavy/ino.js', 'heavy/mode.js', 'heavy/mtime.js', 'heavy/size.js']);
+    // Directory shapes did not move; exactly the three files are reported.
+    expect(diffHeavyWalks(pre, post)).toEqual(['heavy/mode.js', 'heavy/mtime.js', 'heavy/size.js']);
+  });
+
+  it('a same-bytes rewrite is always a change: an in-place rewrite moves ctime, whatever the fs does with inodes', () => {
+    const root = makeTemp('berry-r20-fp-inplace-');
+    write(root, 'heavy/rewrite.js', 'same');
+    const abs = path.join(root, 'heavy/rewrite.js');
+    const before = statOf(abs);
+    const pre = fingerprintsOf(root);
+
+    // Overwrite in place (same path, same inode, same bytes). ctime is not settable by user space, so the rewrite itself
+    // must move it — unlike ino, which a delete+recreate may or may not reissue.
+    fs.writeFileSync(abs, 'same');
+    const after = statOf(abs);
+    expect(after.ino).toBe(before.ino);
+    expect(after.size).toBe(before.size);
+    expect(after.mtimeMs).not.toBe(before.mtimeMs);
+    expect(after.ctimeMs).not.toBe(before.ctimeMs);
+
+    const post = fingerprintsOf(root);
+    expect(post.get('heavy/rewrite.js')).toBe(fileFp(after));
+    expect(diffHeavyWalks(pre, post)).toEqual(['heavy/rewrite.js']);
   });
 
   it('directory fingerprint is exactly `d:<dev>:<ino>:<mode>` — timestamp churn on the directory alone never enters it', () => {
