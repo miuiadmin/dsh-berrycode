@@ -664,7 +664,7 @@ describe('Monorepo Scale & 50-Task UltraCode Endurance', () => {
           }
 
           const reuseCatalog = prewarmer.compileSliceReuseCatalog(runId);
-          expect(capsuleBytes(reuseCatalog)).toBeLessThanOrEqual(1_200);
+          expect(capsuleBytes(reuseCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
           if (idx === 0) {
             expect(reuseCatalog).toContain('packages/shared/src/money.ts');
           }
@@ -694,7 +694,7 @@ describe('Monorepo Scale & 50-Task UltraCode Endurance', () => {
         }
 
         expect(totalRecordedWave0Exports).toBeGreaterThanOrEqual(25);
-        expect(capsuleBytes(prewarmer.compileSliceReuseCatalog(runId))).toBeLessThanOrEqual(1_200);
+        expect(capsuleBytes(prewarmer.compileSliceReuseCatalog(runId))).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
 
         // =========================================================================
         // 3) Mutate packages/shared/src/money.ts -> O(k) Ripple Invalidation < 500ms

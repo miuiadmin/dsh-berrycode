@@ -686,7 +686,7 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     const rawCatalog = engine.compileSliceReuseCatalog('run-cjk-stress');
     expect(rawCatalog.length).toBeGreaterThan(0);
     expect(capsuleBytes(rawCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
-    expect(Buffer.byteLength(rawCatalog, 'utf8')).toBeLessThanOrEqual(1200);
+    expect(Buffer.byteLength(rawCatalog, 'utf8')).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
     expect(rawCatalog).not.toContain('\uFFFD');
     expect(hasLoneSurrogate(rawCatalog)).toBe(false);
 
@@ -712,7 +712,7 @@ describe('Curia 2.7.0 Export Compliance, Migration Rollback Atomicity, Prewarmer
     expect(pack.totalBytes).toBe(Buffer.byteLength(serialized, 'utf8'));
     expect(pack.reuseCatalog.length).toBeGreaterThan(0);
     expect(capsuleBytes(pack.reuseCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
-    expect(Buffer.byteLength(pack.reuseCatalog, 'utf8')).toBeLessThanOrEqual(1200);
+    expect(Buffer.byteLength(pack.reuseCatalog, 'utf8')).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
     expect(serialized).not.toContain('\uFFFD');
     expect(hasLoneSurrogate(serialized)).toBe(false);
 

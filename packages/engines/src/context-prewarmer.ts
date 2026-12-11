@@ -6,6 +6,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   PREWARM_PACK_MAX_BYTES,
+  REUSE_CATALOG_MAX_BYTES,
   capsuleBytes,
   normalizePosixPath,
   sha256Hex,
@@ -20,9 +21,11 @@ import { execHardenedGit, realInside, realpathOf as realRootOf } from './git-wor
 import { computeImportDistances } from './import-graph.js';
 import type { SqliteStateStore } from './sqlite-store.js';
 
-export const REUSE_CATALOG_MAX_BYTES = 1200;
-/** V2-R11: re-export of the single-source cap in @berrycode/core. */
-export { PREWARM_PACK_MAX_BYTES };
+/**
+ * V2-R11 补齐：共享原语预算与 `PREWARM_PACK_MAX_BYTES` 一样单一来源于 `@berrycode/core`（`packages/core/src/budgets.ts`）。
+ * 本文件只做 re-export，不得再写裸数字——`evals/r3-cli-and-source.test.ts` 静态守卫覆盖此项。
+ */
+export { PREWARM_PACK_MAX_BYTES, REUSE_CATALOG_MAX_BYTES };
 
 export interface ContextPrewarmerOptions {
   readonly store: SqliteStateStore;

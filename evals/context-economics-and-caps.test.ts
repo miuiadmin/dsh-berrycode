@@ -1090,7 +1090,7 @@ describe('Suite 3: All-Artifact Hard Byte-Cap Enforcement Matrix', () => {
     const prewarmer = new ContextPrewarmerEngine({ store, workspaceRoot: repoRoot });
     const catalog = prewarmer.compileSliceReuseCatalog(runId);
     expect(catalog.length).toBeGreaterThan(0);
-    expect(Buffer.byteLength(catalog, 'utf8')).toBeLessThanOrEqual(1200);
+    expect(Buffer.byteLength(catalog, 'utf8')).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
     expect(capsuleBytes(catalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
     expect(hasLoneSurrogate(catalog)).toBe(false);
 
@@ -1108,7 +1108,7 @@ describe('Suite 3: All-Artifact Hard Byte-Cap Enforcement Matrix', () => {
     expect(pack.totalBytes).toBeLessThanOrEqual(2200);
     expect(serializedPackBytes).toBeLessThanOrEqual(PREWARM_PACK_MAX_BYTES);
     expect(pack.totalBytes).toBe(serializedPackBytes);
-    expect(Buffer.byteLength(pack.reuseCatalog, 'utf8')).toBeLessThanOrEqual(1200);
+    expect(Buffer.byteLength(pack.reuseCatalog, 'utf8')).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
 
     // -------------------------------------------------------------------------
     // Cap 4: berry_recall(search) clamped to <= 1,536 B (with maxBytes: 999999!)

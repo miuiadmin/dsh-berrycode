@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { REUSE_CATALOG_MAX_BYTES } from '../packages/core/src/index.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const VITEST_BIN = resolve(REPO_ROOT, 'node_modules/.bin/vitest');
@@ -1085,7 +1086,7 @@ describe('T3 UltraCode 2-Slice 4-Unit Real-World Vitest E2E (Compiled dsh-host &
         const reuseCatalog = state.reuseCatalogs.get(runId);
         expect(reuseCatalog, 'Expected L1 Reuse Catalog to compile on refine_sketch').toBeDefined();
         expect(reuseCatalog!.length).toBeGreaterThan(0);
-        expect(Buffer.byteLength(reuseCatalog!, 'utf8')).toBeLessThanOrEqual(1200);
+        expect(Buffer.byteLength(reuseCatalog!, 'utf8')).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
         expect(reuseCatalog).toContain('src/currency.mjs');
         expect(reuseCatalog).toContain('convertToBaseCurrency');
         expect(reuseCatalog).toContain('src/cart.mjs');

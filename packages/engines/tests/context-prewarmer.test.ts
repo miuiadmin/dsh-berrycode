@@ -176,7 +176,7 @@ describe('recordGreenExports & compileSliceReuseCatalog', () => {
     const catalogB = engine.compileSliceReuseCatalog('run-1');
     expect(catalogA.length).toBeGreaterThan(0);
     expect(capsuleBytes(catalogA)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
-    expect(Buffer.byteLength(catalogA, 'utf8')).toBeLessThanOrEqual(1200);
+    expect(Buffer.byteLength(catalogA, 'utf8')).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
     // Deterministic L1 prefix
     expect(catalogA).toBe(catalogB);
     // Read-only catalog compilation must never trip RAM integrity sentinel
@@ -691,5 +691,71 @@ describe('coChangeHints with tab/space paths (-z)', () => {
     });
     expect(dotted.coChangeHints).not.toContain(target);
     expect(dotted.coChangeHints).toContain(spaced);
+  });
+});
+
+/**
+ * 共享原语字节预算「不得静默增长」回归。
+ *
+ * 断言的是**上限常量与实测包字节**而非单一数值：共享原语的预算是 `REUSE_CATALOG_MAX_BYTES`（单一来源在
+ * `packages/core/src/budgets.ts`），它必须是这里实际用于截断的那一个；同时实测出的 reuseCatalog 字节必须
+ * 既不越过上限、又确实被压到接近上限（证明它是被预算约束住的，而不是碰巧很小）。任何一侧上调——改常量、
+ * 或把引擎里的硬编码偷偷改大——都会让本测试或 `evals/r3-cli-and-source.test.ts` 的单一来源守卫失败。
+ */
+describe('shared-primitive byte budget must not grow silently', () => {
+  it('is the @berrycode/core binding, still caps the engine output, and the catalogue actually saturates it', async () => {
+    const core = await import('@berrycode/core');
+    expect(core.REUSE_CATALOG_MAX_BYTES).toBe(REUSE_CATALOG_MAX_BYTES);
+    expect(core.REUSE_CATALOG_MAX_BYTES).toBe(1200);
+    // The full four-channel pack cap is a different, larger tier — keep the relationship pinned too.
+    expect(PREWARM_PACK_MAX_BYTES).toBeGreaterThan(REUSE_CATALOG_MAX_BYTES);
+
+    const repo = makeTempDir('berry-prewarm-primitive-budget-');
+    const store = openTempStore(makeTempDir('berry-prewarm-primitive-budget-db-'));
+    const engine = new ContextPrewarmerEngine({ store, workspaceRoot: repo });
+
+    // Overflow the cap by >2x, with multi-byte UTF-8 so a byte budget cannot be confused with a char count.
+    const shared = Array.from({ length: 48 }, (_, idx) => {
+      const tag = String(idx).padStart(2, '0');
+      const head = `export function sharedPrimitive_${tag}(payload: Record<string, unknown>, 标签: string): string`;
+      return `${head} { return \`共享原语-${tag}-偏移\`; }`;
+    }).join('\n');
+    writeFile(repo, 'src/primitives.ts', `${shared}\n`);
+    expect(engine.recordGreenExports(repo, ['src/primitives.ts'])).toHaveLength(48);
+
+    const rawPrimitiveBytes = capsuleBytes(
+      store
+        .listLedgerNotes(repo, 'shared_primitive')
+        .map((n) => `${n.scopePath}: ${n.title} — ${n.summary}`)
+        .join('\n'),
+    );
+    expect(rawPrimitiveBytes).toBeGreaterThan(REUSE_CATALOG_MAX_BYTES * 2);
+
+    const catalog = engine.compileSliceReuseCatalog('run-budget', ['src/primitives.ts']);
+    const measured = capsuleBytes(catalog);
+    expect(measured).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
+    // Saturated: the engine packs the primitive catalogue up to the budget, it does not stop early.
+    expect(measured).toBeGreaterThan(REUSE_CATALOG_MAX_BYTES - 400);
+
+    // The full pack never regresses past the primitive cap either, and `reuseCatalog` stays inside it after clamping.
+    writeFile(repo, 'src/feature/handler.ts', "export function handle(): void { sharedPrimitive_00({}, ''); }\n");
+    const pack = await engine.buildSubagentPack({
+      repoRoot: repo,
+      runId: 'run-budget',
+      unitId: 'u-budget',
+      targetPaths: ['src/feature/handler.ts'],
+    });
+    expect(pack.totalBytes).toBeLessThanOrEqual(PREWARM_PACK_MAX_BYTES);
+    expect(capsuleBytes(pack.reuseCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
+  });
+
+  it('pins every @berrycode/core byte budget, so an upstream raise is a deliberate, reviewed edit', async () => {
+    const core = await import('@berrycode/core');
+    expect(core.RECALL_PREWARM_MAX_BYTES).toBe(1536);
+    expect(core.CLAIM_UNIT_PREWARM_MAX_BYTES).toBe(core.RECALL_PREWARM_MAX_BYTES);
+    expect(core.RECOVERY_BRIEFING_MAX_BYTES).toBe(core.RECALL_PREWARM_MAX_BYTES);
+    expect(core.PREWARM_PACK_MAX_BYTES).toBe(2200);
+    expect(core.PREFLIGHT_DISCOVERY_INPUT_MAX_BYTES).toBe(768);
+    expect(core.REUSE_CATALOG_MAX_BYTES).toBe(1200);
   });
 });

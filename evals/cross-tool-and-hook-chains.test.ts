@@ -930,7 +930,7 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     // Channel 1: Living Reuse Catalog capped strictly <= 1,200 B even with 20 seeded primitives
     expect(pack.reuseCatalog.length).toBeGreaterThan(0);
     expect(capsuleBytes(pack.reuseCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
-    expect(Buffer.byteLength(pack.reuseCatalog, 'utf8')).toBeLessThanOrEqual(1200);
+    expect(Buffer.byteLength(pack.reuseCatalog, 'utf8')).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
 
     // Channel 2: Neighbor exports
     expect(pack.neighborExports).toContain('src/checkout.mjs');
