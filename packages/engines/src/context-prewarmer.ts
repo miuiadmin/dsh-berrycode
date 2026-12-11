@@ -14,7 +14,6 @@ import {
   type LedgerNote,
   type PrewarmContextPack,
   type PrewarmInput,
-  type PrewarmTrimRecord,
 } from '@berrycode/core';
 import { gitPathKey } from './git-exec.js';
 import { execHardenedGit, realInside, realpathOf as realRootOf } from './git-workspace.js';
@@ -41,31 +40,6 @@ interface MutablePackDraft {
   coChangeHints: string[];
   relevantNotes: string[];
   curiaActivePointers: string[];
-}
-
-/** R19：复用目录的一行候选（排序后、截断前）。层级由既有排序推得，不引入新规则。 */
-export interface ReuseCatalogLine {
-  readonly scopePath: string;
-  readonly line: string;
-  readonly importDistance: number;
-  /** 1 = 与目标目录没有导入边（距离为 ∞）；2 = 有导入边。 */
-  readonly tier: 1 | 2;
-  /** 1 = 与目标同目录（目录亲和度 0，排在复用目录最前）；2 = 其它。 */
-  readonly directoryAffinity: 1 | 2;
-}
-
-/** R19：{@link ContextPrewarmerEngine.viewReuseCatalog} 的可观测产物（其 text 与公开 API 逐字节一致）。 */
-export interface ReuseCatalogView {
-  /** 与 compileSliceReuseCatalog 的返回值相同。 */
-  readonly text: string;
-  /** 实际发出的行。 */
-  readonly lines: readonly string[];
-  /** 发出的字节数。 */
-  readonly bytes: number;
-  /** 截断前的完整候选（排序后，顺序即 fitLines 的消费顺序）。 */
-  readonly emitted: readonly ReuseCatalogLine[];
-  /** 被 1200B 截断时的边界行下标；未截断为 null。 */
-  readonly truncatedAt: number | null;
 }
 
 const CODE_EXT_RE = /\.(?:ts|tsx|mts|js|jsx|mjs|py|go|rs)$/i;
@@ -176,51 +150,6 @@ const fitLines = (rawLines: readonly string[], maxBytes: number): string => {
   }
   return kept.join('\n');
 };
-
-const MAX_SAFE_DISTANCE = Number.MAX_SAFE_INTEGER;
-
-/**
- * 与 fitLines 逐分支同构（首行超预算就截断单个 UTF-8 片段、其余丢弃），额外记录「哪一行成了边界」。
- * fitLines 同分时保留原顺序，所以同目录行（目录亲和度 0）必然先于远程行——这是既有排序的推论，不是新规则。
- */
-function buildReuseCatalogView(
-  rawLines: readonly string[],
-  targetPaths: readonly string[],
-  onDisk: ReadonlySet<string>,
-  rankOf: (scopePath: string) => number,
-): ReuseCatalogView {
-  // 与 fitLines 相同的清洗顺序（先 sanitize 再计量），只是额外保留候选顺序与截断边界。
-  const lines = rawLines.map(sanitizeUntrustedText);
-  const targetDirs = new Set(targetPaths.map((p) => path.posix.dirname(p)));
-  const emitted = lines.map((line) => {
-    const scopePath = line.slice(0, line.indexOf(': '));
-    const distance = rankOf(scopePath);
-    const sameDir = onDisk.has(scopePath) && targetDirs.has(path.posix.dirname(normalizePosixPath(scopePath)));
-    return {
-      scopePath,
-      line,
-      importDistance: distance,
-      tier: (distance === MAX_SAFE_DISTANCE ? 1 : 2) as 1 | 2,
-      directoryAffinity: (sameDir ? 1 : 2) as 1 | 2,
-    };
-  });
-  const kept: string[] = [];
-  let used = 0;
-  let truncatedAt: number | null = null;
-  for (let i = 0; i < emitted.length; i += 1) {
-    const line = emitted[i]!.line;
-    const add = (kept.length > 0 ? 1 : 0) + capsuleBytes(line);
-    if (used + add > REUSE_CATALOG_MAX_BYTES) {
-      if (kept.length === 0) kept.push(truncateUtf8(line, REUSE_CATALOG_MAX_BYTES));
-      truncatedAt = i;
-      break;
-    }
-    kept.push(line);
-    used += add;
-  }
-  const text = kept.join('\n');
-  return { text, lines: kept, bytes: capsuleBytes(text), emitted, truncatedAt };
-}
 
 const packBytes = (p: Omit<PrewarmContextPack, 'totalBytes'>): number => {
   let n = capsuleBytes(JSON.stringify({ ...p, totalBytes: 0 }));
@@ -496,192 +425,55 @@ function shrinkFieldText(v: string, over: number, floor = 0): string {
   return target < cur ? truncateUtf8(v, target) : '';
 }
 
-type ListField = 'coChangeHints' | 'relevantNotes' | 'curiaActivePointers';
-
-/**
- * R19 预算分档（第一档的保留线）。既有排序：co-change>2 → 台账>1 → Curia>1 → neighborExports 160B → catalog 600B；
- * 这里把它显式化：co-change 2 条、台账 / Curia 各 1 条、neighborExports ≤160B（第一档先保 100B，让位时才用到 160B）、
- * reuseCatalog ≤600B。既有 160B / 600B 两档在让位时仍会用到（见 shrinkPackOnce）。
- */
-const TIER_FLOOR = { relevantNotes: 1, curiaActivePointers: 1, coChangeHints: 2, neighborExports: 100, neighborExportsMax: 160, reuseCatalog: 600 } as const;
-
-/** 弹掉字段尾部一条（按 TIER_FLOOR 或逐个让位），只额外记账。 */
-function popList(draft: MutablePackDraft, field: ListField, rule: string, records?: PrewarmTrimRecord[]): boolean {
-  const removed = draft[field].pop();
-  if (removed !== undefined) records?.push({ field, action: 'trim', detail: removed, rule });
-  return true;
-}
-
-/** 按档位（floor）收缩字段文本；返回是否真的收缩了（旧版按 >floor 调用时永远返回 true，这里的调用方不再依赖返回值）。 */
-function shrinkToFloor(
-  draft: MutablePackDraft,
-  field: 'neighborExports' | 'reuseCatalog',
-  over: number,
-  floor: number,
-  rule: string,
-  records?: PrewarmTrimRecord[],
-): boolean {
-  const before = capsuleBytes(draft[field]);
-  const next = shrinkFieldText(draft[field], over, floor);
-  const changed = next !== draft[field];
-  if (changed) {
-    draft[field] = next;
-    records?.push({ field, action: 'shrink', detail: `${before}B → ${capsuleBytes(next)}B`, rule });
+function shrinkPackOnce(draft: MutablePackDraft, over: number): boolean {
+  if (draft.coChangeHints.length > 2) {
+    draft.coChangeHints.pop();
+    return true;
   }
-  return changed;
-}
-
-/** 条件收缩（<floor 阶段）：旧版不判断是否真的变小，只要字段非空就收缩并返回 true。 */
-function shrinkBelowFloor(
-  draft: MutablePackDraft,
-  field: 'neighborExports' | 'reuseCatalog',
-  over: number,
-  rule: string,
-  records?: PrewarmTrimRecord[],
-): boolean {
-  const before = capsuleBytes(draft[field]);
-  draft[field] = shrinkFieldText(draft[field], over);
-  records?.push({ field, action: 'shrink', detail: `${before}B → ${capsuleBytes(draft[field])}B`, rule });
-  return true;
-}
-
-/**
- * 让位（去掉第一档保护时）按既有次序逐条走：co-change>2 → 台账>1 → Curia>1 → neighborExports 160B → catalog 600B →
- * co-change / neighborExports / 台账 / Curia / catalog。收敛不看“本步是否返回 true”，而是看包是否真的变小 ——
- * 旧版在档位收缩产生空串时返回 true，可能空转，这里保证单调收敛。
- */
-function shrinkPackOnce(draft: MutablePackDraft, over: number, records?: PrewarmTrimRecord[]): boolean {
-  if (draft.coChangeHints.length > 2) return popList(draft, 'coChangeHints', 'coChangeHints>2', records);
-  if (draft.relevantNotes.length > 1) return popList(draft, 'relevantNotes', 'relevantNotes>1', records);
-  if (draft.curiaActivePointers.length > 1) return popList(draft, 'curiaActivePointers', 'curiaActivePointers>1', records);
-  if (capsuleBytes(draft.neighborExports) > TIER_FLOOR.neighborExportsMax) {
-    return shrinkToFloor(draft, 'neighborExports', over, TIER_FLOOR.neighborExportsMax, 'neighborExports>160B', records);
+  if (draft.relevantNotes.length > 1) {
+    draft.relevantNotes.pop();
+    return true;
   }
-  if (capsuleBytes(draft.reuseCatalog) > TIER_FLOOR.reuseCatalog) {
-    return shrinkToFloor(draft, 'reuseCatalog', over, TIER_FLOOR.reuseCatalog, 'reuseCatalog>600B', records);
+  if (draft.curiaActivePointers.length > 1) {
+    draft.curiaActivePointers.pop();
+    return true;
   }
-  if (draft.coChangeHints.length) return popList(draft, 'coChangeHints', 'coChangeHints<floor', records);
-  if (draft.neighborExports) return shrinkBelowFloor(draft, 'neighborExports', over, 'neighborExports<floor', records);
-  if (draft.relevantNotes.length) return popList(draft, 'relevantNotes', 'relevantNotes<floor', records);
-  if (draft.curiaActivePointers.length) return popList(draft, 'curiaActivePointers', 'curiaActivePointers<floor', records);
-  if (draft.reuseCatalog) return shrinkBelowFloor(draft, 'reuseCatalog', over, 'reuseCatalog<floor', records);
+  if (capsuleBytes(draft.neighborExports) > 160) {
+    draft.neighborExports = shrinkFieldText(draft.neighborExports, over, 160);
+    return true;
+  }
+  if (capsuleBytes(draft.reuseCatalog) > 600) {
+    draft.reuseCatalog = shrinkFieldText(draft.reuseCatalog, over, 600);
+    return true;
+  }
+  if (draft.coChangeHints.length) {
+    draft.coChangeHints.pop();
+    return true;
+  }
+  if (draft.neighborExports) {
+    draft.neighborExports = shrinkFieldText(draft.neighborExports, over);
+    return true;
+  }
+  if (draft.relevantNotes.length) {
+    draft.relevantNotes.pop();
+    return true;
+  }
+  if (draft.curiaActivePointers.length) {
+    draft.curiaActivePointers.pop();
+    return true;
+  }
+  if (draft.reuseCatalog) {
+    draft.reuseCatalog = shrinkFieldText(draft.reuseCatalog, over);
+    return true;
+  }
   return false;
 }
 
-/** 既有让位次序（不带第一档保护）：反复走 shrinkPackOnce，直到装进预算或无可让位。 */
-function shrinkInLegacyOrder(draft: MutablePackDraft, budget: number): void {
+function fitPackToBudget(draft: MutablePackDraft, budget: number): PrewarmContextPack {
   for (let sz = packBytes(draft); sz > budget; sz = packBytes(draft)) {
     if (!shrinkPackOnce(draft, sz - budget)) break;
   }
-}
-
-/** 第一档装得下时，再按既有次序继续让位；每次循环都必须让包真的变小，否则退出（防止空转）。 */
-function shrinkAfterFirstTier(draft: MutablePackDraft, budget: number, records: PrewarmTrimRecord[]): MutablePackDraft {
-  for (let sz = packBytes(draft); sz > budget; sz = packBytes(draft)) {
-    const before = sz;
-    if (draft.coChangeHints.length) popList(draft, 'coChangeHints', 'coChangeHints<floor', records);
-    else if (draft.neighborExports) shrinkBelowFloor(draft, 'neighborExports', sz - budget, 'neighborExports<floor', records);
-    else if (draft.relevantNotes.length) popList(draft, 'relevantNotes', 'relevantNotes<floor', records);
-    else if (draft.curiaActivePointers.length) popList(draft, 'curiaActivePointers', 'curiaActivePointers<floor', records);
-    else if (draft.reuseCatalog) shrinkBelowFloor(draft, 'reuseCatalog', sz - budget, 'reuseCatalog<floor', records);
-    else break;
-    if (packBytes(draft) >= before) break;
-  }
-  return draft;
-}
-
-/** 第一档：co-change 2 条（削尾部，保留最高频的）+ 台账 1 条 + Curia 1 条 + neighborExports ≤100B + catalog ≤600B。 */
-function firstTier(draft: MutablePackDraft): MutablePackDraft {
-  return {
-    reuseCatalog: fitLines(draft.reuseCatalog.split('\n'), TIER_FLOOR.reuseCatalog),
-    neighborExports: fitLines(draft.neighborExports.split('\n'), TIER_FLOOR.neighborExports),
-    coChangeHints: draft.coChangeHints.slice(0, 2),
-    relevantNotes: draft.relevantNotes.slice(0, 1),
-    curiaActivePointers: draft.curiaActivePointers.slice(0, 1),
-  };
-}
-
-function recordDiff(before: MutablePackDraft, after: MutablePackDraft, records: PrewarmTrimRecord[]): void {
-  for (const field of ['coChangeHints', 'relevantNotes', 'curiaActivePointers'] as const) {
-    const kept = new Set(after[field]);
-    for (const v of before[field]) if (!kept.has(v)) records.push({ field, action: 'trim', detail: v, rule: `${field} 第一档让位` });
-  }
-  if (after.neighborExports !== before.neighborExports) {
-    const detail = `${capsuleBytes(before.neighborExports)}B → ${capsuleBytes(after.neighborExports)}B`;
-    const rule = `neighborExports 第一档（${TIER_FLOOR.neighborExports}B）`;
-    records.push({ field: 'neighborExports', action: 'shrink', detail, rule });
-  }
-  if (after.reuseCatalog !== before.reuseCatalog) {
-    const detail = `${capsuleBytes(before.reuseCatalog)}B → ${capsuleBytes(after.reuseCatalog)}B`;
-    const rule = `reuseCatalog 第一档（${TIER_FLOOR.reuseCatalog}B）`;
-    records.push({ field: 'reuseCatalog', action: 'shrink', detail, rule });
-  }
-}
-
-/**
- * R19：把「采样上限内的原始召回序」挂到返回的包上（不可枚举，不参与 JSON 序列化，因此不计入 totalBytes、
- * 也不进模型输入）。配合 trimmed 审计即可判出：某条台账证据原本排在第几位、被 5 条上限挤掉了几条。
- */
-function withSelectionAudit(pack: PrewarmContextPack, audit: SelectionAudit): PrewarmContextPack {
-  Object.defineProperty(pack, 'selectionAudit', { value: audit, enumerable: false, configurable: true });
-  return pack;
-}
-
-/** 采样上限内的原始召回序（R19 取证用）。 */
-export interface SelectionAudit {
-  readonly noteSample: readonly string[];
-}
-
-/**
- * 预算装配。既有优先级要求 co-change>2 → 台账>1 → Curia>1 → neighborExports 160B → catalog 600B 同时成立；
- * 旧实现是按这个顺序「一步一削」，削到 co-change 时小预算里它已经先于 neighborExports / 台账被清空，
- * 第一档成了一个在 420B 附近就会**静默失效**的规则（R19 实测：完整语料 420B 只剩 3/6）。
- *
- * 这里先看第一档（{@link firstTier}：co-change 2 条 + 台账 1 条 + Curia 1 条 + neighborExports ≤100B + catalog ≤600B）
- * 装不装得下：装得下就先落第一档，再按既有次序继续让位（`shrinkAfterFirstTier`）；装不下才整体退回既有顺序
- * （`shrinkInLegacyOrder`）。两条路径都只增删、只减小包，所以总字节单调下降并收敛。
- * 所有让位动作都写进 trimmed 审计（不进模型输入，也不计入 totalBytes）。
- */
-/** R19：把收缩审计挂成不可枚举属性（序列化 = 模型可见字节里没有它，totalBytes 逐字节不变）。 */
-function withAudit(pack: PrewarmContextPack, trimmed: readonly PrewarmTrimRecord[]): PrewarmContextPack {
-  if (trimmed.length > 0) Object.defineProperty(pack, 'trimmed', { value: trimmed, enumerable: false, configurable: true });
-  return pack;
-}
-
-function fitPackToBudget(draft: MutablePackDraft, budget: number): PrewarmContextPack {
-  if (packBytes(draft) <= budget) {
-    return withAudit({ ...draft, totalBytes: packBytes(draft) }, []);
-  }
-  const tiered = firstTier(draft);
-  const trimmed: PrewarmTrimRecord[] = [];
-  recordDiff(draft, tiered, trimmed);
-  if (packBytes(tiered) <= budget) {
-    const cur = shrinkAfterFirstTier(tiered, budget, trimmed);
-    return withAudit({ ...cur, totalBytes: packBytes(cur) }, trimmed);
-  }
-  // 第一档自身放不下：退回既有优先级顺序（严格按既有规则）
-  const legacy: MutablePackDraft = {
-    ...draft,
-    coChangeHints: [...draft.coChangeHints],
-    relevantNotes: [...draft.relevantNotes],
-    curiaActivePointers: [...draft.curiaActivePointers],
-  };
-  shrinkInLegacyOrder(legacy, budget);
-  // 审计：逐字段 diff（既有顺序里没被记录的让位也算进去，便于测试取证）
-  const records: PrewarmTrimRecord[] = [];
-  for (const field of ['coChangeHints', 'relevantNotes', 'curiaActivePointers'] as const) {
-    const kept = new Set(legacy[field]);
-    for (const v of draft[field]) if (!kept.has(v)) records.push({ field, action: 'trim', detail: v, rule: `${field} 既有优先级（第一档放不下）` });
-  }
-  if (legacy.neighborExports !== draft.neighborExports) {
-    const detail = `${capsuleBytes(draft.neighborExports)}B → ${capsuleBytes(legacy.neighborExports)}B`;
-    records.push({ field: 'neighborExports', action: 'shrink', detail, rule: 'neighborExports 既有优先级' });
-  }
-  if (legacy.reuseCatalog !== draft.reuseCatalog) {
-    const detail = `${capsuleBytes(draft.reuseCatalog)}B → ${capsuleBytes(legacy.reuseCatalog)}B`;
-    records.push({ field: 'reuseCatalog', action: 'shrink', detail, rule: 'reuseCatalog 既有优先级' });
-  }
-  return withAudit({ ...legacy, totalBytes: packBytes(legacy) }, records);
+  return { ...draft, totalBytes: packBytes(draft) };
 }
 
 function directoryAffinity(targets: readonly string[]): (scopePath: string) => number {
@@ -752,14 +544,6 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
    * then directory affinity, then path/title. Budget stays REUSE_CATALOG_MAX_BYTES.
    */
   compileSliceReuseCatalog(_runId: string, targetPaths: readonly string[] = []): string {
-    return this.viewReuseCatalog(_runId, targetPaths).text;
-  }
-
-  /**
-   * R19：复用目录可观测性。与 {@link compileSliceReuseCatalog} 共用同一排序与同一截断逻辑，额外回传候选行、
-   * 截断前顺序与截断边界，供召回 / 预算测试逐字段核对（不进入任何模型输入）。
-   */
-  viewReuseCatalog(_runId: string, targetPaths: readonly string[] = []): ReuseCatalogView {
     const rows = this.#store
       .listLedgerNotes(this.#workspaceRoot, 'shared_primitive')
       .filter((n) => n.status === 'active');
@@ -772,8 +556,8 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
       ? this.#store.rankLedgerNotesByRelevance(relevanceTokens(targets), this.#workspaceRoot, 'shared_primitive')
       : new Map<string, number>();
     const affinity = directoryAffinity(targets);
-    const rank = (scopePath: string): number => importDist.get(scopePath) ?? MAX_SAFE_DISTANCE;
-    const relevance = (noteId: string): number => bm25.get(noteId) ?? MAX_SAFE_DISTANCE;
+    const rank = (scopePath: string): number => importDist.get(scopePath) ?? Number.MAX_SAFE_INTEGER;
+    const relevance = (noteId: string): number => bm25.get(noteId) ?? Number.MAX_SAFE_INTEGER;
     rows.sort(
       (a, b) =>
         rank(a.scopePath) - rank(b.scopePath) ||
@@ -783,9 +567,10 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
         a.title.localeCompare(b.title) ||
         a.noteId.localeCompare(b.noteId),
     );
-    const lines = rows.map((r) => `${r.scopePath}: ${cleanWs(r.title)} — ${cleanWs(r.summary)}`);
-    const onDisk = new Set(rows.map((r) => r.scopePath));
-    return buildReuseCatalogView(lines, targets, onDisk, rank);
+    return fitLines(
+      rows.map((r) => `${r.scopePath}: ${cleanWs(r.title)} — ${cleanWs(r.summary)}`),
+      REUSE_CATALOG_MAX_BYTES,
+    );
   }
 
   #collectRelevantNotes(relTargets: readonly string[], unitId: string): string[] {
@@ -821,14 +606,13 @@ export class ContextPrewarmerEngine implements ContextPrewarmerPort {
           .filter((p): p is string => p !== null && !/(?:^|\/)(?:dist|node_modules|\.git)\//i.test(p)),
       ),
     ];
-    const noteSample = this.#collectRelevantNotes(relTargets, input.unitId);
     const draft: MutablePackDraft = {
       reuseCatalog: this.compileSliceReuseCatalog(input.runId, relTargets),
       neighborExports: collectNeighborExports(root, relTargets),
       coChangeHints: await collectCoChangeHints(root, relTargets),
-      relevantNotes: [...noteSample],
+      relevantNotes: this.#collectRelevantNotes(relTargets, input.unitId),
       curiaActivePointers: [...resolveCuriaActivePointers(root, 6)],
     };
-    return withSelectionAudit(fitPackToBudget(draft, budget), { noteSample });
+    return fitPackToBudget(draft, budget);
   }
 }

@@ -25,27 +25,11 @@ export interface RecoveryBriefing {
   readonly redactedLogTail: string; // 已脱敏，总序列化体硬上限 ≤ 1,536 B
 }
 
-/**
- * 选择层收缩记录（R19）：预算不足时到底弹掉了什么、依据是哪一条既有优先级。无收缩时为空数组。
- * 只做审计 / 召回测试取证，不进入模型输入；作为不可枚举属性挂在包上，因此也不计入 totalBytes。
- */
-export interface PrewarmTrimRecord {
-  readonly field: 'coChangeHints' | 'relevantNotes' | 'curiaActivePointers' | 'neighborExports' | 'reuseCatalog';
-  /** trim = 按优先级弹出整条；shrink = 按 160B / 600B 等档位收缩字段文本。 */
-  readonly action: 'trim' | 'shrink';
-  /** 被弹掉的值（trim）或收缩前后的字节数（shrink）。 */
-  readonly detail: string;
-  /** 触发它的既有规则（如 `coChangeHints>2`、`neighborExports>160B`）。 */
-  readonly rule: string;
-}
-
 export interface PrewarmContextPack {
   readonly reuseCatalog: string; // ≤ 1,200 B，冻结进 L1 前缀
   readonly neighborExports: string; readonly coChangeHints: readonly string[];
   readonly relevantNotes: readonly string[]; readonly curiaActivePointers: readonly string[];
   readonly totalBytes: number; // 预热包硬上限 ≤ 2,200 B
-  /** 可选：选择层收缩审计。不可枚举属性：不进模型输入、不参与序列化，也不计入 totalBytes。 */
-  readonly trimmed?: readonly PrewarmTrimRecord[];
 }
 
 export interface ModelRouteDecision {

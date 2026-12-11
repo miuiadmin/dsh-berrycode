@@ -1,21 +1,30 @@
 /**
- * R19 — 选择层召回测试（ContextPrewarmerEngine.buildSubagentPack）。
+ * R19 — 选择层召回测试（ContextPrewarmerEngine.buildSubagentPack），按**现行（v2.1.38）裁剪规则**测量并如实记录。
  *
- * 语料：临时 Git 仓里少量「关键证据」（与目标同提交修改的兄弟文件、一条 active 台账笔记、一条现行 Curia 指针、
- * 兄弟文件导出、两条已登记共享原语）+ 大量干扰项（N 条无关台账笔记、superseded/draft 文档、无关源码与导出）。
- * 关键证据 6 条，召回率 = 命中数 / 6。
+ * 语料：临时 Git 仓里 6 条「关键证据」（与目标同提交修改的兄弟文件、一条 active 台账笔记、一条现行 Curia 指针、
+ * 兄弟文件导出、两条已登记共享原语）+ 大量干扰项（N 条无关台账笔记、draft 文档、无关源码与导出）。
+ * 召回率 = 命中数 / 6。
  *
- * 断言：
- * (a) 正常预算 2200B 下 6 条关键证据全在包内；小预算（lean 语料，470B）下第一档（co-change 2 条、台账 1 条、
- *     Curia 1 条、neighborExports ≤100B→160B、reuseCatalog ≤600B）全在包内；任何「被弹」都必须在包的审计字段
- *     trimmed（选择层收缩记录）里留证，否则 honestReport 抛错 → 红。
- * (b) 干扰项零泄漏（按通道的采样规则断言，见 distractorLeak）。
- * (c) 同输入重复编译字节一致（确定性）。
- * (d) N = 50 / 300 / 1000 三档召回率不低于基线（正常 1.000；小预算 0.500 = 第一档 3/6）。
+ * 现行规则（v2.1.38 `shrinkPackOnce`，本文件不做任何改动，只测量）：
+ *   ① coChangeHints > 2 弹尾部 → ② relevantNotes > 1 弹尾部 → ③ curiaActivePointers > 1 弹尾部 →
+ *   ④ neighborExports > 160B 按需截短 → ⑤ reuseCatalog > 600B 按需截短 →
+ *   ⑥ coChangeHints 全弹 → ⑦ neighborExports 继续截短到空 → ⑧ relevantNotes 全弹 → ⑨ curiaActivePointers 全弹 →
+ *   ⑩ reuseCatalog 继续截短。
  *
- * 实测记录（2026-12，本机）：完整语料（真实路径）在 420B / 470B 下第一档放不下，压缩器按既有顺序先弹 co-change，
- * 召回 3/6（curia + 两条原语）——由用例「既有 420B 优先级」如实记录；要让第一档在 ~420B 共存需要 lean 语料
- * （短路径），见 buildLeanFixture。
+ * 现行包里**没有** trimmed / selectionAudit 审计字段。所以本文件只做两件事：
+ *   (i) 直接对包内容做事实断言（什么在、什么不在）；
+ *   (ii) 「被裁」只能靠**包内容对比**推断：同一份语料去掉全部 N 条干扰台账笔记再编译一次（无干扰参照包），
+ *        证据在参照包里可见、在有干扰的包里消失 → 让位；两个包逐字段相同却看不见 → 采样层没取到（如实记账，
+ *        不当作让位）；其余情况一律抛错（找不到 ≠ 被裁掉，测试必须红）。
+ *
+ * 实测记录（2026-12，本机，现行规则；N=50/300/1000 三档一致）：
+ *   - 2200B / 完整语料：6/6 = 1.000（六条全在，零让位）。
+ *   - 470B / lean 语料（短路径）：5/6 ≈ 0.833 —— 只有兄弟导出缺席；它在邻居目录 520B 取样档里就装不下，属采样层，
+ *     不是预算裁剪。
+ *   - 420B / 完整语料（N=50）：3/6 = 0.500 —— 剩 Curia + catalog 里的两条共享原语。
+ *   - 完整语料预算扫描（N=50）：2200B 6/6 → 700B 5/6 → 580/520/480/470/450B 4/6 → 420B 3/6 → 350B 2/6 → 220B 1/6。
+ *   - 「470B 下第一档 3 条必中」「第一档 5 样共存」**不是现行规则的事实**；本文件把每档实测值写成断言下界
+ *     （MEASURED），规则变化导致数值变化时必须回来重新测量并更新记录。
  *
  * 零模型、零网络：只用本地 git 与本地 SQLite。
  *
@@ -34,7 +43,6 @@ import {
   ContextPrewarmerEngine,
   PREWARM_PACK_MAX_BYTES,
   REUSE_CATALOG_MAX_BYTES,
-  type ReuseCatalogView,
 } from '../src/context-prewarmer.js';
 import { SqliteStateStore } from '../src/sqlite-store.js';
 
@@ -53,11 +61,12 @@ const LEAN_LOCAL_CATALOG_KEY = 'src/w/h.ts';
 /** 目标文件（随语料变化）。 */
 let TARGET = FULL_TARGET;
 const COCHANGE_DISTRACTOR = 'src/widgets/panel-debug.ts';
-const NEIGHBOR_KEY = 'src/widgets/nbr-a.ts';
+/** 兄弟文件导出（随语料变化，lean 语料用短路径）。 */
+let NEIGHBOR_KEY = 'src/widgets/nbr-a.ts';
 /** 与目标同目录的共享原语（随语料变化）。 */
 let LOCAL_CATALOG_KEY = FULL_LOCAL_CATALOG_KEY;
-/** 远程共享原语（lean 语料用短路径）。 */
-const EXTERNAL_CATALOG_KEY = FULL_EXTERNAL_CATALOG_KEY;
+/** 远程共享原语（随语料变化）。 */
+let EXTERNAL_CATALOG_KEY = FULL_EXTERNAL_CATALOG_KEY;
 /** co-change 兄弟文件（随语料变化）。 */
 let COCHANGE_KEY = FULL_COCHANGE_KEY;
 const LEDGER_KEY_ID = 'dec-key-quorum-snapshot';
@@ -69,14 +78,15 @@ const CURIA_KEY_POINTER = 'docs/ARCHITECTURE.md (standard v3.1.0)';
 /** lean 语料里的现行指针。 */
 const LEAN_CURIA_POINTER = 'docs/A.md (standard v1.0.0)';
 const CURIA_DISTRACTOR = 'zdocs/L0.md';
-const CURIA_DISTRACTOR_POINTER = 'zdocs/L0.md (spec)';
 const UNRELATED_FILE = 'src/misc/nt-a.ts';
 
+/** 包明显装不下时现行规则会一路弹到只剩 reuseCatalog（600B 档）。 */
 const SMALL_BUDGET = 420;
-/** lean 语料下的最小预算（五样第一档刚好装下；实测 420B 差 7B 放不下，改用 470B 两档对照）。 */
+/** lean 语料下的对照小预算（与旧用例同档，便于对照历史记录）。 */
 const LEAN_SMALL_BUDGET = 470;
 const NORMAL_BUDGET = 2200;
 const SCALES = [50, 300, 1000] as const;
+
 /** 关键证据总数：co-change / 台账 / Curia / neighborExports / catalog / 同目录原语。 */
 const KEY_TOTAL = 6;
 
@@ -88,26 +98,34 @@ const KEY_LABEL: Readonly<Record<KeyName, string>> = {
   ledger: 'active 台账笔记',
   curia: '现行 Curia 指针',
   neighbor: 'neighborExports 兄弟导出',
-  catalog: '复用目录（共享原语）',
+  catalog: '复用目录（远程共享原语）',
   localCatalog: '复用目录（与目标同目录的原语）',
 };
-/** 既有优先级的第一档：小预算下必须保住（co-change>2 → 台账>1 → Curia>1）。 */
-const MUST_SURVIVE: readonly KeyName[] = ['cochange', 'ledger', 'curia'];
-/** 小预算基线：第一档 3 条必中；neighborExports / catalog / 同目录原语 属于可让位层。 */
-const SMALL_BASELINE = MUST_SURVIVE.length / KEY_TOTAL;
-const NORMAL_BASELINE = 1;
+
+/**
+ * 现行规则下的实测召回率（2026-12，本机）。
+ * 这些数字是**记录**，不是期望值：断言写成 >= 实测值，规则变了就必须来改这里（并重新测量）。
+ */
+const MEASURED = {
+  /** 2200B / 完整语料：六条全中。 */
+  normal: { hits: 6 } as const,
+  /** 420B / 完整语料（N=50）：co-change / 台账 / 兄弟导出已让位，剩 Curia + catalog 里的两条共享原语 = 3/6。 */
+  small: { hits: 3 } as const,
+  /** 470B / lean 语料：六条里只有兄弟导出让位（其余五条都在）= 5/6；低于完整语料的问题主要出在采样层。 */
+  leanSmall: { hits: 5 } as const,
+} as const;
 
 /**
  * 反向验证开关：把对应的关键证据从语料中删掉，本文件必须转红。
  * 环境变量 BERRY_R19_ABLATE 取逗号分隔的 key 列表。
  */
 const ABLATIONS: Readonly<Record<string, string>> = {
-  cochange: `撤回同提交修改的兄弟文件 ${COCHANGE_KEY} 的全部 git 提交`,
+  cochange: `撤回同提交修改的兄弟文件 ${FULL_COCHANGE_KEY} 的全部 git 提交`,
   ledger: `删除 active 台账笔记 ${LEDGER_KEY_ID}`,
   curia: `删除现行 Curia 指针 ${CURIA_KEY}`,
   neighbor: `删除 ${NEIGHBOR_KEY} 的全部公开导出（neighborExports 证据消失）`,
-  catalog: `删除共享原语 ${EXTERNAL_CATALOG_KEY} 的台账记录`,
-  localCatalog: `删除共享原语 ${LOCAL_CATALOG_KEY} 的台账记录`,
+  catalog: `删除共享原语 ${FULL_EXTERNAL_CATALOG_KEY} 的台账记录`,
+  localCatalog: `删除共享原语 ${FULL_LOCAL_CATALOG_KEY} 的台账记录`,
 };
 const ACTIVE_ABLATIONS = new Set(
   (process.env.BERRY_R19_ABLATE ?? '')
@@ -181,25 +199,22 @@ interface Fixture {
   readonly distractors: number;
 }
 
-function buildFixture(label: string, opts: { readonly distractors: number }): Fixture {
-  TARGET = 'src/widgets/panel.ts';
+function buildFixture(label: string, opts: { readonly distractors: number; readonly only?: string }): Fixture {
+  TARGET = FULL_TARGET;
   const repo = makeTempDir(`r19-${label}-git-`);
   const dbDir = makeTempDir(`r19-${label}-db-`);
   const store = SqliteStateStore.open({ dbPath: join(dbDir, 'state.db') });
   openStores.push(store);
   const engine = new ContextPrewarmerEngine({ store, workspaceRoot: repo });
-  const ablated = (k: string): boolean => ACTIVE_ABLATIONS.has(k);
+  const ablated = ablatedWith(opts.only);
 
   git(repo, ['init', '-b', 'main']);
 
-  // ── Curia：现行指针（关键）+ superseded 链、归档文档、无头块文档（干扰）
+  // ── Curia：现行指针（关键）+ draft 文档（干扰）
   // 文档全部在「快照提交」里入库：与目标同一次提交只会让它们沾上 co-change
   if (!ablated('curia')) {
     writeFile(repo, CURIA_KEY, '# Architecture\n\nType: standard\nStatus: current\nUpdated: 2026-12-02\nVersion: 3.1.0\n');
   }
-  writeFile(repo, CURIA_DISTRACTOR, '# Legacy Plan\n\nType: spec\nStatus: draft\n');
-  // docs/ 下有 16 个「无头块」文档：resolveCuriaActivePointers 按非递归目录列表扫描，docCandidates 占满 maxPointers=6
-  // 就被前面这些文档截断——这是既有实现的一个真实上限（docs/ 子目录里的活跃文档会被漏掉），本用例只把它当干扰项用。
   for (let i = 0; i < 16; i += 1) writeFile(repo, `docs/internal/README_${pad2(i)}.md`, `# Misc ${i}\n`);
   writeFile(repo, 'zdocs/L0.md', '# Legacy Plan\n\nType: spec\nStatus: draft\n');
 
@@ -237,7 +252,7 @@ function buildFixture(label: string, opts: { readonly distractors: number }): Fi
       status: 'active',
     });
   }
-  // 干扰：命中目标词、但已 retired 的同域笔记；以及占据同目录但索引更早的诱饵（台账已满时的唯一干扰名额）
+  // 干扰：已 retired 的同域笔记；以及同目录的诱饵（台账>1 时两者都不得存活在包尾）
   store.upsertLedgerNote(repo, {
     noteId: 'dec-noise-zq-retired',
     kind: 'debt',
@@ -246,7 +261,7 @@ function buildFixture(label: string, opts: { readonly distractors: number }): Fi
     summary: 'Withdrawn panel widget note that must never be recalled.',
     status: 'retired',
   });
-  // 关键证据：比干扰项更早写入。召回集按 updated_at DESC 参数化，所以只有它真的比干扰项更相关时才会被选中
+  // 关键证据：比干扰项更早写入（收集顺序 = 检索顺序，现行规则弹的是尾部）
   if (!ablated('ledger')) {
     store.upsertLedgerNote(repo, {
       noteId: LEDGER_KEY_ID,
@@ -270,7 +285,7 @@ function buildFixture(label: string, opts: { readonly distractors: number }): Fi
   git(repo, ['add', '.']);
   git(repo, ['commit', '-m', 'snapshot corpus']);
 
-  // ── 复用目录：两条已登记共享原语（目录亲和度：与目标同目录 0 / 远程 2）
+  // ── 复用目录：两条已登记共享原语（先后顺序即目录亲和度：与目标同目录 0 / 远程 2）
   engine.recordGreenExports(repo, [
     ...(ablated('localCatalog') ? [] : [LOCAL_CATALOG_KEY]),
     ...(ablated('catalog') ? [] : [EXTERNAL_CATALOG_KEY]),
@@ -280,26 +295,25 @@ function buildFixture(label: string, opts: { readonly distractors: number }): Fi
 }
 
 /**
- * 小预算语料（420B）：把「co-change 2 条 + 台账 1 条 + Curia 1 条 + neighborExports ≤160B + reuseCatalog ≤600B」
- * 这五样压进 420B——��� 目标目录下只留必要的邻居（无导出填充），Curia 文档路径短。
- * 只用于「既有 420B 优先级」和小预算「第一档必中」的反向验证；规模阶梯仍用 buildFixture 的完整语料。
+ * 小预算语料：短路径，用来把「co-change / Curia / 兄弟导出 / catalog」压进同一个几百字节的包。
+ * 只用于小预算召回率与让位顺序；规模阶梯仍用 buildFixture 的完整语料。
  */
 function buildLeanFixture(label: string, opts: { readonly distractors: number; readonly only?: string }): Fixture {
-  TARGET = 'src/w/p.ts';
+  TARGET = LEAN_TARGET;
   const repo = makeTempDir(`r19-${label}-git-`);
   const dbDir = makeTempDir(`r19-${label}-db-`);
   const store = SqliteStateStore.open({ dbPath: join(dbDir, 'state.db') });
   openStores.push(store);
   const engine = new ContextPrewarmerEngine({ store, workspaceRoot: repo });
-  const ablated = ablatedWith(opts.only);
+  const ablatedKey = ablatedWith(opts.only);
   git(repo, ['init', '-b', 'main']);
-  if (!ablated('curia')) writeFile(repo, 'docs/A.md', '# A\n\nType: standard\nStatus: current\nVersion: 1.0.0\n');
+  if (!ablatedKey('curia')) writeFile(repo, 'docs/A.md', '# A\n\nType: standard\nStatus: current\nVersion: 1.0.0\n');
   writeFile(repo, 'zdocs/L0.md', '# L\n\nType: spec\nStatus: draft\n');
   writeFile(repo, TARGET, 'export function p(): void {}\n');
-  if (!ablated('neighbor')) writeFile(repo, NEIGHBOR_KEY, 'export function n(): void {}\n');
-  if (!ablated('localCatalog')) writeFile(repo, LOCAL_CATALOG_KEY, 'export function h(): void {}\n');
-  if (!ablated('catalog')) writeFile(repo, EXTERNAL_CATALOG_KEY, 'export function x(): void {}\n');
-  if (!ablated('cochange')) {
+  if (!ablatedKey('neighbor')) writeFile(repo, NEIGHBOR_KEY, 'export function n(): void {}\n');
+  if (!ablatedKey('localCatalog')) writeFile(repo, LOCAL_CATALOG_KEY, 'export function h(): void {}\n');
+  if (!ablatedKey('catalog')) writeFile(repo, EXTERNAL_CATALOG_KEY, 'export function x(): void {}\n');
+  if (!ablatedKey('cochange')) {
     for (let round = 0; round < 2; round += 1) {
       writeFile(repo, TARGET, `export function p${round + 1}(): void {}\n`);
       writeFile(repo, COCHANGE_KEY, `export function s${round + 1}(): void {}\n`);
@@ -320,7 +334,7 @@ function buildLeanFixture(label: string, opts: { readonly distractors: number; r
     });
   }
   store.upsertLedgerNote(repo, { noteId: LEDGER_DECOY_ID, kind: 'debt', scopePath: 'src/w', title: LEDGER_DECOY_MARKER, summary: 'Stale note.', status: 'active' });
-  if (!ablated('ledger')) {
+  if (!ablatedKey('ledger')) {
     store.upsertLedgerNote(repo, {
       noteId: LEDGER_KEY_ID,
       kind: 'decision',
@@ -331,165 +345,220 @@ function buildLeanFixture(label: string, opts: { readonly distractors: number; r
     });
   }
   engine.recordGreenExports(repo, [
-    ...(ablated('localCatalog') ? [] : [LOCAL_CATALOG_KEY]),
-    ...(ablated('catalog') ? [] : [EXTERNAL_CATALOG_KEY]),
+    ...(ablatedKey('localCatalog') ? [] : [LOCAL_CATALOG_KEY]),
+    ...(ablatedKey('catalog') ? [] : [EXTERNAL_CATALOG_KEY]),
   ]);
   return { repo, store, engine, distractors: opts.distractors };
+}
+
+/** 完整语料的关键路径。 */
+function useFullKeys(): void {
+  TARGET = FULL_TARGET;
+  COCHANGE_KEY = FULL_COCHANGE_KEY;
+  NEIGHBOR_KEY = 'src/widgets/nbr-a.ts';
+  LOCAL_CATALOG_KEY = FULL_LOCAL_CATALOG_KEY;
+  EXTERNAL_CATALOG_KEY = FULL_EXTERNAL_CATALOG_KEY;
+}
+
+/** lean 语料的关键路径（短路径）。 */
+function useLeanKeys(): void {
+  TARGET = LEAN_TARGET;
+  COCHANGE_KEY = LEAN_COCHANGE_KEY;
+  NEIGHBOR_KEY = 'src/w/n.ts';
+  LOCAL_CATALOG_KEY = LEAN_LOCAL_CATALOG_KEY;
+  EXTERNAL_CATALOG_KEY = LEAN_EXTERNAL_CATALOG_KEY;
 }
 
 /* ───────────────────────────── 包与证据检查 ───────────────────────────── */
 
 type BuiltPack = Awaited<ReturnType<ContextPrewarmerEngine['buildSubagentPack']>>;
-interface Probe {
-  readonly pack: BuiltPack;
-  readonly catalog: ReuseCatalogView;
-}
 
-async function buildPack(f: Fixture, maxBytes: number): Promise<Probe> {
-  const pack = await f.engine.buildSubagentPack({
-    repoRoot: f.repo,
-    runId: 'run-r19',
-    unitId: 'unit-r19-panel',
-    targetPaths: [TARGET],
-    maxBytes,
-  });
-  const catalog = f.engine.viewReuseCatalog('run-r19', [TARGET]);
-  return { pack, catalog };
-}
+type Corpus = 'full' | 'lean';
 
 /** 现行 Curia 指针：lean 语料用 docs/A.md，完整语料用 docs/ARCHITECTURE.md。 */
-const CURIA_POINTER_NOW = (): string => (TARGET === 'src/w/p.ts' ? LEAN_CURIA_POINTER : CURIA_KEY_POINTER);
+const CURIA_POINTER_NOW = (): string => (TARGET === LEAN_TARGET ? LEAN_CURIA_POINTER : CURIA_KEY_POINTER);
 
-function packContains(p: Probe, key: KeyName): boolean {
-  const { pack, catalog } = p;
+/** 当前语料的关键证据定位串（与语料一起钉住，避免用例之间互相改全局路径）。 */
+interface Keys {
+  readonly cochange: string;
+  readonly target: string;
+  readonly ledger: string;
+  readonly curia: string;
+  readonly neighbor: string;
+  readonly catalog: string;
+  readonly localCatalog: string;
+}
+
+function keysNow(): Keys {
+  return {
+    target: TARGET,
+    cochange: COCHANGE_KEY,
+    ledger: `[decision] ${TARGET.slice(0, TARGET.lastIndexOf('/'))}: ${LEDGER_KEY_MARKER}`,
+    curia: CURIA_POINTER_NOW(),
+    neighbor: `${NEIGHBOR_KEY}:`,
+    catalog: EXTERNAL_CATALOG_KEY,
+    localCatalog: LOCAL_CATALOG_KEY,
+  };
+}
+
+/**
+ * 「这条关键证据在不在包里」。全程只读包的公开字段（v2.1.38 的包上没有 trimmed / selectionAudit）：
+ *   - 台账证据：邻居导出按目录采样，可能带上同名兄弟文件，所以台账只看 relevantNotes 的 `[kind] scope: ` 段；
+ *   - 复用目录：只看包里 `reuseCatalog` 那一份（预算档位会把它从 1200B 压到 600B 甚至更短）。
+ */
+function presentIn(pack: BuiltPack, key: KeyName, keys: Keys): boolean {
+  const needle = keys[key];
   switch (key) {
     case 'cochange':
-      return pack.coChangeHints.includes(COCHANGE_KEY);
+      return pack.coChangeHints.includes(needle);
     case 'ledger':
-      return pack.relevantNotes.some((n) => n.includes(LEDGER_KEY_MARKER));
+      return pack.relevantNotes.some((n) => n.includes(needle));
     case 'curia':
-      return p.pack.curiaActivePointers.includes(CURIA_POINTER_NOW());
+      return pack.curiaActivePointers.includes(needle);
     case 'neighbor':
-      return pack.neighborExports.split('\n').some((l) => l.startsWith(`${NEIGHBOR_KEY}:`) && l.includes('buildNeighborSlot'));
+      return pack.neighborExports.split('\n').some((l) => l.startsWith(needle) && l.includes('buildNeighborSlot'));
     case 'catalog':
-      return catalog.lines.some((l) => head(l) === EXTERNAL_CATALOG_KEY);
     case 'localCatalog':
-      return catalog.lines.some((l) => head(l) === LOCAL_CATALOG_KEY);
+      return pack.reuseCatalog.split('\n').some((l) => head(l) === needle);
   }
+}
+
+const hitsIn = (pack: BuiltPack, keys: Keys): KeyName[] => KEY_ORDER.filter((k) => presentIn(pack, k, keys));
+
+/**
+ * 一份样品 = 语料 + 这份语料自己的关键路径（keys），以及可选的 only（只删某一条关键证据）。
+ * 参照包（refPack）在参照样品上现场构建。现行包里没有审计字段，所以「被裁」只能这样取证：
+ *   证据在参照包里可见（采集层确实拿得到）+ 证据在有干扰的包里消失 = 让位（进而看包字节是否真的被压）。
+ */
+interface Sample {
+  readonly corpus: Corpus;
+  readonly f: Fixture;
+  readonly keys: Keys;
+}
+
+function fullSample(label: string, opts: Opts): Sample {
+  useFullKeys();
+  const f = buildFixture(label, { distractors: opts.distractors, only: opts.only });
+  return { corpus: 'full', f, keys: keysNow() };
+}
+
+function leanSample(label: string, opts: Opts): Sample {
+  useLeanKeys();
+  const f = buildLeanFixture(label, { distractors: opts.distractors, only: opts.only });
+  return { corpus: 'lean', f, keys: keysNow() };
+}
+
+interface Opts {
+  readonly distractors: number;
+  readonly only?: string;
+}
+
+/** 用样品自己的目标路径编译（样品把语料与键路径一起钉住，避免用例之间互相改全局路径）。 */
+async function buildPack(s: Sample, maxBytes: number): Promise<BuiltPack> {
+  return s.f.engine.buildSubagentPack({
+    repoRoot: s.f.repo,
+    runId: 'run-r19',
+    unitId: 'unit-r19-panel',
+    targetPaths: [s.keys.target],
+    maxBytes,
+  });
+}
+
+const refCache = new Map<string, Promise<BuiltPack>>();
+let REF_SEQ = 0;
+
+/** 无干扰参照包（同语料、同预算、N=0）。 */
+function refPack(s: Sample, budget: number): Promise<BuiltPack> {
+  const id = `${s.corpus}:${s.f.repo}:${budget}`;
+  const hit = refCache.get(id);
+  if (hit) return hit;
+  const promise = (async (): Promise<BuiltPack> => {
+    const ref = s.corpus === 'lean' ? leanSample(`lean-ref-${REF_SEQ++}`, { distractors: 0 }) : fullSample(`full-ref-${REF_SEQ++}`, { distractors: 0 });
+    return buildPack(ref, budget);
+  })();
+  refCache.set(id, promise);
+  return promise;
+}
+
+/** 除 totalBytes 外逐字段相等（同语料、同预算时，唯一变量就是干扰台账笔记）。 */
+const sameContent = (a: BuiltPack, b: BuiltPack): boolean =>
+  JSON.stringify({ ...a, totalBytes: 0 }) === JSON.stringify({ ...b, totalBytes: 0 });
+
+interface Ledger {
+  readonly hits: KeyName[];
+  /** 被证实的让位（在参照包里可见、在有干扰的包里消失）。 */
+  readonly dropped: KeyName[];
+  /** 同预算下参照包逐字段相同却看不见：采样层没拿到，不能记成让位。 */
+  readonly unsampled: KeyName[];
+  readonly notes: string[];
 }
 
 /**
- * 「被剔除」只认预热包自带的 `trimmed` 审计记录（shrinkPackOnce / fitLines / 1200B 截断给出的出处），
- * 绝不把「找不到」洗成「被预算弹掉」：审计里没有记录的一律抛错，测试必须红。
+ * 如实台账。没命中的证据分两类：
+ *   - 参照包里有 → 让位（记录参照包字节 / 有干扰包字节）；
+ *   - 参照包里也没有，但同预算下两个包逐字段相同 → 采样层在 N 条干扰下根本看不见它（记账，不当作让位）；
+ *   - 其余（参照包里没有、包又确实不同）→ 抛错，测试必须红：找不到 ≠ 被裁掉。
  */
-function certifyDrop(p: Probe, key: KeyName): string | null {
-  const trims = p.pack.trimmed ?? [];
-  const shown = trims.map((t) => `${t.field}:${t.action}(${t.rule})`).join(', ') || '∅';
-  switch (key) {
-    case 'cochange': {
-      const t = trims.find((x) => x.field === 'coChangeHints' && x.action === 'trim' && x.detail === COCHANGE_KEY);
-      return t ? `co-change 证据被弹出：${t.rule}` : null;
-    }
-    case 'curia': {
-      const t = trims.find((x) => x.field === 'curiaActivePointers' && x.action === 'trim' && x.detail === CURIA_POINTER_NOW());
-      return t ? `Curia 指针被弹出：${t.rule}` : null;
-    }
-    case 'ledger': {
-      // 台账>1 时弹的是尾部，未必点名证据本身；但两者的收取顺序一致（关键证据更旧，排在尾部），
-      // 所以审计里出现“被弹掉的条数 ≥ 证据原本所处的位置”的弹出台账记录，就说明证据确实是在 5 条上限里被挤掉的
-      const sample = (p.pack as { selectionAudit?: { noteSample: readonly string[] } }).selectionAudit?.noteSample ?? [];
-      const idx = sample.findIndex((n) => n.includes(LEDGER_KEY_ID));
-      const notesTrims = trims.filter((x) => x.field === 'relevantNotes' && x.action === 'trim');
-      if (idx === undefined || notesTrims.length === 0 || notesTrims.length < idx) return null;
-      return `台账证据被 5 条上限挤掉（原序号 ${idx}，弹出台账 ${notesTrims.length} 条）`;
-    }
-    case 'neighbor': {
-      const t = trims.find((x) => x.field === 'neighborExports');
-      return t ? `neighborExports 收缩：${t.rule} ${t.detail}` : null;
-    }
-    case 'catalog':
-    case 'localCatalog': {
-      const t = trims.find((x) => x.field === 'reuseCatalog');
-      if (!t) {
-        // 另一种剔除路径：复选目录候选表本身在 1200B 处截断（viewReuseCatalog 的 emitted/lines 可证）
-        const witnessPath = key === 'catalog' ? EXTERNAL_CATALOG_KEY : LOCAL_CATALOG_KEY;
-        const cut = p.catalog.truncatedAt !== null && !p.catalog.lines.some((l) => head(l) === witnessPath);
-        return cut ? `复用目录 ${REUSE_CATALOG_MAX_BYTES}B 截断（边界行 ${p.catalog.truncatedAt}）` : null;
-      }
-      return `复用目录让位：${t.rule} ${t.detail}`;
-    }
-  }
-}
-
-interface HonestReport {
-  readonly hit: readonly KeyName[];
-  readonly dropped: readonly KeyName[];
-  readonly reasons: readonly string[];
-}
-
-function honestReport(p: Probe): HonestReport {
-  const hit: KeyName[] = [];
+async function ledgerOf(s: Sample, pack: BuiltPack, budget: number): Promise<Ledger> {
+  const hits: KeyName[] = [];
   const dropped: KeyName[] = [];
-  const reasons: string[] = [];
+  const unsampled: KeyName[] = [];
+  const notes: string[] = [];
+  const ref = await refPack(s, budget);
+  const identical = sameContent(pack, ref);
   for (const key of KEY_ORDER) {
-    if (packContains(p, key)) { hit.push(key); continue; }
-    const reason = certifyDrop(p, key);
-    if (reason === null) {
-      throw new Error(
-        `关键证据「${KEY_LABEL[key]}」既不在包内，也没有可证实的剔除依据（totalBytes=${p.pack.totalBytes}，trimmed=${JSON.stringify(p.pack.trimmed ?? [])}）。`,
-      );
+    if (presentIn(pack, key, s.keys)) { hits.push(key); continue; }
+    if (presentIn(ref, key, s.keys)) {
+      dropped.push(key);
+      notes.push(`${KEY_LABEL[key]}：无干扰参照 ${ref.totalBytes}B 可见 → 有干扰 ${pack.totalBytes}B 时消失（预算 ${budget}B）`);
+      continue;
     }
-    dropped.push(key);
-    reasons.push(`${KEY_LABEL[key]}: ${reason}`);
+    if (identical) {
+      unsampled.push(key);
+      notes.push(`${KEY_LABEL[key]}：同预算参照包逐字段相同（${ref.totalBytes}B = ${pack.totalBytes}B），采样层未取到，不是预算让位`);
+      continue;
+    }
+    throw new Error(
+      `关键证据「${KEY_LABEL[key]}」在有干扰的包里没有、在无干扰参照包里也没有，但两个包内容不同` +
+        `（${pack.totalBytes}B / ${ref.totalBytes}B，预算 ${budget}B）：无法归因，不能记账成「被裁」。`,
+    );
   }
-  return { hit, dropped, reasons };
+  return { hits, dropped, unsampled, notes };
 }
 
-/**
- * 是否读到降级位（budget trim 之后的目录）。`viewReuseCatalog` 是「无契约」的独立重编译：
- * 当预算档位让 `reuseCatalog` 收缩到既有 600B 档以下时，重编译的文本自然更长 —— 这不算不一致。
- */
-function catalogDegraded(p: Probe): boolean {
-  const t = (p.pack.trimmed ?? []).find((x) => x.field === 'reuseCatalog');
-  return t !== undefined && capsuleBytes(p.pack.reuseCatalog) < capsuleBytes(p.catalog.text);
-}
-
-function shapeChecks(p: Probe, budget: number, context: Record<string, unknown>): void {
-  const { pack, catalog } = p;
-  // 审计字段不进模型输入（不可枚举，不参与序列化）：totalBytes 就是包本身的序列化字节
+function shapeChecks(pack: BuiltPack, budget: number, context: Record<string, unknown>): void {
+  // 现行契约（v2.1.38）：包只有六个字段，totalBytes 就是整包序列化字节，没有不可枚举的审计附件
+  expect(Object.keys(pack).sort(), JSON.stringify(context)).toEqual(
+    ['coChangeHints', 'curiaActivePointers', 'neighborExports', 'relevantNotes', 'reuseCatalog', 'totalBytes'].sort(),
+  );
   expect(pack.totalBytes, JSON.stringify(context)).toBe(Buffer.byteLength(JSON.stringify(pack), 'utf8'));
   expect(pack.totalBytes).toBeLessThanOrEqual(budget);
   expect(pack.totalBytes).toBeLessThanOrEqual(PREWARM_PACK_MAX_BYTES);
   expect(capsuleBytes(pack.reuseCatalog)).toBeLessThanOrEqual(REUSE_CATALOG_MAX_BYTES);
-  // 可观测产物的“原始候选”与公开 API 逐字节一致（只在未触发预算档位让位时成立；降级位由审计逐条解释）
-  expect(pack.reuseCatalog.length).toBeGreaterThanOrEqual(0);
-  if (!catalogDegraded(p)) expect(catalog.text).toBe(pack.reuseCatalog);
-  else {
-    const t = (pack.trimmed ?? []).find((x) => x.field === 'reuseCatalog')!;
-    expect(t.action).toBe('shrink');
-  }
   expect(pack.relevantNotes.length).toBeLessThanOrEqual(5);
-  // trimmed 审计只增不改：每个字段的 remaining ≤ 初始采样上限
-  for (const t of pack.trimmed ?? []) {
-    if (t.field === 'coChangeHints') expect(pack.coChangeHints.length).toBeLessThanOrEqual(6);
-    if (t.field === 'curiaActivePointers') expect(pack.curiaActivePointers.length).toBeLessThanOrEqual(6);
-  }
+  // 采集上限（不是裁剪结果）：co-change ≤6、Curia ≤6；裁剪后 co-change 只会剩 1 条
+  expect(pack.coChangeHints.length).toBeLessThanOrEqual(6);
+  expect(pack.coChangeHints.length).toBeLessThanOrEqual(1);
+  expect(pack.curiaActivePointers.length).toBeLessThanOrEqual(6);
 }
 
 /**
- * 干扰项漏检。按通道的采样规则查：
- * - neighborExports：只允许目标自身 / 目标目录邻居 / 两条关键原语（同目录邻居被 160B 档截掉时它们会顶上来）；
- * - 台账：无关 active 噪声笔记最多 1 条（5 条上限下唯一允许的“挤进来”名额），decoy 任何位置都算泄漏；
- * - Curia：zdocs/ 下的干扰文档、无头块文档、opt-in spec 不得成为指针；
- * - reuseCatalog：只允许两条关键共享原语。
+ * 干扰项漏检。现行规则的采样面：
+ * - neighborExports：目标目录内（既有实现按目录采样，同目录无关文件属于既有行为）或两条关键原语；
+ *   不得出现专用干扰导出名（unusedArchiveHelper / panelDebugDump）；
+ * - 台账：retired 与 decoy 任何位置都算泄漏（噪声笔记占格属于既有采样行为，见降级用例）；
+ * - Curia：zdocs/ 下的 draft 文档、docs/internal/ 下的无头块文档不得成为指针；
+ * - reuseCatalog（包里那一份）：只允许两条关键共享原语。
  */
-function distractorLeak(f: Fixture, p: Probe): string[] {
-  const { pack } = p;
+function distractorLeak(f: Fixture, pack: BuiltPack): string[] {
   const leaks: string[] = [];
-  const allowedNeighbors = new Set([TARGET, NEIGHBOR_KEY, LOCAL_CATALOG_KEY, EXTERNAL_CATALOG_KEY]);
-  // 既有实现按目录采样邻居，所以「同目录但无关」的文件出现是既有行为；这里拦的是“明显无关的来源”：
-  // 目标目录之外的文件、以及专门构造的干扰导出名。
-  const targetDir = TARGET.slice(0, TARGET.lastIndexOf('/') + 1);
+  // 同目录采样（既有实现按目录取邻居）会把同目录兄弟文件一起带进来：co-change 兄弟、目标本地原语都属于这一层；
+  // 两种语料的关键路径都列进白名单，只拦「明显无关来源」（目标目录之外、专用干扰导出名）。
+  const allowedNeighbors = new Set([
+    FULL_TARGET, LEAN_TARGET, FULL_COCHANGE_KEY, LEAN_COCHANGE_KEY, 'src/widgets/nbr-a.ts', 'src/w/n.ts',
+    FULL_LOCAL_CATALOG_KEY, FULL_EXTERNAL_CATALOG_KEY, LEAN_LOCAL_CATALOG_KEY, LEAN_EXTERNAL_CATALOG_KEY,
+  ]);
+  const targetDir = FULL_TARGET.slice(0, FULL_TARGET.lastIndexOf('/') + 1);
   for (const line of pack.neighborExports.split('\n')) {
     if (!line) continue;
     const path = head(line);
@@ -498,25 +567,19 @@ function distractorLeak(f: Fixture, p: Probe): string[] {
       leaks.push(`neighborExports 含无关来源：${line.slice(0, 90)}`);
     }
   }
-  const allowedCatalog = new Set([LOCAL_CATALOG_KEY, EXTERNAL_CATALOG_KEY]);
-  for (const line of p.catalog.lines) {
+  const allowedCatalog = new Set([FULL_LOCAL_CATALOG_KEY, FULL_EXTERNAL_CATALOG_KEY, LEAN_LOCAL_CATALOG_KEY, LEAN_EXTERNAL_CATALOG_KEY]);
+  for (const line of pack.reuseCatalog.split('\n')) {
+    if (!line) continue;
     if (!allowedCatalog.has(head(line))) leaks.push(`catalog 行不是关键原语：${line.slice(0, 90)}`);
   }
-  // 台账：从库里按 id 判定每一条被选中的笔记属于关键 / 诱饵 / 噪声 / 已撤回
   const notes = f.store.listLedgerNotes(f.repo);
-  let decoyHits = 0;
-  let noiseHits = 0;
   for (const n of pack.relevantNotes) {
     const id = notes.find((x) => n.includes(x.noteId))?.noteId;
-    if (id === LEDGER_KEY_ID) continue;
+    if (id === LEDGER_KEY_ID || id === undefined) continue;
     const note = notes.find((x) => x.noteId === id);
     if (note?.status === 'retired') leaks.push(`retired 笔记进入 relevantNotes：${n.slice(0, 80)}`);
-    else if (id === LEDGER_DECOY_ID) decoyHits += 1;
-    else noiseHits += 1;
+    else if (id === LEDGER_DECOY_ID) leaks.push(`decoy 笔记进入 relevantNotes：${n.slice(0, 80)}`);
   }
-  // 既有实现允许 1 条“其他 active 笔记”占满 5 条上限（已单独在用例里断言为降级）；这里只拦 decoy / retired
-  if (decoyHits > 0) leaks.push(`decoy 笔记进入 relevantNotes（${decoyHits} 条）`);
-  void noiseHits;
   for (const curia of pack.curiaActivePointers) {
     if (curia.startsWith('zdocs/') || curia.includes('docs/internal/') || curia.includes('opt-in spec')) leaks.push(`Curia 干扰指针：${curia}`);
   }
@@ -527,214 +590,260 @@ function label(): string {
   return ACTIVE_ABLATIONS.size > 0 ? `［ABLATE ${[...ACTIVE_ABLATIONS].join('+')}］` : '';
 }
 
-/* ───────────────────────────── 测试 ───────────────────────────── */
+/** 召回率格式化成 3 位小数，用于测试名与失败信息。 */
+const fmt = (hits: number): string => (hits / KEY_TOTAL).toFixed(3);
+const RECORD_RECALL = process.env.BERRY_R19_RECORD === '1';
 
-/** recall = 关键证据命中数 / 关键证据总数（6 条）。 */
-const TOTAL = KEY_TOTAL;
+/* ─────────────────────── 样品缓存（每个用例取自己那一份，互不污染全局键路径） ─────────────────────── */
 
-function packHits(b: Probe): Set<KeyName> {
-  return new Set(KEY_ORDER.filter((k) => packContains(b, k)));
+const samples = new Map<string, Promise<Sample>>();
+
+function full(scale: number): Promise<Sample> {
+  const id = `full:${scale}`;
+  let hit = samples.get(id);
+  if (!hit) {
+    hit = Promise.resolve().then(() => fullSample(`n${scale}`, { distractors: scale }));
+    samples.set(id, hit);
+  }
+  return hit;
 }
 
-describe(`R19 选择层召回：6 条关键证据 vs 干扰台账/文档/源码${label()}`, () => {
+function lean(scale: number): Promise<Sample> {
+  const id = `lean:${scale}`;
+  let hit = samples.get(id);
+  if (!hit) {
+    hit = Promise.resolve().then(() => leanSample(`lean${scale}`, { distractors: scale }));
+    samples.set(id, hit);
+  }
+  return hit;
+}
+
+/* ───────────────────────────── 测试 ───────────────────────────── */
+
+const TOTAL = KEY_TOTAL;
+
+describe(`R19 选择层召回（现行 v2.1.38 裁剪规则：只测量、只记录）${label()}`, () => {
   for (const scale of SCALES) {
     describe(`N=${scale} 干扰`, () => {
-      // 两个语料各自惰性构建；lean 语料会切换 TARGET / 各种关键路径，所以每个用例都显式取自己那份
-      let fixture: Fixture | undefined;
-      let leanF: Fixture | undefined;
-      // 每次取语料时都把「被测关键路径」切到该语料的取值（lean 用短路径；完整语料用真实路径）
-      const getLean = (): Fixture => {
-        TARGET = LEAN_TARGET;
-        COCHANGE_KEY = LEAN_COCHANGE_KEY;
-        LOCAL_CATALOG_KEY = LEAN_LOCAL_CATALOG_KEY;
-        return (leanF ??= buildLeanFixture(`lean${scale}`, { distractors: scale }));
-      };
-      const getFull = (): Fixture => {
-        TARGET = FULL_TARGET;
-        COCHANGE_KEY = FULL_COCHANGE_KEY;
-        LOCAL_CATALOG_KEY = FULL_LOCAL_CATALOG_KEY;
-        return (fixture ??= buildFixture(`n${scale}`, { distractors: scale }));
-      };
-      const get = getFull;
-      it(`(a)(b) 正常预算 ${NORMAL_BUDGET}B：6 条关键证据全在包内、干扰项零泄漏`, async () => {
-        const f = get();
-        const b = await buildPack(f, NORMAL_BUDGET);
-        shapeChecks(b, NORMAL_BUDGET, { scale, budget: NORMAL_BUDGET });
-        const report = honestReport(b);
-        expect(report.hit.length, `剔除依据：${report.reasons.join(' | ')}`).toBe(TOTAL);
-        expect(report.hit.slice().sort()).toEqual([...KEY_ORDER].sort());
-        expect(report.dropped).toEqual([]);
-        expect(distractorLeak(f, b)).toEqual([]);
+      it(`(a)(b) 正常预算 ${NORMAL_BUDGET}B：六条关键证据全在包内、干扰项零泄漏`, async () => {
+        const s = await full(scale);
+        const pack = await buildPack(s, NORMAL_BUDGET);
+        shapeChecks(pack, NORMAL_BUDGET, { scale, budget: NORMAL_BUDGET });
+        // 正常预算装得下：包没有被压（比预算小一截），台账如实命中
+        expect(pack.totalBytes).toBeLessThan(NORMAL_BUDGET);
+        const led = await ledgerOf(s, pack, NORMAL_BUDGET);
+        expect(led.dropped, `让位：${led.notes.join(' | ')}`).toEqual([]);
+        expect(led.unsampled).toEqual([]);
+        expect(led.hits.sort()).toEqual([...KEY_ORDER].sort());
+        expect(distractorLeak(s.f, pack)).toEqual([]);
       });
 
-      it(`(a)(b) 小预算 ${LEAN_SMALL_BUDGET}B（lean 语料，第一档装得下）：第一档关键证据在包内、干扰项零泄漏`, async () => {
-        const f = getLean();
-        const b = await buildPack(f, LEAN_SMALL_BUDGET);
-        shapeChecks(b, LEAN_SMALL_BUDGET, { scale, budget: LEAN_SMALL_BUDGET });
-        expect(b.pack.coChangeHints).toEqual([COCHANGE_KEY]);
-        // 断言可被反向验证的前提：lean 语料确实是「co-change + 其它」而不是「其余几样挤掉 co-change」
-        expect(b.pack.totalBytes).toBeLessThanOrEqual(LEAN_SMALL_BUDGET);
-        const report = honestReport(b);
-        expect([...report.hit, ...report.dropped].sort()).toEqual([...KEY_ORDER].sort());
-        for (const k of MUST_SURVIVE) expect(report.hit, `${KEY_LABEL[k]} 在小预算下必须命中`).toContain(k);
-        expect(b.pack.coChangeHints[0]).toBe(COCHANGE_KEY);
-        // 台账>1：5 条上限里只留关键证据（同目录更旧的诱饵与噪声都不得挤出它）
-        expect(b.pack.relevantNotes, `剔除依据：${report.reasons.join(' | ')}`).toHaveLength(1);
-        expect(b.pack.relevantNotes[0]).toContain(LEDGER_KEY_MARKER);
-        expect(b.pack.curiaActivePointers).toEqual([LEAN_CURIA_POINTER]);
-        expect(distractorLeak(f, b)).toEqual([]);
+      it(`(a)(b) 小预算 ${LEAN_SMALL_BUDGET}B（lean 语料）：去掉干扰后能看见的都还在，干扰项零泄漏`, async () => {
+        const s = await lean(scale);
+        const pack = await buildPack(s, LEAN_SMALL_BUDGET);
+        shapeChecks(pack, LEAN_SMALL_BUDGET, { scale, budget: LEAN_SMALL_BUDGET });
+        expect(distractorLeak(s.f, pack)).toEqual([]);
+        // 预算确实在起作用：这一档把包压到预算以内，且比无干扰参照包小
+        const ref = await refPack(s, LEAN_SMALL_BUDGET);
+        expect(pack.totalBytes).toBeLessThanOrEqual(LEAN_SMALL_BUDGET);
+        expect(pack.totalBytes).toBeLessThanOrEqual(ref.totalBytes);
+        const led = await ledgerOf(s, pack, LEAN_SMALL_BUDGET);
+        expect([...led.hits, ...led.dropped, ...led.unsampled].sort()).toEqual([...KEY_ORDER].sort());
+        // 现行规则 ①：co-change 只留第一条，且这一条在这一档下仍在
+        expect(pack.coChangeHints).toEqual([COCHANGE_KEY]);
+        expect(led.hits).toContain('cochange');
+        // 现行规则 ③：Curia 只留第一条
+        expect(pack.curiaActivePointers).toEqual([LEAN_CURIA_POINTER]);
+        expect(led.hits).toContain('curia');
       });
 
-      it(`(c) 确定性：同输入重复编译（两档预算各 3 次）字节一致`, async () => {
-        const f = get();
+      it(`(c) 确定性：同输入重复编译（${SMALL_BUDGET}B / ${NORMAL_BUDGET}B 各 3 次）字节一致`, async () => {
+        const s = await full(scale);
         for (const budget of [SMALL_BUDGET, NORMAL_BUDGET]) {
           const runs: string[] = [];
-          for (let i = 0; i < 3; i += 1) runs.push(JSON.stringify((await buildPack(f, budget)).pack));
+          for (let i = 0; i < 3; i += 1) runs.push(JSON.stringify(await buildPack(s, budget)));
           expect(new Set(runs).size, `budget=${budget} 的 3 次编译不一致`).toBe(1);
         }
       });
 
-      it('召回率 = 关键证据命中数 / 6：正常预算 1.000，小预算不低于既有优先级基线', async () => {
-        const lines = [`N=${scale}`];
-        for (const [budget, baseline] of [[NORMAL_BUDGET, NORMAL_BASELINE], [LEAN_SMALL_BUDGET, SMALL_BASELINE]] as const) {
-          // 每档预算各用自己那份语料（lean 语料会切换 TARGET 等关键路径；完整语料在 470B 下第一档放不下，
-          // 见「既有 420B 优先级」用例），并在取语料之前把 TARGET 钉死
-          const leanRun = budget === LEAN_SMALL_BUDGET;
-          const b = await buildPack(leanRun ? getLean() : getFull(), budget);
-          const report = honestReport(b);
-          const recall = report.hit.length / TOTAL;
-          const trimmed = report.reasons.map((r) => r.split(':')[0]).join('、') || '无';
-          lines.push(`  ${budget}B: ${recall.toFixed(3)} = ${report.hit.length}/${TOTAL}（基线 ${baseline.toFixed(3)}）；让位=${trimmed}`);
-          expect(recall, lines.join('\n')).toBeGreaterThanOrEqual(baseline);
+      it(`召回率（现行规则）：2200B = ${fmt(MEASURED.normal.hits)}（${MEASURED.normal.hits}/6），470B/lean = ${fmt(MEASURED.leanSmall.hits)}（${MEASURED.leanSmall.hits}/6）`, async () => {
+        const lines = [`N=${scale}（现行 v2.1.38 规则，只测量）`];
+        for (const [budget, measured, corpus] of [
+          [NORMAL_BUDGET, MEASURED.normal, 'full'],
+          [LEAN_SMALL_BUDGET, MEASURED.leanSmall, 'lean'],
+        ] as const) {
+          const s = corpus === 'lean' ? await lean(scale) : await full(scale);
+          const pack = await buildPack(s, budget);
+          const led = await ledgerOf(s, pack, budget);
+          lines.push(
+            `  ${budget}B/${corpus} → 命中 ${led.hits.length}/6 = ${fmt(led.hits.length)}（记录值 ${measured.hits}/6 = ${fmt(measured.hits)}）；` +
+              `命中=${led.hits.join('、') || '∅'}；让位=${led.dropped.join('、') || '无'}；未取到=${led.unsampled.join('、') || '无'}`,
+          );
+          expect([...led.hits, ...led.dropped, ...led.unsampled].sort()).toEqual([...KEY_ORDER].sort());
+          // 断言写成 >= 实测值：低于实测是回归；高于实测说明规则变了，必须回来更新 MEASURED 并重新测量
+          expect(led.hits.length, lines.join('\n')).toBeGreaterThanOrEqual(measured.hits);
         }
+        if (RECORD_RECALL) console.log(lines.join('\n'));
       });
     });
   }
 
-  it('既有 420B 优先级：co-change 会先于 neighborExports / 台账让位（同 420B 下更优的摆法只作为底注记录）', async () => {
-    const f = buildFixture('legacy420', { distractors: 50 });
-    const b = await buildPack(f, SMALL_BUDGET);
-    shapeChecks(b, SMALL_BUDGET, { budget: SMALL_BUDGET });
-    expect(b.pack.totalBytes).toBeLessThanOrEqual(SMALL_BUDGET);
-    const rules = (b.pack.trimmed ?? []).map((t) => t.rule);
-    // 既有顺序里 co-change 排在第一让位位
-    const firstCoChange = rules.findIndex((r) => r.startsWith('coChangeHints'));
-    const firstNeighbor = rules.findIndex((r) => r.startsWith('neighborExports'));
-    const firstNotes = rules.findIndex((r) => r.startsWith('relevantNotes'));
-    expect(firstCoChange).toBeGreaterThanOrEqual(0);
-    if (firstNeighbor >= 0) expect(firstCoChange).toBeLessThan(firstNeighbor);
-    if (firstNotes >= 0) expect(firstCoChange).toBeLessThan(firstNotes);
-    // 如实记录：同预算下这个包没有保住 co-change（降级）
-    if (!b.pack.coChangeHints.includes(COCHANGE_KEY)) expect(rules.some((r) => r.startsWith('coChangeHints'))).toBe(true);
+  it(`既有 420B 优先级：包被压到只剩 Curia + reuseCatalog（实测 ${fmt(MEASURED.small.hits)}，${MEASURED.small.hits}/6）`, async () => {
+    // 固定用 N=50 的那份完整语料，与让位顺序用例共用同一片事实
+    const s = await full(50);
+    const pack = await buildPack(s, SMALL_BUDGET);
+    shapeChecks(pack, SMALL_BUDGET, { budget: SMALL_BUDGET });
+    expect(pack.totalBytes).toBeLessThanOrEqual(SMALL_BUDGET);
+    // 现行规则 ①②③⑥⑦⑧：co-change > 2 先弹（只剩 1 条后全弹）、兄弟导出截到空、台账弹到只剩关键那条，420B 下再弹空
+    expect(pack.coChangeHints).toEqual([]);
+    expect(pack.neighborExports).toBe('');
+    expect(pack.relevantNotes).toEqual([]);
+    // Curia 在 420B 仍保留一条（规则 ⑨ 在 350B 才轮到它）
+    expect(pack.curiaActivePointers).toEqual([CURIA_KEY_POINTER]);
+    expect(pack.reuseCatalog.length).toBeGreaterThan(0);
+    const led = await ledgerOf(s, pack, SMALL_BUDGET);
+    expect([...led.hits, ...led.dropped, ...led.unsampled].sort()).toEqual([...KEY_ORDER].sort());
+    // 事实记录：420B 下能读到的只有 Curia + catalog 里的两条共享原语
+    expect(led.hits.sort(), `420B/完整语料实测命中：${led.hits.join('、') || '∅'}`).toEqual(['catalog', 'curia', 'localCatalog']);
+    expect(led.hits.length).toBeGreaterThanOrEqual(MEASURED.small.hits);
+  });
+
+  it(`让位顺序（事实）：预算收紧时 co-change 先于台账、台账先于 Curia、Curia 先于 catalog`, async () => {
+    // 同一片完整语料（N=50）扫描四档预算；记录每条证据「最早让位」的预算档（undefined = 四档都还活着）
+    const s = await full(50);
+    const budgets = [700, 520, 420, 350];
+    const goneAt = new Map<KeyName, number | undefined>(KEY_ORDER.map((k) => [k, undefined]));
+    const snapshots: string[] = [];
+    const neighborNotes: string[] = [];
+    for (const budget of budgets) {
+      const pack = await buildPack(s, budget);
+      const hits = hitsIn(pack, s.keys);
+      for (const k of KEY_ORDER) if (!hits.includes(k) && goneAt.get(k) === undefined) goneAt.set(k, budget);
+      snapshots.push(`${budget}B: ${hits.join('、') || '∅'}`);
+    }
+    if (RECORD_RECALL) console.log(`让位顺序（完整语料 N=50）：${snapshots.join(' | ')}`);
+    // 现行规则的让位先后：co-change（⑥ 全弹）→ 台账（⑧ 全弹）→ Curia（⑨ 全弹）→ catalog（⑤⑩ 只截短，最后才走）
+    // 每档的含义是「该预算下已经不在了」，所以越早让位 = 越大的预算档号
+    expect(goneAt.get('cochange'), snapshots.join(' | ')).toBe(520);
+    expect(goneAt.get('ledger'), snapshots.join(' | ')).toBe(420);
+    expect(goneAt.get('curia'), snapshots.join(' | ')).toBe(350);
+    expect(goneAt.get('catalog'), snapshots.join(' | ')).toBeUndefined();
+    expect(goneAt.get('localCatalog'), snapshots.join(' | ')).toBeUndefined();
+    // 越早让位，档位号越大（700 > 520 > 420 > 350）；保留着的记 −∞，所以「更早让位」= 数值更大
+    const order = (k: KeyName): number => goneAt.get(k) ?? Number.NEGATIVE_INFINITY;
+    expect(order('cochange'), snapshots.join(' | ')).toBeGreaterThan(order('ledger'));
+    expect(order('ledger'), snapshots.join(' | ')).toBeGreaterThan(order('curia'));
+    expect(order('curia'), snapshots.join(' | ')).toBeGreaterThan(order('catalog'));
+    // 兄弟导出不是裁剪顺序的证据：它在采样层就被按目录取的 520B 档装不下（目标目录 6 个代码文件），
+    // 所以它最早缺席；这里只记录事实，不把它算进「预算让位」
+    for (const budget of budgets) {
+      const pack = await buildPack(s, budget);
+      if (!presentIn(pack, 'neighbor', s.keys)) neighborNotes.push(`${budget}B 起缺席`);
+    }
+    if (RECORD_RECALL) console.log(`兄弟导出采样事实：${neighborNotes.join('、') || '四档都在'}`);
+    expect(neighborNotes.length, '兄弟导出在四档预算里都是按目录采样先丢的（不是预算裁剪）').toBeGreaterThan(0);
   });
 
   // 反向验证的关键：先看「重放」是不是真的能看见关键证据（否则聪明过头、断言会漏掉很多失败）
-  it('重放：删除任意关键证据都会让 honestReport 失去该命中、并在 2200B 下抛错（测试必须红）', async () => {
-    for (const key of Object.keys(ABLATIONS)) {
+  it('重放：删除任意关键证据都会让诚实台账失去该命中，且绝不会被「无干扰参照包」洗成让位', async () => {
+    for (const key of Object.keys(ABLATIONS) as KeyName[]) {
       const ablated = ACTIVE_ABLATIONS.has(key);
-      const f = buildFixture(`abl-replay-${key}`, { distractors: 20, only: ablated ? key : undefined });
-      const b = await buildPack(f, NORMAL_BUDGET);
-      expect(distractorLeak(f, b), `ablate=${key} 干扰项泄漏`).toEqual([]);
+      const s = fullSample(`abl-replay-${key}`, { distractors: 20, only: ablated ? key : undefined });
+      const pack = await buildPack(s, NORMAL_BUDGET);
+      expect(distractorLeak(s.f, pack), `ablate=${key} 干扰项泄漏`).toEqual([]);
       if (!ablated) {
-        expect(honestReport(b).hit, `ablate=${key}（对照，未启用）`).toContain(key);
+        expect(hitsIn(pack, s.keys), `ablate=${key}（对照，未启用）`).toContain(key);
         continue;
       }
-      // 删掉证据后：要么无剔除依据（抛）、要么被如实判为剔除；两者都不算命中
-      let hit: readonly KeyName[] = [];
-      let threw = false;
-      try { hit = honestReport(b).hit; } catch { threw = true; }
-      expect(hit, `ablate=${key} 已删除却仍判为命中`).not.toContain(key);
-      if (key !== 'ledger' || threw) expect(threw, `ablate=${key}：缺失被静默洗绿`).toBe(true);
+      // 证据已删：正常预算装得下，它只可能是采集层没看见，绝不能在无干扰参照包里出现
+      expect(presentIn(pack, key, s.keys), `ablate=${key} 已删除却仍判为命中`).toBe(false);
+      const ref = await refPack(s, NORMAL_BUDGET);
+      expect(presentIn(ref, key, s.keys), `ablate=${key}：缺失被「无干扰参照包」静默洗成预算让位`).toBe(false);
+      const led = await ledgerOf(s, pack, NORMAL_BUDGET);
+      expect([...led.dropped, ...led.unsampled]).toContain(key);
     }
   });
 });
 
-describe(`R19 反向验证 A：删掉关键证据后，正常预算的「全部召回」断言必须红${label()}`, () => {
+describe(`R19 反向验证 A：删掉关键证据后，正常预算「六条全中」断言必须红${label()}`, () => {
   for (const key of Object.keys(ABLATIONS)) {
     it(`ablate=${key}（${ABLATIONS[key]}）`, async () => {
       const ablated = ACTIVE_ABLATIONS.has(key);
       // 反向验证：语料里只删掉【这一条】证据，其余一律保留（否则“对照”也会失去自己的证据）
-      const f = buildFixture(`ablA-${key}`, { distractors: 20, only: ablated ? key : undefined });
+      const s = fullSample(`ablA-${key}`, { distractors: 20, only: ablated ? key : undefined });
       for (const budget of [NORMAL_BUDGET, SMALL_BUDGET]) {
-        const b = await buildPack(f, budget);
-        shapeChecks(b, budget, { ablate: key, budget });
-        expect(distractorLeak(f, b), `ablate=${key} budget=${budget} 干扰项泄漏`).toEqual([]);
-        let report: HonestReport | undefined;
-        let threw = false;
-        try { report = honestReport(b); } catch { threw = true; }
-        const hit = report ? [...report.hit] : [];
+        const pack = await buildPack(s, budget);
+        shapeChecks(pack, budget, { ablate: key, budget });
+        expect(distractorLeak(s.f, pack), `ablate=${key} budget=${budget} 干扰项泄漏`).toEqual([]);
+        const hits = hitsIn(pack, s.keys);
         if (!ablated) {
-          // 对照：语料完整时，正常预算必须命中该证据（这是反向验证的前提，也是它们不得漏检的证明）
-          if (budget === NORMAL_BUDGET) expect(hit, `ablate=${key}（对照，未启用）`).toContain(key);
+          // 对照：语料完整时，正常预算必须六条全中（这是反向验证的前提，也是它们不得漏检的证明）
+          if (budget === NORMAL_BUDGET) expect(hits).toEqual([...KEY_ORDER]);
           continue;
         }
-        // 反向：证据已删。正常预算下“全部召回”的断言（hit.length === 6）必须失败：
-        expect(threw || hit.length < TOTAL || !hit.includes(key), `ablate=${key} budget=${budget}：已删除却仍被算作全召回`).toBe(true);
-        expect(hit, `ablate=${key} budget=${budget}：证据已删除却仍判为命中`).not.toContain(key);
+        // 反向：证据已删 → 正常预算的「六条全中」必然失败
+        expect(hits, `ablate=${key} budget=${budget}：证据已删除却仍判为命中`).not.toContain(key);
+        expect(hits.length, `ablate=${key} budget=${budget}：已删除却仍被算作全召回`).toBeLessThan(TOTAL);
         if (budget === NORMAL_BUDGET) {
-          // 正常预算下不可能“被预算弹掉”：必须是无剔除依据的抛错（→ 红），或至少不再全召回
-          if (!threw) expect(hit.length, `ablate=${key} budget=${budget}`).toBeLessThan(TOTAL);
+          // 正常预算装得下：不可能「被预算弹掉」，台账只能记成「未取到」
+          const led = await ledgerOf(s, pack, NORMAL_BUDGET);
+          expect(led.dropped, `ablate=${key}：正常预算下不应出现让位`).toEqual([]);
+          expect(led.unsampled).toContain(key);
         }
       }
     });
   }
 });
 
-describe(`R19 反向验证 B：小预算（${LEAN_SMALL_BUDGET}B，lean 语料）“第一档必中”断言必须随证据删除而红${label()}`, () => {
+describe(`R19 反向验证 B：删掉关键证据后，小预算（${LEAN_SMALL_BUDGET}B / lean）的召回率记录必须红${label()}`, () => {
   for (const key of Object.keys(ABLATIONS)) {
     it(`ablate=${key}（${ABLATIONS[key]}）`, async () => {
       const ablated = ACTIVE_ABLATIONS.has(key);
-      // 小预算对照语料：第一档五样能在 420B 里共存（目标目录只留必要邻居）
-      const f = buildLeanFixture(`ablB-${key}`, { distractors: 20, only: ablated ? key : undefined });
-      const b = await buildPack(f, LEAN_SMALL_BUDGET);
-      shapeChecks(b, LEAN_SMALL_BUDGET, { ablate: key, budget: LEAN_SMALL_BUDGET });
-      expect(distractorLeak(f, b), `ablate=${key} 干扰项泄漏`).toEqual([]);
-      const hit = [...packHits(b)];
+      const s = leanSample(`ablB-${key}`, { distractors: 20, only: ablated ? key : undefined });
+      const pack = await buildPack(s, LEAN_SMALL_BUDGET);
+      shapeChecks(pack, LEAN_SMALL_BUDGET, { ablate: key, budget: LEAN_SMALL_BUDGET });
+      expect(distractorLeak(s.f, pack), `ablate=${key} 干扰项泄漏`).toEqual([]);
+      const hits = hitsIn(pack, s.keys);
       if (!ablated) {
-        // 对照：语料完整时小预算仍然要保住第一档
-        for (const k of MUST_SURVIVE) expect(hit, `ablate=${key}（对照，未启用）${KEY_LABEL[k]}`).toContain(k);
+        // 对照：语料完整时这一档稳定命中五条（只让位兄弟导出），与 MEASURED.leanSmall.hits 对齐
+        expect(hits.sort(), `对照命中：${hits.join('、')}`).toEqual(['catalog', 'cochange', 'curia', 'ledger', 'localCatalog']);
+        expect(hits.length).toBe(MEASURED.leanSmall.hits);
         return;
       }
-      // 反向：任何一条关键证据被删，都会让“对照”至少少一条（或让审计抛错），从而“第一档必中”必然红
-      const missing = MUST_SURVIVE.filter((k) => !hit.includes(k));
       let threw = false;
-      try { honestReport(b); } catch { threw = true; }
-      const failsNarrow = threw || missing.length > 0 || hit.length < SMALL_BASELINE * TOTAL;
-      if (key === 'ledger' && !threw && hit.includes('ledger')) {
-        // 台账证据若被噪声取代，仍可能让第一档数量达标 —— 用下面这条硬约束补上：
-        expect(packContains(b, 'ledger'), `ablate=ledger：证据已删却仍在 relevantNotes`).toBe(false);
-      }
-      expect(failsNarrow, `ablate=${key}：小预算“第一档必中”没有因证据缺失而失败`).toBe(true);
+      let done: Ledger | undefined;
+      try { done = await ledgerOf(s, pack, LEAN_SMALL_BUDGET); } catch { threw = true; }
+      expect(hits, `ablate=${key}：证据已删除却仍判为命中`).not.toContain(key);
+      // 证据已删：这一档要么直接少一条命中，要么被记为「采样层未取到」——两种都会让「五条命中」的记录失败
+      expect(
+        threw || done!.hits.length < MEASURED.leanSmall.hits,
+        `ablate=${key}：小预算实测命中 ${hits.length}/6 没有因证据缺失低于记录值 ${MEASURED.leanSmall.hits}/6`,
+      ).toBe(true);
     });
   }
 });
 
-describe(`R19 预算信封：ceiling 单调且 trimmed 审计与实际弹出逐条对得上${label()}`, () => {
-  it('2200 / 700 / 580 / 520 / 480 / 450 / 420 / 350 / 220 九档预算下包字节单调、审计可解释', async () => {
-    const f = buildFixture('envelope', { distractors: 300 });
-    const budgets = [2200, 700, 580, 520, 480, 450, 420, 350, 220];
+describe(`R19 预算信封：ceiling 单调，九档预算下每条证据要么在包里、要么有可取证的去处${label()}`, () => {
+  it('2200 / 700 / 580 / 520 / 480 / 450 / 420 / 350 / 220 九档预算下包字节单调递减', async () => {
+    // 用 N=50 的那份完整语料（envelope 用同一片语料，减少构建成本）
+    const s = await full(50);
+    const budgets = [2200, 700, 580, 520, 480, 470, 450, 420, 350, 220];
     const rows: string[] = [];
-    let prev = Number.NEGATIVE_INFINITY;
+    let prev = Number.POSITIVE_INFINITY;
     for (const budget of budgets) {
-      const b = await buildPack(f, budget);
-      shapeChecks(b, budget, { budget });
-      expect(b.pack.totalBytes, `budget=${budget} 包超预算`).toBeLessThanOrEqual(budget);
+      const pack = await buildPack(s, budget);
+      shapeChecks(pack, budget, { budget });
+      expect(pack.totalBytes, `budget=${budget} 包超预算`).toBeLessThanOrEqual(budget);
       // 预算越小，包只会更小或相同（收缩只减不加）
-      expect(b.pack.totalBytes).toBeLessThanOrEqual(prev === Number.NEGATIVE_INFINITY ? Number.POSITIVE_INFINITY : prev);
-      prev = b.pack.totalBytes;
-      const trims = b.pack.trimmed ?? [];
-      rows.push(`${budget}B → ${b.pack.totalBytes}B；命中 ${[...packHits(b)].length}/6；审计 ${trims.length} 条`);
-      // 审计与实际一致：被 trim 的 co-change 路径不得仍在包里
-      for (const t of trims) {
-        if (t.field === 'coChangeHints' && t.action === 'trim') {
-          expect(b.pack.coChangeHints, `budget=${budget} 审计称弹掉 ${t.detail}`).not.toContain(t.detail);
-        }
-      }
-      // 所有 key 要么命中，要么有可证实出处；否则抛（→ 红）
-      const report = honestReport(b);
-      expect(report.hit.length + report.dropped.length).toBe(TOTAL);
+      expect(pack.totalBytes, `budget=${budget} 的包比更大预算的包还大`).toBeLessThanOrEqual(prev);
+      prev = pack.totalBytes;
+      // 所有 key 要么命中，要么能被无干扰参照包证明让位，要么如实记为「采样层未取到」；绝不静默忽略
+      const led = await ledgerOf(s, pack, budget);
+      expect(led.hits.length + led.dropped.length + led.unsampled.length).toBe(TOTAL);
+      rows.push(`${budget}B → ${pack.totalBytes}B；命中 ${led.hits.length}/6；让位 ${led.dropped.length}；未取到 ${led.unsampled.length}`);
     }
-    // 至少能看到预算确实在起作用：最小预算的包明显更小
-    console.log(rows.join('\n'));
+    // 预算确实在起作用：最小预算的包明显更小
+    expect(prev).toBeLessThan(budgets[0]!);
+    if (RECORD_RECALL) console.log(rows.join('\n'));
   });
 });
