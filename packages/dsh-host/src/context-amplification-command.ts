@@ -12,7 +12,11 @@ export interface LocalT3Start {
 
 type Selection = { readonly kind: 'unhandled' } |
   { readonly kind: 'invalid'; readonly detail: string } |
-  { readonly kind: 'selected'; readonly start: LocalT3Start };
+  { readonly kind: 'selected'; readonly start: LocalT3Start; readonly notice?: string };
+
+/** One-line rename notice appended to a bare /ultracode start reply. */
+const RENAMED_ULTRACODE_NOTICE =
+  'Note: since v3.1.0 `/ultracode` starts T3 WITHOUT context amplification; `/superctx` is the amplified mode.';
 
 /** Staged ingress only. Non-T3 commands and free-text /berry objectives stay
  * on the existing parser; this module does not register any commands. */
@@ -32,7 +36,15 @@ export function selectLocalT3Start(command: string): Selection {
     return { kind: 'invalid', detail: 'Expected a non-empty T3 objective' };
   }
   const { objective, budgetUsd, hours } = parsed;
-  return { kind: 'selected', start: Object.freeze({ mode, objective, budgetUsd, hours }) };
+  // v3.1.0 swapped the two T3 names: a caller who still types the bare
+  // /ultracode expecting amplification would otherwise silently start the
+  // non-amplified mode, so say so once in the reply.
+  const renamed = explicit !== null && (explicit[1] ?? '').toLowerCase() === 'ultracode';
+  return {
+    kind: 'selected',
+    start: Object.freeze({ mode, objective, budgetUsd, hours }),
+    ...(renamed ? { notice: RENAMED_ULTRACODE_NOTICE } : {}),
+  };
 }
 
 interface LocalT3CommandPorts<Result> {
@@ -59,7 +71,11 @@ export function createLocalT3Command<Result>(ports: LocalT3CommandPorts<Result>)
       if (signal?.aborted) return { kind: 'cancelled' } as const;
       if (!ready) return { kind: 'amplification-unavailable' } as const;
     }
-    try { return { kind: 'start-result', mode: start.mode, result: await ports.startT3(start, signal) } as const; }
+    try {
+      const result = await ports.startT3(start, signal);
+      const notice = selection.notice;
+      return { kind: 'start-result', mode: start.mode, result, ...(notice ? { notice } : {}) } as const;
+    }
     catch { return { kind: 'start-outcome-unproved', mode: start.mode } as const; }
   };
 }

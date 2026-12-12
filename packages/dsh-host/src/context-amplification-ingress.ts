@@ -39,6 +39,12 @@ const commandText = (input: Record<string, unknown>) =>
  * Call instead of registerBerryCommands, not alongside it. The default path
  * stays verbatim legacy. No activation, storage provisioning or provider
  * selection is performed by this module. */
+/** Appends the v3.1.0 rename notice to a start reply without touching its payload. */
+function withRenameNotice<Result>(result: Result, notice: string | undefined): Result {
+  if (!notice || !result || typeof result !== 'object' || !('text' in result)) return result;
+  return { ...result, text: `${String((result as { text: unknown }).text)}\n\n${notice}` };
+}
+
 export function registerStagedBerryIngress(ctx: DshContext, deps: CommandDeps, options?: StagedBerryIngressOptions): () => void {
   if (options?.enabled !== true) return registerBerryCommands(ctx, deps.service, deps.state, deps.config, deps.hooks);
   const rollout = options, lifetime = new AbortController();
@@ -94,7 +100,7 @@ export function registerStagedBerryIngress(ctx: DshContext, deps: CommandDeps, o
     const host = staged(resolved);
     if (!host) return { result: unavailable, started: false };
     const outcome = await withLifetime(signal, abort => host.start(text, abort));
-    if (outcome.kind === 'start-result') return { result: outcome.result, started: true };
+    if (outcome.kind === 'start-result') return { result: withRenameNotice(outcome.result, outcome.notice), started: true };
     const summary = outcome.kind === 'amplification-unavailable' ? 'UltraCode unavailable: the amplified route is not proven. No run was started.'
       : outcome.kind === 'start-outcome-unproved' ? 'The T3 start outcome could not be confirmed. Check run status before retrying.'
         : 'Staged T3 start was not accepted.';

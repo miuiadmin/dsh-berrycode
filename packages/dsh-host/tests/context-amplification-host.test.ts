@@ -13,7 +13,7 @@ import { createLocalAmplification } from '../src/context-amplification-local.js'
 import { amplificationMaterialsIdentity } from '../src/context-amplification-ranges.js';
 import { createLocalAmplificationTool, type LocalAmplificationGrant } from '../src/context-amplification-tool.js';
 import { createSessionAmplificationTool } from '../src/context-amplification-session.js';
-import { createLocalT3Command } from '../src/context-amplification-command.js';
+import { createLocalT3Command, selectLocalT3Start } from '../src/context-amplification-command.js';
 import { amplificationLedgerImageDigest, amplificationRequestDigest } from '../src/context-amplification-http-digests.js';
 import type { AmplificationAdapter } from '../src/context-amplification-budget.js';
 import { fingerprintAmplificationRoute } from '../src/context-amplification-route-probe.js';
@@ -2032,5 +2032,22 @@ it('only counts and delivers a selected page after verifying it against the immu
     expect(f.counters()).toEqual(beforeRetry);
     expect(f.measured).toHaveLength(counted);
     expect(f.counters().sends).toBe(0);
+  });
+});
+
+describe('v3.1.0 T3 rename notice', () => {
+  it('flags a bare /ultracode start but stays quiet for /superctx and /berry marathon', () => {
+    const plain = selectLocalT3Start('/ultracode ship it');
+    expect(plain.kind).toBe('selected');
+    expect(plain.kind === 'selected' && plain.start.mode).toBe('ultracode');
+    expect(plain.kind === 'selected' && plain.notice).toContain('/superctx');
+
+    const amplified = selectLocalT3Start('/superctx ship it');
+    expect(amplified.kind === 'selected' && amplified.start.mode).toBe('superctx');
+    expect(amplified.kind === 'selected' && amplified.notice).toBeUndefined();
+
+    const marathon = selectLocalT3Start('/berry marathon ship it');
+    expect(marathon.kind === 'selected' && marathon.start.mode).toBe('ultracode');
+    expect(marathon.kind === 'selected' && marathon.notice).toBeUndefined();
   });
 });
