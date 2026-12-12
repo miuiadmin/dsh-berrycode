@@ -311,7 +311,7 @@ describe('Cordis host plugin entrypoint (apply)', () => {
     expect(host.promptContexts[0]?.interpolate).toBe(false);
 
     // /berry and /ultracode commands registered and skills inject requested
-    expect(host.registeredCommands).toEqual(['berry', 'ultracode']);
+    expect(host.registeredCommands).toEqual(['berry', 'ultracode', 'superctx']);
     expect(host.injectCalls.some((deps) => deps.includes('skills'))).toBe(true);
   });
 
@@ -407,7 +407,7 @@ describe('Built self-contained bundle (lib/index.js & lib/client.js)', () => {
       expect(tool.output?.render({}, { content: 'ok' })).toEqual([{ type: 'text', text: 'ok' }]);
       expect(typeof mockHost.registeredToolOptions[idx]?.when).toBe('function');
     }
-    expect(mockHost.registeredCommandDefs.length).toBe(2);
+    expect(mockHost.registeredCommandDefs.length).toBe(3);
     for (const cmd of mockHost.registeredCommandDefs) {
       expect(typeof cmd.definitionId).toBe('string');
       expect(typeof cmd.handler).toBe('function');

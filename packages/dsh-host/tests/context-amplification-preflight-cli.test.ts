@@ -109,10 +109,10 @@ it('reports machine-readable exit codes and only counts using a matching signed 
     const local = openLocalAmplificationPublicationJournal(journal), pinned = JSON.parse(offline.text).contract;
     const identity = { runId: 'staged', workspaceRoot: realpathSync(workspaceRoot) };
     try {
-      expect(local.pinNewRunMode(identity, 'ultracode', 1000, pinned)).toBe('pinned');
-      expect(local.pinNewRunMode({ ...identity, runId: 'drifted' }, 'ultracode', 1000,
+      expect(local.pinNewRunMode(identity, 'superctx', 1000, pinned)).toBe('pinned');
+      expect(local.pinNewRunMode({ ...identity, runId: 'drifted' }, 'superctx', 1000,
         { ...pinned, budgetDigest: '0'.repeat(64) })).toBe('pinned');
-      expect(local.pinNewRunMode({ ...identity, runId: 'standard' }, 'maxcode')).toBe('pinned');
+      expect(local.pinNewRunMode({ ...identity, runId: 'standard' }, 'ultracode')).toBe('pinned');
       for (const id of ['drifted', 'standard']) expect(await challenge(id)).toEqual({ exitCode: 1, text: '{"status":"run-route-unproved"}' });
       const badTrust = { exitCode: 2, text: '{"status":"accounting-trust-unproved"}' };
       for (const invalid of [{ usageKeyId: undefined }, { usageKeyId: 'not a key id' }, { usagePublicKeyPem: undefined },
@@ -221,8 +221,8 @@ it('lists only unsettled holds for the chosen workspace and Run without touching
     initializeLocalAmplificationPublicationJournal(journal);
     const db = openLocalAmplificationPublicationJournal(journal);
     try {
-      for (const scope of [identity, foreign]) expect(db.pinNewRunMode(scope, 'ultracode', 1000)).toBe('pinned');
-      expect(db.pinNewRunMode({ workspaceRoot, runId: 'standard' }, 'maxcode')).toBe('pinned');
+      for (const scope of [identity, foreign]) expect(db.pinNewRunMode(scope, 'superctx', 1000)).toBe('pinned');
+      expect(db.pinNewRunMode({ workspaceRoot, runId: 'standard' }, 'ultracode')).toBe('pinned');
       const caps = { routeRevision: 'fixture', input: 5, output: 5, extraReasoning: 0 };
       const expected: string[] = [], binding = { publicationId: 'pending-publication', imageDigest: 'a'.repeat(64) };
       for (let i = 0; i < 52; i++) expected.push(db.reserveRunTokens(identity, 10, binding, caps)!);

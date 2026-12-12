@@ -983,7 +983,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
       // Setup T3 (UltraCode active run)
       const t3Agent: MockAgent = { id: 'agent-t3', sessionId: 'sess-t3', workspaceRoot: repoT3, cwd: repoT3 };
       const t3Ctx: MockExecCtx = { sessionId: 'sess-t3', workspaceRoot: repoT3, agent: t3Agent };
-      expect(await harness.runCommand('berry', 'ultracode Harden T3 engine', t3Ctx)).toContain('Started T3 run');
+      expect(await harness.runCommand('berry', 'superctx Harden T3 engine', t3Ctx)).toContain('Started T3 run');
       expect(state.stores.get(repoT3)?.getActiveRun(repoT3)?.tier).toBe(3);
 
       const shellMatrix: ReadonlyArray<{ readonly tool: string; readonly args: Record<string, unknown>; readonly label: string }> = [
@@ -1110,7 +1110,7 @@ describe('Headless T3 Clarification, Relative berrycode/repos R1 Matrix & Multi-
       const execCtx: MockExecCtx = { sessionId, workspaceRoot: repoRoot, agent: leadAgent };
 
       // Start T3 run so berry_recall(record_debt) + berry_step(record_ruling) + store writes are active
-      const startOut = await harness.runCommand('berry', 'ultracode Concurrent WAL stress verification', execCtx);
+      const startOut = await harness.runCommand('berry', 'superctx Concurrent WAL stress verification', execCtx);
       expect(startOut).toContain('Started T3 run');
 
       const store = state.stores.get(repoRoot);

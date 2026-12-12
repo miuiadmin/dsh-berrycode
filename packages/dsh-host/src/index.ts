@@ -267,7 +267,7 @@ function handleUserMessageBoot(
     .trim();
   if (
     !sess?.id ||
-    !/^\/(?:berry|ultracode)(?:\s|$)/i.test(text) ||
+    !/^\/(?:berry|ultracode|superctx)(?:\s|$)/i.test(text) ||
     h.state.sessionToRun.has(h.state.resolveRootSession(sess.id))
   ) {
     return;

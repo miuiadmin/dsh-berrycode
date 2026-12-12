@@ -1,14 +1,15 @@
-# 《`UltraCode` 全自动旗舰模式协议规范（v3.0）》
+# 《`UltraCode` 全自动旗舰模式协议规范（v3.1）》
 
 Type: standard
 Status: current
-Updated: 2026-12-05
-Version: 3.0.1
+Updated: 2026-12-11
+Version: 3.1.0
 
 > **所属体系**：`dsh-berrycode` 旗舰自治档位（**T3: UltraCode Mode**）  
 > **权威归属**：本文是 UltraCode 协议、强制 Workflow 结构与四重物理证明的唯一权威标准（v2.0 新增：只读审计子代理一次性 `tools.restrict()` 物理裁剪、paired `{ provider, model }` 跨模型异构审计且强剥 `reasoningEffort`、P1 `parent` 隔离、P2 按人头校验与 `preflight-synthesizer` 豁免、P4 `VERIFIED_100` 非关键字字面量 `evidenceSymbol` 校验及 `BASE..HEAD` 精简 diffstat）；宿主代码实现与工具契约见 `dsh-host/design.md`，总体架构与数据库 DDL 见 [ARCHITECTURE.md](./ARCHITECTURE.md)。  
-> **修订状态**：`v3.0.1` 只做事实性对齐，无契约变化，故升 PATCH：§3.2 强制评估返回 Schema 与宿主 `reqSchema` / `evSchema` 对齐（`checkpoint` / `evaluatedTreeEpoch` 改为脚本回填的说明性字段、`requirementAudit` 逐条加 `evidenceSymbol`）；§五 预算归属把 `≤ 7,500 LOC` 标注为 v1.x 物理行数口径（v2.0.0 起由 §8.1 四维代码健康门禁取代）。
-> **入口命令**：`/berry ultracode <目标> [--budget <usd>] [--hours <n>]`（短别名 `/ultracode <目标>`，兼容别名 `/berry marathon <目标>`）
+> **修订状态**：`v3.1.0` 为 **破坏性命令改名**（MAJOR 语义、按 MINOR 发布）：原 `maxcode`（不带放大）更名为 `ultracode`，原 `ultracode`（带上下文放大）更名为 `superctx`；`/berry marathon` 指向不带放大的 T3。持久化的 Run 模式标识符由迁移 `maxcode→ultracode`、`ultracode→superctx` 一次性重写，旧库打开时自动升级。`v3.0.1` 只做事实性对齐，无契约变化，故升 PATCH：§3.2 强制评估返回 Schema 与宿主 `reqSchema` / `evSchema` 对齐（`checkpoint` / `evaluatedTreeEpoch` 改为脚本回填的说明性字段、`requirementAudit` 逐条加 `evidenceSymbol`）；§五 预算归属把 `≤ 7,500 LOC` 标注为 v1.x 物理行数口径（v2.0.0 起由 §8.1 四维代码健康门禁取代）。
+> **入口命令**：`/berry superctx <目标> [--budget <usd>] [--hours <n>]`（短别名 `/superctx <目标>`，兼容别名 `/berry superctx <目标>`）。
+> **不带上下文放大的 T3**：`/berry ultracode <目标>` / `/ultracode <目标>` / `/berry marathon <目标>`；两者同为 T3 档位，差别只在是否走已验证的放大路由（v3.1.0 起 `maxcode` 更名为 `ultracode`、原 `ultracode` 更名为 `superctx`）。
 
 ---
 
@@ -28,7 +29,7 @@ Version: 3.0.1
 ## 二、全生命周期四阶段协议
 
 ```text
-[/berry ultracode "<开发目标>"]
+[/berry superctx "<开发目标>"]
         │
         ▼ (锁存 3 工具 + 进入 SCOPING)
 ┌─────────────────────────────────────────────────────────────────────────┐

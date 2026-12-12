@@ -730,7 +730,7 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
     const execCtx: ExecContext = { sessionId, workspaceRoot: repoRoot, agent };
 
     // 1. Start T3 Run (IDLE -> SCOPING)
-    const startReply = await harness.runCommand('ultracode', 'Ship audited billing engine with stop-gate', execCtx);
+    const startReply = await harness.runCommand('superctx', 'Ship audited billing engine with stop-gate', execCtx);
     expect(startReply).toContain('Started T3 run');
     const store = harness.state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
@@ -963,7 +963,7 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
     const activeInject = vi.fn(async () => undefined);
     const activeAgent: DshAgent = { id: 'lead', parentId: null, sessionId: activeSessionId, workspaceRoot: repoRoot, inject: activeInject };
     const activeCtx: ExecContext = { sessionId: activeSessionId, workspaceRoot: repoRoot, agent: activeAgent };
-    expect(await harness.runCommand('ultracode', 'Active T3 run for stop passthrough checks', activeCtx)).toContain('Started T3 run');
+    expect(await harness.runCommand('superctx', 'Active T3 run for stop passthrough checks', activeCtx)).toContain('Started T3 run');
     const activeRunId = store.getActiveRun(repoRoot)!.runId;
 
     // 4. Child Subagent (parentId: "lead") while root Run is ACTIVE: zero DB reads, zero interventions
@@ -1051,7 +1051,7 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
     assertLockstepParity(harness, agent, '1:IDLE(initial)', 'IDLE');
 
     // Checkpoint 2: IDLE -> SCOPING (/ultracode)
-    const startReply = await harness.runCommand('ultracode', 'Lockstep capsule and browser dock parity across all 5 states', execCtx);
+    const startReply = await harness.runCommand('superctx', 'Lockstep capsule and browser dock parity across all 5 states', execCtx);
     expect(startReply).toContain('Started T3 run');
     const store = harness.state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
@@ -1321,7 +1321,7 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
       } as unknown as DshContext;
       bundledHost.attachPromptContextBridge(purePromptCtx, harness.service, harness.state, { verboseCapsule: false });
 
-      expect(await harness.runCommand('ultracode', 'Protect external SQLite control plane', execCtx)).toContain('Started T3 run');
+      expect(await harness.runCommand('superctx', 'Protect external SQLite control plane', execCtx)).toContain('Started T3 run');
       const store = harness.state.stores.get(repoRoot)!;
       const runId = store.getActiveRun(repoRoot)!.runId;
       const dbPath = store.dbPath;
@@ -1403,7 +1403,7 @@ describe('Stop-Gate Loop-Termination & Capsule/Dock Parity Stress Suite (built l
       const agent: DshAgent = { id: 'lead-4b', parentId: null, sessionId, workspaceRoot: repoRoot, inject };
       const execCtx: ExecContext = { sessionId, workspaceRoot: repoRoot, agent };
 
-      expect(await harness.runCommand('ultracode', 'Reject forged IDLE completion in SQLite', execCtx)).toContain('Started T3 run');
+      expect(await harness.runCommand('superctx', 'Reject forged IDLE completion in SQLite', execCtx)).toContain('Started T3 run');
       const store = harness.state.stores.get(repoRoot)!;
       const runId = store.getActiveRun(repoRoot)!.runId;
       const dbPath = store.dbPath;

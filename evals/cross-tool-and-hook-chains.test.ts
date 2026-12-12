@@ -982,7 +982,7 @@ describe('Cross-tool & hook-chain E2E scenarios', () => {
     const execCtx: ExecContext = { sessionId, workspaceRoot: repoRoot, agent };
 
     // 1) Start T3 run -> emits transition (IDLE -> SCOPING)
-    const startReply = await host.runCommand('berry', 'ultracode "Ship audited payment gateway" --budget 15 --hours 2', execCtx);
+    const startReply = await host.runCommand('berry', 'superctx "Ship audited payment gateway" --budget 15 --hours 2', execCtx);
     expect(startReply).toContain('Started T3 run');
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;

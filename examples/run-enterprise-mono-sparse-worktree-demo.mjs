@@ -981,7 +981,7 @@ async function main() {
     };
 
     const [startPayRes, startRiskRes] = await Promise.all([
-      hostPay.runCommandHandler('ultracode', 'Deliver sparse wt-payments clearing, mutator boundary, and Go settlement netting', payCtx),
+      hostPay.runCommandHandler('superctx', 'Deliver sparse wt-payments clearing, mutator boundary, and Go settlement netting', payCtx),
       hostRisk.runCommandHandler('berry', 'start "Deliver sparse wt-risk exposure guard and Python Basel III risk scoring"', riskCtx),
     ]);
     assert.equal(startPayRes.ok, true, `wt-payments /ultracode start failed: ${startPayRes.text}`);

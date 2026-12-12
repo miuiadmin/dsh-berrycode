@@ -705,7 +705,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     const execCtx: ExecContext = { sessionId, workspaceRoot: repoRoot, agent };
 
     // Boot T3 run with $5 budget cap
-    const startReply = await host.runCommand('berry', 'ultracode "Self-healing gauntlet" --budget 5 --hours 2', execCtx);
+    const startReply = await host.runCommand('berry', 'superctx "Self-healing gauntlet" --budget 5 --hours 2', execCtx);
     expect(startReply).toContain('Started T3 run');
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
@@ -1551,7 +1551,7 @@ describe('Real-World End-to-End BerryCode Scenarios', () => {
     expect(registeredDock!.render({ sessionId })).toBeNull();
 
     // 2) SCOPING
-    expect(await host.runCommand('berry', 'ultracode "Ship 4-unit dock & CLI flow" --budget 10 --hours 2', execCtx)).toContain(
+    expect(await host.runCommand('berry', 'superctx "Ship 4-unit dock & CLI flow" --budget 10 --hours 2', execCtx)).toContain(
       'Started T3 run',
     );
     const scopingDock = registeredDock!.render({ sessionId });

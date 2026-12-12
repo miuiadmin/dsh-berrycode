@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { initializeLocalAmplificationPublicationJournal, openLocalAmplificationPublicationJournal } from '../src/context-amplification-publication.js';
+import { initializeLocalAmplificationPublicationJournal, LOCAL_AMPLIFICATION_PUBLICATION_SCHEMA_VERSION, openLocalAmplificationPublicationJournal } from '../src/context-amplification-publication.js';
+import { readLocalAmplificationPublicationSchemaVersion } from '../src/context-amplification-migrations.js';
 import { describe, expect, it } from 'vitest';
 import { admitVerifiedAmplificationReadback, amplificationPublicationDigest, appendAmplificationReply, isAmplificationReplyCurrent, readAmplificationArtifact, runAmplificationHost, type AmplificationHostPorts, type AmplificationReplyAppender } from '../src/context-amplification-host.js';
 import { initializeLocalAmplificationInbox, openLocalAmplificationInbox } from '../src/context-amplification-inbox.js';
@@ -314,7 +315,7 @@ function withJournal<T>(file: string, run: (j: ReturnType<typeof openLocalAmplif
 describe('local amplification publication journal', () => {
   it('cannot silently initialize an empty replacement when reopening', async () => {
     await withPublicationFile(async file => {
-      expect(() => initializeLocalAmplificationPublicationJournal(file)).toThrow();
+      expect(() => initializeLocalAmplificationPublicationJournal(file)).toThrow('publication-journal-already-initialized');
       expect(() => openLocalAmplificationPublicationJournal(join(file, '..', 'blank.sqlite'))).toThrow();
     });
   });
@@ -418,7 +419,7 @@ describe('local run-and-publish orchestration', () => {
       const scope = { publicationId: 'approved', receiverId: f.ports.publicationReceiverId!, snapshotId: request.snapshotId, sourcePlanDigest };
       withJournal(file, db => {
         expect(db.canFenceCanary()).toBe(true);
-        expect(db.pinNewRunMode(identity, 'ultracode', 100, { routeRevision, budgetDigest })).toBe('pinned');
+        expect(db.pinNewRunMode(identity, 'superctx', 100, { routeRevision, budgetDigest })).toBe('pinned');
         expect(db.canaryScope(identity, scope, scopeDigest, 'pin')).toBe(true);
       });
       const denied = { status: 'publication-state-unproved' };
@@ -485,7 +486,7 @@ describe('local run-and-publish orchestration', () => {
       let binding: { publicationId: string; imageDigest: string } | undefined;
       const caps = fingerprintAmplificationRoute(limits, options.extractOutput, options.reduceOutput)!;
       withJournal(file, db => {
-        expect(db.pinNewRunMode(identity, 'ultracode', 2000, caps)).toBe('pinned');
+        expect(db.pinNewRunMode(identity, 'superctx', 2000, caps)).toBe('pinned');
         expect(db.canaryScope(identity, { publicationId, receiverId: f.ports.publicationReceiverId!, snapshotId: request.snapshotId,
           sourcePlanDigest }, 'c'.repeat(64), 'pin')).toBe(true);
       });
@@ -1135,7 +1136,7 @@ describe('local amplification tool boundary', () => {
 describe('T3 session-gated amplification tool', () => {
   const active = { runId: scope.runId, tier: 3 as const, workspaceRoot: '/fixture', latchedTools: [] };
   const run = (publicationId: string) => ({ op: 'run', publicationId, sources: ['a'] });
-  const ultraMode = () => 'ultracode' as const;
+  const ultraMode = () => 'superctx' as const;
   const state = () => ({ ablated: false, sessionToRun: new Map([['root', active]]), resolveRootSession: () => 'root' });
 
   it('requires explicit authorization for old T3 and does not inherit permission into child sessions', async () => {
@@ -1199,7 +1200,7 @@ describe('persisted local T3 mode', () => {
       initializeLocalAmplificationArtifacts(files.artifacts, { maxArtifactBytes: 8192, maxStoredBytes: 16384 });
       const f = fixture();
       const binding = { runId: scope.runId, workspaceRoot: '/fixtures/r1', tier: 3 as const, latchedTools: [] };
-      const maxBinding = { ...binding, runId: 'r-max' };
+      const plainBinding = { ...binding, runId: 'r-max' };
       const host = { ablated: false, sessionToRun: new Map([['root', binding]]), resolveRootSession: () => 'root' };
       let authorizations = 0;
       const request = { op: 'run', publicationId: 'p1', sources: ['a'] };
@@ -1210,17 +1211,21 @@ describe('persisted local T3 mode', () => {
             compute: { adapter: f.adapter, limits, options } };
         });
       expect(await tool(request)).toEqual({ status: 'tool-not-authorized' }); // historic T3 without a pin
-      expect(withJournal(journal, j => j.pinNewRunMode(maxBinding, 'maxcode'))).toBe('pinned');
-      expect(withJournal(journal, j => j.pinNewRunMode(maxBinding, 'ultracode'))).toBe('conflict');
-      host.sessionToRun.set('root', maxBinding);
+      expect(withJournal(journal, j => j.pinNewRunMode(plainBinding, 'ultracode'))).toBe('pinned');
+      // A plain Run cannot silently upgrade itself to an amplified route.
+      expect(withJournal(journal, j => j.pinNewRunMode(plainBinding, 'superctx', 50, { routeRevision: 'route-r1', budgetDigest: 'c'.repeat(64) })))
+        .toBe('conflict');
+      host.sessionToRun.set('root', plainBinding);
       expect(await tool(request)).toEqual({ status: 'tool-not-authorized' });
       expect(authorizations).toBe(0);
       expect(f.counters()).toMatchObject({ reads: 0, sends: 0 });
 
-      expect(withJournal(journal, j => j.pinNewRunMode(binding, 'ultracode'))).toBe('pinned');
-      expect(withJournal(journal, j => j.pinNewRunMode(binding, 'ultracode'))).toBe('pinned');
+      expect(withJournal(journal, j => j.pinNewRunMode(binding, 'superctx', 5000,
+        { routeRevision: 'route-r1', budgetDigest: 'c'.repeat(64) }))).toBe('pinned');
+      expect(withJournal(journal, j => j.pinNewRunMode(binding, 'superctx', 5000,
+        { routeRevision: 'route-r1', budgetDigest: 'c'.repeat(64) }))).toBe('pinned');
       const otherWorkspace = { ...binding, workspaceRoot: '/fixtures/other' };
-      expect(withJournal(journal, j => j.pinNewRunMode(otherWorkspace, 'ultracode'))).toBe('conflict');
+      expect(withJournal(journal, j => j.pinNewRunMode(otherWorkspace, 'superctx'))).toBe('conflict');
       host.sessionToRun.set('root', otherWorkspace);
       expect(await tool(request)).toEqual({ status: 'tool-not-authorized' });
       host.sessionToRun.set('root', { ...binding });
@@ -1238,9 +1243,84 @@ describe('persisted local T3 mode', () => {
       try { db.exec('DROP TABLE amplification_run_modes'); } finally { db.close(); }
       const identity = { runId: scope.runId, workspaceRoot: '/fixture' };
       expect(withJournal(journal, j => j.readRunMode(identity))).toBeNull();
-      expect(withJournal(journal, j => j.pinNewRunMode(identity, 'ultracode'))).toBe('unproved');
+      expect(withJournal(journal, j => j.pinNewRunMode(identity, 'superctx'))).toBe('unproved');
       expect(await managed(journal, 'old', f)).toEqual({ status: 'historical' });
       expect(f.counters().sends).toBe(1);
+    });
+  });
+
+  it('migrates a pre-rename journal by swapping both mode identifiers and never migrating twice', async () => {
+    await withPublicationFile(async journal => {
+      const identity = { runId: scope.runId, workspaceRoot: '/fixture' };
+      expect(withJournal(journal, j => j.pinNewRunMode({ ...identity, runId: 'amplified' }, 'superctx', 100, {
+        routeRevision: 'route-r1', budgetDigest: 'c'.repeat(64) }))).toBe('pinned');
+      expect(withJournal(journal, j => j.pinNewRunMode({ ...identity, runId: 'plain' }, 'ultracode'))).toBe('pinned');
+      const legacy = new DatabaseSync(journal);
+      try {
+        // A v1 journal: no version marker, legacy vocabulary, amplified row on 'ultracode'.
+        legacy.exec('DROP TABLE amplification_run_modes;');
+        legacy.exec(`CREATE TABLE amplification_run_modes (run_id TEXT NOT NULL PRIMARY KEY, workspace_root TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK (mode IN ('maxcode', 'ultracode')), token_cap INTEGER CHECK (token_cap > 0),
+          route_revision TEXT, route_budget_digest TEXT, charged INTEGER NOT NULL DEFAULT 0
+          CHECK (charged >= 0 AND (token_cap IS NULL OR charged <= token_cap)));
+          CREATE INDEX amplification_run_modes_workspace ON amplification_run_modes(workspace_root);
+          CREATE TRIGGER amplification_run_modes_charge_guard BEFORE UPDATE OF charged ON amplification_run_modes
+            WHEN NEW.charged < OLD.charged BEGIN SELECT RAISE(ABORT, 'charge-regression'); END;
+          INSERT INTO amplification_run_modes VALUES ('amplified', '/fixture', 'ultracode', 100, 'route-r1', '${'c'.repeat(64)}', 0);
+          INSERT INTO amplification_run_modes VALUES ('plain', '/fixture', 'maxcode', NULL, NULL, NULL, 0);
+          PRAGMA user_version = 1;`);
+      } finally { legacy.close(); }
+      // Read-only opens refuse to rewrite a lagging journal.
+      expect(() => openLocalAmplificationPublicationJournal(journal, true)).toThrow('publication-journal-migration-required');
+      const rows = () => withJournal(journal, j => ({
+        modes: [j.readRunMode({ runId: 'amplified', workspaceRoot: '/fixture' }), j.readRunMode({ runId: 'plain', workspaceRoot: '/fixture' })],
+        route: j.readPinnedRoute({ runId: 'amplified', workspaceRoot: '/fixture' }),
+      }));
+      // The amplified route contract now rides on the new superctx identifier.
+      expect(rows()).toEqual({ modes: ['superctx', 'ultracode'], route: { routeRevision: 'route-r1', budgetDigest: 'c'.repeat(64) } });
+      const after = new DatabaseSync(journal, { readOnly: true });
+      try {
+        expect(after.prepare('PRAGMA user_version').get()?.user_version).toBe(LOCAL_AMPLIFICATION_PUBLICATION_SCHEMA_VERSION);
+        const sql = String(after.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'amplification_run_modes'").get()?.sql);
+        expect(sql).toContain("CHECK (mode IN ('ultracode', 'superctx'))");
+        expect(after.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'amplification_run_modes' ORDER BY name").all())
+          .toEqual([{ name: 'amplification_run_modes_workspace' }, { name: 'sqlite_autoindex_amplification_run_modes_1' }]);
+        expect(after.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'amplification_run_modes'").get())
+          .toEqual({ n: 1 });
+        expect(after.prepare('SELECT run_id, mode FROM amplification_run_modes ORDER BY run_id').all())
+          .toEqual([{ run_id: 'amplified', mode: 'superctx' }, { run_id: 'plain', mode: 'ultracode' }]);
+      } finally { after.close(); }
+      // Idempotent: reopening and re-initializing a migrated journal changes nothing.
+      const migrated = rows();
+      // Re-initializing a provisioned journal is refused, and re-opening is a no-op.
+      expect(() => initializeLocalAmplificationPublicationJournal(journal)).toThrow();
+      expect(rows()).toEqual(migrated);
+      expect(withJournal(journal, j => j.pinNewRunMode({ ...identity, runId: 'fresher' }, 'superctx'))).toBe('pinned');
+      expect(rows()).toEqual(migrated);
+    });
+  });
+
+  it('migrates a provisioned but unversioned journal exactly once', async () => {
+    await withPublicationFile(async journal => {
+      const identity = { runId: 'plain', workspaceRoot: '/fixture' };
+      const legacy = new DatabaseSync(journal);
+      try {
+        // A journal provisioned before the version marker, still on legacy vocabulary.
+        legacy.exec(`DROP TABLE amplification_run_modes;
+          CREATE TABLE amplification_run_modes (run_id TEXT NOT NULL PRIMARY KEY, workspace_root TEXT NOT NULL,
+            mode TEXT NOT NULL CHECK (mode IN ('maxcode', 'ultracode')), token_cap INTEGER CHECK (token_cap > 0),
+            route_revision TEXT, route_budget_digest TEXT, charged INTEGER NOT NULL DEFAULT 0);
+          INSERT INTO amplification_run_modes(run_id, workspace_root, mode) VALUES ('plain', '/fixture', 'maxcode'),
+            ('amplified', '/fixture', 'ultracode');`);
+      } finally { legacy.close(); }
+      expect(withJournal(journal, j => j.readRunMode(identity))).toBe('ultracode');
+      expect(withJournal(journal, j => j.readRunMode({ ...identity, runId: 'amplified' }))).toBe('superctx');
+      const check = new DatabaseSync(journal, { readOnly: true });
+      try {
+        expect(readLocalAmplificationPublicationSchemaVersion(check)).toBe(LOCAL_AMPLIFICATION_PUBLICATION_SCHEMA_VERSION);
+        expect(check.prepare('SELECT run_id, mode FROM amplification_run_modes ORDER BY run_id').all())
+          .toEqual([{ run_id: 'amplified', mode: 'superctx' }, { run_id: 'plain', mode: 'ultracode' }]);
+      } finally { check.close(); }
     });
   });
 
@@ -1264,10 +1344,11 @@ it('feeds a staged command selection through a pinned mode into the local tool w
     const ultra = { runId: scope.runId, workspaceRoot: '/fixture', tier: 3 as const, latchedTools: [] };
     const standard = { ...ultra, runId: 'standard-run' };
     const state = { ablated: false, sessionToRun: new Map<string, typeof ultra>(), resolveRootSession: () => 'root' };
+    let proved = 0;
     const command = createLocalT3Command({
-      proveAmplificationReady: async () => true,
+      proveAmplificationReady: async () => { proved++; return true; },
       async startT3({ mode }) {
-        const run = mode === 'maxcode' ? standard : ultra;
+        const run = mode === 'ultracode' ? standard : ultra;
         if (withJournal(journal, j => j.pinNewRunMode(run, mode)) !== 'pinned') throw new Error('mode not pinned');
         state.sessionToRun.set('root', run);
         return run.runId;
@@ -1277,10 +1358,15 @@ it('feeds a staged command selection through a pinned mode into the local tool w
       async (_request, run) => ({ files, scope: { ...scope, runId: run.runId, receiverId: inboxInit.receiverId },
         bounds, content: f.ports, compute: { adapter: f.adapter, limits, options } }));
     const request = { op: 'run', publicationId: 'command-test', sources: input.sources };
-    expect(await command('/berry marathon keep existing behavior')).toMatchObject({ kind: 'start-result', mode: 'maxcode' });
+    // Both compatibility spellings select the non-amplified T3.
+    expect(await command('/berry marathon keep existing behavior')).toMatchObject({ kind: 'start-result', mode: 'ultracode' });
+    // The non-amplified spellings never reach the route-readiness path.
+    expect(proved).toBe(0);
     expect(await tool(request)).toEqual({ status: 'tool-not-authorized' });
     expect(f.counters().sends).toBe(0);
-    expect(await command('/ultracode process sources')).toMatchObject({ kind: 'start-result', mode: 'ultracode' });
+    expect(await command('/ultracode plain T3 sources')).toMatchObject({ kind: 'start-result', mode: 'ultracode' });
+    expect(await command('/berry superctx process sources')).toMatchObject({ kind: 'start-result', mode: 'superctx' });
+    expect(await command('/superctx amplify sources')).toMatchObject({ kind: 'start-result', mode: 'superctx' });
     expect(await tool(request)).toEqual({ status: 'appended' });
     expect(f.counters().sends).toBe(1);
   });
@@ -1383,7 +1469,7 @@ describe('published claim pages', () => {
       expect(await fresh.reconcile('delivered-page')).toEqual({ status: 'historical' });
       expect(await fresh.publishClaimPage('p1', 1, 'delivered-page')).toEqual({ status: 'historical' });
       const session = { runId: scope.runId, workspaceRoot: '/fixture', tier: 3 as const, latchedTools: [] };
-      let permit = false, grants = 0, mode: 'maxcode' | 'ultracode' = 'maxcode';
+      let permit = false, grants = 0, mode: 'ultracode' | 'superctx' = 'ultracode';
       const publishThroughTool = createSessionAmplificationTool({
         ablated: false, sessionToRun: new Map([['root', session]]), resolveRootSession: () => 'root',
       }, 'root', () => mode, async request => {
@@ -1402,7 +1488,7 @@ describe('published claim pages', () => {
       }
       expect(await publishThroughTool(request)).toEqual({ status: 'tool-not-authorized' });
       expect(grants).toBe(0);
-      mode = 'ultracode';
+      mode = 'superctx';
       expect(await publishThroughTool(request)).toEqual({ status: 'tool-not-authorized' });
       permit = true;
       setInboxRemaining(files.inbox, tokens);

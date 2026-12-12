@@ -17,13 +17,16 @@ type Selection = { readonly kind: 'unhandled' } |
 /** Staged ingress only. Non-T3 commands and free-text /berry objectives stay
  * on the existing parser; this module does not register any commands. */
 export function selectLocalT3Start(command: string): Selection {
-  const explicit = /^\/(maxcode|ultracode)(?:\s+([\s\S]*))?$/i.exec(command.trim());
-  const alias = !explicit && /^\/berry\s+(marathon|ultracode)(?:\s+([\s\S]*))?$/i.exec(command.trim());
+  // /ultracode is T3 without amplification; /superctx is the amplified T3.
+  const explicit = /^\/(ultracode|superctx)(?:\s+([\s\S]*))?$/i.exec(command.trim());
+  const alias = !explicit && /^\/berry\s+(marathon|superctx)(?:\s+([\s\S]*))?$/i.exec(command.trim());
   const entry = explicit || alias;
   if (!entry) return { kind: 'unhandled' };
-  const mode: LocalT3Mode = entry[1]?.toLowerCase() === 'ultracode' ? 'ultracode' : 'maxcode';
-  // Reuse the existing T3 objective/flag grammar rather than forking it.
-  const parsed = parseBerryCommand(`/ultracode ${entry[2] ?? ''}`);
+  const mode: LocalT3Mode = entry[1]?.toLowerCase() === 'superctx' ? 'superctx' : 'ultracode';
+  // Reuse the existing T3 objective/flag grammar rather than forking it. The
+  // grammar is keyed on the amplified name, so it must stay /superctx even when
+  // the selected mode is the non-amplified /ultracode.
+  const parsed = parseBerryCommand(`/superctx ${entry[2] ?? ''}`);
   if (parsed.kind === 'invalid') return parsed;
   if (parsed.kind !== 'start' || parsed.tier !== 3 || !parsed.objective) {
     return { kind: 'invalid', detail: 'Expected a non-empty T3 objective' };
@@ -49,7 +52,7 @@ export function createLocalT3Command<Result>(ports: LocalT3CommandPorts<Result>)
     if (selection.kind !== 'selected') return selection;
     if (signal?.aborted) return { kind: 'cancelled' } as const;
     const { start } = selection;
-    if (start.mode === 'ultracode') {
+    if (start.mode === 'superctx') {
       let ready = false;
       try { ready = await ports.proveAmplificationReady(start, signal) === true; }
       catch { /* do not start if route readiness cannot be established */ }
@@ -93,11 +96,11 @@ export function executeStagedT3Command(command: string, ctx: CommandExecContext,
       catch { return unavailable; }
       try {
         if (!journal.canPinNewRunMode()) return unavailable;
-        const cap = start.mode === 'ultracode' ? maxRunTokens : null;
+        const cap = start.mode === 'superctx' ? maxRunTokens : null;
         if (cap !== null && (!Number.isSafeInteger(cap) || cap <= 0)) return unavailable;
         const flags = [start.budgetUsd === null ? '' : `--budget=${start.budgetUsd}`,
           start.hours === null ? '' : `--hours=${start.hours}`].filter(Boolean).join(' ');
-        const input = `/ultracode ${flags ? `${flags} ` : ''}${start.objective}`;
+        const input = `/superctx ${flags ? `${flags} ` : ''}${start.objective}`;
         return await executeBerryCommand(input, context, {
           ...deps,
           hooks: {

@@ -518,12 +518,12 @@ END;
 | **T0: Ghost Chat** | 问答、解释、阅读 | 无活跃 Run + 只读意图 | `IDLE`，不建库不写盘 | **0 B** | **0**（+`berry_plan` 入口） | 真隐身，P99 **< 1.0ms**，零 Dock |
 | **T1: Silent Fast-Path** | 1–3 文件小改 | 无活跃 Run + 局部编辑 | `IDLE`，不建 Run | **0 B** | **0**（+`berry_plan` 入口） | 不参与工具拦截，权限由 DSH 管理 |
 | **T2: Deep-Track** | 跨多文件功能、重构 | `/berry <需求>` | 5 态 FSM + 仓外 SQLite | **≤ 260 B** | **2** (`berry_plan`, `berry_step`) | 轻量澄清检查、完整 I1–I5 闭环、O(dirty) 对账、传递测试闭包、5-Rung 证伪、单行 Dock |
-| **T3: UltraCode Mode** | 10 万+ LOC 20h+ 100% 全自动 | `/berry ultracode <目标>`（别名 `/ultracode`、`/berry marathon`） | 5 态 FSM + `ctx.goals` + 宿主直调 `workflowEngine` | **≤ 260 B** | **3** (+`berry_recall`) | 前置预研 → 有界依赖澄清 → 预热/复用目录 + 风险路由 + 分层强制评估与四重物理证明，详见 [ULTRACODE_SPEC.md](./ULTRACODE_SPEC.md) |
+| **T3: UltraCode Mode** | 10 万+ LOC 20h+ 100% 全自动 | `/berry superctx <目标>`（别名 `/superctx`）与不带放大的 `/berry ultracode <目标>`（别名 `/ultracode`、`/berry marathon`） | 5 态 FSM + `ctx.goals` + 宿主直调 `workflowEngine` | **≤ 260 B** | **3** (+`berry_recall`) | 前置预研 → 有界依赖澄清 → 预热/复用目录 + 风险路由 + 分层强制评估与四重物理证明，详见 [ULTRACODE_SPEC.md](./ULTRACODE_SPEC.md) |
 
 ### 7.2 单动词命令面与全链路入口
 
 - `/berry <需求>` → 启动 T2 Deep-Track
-- `/berry ultracode <目标> [--budget <usd>] [--hours <n>]`（别名 `/ultracode`、`/berry marathon`）→ 启动 T3 UltraCode 旗舰模式（全链路流转图唯一归属 [ULTRACODE_SPEC.md](./ULTRACODE_SPEC.md) §2）
+- `/berry superctx <目标> [--budget <usd>] [--hours <n>]`（别名 `/superctx`）→ 启动 T3 并走已验证的上下文放大路由；`/berry ultracode <目标>`（别名 `/ultracode`、`/berry marathon`）→ 同样启动 T3 但不带放大（全链路流转图唯一归属 [ULTRACODE_SPEC.md](./ULTRACODE_SPEC.md) §2）
 - `/berry assess` → 强制触发一次 A5 同步前台评估 Workflow
 - `/berry amend <新要求>` → 签发一次性内存态 `pendingHumanAmendToken` 并触发 `reconcileAmendment`
 - `/berry status` → 0 LLM Token、~50ms 瞬查覆盖率、预算、哨兵与债项
@@ -601,7 +601,7 @@ dsh-berrycode/
 | --- | ---: | --- | --- |
 | **M0：纯内核与契约骨架** | ~1,900 LOC | Monorepo 脚手架 + `@berrycode/core`（5 态 14 边 FSM、覆盖图、`verifyAssessmentTruth`、`event_hash`、`model-router`、R1–R4、3 桶 Flaky 分诊、Ports）+ CI 依赖方向 AST 门禁 | 100% 离线单测覆盖全部 14 边与异常分支；Layer 0 严格 0 Node I/O / 0 `@deepseek-ai/*` |
 | **M1：最小闭环引擎 + DSH MVP（T0–T2）** | ~3,550 LOC<br>(M1a 2,400 + M1b 1,150) | `engines` 底座（仓外 SQLite + RAM 哨兵 + 迁移器、O(dirty) 对账 + `execHardenedGit`、传递测试闭包原地验证 + 机器报告 0 用例必红 + V8/LCOV + Flaky 2 探针、扩展 `diff-guard`、`native-analyzers`、`selftest` 12 腿）+ `dsh-host` MVP（自包含打包、Preset 动态探测、`skillCtx.plugin`、2 工具锁存、`tools/execute` 无条件对账、PTY/MCP 管控、`tokenMeter`、HMR） | 本机 DSH `0.2.2-rc.5` 隔离 Profile 实测：T0/T1 严格 0 B / P99 < 1.0ms；实拦仓外 DB 篡改、`bash` 抛错逃逸、硬链接穿透、0 用例假绿与 `update_goal(complete)` 绕过；12 腿 `selftest` 全绿 |
-| **M2：UltraCode T3 引擎 + 极简 Dock** | ~1,300 LOC<br>(engines 550 + host 500 + client 250) | `forensics`（无损崩溃恢复 + 脱敏 `RecoveryBriefing`）+ `context-prewarmer`（L1 Living Reuse Catalog + 子代理预热包）+ `flight-exporter`（仓外战报 + `--curia`）+ `workflow-templates` & `workflow-assess-gate`（宿主直调 `workflowEngine.start()` + 四重物理证明 + 检查点分层 + 跨轮熔断）+ `goal-subagent`（动态模型路由）+ `packages/client` 单行 Dock | 实测 `/berry ultracode` 跑通预研 → 一次性澄清 → 15+ 原子任务 → 分层评估；实拦空壳评估、模型自调 `amend` 与未评估关单；模拟 `SIGKILL` / `compaction` / `/berry amend` 在 **< 10s** 内无损续跑 |
+| **M2：UltraCode T3 引擎 + 极简 Dock** | ~1,300 LOC<br>(engines 550 + host 500 + client 250) | `forensics`（无损崩溃恢复 + 脱敏 `RecoveryBriefing`）+ `context-prewarmer`（L1 Living Reuse Catalog + 子代理预热包）+ `flight-exporter`（仓外战报 + `--curia`）+ `workflow-templates` & `workflow-assess-gate`（宿主直调 `workflowEngine.start()` + 四重物理证明 + 检查点分层 + 跨轮熔断）+ `goal-subagent`（动态模型路由）+ `packages/client` 单行 Dock | 实测 `/berry superctx` 跑通预研 → 一次性澄清 → 15+ 原子任务 → 分层评估；实拦空壳评估、模型自调 `amend` 与未评估关单；模拟 `SIGKILL` / `compaction` / `/berry amend` 在 **< 10s** 内无损续跑 |
 | **M3：CLI、消融基准与可选扩展** | ~450 LOC | `packages/cli` + `/berry ablate` + 10–20 跨仓评测基准 + 独立可选扩展包示范（`dsh-berrycode-mutator`、`dsh-berrycode-cockpit`（v2.0.0 已退场）、`dsh-berrycode-parallel`，独立计账） | 通过 4 条发版红线：T0/T1 0 Token（`berry_plan` 自举入口不计）、诚实子代理全账本下 T2 ≤ +10% 且 T3 ≤ +20%（历史单一合并口径见 `ablation-eval-spec.md` §3.2 修订）、安全 100%、假阳性 < 2%、启动 < 3s |
 
 ### 8.3 测试分层：`fast` / `heavy`（CI 再拆 `heavy-a` / `heavy-b`）/ `all`（并集恒等于全量，CI 三路并行）

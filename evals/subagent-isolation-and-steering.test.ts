@@ -554,7 +554,7 @@ describe('Subagent Isolation, Human Steering vs /berry amend, and Subprocess/TOC
     const leadExec: ExecContext = { sessionId: rootSession, workspaceRoot: repoRoot, agent: lead };
 
     // 1) Start T3 UltraCode run, run preflight + clarification, lock plan for u-1 (allowedWriteGlobs: ["src/core.mjs"]), and claim u-1
-    const startReply = await host.runCommand('berry', 'ultracode "Harden core computation module"', leadExec);
+    const startReply = await host.runCommand('berry', 'superctx "Harden core computation module"', leadExec);
     expect(startReply).toContain('Started T3 run');
 
     const store = state.stores.get(repoRoot)!;

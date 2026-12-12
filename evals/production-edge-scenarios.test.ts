@@ -677,7 +677,7 @@ describe('Production edge-case scenarios', () => {
 
     // Start Session A (T3 UltraCode on repo-alpha) and Session B (T2 Deep-Track on repo-beta) concurrently
     const [startAlphaOut, startBetaOut] = await Promise.all([
-      host.runCommand('ultracode', 'Deliver alpha service', ctxAlpha),
+      host.runCommand('superctx', 'Deliver alpha service', ctxAlpha),
       host.runCommand('berry', 'Deliver beta utility', ctxBeta),
     ]);
     expect(startAlphaOut).toContain('Started T3 run');
@@ -863,7 +863,7 @@ describe('Production edge-case scenarios', () => {
     assertStructuredError(await host.callBerryTool('berry_recall', { action: 'search', query: 'x' }, ctxUnbound), 'GUARD_BLOCKED', /No active BerryCode run/i);
 
     // Boot T3 and T2 sessions (both start in SCOPING)
-    expect(await host.runCommand('ultracode', 'Negative matrix T3 run', ctxT3)).toContain('Started T3 run');
+    expect(await host.runCommand('superctx', 'Negative matrix T3 run', ctxT3)).toContain('Started T3 run');
     expect(await host.runCommand('berry', 'Negative matrix T2 run', ctxT2)).toContain('Started T2 run');
 
     // B. Unknown actions & missing action across all 3 tools

@@ -1189,7 +1189,7 @@ async function main() {
     };
     hostStage2.registerAgent(agentS2);
 
-    const startS2 = await hostStage2.runCommand('ultracode', 'Stage 2 SIEM/SOAR security & git mv gauntlet', agentS2);
+    const startS2 = await hostStage2.runCommand('superctx', 'Stage 2 SIEM/SOAR security & git mv gauntlet', agentS2);
     assert.ok(typeof startS2 === 'string' || startS2?.ok === true, `Stage 2 /ultracode failed: ${JSON.stringify(startS2)}`);
 
     hostStage2.setWorkflowHandler(async (opts) => {

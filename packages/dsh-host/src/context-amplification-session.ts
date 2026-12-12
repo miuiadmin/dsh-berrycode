@@ -4,7 +4,7 @@ import {
   type LocalAmplificationGrant,
   type LocalAmplificationRequest,
 } from './context-amplification-tool.js';
-import type { LocalT3Mode } from './context-amplification-publication.js';
+import { AMPLIFIED_T3_MODE, type LocalT3Mode } from './context-amplification-publication.js';
 import type { BerrycodeRuntimeState, SessionRunBinding } from './service.js';
 
 type HostState = Pick<BerrycodeRuntimeState, 'sessionToRun' | 'ablated' | 'resolveRootSession'>;
@@ -22,7 +22,7 @@ export function createSessionAmplificationTool(state: HostState, sessionId: stri
   readMode: (run: Pick<SessionRunBinding, 'runId' | 'workspaceRoot'>) => LocalT3Mode | null, authorize: Authorize,
 ) {
   const amplified = (run: Pick<SessionRunBinding, 'runId' | 'workspaceRoot'>) => {
-    try { return readMode(run) === 'ultracode'; } catch { return false; }
+    try { return readMode(run) === AMPLIFIED_T3_MODE; } catch { return false; }
   };
   const current = () => !sessionId || state.ablated || state.resolveRootSession(sessionId) !== sessionId
     ? undefined : state.sessionToRun.get(sessionId);

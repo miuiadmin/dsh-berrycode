@@ -25,7 +25,7 @@ it('settles only a matching issuer-signed final receipt and never sends traffic 
     const db = openLocalAmplificationPublicationJournal(journal), identity = { runId: 'ultra', workspaceRoot };
     try {
       const routeRevision = 'b'.repeat(64), binding = { publicationId: 'p1', imageDigest: 'a'.repeat(64) };
-      expect(db.pinNewRunMode(identity, 'ultracode', 100, { routeRevision, budgetDigest: 'c'.repeat(64) })).toBe('pinned');
+      expect(db.pinNewRunMode(identity, 'superctx', 100, { routeRevision, budgetDigest: 'c'.repeat(64) })).toBe('pinned');
       const reservationId = db.reserveRunTokens(identity, 40, binding, { routeRevision, input: 20, output: 15, extraReasoning: 5 })!;
       const payload: AmplificationUsagePayload = { ...binding, profileId, reservationId, runId: identity.runId, routeRevision,
         final: true, input: 7, output: 3, extraReasoning: 0 };
@@ -78,7 +78,7 @@ it('exports dispatch evidence only for a metered signature matching an already s
     const db = openLocalAmplificationPublicationJournal(journal), identity = { runId: 'ultra-meter', workspaceRoot };
     try {
       const routeRevision = 'b'.repeat(64), requestDigest = 'd'.repeat(64), binding = { publicationId: 'proof', imageDigest: 'a'.repeat(64) };
-      expect(db.pinNewRunMode(identity, 'ultracode', 100, { routeRevision, budgetDigest: 'c'.repeat(64) })).toBe('pinned');
+      expect(db.pinNewRunMode(identity, 'superctx', 100, { routeRevision, budgetDigest: 'c'.repeat(64) })).toBe('pinned');
       const caps = { routeRevision, input: 30, output: 15, extraReasoning: 5, requestBudget: { requestDigest, inputUpper: 28, inputGuard: 2 } };
       const reservationId = db.reserveRunTokens(identity, 50, binding, caps)!;
       const meter: AmplificationMeterPayload = { ...binding, profileId, reservationId, runId: identity.runId, routeRevision, requestDigest,
@@ -142,7 +142,7 @@ it('exports dispatch evidence only for a metered signature matching an already s
       expect(batchProcess.status).toBe(0);
       expect(JSON.parse(batchProcess.stdout)).toEqual(JSON.parse(correct.text));
       const overflowScope = { ...identity, runId: 'too-many-reservations' };
-      expect(db.pinNewRunMode(overflowScope, 'ultracode', 10000, { routeRevision, budgetDigest: 'c'.repeat(64) })).toBe('pinned');
+      expect(db.pinNewRunMode(overflowScope, 'superctx', 10000, { routeRevision, budgetDigest: 'c'.repeat(64) })).toBe('pinned');
       const oversized = Array.from({ length: 101 }, () => {
         const id = db.reserveRunTokens(overflowScope, 50, binding, caps)!;
         expect(db.settleRunTokens(overflowScope, id, binding, 10)).toBe(true);

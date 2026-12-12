@@ -1379,7 +1379,7 @@ describe('3-Session Same-Repo Concurrency + Live HMR Replacement + Compiled Brow
 
     // Fresh module cleanly re-registered exactly 3 tools, 2 commands, 1 prompt context, 1 projection
     expect([...host.registeredTools.keys()]).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
-    expect([...host.registeredCommands.keys()]).toEqual(['berry', 'ultracode']);
+    expect([...host.registeredCommands.keys()]).toEqual(['berry', 'ultracode', 'superctx']);
     expect(host.promptContexts).toHaveLength(1);
     expect(host.registeredProjections.has('dsh-berrycode')).toBe(true);
 

@@ -331,7 +331,7 @@ describe('DSH 0.2.2-rc.5 built bundle & dsh-tools contract (portable)', () => {
       expect(Object.keys(recallProps)).toEqual(expect.arrayContaining(['action', 'query', 'scopePath', 'noteId', 'ceiling', 'upgradePlan']));
 
       // DSH 0.2.2-rc.5 commands & systemPrompt contract
-      expect(host.commandDefs.map((c) => c.name)).toEqual(['berry', 'ultracode']);
+      expect(host.commandDefs.map((c) => c.name)).toEqual(['berry', 'ultracode', 'superctx']);
       for (const cmd of host.commandDefs) {
         expect(typeof cmd.definitionId).toBe('string');
         expect(typeof cmd.handler).toBe('function');

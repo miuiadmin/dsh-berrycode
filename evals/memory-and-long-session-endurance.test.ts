@@ -1502,7 +1502,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
     const baselineTotalListeners = host.totalListenerCount();
     expect(baselineTotalListeners).toBeGreaterThan(0);
     expect(host.registeredTools.size).toBe(3);
-    expect(host.registeredCommands.size).toBe(2);
+    expect(host.registeredCommands.size).toBe(3);
     expect(host.toolGuards).toHaveLength(1);
     expect(host.promptContexts).toHaveLength(1);
     expect(host.visibleToolsFor(leadAgent)).toEqual(['berry_plan', 'berry_step', 'berry_recall']);
@@ -1532,7 +1532,7 @@ describe('Long-Session Zero-Leak Endurance Suite', () => {
       expect(host.totalListenerCount()).toBe(baselineTotalListeners);
       expect(host.snapshotListenerCounts()).toEqual(baselineListenerCounts);
       expect(host.registeredTools.size).toBe(3);
-      expect(host.registeredCommands.size).toBe(2);
+      expect(host.registeredCommands.size).toBe(3);
       expect(host.toolGuards).toHaveLength(1);
       expect(host.promptContexts).toHaveLength(1);
 

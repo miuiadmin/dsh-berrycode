@@ -238,7 +238,7 @@ try {
   hr();
 
   // Boot an active T3 UltraCode Run with locked unit tests & allowedWriteGlobs=['src/**']
-  await host.runCommand('berry', 'ultracode "Harden computeScore against red-team attacks" --budget 10 --hours 2', execCtx);
+  await host.runCommand('berry', 'superctx "Harden computeScore against red-team attacks" --budget 10 --hours 2', execCtx);
   const store = state.stores.get(repoRoot);
   const runId = store.getActiveRun(repoRoot).runId;
   assert.equal(store.dbPath.startsWith(repoRoot), false);

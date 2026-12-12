@@ -69,7 +69,7 @@ const STOP_WORDS = new Set([
 const cleanWs = (s: string): string => s.replace(/\s+/g, ' ').trim();
 
 /**
- * 宿主标记形态：`[/berry <verb>]`、`[/ultracode <verb>]`、`<system|user|assistant|host …>`（含闭合）、`[BERRYCODE …]`、
+ * 宿主标记形态：`[/berry <verb>]`、`[/ultracode <verb>]`、`[/superctx <verb>]`、`<system|user|assistant|host …>`（含闭合）、`[BERRYCODE …]`、
  * 以及宿主围栏定界符 `<<<UNTRUSTED:` / `<<<END_UNTRUSTED:`（防止仓库内容伪造 / 提前闭合围栏）。
  * 只匹配标记本身——正文里提到 `/berry status`（无方括号）或 `[BERRYCODE contract]` 这类小写非宿主词不受影响。
  */
@@ -77,7 +77,7 @@ type MarkerRule = readonly [RegExp, string | ((m: string) => string)];
 const corner = (open: string, close: string) => (m: string): string =>
   m.replace(/[\[\]<>]/g, (c) => (c === open ? '⟦' : c === close ? '⟧' : c === '<' ? '‹' : '›'));
 const HOST_MARKER_RULES: readonly MarkerRule[] = [
-  [/\[\/(berry|ultracode)\s+([a-z-]+)([^\]\n]{0,60})\]/gi, '⟦/$1 $2$3⟧'],
+  [/\[\/(berry|ultracode|superctx)\s+([a-z-]+)([^\]\n]{0,60})\]/gi, '⟦/$1 $2$3⟧'],
   [/<\/?\s*(system|user|assistant|host|instructions?|developer)\b[^<>\n]{0,40}>/gi, corner('<', '>')],
   [/\[BERRYCODE(?:\]|\s+[A-Z][A-Z_]*[^\]\n]{0,80}\])/g, corner('[', ']')],
   [/<<<\/?END_?UNTRUSTED:/g, '<<<UNTRUSTED;'],

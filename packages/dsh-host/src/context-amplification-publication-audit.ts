@@ -11,7 +11,7 @@ import {
   parseAmplificationOperatorRoute,
   readAmplificationOperatorJson,
 } from './context-amplification-operator-config.js';
-import { openLocalAmplificationPublicationJournal } from './context-amplification-publication.js';
+import { AMPLIFIED_T3_MODE, openLocalAmplificationPublicationJournal } from './context-amplification-publication.js';
 import { hasAmplificationAccountingTrust, maxPublicationMeters, verifyAmplificationPublicationMeters } from './context-amplification-signed-usage.js';
 
 /** Readback-only content ports: the audit never dispatches model work. */
@@ -80,7 +80,7 @@ export async function verifyStagedPublication(configPath: string, data: Record<s
     const identity = { runId, workspaceRoot: realpathSync(route.workspaceRoot) };
     const journal = openLocalAmplificationPublicationJournal(files.journal, true);
     try {
-      if (journal.readRunMode(identity) !== 'ultracode') return { status: 'publication-scope-unproved' } as const;
+      if (journal.readRunMode(identity) !== AMPLIFIED_T3_MODE) return { status: 'publication-scope-unproved' } as const;
     } finally { journal.close(); }
     const scope = { runId, snapshotId: canary.baselineCommit, receiverId: canary.receiverId };
     if (objectiveFile === undefined) {

@@ -21,7 +21,7 @@
 | 日常问答、读代码 | 正常对话 | 零提示词注入；只露出一个启动入口 `berry_plan`，不锁存任何工具 |
 | 局部小修（1–3 个文件） | 正常对话 | 静默守护敏感文件与误删操作，零额外打扰 |
 | 中大型功能与重构 | `/berry <目标>` | 先查需求边界，只问会影响交付的决定（最多 1 轮、2 项），再逐单元实现并跑测试 |
-| 超大型全自动交付 | `/berry ultracode <目标>` 或 `/ultracode <目标>` | 先只读调研，通常不提问或只问一轮，必要时按答案追问（最多 3 轮、8 项），再分阶段推进并交叉验收 |
+| 超大型全自动交付 | `/berry superctx <目标>` 或 `/superctx <目标>` | 先只读调研，通常不提问或只问一轮，必要时按答案追问（最多 3 轮、8 项），再分阶段推进并交叉验收 |
 
 新澄清协议下，需求明确就不会弹卡；遇到关键未决项，Berry 会先等你拍板，不会把跳过或推荐项当成同意。如果没有提问卡，按对话中给出的格式单独回复一条消息，例如 `berry reply <token> Q1=A`：使用实际显示的标识与自己选定的选项 ID，不要夹带其他文字。详见[分层澄清与锁盘](./docs/ARCHITECTURE.md#54-分层澄清与锁盘)。
 
@@ -31,20 +31,21 @@
 
 ```bash
 # DeepSeek Harness Desktop 桌面客户端（推荐，带输入框上方单行进度条）
-dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.46/dsh-berrycode-2.1.46.tgz
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.47/dsh-berrycode-2.1.47.tgz
 
 # Web 版（带输入框上方单行进度条）
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.46/dsh-berrycode-2.1.46.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.47/dsh-berrycode-2.1.47.tgz
 
 # Headless 或 TUI 版
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.46/dsh-berrycode-2.1.46.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.47/dsh-berrycode-2.1.47.tgz
 ```
 
 > 使用 Desktop 桌面客户端时，先启动过一次客户端（自动初始化 `~/.dsh/profiles/desktop`），在终端执行上面的 `--profile desktop` 命令后，**完全退出并重启 DeepSeek Harness Desktop** 即可生效（Web 版重启 `dsh web`）。
 
 重启后，即可在对话里直接使用以下命令：
 
-- **开始任务**：`/berry <目标>`、`/berry ultracode <目标>`（别名 `/ultracode`）
+- **开始任务**：`/berry <目标>`、`/berry ultracode <目标>`（无放大的 T3）、`/berry superctx <目标>`（别名 `/superctx`，带上下文放大）
+- **顶层命令**：`/berry`（管理与 T2）、`/ultracode`（T3，无放大）、`/superctx`（T3，带上下文放大）
 - **查看与复盘**：`/berry status`（看当前进度）、`/berry review`（看审查与待办）、`/berry export`（导出完整交付报告）
 - **过程控制**：`/berry assess`（立即验收）、`/berry pause`（暂停）、`/berry resume`（断点继续）、`/berry amend`（中途改需求）
 - **环境自检**：`/berry selftest`（几秒内跑完 17 项核心防护自检）

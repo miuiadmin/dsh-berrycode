@@ -1127,7 +1127,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     const execCtx: ExecContext = { sessionId, workspaceRoot: repoRoot, agent };
 
     // 1) Start T3 run, complete preflight + ask_user_question + record_clarification + lock_plan
-    expect(await host.runCommand('berry', 'ultracode "Verify HMR preservation and teardown" --budget 15 --hours 2', execCtx))
+    expect(await host.runCommand('berry', 'superctx "Verify HMR preservation and teardown" --budget 15 --hours 2', execCtx))
       .toContain('Started T3 run');
     const storeBefore: SqliteStateStore = stateBefore.stores.get(repoRoot)!;
     expect(storeBefore).toBeDefined();
@@ -1406,7 +1406,7 @@ describe('Stress & Endurance End-to-End Scenarios', () => {
     const execCtx: ExecContext = { sessionId, workspaceRoot: repoRoot, agent };
 
     // 1) Start T3 UltraCode run (required for berry_recall), preflight + clarify + lock_plan
-    expect(await host.runCommand('berry', 'ultracode "Enforce maxFileLoc debt ceiling on src/big.mjs" --budget 10 --hours 2', execCtx))
+    expect(await host.runCommand('berry', 'superctx "Enforce maxFileLoc debt ceiling on src/big.mjs" --budget 10 --hours 2', execCtx))
       .toContain('Started T3 run');
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;

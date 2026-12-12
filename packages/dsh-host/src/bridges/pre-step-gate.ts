@@ -283,7 +283,7 @@ async function handlePausedPreStep(
   return decision;
 }
 
-const BERRY_CMD_RE = /^\/(?:berry|ultracode)(?:\s|$)/i;
+const BERRY_CMD_RE = /^\/(?:berry|ultracode|superctx)(?:\s|$)/i;
 const TOKEN_REDACT_RE = /\bberry_auth_v1_[A-Za-z0-9_-]{8,}\b/g;
 export const BERRYCODE_NOTICE_RECORD_TYPE = 'plugin:dsh-berrycode/notice' as const;
 
@@ -419,7 +419,7 @@ export function attachPreStepGateBridge(ctx: DshContext, deps: PreStepGateDeps):
       const sid = dshAgentSessionId(agent);
       if (!agent || !msg || msg.source?.kind !== 'user' || !sid) return;
       const text = extractUserText([msg]);
-      if (!/^\/(?:berry|ultracode)(?:\s|$)/i.test(text)) return;
+      if (!/^\/(?:berry|ultracode|superctx)(?:\s|$)/i.test(text)) return;
       const parsed = parseBerryCommand(text);
       if (parsed.kind !== 'start' && parsed.kind !== 'resume') return;
       if (parsed.kind === 'start' && deps.state.sessionToRun.has(deps.state.resolveRootSession(sid))) return;

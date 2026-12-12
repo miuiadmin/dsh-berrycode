@@ -762,7 +762,7 @@ describe('Suite 1: ablated: true & /berry ablate on|off Live Toggle (Built lib/i
     expect(host.getState().ablated).toBe(true);
 
     // Start an active T3 UltraCode run while ablated=true
-    const startRes = await host.runCommand('berry', 'ultracode "Build billing pipeline"', rootAgent);
+    const startRes = await host.runCommand('berry', 'superctx "Build billing pipeline"', rootAgent);
     expect(startRes.ok).toBe(true);
     expect(startRes.text).toContain('Started T3 run');
 
@@ -998,7 +998,7 @@ describe('Suite 2: verboseCapsule: true vs false + T0/T1 & Subagent 0 B + period
     expect(capsuleBytes(host.renderCapsule(t0Agent))).toBe(0);
 
     // Start T3 run -> SCOPING verbose capsule includes actionHint
-    const startT3 = await host.runCommand('berry', 'ultracode "Ship search ranking"', t3Root);
+    const startT3 = await host.runCommand('berry', 'superctx "Ship search ranking"', t3Root);
     expect(startT3.ok).toBe(true);
 
     const scopingVerbose = host.renderCapsule(t3Root);
@@ -1126,7 +1126,7 @@ describe('Suite 3: maxRemediationRounds Override (1 vs 3) via Built lib/index.js
     });
 
     // Start T3 -> preflight -> lock_plan -> claim_unit -> submit_unit (enters VERIFYING)
-    const startRes = await host.runCommand('berry', 'ultracode "Implement greeting feature"', rootAgent);
+    const startRes = await host.runCommand('berry', 'superctx "Implement greeting feature"', rootAgent);
     expect(startRes.ok).toBe(true);
 
     const pfRes = await host.callBerryTool('berry_plan', { action: 'preflight' }, rootAgent);
@@ -1271,7 +1271,7 @@ describe('Suite 4: Budget & Hours CLI Flags + Live Budget Breaker + dshHome & ru
     host.registerAgent(rootAgent);
 
     // 1. Unflagged /berry ultracode "task" defaults to unbounded (maxBudgetUsd: null, maxHours: null) in current DshPluginConfig
-    const unflagged = await host.runCommand('berry', 'ultracode "Ship baseline task"', rootAgent);
+    const unflagged = await host.runCommand('berry', 'superctx "Ship baseline task"', rootAgent);
     expect(unflagged.ok).toBe(true);
     const store = host.getState().stores.get(fixture.repoRoot)!;
     const unflaggedBinding = host.getState().sessionToRun.get(rootAgent.sessionId)!;
@@ -1286,7 +1286,7 @@ describe('Suite 4: Budget & Hours CLI Flags + Live Budget Breaker + dshHome & ru
 
     // Cancel SCOPING run and start with --budget 7.5 --hours 1.5
     expect((await host.runCommand('berry', 'cancel', rootAgent)).ok).toBe(true);
-    const medBudget = await host.runCommand('berry', 'ultracode "Ship scoped task" --budget 7.5 --hours 1.5', rootAgent);
+    const medBudget = await host.runCommand('berry', 'superctx "Ship scoped task" --budget 7.5 --hours 1.5', rootAgent);
     expect(medBudget.ok).toBe(true);
     expect(medBudget.text).toContain('budget=$7.5');
     expect(medBudget.text).toContain('hours=1.5h');
@@ -1300,7 +1300,7 @@ describe('Suite 4: Budget & Hours CLI Flags + Live Budget Breaker + dshHome & ru
 
     // Cancel SCOPING run and start with explicit --budget 25 --hours 6 (and verify equals syntax via /ultracode)
     expect((await host.runCommand('berry', 'cancel', rootAgent)).ok).toBe(true);
-    const highBudget = await host.runCommand('berry', 'ultracode "Ship large task" --budget 25 --hours 6', rootAgent);
+    const highBudget = await host.runCommand('berry', 'superctx "Ship large task" --budget 25 --hours 6', rootAgent);
     expect(highBudget.ok).toBe(true);
     expect(highBudget.text).toContain('budget=$25');
     expect(highBudget.text).toContain('hours=6h');
@@ -1330,18 +1330,18 @@ describe('Suite 4: Budget & Hours CLI Flags + Live Budget Breaker + dshHome & ru
 
     // Abort and verify /ultracode --budget=12.5 --hours=3.5 equals syntax & invalid flag rejections
     expect((await host.runCommand('berry', 'abort', rootAgent)).ok).toBe(true);
-    const eqRes = await host.runCommand('ultracode', '"Equals syntax task" --budget=12.5 --hours=3.5', rootAgent);
+    const eqRes = await host.runCommand('superctx', '"Equals syntax task" --budget=12.5 --hours=3.5', rootAgent);
     expect(eqRes.ok).toBe(true);
     const eqBinding = host.getState().sessionToRun.get(rootAgent.sessionId)!;
     const eqRun = store.runInShortTx((tx) => tx.getRun(eqBinding.runId))!;
     expect(eqRun.maxBudgetUsd).toBe(12.5);
     expect(eqRun.maxHours).toBe(3.5);
 
-    const badBudget = await host.runCommand('berry', 'ultracode "Bad" --budget 0', rootAgent);
+    const badBudget = await host.runCommand('berry', 'superctx "Bad" --budget 0', rootAgent);
     expect(badBudget.ok).toBe(false);
     expect(badBudget.text).toContain('Invalid --budget');
 
-    const badHours = await host.runCommand('berry', 'ultracode "Bad" --hours -2', rootAgent);
+    const badHours = await host.runCommand('berry', 'superctx "Bad" --hours -2', rootAgent);
     expect(badHours.ok).toBe(false);
     expect(badHours.text).toContain('Invalid --hours');
   });

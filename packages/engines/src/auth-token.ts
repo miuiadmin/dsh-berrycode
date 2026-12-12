@@ -18,7 +18,7 @@ export const AUTH_TOKEN_NOTE_RE = /^[^\u0000-\u001f\u007f-\u009f]{1,200}$/u;
 /** V2-R3 A2: ids (runId / noteId) are plain tokens; no whitespace, separators or control characters. */
 export const AUTH_TOKEN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 /** V2-R3 A2: a note must not smuggle a slash-command (`/berry abort`) into the command the gate rebuilds from it. */
-const SLASH_COMMAND_RE = /\/(?:berry|ultracode)(?:\s|$)/i;
+const SLASH_COMMAND_RE = /\/(?:berry|ultracode|superctx)(?:\s|$)/i;
 
 export type AuthTokenAction = 'amend' | 'pause' | 'resume' | 'replan' | 'abort' | 'cancel' | 'retire-debt';
 

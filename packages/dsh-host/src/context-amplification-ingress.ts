@@ -108,12 +108,12 @@ export function registerStagedBerryIngress(ctx: DshContext, deps: CommandDeps, o
       if (!commands?.register || !tools?.register) return;
       registered = true;
       try {
-        for (const name of ['berry', 'maxcode', 'ultracode']) {
+        for (const name of ['berry', 'ultracode', 'superctx']) {
           const prefix = `/${name}`;
           owned.push(commands.register({
             name, definitionId: `dsh-berrycode:${name}`,
-            description: name === 'maxcode' ? 'Start T3 without amplification'
-              : name === 'ultracode' ? 'Start T3 with a proven amplification route'
+            description: name === 'ultracode' ? 'Start T3 without amplification'
+              : name === 'superctx' ? 'Start T3 with a proven amplification route'
               : 'Manage BerryCode runs',
             input: { hint: '<objective> [--budget <usd>] [--hours <n>]', attachments: false },
             async handler(invocation) {

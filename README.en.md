@@ -21,7 +21,7 @@ Long coding sessions with AI agents usually break down in three predictable ways
 | Q&A and reading code | Normal chat | 0 B prompt; only the `berry_plan` start entry is visible, no tools are latched |
 | Small edits (1–3 files) | Normal chat | Silent protection against sensitive-file and destructive mistakes |
 | Features and refactors | `/berry <objective>` | Structured plan, scoped edits, real test & diff checks (15 min to hours) |
-| Large autonomous delivery | `/berry ultracode <objective>` or `/ultracode <objective>` | Read-only codebase preflight, one-shot clarification, multi-slice execution, and independent audit before closeout |
+| Large autonomous delivery | `/berry superctx <objective>` or `/superctx <objective>` | Read-only codebase preflight, one-shot clarification, multi-slice execution, and independent audit before closeout |
 
 ## Installation (DSH)
 
@@ -29,20 +29,20 @@ Requires **DeepSeek Harness `0.2.x`** and **Node.js `>= 22.19.0`**. Install the 
 
 ```bash
 # DeepSeek Harness Desktop app (recommended; includes the single-line progress bar)
-dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.46/dsh-berrycode-2.1.46.tgz
+dsh plugin --profile desktop add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.47/dsh-berrycode-2.1.47.tgz
 
 # Web profile (includes the single-line progress bar above the input box)
-dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.46/dsh-berrycode-2.1.46.tgz
+dsh plugin --profile web add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.47/dsh-berrycode-2.1.47.tgz
 
 # Headless or TUI profile
-dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.46/dsh-berrycode-2.1.46.tgz
+dsh plugin --profile headless add https://github.com/miuiadmin/dsh-berrycode/releases/download/v2.1.47/dsh-berrycode-2.1.47.tgz
 ```
 
 > For DeepSeek Harness Desktop, launch the app at least once (so `~/.dsh/profiles/desktop` is initialized) with the `dsh` CLI installed, run the `--profile desktop` command above, and **restart DeepSeek Harness Desktop** (or restart `dsh web`).
 
 After restarting, use these slash commands in chat:
 
-- **Start a run**: `/berry <objective>`, `/berry ultracode <objective>` (alias `/ultracode`)
+- **Start a run**: `/berry <objective>`, `/berry ultracode <objective>` (T3 without amplification), `/berry superctx <objective>` (alias `/superctx`, with context amplification)
 - **Inspect & report**: `/berry status`, `/berry review`, `/berry export`
 - **Steer a run**: `/berry assess`, `/berry pause`, `/berry resume`, `/berry amend`
 - **Health check**: `/berry selftest` (runs a 17-part protection self-test in seconds)

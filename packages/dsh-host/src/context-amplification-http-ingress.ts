@@ -4,6 +4,7 @@ import { probeAmplificationReadiness, type AmplificationReadiness } from './cont
 import { createStagedDshCallerResolver } from './context-amplification-dsh-caller.js';
 import type { CommandDeps, CommandExecContext } from './commands.js';
 import { createHttpAmplificationRoute } from './context-amplification-http-route.js';
+import { AMPLIFIED_T3_MODE } from './context-amplification-publication.js';
 import { registerStagedBerryIngress, type StagedBerryIngressOptions } from './context-amplification-ingress.js';
 import { isAmplificationComputeRequest } from './context-amplification-tool.js';
 import type { DshContext } from './dsh-types.js';
@@ -64,7 +65,7 @@ export async function probeStagedBerryHttpIngress(options: StagedBerryHttpIngres
   if (!workspace) return { status: 'workspace-unavailable' };
   const { journal, maxRunTokens } = workspace, resolve = workspace.resolveRoute.bind(workspace);
   const objective = 'Synthetic route readiness check';
-  const use: RouteUse = Object.freeze({ kind: 'preflight', intent: Object.freeze({ mode: 'ultracode', objective, budgetUsd: null, hours: null }) });
+  const use: RouteUse = Object.freeze({ kind: 'preflight', intent: Object.freeze({ mode: AMPLIFIED_T3_MODE, objective, budgetUsd: null, hours: null }) });
   return probeAmplificationReadiness(journal, maxRunTokens, async () => {
     const route = await resolveHttpRoute(resolve, use, signal);
     return route ? { ...route.probe, objective } : null;

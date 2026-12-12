@@ -28,7 +28,14 @@ import {
   type AmplificationHostPorts,
 } from './context-amplification-host.js';
 
-export type LocalT3Mode = 'maxcode' | 'ultracode';
+/** T3 modes: 'ultracode' is T3 without amplification, 'superctx' is the
+ * amplified T3 that owns route contracts and token reservations. */
+export type LocalT3Mode = 'ultracode' | 'superctx';
+/** Amplified T3 identifier; every amplification gate keys on this value. */
+export const AMPLIFIED_T3_MODE = 'superctx' satisfies LocalT3Mode;
+/** Pre-rename mode identifiers. They only ever appear in legacy journal rows. */
+export const LEGACY_AMPLIFIED_T3_MODE = 'ultracode';
+export const LEGACY_PLAIN_T3_MODE = 'maxcode';
 interface RunIdentity { readonly runId: string; readonly workspaceRoot: string }
 interface CanaryJournalScope {
   readonly publicationId: string;
@@ -73,7 +80,7 @@ function validCaps(caps: ReservationCaps, reserved: number): boolean {
     (request === undefined || (!!request && typeof request.requestDigest === 'string' && /^[a-f0-9]{64}$/.test(request.requestDigest) &&
       natural(request.inputUpper) && request.inputUpper > 0 && natural(request.inputGuard) && request.inputUpper + request.inputGuard === caps.input));
 }
-const isT3Mode = (value: unknown): value is LocalT3Mode => value === 'maxcode' || value === 'ultracode';
+const isT3Mode = (value: unknown): value is LocalT3Mode => value === 'ultracode' || value === 'superctx';
 
 type Reply = Parameters<typeof appendAmplificationReply>[0];
 export type AmplificationPublicationResult = AmplificationAppendResult |
@@ -102,11 +109,10 @@ const bindingFor = (publicationId: string, imageDigest: string, receiverId: stri
 const historic = (state: unknown): 'historical' | 'publication-not-appended' | null =>
   state === 'appended' ? 'historical' : state === 'not-appended' ? 'publication-not-appended' : null;
 
-/** Explicit provisioning only; recovery never initializes an empty journal. */
-export function initializeLocalAmplificationPublicationJournal(path: string): void {
-  const db = new DatabaseSync(path);
-  try {
-    db.exec(`BEGIN IMMEDIATE;
+/** The journal DDL below is schema version 1; the amplified-T3 rename is
+ * schema version 2 (see LOCAL_AMPLIFICATION_PUBLICATION_SCHEMA_VERSION). */
+export const LOCAL_AMPLIFICATION_PUBLICATION_SCHEMA_VERSION = 2;
+const localAmplificationPublicationSchemaV1 = `BEGIN IMMEDIATE;
     CREATE TABLE amplification_publications (
       publication_id TEXT NOT NULL PRIMARY KEY,
       image_digest TEXT,
@@ -128,7 +134,7 @@ export function initializeLocalAmplificationPublicationJournal(path: string): vo
     CREATE TABLE amplification_run_modes (
       run_id TEXT NOT NULL PRIMARY KEY,
       workspace_root TEXT NOT NULL,
-      mode TEXT NOT NULL CHECK (mode IN ('maxcode', 'ultracode')),
+      mode TEXT NOT NULL CHECK (mode IN ('ultracode', 'superctx')),
       token_cap INTEGER CHECK (token_cap > 0),
       route_revision TEXT,
       route_budget_digest TEXT,
@@ -173,20 +179,37 @@ export function initializeLocalAmplificationPublicationJournal(path: string): vo
       WHEN EXISTS (SELECT 1 FROM amplification_canary_scopes WHERE run_id = NEW.run_id)
         AND EXISTS (SELECT 1 FROM amplification_token_reservations WHERE run_id = NEW.run_id AND used IS NULL)
       BEGIN SELECT RAISE(ABORT, 'amplification-canary-reservation-fence'); END;
-    COMMIT;`);
-  } finally { db.close(); }
+    COMMIT;`;
+
+import type { DatabaseSync as JournalDatabase } from 'node:sqlite';
+import {
+  initializeLocalAmplificationPublicationJournalSchema,
+  migratePublicationJournal,
+  readLocalAmplificationPublicationSchemaVersion,
+} from './context-amplification-migrations.js';
+
+/** Explicit provisioning only; callers publish a staging file that does not
+ * exist yet. An existing journal is never re-created (that would drop rows or
+ * leave a half schema): a lagging one is migrated, a current one is refused.
+ * The version marker is written last, because it describes a schema: a header
+ * written before a failed CREATE would outlive the rollback. */
+export function initializeLocalAmplificationPublicationJournal(path: string): void {
+  initializeLocalAmplificationPublicationJournalSchema(path, (db: JournalDatabase) => db.exec(localAmplificationPublicationSchemaV1));
 }
 
 /** Local journal for an explicitly provisioned, dedicated database file.
  * publicationId must be stable across retries/restarts (host-issued, never
  * minted per attempt). A pending claim is NOT proof of an append or a miss.
- * There is no transaction spanning this database and the appender. */
+ * There is no transaction spanning this database and the appender. Opening
+ * brings a lagging journal up to the current schema version; a pre-mode
+ * journal still opens and keeps failing closed for amplification. */
 export function openLocalAmplificationPublicationJournal(path: string, readOnly = false, waitForSettlementWriter = false) {
   if (!existsSync(path)) throw new Error('publication-journal-unavailable');
   const db = new DatabaseSync(path, { readOnly });
   try {
     // Only the explicit operator settlement path waits for another writer.
     if (waitForSettlementWriter && !readOnly) db.exec('PRAGMA busy_timeout = 750;');
+    migratePublicationJournal(db, readOnly);
     return prepareJournal(db);
   }
   catch (error) {
@@ -285,7 +308,7 @@ function prepareJournal(db: DatabaseSync) {
     return tokenTransaction(() => {
       const row = db.prepare(`SELECT r.reserved, r.used FROM amplification_token_reservations r
         JOIN amplification_run_modes m ON m.run_id = r.run_id
-        WHERE r.reservation_id = ? AND r.run_id = ? AND m.workspace_root = ? AND m.mode = 'ultracode'
+        WHERE r.reservation_id = ? AND r.run_id = ? AND m.workspace_root = ? AND m.mode = '${AMPLIFIED_T3_MODE}'
           AND r.publication_id = ? AND r.image_digest = ?`)
         .get(id, identity.runId, identity.workspaceRoot, binding.publicationId, binding.imageDigest);
       if (!row || typeof row.reserved !== 'number' || used > row.reserved) return false;
@@ -327,7 +350,7 @@ function prepareJournal(db: DatabaseSync) {
     try {
       const row = db.prepare(`SELECT r.reservation_id, r.image_digest, r.reserved, r.used, r.receipt_context
         FROM amplification_token_reservations r JOIN amplification_run_modes m ON m.run_id = r.run_id
-        WHERE r.reservation_id = ? AND r.run_id = ? AND r.publication_id = ? AND m.workspace_root = ? AND m.mode = 'ultracode'`)
+        WHERE r.reservation_id = ? AND r.run_id = ? AND r.publication_id = ? AND m.workspace_root = ? AND m.mode = '${AMPLIFIED_T3_MODE}'`)
         .get(reservationId, identity.runId, publicationId, identity.workspaceRoot);
       return row ? parseRequestBudgetRow(row, publicationId) : null;
     } catch { return null; }
@@ -460,7 +483,7 @@ function prepareJournal(db: DatabaseSync) {
         if (readCanaryRun?.get(request.runId)) {
           const mode = readMode(request.runId);
           const candidate = fingerprintAmplificationRoute(policy, settings.extractOutput, settings.reduceOutput, settings.responseFormat);
-          if (mode?.mode !== 'ultracode' || typeof mode.workspace_root !== 'string' || !candidate ||
+          if (mode?.mode !== AMPLIFIED_T3_MODE || typeof mode.workspace_root !== 'string' || !candidate ||
               mode.route_revision !== candidate.routeRevision || mode.route_budget_digest !== candidate.budgetDigest) return null;
           canaryIdentity = { runId: request.runId, workspaceRoot: mode.workspace_root };
         }
@@ -599,7 +622,7 @@ function prepareJournal(db: DatabaseSync) {
       function check() {
         const { runId, workspaceRoot } = identity;
         const mode = readMode(runId);
-        if (mode?.mode !== 'ultracode' || mode.workspace_root !== workspaceRoot || !mode.route_revision || !mode.route_budget_digest) return false;
+        if (mode?.mode !== AMPLIFIED_T3_MODE || mode.workspace_root !== workspaceRoot || !mode.route_revision || !mode.route_budget_digest) return false;
         const prior = db.prepare(`SELECT scope_digest, publication_id, receiver_id, snapshot_id, source_plan_digest
           FROM amplification_canary_scopes WHERE run_id = ?`).get(runId);
         if (prior || action === 'match') return prior?.scope_digest === scopeDigest && prior?.publication_id === publicationId &&
@@ -639,7 +662,7 @@ function prepareJournal(db: DatabaseSync) {
       if (!validId(runId) || typeof workspaceRoot !== 'string' || !workspaceRoot.trim() || !isT3Mode(mode)) return 'unproved';
       if (tokenCap !== null && (!Number.isSafeInteger(tokenCap) || tokenCap <= 0)) return 'unproved';
       const routeRevision = contract?.routeRevision ?? null, budgetDigest = contract?.budgetDigest ?? null;
-      if (contract && (mode !== 'ultracode' || typeof routeRevision !== 'string' || !routeRevision.trim() ||
+      if (contract && (mode !== AMPLIFIED_T3_MODE || typeof routeRevision !== 'string' || !routeRevision.trim() ||
           typeof budgetDigest !== 'string' || !/^[a-f0-9]{64}$/.test(budgetDigest))) return 'unproved';
       try {
         const changes = db.prepare('INSERT INTO amplification_run_modes(run_id, workspace_root, mode, token_cap, route_revision, route_budget_digest) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(run_id) DO NOTHING')
@@ -655,7 +678,7 @@ function prepareJournal(db: DatabaseSync) {
       try {
         return tokenTransaction(() => {
           const changes = db.prepare(`UPDATE amplification_run_modes SET charged = charged + ?
-            WHERE run_id = ? AND workspace_root = ? AND mode = 'ultracode' AND ? <= token_cap - charged
+            WHERE run_id = ? AND workspace_root = ? AND mode = '${AMPLIFIED_T3_MODE}' AND ? <= token_cap - charged
               AND (route_revision IS NULL OR route_revision = ?)`)
             .run(tokens, identity.runId, identity.workspaceRoot, tokens, caps?.routeRevision ?? null).changes;
           if (Number(changes) !== 1) return null;
@@ -679,7 +702,7 @@ function prepareJournal(db: DatabaseSync) {
       try {
         const row = db.prepare(`SELECT r.publication_id, r.image_digest, r.reserved, r.receipt_context
           FROM amplification_token_reservations r JOIN amplification_run_modes m ON m.run_id = r.run_id
-          WHERE r.reservation_id = ? AND r.run_id = ? AND m.workspace_root = ? AND m.mode = 'ultracode'`)
+          WHERE r.reservation_id = ? AND r.run_id = ? AND m.workspace_root = ? AND m.mode = '${AMPLIFIED_T3_MODE}'`)
           .get(id, expected.runId, expected.workspaceRoot);
         if (!row || typeof row.publication_id !== 'string' || typeof row.image_digest !== 'string' ||
             typeof row.reserved !== 'number' || typeof row.receipt_context !== 'string') return 'unproved';
@@ -705,7 +728,7 @@ function prepareJournal(db: DatabaseSync) {
           !Number.isSafeInteger(limit) || limit < 1 || limit > 100) return null;
       try {
         const mode = readMode(identity.runId);
-        if (!mode || mode.workspace_root !== identity.workspaceRoot || mode.mode !== 'ultracode') return null;
+        if (!mode || mode.workspace_root !== identity.workspaceRoot || mode.mode !== AMPLIFIED_T3_MODE) return null;
         const rows = db.prepare(`SELECT reservation_id, image_digest, reserved, used, receipt_context
           FROM amplification_token_reservations WHERE run_id = ? AND publication_id = ? AND reservation_id > ?
           ORDER BY reservation_id LIMIT ?`).all(identity.runId, publicationId, after ?? '', limit + 1);
@@ -720,7 +743,7 @@ function prepareJournal(db: DatabaseSync) {
           !Number.isSafeInteger(limit) || limit < 1 || limit > 100) return null;
       try {
         const mode = readMode(identity.runId);
-        if (!mode || mode.workspace_root !== identity.workspaceRoot || mode.mode !== 'ultracode') return null;
+        if (!mode || mode.workspace_root !== identity.workspaceRoot || mode.mode !== AMPLIFIED_T3_MODE) return null;
         const rows = db.prepare(`SELECT reservation_id, publication_id, image_digest, reserved, receipt_context
           FROM amplification_token_reservations
           WHERE run_id = ? AND used IS NULL AND reservation_id > ? ORDER BY reservation_id LIMIT ?`)
@@ -743,7 +766,7 @@ function prepareJournal(db: DatabaseSync) {
           coalesce(sum(r.used), 0) AS settled,
           coalesce(sum(CASE WHEN r.used IS NULL THEN r.reserved ELSE 0 END), 0) AS held
           FROM amplification_run_modes m LEFT JOIN amplification_token_reservations r ON r.run_id = m.run_id
-          WHERE m.run_id = ? AND m.workspace_root = ? AND m.mode = 'ultracode' GROUP BY m.run_id`)
+          WHERE m.run_id = ? AND m.workspace_root = ? AND m.mode = '${AMPLIFIED_T3_MODE}' GROUP BY m.run_id`)
           .get(identity.runId, identity.workspaceRoot);
         if (!row) return null;
         const { token_cap: cap, charged, settled, held } = row;
@@ -755,7 +778,7 @@ function prepareJournal(db: DatabaseSync) {
     readPinnedRoute(identity: RunIdentity): AmplificationRouteContract | null {
       try {
         const row = readMode(identity.runId);
-        return row && row.workspace_root === identity.workspaceRoot && row.mode === 'ultracode' &&
+        return row && row.workspace_root === identity.workspaceRoot && row.mode === AMPLIFIED_T3_MODE &&
           typeof row.route_revision === 'string' && row.route_revision.trim() && typeof row.route_budget_digest === 'string' &&
           /^[a-f0-9]{64}$/.test(row.route_budget_digest) ? { routeRevision: row.route_revision, budgetDigest: row.route_budget_digest } : null;
       } catch { return null; }

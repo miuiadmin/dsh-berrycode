@@ -865,7 +865,7 @@ try {
   // Dock State 4/7: T3 EXECUTING (live from compiled dsh-host /berry ultracode + lock_plan + claim_unit!)
   let t3RunId = '';
   {
-    const startT3 = await host.runCommand('berry', 'ultracode "Walkthrough T3 dock lifecycle" --budget 10 --hours 2', execCtx);
+    const startT3 = await host.runCommand('berry', 'superctx "Walkthrough T3 dock lifecycle" --budget 10 --hours 2', execCtx);
     assert.ok(startT3.includes('Started T3 run'));
     const store = state.stores.get(repoRoot);
     t3RunId = store.getActiveRun(repoRoot).runId;

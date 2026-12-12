@@ -4,7 +4,7 @@ import { canonWs } from '@berrycode/engines';
 import type { AmplificationDispatchBinding, FinalAmplificationRequest } from './context-amplification-budget.js';
 import type { CommandDeps, CommandExecContext } from './commands.js';
 import { executeStagedT3Command, type LocalT3Start } from './context-amplification-command.js';
-import { openLocalAmplificationPublicationJournal } from './context-amplification-publication.js';
+import { AMPLIFIED_T3_MODE, openLocalAmplificationPublicationJournal } from './context-amplification-publication.js';
 import { fingerprintAmplificationRoute, type AmplificationRouteProbe } from './context-amplification-route-probe.js';
 import { createSessionAmplificationTool } from './context-amplification-session.js';
 import { isAmplificationComputeRequest, type LocalAmplificationGrant, type LocalAmplificationRequest } from './context-amplification-tool.js';
@@ -91,7 +91,7 @@ export function createStagedT3Host(context: CommandExecContext, deps: CommandDep
         const { state } = deps;
         if (!ctx.sessionId || state.ablated || state.resolveRootSession(ctx.sessionId) !== ctx.sessionId) return false;
         const binding = state.sessionToRun.get(ctx.sessionId);
-        return !!binding && binding.tier === 3 && readMode(binding) === 'ultracode';
+        return !!binding && binding.tier === 3 && readMode(binding) === AMPLIFIED_T3_MODE;
       } catch { return false; }
     },
     invokeAmplification: tool,

@@ -1186,7 +1186,7 @@ describe('Chaos & Fault-Injection E2E Scenarios', () => {
     });
 
     // 1. Start T3 UltraCode run
-    const startText = await host.runCommand('ultracode', 'Build resilient invoice calculator', execCtx);
+    const startText = await host.runCommand('superctx', 'Build resilient invoice calculator', execCtx);
     expect(startText).toContain('Started T3 run');
     const runId = service.getActiveRunSummary(sessionId)?.runId;
     expect(runId).toBeTruthy();

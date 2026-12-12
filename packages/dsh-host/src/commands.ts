@@ -155,7 +155,9 @@ export type ParsedBerryCommand =
 
 const DEFAULT_LEASE_MS = 30 * 60 * 1000;
 const USAGE_HELP =
-  'Usage: /berry <objective> | /berry ultracode <objective> [--budget <usd>] [--hours <n>] | ' +
+  'Usage: /berry <objective> | /berry <ultracode|superctx|marathon> <objective> [--budget <usd>] [--hours <n>] | ' +
+  '/ultracode <objective> [--budget <usd>] [--hours <n>] (T3 without amplification) | ' +
+  '/superctx <objective> [--budget <usd>] [--hours <n>] (T3 with a proven amplification route) | ' +
   '/berry <status|amend|retire-debt <noteId>|pause|resume [replan]|cancel|abort|rollback [ref]|' +
   'assess|review|export [--curia|--json]|selftest|ablate [on|off]>';
 
@@ -212,6 +214,9 @@ function parseAblateMode(tail: string): ParsedBerryCommand {
 }
 
 const PARSED_VERB_HANDLERS: Readonly<Record<string, (tail: string) => ParsedBerryCommand>> = {
+  // /berry superctx is the amplified T3; /berry ultracode and /berry marathon
+  // stay valid compatibility spellings for the non-amplified T3.
+  superctx: parseUltracodeArgs,
   ultracode: parseUltracodeArgs,
   marathon: parseUltracodeArgs,
   amend: (tail) => ({ kind: 'amend', note: tail }),
@@ -231,6 +236,8 @@ const PARSED_VERB_HANDLERS: Readonly<Record<string, (tail: string) => ParsedBerr
 export function parseBerryCommand(input: string): ParsedBerryCommand {
   const trimmed = input.trim();
   if (!trimmed) return { kind: 'help' };
+  const amplified = /^\/superctx(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (amplified) return parseUltracodeArgs(amplified[1] ?? '');
   const ultra = /^\/ultracode(?:\s+([\s\S]*))?$/i.exec(trimmed);
   if (ultra) return parseUltracodeArgs(ultra[1] ?? '');
 
@@ -1202,7 +1209,7 @@ export function registerBerryCommands(
           description: 'BerryCode Deep-Track & UltraCode commands',
           usage: USAGE_HELP,
           input: {
-            hint: '[<objective>|ultracode|status|amend|assess|pause|resume|export|selftest]',
+            hint: '[<objective>|ultracode|superctx|status|amend|assess|pause|resume|export|selftest]',
             attachments: false,
           },
           handler: buildCommandHandler(cmdCtx, '/berry', deps),
@@ -1211,11 +1218,20 @@ export function registerBerryCommands(
         {
           definitionId: 'dsh-berrycode:ultracode',
           name: 'ultracode',
-          description: 'Start BerryCode T3 UltraCode autonomous run',
+          description: 'Start BerryCode T3 autonomous run without context amplification',
           usage: '/ultracode <objective> [--budget <usd>] [--hours <n>]',
           input: { hint: '<objective> [--budget <usd>] [--hours <n>]', attachments: false },
           handler: buildCommandHandler(cmdCtx, '/ultracode', deps),
           execute: runWith('/ultracode'),
+        },
+        {
+          definitionId: 'dsh-berrycode:superctx',
+          name: 'superctx',
+          description: 'Start BerryCode T3 autonomous run with a proven context amplification route',
+          usage: '/superctx <objective> [--budget <usd>] [--hours <n>]',
+          input: { hint: '<objective> [--budget <usd>] [--hours <n>]', attachments: false },
+          handler: buildCommandHandler(cmdCtx, '/superctx', deps),
+          execute: runWith('/superctx'),
         },
       ];
       for (const def of defs) {

@@ -502,7 +502,7 @@ describe('executeBerryCommand', () => {
 });
 
 describe('registerBerryCommands', () => {
-  it('registers /berry and /ultracode when commands service exists and skips gracefully when absent', async () => {
+  it('registers /berry, /ultracode and /superctx when commands service exists and skips gracefully when absent', async () => {
     const env = createTestEnv();
     const registered = new Map<string, Parameters<DshCommandsService['register']>[0]>();
     const unregisterSpy = vi.fn();
@@ -518,7 +518,7 @@ describe('registerBerryCommands', () => {
     } as unknown as DshContext;
 
     const dispose = registerBerryCommands(ctxWithCmds, env.service, env.state, { dshHome: env.dshHome });
-    expect([...registered.keys()].sort()).toEqual(['berry', 'ultracode']);
+    expect([...registered.keys()].sort()).toEqual(['berry', 'superctx', 'ultracode']);
 
     const reply = vi.fn();
     const out = await registered.get('ultracode')!.execute(
@@ -531,7 +531,7 @@ describe('registerBerryCommands', () => {
 
     dispose();
     expect(registered.size).toBe(0);
-    expect(unregisterSpy).toHaveBeenCalledTimes(2);
+    expect(unregisterSpy).toHaveBeenCalledTimes(3);
 
     // Graceful skip when commands service is absent
     const ctxWithoutCmds = {

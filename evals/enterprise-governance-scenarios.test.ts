@@ -1147,7 +1147,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     // =========================================================================
     // RUN 3: T3 aborted from PAUSED (verifies onAbort clears latch & meter)
     // =========================================================================
-    const r3Start = await host.runCommand('ultracode', '"Prototype settlement engine" --budget 5', execCtx);
+    const r3Start = await host.runCommand('superctx', '"Prototype settlement engine" --budget 5', execCtx);
     expect(r3Start).toContain('Started T3 run');
     const run3Id = store.getActiveRun(repoRoot)!.runId;
     expect(new Set([run1Id, run2Id, run3Id]).size).toBe(3);
@@ -1234,7 +1234,7 @@ describe('Enterprise Governance & Multi-Run Scenarios', () => {
     // =========================================================================
     // RUN 4: T3 completed reusing the same session & dedupId
     // =========================================================================
-    const r4Start = await host.runCommand('ultracode', '"Deliver immutable audit log" --budget 10', execCtx);
+    const r4Start = await host.runCommand('superctx', '"Deliver immutable audit log" --budget 10', execCtx);
     expect(r4Start).toContain('Started T3 run');
     const run4Id = store.getActiveRun(repoRoot)!.runId;
     expect(new Set([run1Id, run2Id, run3Id, run4Id]).size).toBe(4);

@@ -1331,7 +1331,7 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     const { hostMod, harness, state } = await bootCompiledHost(dshHome, 'adv8');
     const execCtx = makeExecCtx('sess-w70-adv8', repoRoot);
 
-    await harness.runCommand('ultracode', 'Deliver Slice 1 and Slice 2 while preserving global nongoal_guard', execCtx);
+    await harness.runCommand('superctx', 'Deliver Slice 1 and Slice 2 while preserving global nongoal_guard', execCtx);
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 
@@ -1627,7 +1627,7 @@ describe('Wave 70 Adversarial E2E: C5_DEADLOCK, draft-lock canonicalization, clo
     // Headless profile: agent has a real session object AND no ask_user_question tool is registered
     const execCtx = makeExecCtx('sess-w70-adv10', repoRoot, { headlessSession: true });
 
-    await harness.runCommand('ultracode', 'Require explicit human clarification in headless mode', execCtx);
+    await harness.runCommand('superctx', 'Require explicit human clarification in headless mode', execCtx);
     const store = state.stores.get(repoRoot)!;
     const runId = store.getActiveRun(repoRoot)!.runId;
 

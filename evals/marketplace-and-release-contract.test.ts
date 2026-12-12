@@ -364,7 +364,9 @@ describe('marketplace & release contract', () => {
     for (const token of [
       '/berry <目标>',
       '/berry ultracode <目标>',
+      '/berry superctx <目标>',
       '/ultracode',
+      '/superctx',
       '/berry status',
       '/berry review',
       '/berry assess',
@@ -503,7 +505,7 @@ describe('marketplace & release contract', () => {
       const pkg = readPackageJson(pkgDir);
       const label = `${pkgDir}/package.json`;
 
-      expect(pkg.version, `${label} version`).toBe('2.1.46');
+      expect(pkg.version, `${label} version`).toBe('2.1.47');
       expect(pkg.license, `${label} license`).toBe('MIT');
       expect(pkg.type, `${label} type`).toBe('module');
 
