@@ -1182,6 +1182,18 @@ export function registerBerryCommands(
     const uninject = ctx.inject(['commands'], (cmdCtx) => {
       const commands = cmdCtx.get?.('commands') ?? cmdCtx.commands;
       if (!commands?.register) return;
+/** v3.1.0 swapped the two T3 names: `/ultracode` now starts T3 without
+ * context amplification. A caller who still expects the amplified mode would
+ * otherwise be silently downgraded, so a successful bare `/ultracode` start
+ * says which command carries amplification. */
+const RENAMED_ULTRACODE_NOTICE =
+  'Note: since v3.1.0 `/ultracode` starts T3 WITHOUT context amplification; `/superctx` is the amplified mode.';
+
+function appendRenameNotice(prefix: string, text: string): string {
+  if (prefix !== '/ultracode') return text;
+  return text.includes('/superctx') ? text : `${text}\n\n${RENAMED_ULTRACODE_NOTICE}`;
+}
+
       const runWith =
         (prefix: string) =>
         async (execCtx: CommandExecArg, args: string): Promise<string> => {
@@ -1198,8 +1210,9 @@ export function registerBerryCommands(
             { sessionId, workspaceRoot, ...(execCtx.agent ? { agent: execCtx.agent } : {}) },
             deps,
           );
-          if (execCtx.reply) await execCtx.reply(res.text);
-          return res.text;
+          const text = appendRenameNotice(prefix, res.text);
+          if (execCtx.reply) await execCtx.reply(text);
+          return text;
         };
 
       const defs = [

@@ -310,7 +310,7 @@ describe('Cordis host plugin entrypoint (apply)', () => {
     expect(host.promptContexts[0]?.name).toBe('berrycode-capsule');
     expect(host.promptContexts[0]?.interpolate).toBe(false);
 
-    // /berry and /ultracode commands registered and skills inject requested
+    // /berry, /ultracode (T3 without amplification) and /superctx (amplified T3).
     expect(host.registeredCommands).toEqual(['berry', 'ultracode', 'superctx']);
     expect(host.injectCalls.some((deps) => deps.includes('skills'))).toBe(true);
   });
